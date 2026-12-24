@@ -78,8 +78,8 @@ MANAGED_CONFIG_PATH = os.path.join(
 )
 
 # The twin of agent_common_env.CONFIG_PATH — the default/chat profile's own
-# config.yaml on the data PVC. Repeated rather than imported, so that this module
-# imports no sibling script; change both.
+# config.yaml on the data PVC. Repeated here rather than imported;
+# test_chat_platforms.py holds the two equal. Change both.
 CONFIG_PATH = os.environ.get("PLATFORM_AGENT_CONFIG_PATH", "/opt/data/config.yaml")
 
 # Per-platform environment signals, tried when config.yaml does not settle it. The

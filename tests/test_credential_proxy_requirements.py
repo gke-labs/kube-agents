@@ -325,6 +325,8 @@ class _Use:
     scope: str = ""
     # How many bodies that run later are around it: 1 in the own body of a top-level function.
     depth: int = 0
+    # A class body is around it: a method is no top-level function, whatever its name.
+    in_class: bool = False
 
 
 def _raises_on(handler: ast.ExceptHandler) -> bool:
@@ -374,12 +376,20 @@ def _uses(tree: ast.Module) -> list[_Use]:
     found: list[_Use] = []
 
     def visit(
-        node: ast.AST, function: str, scope: str, depth: int, top: str, guarded: bool, called: bool, owner: bool
+        node: ast.AST,
+        function: str,
+        scope: str,
+        depth: int,
+        top: str,
+        guarded: bool,
+        called: bool,
+        owner: bool,
+        in_class: bool,
     ) -> None:
         if isinstance(node, (ast.Import, ast.ImportFrom)) or (
             isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
         ):
-            found.append(_Use(node, function, top, guarded, called, owner, scope, depth))
+            found.append(_Use(node, function, top, guarded, called, owner, scope, depth, in_class))
         later = isinstance(node, _RUNS_LATER)
         for field, value in ast.iter_fields(node):
             # A `try` around a definition does not guard its body, which runs later.
@@ -402,11 +412,12 @@ def _uses(tree: ast.Module) -> list[_Use]:
                     child_guarded,
                     isinstance(node, ast.Call) and field == "func",
                     isinstance(node, ast.Attribute) and field == "value",
+                    in_class or (isinstance(node, ast.ClassDef) and field == "body"),
                 )
 
     for statement in tree.body:
         name = statement.name if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else ""
-        visit(statement, "", "", 0, name, False, False, False)
+        visit(statement, "", "", 0, name, False, False, False, False)
     return found
 
 
@@ -431,8 +442,25 @@ def _imported_at(tree: ast.Module, rel: str) -> list[tuple[str, int, str]]:
 
 
 def _in_own_body_of_top_level(use: _Use) -> bool:
-    """In the own body of a top-level function: not in a method, nor in a function, a lambda or a generator in it."""
-    return use.depth == 1 and use.function == use.top == use.scope
+    """In the own body of a top-level function: not in a method, nor in a function, a lambda or a generator in it.
+
+    A class of the same name around a method of that name is no top-level function.
+    """
+    return use.depth == 1 and use.function == use.top == use.scope and not use.in_class
+
+
+def _untaken_holders(tree: ast.Module, module: str) -> set[str]:
+    """The top-level functions of one file whose own body holds an import of `module`, by the first part of its name.
+
+    An import at any other place of the file (module level, a class body, a
+    method, a function inside a function) gives "", which no pair names.
+    """
+    return {
+        use.function if _in_own_body_of_top_level(use) else ""
+        for use in _uses(tree)
+        for name in _imported_modules(use.node)
+        if name.split(".")[0] == module
+    }
 
 
 # A closure: each local module with its files, as (path from the repository
@@ -981,13 +1009,20 @@ class UntakenPlacesTest(unittest.TestCase):
             with self.subTest(module=module, file=rel):
                 tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
                 self.assertLessEqual(set(functions), set(_top_level(tree)))
-                holders = {
-                    use.function
-                    for use in _uses(tree)
-                    for name in _imported_modules(use.node)
-                    if name.split(".")[0] == module
-                }
-                self.assertEqual(holders, set(functions))
+                self.assertEqual(_untaken_holders(tree, module), set(functions))
+
+    def test_an_untaken_import_outside_the_own_body_of_a_top_level_function_is_another_place(self) -> None:
+        self.assertEqual(_untaken_holders(ast.parse("def install():\n    import absent.part\n"), "absent"), {"install"})
+        for name, source in (
+            ("a method of the name", "class Helper:\n    def install(self):\n        import absent\n"),
+            ("a function of the name inside a function", "def outer():\n    def install():\n        import absent\n"),
+            ("a method of the name in a class of the name", "class install:\n    def install(self):\n        import absent\n"),
+            ("a function of the name inside the function", "def install():\n    def install():\n        import absent\n"),
+            ("module level", "import absent\n"),
+            ("a class body", "class install:\n    import absent\n"),
+        ):
+            with self.subTest(case=name):
+                self.assertNotIn("install", _untaken_holders(ast.parse(source), "absent"))
 
     def test_no_entry_can_run_a_function_that_holds_an_untaken_import(self) -> None:
         # The whole closure, for every entry: each module that imports the
@@ -1217,6 +1252,8 @@ class CallSiteGuardedImportsTest(unittest.TestCase):
         self.assertEqual(_imported_at(ast.parse(deeper), rel), [(module, 3, "later")])
         same_name = f"def {function}():\n    def {function}():\n        from {module} import run\n"
         self.assertEqual(_imported_at(ast.parse(same_name), rel), [(module, 3, function)])
+        class_of_the_name = f"class {function}:\n    def {function}(self):\n        from {module} import run\n"
+        self.assertEqual(_imported_at(ast.parse(class_of_the_name), rel), [(module, 3, function)])
 
     # The samples below hold the proof of the ways: `held` holds the import in `load`.
     HELD = "def load():\n    import absent\n"
@@ -1265,6 +1302,10 @@ class CallSiteGuardedImportsTest(unittest.TestCase):
         # A call in a function of the same name inside the function is not its own body.
         inside = "from held import load\n\ndef step():\n    def step():\n        load()\n    try:\n        step()\n    except ImportError:\n        pass\n\ndef route():\n    try:\n        step()\n    except ImportError:\n        pass\n"
         self.assertTrue(self._ways(inside))
+        # Nor is a call in a method of the same name, in a class of the same name.
+        in_a_class = "class load:\n    def load(self):\n        load()\n\ndef load():\n    import absent\n"
+        caught = "from held import load\n\ndef route():\n    try:\n        load()\n    except ImportError:\n        pass\n"
+        self.assertTrue(_open_ways(_sample_closure({"held": in_a_class, "entry": caught}), ("entry",), "held", "load"))
 
     def test_a_call_through_a_module_that_passes_the_function_on_is_a_way(self) -> None:
         guarded = "from held import load\n\ndef route():\n    try:\n        load()\n    except ImportError:\n        pass\n"
