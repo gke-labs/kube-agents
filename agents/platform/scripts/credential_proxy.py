@@ -5426,11 +5426,11 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # stockout audit, each keyed on its Hermes job's name (the operator's gate
 # row, hermesCronGates), which its built-in row will carry once a later
 # release adds it, a release before that audit's flip; the stockout audit
-# (stockout-prevention) has no built-in row yet. No canary is listed: not
-# compliance-audit-canary, not ai-security-audit-canary, not
-# obtainability-audit-canary, not the security-patch audit's canary
-# (security-patch-orchestrator-canary), and not the stockout audit's planned
-# canary (stockout-prevention-canary, not yet a row), so a canary run's report
+# (stockout-prevention) has only its canary row so far, not its live one. No
+# canary is listed: not compliance-audit-canary, not ai-security-audit-canary,
+# not obtainability-audit-canary, not the security-patch audit's canary
+# (security-patch-orchestrator-canary), and not the stockout audit's
+# (stockout-prevention-canary), so a canary run's report
 # credential keeps the audit-report routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
