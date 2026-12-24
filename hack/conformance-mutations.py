@@ -12418,8 +12418,8 @@ Mutation(
     Mutation(
         "A3-triage-triggers-take-an-alert-route",
         "a2a/gateway/trigger_ingress.go",
-        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
-         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
         "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
         "let an alert route's triage run on the triage profile as well",
     ),
