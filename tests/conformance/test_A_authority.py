@@ -2165,7 +2165,7 @@ def _findings_write_listener(test: unittest.TestCase):
 
 def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = None, *, role: str | None = None,
                     gate=None, credential: bool = True, pairs=_FINDINGS_WRITE_PAIRS, table=_FINDINGS_WRITE_TABLE,
-                    broker_role: str | None = None, relay: bool = True):
+                    broker_role: str | None = None):
     """One POST through the handler, as the broker serves it: authentication, the role table, the gate, then the route.
 
     The gate default admits the nudge's built-in run. ``body`` None is the
@@ -2188,7 +2188,7 @@ def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = Non
     handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal, authenticates=True)
     handler.profile_gate = _FindingsGate(task=_findings_write_claims(), task_target=None) if gate is None else gate
     handler.session_gate = None
-    handler.findings_relay = listener_relay if relay else None
+    handler.findings_relay = listener_relay
     handler.findings_read_pairs = pairs
     handler.findings_write_streams = _findings_write_streams(table)
     handler.report_profiles = frozenset()
