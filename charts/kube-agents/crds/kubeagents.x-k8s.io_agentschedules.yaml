@@ -36,78 +36,64 @@ spec:
       name: v1alpha1
       schema:
         openAPIV3Schema:
-          description: |-
-            AgentSchedule runs a prompt, or a built-in schedule's helper script, on an
-            AgentProfile on a cron schedule, each run an Unattended task submitted
-            through the A2A gateway (docs/designs/scheduling-on-profiles.md).
+          description:
+            AgentSchedule runs a prompt, or a built-in schedule's helper
+            script, on an AgentProfile on a cron schedule, each run an Unattended task
+            submitted through the A2A gateway (docs/designs/scheduling-on-profiles.md).
           properties:
             apiVersion:
-              description: |-
-                APIVersion defines the versioned schema of this representation of an object.
-                Servers should convert recognized schemas to the latest internal value, and
-                may reject unrecognized values.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
               type: string
             kind:
-              description: |-
-                Kind is a string value representing the REST resource this object represents.
-                Servers may infer this from the endpoint the client submits requests to.
-                Cannot be updated.
-                In CamelCase.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
               type: string
             metadata:
               type: object
             spec:
-              description: |-
-                AgentScheduleSpec is a recurring task: when it runs, which profile runs
-                it, and what it asks or which script it runs
-                (docs/designs/scheduling-on-profiles.md, section 1).
-                Each run is submitted through the A2A gateway as an Unattended task.
+              description:
+                "AgentScheduleSpec is a recurring task: when it runs, which
+                profile runs it, and what it asks or which script it runs (docs/designs/scheduling-on-profiles.md,
+                section 1)."
               properties:
                 activeDeadlineSeconds:
-                  description: |-
-                    ActiveDeadlineSeconds is a deadline for each run that isn't applied
-                    yet: the gateway validates it and doesn't pass it to the run, so a run
-                    is bounded by the profile's lifecycle.activeDeadlineSeconds (capped by
-                    the install's maxTaskDeadlineSeconds), counted from when the run
-                    starts. A run that reported no terminal past the profile's queue
-                    timeout, its Job's start, that deadline and a grace is recorded Lost. A
-                    value other than the deadline runs get is noted on the Accepted
-                    condition. Set a helper script's own bound
-                    with the profile's spec.scripts[].timeoutSeconds.
+                  description:
+                    "ActiveDeadlineSeconds is a deadline for each run that
+                    isn't applied yet: the gateway validates it and doesn't pass it
+                    to the run, so a run is bounded by the profile's lifecycle.activeDeadlineSeconds
+                    (capped by the install's maxTaskDeadlineSeconds)..."
                   format: int64
                   maximum: 86400
                   minimum: 60
                   type: integer
                 concurrencyPolicy:
                   default: Forbid
-                  description: |-
-                    ConcurrencyPolicy is Forbid, the one policy: a slot that comes due
-                    while a run is still going is skipped and counted.
+                  description:
+                    "ConcurrencyPolicy is Forbid, the one policy: a slot
+                    that comes due while a run is still going is skipped and counted."
                   enum:
                     - Forbid
                   type: string
                 delivery:
                   default: {}
-                  description: |-
-                    Delivery is where each run's report goes. Omitted, it is the home
-                    channel (chat).
+                  description: Delivery is where each run's report goes.
                   properties:
                     jobKey:
-                      description: |-
-                        JobKey groups a schedule's posts into one thread per UTC day. It keys
-                        stored reports, so it is a DNS-1123 label. It defaults to the
-                        schedule's name, which a schedule that runs already has to be.
+                      description:
+                        JobKey groups a schedule's posts into one thread
+                        per UTC day.
                       maxLength: 63
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     mode:
                       default: chat
-                      description: |-
-                        Mode is chat (the home channel, or for a built-in schedule its
-                        destination in the PlatformAgent's spec.schedules.destinations) or local
-                        (kept, not posted).
+                      description:
+                        Mode is chat (the home channel, or for a built-in
+                        schedule its destination in the PlatformAgent's spec.schedules.destinations)
+                        or local (kept, not posted).
                       enum:
                         - chat
                         - local
@@ -119,16 +105,11 @@ spec:
                       type: boolean
                   type: object
                 maxTurns:
-                  description: |-
-                    MaxTurns caps how many model calls each turn of the run may make, as
-                    its profile's turn budget (spec.harness.maxTurns, else the worker's
-                    default of 20) does; a turn that resumes the run (a later message, the
-                    answer after a delegation) counts again from zero. The run's turns get
-                    the lower of the two: a schedule can lower the profile's cap, not raise
-                    it, and a value above it leaves the profile's cap, which the Accepted
-                    condition notes and the worker logs. A task the run delegates to keeps
-                    its own profile's cap. A script run takes none: set it only with
-                    prompt.
+                  description:
+                    MaxTurns caps how many model calls each turn of the run
+                    may make, as its profile's turn budget (spec.harness.maxTurns, else
+                    the worker's default of 20) does; a turn that resumes the run (a
+                    later message, the answer after a delegation) counts again from...
                   format: int32
                   maximum: 1000
                   minimum: 1
@@ -136,17 +117,13 @@ spec:
                 parameters:
                   additionalProperties:
                     type: string
-                  description: |-
-                    Parameters are passed to each run as task parameters, at most 16, the
-                    bound every task submission has. A built-in schedule's report stream
-                    is its own name, carried on its trigger, not a parameter.
+                  description:
+                    Parameters are passed to each run as task parameters,
+                    at most 16, the bound every task submission has.
                   maxProperties: 16
                   type: object
                 profileRef:
-                  description: |-
-                    ProfileRef is the AgentProfile the runs go to. A built-in schedule's
-                    must allow the unattended tier. A user schedule's must exist and not
-                    set scriptsOnly: its runs go at its creator's tier and ask a prompt.
+                  description: ProfileRef is the AgentProfile the runs go to.
                   properties:
                     name:
                       description:
@@ -159,16 +136,14 @@ spec:
                     - name
                   type: object
                 prompt:
-                  description: |-
-                    Prompt is what each run asks. Exactly one of prompt and script is
-                    set.
+                  description: Prompt is what each run asks.
                   maxLength: 16384
                   minLength: 1
                   type: string
                 schedule:
-                  description: |-
-                    Schedule is a 5-field cron expression, read in spec.timeZone (UTC
-                    when unset).
+                  description:
+                    Schedule is a 5-field cron expression, read in spec.timeZone
+                    (UTC when unset).
                   maxLength: 128
                   type: string
                   x-kubernetes-validations:
@@ -177,26 +152,20 @@ spec:
                         day-of-month month day-of-week)
                       rule: self.trim().split(' ').filter(f, f != '').size() == 5
                 script:
-                  description: |-
-                    Script names a helper script each run executes in place of a model
-                    turn: one of the profile's spec.scripts, by name, never a path. It is a
-                    DNS-1123 label (no dots), as the run's trigger carries it. Exactly one
-                    of prompt and script is set. Only a built-in schedule, one the
-                    PlatformAgent renders, may name a script: any other schedule that does
-                    is not accepted, and never runs.
+                  description:
+                    "Script names a helper script each run executes in place
+                    of a model turn: one of the profile's spec.scripts, by name, never
+                    a path."
                   maxLength: 63
                   minLength: 1
                   pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
                   type: string
                 settings:
-                  description: |-
-                    Settings are the install's settings for the built-in's helper script,
-                    which the operator copies from the PlatformAgent (stallWatch from
-                    spec.harness.stallWatch, always set, empty when the PlatformAgent sets
-                    nothing). The gateway hands them to the run's script and every script
-                    child of the run as one file. Only a built-in schedule, one the
-                    PlatformAgent renders, may carry them: any other schedule that does is
-                    not accepted, and never runs.
+                  description:
+                    Settings are the install's settings for the built-in's
+                    helper script, which the operator copies from the PlatformAgent
+                    (stallWatch from spec.harness.stallWatch, always set, empty when
+                    the PlatformAgent sets nothing).
                   properties:
                     stallWatch:
                       description:
@@ -204,11 +173,10 @@ spec:
                         watch's script.
                       properties:
                         excludeNamespaces:
-                          description: |-
-                            ExcludeNamespaces names namespaces the watch never reads, on every cluster,
-                            in addition to the system namespaces it always skips. Matched exactly. An
-                            open alert in a namespace added here is closed with a note that the
-                            namespace was excluded.
+                          description:
+                            ExcludeNamespaces names namespaces the watch
+                            never reads, on every cluster, in addition to the system
+                            namespaces it always skips.
                           items:
                             maxLength: 63
                             pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -217,20 +185,12 @@ spec:
                           type: array
                           x-kubernetes-list-type: set
                         kinds:
-                          description: |-
-                            Kinds replaces the watch's default list of resources to scan (Deployments,
-                            StatefulSets, DaemonSets, Jobs, Gateway API Gateways and HTTPRoutes,
-                            cert-manager Certificates, and `*.cnrm.cloud.google.com`, every Config
-                            Connector kind the cluster serves). Each item is a kubectl resource name
-                            such as `deployments` or `gateways.gateway.networking.k8s.io`, or a group
-                            wildcard `*.<suffix>` for every namespaced kind whose API group ends in
-                            the suffix; the watch reads a wildcard's kinds only in the namespaces
-                            where it found their objects. The single item `all` scans every
-                            namespaced kind the cluster serves, one read per kind per namespace,
-                            which is slow on a large fleet. Absent or empty keeps the default list.
-                            Secrets, ConfigMaps, Events, Endpoints, EndpointSlices,
-                            ControllerRevisions and Leases are refused: the scan reports nothing from
-                            them, and a Secret listing would carry every body.
+                          description:
+                            Kinds replaces the watch's default list of resources
+                            to scan (Deployments, StatefulSets, DaemonSets, Jobs, Gateway
+                            API Gateways and HTTPRoutes, cert-manager Certificates,
+                            and `*.cnrm.cloud.google.com`, every Config Connector kind
+                            the cluster serves).
                           items:
                             maxLength: 253
                             pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*|\*(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+)$
@@ -252,13 +212,9 @@ spec:
                                 'endpointslices', 'endpointslice', 'controllerrevisions',
                                 'controllerrevision', 'leases', 'lease'])"
                         minStallAgeMinutes:
-                          description: |-
-                            MinStallAgeMinutes holds a new alert until one of the namespace's stalls has
-                            lasted at least this long. The age is the longer of what stall_report.py
-                            measures on the object and how long the watch has seen it. A stall that is
-                            younger stays in the watch's ledger and is checked again on each run; an
-                            object that joins a namespace with an open alert is not held. Absent or 0
-                            alerts on the first run that sees the stall.
+                          description:
+                            MinStallAgeMinutes holds a new alert until one
+                            of the namespace's stalls has lasted at least this long.
                           format: int32
                           maximum: 1440
                           minimum: 0
@@ -266,9 +222,7 @@ spec:
                       type: object
                   type: object
                 skills:
-                  description: |-
-                    Skills the run asks the profile to use. A script run takes none: set
-                    it only with prompt.
+                  description: Skills the run asks the profile to use.
                   items:
                     type: string
                   maxItems: 16
@@ -276,48 +230,33 @@ spec:
                   x-kubernetes-list-type: set
                 startingDeadlineSeconds:
                   default: 900
-                  description: |-
-                    StartingDeadlineSeconds is how late a slot may still start. A slot
-                    missed by more (an operator outage, a gateway that stayed down) is
-                    counted and skipped. Defaults to 900.
+                  description:
+                    StartingDeadlineSeconds is how late a slot may still
+                    start.
                   format: int64
                   maximum: 86400
                   minimum: 60
                   type: integer
                 suspend:
-                  description: |-
-                    Suspend skips every run while true. A slot that passes while
-                    suspended is counted, not run later.
+                  description: Suspend skips every run while true.
                   type: boolean
                 timeZone:
-                  description: |-
-                    TimeZone is the IANA time zone spec.schedule is read in, such as
-                    Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it
-                    in UTC, and Local is refused. Every local time the schedule matches
-                    fires once: a time a daylight-saving change repeats fires at its first
-                    occurrence, and a time a change skips fires as far past the gap as it
-                    was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as
-                    Hermes' scheduler did. A name the operator's time zone database
-                    doesn't hold reads Accepted=False UnknownTimeZone and never fires. A
-                    built-in schedule is read in UTC: one that names another zone, Local
-                    included, reads Accepted=False InvalidSchedule (UTC or an alias of it
-                    is accepted, and an unknown zone reads UnknownTimeZone).
+                  description:
+                    TimeZone is the IANA time zone spec.schedule is read
+                    in, such as Europe/Paris, as CronJob's spec.timeZone takes; unset
+                    or UTC reads it in UTC, and Local is refused.
                   maxLength: 64
                   minLength: 1
                   pattern: ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$
                   type: string
                 writes:
-                  description: |-
-                    Writes are the write families the PlatformAgent's
-                    spec.schedules.unattendedWrites opts this schedule into, cut to the
-                    families its built-in takes. The operator copies them here so that the
-                    schedule shows them; nothing reads them to give a permit. Only a
-                    built-in schedule, one the PlatformAgent renders, may carry them: any
-                    other schedule that does is not accepted, and never runs.
+                  description:
+                    Writes are the write families the PlatformAgent's spec.schedules.unattendedWrites
+                    opts this schedule into, cut to the families its built-in takes.
                   items:
-                    description: |-
-                      AgentScheduleWriteFamily is a family of writes an unattended run may ask
-                      for.
+                    description:
+                      AgentScheduleWriteFamily is a family of writes an unattended
+                      run may ask for.
                     enum:
                       - proposal
                     type: string
@@ -336,9 +275,7 @@ spec:
                     run takes neither
                   rule: "!has(self.script) || (!has(self.skills) && !has(self.maxTurns))"
             status:
-              description: |-
-                AgentScheduleStatus is the schedule's run state. It is the run ledger: no
-                state lives in a pod.
+              description: AgentScheduleStatus is the schedule's run state.
               properties:
                 activeTaskDeadlineSeconds:
                   description:
@@ -396,18 +333,16 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 deliveryFailing:
-                  description: |-
-                    DeliveryFailing is true from the run whose post failed for the second
-                    time with no post between (post_failed twice in a row, silent, local
-                    and post_unknown runs being no evidence either way) until a run's
-                    report is posted again. It outlives the runs RecentRuns keeps, so a
-                    streak that silent runs push out of the list still counts: the
-                    PlatformAgent's ChatDeliveryHealthy condition reads it.
+                  description:
+                    DeliveryFailing is true from the run whose post failed
+                    for the second time with no post between (post_failed twice in a
+                    row, silent, local and post_unknown runs being no evidence either
+                    way) until a run's report is posted again.
                   type: boolean
                 deliveryFailingReason:
-                  description: |-
-                    DeliveryFailingReason is the gateway's reason token on the newest
-                    failed post while DeliveryFailing holds.
+                  description:
+                    DeliveryFailingReason is the gateway's reason token on
+                    the newest failed post while DeliveryFailing holds.
                   pattern: ^[a-z][a-z0-9_]{0,63}$
                   type: string
                 lastCompletionTime:
@@ -453,9 +388,9 @@ spec:
                     gateway.
                   properties:
                     claimedAt:
-                      description: |-
-                        ClaimedAt is when the slot was claimed; the starting deadline is
-                        counted from it for a run-now.
+                      description:
+                        ClaimedAt is when the slot was claimed; the starting
+                        deadline is counted from it for a run-now.
                       format: date-time
                       type: string
                     idempotencyKey:
@@ -476,17 +411,17 @@ spec:
                     - slotTime
                   type: object
                 postFailed:
-                  description: |-
-                    PostFailed counts runs whose report the gateway couldn't post to chat,
-                    after its redeliveries or with no time left to try (Delivery
-                    post_failed).
+                  description:
+                    PostFailed counts runs whose report the gateway couldn't
+                    post to chat, after its redeliveries or with no time left to try
+                    (Delivery post_failed).
                   format: int64
                   type: integer
                 postUnknown:
-                  description: |-
-                    PostUnknown counts runs whose report post started or timed out with no
-                    outcome (Delivery post_unknown): it may be in the channel, and the
-                    gateway never posts it again.
+                  description:
+                    "PostUnknown counts runs whose report post started or
+                    timed out with no outcome (Delivery post_unknown): it may be in
+                    the channel, and the gateway never posts it again."
                   format: int64
                   type: integer
                 recentRuns:
@@ -499,13 +434,12 @@ spec:
                         format: date-time
                         type: string
                       delivery:
-                        description: |-
-                          Delivery is how its report was delivered, once that is final: posted,
-                          stored for want of a home channel, kept local, silent when clean, not
-                          delivered, post_failed when the gateway gave up posting it, or
-                          post_unknown when a post started or timed out with no outcome, so it
-                          may be in the channel and is never retried. Empty until the gateway
-                          reports a final value, and on a run it never does.
+                        description:
+                          "Delivery is how its report was delivered, once
+                          that is final: posted, stored for want of a home channel,
+                          kept local, silent when clean, not delivered, post_failed
+                          when the gateway gave up posting it, or post_unknown when
+                          a post started or timed out with..."
                         enum:
                           - no_delivery
                           - local
@@ -516,41 +450,24 @@ spec:
                           - post_unknown
                         type: string
                       deliveryReason:
-                        description: |-
-                          DeliveryReason is why the report was not posted, beside a Delivery of
-                          post_failed or post_unknown: one of the gateway's fixed tokens, and
-                          never the chat platform's error text, which stays in the gateway's log
-                          and its record of the report. channel_refused: the channel was refused,
-                          by the platform (the bot is not a member, or the channel is archived
-                          or not found) or by the gateway's own check before posting (a channel
-                          shared outside the workspace, a direct message, a malformed id).
-                          credential_refused: the platform refused the gateway's credential;
-                          check the bot token or app credential (invalid, revoked, expired or
-                          lacking the scope to post). rate_limited: the platform rate-limited the post.
-                          platform_unavailable: the platform could not be reached, timed out or
-                          answered with a server error. route_unavailable: the gateway's notify
-                          route did not take the post. no_answer: the post was started and no
-                          answer came back in time. outcome_lost: a post started and its outcome
-                          was never recorded. no_time: the gateway had no time left to post and
-                          could not try again later. record_unavailable: the gateway could not read or
-                          write the report's record. other: none of these. Empty on any other
-                          Delivery, and when the gateway sends none.
+                        description:
+                          "DeliveryReason is why the report was not posted,
+                          beside a Delivery of post_failed or post_unknown: one of the
+                          gateway's fixed tokens, and never the chat platform's error
+                          text, which stays in the gateway's log and its record of
+                          the report."
                         pattern: ^[a-z][a-z0-9_]{0,63}$
                         type: string
                       outcome:
                         description: Outcome is how it ended.
                         type: string
                       reason:
-                        description: |-
-                          Reason is why the run's task ended, as the gateway names it: the
-                          bare token of the executor's terminal reason, for example
-                          deadline-exceeded, script-timeout or canceled-by-request, and never
-                          its detail; or no-stored-report, a completed run whose schedule stores
-                          its report that stored none; or no-cluster-in-scope, such a run on an
-                          install whose scope holds no cluster; or scope-listing-unavailable,
-                          such a run whose cluster listing was unavailable. Empty when the run
-                          succeeded, when the task gave no token the gateway knows, and on a Lost
-                          run.
+                        description:
+                          "Reason is why the run's task ended, as the gateway
+                          names it: the bare token of the executor's terminal reason,
+                          for example deadline-exceeded, script-timeout or canceled-by-request,
+                          and never its detail; or no-stored-report, a completed run
+                          whose..."
                         pattern: ^[A-Za-z0-9._-]{1,64}$
                         type: string
                       slotTime:
@@ -568,9 +485,9 @@ spec:
                   maxItems: 10
                   type: array
                 schedule:
-                  description: |-
-                    Schedule is the cron expression NextScheduleTime was computed from. A
-                    spec.schedule that differs moves the next slot to the new schedule's.
+                  description:
+                    Schedule is the cron expression NextScheduleTime was
+                    computed from.
                   type: string
                 skipCounts:
                   description: SkipCounts counts slots that did not run.
@@ -580,23 +497,25 @@ spec:
                       format: int64
                       type: integer
                     creatorUnauthorized:
-                      description: |-
-                        CreatorUnauthorized: the gateway refused a user schedule's run because
-                        its creator isn't accepted: the install no longer has an identity for
-                        them, or the target profile's allowlist excludes them.
+                      description:
+                        "CreatorUnauthorized: the gateway refused a user
+                        schedule's run because its creator isn't accepted: the install
+                        no longer has an identity for them, or the target profile's
+                        allowlist excludes them."
                       format: int64
                       type: integer
                     gatewayUnavailable:
-                      description: |-
-                        GatewayUnavailable: the gateway did not accept the run within the
-                        starting deadline.
+                      description:
+                        "GatewayUnavailable: the gateway did not accept the
+                        run within the starting deadline."
                       format: int64
                       type: integer
                     idleHeld:
-                      description: |-
-                        IdleHeld: nobody had written to the install for long enough that the
-                        idle hold kept a built-in, migrated or chat-made schedule's slot from
-                        running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
+                      description:
+                        "IdleHeld: nobody had written to the install for
+                        long enough that the idle hold kept a built-in, migrated or
+                        chat-made schedule's slot from running (the CRON_IDLE_THROTTLE_DAYS
+                        and CRON_IDLE_HIBERNATE_DAYS stages)."
                       format: int64
                       type: integer
                     missedWindow:
@@ -612,9 +531,10 @@ spec:
                       format: int64
                       type: integer
                     runClaimsOff:
-                      description: |-
-                        RunClaimsOff: the gateway refused a user schedule's run because it
-                        mints no run claims; user schedules need run claims on.
+                      description:
+                        "RunClaimsOff: the gateway refused a user schedule's
+                        run because it mints no run claims; user schedules need run
+                        claims on."
                       format: int64
                       type: integer
                     suspended:
@@ -629,16 +549,15 @@ spec:
                     - suspended
                   type: object
                 stoppedTaskID:
-                  description: |-
-                    StoppedTaskID is the run in flight a stop was sent for, until it
-                    settles: a run-now asked for meanwhile waits for it to end rather than
-                    adopting it.
+                  description:
+                    "StoppedTaskID is the run in flight a stop was sent for,
+                    until it settles: a run-now asked for meanwhile waits for it to
+                    end rather than adopting it."
                   type: string
                 timeZone:
-                  description: |-
-                    TimeZone is the spec.timeZone NextScheduleTime was computed in, empty
-                    for UTC and its aliases. A spec.timeZone that differs moves the next
-                    slot to the new zone's.
+                  description:
+                    TimeZone is the spec.timeZone NextScheduleTime was computed
+                    in, empty for UTC and its aliases.
                   type: string
               type: object
           type: object
