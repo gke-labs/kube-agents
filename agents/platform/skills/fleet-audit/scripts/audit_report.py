@@ -25636,7 +25636,15 @@ def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict,
     text = drafted(RECORD_MAX_BYTES)
     full = drafted(RECORD_ARTIFACT_MAX_BYTES)
     if _record_left_out(full):
-        _add_record_limitation(text, RECORD_OVER_ARTIFACT_CAP_TEXT.format(cap=RECORD_ARTIFACT_MAX_BYTES // 1024))
+        # The note counts against the text cap: a record packed to the cap
+        # is drafted again under it by what the note added, until it fits.
+        note = RECORD_OVER_ARTIFACT_CAP_TEXT.format(cap=RECORD_ARTIFACT_MAX_BYTES // 1024)
+        cap = RECORD_MAX_BYTES
+        _add_record_limitation(text, note)
+        while (over := _sealed_size(text) - RECORD_MAX_BYTES) > 0:
+            cap -= over
+            text = drafted(cap)
+            _add_record_limitation(text, note)
         full = text
     line = seal_record(text)
     file_line = line if full is text else seal_record(full, RECORD_ARTIFACT_MAX_BYTES)
