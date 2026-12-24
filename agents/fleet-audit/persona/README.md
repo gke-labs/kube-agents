@@ -39,7 +39,7 @@ Split mode withholds what it can't judge from the clusters it was handed, which 
 
 The set covers a project when all of these hold:
 
-- the set lists the project as complete, and its listing time (`at`) is at most five minutes ahead of the merge's clock;
+- the set lists the project as complete, and its listing time (`at`) is at most five minutes ahead of the time the project-reads child recorded for its reads;
 - every cluster it lists, and every cluster the parent delegated, returned a valid record that was collected;
 - the merge was given `--scope-exclude-clusters`, and none of its entries names the project. The set leaves an excluded cluster out and still calls the project complete, so its Services are unread.
 
