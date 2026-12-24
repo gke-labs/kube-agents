@@ -1863,6 +1863,17 @@ class ConfinementMetricTest(ProfileRouteHarness):
         self.assert_refused(status, body, "kubernetes.token-disclosure")
         self.assertEqual("refused-denylist", self.only_series()["outcome"])
 
+    def test_a_local_only_shape_the_denylist_does_not_match_counts_refused(self):
+        # policy_argv is set (the read-only policy judged the help-shaped
+        # argv) but the denylist has no rule for it: a confinement refusal,
+        # answered with the read-only gate's body, not refused-denylist.
+        status, body = self.post({"argv": ["kubectl", "delete", "pod", "x", "--help"]})
+        self.assertEqual(403, status, body)
+        self.assertNotEqual("kubernetes.token-disclosure", body.get("rule"))
+        self.assertEqual([], self.executor.calls)
+        labels = self.only_series()
+        self.assertEqual(("refused", "other"), (labels["outcome"], labels["flag"]))
+
     def test_another_caller_adds_no_series(self):
         self.principal = dataclasses.replace(self.principal, role=credential_proxy.CALLER_ROLE_CHAT)
         CredentialProxyHandler.authenticator = _StubAuthenticator(self.principal)
