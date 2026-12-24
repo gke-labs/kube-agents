@@ -338,6 +338,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The web console's gateway turn (#10581). The console transport records
+    # no trajectory and no token usage, so scoring's rung 3 reads every run as
+    # NOT_A_REAL_RUN ("the trajectory is empty", "tokens.total is null"), as
+    # the first nightlies showed. Off the nightly lists until the console
+    # transport gives the scorer its liveness evidence (#10581).
+    "console-card-synthesis": (
+        "#10581: the console transport records no trajectory or token usage, so rung 3 reads every run as not a real run"
+    ),
     # The project planner's weekly review (#8281). They fire the
     # project-review-canary built-in schedule, which a later pull request
     # renders together with the broker's schedule-table entry that lets it read
@@ -368,6 +376,22 @@ KNOWN_UNREGISTERED = {
     # The obtainability-audit canary's case (#5620), on the same terms.
     "obtainability-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
+    # The stall watch canary's case (#11016). It needs the helpers and
+    # helpers-cluster profiles, the schedule reconciler and the canary row
+    # (#5622 S6), which no lane installs yet; its red and green come from a
+    # held fleet-audit-lane twin. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt with S6.
+    "stall-watch-canary-would-raise-stores-only": (
+        "#11016: needs the helpers and helpers-cluster profiles, A2A_AGENT_SCHEDULES and the stall-watch-canary row (#5622 S6); joins the fleet-audit lane's cases file with S6"
+    ),
+    # The weekday recap canary's case (#11132). It needs profiles.helpers, the
+    # schedule reconciler and the recap's canary row, whose broker read goes
+    # through the findings listener (#10067); no lane installs both yet. The
+    # flip PR carries its red and greens; the entry goes when the case joins a
+    # lane's cases file.
+    "eod-recap-canary-names-the-held-back-workloads": (
+        "#11132: needs an eval lane with profiles.helpers (#11202) and an operator that renders the recap's canary row, which it leaves out until it detects the findings listener (#10067); joins the fleet-audit lane's cases file then"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -1058,6 +1082,19 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the stall watch's helper-run checks
+    # (#11016). No field: "the canary's run would raise once for the namespace,
+    # kept its ledger on its own stream and raised nothing", and "the live run
+    # raised one alert and a second run held it", are the whole assertions;
+    # `stream`, `namespace` and the state files say whose run.
+    "stall_watch_canary_run": (),
+    "stall_watch_episode_raised": (),
+    # This repository, agent-pod-reading: the weekday recap's run check
+    # (#11132). No field: "the recap's run read the ledger, listed each planted
+    # workload as held back and stored only on its own stream" is the whole
+    # assertion; `stream`, `namespace`, `workloads` and the state file say
+    # whose run and which rows.
+    "eod_recap_run": (),
     # This repository, agent-pod-reading: the project review's checks (#8281).
     # `candidates` (required, `sourced` or `none`) is the digest check's
     # assertion. The silence check has no field: "the second run wrote no

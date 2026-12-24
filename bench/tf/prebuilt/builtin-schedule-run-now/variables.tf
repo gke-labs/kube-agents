@@ -75,6 +75,12 @@ variable "schedule" {
   }
 }
 
+variable "absent_schedule_fails_the_case" {
+  type        = bool
+  description = "Record a schedule the install does not have as absent in the state file and fire nothing, so the case's checks fail on it, instead of failing the apply. For a case written before the row it grades ships."
+  default     = false
+}
+
 variable "idle_wait" {
   type        = number
   description = "Seconds to wait for a run of the schedule already in flight or claimed to settle before firing"

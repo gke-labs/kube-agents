@@ -63,6 +63,7 @@ class FakeKubectl:
         self.files: dict[str, str] = {}
         self.log: list[tuple] = []
         self.unreadable = False
+        self.absent = False
         self.snapshot = {"rows": {"f1": {"source": "audit", "check_slug": "c", "hash": "h"}}, "count": 1, "error": None}
 
     def schedule(self, name):
@@ -73,6 +74,12 @@ class FakeKubectl:
             step = self.script.pop(0)
             step(self.object)
         return json.loads(json.dumps(self.object))
+
+    def schedule_or_none(self, name):
+        assert name == NAME
+        if self.unreadable:
+            raise SystemExit("kubectl get failed: forbidden")
+        return None if self.absent else json.loads(json.dumps(self.object))
 
     def annotate(self, name, value, key=None):
         key = key or run_now.RUN_NOW_ANNOTATION
@@ -143,6 +150,66 @@ def test_idle_refuses_a_schedule_that_is_not_built_in():
         run_now.idle(fake, NAME, 60)
     with pytest.raises(SystemExit, match="not built-in"):
         run_now.fire(FakeKubectl(labels={}), NAME, STATE, NONCE)
+
+
+def test_present_records_a_schedule_the_install_does_not_have_and_touches_nothing_else():
+    fake = FakeKubectl()
+    fake.absent = True
+    assert run_now.present(fake, NAME, STATE) is False
+    assert json.loads(fake.files[STATE]) == {"schedule": NAME, run_now.ABSENT_KEY: True}
+    # No fire, no snapshot, no annotation: only the mark.
+    assert [entry[0] for entry in fake.log] == ["write_state"]
+
+
+def test_present_passes_a_built_in_schedule_and_writes_nothing():
+    fake = FakeKubectl()
+    assert run_now.present(fake, NAME, STATE) is True
+    assert fake.files == {} and fake.log == []
+
+
+def test_present_still_refuses_a_schedule_that_is_not_built_in():
+    with pytest.raises(SystemExit, match="not built-in"):
+        run_now.present(FakeKubectl(labels={run_now.ORIGIN_LABEL: "user"}), NAME, STATE)
+
+
+def test_present_does_not_read_a_failed_get_as_absent():
+    fake = FakeKubectl()
+    fake.unreadable = True
+    with pytest.raises(SystemExit, match="forbidden"):
+        run_now.present(fake, NAME, STATE)
+    assert fake.files == {}
+
+
+def test_the_absent_read_asks_kubectl_to_ignore_not_found(monkeypatch):
+    calls: list[list[str]] = []
+
+    def run(cmd, input=None, **kwargs):
+        calls.append(cmd)
+        return Done("")
+
+    monkeypatch.setattr(run_now.subprocess, "run", run)
+    assert run_now.Kubectl("ns", "d", "c").schedule_or_none(NAME) is None
+    assert calls[0] == ["kubectl", "-n", "ns", "get", run_now.RESOURCE, NAME, "--ignore-not-found", "-o", "json"]
+
+
+def test_present_exits_absent_from_the_command_line(monkeypatch):
+    monkeypatch.setattr(run_now, "present", lambda kubectl, name, state: False)
+    with pytest.raises(SystemExit) as raised:
+        run_now.main(["--namespace", "ns", "--deployment", "d", "--container", "c", "present", NAME, STATE])
+    assert raised.value.code == run_now.ABSENT_EXIT
+    monkeypatch.setattr(run_now, "present", lambda kubectl, name, state: True)
+    run_now.main(["--namespace", "ns", "--deployment", "d", "--container", "c", "present", NAME, STATE])
+
+
+def test_main_checks_presence_only_when_the_case_asks_and_fires_nothing_when_absent():
+    main = (STACK / "main.tf").read_text()
+    assert 'if [ "${var.absent_schedule_fails_the_case}" = "true" ]; then' in main
+    assert 'run_now present "${var.schedule}" "${local.state_file}" || present=$?' in main
+    assert f'if [ "$present" -eq {run_now.ABSENT_EXIT} ]; then\n          exit 0' in main
+    order = [main.index(step) for step in ('run_now reset "', 'run_now present "', 'run_now idle "', "fired=1")]
+    assert order == sorted(order)
+    block = _variables()["absent_schedule_fails_the_case"]
+    assert re.search(r"default\s*=\s*false", block)
 
 
 def test_idle_waits_for_the_run_in_flight_to_settle():

@@ -88,6 +88,12 @@ variable "card_ceiling_seconds" {
   default     = 900
 }
 
+variable "post_record" {
+  type        = bool
+  description = "Post the controller-stall record the stall watch would send and wait for its triage card (steps 3 to 5). False stops once the scan reports the stall, for a case whose own stall watch run finds it."
+  default     = true
+}
+
 variable "prow_build_id" {
   type        = string
   description = "Prow BUILD_ID of the run creating this infra"

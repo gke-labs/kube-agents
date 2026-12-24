@@ -1,2 +1,0 @@
-change: "the operator renders an onboarding-canary schedule, which doesn't run yet"
-meets: "Only installs that set `profiles.fleetAudit.enabled` (off by default) with the schedule reconciler on (`A2A_AGENT_SCHEDULES`). The operator renders a suspended, run-now-only built-in AgentSchedule `onboarding-canary` on the fleet-audit profile. Nothing runs it in this release: the first-boot run-now that will start it on a new session-route install ships off, and oobe is unchanged. On rollback the schedule is deleted."

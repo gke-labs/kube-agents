@@ -215,9 +215,12 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
-the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
+`CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`: an entry of any of these names fails
+the render. The last is the credential broker's table of streams for findings
+writes, which the operator renders on the broker from its built-in schedules;
+an entry of that name in `platformAgent.deployment.env` fails the render too.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1001,8 +1004,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `platformAgent.integration.repositories` the repositories on them (`forge`,
   `repository`, optional `namespace`, and `role`: `gitops` for the one the
   agent publishes to, `managed` for others it may change, `context` for
-  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud) or `bitbucket-datacenter`. If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
-  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket` and `bitbucket-datacenter`: a Secret holding the access
+  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services at `dev.azure.com`; the schema also accepts a self-hosted Server host, which cannot authenticate until PAT Basic auth is added). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
+  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops`: a Secret holding the access
   token under the key `token`, mounted into the credential broker only. A
   `gitlab` forge's `host` is gitlab.com by default or a self-managed instance,
   never a GitHub name, and one `gitlab` forge per host. A `github` forge's
@@ -1012,17 +1015,18 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   a second `github` forge at another host, or one host for two providers,
   fails the render. A self-managed
   instance whose certificate a private CA signed (`gitlab` at a self-managed
-  host, `github` at a GitHub Enterprise Server host, or `gitea` over `https`)
-  also sets `caBundleRef`
+  host, `github` at a GitHub Enterprise Server host, `https` `gitea`,
+  `bitbucket-datacenter`, or `azure-devops` at a custom host — though on-premises
+  Azure DevOps Server cannot authenticate until PAT Basic auth is added) also sets `caBundleRef`
   (`name`, and an optional `key` that defaults to `ca.crt`): a Secret that
   holds the CA, which the broker trusts for that host only. On a GitHub
   Enterprise Server forge, the token minter also gets the CA, and it trusts
   the CA for all of its outbound calls (see the token minter guide). A Secret, so
   changing the CA needs the same rights as changing the token. It is for a
-  forge at a self-managed host, GitLab, GitHub Enterprise Server, or `https`
-  Gitea, never gitlab.com or github.com. With a `gitlab`, `gitea` or Bitbucket forge
+  forge at a self-managed host, never gitlab.com, github.com, bitbucket.org, or
+  dev.azure.com. With a `gitlab`, `gitea`, Bitbucket or `azure-devops` forge
   declared beside GitHub, a bare `owner/name` still works for a GitHub
-  repository that the install registered by URL. Name a GitLab, Gitea or Bitbucket repository, or
+  repository that the install registered by URL. Name a GitLab, Gitea, Bitbucket or Azure DevOps repository, or
   a GitHub repository that the install did not register, by its URL. Apply `crds/` before upgrading
   to a release that adds a provider, since `helm upgrade` does not update CRDs. A GitHub forge's
   `host` is a spelling of github.com (`github.com`, `www.github.com`,
@@ -1037,9 +1041,15 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `bitbucket` forge per install. A `bitbucket-datacenter` forge needs `host`
   (the instance, served at the root path on port 443, so no `port` and no
   `scheme: http`), may set `caBundleRef`, and its `namespace` is a project key.
-  `identity` is for these two providers only: the account the token acts as,
+  `identity` is for `bitbucket`, `bitbucket-datacenter`, and `azure-devops` only: the account the token acts as,
   1 to 255 letters, digits and `. _ @ + { } -`; on `bitbucket` it is the
   account UUID, which a workspace, project or repository access token needs.
+  An `azure-devops` forge targets Azure DevOps Services (`dev.azure.com` by
+  default; the schema accepts a custom Azure DevOps Server hostname and optional
+  `caBundleRef`, but on-premises Server does not accept Microsoft Entra bearer
+  tokens and is not usable until PAT Basic auth is added), its `namespace` is
+  `<org>` or `<org>/<project>`, and repositories use `<org>/<project>/<repo>`
+  (pasted `/_git/` URLs are normalized).
   A repository must name a declared forge.
   `platformAgent.integration.github.org` / `.gitRepo` remain as a deprecated
   alias for one GitHub forge and its gitops repository — set the lists or the
@@ -1112,7 +1122,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. One the Hermes cron import made fires once admitted and its job yields from Hermes cron (nothing runs the import yet). Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -1143,7 +1153,9 @@ off a real install, and a listed member's posts through any app in the workspace
 ### Delegation rounds (`operator.delegation.roundsMax`)
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
-the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
+the A2A gateway refuses one past it under its `delegation.rounds` rule. A scheduled script run is
+the exception: it gets the rounds its scope sweep needs, up to the gateway's
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX` (16 by default), whatever this value. `1`, the default, is the
 only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
@@ -1467,8 +1479,8 @@ These knobs need context beyond the chart:
   corrupts on the gofer mount and does not execute model-authored shell
   commands, so keeping it separate lets an install sandbox the untrusted
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
-  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
-  databases to `DELETE` journal mode; the session KV store stays in WAL).
+  you also want to isolate `<agent>-gateway` (which pins most of its SQLite
+  databases to `DELETE` journal mode; the CRD reference lists which).
 - `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
   `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
   `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
@@ -1766,14 +1778,15 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch` or `listing-none-watch` whose
-path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch`,
+`listing-none-watch` or `eod-event-watcher-daily-report` whose path isn't the
+one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
 Any tag, digest, or both after the repository passes, so an upgrade or a
-rollback is admitted. The credential broker gives a run of that script reads no
+rollback is admitted. The credential broker gives a run of each such script reads no
 other task gets, so what runs under the name can't be changed. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
 entries and other profiles pass, and so does a `helpers` profile in another
@@ -1866,9 +1879,10 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch, upgrade-readiness watch or listing-none watch routes, and its
-operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers profile's `admissionPolicy`
-false, so it renders no `sa-role-watch-canary`.
+sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
+routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
+profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
+nor `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 
@@ -2175,13 +2189,26 @@ profile is installed says why on the PlatformAgent's `BuiltinSchedules`
 condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
 is false: the row isn't rendered, and the condition says `no-admission-policy`.
 Under an older chart, which sets no document, the operator renders no row, sets
-no condition, and logs that once. Its persona is the `persona-helpers`
+no condition, and logs that once.
+`eod-event-watcher-daily-report`, the weekday recap, which reads the event
+ledger through the broker, is at the path the worker image puts that script
+(the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
+built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
+keeps its recap and posts nothing. The operator renders it on the same terms
+as `sa-role-watch-canary`, and only where it sees the findings listener
+rendered, since the recap reads its events from it; this operator doesn't yet
+detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the
+Hermes job titles it with (`spec.harness.clusterName`, left out on kind) as
+`cluster_name`; a script run takes the script's default namespace exclusions
+(`kube-system`, `kube-public`, `kube-node-lease`), since
+`EOD_EXCLUDE_NAMESPACES` doesn't reach it. The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
-`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, memory-dream's
+`interval_hours`, and the weekday recap's `cluster_name`, the name it titles
+itself with and never a target), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
@@ -2238,6 +2265,13 @@ other tier. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 
+`AgentProfile/triage` has no key under `profiles`. It renders while
+`platformAgent.harness.tuning.triage.watcherSubmit` is `true`, the value that
+also gives the event watcher and the drift detector their own bus principal.
+It runs the cluster profile's persona and images from `profiles.cluster`, lists
+the `unattended` tier alone, and takes runs only from those two watchers'
+triggers.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -2262,7 +2296,7 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
@@ -2399,7 +2433,10 @@ helm uninstall kube-agents -n kubeagents-system
   first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
-  (CI enforces this via `make chart-check`). `make chart-check` also renders
+  (CI enforces this via `make chart-check`; admission-policy copies strip YAML
+  `#` comments via `hack/strip_yaml_comments.py` to stay within Helm's 1 MiB
+  release Secret budget, while full policy comments remain in
+  `k8s-operator/config/admission/`). `make chart-check` also renders
   `templates/operator-webhooks.yaml`, which is hand-maintained, and fails when
   its webhooks or Service `targetPort` differ from `k8s-operator/config/webhook`
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It
