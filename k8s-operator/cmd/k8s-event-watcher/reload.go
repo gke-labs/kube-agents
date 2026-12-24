@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,11 +41,20 @@ type clusterRun struct {
 	cancel   context.CancelFunc
 	// done is closed once the cluster's watcher goroutine has returned.
 	done chan struct{}
+	// fromScope records explicit provenance: true when this watch was started
+	// from scope ConfigMap discovery rather than --profiles-dir.
+	fromScope bool
+	// scopeBacked records whether this running watch has been backed by the
+	// scope ConfigMaps (either started from scope discovery or confirmed in
+	// ScopeSnapshot.Lists), so dual-source rescans stop deleted profile-only
+	// clusters while retaining scope-backed clusters across transient scope
+	// degradations.
+	scopeBacked bool
 }
 
 // clusterSet is every cluster this process is watching, with the shared
 // pieces each one is started from. main builds it once, starts the boot watch
-// set through it, and the reload loop (runProfileReload) adds and removes
+// set through it, and the reload loop (runWatchSetReload) adds and removes
 // clusters through the same two calls, so a cluster started on a rescan runs
 // exactly as one started at boot: its own dedup cache and dispatcher, its
 // snapshot and sweep loops, the shared filter, injector, metrics and gate.
@@ -60,21 +70,35 @@ type clusterSet struct {
 
 	mu      sync.Mutex
 	running map[string]*clusterRun // keyed by targetCluster.Profile
-	// directIdentity is the project/location the direct cluster
-	// (directProfile) stands for, when a profile has said: the one
-	// buildWatchSet absorbed at boot, or one absorbed on a rescan (see
-	// reconcileProfiles). Empty while no profile has named it.
+	// directIdentity is the project/location/cluster triple the direct cluster
+	// (directProfile) stands for: stamped at boot from the explicit
+	// --management-project / --cluster-location flags, or absorbed from a
+	// matching profile or scope entry at boot (buildWatchSet) or on rescan
+	// (reconcileWatchSet). Empty until stamped or absorbed.
 	directIdentity clusterprofiles.Identity
-	// directSource is the profile directIdentity was read from: the one
-	// buildWatchSet absorbed at boot, carried on the direct entry's Source,
-	// or the one a rescan absorbed. Set and cleared with directIdentity, so
+	// directSource is the profile or scope key directIdentity was absorbed
+	// from: carried on the direct entry's Source at boot, or set when a rescan
+	// absorbs a matching profile or scope entry. Empty while directIdentity is
+	// empty or came only from the explicit direct-identity flags (so
+	// watchedIdentities still lets the matching entry be described once to
+	// learn its Autopilot bit). Cleared with directIdentity on ambiguity, so
 	// reportClaimedDuplicates can name the owner of the direct cluster's
 	// identity without inferring it from the directory.
 	directSource string
+	// directSourceFromScope records whether directSource came from scope
+	// ConfigMap discovery rather than --profiles-dir, so
+	// reportClaimedDuplicates never infers provenance from the key prefix.
+	directSourceFromScope bool
+	// lastMalformedGlobs remembers the last set of malformed exclude.projects
+	// globs logged during rescan so repeated ticks do not spam the same line.
+	lastMalformedGlobs string
 	// wrapDispatcher, when set, wraps each started cluster's dispatcher before
 	// its watcher is built. nil in the binary; a test sets it to hold a
 	// delivery in flight while it stops the cluster.
 	wrapDispatcher func(eventDispatcher) eventDispatcher
+	// scopeReader supplies validated scope snapshots during rescan; nil when
+	// scope discovery is disabled.
+	scopeReader clusterprofiles.ScopeReader
 	// stopping counts stops in progress, which wait joins through stopped
 	// before it snapshots; closed is set by wait once ctx is done, after which
 	// stop leaves a run to the shutdown snapshot rather than racing it.
@@ -84,7 +108,15 @@ type clusterSet struct {
 }
 
 func newClusterSet(f *flags, filter *filter, inj *injector, m *metrics, gate *listGate) *clusterSet {
-	s := &clusterSet{f: f, filter: filter, inj: inj, m: m, gate: gate, running: map[string]*clusterRun{}}
+	s := &clusterSet{
+		f:           f,
+		filter:      filter,
+		inj:         inj,
+		m:           m,
+		gate:        gate,
+		running:     map[string]*clusterRun{},
+		scopeReader: f.resolvedScopeReader(),
+	}
 	s.stopped = sync.NewCond(&s.mu)
 	return s
 }
@@ -98,8 +130,26 @@ func newClusterSet(f *flags, filter *filter, inj *injector, m *metrics, gate *li
 // than fails (see watcher.Run).
 func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	// Suffixed with the profile, not the cluster name: two clusters can share
-	// a name across locations, and they must not share a snapshot.
-	cache, err := newDedupCache(s.f.dedupWindow, dedupPersistPath(s.f.dedupPersist, tc.Profile))
+	// a name across locations, and they must not share a snapshot. Pair
+	// synthetic scope-* and legacy cluster-* snapshot files bidirectionally so
+	// whichever source saw the cluster most recently preserves dedup history
+	// across restarts and Hermes retirement.
+	persistPath := dedupPersistPath(s.f.dedupPersist, tc.Profile)
+	peerPath := ""
+	if s.f.dedupPersist != "" && tc.ProjectID != "" && tc.Location != "" && tc.Name != "" {
+		id := clusterprofiles.Identity{
+			Project:  tc.ProjectID,
+			Location: tc.Location,
+			Cluster:  tc.Name,
+		}
+		switch {
+		case tc.FromScope:
+			peerPath = dedupPersistPath(s.f.dedupPersist, clusterprofiles.LegacyProfileName(id))
+		case (s.scopeReader != nil || s.f.scopeEnabled()) && tc.Profile != directProfile && tc.Profile != clusterprofiles.NoProfile:
+			peerPath = dedupPersistPath(s.f.dedupPersist, clusterprofiles.ScopeProfileName(id))
+		}
+	}
+	cache, err := newDedupCacheWithPeer(s.f.dedupWindow, persistPath, peerPath)
 	if err != nil {
 		return fmt.Errorf("dedup cache: %w", err)
 	}
@@ -107,7 +157,15 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	disp.cluster = tc
 	disp.owners = newOwnerResolver(tc.Client)
 	cctx, cancel := context.WithCancel(ctx)
-	run := &clusterRun{cluster: tc, cache: cache, excluded: disp.excluded, cancel: cancel, done: make(chan struct{})}
+	run := &clusterRun{
+		cluster:     tc,
+		cache:       cache,
+		excluded:    disp.excluded,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		fromScope:   tc.FromScope,
+		scopeBacked: tc.ScopeBacked || tc.FromScope,
+	}
 	// done closes once the watcher and both loops have returned, so a stop
 	// that waits on it deletes the cluster's gauge series after the last
 	// goroutine that could write one. Local to this start, so the group is
@@ -137,6 +195,7 @@ func (s *clusterSet) start(ctx context.Context, tc targetCluster) error {
 	if tc.Profile == directProfile && tc.ProjectID != "" {
 		s.directIdentity = clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}
 		s.directSource = tc.Source
+		s.directSourceFromScope = tc.SourceFromScope
 	}
 	s.mu.Unlock()
 
@@ -344,15 +403,15 @@ func (s *clusterSet) watchedIdentities() map[string]bool {
 		tc := run.cluster
 		ids[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = true
 	}
-	if s.directIdentity != (clusterprofiles.Identity{}) {
+	if s.directIdentity != (clusterprofiles.Identity{}) && (s.directSource != "" || !s.f.hasExplicitDirectIdentity()) {
 		ids[s.directIdentity.String()] = true
 	}
 	return ids
 }
 
-// runProfileReload reads the profiles directory again every interval until
-// ctx ends (see reconcileProfiles).
-func runProfileReload(ctx context.Context, s *clusterSet, dir string, interval time.Duration) {
+// runWatchSetReload reconciles the configured cluster sources (profiles
+// directory and/or scope ConfigMaps) every interval until ctx ends.
+func runWatchSetReload(ctx context.Context, s *clusterSet, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -360,7 +419,284 @@ func runProfileReload(ctx context.Context, s *clusterSet, dir string, interval t
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			s.reconcileProfiles(ctx, dir)
+			s.reconcileWatchSet(ctx)
+		}
+	}
+}
+
+// reconcileWatchSet brings the running set in step with all configured cluster
+// sources. When scope discovery is off it delegates straight to
+// reconcileProfiles so installs without scope ConfigMaps stay byte-identical.
+func (s *clusterSet) reconcileWatchSet(ctx context.Context) {
+	reader := s.scopeReader
+	if reader == nil {
+		reader = s.f.resolvedScopeReader()
+	}
+	if reader == nil {
+		if s.f.profilesDir != "" {
+			s.reconcileProfiles(ctx, s.f.profilesDir)
+		}
+		return
+	}
+
+	snap := reader.Read(ctx)
+	badGlobsKey := strings.Join(snap.MalformedExcludeGlobs, "\x00")
+	s.mu.Lock()
+	prevBadGlobs := s.lastMalformedGlobs
+	s.lastMalformedGlobs = badGlobsKey
+	s.mu.Unlock()
+	if badGlobsKey != "" && badGlobsKey != prevBadGlobs {
+		log.Printf("k8s-event-watcher: scope.json contains malformed exclude.projects glob(s) %q (%v); skipping invalid patterns when checking exclusions and failing closed on new non-management admissions", snap.MalformedExcludeGlobs, snap.MalformedExcludeGlobErr)
+	}
+	if !snap.Usable {
+		log.Printf("k8s-event-watcher: scope rescan degraded (%s); retaining non-excluded watched clusters", snap.DegradedReason)
+	}
+
+	// Inspect the profiles directory if configured. A missing directory when
+	// scope discovery is enabled is treated as an empty profile set (the
+	// post-Hermes state); a non-ENOENT read error is treated as unreadable so
+	// profile watches are retained.
+	profilesDirPresent := false
+	profilesDirOK := false
+	profileByName := map[string]clusterprofiles.Identity{}
+	profileByID := map[string]string{}
+	if s.f.profilesDir != "" {
+		if _, err := os.Stat(s.f.profilesDir); err == nil {
+			profilesDirPresent = true
+			ids, err := clusterprofiles.ReadIdentities(s.f.profilesDir, nil)
+			if err != nil {
+				log.Printf("k8s-event-watcher: profile rescan: %v; retaining profile-backed clusters", err)
+			} else {
+				profilesDirOK = true
+				for _, pi := range ids {
+					profileByName[pi.Profile] = pi.Identity
+					if isReservedProfileName(pi.Profile, true) {
+						continue
+					}
+					if _, dup := profileByID[pi.Identity.String()]; !dup {
+						profileByID[pi.Identity.String()] = pi.Profile
+					}
+				}
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
+			profilesDirOK = true
+		} else {
+			log.Printf("k8s-event-watcher: profile rescan: %v; retaining profile-backed clusters", err)
+		}
+	}
+
+	// Decide removals on the current running set (never touching directProfile).
+	type removal struct {
+		run    *clusterRun
+		reason string
+	}
+	s.mu.Lock()
+	var toRemove []removal
+	for profile, run := range s.running {
+		if profile == directProfile {
+			continue
+		}
+		id := clusterprofiles.Identity{Project: run.cluster.ProjectID, Location: run.cluster.Location, Cluster: run.cluster.Name}
+		// Refresh scope-backing state whenever a usable snapshot confirms or
+		// positively drops this cluster.
+		if snap.Usable {
+			if snap.Lists(id) {
+				run.scopeBacked = true
+			} else if drop, _ := snap.ShouldDrop(id); drop {
+				run.scopeBacked = false
+			}
+		}
+		// Rule 1: explicit exclusions in scope.json / excludedProjects always
+		// take effect immediately, even when the rest of the snapshot is
+		// refreshing or a stale profile directory still sits on disk.
+		if excluded, reason := snap.IsExcluded(id); excluded {
+			toRemove = append(toRemove, removal{run: run, reason: reason})
+			continue
+		}
+		if !run.fromScope {
+			// Rule 2: a profile-started cluster. Distinguish a profile
+			// directory that still exists on disk (even with a transiently
+			// unparseable config.yaml), a single deleted profile inside an
+			// existing --profiles-dir, and the whole --profiles-dir vanishing.
+			if s.f.profilesDir != "" && profilesDirPresent {
+				_, statErr := os.Stat(filepath.Join(s.f.profilesDir, profile))
+				switch {
+				case statErr == nil:
+					// Profile directory still exists. Keep unless the config
+					// parsed cleanly to a *different* identity (repointed), in
+					// which case stop this profile so the repointed identity
+					// can start under it (if the old identity is still in
+					// scope, the scope discovery pass below starts it under its
+					// synthetic scope- key).
+					if profilesDirOK {
+						if diskID, parsed := profileByName[profile]; parsed && diskID != id {
+							toRemove = append(toRemove, removal{run: run, reason: fmt.Sprintf("profile %s now names %s", profile, diskID)})
+						}
+					}
+					continue
+				case errors.Is(statErr, os.ErrNotExist):
+					// Profile was genuinely deleted while --profiles-dir still
+					// exists. Keep if scope currently lists it, or if scope
+					// previously backed it and has not confirmed departure;
+					// stop a profile-only cluster immediately so it cannot leak.
+					if snap.Lists(id) {
+						continue
+					}
+					if run.scopeBacked {
+						if drop, reason := snap.ShouldDrop(id); drop {
+							toRemove = append(toRemove, removal{run: run, reason: reason})
+						}
+						continue
+					}
+					toRemove = append(toRemove, removal{run: run, reason: fmt.Sprintf("profile %s is gone and cluster is not in scope", profile)})
+					continue
+				default:
+					// Transient stat error on the profile directory: retain.
+					continue
+				}
+			}
+			if s.f.profilesDir != "" && !profilesDirOK {
+				// Transient stat/read error on --profiles-dir itself: retain.
+				continue
+			}
+			// Whole --profiles-dir is absent (or unset): keep if scope lists
+			// it, else consult fail-safe ShouldDrop (retains across degraded
+			// or incomplete scope, stops on confirmed departure).
+			if snap.Lists(id) {
+				continue
+			}
+			if drop, reason := snap.ShouldDrop(id); drop {
+				toRemove = append(toRemove, removal{run: run, reason: reason})
+			}
+			continue
+		}
+
+		// Rule 3: a scope-started cluster. Keep if --profiles-dir suffered a
+		// transient read error (cannot tell whether a profile backs it) or if
+		// an active directory profile backs this identity; otherwise consult
+		// fail-safe ShouldDrop.
+		if s.f.profilesDir != "" {
+			if !profilesDirOK {
+				continue
+			}
+			if profilesDirPresent {
+				if _, exists := profileByID[id.String()]; exists {
+					continue
+				}
+			}
+		}
+		if drop, reason := snap.ShouldDrop(id); drop {
+			toRemove = append(toRemove, removal{run: run, reason: reason})
+		}
+	}
+	s.mu.Unlock()
+	for _, r := range toRemove {
+		log.Printf("k8s-event-watcher: stopping %s (%s): %s", r.run.cluster.Profile, r.run.cluster.identity(), r.reason)
+		s.stop(r.run.cluster.Profile)
+	}
+
+	// Start/absorb newly discovered clusters from --profiles-dir (if present
+	// and readable), enforcing scope.json admission rules (exclusions and
+	// fail-closed malformed globs). When scope.json itself cannot be read
+	// (!snap.ScopeReadable), do not start new profiles on rescan so an excluded
+	// cluster on disk cannot be admitted during a transient scope fault; boot
+	// still admits profiles when scope.json is unreadable so a boot-time fault
+	// does not leave the fleet unwatched. Track excluded profiles matching
+	// --cluster-name so bare-name direct matching applies the same ambiguity
+	// rule as boot.
+	excludedProfileNamed := false
+	refusedByGlob := make(map[string]bool)
+	filterProject := ""
+	if s.f.managementProject != "" && !isAllDigits(s.f.managementProject) {
+		filterProject = s.f.managementProject
+	}
+	if snap.ScopeReadable && s.f.profilesDir != "" && profilesDirPresent && profilesDirOK {
+		s.reportClaimedDuplicates(s.f.profilesDir)
+		watched := s.watchedIdentities()
+		discovered, err := discoverClusterProfilesWanting(ctx, s.f.profilesDir, s.m, true, func(id clusterprofiles.Identity) bool {
+			if watched[id.String()] {
+				return false
+			}
+			if ok, _ := snap.ProfileAdmissible(id); !ok {
+				if excluded, _ := snap.IsExcluded(id); excluded {
+					if id.Cluster == s.f.clusterName && (filterProject == "" || id.Project == "" || id.Project == filterProject) {
+						excludedProfileNamed = true
+					}
+				} else if snap.MalformedExcludeGlobErr != nil {
+					prof := profileByID[id.String()]
+					if prof == "" {
+						prof = clusterprofiles.ScopeProfileName(id)
+					}
+					s.m.clusterDiscoveryErrors.WithLabelValues(prof).Inc()
+					refusedByGlob[id.String()] = true
+				}
+				return false
+			}
+			return true
+		})
+		if err != nil {
+			log.Printf("k8s-event-watcher: profile rescan of %s failed, keeping the current watch set: %v", s.f.profilesDir, err)
+		} else {
+			for i := range discovered {
+				id := clusterprofiles.Identity{Project: discovered[i].ProjectID, Location: discovered[i].Location, Cluster: discovered[i].Name}
+				discovered[i].ScopeBacked = snap.Lists(id)
+			}
+			s.startDiscovered(ctx, discovered, &snap, excludedProfileNamed)
+		}
+	}
+
+	// Start/absorb newly discovered clusters from scope ConfigMaps (if usable),
+	// skipping any identity already watched (including one just started from a
+	// profile above).
+	if snap.Usable {
+		watched := s.watchedIdentities()
+		for _, pi := range snap.MalformedGlobRefused {
+			if !watched[pi.Identity.String()] && !refusedByGlob[pi.Identity.String()] {
+				s.m.clusterDiscoveryErrors.WithLabelValues(pi.Profile).Inc()
+			}
+		}
+		if len(snap.Clusters) > 0 {
+			discovered, err := discoverScopeClustersWanting(ctx, snap.Clusters, s.m, func(id clusterprofiles.Identity) bool {
+				return !watched[id.String()]
+			})
+			if err != nil {
+				log.Printf("k8s-event-watcher: scope rescan failed, keeping the current watch set: %v", err)
+			} else {
+				for i := range discovered {
+					discovered[i].ScopeBacked = true
+				}
+				s.startDiscovered(ctx, discovered, &snap, excludedProfileNamed)
+			}
+		}
+	}
+}
+
+func (s *clusterSet) startDiscovered(ctx context.Context, discovered []targetCluster, snap *clusterprofiles.ScopeSnapshot, excludedProfileNamed bool) {
+	for _, tc := range discovered {
+		if ctx.Err() != nil {
+			return
+		}
+		switch s.absorbIntoDirect(tc, snap, excludedProfileNamed) {
+		case absorbedNow:
+			s.restartDirect(ctx, tc)
+			continue
+		case absorbedBefore:
+			continue
+		case ambiguous:
+			s.stop(directProfile)
+		}
+		s.mu.Lock()
+		_, replacing := s.running[tc.Profile]
+		s.mu.Unlock()
+		if replacing {
+			log.Printf("k8s-event-watcher: profile %s now names %s; restarting its watcher", tc.Profile, tc.identity())
+			s.stop(tc.Profile)
+		} else {
+			log.Printf("k8s-event-watcher: profile %s found on rescan; starting a watcher for %s", tc.Profile, tc.identity())
+		}
+		if err := s.start(ctx, tc); err != nil {
+			log.Printf("k8s-event-watcher: [%s] %v, this cluster will NOT be watched", tc.Name, err)
+			s.m.clusterUp.WithLabelValues(tc.Name, tc.ProjectID, tc.Location).Set(0)
 		}
 	}
 }
@@ -412,40 +748,14 @@ func (s *clusterSet) reconcileProfiles(ctx context.Context, dir string) {
 
 	s.reportClaimedDuplicates(dir)
 	watched := s.watchedIdentities()
-	discovered, err := discoverClusterProfilesWanting(ctx, dir, s.m, func(id clusterprofiles.Identity) bool {
+	discovered, err := discoverClusterProfilesWanting(ctx, dir, s.m, false, func(id clusterprofiles.Identity) bool {
 		return !watched[id.String()]
 	})
 	if err != nil {
 		log.Printf("k8s-event-watcher: profile rescan of %s failed, keeping the current watch set: %v", dir, err)
 		return
 	}
-	for _, tc := range discovered {
-		if ctx.Err() != nil {
-			return
-		}
-		switch s.absorbIntoDirect(tc) {
-		case absorbedNow:
-			s.restartDirect(ctx, tc)
-			continue
-		case absorbedBefore:
-			continue
-		case ambiguous:
-			s.stop(directProfile)
-		}
-		s.mu.Lock()
-		_, replacing := s.running[tc.Profile]
-		s.mu.Unlock()
-		if replacing {
-			log.Printf("k8s-event-watcher: profile %s now names %s; restarting its watcher", tc.Profile, tc.identity())
-			s.stop(tc.Profile)
-		} else {
-			log.Printf("k8s-event-watcher: profile %s found on rescan; starting a watcher for %s", tc.Profile, tc.identity())
-		}
-		if err := s.start(ctx, tc); err != nil {
-			log.Printf("k8s-event-watcher: [%s] %v, this cluster will NOT be watched", tc.Name, err)
-			s.m.clusterUp.WithLabelValues(tc.Name, tc.ProjectID, tc.Location).Set(0)
-		}
-	}
+	s.startDiscovered(ctx, discovered, nil, false)
 }
 
 // absorption is what absorbIntoDirect decided about a discovered profile.
@@ -471,30 +781,64 @@ const (
 	ambiguous
 )
 
-// absorbIntoDirect decides what a discovered profile named like the direct
-// cluster is. The match is the one buildWatchSet makes at boot, on
-// --cluster-name against the profile's cluster name, and it is a guess: the
-// in-cluster client reads no cluster_identity, so a bare name is all there is
-// to compare, and a fleet may run two clusters of that name in different
-// projects or locations. Boot resolves the guess by count: one same-named
-// profile is absorbed, two or more and the direct entry is dropped and every
-// one of them watched through its profile. The rescan sees the profiles one
-// at a time, so the same rule plays out in two steps: the first is absorbed
-// (absorbedNow), and a second with a different project or location makes
-// the earlier absorption a guess between two clusters (ambiguous): the one
-// absorbed earlier is no longer excluded by identity, so the next read
-// discovers it and starts it too, which leaves both watched through their
-// profiles and the direct entry gone, as at boot.
-func (s *clusterSet) absorbIntoDirect(tc targetCluster) absorption {
+// absorbIntoDirect decides what a discovered entry named like the direct
+// cluster is.
+//
+// When explicit direct identity is set (--management-project and
+// --cluster-location), only the exact triple f.directTriple() is absorbed:
+// every other same-named cluster returns notAbsorbed, and the matching triple
+// records directSource / directSourceFromScope (returning absorbedNow only if
+// its Autopilot bit differs from the running direct entry so restartDirect
+// picks it up, else absorbedBefore).
+//
+// Otherwise matching falls back to the bare --cluster-name (narrowed to
+// --management-project whenever a non-numeric project ID is known, so a peer
+// in another project is never absorbed). If an excluded cluster shares that
+// bare name in the matching project (excludedProfileNamed or
+// snap.HasExcludedClusterNamed), or if a second candidate arrives with a
+// different project or location after an earlier absorption, the bare-name
+// match is ambiguous: directIdentity/directSource are cleared and the caller
+// drops the direct entry so every non-excluded candidate is watched through
+// its own discovered client.
+func (s *clusterSet) absorbIntoDirect(tc targetCluster, snap *clusterprofiles.ScopeSnapshot, excludedProfileNamed bool) absorption {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, direct := s.running[directProfile]; !direct || tc.Name != s.f.clusterName {
+	run, direct := s.running[directProfile]
+	if !direct || tc.Name != s.f.clusterName {
 		return notAbsorbed
 	}
 	id := clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}
+	// When a non-numeric management project ID is known, never absorb a cluster
+	// from another project into direct (even without --cluster-location).
+	if s.f.managementProject != "" && !isAllDigits(s.f.managementProject) && tc.ProjectID != s.f.managementProject {
+		return notAbsorbed
+	}
+	if s.f.hasExplicitDirectIdentity() {
+		if id != s.f.directTriple() {
+			return notAbsorbed
+		}
+		if s.directSource == "" {
+			s.directIdentity, s.directSource, s.directSourceFromScope = id, tc.Profile, tc.FromScope
+			log.Printf("k8s-event-watcher: %s names %s, which the direct client already watches as %s; starting no second watcher for it",
+				tc.Profile, id, s.f.clusterName)
+			if tc.Autopilot != run.cluster.Autopilot {
+				return absorbedNow
+			}
+			run.cluster.Source = tc.Profile
+			run.cluster.SourceFromScope = tc.FromScope
+			return absorbedBefore
+		}
+		return absorbedBefore
+	}
+	if excludedProfileNamed || (snap != nil && snap.HasExcludedClusterNamed(tc.Name)) {
+		log.Printf("k8s-event-watcher: %q matches both %s and an excluded cluster and the in-cluster client cannot say which one it is; watching %s through %s and dropping the direct entry",
+			s.f.clusterName, id, id, tc.Profile)
+		s.directIdentity, s.directSource, s.directSourceFromScope = clusterprofiles.Identity{}, "", false
+		return ambiguous
+	}
 	switch {
 	case s.directIdentity == (clusterprofiles.Identity{}):
-		s.directIdentity, s.directSource = id, tc.Profile
+		s.directIdentity, s.directSource, s.directSourceFromScope = id, tc.Profile, tc.FromScope
 		log.Printf("k8s-event-watcher: profile %s names %s, which the direct client already watches as %s; starting no second watcher for it",
 			tc.Profile, id, s.f.clusterName)
 		return absorbedNow
@@ -503,7 +847,7 @@ func (s *clusterSet) absorbIntoDirect(tc targetCluster) absorption {
 	default:
 		log.Printf("k8s-event-watcher: profiles name both %s and %s %q, and the in-cluster client cannot say which one it is; watching both through their profiles and dropping the direct entry",
 			s.directIdentity, id, s.f.clusterName)
-		s.directIdentity, s.directSource = clusterprofiles.Identity{}, ""
+		s.directIdentity, s.directSource, s.directSourceFromScope = clusterprofiles.Identity{}, "", false
 		return ambiguous
 	}
 }
@@ -533,6 +877,7 @@ func (s *clusterSet) restartDirect(ctx context.Context, absorbed targetCluster) 
 	direct := run.cluster
 	direct.ProjectID, direct.Location, direct.Autopilot = absorbed.ProjectID, absorbed.Location, absorbed.Autopilot
 	direct.Source = absorbed.Profile
+	direct.SourceFromScope = absorbed.FromScope
 	log.Printf("k8s-event-watcher: restarting the direct watcher as %s, so its payloads and series carry the project and location profile %s names", direct.identity(), absorbed.Profile)
 	s.stop(directProfile)
 	if ctx.Err() != nil {
@@ -561,29 +906,31 @@ func (s *clusterSet) restartDirect(ctx context.Context, absorbed targetCluster) 
 // cluster's is owned by directSource, the profile boot or a rescan absorbed,
 // which is not always the first in directory order: a lexically earlier copy
 // whose describe was refused on the boot read is skipped there, and the later
-// one is absorbed. A directory named directProfile is left out:
-// discoverClusterProfilesWanting refuses it with a skip of its own.
+// one is absorbed. Reserved directory names (directProfile, or scope-* when
+// scope discovery is enabled) are left out: discoverClusterProfilesWanting
+// refuses them via ValidateProfile with a skip of its own.
 func (s *clusterSet) reportClaimedDuplicates(dir string) {
 	ids, err := clusterprofiles.ReadIdentities(dir, nil)
 	if err != nil {
 		return
 	}
+	reserveScopePrefix := s.scopeReader != nil || s.f.scopeEnabled()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	owners := make(map[string]string, len(s.running))
 	for profile, run := range s.running {
-		if profile == directProfile {
+		if profile == directProfile || run.fromScope {
 			continue
 		}
 		tc := run.cluster
 		owners[clusterprofiles.Identity{Project: tc.ProjectID, Location: tc.Location, Cluster: tc.Name}.String()] = profile
 	}
 	for _, pi := range ids {
-		if pi.Profile == directProfile {
+		if isReservedProfileName(pi.Profile, reserveScopePrefix) {
 			continue
 		}
 		if s.directIdentity != (clusterprofiles.Identity{}) && pi.Identity == s.directIdentity {
-			if pi.Profile != s.directSource {
+			if s.directSource != "" && !s.directSourceFromScope && pi.Profile != s.directSource {
 				s.reportSkip(pi.Profile, fmt.Errorf("cluster %s is already claimed by profile %s, which the direct client watches as %s", pi.Identity, s.directSource, s.f.clusterName))
 			}
 			continue

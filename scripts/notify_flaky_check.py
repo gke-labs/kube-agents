@@ -254,6 +254,16 @@ COMMENT_CLOSE_BANG_NEUTRAL = "--! >"
 # matrix is one issue, the way two legs failing the same test already are.
 MATRIX_SUFFIX = re.compile(r"\s*\(.*\)$")
 
+# Non-matrix upstream jobs that feed an `if: always()` join job in a watched
+# workflow, keyed by the join job's name. Matrix legs sharing the join's base
+# name are matched automatically through `MATRIX_SUFFIX`; upstream jobs with
+# their own names are listed here so their failures suppress the join's gate
+# step rather than opening a second issue. `WatchListTest` in
+# `test_notify_flaky_check.py` verifies this table against `WATCHED_WORKFLOWS`.
+JOIN_INPUTS = {
+    "Run Python Unit Tests": frozenset({"Run Bench Harness Tests"}),
+}
+
 # The attempt number a re-run produces; anything below it has no earlier
 # attempt to compare against.
 FIRST_RERUN_ATTEMPT = 2
@@ -340,10 +350,14 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Bench Harness Tests on the self-hosted pool",
     "Bus nats-server Version Tests",
+    "Bus nats-server Version Tests on the self-hosted pool",
     "Chart Release Size Encoder Tests",
     "CodeQL",
+    "CodeQL on the self-hosted pool",
     "Conformance",
+    "Core-agent Harness Isolation Canary",
     "Docker Build",
     "Docs Build",
     "Documentation Checks",
@@ -353,6 +367,8 @@ WATCHED_WORKFLOWS = (
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
     "License Check",
+    "LiteLLM TLS Check",
+    "Mock Fleet Nightly",
     "Mock Fleet Tests",
     "Operator Tests",
     "Prettier Check",
@@ -584,19 +600,21 @@ def keys(failed_jobs):
     too. A job whose log names none files under its job and step, in the same
     attempt as the others: a leg that died downloading is not the same flake as
     the leg that failed a test. One exception: a job with no matrix suffix that
-    names no test drops out when a matrix leg of the same name failed. That is
-    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/n)`
-    shards, failing because a shard did; its log names no test, and filing it
-    would open an issue per failed join step on every shard failure. A failure
-    of the join's own, such as a coverage download, beside a failed shard drops
-    out with it: the tracker cannot tell it from the join steps that fail
-    because a shard did. A join that fails alone still files under its steps,
-    and so does a matrix leg that names no test beside one that does. When one
-    attempt names more containers than MAX_CONTAINERS_PER_ATTEMPT the failure
-    is the jobs', not the tests', and every job files under its name with the
-    ids it named -- except the join, which drops out beside its failed legs on
-    this side of the cap as on the other: sixty classes red in a shard fail the
-    join for the same reason one class does.
+    names no test drops out when a matrix leg of the same name failed, or when
+    an upstream job listed for it in `JOIN_INPUTS` failed. That is a join over
+    its inputs, such as `Run Python Unit Tests` over its `(shard k/n)` shards
+    and `Run Bench Harness Tests`, failing because an input did; its log names
+    no test, and filing it would open an issue per failed join step on every
+    upstream failure. A failure of the join's own, such as a coverage download,
+    beside a failed input drops out with it: the tracker cannot tell it from
+    the join steps that fail because an input did. A join that fails alone
+    still files under its steps, and so does a matrix leg that names no test
+    beside one that does. When one attempt names more containers than
+    MAX_CONTAINERS_PER_ATTEMPT the failure is the jobs', not the tests', and
+    every job files under its name with the ids it named -- except the join,
+    which drops out beside its failed inputs on this side of the cap as on the
+    other: sixty classes red in a shard or upstream job fail the join for the
+    same reason one class does.
     """
 
     with_ids = [job for job in failed_jobs if job["test_ids"]]
@@ -605,10 +623,17 @@ def keys(failed_jobs):
     containers = sorted({container(test_id) for test_id in ids})
     found = {}
     failed_legs = {MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])}
+    failed_names = {MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs}
     # Before the cap is read, not under one side of it: past the cap every
     # job files by name, and the join would be one of them.
     joins = [
-        job for job in without if not MATRIX_SUFFIX.search(job["name"]) and job["name"] in failed_legs
+        job
+        for job in without
+        if not MATRIX_SUFFIX.search(job["name"])
+        and (
+            job["name"] in failed_legs
+            or bool(JOIN_INPUTS.get(job["name"], frozenset()) & (failed_names - {job["name"]}))
+        )
     ]
     if len(containers) > MAX_CONTAINERS_PER_ATTEMPT:
         without = failed_jobs
@@ -1467,17 +1492,51 @@ class GitHubAPI(BaseGitHubAPI):
 # --------------------------------------------------------------------------- #
 
 
+def _timed_out_join_inputs(listed, failing):
+    """Upstream jobs of a failing join that concluded outside `JOB_FALLBACK_EXCLUDED`
+    (such as `cancelled` on `timeout-minutes`).
+
+    When an upstream job times out, GitHub reports it as `cancelled` while an
+    `if: always()` join over it concludes `failure`. That leaves `failing`
+    non-empty, so the attempt-wide fallback does not run and the timed-out
+    upstream job would otherwise disappear behind the join's gate step.
+    Matrix legs are recovered only when no leg of that matrix is already in
+    `failing`, so a sibling cancelled by `fail-fast` is not pulled in.
+    """
+    failing_ids = {job["id"] for job in failing}
+    failing_legs = {MATRIX_SUFFIX.sub("", job["name"]) for job in failing if MATRIX_SUFFIX.search(job["name"])}
+    join_names = {job["name"] for job in failing if not MATRIX_SUFFIX.search(job["name"])}
+    upstream_names = set()
+    for join_name in join_names:
+        upstream_names.update(JOIN_INPUTS.get(join_name, frozenset()))
+    extra = []
+    for job in listed:
+        if job["id"] in failing_ids or job.get("conclusion") in JOB_FALLBACK_EXCLUDED:
+            continue
+        base_name = MATRIX_SUFFIX.sub("", job["name"])
+        is_matrix_leg = bool(MATRIX_SUFFIX.search(job["name"]))
+        is_cancelled_leg = is_matrix_leg and base_name in join_names and base_name not in failing_legs
+        is_cancelled_input = base_name in upstream_names and (not is_matrix_leg or base_name not in failing_legs)
+        if is_cancelled_leg or is_cancelled_input:
+            extra.append(job)
+    return extra
+
+
 def failed_jobs_with_ids(api, run_id, attempt_number):
     """The failing jobs of one attempt, each with the test ids its log names.
 
     The attempt is known to have failed, so when no job says so in as many
     words -- a job stopped by its timeout reads `cancelled` -- whichever jobs
-    did not pass or skip are the failing ones.
+    did not pass or skip are the failing ones. When a join job concludes
+    `failure` because an upstream job timed out (`cancelled`), that upstream
+    job is recovered too so it files and suppresses the join.
     """
     listed = api.attempt_jobs(run_id, attempt_number)
     failing = [job for job in listed if job.get("conclusion") in FAILING_CONCLUSIONS]
     if not failing:
         failing = [job for job in listed if job.get("conclusion") not in JOB_FALLBACK_EXCLUDED]
+    else:
+        failing.extend(_timed_out_join_inputs(listed, failing))
     jobs = []
     for job in failing:
         jobs.append(

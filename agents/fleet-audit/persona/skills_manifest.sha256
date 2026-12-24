@@ -1,5 +1,6 @@
-06be9f34f9dc4dad82f60d37c66103f4ef85ce154b9d203b30d196bb561b18b0  ./README.md
-9087aea9a8286a45ccf488c4dd46096cad3ff3e6a23058827cd103b039a92c59  ./instructions.md
+bc57c38a02d66ecd6a8b6ed86c4c8047523fb102ddf9bb883b0de67f9333c41b  ./README.md
+6c92a662f7b4167b9bd091930597696edcc61cf4c55ef62142dcc1ed2e6d83c3  ./instructions.md
 0efa7226c2676d0c3d53342e036cbf6723fb82556a6979d957e55909743c7153  ./persona.yaml
-810024cce109f5156a3ebfff5645d80d3a0fe7413bb410be00dfa7c170dd1b4a  ./skills/fleet-audit/SKILL.md
-6c1477dba036d2876aa603019c0b5ef7dfbca25ebcc0042df168923a3267788a  ./skills/fleet-audit/references/findings-document.md
+983aa2edc5a0814b7f92ac05e4694ed62d02d4790a6ea861d40b796530e82180  ./skills/fleet-audit/SKILL.md
+e4b46a9913c02f685fffda62c1f07f870238d0777ab184ec258b24a927ffcec2  ./skills/fleet-audit/references/findings-document.md
+00c04f6766907e7ee263970817df185cbd014528be8d950e36151c273f8f49ba  ./skills/fleet-audit/references/onboarding-audit.md

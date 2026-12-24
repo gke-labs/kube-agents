@@ -1,0 +1,22 @@
+{
+  "bank_id": "kube-agents-memory",
+  "tags_match": "any_strict",
+  "strategies": {
+    "personal": "personal",
+    "shared": "shared",
+    "checkpoint": "checkpoint"
+  },
+  "extraction_mode": "chunks",
+  "bank_mission": "The working memory of a Kubernetes platform team's assistant. It holds two kinds of knowledge, separated by tag. Shared knowledge is true for everybody: standard operating procedures, platform conventions and defaults, on-call and timezone facts, cluster and environment inventory, and the history of releases and infrastructure changes. Personal knowledge is about one individual: where they work and in which timezone, which clusters, projects and environments are theirs, how they prefer work to be done, and what they are responsible for. When answering, cite the specific procedure, version or dated change that supports the answer, and say plainly when the record does not cover the question rather than generalising from adjacent facts.",
+  "retain_strategies": {
+    "personal": {
+      "retain_mission": "Extract only durable facts about this person. Keep their location, timezone, role and responsibilities; the clusters, projects and environments they call their own; and the working preferences they state. Phrase each fact to stand alone and name the person rather than saying 'the user'. Drop the state of individual tasks and tickets, decisions scoped to one piece of work, and anything the assistant itself did — that is a record of a conversation, not a fact about a person, and it stops being true once the work closes. Drop anything that holds for the whole team; that is shared knowledge, not personal."
+    },
+    "shared": {
+      "retain_mission": "Extract durable, self-contained operational facts. Each fact must stand alone without the surrounding document: name the cluster, environment, component, version or date it is about rather than saying 'this' or 'the above'. Keep procedures, thresholds, ownership, defaults, and dated changes. Preserve exact identifiers, versions and dates verbatim. Drop narrative framing, TODOs, unresolved proposals, and anything true only while a document was being written."
+    },
+    "checkpoint": {
+      "retain_extraction_mode": "chunks"
+    }
+  }
+}

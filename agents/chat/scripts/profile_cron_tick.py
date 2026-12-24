@@ -159,15 +159,17 @@ YIELD_MARK_FIELD = "disabled_by"
 YIELD_MARK_VALUE = "kube-agents-hermes-cron"
 
 
-def _yield_mark_lift_pending(job: dict) -> bool:
-    """A record our mark turned off whose mark the next tick would lift."""
+def _yield_mark_lift_pending(job: dict, store: Path) -> bool:
+    """A record our mark turned off whose mark the next tick would lift: the
+    operator's list no longer marks it for ``store``'s profile, the one whose
+    tick scans it (profile_scaffold.yield_profile_for_store)."""
     if job.get(YIELD_MARK_FIELD) != YIELD_MARK_VALUE:
         return False
     try:
-        from profile_scaffold import yield_mark_lift_pending
+        from profile_scaffold import yield_mark_lift_pending, yield_profile_for_store
     except Exception:  # noqa: BLE001 - no scaffold beside this script: nothing to lift
         return False
-    return yield_mark_lift_pending(str(job.get("id", "")))
+    return yield_mark_lift_pending(str(job.get("id", "")), yield_profile_for_store(store))
 
 
 def due_job_ids(store: Path, now: datetime) -> list[str]:
@@ -206,7 +208,7 @@ def due_job_ids(store: Path, now: datetime) -> list[str]:
             continue
         job_id = str(job.get("id") or job.get("name") or "?")
         if not job.get("enabled", True):
-            if _yield_mark_lift_pending(job):
+            if _yield_mark_lift_pending(job, store):
                 due.append(job_id)
             continue
         next_run = job.get("next_run_at")

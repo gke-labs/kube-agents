@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import http.client
 import json
@@ -213,6 +214,7 @@ _VCS_ANSWER_TOO_DEEP_TEXT = "the broker's answer is JSON nested too deep to read
 # as for a body that is no refusal document.
 _REFUSAL_PART_TOO_DEEP_TEXT = "left out: nested too deep to read"
 _REFUSAL_ERROR_FIELD = "error"
+_REFUSAL_MESSAGE_FIELD = "message"
 _REFUSAL_STATUS_TEXT = "HTTP {status}"
 CLASS_INTERACTIVE = "interactive"
 CLASS_BACKGROUND = "background"
@@ -568,7 +570,17 @@ class BrokerConnection(http.client.HTTPConnection):
     what hangs is a SYN that is dropped rather than rejected, which is exactly
     what a default-deny egress policy does. So: a timeout while connecting, and
     none once connected.
+
+    ``read_timeout`` is the exception a caller opts into (``open_broker_request``):
+    a helper read whose answer is small and whose script runs under a deadline
+    of its own, where a broker that accepts and then never answers must fail
+    the read rather than hold the run until that deadline kills it silently.
+    It bounds each socket operation after the connect, not the exchange.
     """
+
+    def __init__(self, *args, read_timeout: float | None = None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._read_timeout = read_timeout
 
     def connect(self) -> None:
         self.timeout = BROKER_CONNECT_TIMEOUT_SECONDS
@@ -580,7 +592,7 @@ class BrokerConnection(http.client.HTTPConnection):
             # sees no change. UnicodeError is the resolver's IDNA step refusing
             # the host (an empty or over-long label), before any lookup.
             raise BrokerUnreachable(str(exc)) from exc
-        self.sock.settimeout(None)
+        self.sock.settimeout(self._read_timeout)
 
 
 class BrokerUnreachable(OSError):
@@ -659,8 +671,14 @@ def _exec_url_fault(url: str) -> str | None:
 
 
 class _BrokerHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, read_timeout: float | None = None) -> None:
+        super().__init__()
+        self._read_timeout = read_timeout
+
     def http_open(self, req):
-        return self.do_open(BrokerConnection, req)
+        if self._read_timeout is None:
+            return self.do_open(BrokerConnection, req)
+        return self.do_open(functools.partial(BrokerConnection, read_timeout=self._read_timeout), req)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -688,9 +706,25 @@ _BROKER_OPENER = urllib.request.build_opener(
 )
 
 
-def open_broker_request(request: urllib.request.Request):
-    """Send `request` to the broker with a bounded connect."""
-    return _BROKER_OPENER.open(request)
+def open_broker_request(request: urllib.request.Request, *, read_timeout: float | None = None):
+    """Send `request` to the broker with a bounded connect.
+
+    Without `read_timeout` nothing bounds the exchange once connected
+    (`BrokerConnection`), which is what the exec shim needs. With it, each
+    read after the connect waits at most that many seconds, and a broker that
+    stops answering raises `TimeoutError` (`socket.timeout`), whether it stops
+    before the status line or in the body; urllib wraps only a timeout while
+    sending the request, as `URLError` with the `TimeoutError` as its reason.
+    Not positive or not finite is refused before any connect.
+    """
+    if read_timeout is None:
+        return _BROKER_OPENER.open(request)
+    if isinstance(read_timeout, bool) or not isinstance(read_timeout, (int, float)) or not math.isfinite(read_timeout) or read_timeout <= 0:
+        raise ValueError(f"read_timeout must be a positive number of seconds, not {read_timeout!r}")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _BrokerHTTPHandler(float(read_timeout)), _NoRedirect()
+    )
+    return opener.open(request)
 
 
 class TokenUnavailable(Exception):
@@ -770,11 +804,15 @@ def task_mode() -> bool:
     return bool(os.environ.get(TASK_TOKEN_FILE_ENV, "").strip())
 
 
-# The broker routes a report credential (one naming no target cluster:
-# task_credential.REPORT_TIER) is admitted on, and refused on every other,
-# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES), except the
-# version-control read verbs (report_vcs_read_permits) and the sa-role-watch
-# reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES). A claims-only
+# The broker routes a report credential (one naming no target cluster, with a
+# trigger: task_credential.TaskClaims.report_only) is admitted on, and refused
+# on every other, /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES),
+# except the version-control read verbs (report_vcs_read_permits), the
+# sa-role-watch reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES), the
+# upgrade-readiness watch's (report_upgrade_readiness_watch_permits,
+# UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's
+# (report_listing_none_watch_permits) and the weekday recap's events read
+# (report_eod_report_permits, EOD_REPORT_EVENTS_ROUTE). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task
 # everywhere, so withholding it changes no answer, and on that route alone it
@@ -791,7 +829,9 @@ VCS_ROUTE = "/v1/vcs/"
 # REPORT_VCS_READ_SCHEDULES, I-145), and the client can't see that table, so
 # it sends the credential and the broker decides. For a schedule it doesn't
 # list, the request is refused as it was when sent with no task credential.
-REPORT_TIER = "unattended"
+# The same holds for the tier: a report credential is at a tier whose mode is
+# unattended, which only the broker's tiers file says (tier_modes), so the
+# client reads no tier and the broker refuses a credential at any other.
 REPO_READ_VCS_VERBS = frozenset({
     "identity",
     "clone",
@@ -819,6 +859,56 @@ UNATTENDED_WRITE_VCS_VERBS = frozenset({
     "proposal-view",
     "identity",
 })
+# The four read routes of the findings queue on the broker's prefix, each a
+# `GET` (docs/designs/platform-as-profile-state-homes.md, "Broker verbs"): the
+# ranked list, the list, one day's additions and a publisher's record. A report
+# credential is sent on them as well. By that design the broker admits the
+# read only for a run of a built-in schedule whose profile is on its read
+# allowlist, and the client can't see that list, so it sends the credential
+# and the broker decides. A pattern is matched whole against the path part of
+# a request, the text in front of the query. The header rule reads the path
+# and no method, and the list route has the path of the queue's register
+# route (a `POST`): the rule says "send" for that request too. `findings_read`
+# is the one sender on these routes, and it sends a `GET`.
+FINDINGS_PREFIX = "/v1/findings"
+FINDINGS_LIST_ROUTE = FINDINGS_PREFIX
+FINDINGS_RANKED_ROUTE = f"{FINDINGS_PREFIX}/ranked"
+FINDINGS_ADDITIONS_ROUTE = f"{FINDINGS_PREFIX}/additions"
+FINDINGS_PUBLICATION_ROUTE = f"{FINDINGS_PREFIX}/publication"
+# A publisher name: the segment form of the findings listener
+# (findings_listener.SEGMENT_RE, held equal by a test).
+_FINDINGS_PUBLISHER = r"[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?"
+FINDINGS_READ_METHOD = "GET"
+FINDINGS_READ_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (FINDINGS_READ_METHOD, re.compile(re.escape(FINDINGS_RANKED_ROUTE))),
+    (FINDINGS_READ_METHOD, re.compile(re.escape(FINDINGS_LIST_ROUTE))),
+    (FINDINGS_READ_METHOD, re.compile(re.escape(FINDINGS_ADDITIONS_ROUTE))),
+    (FINDINGS_READ_METHOD, re.compile(f"{re.escape(FINDINGS_PUBLICATION_ROUTE)}/{_FINDINGS_PUBLISHER}")),
+)
+# The two write routes of the findings queue on the broker's prefix, each a
+# `POST` (docs/designs/platform-as-profile-state-homes.md, "Who may write"):
+# the surfaced mark of one finding and the snooze expiry. A report credential
+# is sent on them as well: the broker admits a write only for a built-in run
+# whose pair is on its read allowlist and whose stream's row in its table of
+# streams names the verb, and the client can see neither, so it sends the
+# credential and the broker decides. Matched whole against the path part of a
+# request; the header rule reads no method. Held equal to the broker's list by
+# a test.
+FINDINGS_EXPIRE_SNOOZES_ROUTE = f"{FINDINGS_PREFIX}/expire-snoozes"
+FINDINGS_SURFACED_SEGMENT = "surfaced"
+# A finding id: the segment form of the findings listener, as a publisher name is.
+_FINDINGS_ID = _FINDINGS_PUBLISHER
+FINDINGS_WRITE_METHOD = "POST"
+FINDINGS_WRITE_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (FINDINGS_WRITE_METHOD, re.compile(f"{re.escape(FINDINGS_PREFIX)}/{_FINDINGS_ID}/{FINDINGS_SURFACED_SEGMENT}")),
+    (FINDINGS_WRITE_METHOD, re.compile(re.escape(FINDINGS_EXPIRE_SNOOZES_ROUTE))),
+)
+_QUERY_SEPARATOR = "?"
+_URL_PATH_SEPARATOR = "/"
+_BROKEN_CONNECTION_TEXT = "{kind}: {fault}"
+_NOT_A_FINDINGS_READ_ROUTE_TEXT = "the route is not one of the findings read routes, or it has a query"
+_FINDINGS_ENDPOINT_HAS_A_PATH_TEXT = "the broker address has a path, a query or a fragment of its own"
+_FINDINGS_REFUSAL_DROPPED_TEXT = "HTTP {status}: the connection closed while the refusal was read"
 # The three reads the helpers profile's sa-role-watch script makes in script
 # mode (#5622; sa_role_watch.BrokerReads), each a GET the broker runs itself
 # with a fixed argv: the PlatformAgent, the two namespaces' ServiceAccounts,
@@ -837,6 +927,45 @@ SA_ROLE_WATCH_ROUTES = frozenset({
     SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE,
     SA_ROLE_WATCH_IAM_POLICY_ROUTE,
 })
+# The two reads the helpers profile's upgrade-readiness watch makes in script
+# mode (#5622), each a GET the broker runs itself with a fixed argv:
+# the projects the broker derives for the watch, and one of those projects'
+# version table (its clusters' versions and its locations' release channels,
+# with `?project=<id>`, its only query). Sent and admitted as the sa-role-watch
+# reads are, for a built-in run of that script on that profile alone
+# (credential_proxy.report_upgrade_readiness_watch_permits).
+UPGRADE_READINESS_WATCH_ROUTE_PREFIX = "/v1/helpers/upgrade-readiness-watch/"
+UPGRADE_READINESS_WATCH_PROJECTS_ROUTE = UPGRADE_READINESS_WATCH_ROUTE_PREFIX + "projects"
+UPGRADE_READINESS_WATCH_VERSIONS_ROUTE = UPGRADE_READINESS_WATCH_ROUTE_PREFIX + "versions"
+UPGRADE_READINESS_WATCH_PROJECT_QUERY = "project"
+UPGRADE_READINESS_WATCH_ROUTES = frozenset({
+    UPGRADE_READINESS_WATCH_PROJECTS_ROUTE,
+    UPGRADE_READINESS_WATCH_VERSIONS_ROUTE,
+})
+# The one read the helpers profile's listing-none watch makes in script mode
+# (#5622, the repo watcher's listing_none sweep): the broker's kept proposal
+# listing, cut to the repositories it cannot list (no listed repository and no
+# proposal rows). The
+# broker answers it from memory and calls no forge. Sent and admitted as the
+# sa-role-watch reads are, for a built-in run of that script on that profile
+# alone (credential_proxy.report_listing_none_watch_permits).
+LISTING_NONE_WATCH_ROUTE_PREFIX = "/v1/helpers/listing-none-watch/"
+LISTING_NONE_WATCH_LISTING_ROUTE = LISTING_NONE_WATCH_ROUTE_PREFIX + "listing"
+LISTING_NONE_WATCH_ROUTES = frozenset({LISTING_NONE_WATCH_LISTING_ROUTE})
+
+# The one read the helpers profile's weekday recap script
+# (eod_report_generator.py) makes in script mode (#10605): a GET of the events
+# ledger, which the broker relays to the findings listener and so to Session
+# KV's GET /v1/events. Its query is `since` (required), `since_id` and
+# `limit`, and nothing else. A report credential is sent on this path,
+# matched on the path before any query; the broker admits it only for a
+# built-in run of that script on that profile
+# (credential_proxy.report_eod_report_permits).
+EOD_REPORT_ROUTE_PREFIX = "/v1/helpers/eod-event-watcher-daily-report/"
+EOD_REPORT_EVENTS_ROUTE = EOD_REPORT_ROUTE_PREFIX + "events"
+EOD_REPORT_SINCE_QUERY = "since"
+EOD_REPORT_SINCE_ID_QUERY = "since_id"
+EOD_REPORT_LIMIT_QUERY = "limit"
 
 
 def _targetless_nats(token: str) -> dict | None:
@@ -888,15 +1017,47 @@ def _unattended_write_path(path: str) -> bool:
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in UNATTENDED_WRITE_VCS_VERBS
 
 
+def _findings_read_path(path: str) -> bool:
+    # The path part, matched whole. The query and the method are not read.
+    part = path.split(_QUERY_SEPARATOR, 1)[0]
+    return any(pattern.fullmatch(part) for _, pattern in FINDINGS_READ_ROUTES)
+
+
+def _findings_write_path(path: str) -> bool:
+    # The path part, matched whole, as for a read. The query and the method are not read.
+    part = path.split(_QUERY_SEPARATOR, 1)[0]
+    return any(pattern.fullmatch(part) for _, pattern in FINDINGS_WRITE_ROUTES)
+
+
 def _sa_role_watch_path(path: str) -> bool:
     # The path before any query, matched whole: the broker decides the query.
     return path.partition("?")[0] in SA_ROLE_WATCH_ROUTES
 
 
+def _upgrade_readiness_watch_path(path: str) -> bool:
+    # As _sa_role_watch_path: the path before any query, matched whole.
+    return path.partition("?")[0] in UPGRADE_READINESS_WATCH_ROUTES
+
+
+def _listing_none_watch_path(path: str) -> bool:
+    # Whole, as the broker matches it (report_listing_none_watch_permits):
+    # the route takes no query, so a path with one goes without the credential.
+    return path in LISTING_NONE_WATCH_ROUTES
+
+
+def _eod_report_path(path: str) -> bool:
+    # As _sa_role_watch_path: the path before any query, matched whole.
+    return path.partition("?")[0] == EOD_REPORT_EVENTS_ROUTE
+
+
 def _is_report_credential(nats: dict) -> bool:
-    # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
-    # repository read (a claims-only credential carries no trigger).
-    return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
+    # taskcred's ReportOnly, read unverified and without the tier: a trigger
+    # and no repository read. A claims-only credential carries no trigger, so
+    # the two never overlap. The tier's mode is the broker's to check: the
+    # agent pod has no tiers file, and a send filter decides nothing. The
+    # origin is unchecked here too: only a credential with no target reaches
+    # this, and a migrated credential always names a target.
+    return isinstance(nats.get("trigger"), dict) and nats.get("repo_read") is not True
 
 
 def _audit_reports_path(path: str) -> bool:
@@ -914,11 +1075,20 @@ def task_credential_headers(path: str) -> dict[str, str]:
 
     A report credential is sent only on the audit-report routes, the
     version-control read verbs, the verbs of an unattended write
-    (UNATTENDED_WRITE_VCS_VERBS) and the sa-role-watch reads
-    (SA_ROLE_WATCH_ROUTES), the only ones the broker may admit it on
+    (UNATTENDED_WRITE_VCS_VERBS), the read routes of the findings queue
+    (FINDINGS_READ_ROUTES), its two write routes (FINDINGS_WRITE_ROUTES), the
+    sa-role-watch reads
+    (SA_ROLE_WATCH_ROUTES), the upgrade-readiness watch's reads
+    (UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's read
+    (LISTING_NONE_WATCH_ROUTES) and the weekday recap's events read
+    (EOD_REPORT_EVENTS_ROUTE), the only ones the broker may admit it on
     (the read verbs only for a schedule its table lists; the three write
-    verbs not at all today): on any other call the task goes without it and
-    keeps the local-only commands a task with no credential gets.
+    verbs not at all today; a findings read, by its design, only for a
+    profile on the broker's read allowlist, and a findings write only for a
+    stream whose row in its table of streams names the verb): on any other
+    call the task goes
+    without it and keeps the local-only commands a task with no credential
+    gets.
     A repository-read credential (``repo_read`` true) is sent only on the
     version-control read verbs, for the same reason. A claims-only
     credential is sent on the audit-report routes too, and on the schedule
@@ -954,7 +1124,16 @@ def task_credential_headers(path: str) -> dict[str, str]:
         else:
             allowed = _audit_reports_path(path) or (
                 _is_report_credential(nats)
-                and (_repo_read_path(path) or _unattended_write_path(path) or _sa_role_watch_path(path))
+                and (
+                    _repo_read_path(path)
+                    or _unattended_write_path(path)
+                    or _findings_read_path(path)
+                    or _findings_write_path(path)
+                    or _sa_role_watch_path(path)
+                    or _upgrade_readiness_watch_path(path)
+                    or _listing_none_watch_path(path)
+                    or _eod_report_path(path)
+                )
             )
         if not allowed:
             return {}
@@ -2851,7 +3030,8 @@ class BrokerDisconnected(RuntimeError):
     Distinct from `urllib.error.URLError`, which `urllib` raises for a send
     that never landed. Only `h.request(...)` is wrapped in it; `getresponse()`
     and the body read after it are not, and `BrokerConnection.connect` clears
-    the socket timeout once connected — so a broker evicted or rolled
+    the socket timeout once connected (unless the caller passed
+    `read_timeout`, which the exec path never does) — so a broker evicted or rolled
     mid-request raises `http.client.RemoteDisconnected`, `IncompleteRead` or a
     bare `ConnectionResetError` out of the read, none of them a `URLError`.
 
@@ -3149,6 +3329,77 @@ def _vcs_refusal(exc: urllib.error.HTTPError, payload: dict, json_body: object) 
     error.headers = exc.headers if exc.headers is not None else {}
     error.json_body = json_body
     return error
+
+
+class FindingsReadRefused(RuntimeError):
+    """The broker answered a findings read with a status that is no 2xx.
+
+    `status` is the HTTP status. `payload` is the JSON object of the answer,
+    and empty when the answer had none. A read that the broker's rule refuses
+    names the rule in `payload["rule"]`.
+    """
+
+    def __init__(self, status: int, payload: dict) -> None:
+        super().__init__(
+            payload.get(_REFUSAL_ERROR_FIELD)
+            or payload.get(_REFUSAL_MESSAGE_FIELD)
+            or _REFUSAL_STATUS_TEXT.format(status=status)
+        )
+        self.status = status
+        self.payload = payload
+
+
+def findings_read(endpoint: str, route: str, query: dict[str, str] | None = None) -> dict:
+    """One read of the findings queue through the broker: a `GET` of `route`, and the JSON object of the answer.
+
+    `route` is one of FINDINGS_READ_ROUTES, with no query. `query` holds the
+    parameters of the route by name; by the design the broker admits the names
+    of the route, each one time. Another route is a ValueError, and nothing is
+    sent: the write routes of the queue are on the same prefix, and this
+    function only reads.
+
+    `endpoint` is the broker's address, with no path, query or fragment of its
+    own. The credentials are picked for `route`, so the request line must be
+    `route` and its query and nothing else: another endpoint is a ValueError,
+    and nothing is sent.
+
+    The caller's token and the task credential go as on each broker call
+    (`authorization_headers`, `task_credential_headers`). One attempt, with no
+    retry. A status that is no 2xx is FindingsReadRefused. A send that never
+    landed is a URLError, and a connection that broke after it is
+    BrokerDisconnected, as for `vcs_call`. A 2xx body that is not a JSON
+    object, or that nests over MAX_VCS_BODY_DEPTH, is a ValueError.
+    """
+    if _QUERY_SEPARATOR in route or not _findings_read_path(route):
+        raise ValueError(_NOT_A_FINDINGS_READ_ROUTE_TEXT)
+    target = route + (_QUERY_SEPARATOR + urllib.parse.urlencode(query) if query else "")
+    headers = {**authorization_headers(), **task_credential_headers(route)}
+    request = urllib.request.Request(
+        endpoint.rstrip(_URL_PATH_SEPARATOR) + target, headers=headers, method=FINDINGS_READ_METHOD
+    )
+    if request.selector != target:
+        raise ValueError(_FINDINGS_ENDPOINT_HAS_A_PATH_TEXT)
+    try:
+        with open_broker_request(request) as response:
+            answer = json.load(response)
+    except urllib.error.HTTPError as exc:
+        payload = _refusal_payload(exc)
+        if exc.shim_dropped:
+            raise BrokerDisconnected(_FINDINGS_REFUSAL_DROPPED_TEXT.format(status=exc.code)) from exc
+        raise FindingsReadRefused(exc.code, payload or {}) from exc
+    except urllib.error.URLError:
+        # The send never landed. Named before the clause below because a
+        # URLError is an OSError too.
+        raise
+    except RecursionError as exc:
+        raise ValueError(_VCS_ANSWER_TOO_DEEP_TEXT) from exc
+    except (http.client.HTTPException, OSError) as exc:
+        raise BrokerDisconnected(_BROKEN_CONNECTION_TEXT.format(kind=type(exc).__name__, fault=exc)) from exc
+    if nests_deeper_than(answer, MAX_VCS_BODY_DEPTH):
+        raise ValueError(_VCS_ANSWER_TOO_DEEP_TEXT)
+    if not isinstance(answer, dict):
+        raise ValueError(_NOT_AN_OBJECT_TEXT.format(type=type(answer).__name__))
+    return answer
 
 
 class ApiSession:

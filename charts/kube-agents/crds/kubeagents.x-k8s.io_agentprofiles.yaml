@@ -35,19 +35,14 @@ spec:
           description: AgentProfile is the Schema for the agentprofiles API.
           properties:
             apiVersion:
-              description: |-
-                APIVersion defines the versioned schema of this representation of an object.
-                Servers should convert recognized schemas to the latest internal value, and
-                may reject unrecognized values.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
               type: string
             kind:
-              description: |-
-                Kind is a string value representing the REST resource this object represents.
-                Servers may infer this from the endpoint the client submits requests to.
-                Cannot be updated.
-                In CamelCase.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
               type: string
             metadata:
               type: object
@@ -55,24 +50,9 @@ spec:
               description: AgentProfileSpec defines the desired state of AgentProfile.
               properties:
                 allowedTiers:
-                  description: |-
-                    AllowedTiers are the tiers this profile may run at (#3660, "Tiers and
-                    identity"). A task runs at its requester's tier, and the dispatcher
-                    refuses one whose tier is not listed here; a pinned production profile
-                    might allow only read. Tier is authority, so it lives on the CR, never
-                    in the persona. Absent means read alone (AllowedTierList).
-
-                    Each is a tier: the built-in read or unattended, or a Tier resource in
-                    the install's namespace (#3659). A name with neither is refused by the
-                    operator, which reports TierUnknown. A tier name listed here is at most
-                    10 characters, the length of "unattended": it becomes part of the
-                    profile's bus identity, profile-<name>-<tier>, which must fit one
-                    63-character label beside the profile's name, and of its pools' and
-                    Jobs' names and labels, whose budgets assume no longer tier. It has no
-                    hyphen either: the profile's durables are named
-                    profile-<name>-<tier>-<kind>, and a hyphen would let profile a with tier
-                    b-c and profile a-b with tier c share one. A longer or hyphenated Tier
-                    resource can exist but can't be listed.
+                  description:
+                    AllowedTiers are the tiers this profile may run at (#3660,
+                    "Tiers and identity").
                   items:
                     maxLength: 10
                     pattern: ^[a-z0-9]+$
@@ -82,9 +62,9 @@ spec:
                   type: array
                   x-kubernetes-list-type: set
                 bus:
-                  description: |-
-                    Bus holds topic grants beyond the task subjects every executor gets.
-                    Absent or empty grants no topic at all.
+                  description:
+                    Bus holds topic grants beyond the task subjects every
+                    executor gets.
                   properties:
                     publishTopics:
                       description:
@@ -110,9 +90,10 @@ spec:
                       x-kubernetes-list-type: set
                   type: object
                 clusterRef:
-                  description: |-
-                    ClusterRef is set on cluster agents only: the cluster this profile is
-                    scoped to, as structured data rather than a parsed name.
+                  description:
+                    "ClusterRef is set on cluster agents only: the cluster
+                    this profile is scoped to, as structured data rather than a parsed
+                    name."
                   properties:
                     cluster:
                       minLength: 1
@@ -129,25 +110,17 @@ spec:
                     - projectId
                   type: object
                 concurrency:
-                  description: |-
-                    Concurrency is the most tasks of one kind this profile runs at once,
-                    across its tiers: top-level tasks and delegated children are each
-                    counted against it on their own. It is a cap, not a guarantee: the
-                    install's ceiling and reserves, and on an interactive tier the warm
-                    pool's pods, can hold a task below it.
+                  description:
+                    "Concurrency is the most tasks of one kind this profile
+                    runs at once, across its tiers: top-level tasks and delegated children
+                    are each counted against it on their own."
                   format: int32
                   minimum: 1
                   type: integer
                 delegates:
-                  description: |-
-                    Delegates lets this profile's tasks hand tasks on to other profiles.
-                    With it set, the profile's worker offers each task a delegate tool,
-                    and a task that delegates stays open until its children report back
-                    (or its deadline nears), then answers from their reports. A task that
-                    is itself a delegated child gets no tool. The gateway refuses a
-                    delegation from a task of a profile without it, and a child it starts
-                    is held to the gateway's delegation checks (tier, scope, chain, the
-                    target's allow-lists) whatever this says.
+                  description:
+                    Delegates lets this profile's tasks hand tasks on to
+                    other profiles.
                   type: boolean
                 description:
                   description:
@@ -165,16 +138,15 @@ spec:
                   description: Harness is the worker image and its model routing.
                   properties:
                     image:
-                      description: |-
-                        Image is the worker image: a harness speaking the headless CLI contract,
-                        wrapped by the bus adapter.
+                      description:
+                        "Image is the worker image: a harness speaking the
+                        headless CLI contract, wrapped by the bus adapter."
                       minLength: 1
                       type: string
                     maxTurns:
-                      description: |-
-                        MaxTurns is the turn budget: how many model calls one task's turn may
-                        make. On core-agent the call past it is refused and the task fails
-                        with error_max_turns. Unset or 0 is the worker's default, 20.
+                      description:
+                        "MaxTurns is the turn budget: how many model calls
+                        one task's turn may make."
                       format: int32
                       minimum: 0
                       type: integer
@@ -182,16 +154,7 @@ spec:
                       description: Model is the model route, via LiteLLM.
                       type: string
                     type:
-                      description: |-
-                        Type is the harness the worker image runs. Absent is core-agent, the
-                        harness the worker image carries. The operator passes it to the worker
-                        as A2A_HARNESS, which the worker adapter's harness selector reads to
-                        pick its stream driver, argv and env, and persona adapter. It is passed
-                        only when set. It is pod configuration only: it is not on the profile's
-                        card, and no bus subject or permission depends on it. claude-code is
-                        still accepted so an existing profile validates, but the worker image no
-                        longer carries it, and the operator refuses such a profile with a
-                        condition.
+                      description: Type is the harness the worker image runs.
                       enum:
                         - core-agent
                         - claude-code
@@ -200,24 +163,16 @@ spec:
                     - image
                   type: object
                 identity:
-                  description: |-
-                    Identity names the ServiceAccount the profile's pods run as. Absent, the
-                    operator creates one with zero RBAC bindings: the token exists to
-                    authenticate to the bus and the credential broker, not to talk to the
-                    API server.
+                  description:
+                    Identity names the ServiceAccount the profile's pods
+                    run as.
                   properties:
                     serviceAccountName:
-                      description: |-
-                        ServiceAccountName is an existing ServiceAccount in the profile
-                        namespace (<namespace>-profiles), and it serves the profile's one
-                        allowed tier; absent, the operator creates a ServiceAccount per tier
-                        with no RBAC bindings. The pods' token for it authenticates them to the
-                        bus and the credential broker. It never authorizes a cluster call:
-                        those go through the broker and kube-proxy on a per-task credential,
-                        as the broker's shared identity, or, with the PlatformAgent's
-                        spec.security.tierIdentity active, as the tier's own ServiceAccount on
-                        the target cluster. RBAC bound to this ServiceAccount is therefore not
-                        used for them.
+                      description:
+                        ServiceAccountName is an existing ServiceAccount
+                        in the profile namespace (<namespace>-profiles), and it serves
+                        the profile's one allowed tier; absent, the operator creates
+                        a ServiceAccount per tier with no RBAC bindings.
                       maxLength: 253
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
@@ -229,21 +184,21 @@ spec:
                           rule: "!self.startsWith('agentprofile-')"
                   type: object
                 lifecycle:
-                  description: |-
-                    Lifecycle bounds one task's wall clock and how long the finished Job
-                    lingers.
+                  description:
+                    Lifecycle bounds one task's wall clock and how long the
+                    finished Job lingers.
                   properties:
                     activeDeadlineSeconds:
-                      description: |-
-                        ActiveDeadlineSeconds is the hard ceiling on one task's wall clock,
-                        enforced by Kubernetes from Job spawn.
+                      description:
+                        ActiveDeadlineSeconds is the hard ceiling on one
+                        task's wall clock, enforced by Kubernetes from Job spawn.
                       format: int64
                       minimum: 1
                       type: integer
                     ttlSecondsAfterFinished:
-                      description: |-
-                        TTLSecondsAfterFinished is how long a finished Job lingers for
-                        inspection before garbage collection.
+                      description:
+                        TTLSecondsAfterFinished is how long a finished Job
+                        lingers for inspection before garbage collection.
                       format: int32
                       minimum: 0
                       type: integer
@@ -252,18 +207,13 @@ spec:
                     - ttlSecondsAfterFinished
                   type: object
                 parameters:
-                  description: |-
-                    Parameters are the task parameters this profile's persona declares, as
-                    the gateway and the dispatcher need them without reading the persona
-                    image: the gateway routes cluster work to a profile that declares
-                    project, location and cluster, and the dispatcher refuses a submission
-                    missing a required one. Nothing compares this list with the persona's,
-                    so keep the two the same.
+                  description:
+                    "Parameters are the task parameters this profile's persona
+                    declares, as the gateway and the dispatcher need them without reading
+                    the persona image: the gateway routes cluster work to a profile
+                    that declares project, location and cluster, and the..."
                   items:
-                    description: |-
-                      AgentProfileParameter is one declared task parameter. The name is the
-                      lower-case identifier the persona declares and the worker exports as
-                      PROFILE_TASK_<NAME> (lib.TaskParameterNameRE).
+                    description: AgentProfileParameter is one declared task parameter.
                     properties:
                       name:
                         pattern: ^[a-z][a-z0-9_]{0,62}$
@@ -280,10 +230,10 @@ spec:
                     - name
                   x-kubernetes-list-type: map
                 persona:
-                  description: |-
+                  description:
                     Persona is the OCI artifact holding the persona (persona.yaml,
-                    instructions.md, skills/, mcp.yaml) under its /files directory, mounted
-                    read-only at /persona.
+                    instructions.md, skills/, mcp.yaml) under its /files directory,
+                    mounted read-only at /persona.
                   properties:
                     image:
                       description: Image is the OCI reference of the persona artifact.
@@ -293,25 +243,17 @@ spec:
                     - image
                   type: object
                 queueTimeoutSeconds:
-                  description: |-
-                    QueueTimeoutSeconds is how stale a queued submission may be, by its
-                    JetStream server ingest time, before the dispatcher refuses to run it.
-                    Absent or zero means DefaultAgentProfileQueueTimeoutSeconds.
+                  description:
+                    QueueTimeoutSeconds is how stale a queued submission
+                    may be, by its JetStream server ingest time, before the dispatcher
+                    refuses to run it.
                   format: int32
                   minimum: 0
                   type: integer
                 repositoryReads:
-                  description: |-
-                    RepositoryReads lets this profile's read-tier tasks that name no
-                    cluster read the install's managed repositories. With it set, the
-                    dispatcher mints such a task a repository-read credential: no target,
-                    no permit, and the credential broker admits it to the version-control
-                    read verbs alone (identity, clone, issue list and view, pull request
-                    list and view, branch view). A task that names a cluster, carries a
-                    trigger or runs at another tier is minted as before. Such a task that is
-                    a person's own turn carries the requester on this credential but not
-                    interactive, which it can't carry beside the repository reads. Unset, a
-                    no-cluster task of this profile reaches no version-control verb.
+                  description:
+                    RepositoryReads lets this profile's read-tier tasks that
+                    name no cluster read the install's managed repositories.
                   type: boolean
                 resources:
                   description: Resources is the pod resource class.
@@ -359,53 +301,38 @@ spec:
                     - requests
                   type: object
                 scripts:
-                  description: |-
-                    Scripts are the helper scripts this profile may run as a script-run
-                    task (#5622): a built-in schedule's run that execs one of them, with no
-                    model turn. A task names a script, and the dispatcher refuses one this
-                    list doesn't name. The path comes from here, through the operator's
-                    render of the dispatch config, never from the task. Absent means the
-                    profile runs no scripts. Set by an admin or the chart, like the rest
-                    of the spec.
+                  description:
+                    "Scripts are the helper scripts this profile may run
+                    as a script-run task (#5622): a built-in schedule's run that execs
+                    one of them, with no model turn."
                   items:
                     description: AgentProfileScript is one helper script a profile allowlists.
                     properties:
                       bus:
-                        description: |-
-                          Bus, true, hands the script its worker's own bus connection settings:
-                          the bus URL and CA, the pod's bus token path, and the pod name as the
-                          bus user (#9951), so the curator client in the worker image can
-                          connect as the pod. It is honoured only on the helpers profile's
-                          unattended tier, whose pods the auth callout grants the decision-memory
-                          curator's subjects while the curator is rendered; elsewhere it is
-                          ignored. It is a convenience, not a boundary: a script runs as the
-                          worker's user and can read the pod's bus token either way, and what the
-                          pod's connection may do is the callout's grant. Unrelated to spec.bus,
-                          the profile's topic grants.
+                        description:
+                          "Bus, true, hands the script its worker's own
+                          bus connection settings: the bus URL and CA, the pod's bus
+                          token path, and the pod name as the bus user (#9951), so the
+                          curator client in the worker image can connect as the pod."
                         type: boolean
                       name:
-                        description: |-
-                          Name is how a task names the script: a DNS-1123 label, unique in the
-                          list. It is a subject token on the bus, so it can't hold a dot.
+                        description:
+                          "Name is how a task names the script: a DNS-1123
+                          label, unique in the list."
                         maxLength: 63
                         minLength: 1
                         pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
                         type: string
                       path:
-                        description: |-
-                          Path is the script's absolute path in the worker image, under
-                          /opt/kube-agents/scripts/. Each segment starts with a letter, digit or
-                          underscore and holds only those, dots and hyphens, so there is no ".."
-                          or "." segment, no empty segment, and no shell metacharacter. There is
-                          no args field: a script takes its input from the task's parameters.
+                        description:
+                          Path is the script's absolute path in the worker
+                          image, under /opt/kube-agents/scripts/.
                         maxLength: 255
                         minLength: 1
                         pattern: ^/opt/kube-agents/scripts/[A-Za-z0-9_][-A-Za-z0-9_.]*(/[A-Za-z0-9_][-A-Za-z0-9_.]*)*$
                         type: string
                       timeoutSeconds:
-                        description: |-
-                          TimeoutSeconds bounds one run of the script. It may not exceed
-                          spec.lifecycle.activeDeadlineSeconds, which bounds the whole task.
+                        description: TimeoutSeconds bounds one run of the script.
                         format: int32
                         minimum: 1
                         type: integer
@@ -420,68 +347,43 @@ spec:
                     - name
                   x-kubernetes-list-type: map
                 scriptsOnly:
-                  description: |-
-                    ScriptsOnly, set, makes the profile run script-run tasks alone
-                    (#5622): the gateway refuses any other submission to it, a chat turn,
-                    a model child or a schedule run with a prompt, and the dispatcher
-                    refuses one that reaches it anyway. A scheduled script run's child
-                    for a script spec.scripts lists is the one child it takes, and only
-                    while allowedTiers lists both unattended and read. It is an opt-in,
-                    never inferred from spec.scripts, so a profile with no scripts listed
-                    yet can still refuse model turns. Absent or false, the profile takes both.
+                  description:
+                    "ScriptsOnly, set, makes the profile run script-run tasks
+                    alone (#5622): the gateway refuses any other submission to it, a
+                    chat turn, a model child or a schedule run with a prompt, and the
+                    dispatcher refuses one that reaches it anyway."
                   type: boolean
                 targetShape:
-                  description: |-
-                    TargetShape marks the profile for tasks whose target is one namespace
-                    of a cluster, not a whole cluster. The one value is namespace. With it
-                    set, the profile may set only description, persona, harness, tools,
-                    lifecycle, queueTimeoutSeconds, concurrency, allowedTiers, parameters
-                    and resources, with these limits: allowedTiers may not list the tier
-                    name unattended, and parameters must declare namespace as required and
-                    may not declare project, location or cluster. This rule reads the tier
-                    name; the operator refuses a profile with the mark that lists a Tier
-                    resource of the unattended mode under another name (IdentityReady is
-                    False, with the reason InvalidProfile). The operator reads the mark
-                    for two things: that refusal, and the warm pool, where the worker of
-                    the profile ends after each task that reached its start and the
-                    kubelet starts its container again. No other component reads the
-                    mark yet: a task of such a profile takes no target. Absent, none of
-                    this applies.
+                  description:
+                    TargetShape marks the profile for tasks whose target
+                    is one namespace of a cluster, not a whole cluster.
                   enum:
                     - namespace
                   type: string
                 tools:
-                  description: |-
-                    Tools are OCI images of command-line tools for the profile's pods. Each
-                    is mounted read-only at /opt/tools/<name> and its bin/ directory is put
-                    at the end of PATH, in list order, so one tools image serves every
-                    harness. A tools
-                    image holds no credentials: a tool that needs them (kubectl or gcloud
-                    against the fleet, a forge CLI) gets them from the broker, per task.
+                  description:
+                    Tools are OCI images of command-line tools for the profile's
+                    pods.
                   items:
                     description: AgentProfileTool is one command-line tools image.
                     properties:
                       image:
-                        description: |-
-                          Image is the OCI reference of the tools image. Its payload is the image's
-                          /files directory, mounted at /opt/tools/<name>; binaries go in
-                          /files/bin.
+                        description: Image is the OCI reference of the tools image.
                         minLength: 1
                         type: string
                       imagePullPolicy:
-                        description: |-
-                          ImagePullPolicy is the pull policy for the image. Absent means
-                          IfNotPresent.
+                        description: ImagePullPolicy is the pull policy for the image.
                         enum:
                           - Always
                           - IfNotPresent
                           - Never
                         type: string
                       name:
-                        description: |-
-                          Name is the tool's directory under /opt/tools: a DNS-1123 label unique
-                          in the list, at most 24 characters so the staging init container's name
-                          ("stage-tool-<name>") stays within the 35 GKE Autopilot allows.
+                        description:
+                          'Name is the tool''s directory under /opt/tools:
+                          a DNS-1123 label unique in the list, at most 24 characters
+                          so the staging init container''s name ("stage-tool-<name>")
+                          stays within the 35 GKE Autopilot allows.'
                         maxLength: 24
                         minLength: 1
                         pattern: ^[a-z0-9]([-a-z0-9]{0,22}[a-z0-9])?$
@@ -496,14 +398,10 @@ spec:
                     - name
                   x-kubernetes-list-type: map
                 yieldToPinned:
-                  description: |-
-                    YieldToPinned hands a task addressed to this profile to the profile
-                    pinned to the task's target cluster (clusterRef), when there is one
-                    that doesn't set scriptsOnly.
-                    Set it on the generic cluster agent, whose pinned profiles are its
-                    per-cluster variants. Leave it unset on a specialist: a task addressed
-                    to one by name keeps its own persona on a pinned cluster. It has no
-                    effect on a pinned profile, or on one that takes no target.
+                  description:
+                    YieldToPinned hands a task addressed to this profile
+                    to the profile pinned to the task's target cluster (clusterRef),
+                    when there is one that doesn't set scriptsOnly.
                   type: boolean
               required:
                 - concurrency
@@ -575,9 +473,9 @@ spec:
               description: AgentProfileStatus defines the observed state of AgentProfile.
               properties:
                 agentRef:
-                  description: |-
-                    AgentRef is the PlatformAgent this profile is bound to: the one in its
-                    namespace.
+                  description:
+                    "AgentRef is the PlatformAgent this profile is bound
+                    to: the one in its namespace."
                   type: string
                 conditions:
                   description:
@@ -622,16 +520,10 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 durableTiers:
-                  description: |-
-                    DurableTiers are the tiers whose PROFILE_SUBMITS durables the operator
-                    last made or found, written only after a durable sync succeeds and
-                    left as it was by any other pass (#6283). The operator reads it to
-                    tell a durable that existed, which it re-creates only once it is
-                    still missing a pass later, from one it never made, which it makes at
-                    once. A hint like renderedTiers: absent, every durable counts as new.
-                    It holds at most 32: the rendered tiers first, then the draining ones
-                    by name. A draining tier left out counts as new, re-created on its
-                    first miss as before #6283.
+                  description:
+                    DurableTiers are the tiers whose PROFILE_SUBMITS durables
+                    the operator last made or found, written only after a durable sync
+                    succeeds and left as it was by any other pass (#6283).
                   items:
                     maxLength: 10
                     pattern: ^[a-z0-9]+$
@@ -640,21 +532,16 @@ spec:
                   type: array
                   x-kubernetes-list-type: set
                 observedGeneration:
-                  description: |-
-                    ObservedGeneration is the .metadata.generation the status was last
-                    computed from.
+                  description:
+                    ObservedGeneration is the .metadata.generation the status
+                    was last computed from.
                   format: int64
                   type: integer
                 renderedTiers:
-                  description: |-
-                    RenderedTiers are the tiers the operator last rendered this profile's
-                    identities, durables and pools for (#3659), kept through a pass whose
-                    identities aren't ready. The operator reads it to tell an incumbent
-                    unattended-mode tier from a newcomer. It is a hint, not authority: a tier here never creates
-                    anything the spec and the Tier catalog don't, cleanup still acts only on
-                    objects carrying this profile's labels, and when it is absent (a
-                    restore that dropped status) the operator derives it once from the
-                    profile's own objects.
+                  description:
+                    RenderedTiers are the tiers the operator last rendered
+                    this profile's identities, durables and pools for (#3659), kept
+                    through a pass whose identities aren't ready.
                   items:
                     maxLength: 10
                     pattern: ^[a-z0-9]+$
@@ -663,10 +550,10 @@ spec:
                   type: array
                   x-kubernetes-list-type: set
                 serviceAccountName:
-                  description: |-
-                    ServiceAccountName lists the ServiceAccounts the profile's pods run as,
-                    in the profile namespace: one per rendered tier, comma-separated, or the
-                    one named in spec.identity.
+                  description:
+                    "ServiceAccountName lists the ServiceAccounts the profile's
+                    pods run as, in the profile namespace: one per rendered tier, comma-separated,
+                    or the one named in spec.identity."
                   type: string
               type: object
           required:

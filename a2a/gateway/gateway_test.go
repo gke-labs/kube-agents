@@ -28,13 +28,15 @@ import (
 )
 
 const (
-	serverReadyTimeout    = 30 * time.Second
-	jetStreamOpTimeout    = 15 * time.Second
-	pollUntilTimeout      = 30 * time.Second
-	pollUntilInterval     = 20 * time.Millisecond
-	envPollUntilTimeout   = "A2A_TEST_POLL_TIMEOUT"
-	connectTestAttempts   = 3
-	connectTestRetryDelay = 100 * time.Millisecond
+	serverReadyTimeout        = 30 * time.Second
+	jetStreamOpTimeout        = 15 * time.Second
+	pollUntilTimeout          = 30 * time.Second
+	pollUntilInterval         = 20 * time.Millisecond
+	envPollUntilTimeout       = "A2A_TEST_POLL_TIMEOUT"
+	connectTestAttempts       = 3
+	connectTestRetryDelay     = 100 * time.Millisecond
+	tasksStreamSubjectPattern = "a2a.tasks.>"
+	tasksStreamMaxAge         = 72 * time.Hour
 )
 
 // pollUntilTimeoutFor returns the polling deadline for pollUntil, reading an
@@ -129,6 +131,23 @@ func connectClientTest(ctx context.Context, url string, opts ...lib.ClientOption
 	})
 }
 
+// provisionTasksStream creates only lib.TasksStream, shared by provision and
+// readiness tests that need the relay to bind without unrelated streams or
+// buckets.
+func provisionTasksStream(t *testing.T, js jetstream.JetStream) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
+	defer cancel()
+	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name:      lib.TasksStream,
+		Subjects:  []string{tasksStreamSubjectPattern},
+		Retention: jetstream.LimitsPolicy,
+		MaxAge:    tasksStreamMaxAge,
+	}); err != nil {
+		t.Fatalf("create %s: %v", lib.TasksStream, err)
+	}
+}
+
 // provision creates the TASKS stream and the session-state and cap buckets
 // the way the W6 operator's provision Job does.
 func provision(t *testing.T, url string) {
@@ -142,16 +161,9 @@ func provision(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
+	provisionTasksStream(t, js)
 	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
-	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:      lib.TasksStream,
-		Subjects:  []string{"a2a.tasks.>"},
-		Retention: jetstream.LimitsPolicy,
-		MaxAge:    72 * time.Hour,
-	}); err != nil {
-		t.Fatalf("create TASKS: %v", err)
-	}
 	// Profile submissions' own stream, as the provision Job makes it.
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      lib.ProfileSubmitStream,
@@ -194,6 +206,15 @@ func provision(t *testing.T, url string) {
 	// `nats kv add EVENT_REPORTS`: an event trigger's runs.
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.EventReportsBucket, History: 1, TTL: 14 * 24 * time.Hour}); err != nil {
 		t.Fatalf("create %s: %v", lib.EventReportsBucket, err)
+	}
+	// The run steps buckets (#10231), as the provision script makes them.
+	for _, b := range []struct {
+		name string
+		ttl  time.Duration
+	}{{lib.ScheduledRunStepsBucket, 90 * 24 * time.Hour}, {lib.EventRunStepsBucket, 14 * 24 * time.Hour}} {
+		if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: b.name, History: 1, TTL: b.ttl, MaxValueSize: runStepsValueMax}); err != nil {
+			t.Fatalf("create %s: %v", b.name, err)
+		}
 	}
 }
 
@@ -334,6 +355,11 @@ type fakeAdapter struct {
 	terminals      []fakeTerminal
 	// refusalSubjects are the reply subjects PostRefusal was given.
 	refusalSubjects []string
+	// refusalReplyTos are the refused frames' ids PostRefusal was given.
+	refusalReplyTos []string
+	// turnEnds are the console turns ended (PostTurnEnd): the frame each
+	// named, and how many posts there were when it ended.
+	turnEnds []fakeTurnEnd
 	// stopLines records every post and edit that carried OutMessage.Stop,
 	// a running task's live message; laidOut the messages whose current
 	// edit is a layout, so an edit back to text is recorded in chatEdits as
@@ -556,12 +582,34 @@ func (a *fakeAdapter) reactionCalls() []string {
 	return append([]string(nil), a.reactions...)
 }
 
+type fakeTurnEnd struct {
+	Conversation, InReplyTo, ReplySubject string
+	PostsBefore, EditsBefore              int
+	// OnOut is set for an end published on .out too.
+	OnOut bool
+}
+
+// PostTurnEnd records a console turn's end and where it fell among the posts.
+func (a *fakeAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, ReplySubject: replySubject, PostsBefore: len(a.posts), EditsBefore: len(a.edits), OnOut: onOut})
+	return nil
+}
+
+func (a *fakeAdapter) ends() []fakeTurnEnd {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeTurnEnd(nil), a.turnEnds...)
+}
+
 // PostRefusal records a refused console frame's notice like a post, and the
 // reply subject it was sent to.
-func (a *fakeAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+func (a *fakeAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
 	id, err := a.Post(conversation, text)
 	a.mu.Lock()
 	a.refusalSubjects = append(a.refusalSubjects, replySubject)
+	a.refusalReplyTos = append(a.refusalReplyTos, inReplyTo)
 	a.mu.Unlock()
 	return id, err
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
@@ -536,6 +537,12 @@ type Gateway struct {
 	// the bucket's name: a slow store, a read held until the store's time
 	// ends, or a look at the time a store has.
 	scheduledKVHook func(ctx context.Context, bucket string)
+	// runSteps counts the run steps writes in flight (recordRunSteps),
+	// which a stop waits for; each ends within runStepsBudget.
+	// runStepsEvents, when a test sets it, reads a run's events in place
+	// of TASKS (lib.Client.TasksGetEvents).
+	runSteps       runStepsWrites
+	runStepsEvents func(ctx context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error)
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -562,24 +569,47 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
-	// clustersOmittedWarned is the resolvedAt of the last resolved scope
-	// warnClustersOmitted warned about, so it warns once per document.
-	clustersOmittedMu     sync.Mutex
-	clustersOmittedWarned string
-	// projectQueryFn, managedReposFn and projectReposFn stand in for the
-	// curator round trip and the two repository lists in tests
-	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
-	// /etc/gitops/project_repos.
+	// noListingWarned is the resolvedAt of the last resolved scope
+	// warnNoListing warned about, so it warns once per document.
+	noListingMu     sync.Mutex
+	noListingWarned string
+	// projectQueryFn, managedReposFn, projectReposFn and repoShadowsFn stand
+	// in for the curator round trip, the two repository lists and their
+	// entries' shadows in tests (project_recall.go); nil uses the bus,
+	// /etc/gitops/managed_repos and /etc/gitops/project_repos.
 	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
 	managedReposFn func() ([]string, error)
 	projectReposFn func() ([]string, error)
+	repoShadowsFn  func() ([]memory.RepoShadow, error)
 	// projectRecallPausedUntil is when the project recall may run again
 	// (UnixNano), after a round trip that timed out or found no curator.
 	projectRecallPausedUntil atomic.Int64
+	// userMemoryStore serves pre-turn conversational memory recall and the
+	// "memory" sessionToolProvider (usermemory_recall.go, usermemory_tools.go);
+	// nil when A2A_MEMORY_MODE is off or unconfigured. The duration fields are
+	// test hooks; zero uses the package defaults.
+	userMemoryStore          usermemory.Store
+	userMemoryPausedUntil    atomic.Int64
+	userMemoryRecallTimeout  time.Duration
+	userMemoryRecallCooldown time.Duration
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
 	schedules scheduleSource
+	// scheduleStore is the AgentSchedules the schedule tool's writer acts on
+	// (schedule_writer.go); nil until SetScheduleSource, and then the tool
+	// answers not available.
+	scheduleStore scheduleStore
+	// scheduleCommitLocks serialize one requester's confirmed creates, so
+	// the per-person cap is counted and the schedule written as one step
+	// (schedule_confirm.go). The elected gateway alone commits.
+	scheduleCommitLocks sync.Map // requester key -> *sync.Mutex
+	// scheduleKindGeneration counts schedule-kind registrations, under
+	// proposals.mu, so a lease's end unregisters only its own.
+	scheduleKindGeneration uint64
+	// schedulePub is the session-signing seed's public half, derived once
+	// per version of the seed file (sessionPubCache).
+	schedulePub sessionPubCache
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -595,8 +625,8 @@ type Gateway struct {
 	// consoleReplies takes an admitted console turn's reply subject
 	// (SetConsoleReplySink); nil sends console output to .out alone.
 	consoleReplies ConsoleReplySink
-	log             *slog.Logger
-	spawner         spawner // nil until SpawnSessions arms (W4)
+	log            *slog.Logger
+	spawner        spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -693,8 +723,13 @@ type Gateway struct {
 	capTicket uint64
 	// capStopped, guarded by capMu, is set once the stop has refused the
 	// line (refuseParkedAtStop); no turn parks after it.
-	capStopped      bool
-	capAdmitted     map[uint64][]InboundMessage
+	capStopped  bool
+	capAdmitted map[uint64][]InboundMessage
+	// capEndedRetries, guarded by capMu, holds the tries in flight (by id)
+	// of console waiters the line let go of and ended the turns of (a stop
+	// in line, the gateway's stop), so the try's own return doesn't end the
+	// same turn again (capLineEndsRetry). The try's turn removes its id.
+	capEndedRetries map[uint64]bool
 	capKick         chan struct{}
 	capWaitOverride atomic.Int64
 	capPollOverride atomic.Int64
@@ -842,6 +877,10 @@ type Gateway struct {
 	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
 	// zero there is no early pass, only the interval's. Tests set it.
 	reportPruneFirst time.Duration
+	// sessionTools are the gateway-executed session tool providers projected
+	// into session turns and authorized on tools.session.ask.<pod>
+	// (session_tools.go). Registered before RunWith.
+	sessionTools []sessionToolProvider
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -995,7 +1034,19 @@ func New(o Options) (*Gateway, error) {
 	}
 	consoleIdentity := consoleIdentityOrNone(o.Config, log)
 	targetAllowed := buildTargetAllowed(o.Config, ps)
-	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
+	// Console members are keyed under the check's own issuer, the only one
+	// a token is verified from; with no usable check there is none, and
+	// buildTierMembers leaves them out.
+	consoleIssuer := ""
+	if consoleIdentity != nil {
+		consoleIssuer = consoleIdentity.Issuer()
+	}
+	tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)
+	if consoleIssuer == "" {
+		if n := countConsoleMembers(o.Config.TierMembership); n > 0 {
+			log.Warn("console tier members left out: no console login check, so no console turn is verified as anyone", "entries", n)
+		}
+	}
 	if len(tierMembers) > 0 {
 		log.Info("tier membership loaded", "entries", len(tierMembers))
 	}
@@ -1044,6 +1095,12 @@ func New(o Options) (*Gateway, error) {
 		o.Config.DelegationWidthMax = lib.DelegateBatchMax
 	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
+	// A script run's rounds are held to the wire's ceiling; unset is the
+	// ceiling (FromEnv's default).
+	if o.Config.ScriptDelegationRoundsMax < 1 {
+		o.Config.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	}
+	o.Config.ScriptDelegationRoundsMax = min(o.Config.ScriptDelegationRoundsMax, lib.DelegateRoundsCeiling)
 	if o.Config.TaskDeadline <= 0 {
 		o.Config.TaskDeadline = defaultTaskDeadline
 	}
@@ -1202,10 +1259,19 @@ func New(o Options) (*Gateway, error) {
 	if o.Config.SessionClusterView && o.Config.CredentialProxyURL == "" {
 		return nil, fmt.Errorf("A2A_SESSION_CLUSTER_VIEW=true requires A2A_CREDENTIAL_PROXY_URL: a session pod with the view and no broker address would have wrappers that dial nothing")
 	}
+	g.userMemoryStore = newUserMemoryStore(o.Config, o.Client)
+	if o.Config.MemoryMode == MemoryModeHindsight && g.userMemoryStore == nil {
+		log.Warn("conversational memory mode hindsight has no HINDSIGHT_API_URL configured; conversational memory is off")
+	}
+	if g.userMemoryStore != nil {
+		g.registerSessionToolProvider(newUserMemoryToolProvider(g))
+	}
 	g.metrics = o.Metrics
 	if g.metrics == nil {
 		g.metrics = NewMetrics()
 	}
+	// The same test capMinter makes: a configured seed signs every mint.
+	g.metrics.setCapEntriesSigned(o.Config.CapSigningSeedFile != "")
 	return g, nil
 }
 
@@ -1447,6 +1513,11 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		if sub != nil {
 			sub.Stop()
 		}
+		// The run steps writes the rendered terminals started, each on its
+		// own budget: waited for as long as the batches were, except on a
+		// lost lease (stopRunSteps), and after the give-back above, which
+		// they must not hold up.
+		g.stopRunSteps(context.Cause(ctx), drain)
 		closeAdapter(g.adapter)
 	}()
 
@@ -1455,6 +1526,10 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	g.startScheduleAsks(ctx)
+	// Session pods' asks for gateway-executed session tools (session_tools.go);
+	// inert when no provider is registered.
+	g.startSessionToolAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -1679,9 +1754,19 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	// rather than as a guess about timing.
 	defer g.observeTurnFinished(msg.Conversation)
 	// The head of the session-cap line trying again: however this turn
-	// ends, the line must not stall behind it (capRetryDone).
+	// ends, the line must not stall behind it (capRetryDone). A console
+	// turn leaves the line before its end is posted (below), so the queued
+	// notice's last edit comes before the end frame; its follow-ups are
+	// replayed here either way, with the session lock released.
+	retryLeft := false
 	if msg.capRetry != 0 {
-		defer g.capRetryDone(msg)
+		defer func() {
+			g.forgetCapEndedRetry(msg.capRetry)
+			if !retryLeft {
+				g.capRetryLeave(msg)
+			}
+			g.replayFollowUps(msg)
+		}()
 	}
 
 	if g.droppedAtStop(msg) {
@@ -1753,7 +1838,17 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 	defer cancel()
-	g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
+	if backend != consoleBackend {
+		g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
+		return
+	}
+	turn := &consoleTurnEnd{messageID: msg.MessageID, replySubject: msg.ConsoleReplySubject}
+	g.routeTurn(withConsoleTurnEnd(withOptionClickVerdict(ctx, verdict), turn), msg, backend, principal)
+	if msg.capRetry != 0 {
+		g.capRetryLeave(msg)
+		retryLeft = true
+	}
+	g.endConsoleTurn(msg, turn)
 }
 
 // droppedAtStop drops a turn the gateway took but hasn't started once it is
@@ -1983,6 +2078,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if id, confirm, ok := parseProposalAnswer(msg.Text); ok && msg.Intent == "" {
 		presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 		g.answerProposal(ctx, msg.Conversation, presser, msg, backend, id, confirm)
+		markConsoleTurnAnswered(ctx)
 		return
 	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
@@ -2015,10 +2111,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if backend == consoleBackend {
 		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
+			markConsoleTurnRefused(ctx)
 			g.postConsoleRefusal(msg, notice)
 			return
 		}
 		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
+		markConsoleTurnAdmitted(ctx)
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
@@ -2207,7 +2305,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	unreportedClick := !dropPress && !heldClick && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
 	refusedClick := !dropPress && !heldClick && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !heldClick && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping, consoleTurnEndFrom(ctx))
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
@@ -2515,7 +2613,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
 	}
 }
@@ -2614,7 +2712,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 	// Tasks a stop canceled whose terminal never came are ended first,
 	// whatever holds the conversation now (healStoppedTasks).
 	if g.healStoppedTasks(ctx, rec) {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
 		}
 	}
@@ -2688,7 +2786,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		g.log.Info("healing an active task whose delegate request the relay never delivered",
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
@@ -2896,7 +2994,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// returns early — a cap refusal, on exactly the Delegate that
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
@@ -4676,6 +4774,10 @@ type taskStart struct {
 	// WakeDelegate goes onto a wake's entry (TaskRef.WakeDelegate). Set
 	// only by startWake, from wakeMayDelegate.
 	WakeDelegate bool
+	// MemoryScope is the optional dev/eval-only per-invocation scope from
+	// POST /inject (InboundMessage.MemoryScope), isolating eval repetitions
+	// sharing one mapped eval author. Always empty on customer doors.
+	MemoryScope string
 }
 
 // scheduledChild reports whether the task is delegated below a schedule: it
@@ -4736,6 +4838,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		MemoryScope:     msg.MemoryScope,
 	})
 	return taskID
 }
@@ -4977,6 +5080,32 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
 	}
+	// A script child delegated below a schedule's run carries the run's root
+	// row's install settings (#10787): taken from the row the record names,
+	// never from the parent, whose delegate request can carry no part.
+	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
+	}
+	ownHumanTurn := ownSession && ts.Route == nil && ts.Role == ""
+	injectEvalAttr := ownHumanTurn && g.injectEvalMemoryAllowed(ts)
+	var injectMemPrincipal string
+	if injectEvalAttr {
+		injectMemPrincipal = g.userMemoryPrincipalFor(ts.Authority.Requester.Principal, ts.Principal, ts.MemoryScope, true)
+	}
+	memProj := sessionToolMemoryProjection{
+		injectEvalAttributed:  injectEvalAttr,
+		injectMemoryPrincipal: injectMemPrincipal,
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, claims.Interactive || credentialed, sessionCredential, credentialDue, memProj); err != nil {
+		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+	} else if ok {
+		extra = append(extra, part)
+	}
+	if ownHumanTurn && !ts.ChangeRequested {
+		if part, ok := g.userMemoryRecallPart(ctx, rec, ts, ownSession, taskID, correlationID); ok {
+			extra = append(extra, part)
+		}
+	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
 		g.log.Error("message payload build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
@@ -5063,8 +5192,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential:    sessionCredential,
-		SessionCredentialDue: credentialDue,
+		SessionCredential:     sessionCredential,
+		SessionCredentialDue:  credentialDue,
+		InjectEvalAttributed:  injectEvalAttr,
+		InjectMemoryPrincipal: injectMemPrincipal,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -5111,6 +5242,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		ref.SubmissionKey = ts.SubmissionKey
 	}
 	rec.Tasks = append(rec.Tasks, ref)
+	if turn := consoleTurnEndFrom(ctx); turn != nil && ref.rootID() == taskID {
+		turn.started = true
+	}
 	if ts.LinkParent {
 		for i := range rec.Tasks {
 			if rec.Tasks[i].ID == ts.ParentTaskID {
@@ -5426,7 +5560,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)
 		g.post(rec.Key, noticeSteerNotSent)
 		return
@@ -5734,7 +5868,7 @@ func randHex(n int) string {
 // ConsoleRefusalPoster posts a refused console frame's notice to .out and to
 // that frame's own reply subject alone (ConsoleAdapter.PostRefusal).
 type ConsoleRefusalPoster interface {
-	PostRefusal(conversation, text, replySubject string) (string, error)
+	PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error)
 }
 
 // ConsoleReplySink takes the reply subject an admitted console turn named
@@ -5779,7 +5913,7 @@ func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claim
 // (ConsoleRefusalPoster). Any other backend takes a plain notice.
 func (g *Gateway) postConsoleRefusal(msg InboundMessage, notice string) {
 	if p, ok := g.adapter.(ConsoleRefusalPoster); ok && isConsoleConversation(msg.Conversation) {
-		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject)
+		_, _ = p.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject, msg.MessageID)
 		return
 	}
 	g.post(msg.Conversation, notice)
@@ -5822,4 +5956,137 @@ func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (str
 		rec.Owner = &owner
 	}
 	return "", true
+}
+
+// consoleTurnEnd is what routeTurn did with one console frame, read as it
+// returns (endConsoleTurn): whether the frame started a chain, whose
+// terminal frame names it, or was refused, whose notice names it.
+type consoleTurnEnd struct {
+	// messageID and replySubject are the frame's, for a turn ended later
+	// than routeTurn's return (a card stop's answer, endCardStop).
+	messageID, replySubject string
+	// admitted is set once the conversation's owner check admits the
+	// frame: only an admitted frame's turn is ended, so a frame that never
+	// reached the check can't end anyone else's turn. A session-cap retry
+	// is the frame the check admitted before it was parked, and is ended
+	// even if its retry returns before the check, unless the check refuses
+	// it this time (refused), whose notice names it.
+	admitted bool
+	refused  bool
+	// started: the frame started a chain, whose terminal frame names it.
+	started bool
+	// parked: the session cap's line holds the frame, as its waiting turn
+	// or a waiter's follow-up; it is ended where it leaves the line
+	// (endHeldConsoleTurns) or handled again.
+	parked bool
+	// deferred: the frame's answer comes later, and so does its end (a card
+	// stop's control, endCardStop).
+	deferred bool
+	// answered: the frame was a proposal's Confirm or Cancel, answered
+	// before the owner check (answerProposal). Its turn is ended on its own
+	// reply subject alone: unchecked, its id may be anyone's, the owner's
+	// included, so naming it on .out would let any token holder end the
+	// owner's turn there.
+	answered bool
+}
+
+type consoleTurnEndKey struct{}
+
+func withConsoleTurnEnd(ctx context.Context, turn *consoleTurnEnd) context.Context {
+	return context.WithValue(ctx, consoleTurnEndKey{}, turn)
+}
+
+func consoleTurnEndFrom(ctx context.Context) *consoleTurnEnd {
+	turn, _ := ctx.Value(consoleTurnEndKey{}).(*consoleTurnEnd)
+	return turn
+}
+
+// markConsoleTurnAdmitted records that the conversation's owner check
+// admitted the console frame.
+func markConsoleTurnAdmitted(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.admitted = true
+	}
+}
+
+// markConsoleTurnAnswered records that routeTurn answered the console frame
+// as a proposal's Confirm or Cancel, ahead of the owner check.
+func markConsoleTurnAnswered(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.answered = true
+	}
+}
+
+// markConsoleTurnRefused records that the owner check refused the frame.
+func markConsoleTurnRefused(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.refused = true
+	}
+}
+
+// markConsoleTurnParked records that the session cap's line holds the
+// console frame.
+func markConsoleTurnParked(ctx context.Context) {
+	if turn := consoleTurnEndFrom(ctx); turn != nil {
+		turn.parked = true
+	}
+}
+
+// ConsoleTurnEnder ends a console frame's turn that got no frame of its own
+// to end on (ConsoleAdapter.PostTurnEnd, #9982).
+type ConsoleTurnEnder interface {
+	PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error
+}
+
+// endConsoleTurn tells a console client its frame's turn is over when
+// routeTurn handled the frame without a chain or a refusal to say so: a
+// stop, a status ask, a command, a steer into the running task, a notice. The
+// frame (kind notice, naming the frame) follows the branch's own notices on
+// the same connection, so a client sees them first. It goes to .out and to
+// the frame's own reply subject, which an admitted turn's notices went to,
+// never to another turn's. Only a frame the owner check admitted is ended.
+// A frame that started a chain ends on its terminal frame; one the session
+// cap's line holds is ended where it leaves the line, or handled again; a
+// card stop's is ended with its answer. A session-cap retry whose waiter
+// the line itself let go, or will at the gateway's stop, is ended there
+// (capLineEndsRetry). A proposal's answer, which no owner check admits, is
+// ended on its own reply subject alone.
+func (g *Gateway) endConsoleTurn(msg InboundMessage, turn *consoleTurnEnd) {
+	if turn.started || turn.parked || turn.deferred {
+		return
+	}
+	if turn.answered {
+		g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject, false)
+		return
+	}
+	admitted := turn.admitted || (msg.capRetry != 0 && !turn.refused)
+	if !admitted || (msg.capRetry != 0 && g.capLineEndsRetry(msg)) {
+		return
+	}
+	g.postConsoleTurnEnd(msg.Conversation, msg.MessageID, msg.ConsoleReplySubject, true)
+}
+
+// endHeldConsoleTurns ends the turns of console frames the session cap's
+// line held and let go without handling them (a stop, the wait bound, the
+// gateway stopping), after the notice that says so. Each was admitted
+// before it was held.
+func (g *Gateway) endHeldConsoleTurns(msgs ...InboundMessage) {
+	for _, m := range msgs {
+		if isConsoleConversation(m.Conversation) {
+			g.postConsoleTurnEnd(m.Conversation, m.MessageID, m.ConsoleReplySubject, true)
+		}
+	}
+}
+
+func (g *Gateway) postConsoleTurnEnd(conversation, messageID, replySubject string, onOut bool) {
+	if messageID == "" {
+		return
+	}
+	e, ok := g.adapter.(ConsoleTurnEnder)
+	if !ok {
+		return
+	}
+	if err := e.PostTurnEnd(conversation, messageID, replySubject, onOut); err != nil {
+		g.log.Warn("console turn end not published", "conversation", conversation, "messageId", messageID, "err", err)
+	}
 }

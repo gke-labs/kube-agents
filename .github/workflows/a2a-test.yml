@@ -39,11 +39,11 @@ on:
       # This job runs `make -C k8s-operator envtest-path`, so it depends on
       # that Makefile as surely as on its own sources.
       - "k8s-operator/Makefile"
-      # The gosec step builds the scanner from the operator's pin, so a gosec
+      # The gosec step builds the scanner from hack/gosec/go.mod's pin, so a gosec
       # bump there runs the scan here, instead of leaving a new finding for
       # the next a2a pull request to inherit.
-      - "k8s-operator/go.mod"
-      - "k8s-operator/go.sum"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
       # gateway/session_resources_test.go holds spawn.go's session-pod defaults
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
@@ -54,6 +54,17 @@ on:
       # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+      # mcpbridge/kube/parked_reasons_test.go holds discovery's park reasons
+      # equal to the operator's PlatformAgentParkedReasons, read from this file
+      # across the module line, so an operator-only edit of a park reason has
+      # to run it.
+      - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
+      # worker-adapter's scriptdelegate_test.go, childenv_test.go and
+      # profile_restart_test.go read the worker pod's env from the operator's
+      # pool file, and scriptdelegate_test.go runs the helper scripts' delegate
+      # client against the real worker, so an edit to either alone has to run it.
+      - "k8s-operator/internal/controller/agentprofile_pool.go"
+      - "agents/platform/scripts/delegate_client.py"
       # cmd/web-console/repositories_scale_test.go holds the console's
       # repository limit at or above the CRD's, read from the chart's copy of
       # the CRD, so a CRD-only edit of that limit has to run it.
@@ -98,6 +109,8 @@ on:
       - "agents/*/persona/**"
       - ".github/workflows/docker-publish-ghcr.yml"
       - "agents/platform/skills/fleet-audit/references/findings-document.md"
+      - "agents/platform/governance/onboarding_audit_sop.md"
+      - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
@@ -119,6 +132,11 @@ on:
       # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
       # across the module line, so a fixture-only change has to run it.
       - "tests/conformance/fixtures/credential-shapes.json"
+      # memory's served-forge and broker-key tests read these shared tables
+      # across the module line, as the broker's tests do.
+      - "tests/data/served_forge_keys.json"
+      - "tests/data/managed_repo_keys.json"
+      - "tests/data/github_registration_slugs.json"
       # gateway/teams_shortcut_test.go holds the sample Teams app manifest's
       # message action to the id the Teams adapter serves, read from this
       # file across the module line, so a manifest-only edit has to run it.
@@ -151,17 +169,14 @@ env:
 jobs:
   test:
     name: Run A2A Module Tests
-    # Pinned, not ubuntu-latest, as a test of where the runner queue is
-    # (#2943). In the week to 2026-12-07 a pull-request job on ubuntu-latest
-    # waited 46 to 54 minutes for a runner at the 90th percentile in weekday
-    # busy hours; a job on ubuntu-24.04 (Python Unit Tests) waited 6.6
-    # minutes. The pin also moves this job from the 26.04 image, which
-    # ubuntu-latest resolves to, to 24.04: an older node on PATH for the
-    # page-harness tests, an older C compiler under -race. Measure this
-    # job's wait again in the week of 2026-12-14 and record the result on
-    # #2943: keep the pin if the wait fell to match, put ubuntu-latest back
-    # if it did not.
-    runs-on: ubuntu-24.04
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the job runs on `ubuntu-24.04`, the release the pool's
+    # image has: ubuntu-latest resolves to 26.04, with a newer node on PATH
+    # for the page-harness tests and a newer C compiler under -race.
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     # A cold run (no Go cache: modules, the gosec and nats builds, and every
     # test binary under -race compiled from nothing) measured 22 minutes to
     # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the
@@ -191,10 +206,13 @@ jobs:
               - "a2a/**"
               - ".github/workflows/a2a-test.yml"
               - "k8s-operator/Makefile"
-              - "k8s-operator/go.mod"
-              - "k8s-operator/go.sum"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
+              - "k8s-operator/internal/controller/agentprofile_pool.go"
+              - "agents/platform/scripts/delegate_client.py"
               - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
@@ -214,6 +232,8 @@ jobs:
               - "agents/*/persona/**"
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
+              - "agents/platform/governance/onboarding_audit_sop.md"
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               - "agents/platform/plugins/incident_context/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
@@ -222,6 +242,9 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/data/served_forge_keys.json"
+              - "tests/data/managed_repo_keys.json"
+              - "tests/data/github_registration_slugs.json"
               - "docs/samples/teams-manifest.json"
               - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
@@ -335,14 +358,14 @@ jobs:
       # `Security Scanning`, so a finding here fails a check no pull request
       # can merge around, where a red elsewhere holds nothing. This module
       # declares no gosec of its own, so the binary is built from
-      # k8s-operator/go.mod's pin. No exclusions: every finding the scan
+      # hack/gosec/go.mod's pin. No exclusions: every finding the scan
       # reported on first run is annotated at its line with the reason, which
       # keeps each rule armed for the next line. `make gosec` runs the same
       # scan locally.
       - name: Run gosec
         if: steps.filter.outputs.a2a == 'true'
         run: |
-          go -C k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          go -C hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           cd a2a
           "$RUNNER_TEMP/gosec" ./...
 
@@ -351,11 +374,18 @@ jobs:
       # tests link from, and vet's results, before the step after this one
       # saves it; lib/answerscrub once more without -race, for the second
       # pass Run Tests makes over it. Go caches compiled packages, not linked
-      # binaries, so Run Tests still links each test binary, and on a warm run
-      # this step is cache reads plus one link per package. -exec makes these
-      # runs uncacheable as test results, so Run Tests runs every test.
+      # binaries, so Run Tests still links each test binary. Gated on the same
+      # condition as the save step below: pull requests, merge-queue runs,
+      # manual dispatches, and warm main pushes do not save the cache, so they
+      # skip the discarded pre-link and duplicate go vet and run go vet plus
+      # both go test passes directly in Run Tests. -exec makes these runs
+      # uncacheable as test results, so Run Tests runs every test.
       - name: Compile the test binaries
-        if: steps.filter.outputs.a2a == 'true'
+        if: >-
+          steps.filter.outputs.a2a == 'true'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.go-cache.outputs.cache-hit != 'true'
         working-directory: a2a
         run: |
           go vet ./...
@@ -416,7 +446,7 @@ jobs:
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
           # told otherwise, and the slowest package has run close to that
-          # under -race on this runner: dispatch took about 580 seconds on
+          # under -race on a hosted runner: dispatch took about 580 seconds on
           # 2026-12-04, before its tests ran in parallel. 20 minutes per
           # package stays inside the job's 45-minute timeout (needed on cold
           # Go cache) and leaves room for the suite to grow.

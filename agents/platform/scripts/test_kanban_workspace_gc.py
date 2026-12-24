@@ -181,6 +181,47 @@ class RemovableTest(unittest.TestCase):
             gc._removable(self.board.db, self.board.workspaces)
         self.assertIn("mode=ro", spy.call_args[0][0])
 
+    def _connect_recorder(self):
+        real_connect = sqlite3.connect
+        opened = []
+
+        def record(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            self.addCleanup(conn.close)
+            opened.append(conn)
+            return conn
+
+        return record, opened
+
+    def test_the_db_connection_is_closed_on_return(self):
+        """`with sqlite3.connect(...)` only manages transactions, not close()."""
+        self.board.add("t_16161617", "done")
+        record, opened = self._connect_recorder()
+        with patch.object(gc.sqlite3, "connect", side_effect=record):
+            gc._removable(self.board.db, self.board.workspaces)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+
+    def test_the_db_connection_is_closed_on_query_error(self):
+        empty_db = Path(self.tmp.name) / "empty.db"
+        sqlite3.connect(empty_db).close()
+        record, opened = self._connect_recorder()
+        with patch.object(gc.sqlite3, "connect", side_effect=record):
+            with self.assertRaises(sqlite3.OperationalError):
+                gc._removable(empty_db, self.board.workspaces)
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+
+    def test_the_db_is_opened_with_explicit_busy_timeout(self):
+        self.board.add("t_16161618", "done")
+        real_connect = sqlite3.connect
+        with patch.object(gc.sqlite3, "connect", wraps=real_connect) as spy:
+            gc._removable(self.board.db, self.board.workspaces)
+        self.assertTrue(spy.call_args.kwargs.get("uri"))
+        self.assertEqual(spy.call_args.kwargs.get("timeout"), gc.BOARD_BUSY_TIMEOUT_SECONDS)
+
 
 class LocalRemovalTest(unittest.TestCase):
     def setUp(self):

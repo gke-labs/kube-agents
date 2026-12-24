@@ -130,10 +130,66 @@ _before the define, above:_ `{{- define "kube-agents.helpersScriptPinShips" -}}`
 ```text
 "true" when the release renders the kube-agents-helpers-script-paths admission
 policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". It is the one
-guard for both halves: the policy template renders under it, and
-platform-agent-cr.yaml sets CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 on the broker
-under it. The broker serves its sa-role-watch routes only with that variable,
-so they are never on where the profile they trust isn't pinned.
+guard for all three: the policy template renders under it,
+platform-agent-cr.yaml sets CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1,
+CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1,
+CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES=1 and
+CREDENTIAL_PROXY_EOD_REPORT_ROUTES=1 on the broker under it, and
+kube-agents.profilePins sets the helpers entry's admissionPolicy from it. The
+broker serves its sa-role-watch, upgrade-readiness watch, listing-none watch and
+weekday recap routes only with those variables, and the operator renders
+sa-role-watch-canary and eod-event-watcher-daily-report-canary only where that
+admissionPolicy is true, so none of them is on where the profile they trust
+isn't pinned.
+```
+
+## kube-agents.helpersScriptPaths
+
+_before the define, above:_ `{{- define "kube-agents.helpersScriptPaths" -}}`
+
+```text
+The helpers profile's pinned scripts, as a JSON object of script name to path in
+the worker image (a2a/Dockerfile.worker puts them there). The chart's one source
+of these paths: the kube-agents-helpers-script-paths admission policy renders its
+CEL `pinned` map from it, the helpers profile's sa-role-watch and
+eod-event-watcher-daily-report entries take their paths from it, and
+kube-agents.profilePins hands it to the operator as the helpers entry's
+scriptPaths. upgrade-readiness-watch and listing-none-watch are pinned ahead of
+the profile listing them, so no entry by those names can point elsewhere. A path or name may not
+hold a single quote: the policy's CEL quotes them with it, and the render fails.
+```
+
+## kube-agents.helpersProfileShips
+
+_before the define, above:_ `{{- define "kube-agents.helpersProfileShips" -}}`
+
+```text
+"true" when profiles.yaml renders the helpers AgentProfile (platformAgent.enabled
+and profiles.helpers.enabled), else "". profiles.yaml and kube-agents.profilePins
+both read it: the operator's pins carry its value as the helpers entry's
+profileShips, true exactly where the chart ships the profile.
+```
+
+## kube-agents.profilePins
+
+_before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
+
+```text
+The pins of the profiles gated built-in rows run on, as one compact JSON object
+keyed by profile name: operator-deployment.yaml sets it, always, as the
+operator's KUBE_AGENTS_PROFILE_PINS (it replaced HELPERS_PROFILE_IMAGE_REPOSITORIES).
+Today only "helpers", present always: the admission policy can pin a hand-made
+helpers profile even where the chart ships none. The helpers entry:
+  admissionPolicy  true where kube-agents.helpersScriptPinShips holds, else false
+  profileShips     true where kube-agents.helpersProfileShips holds, else false
+  images           {harness, persona}: kube-agents.helpersProfileImageRepositories,
+                   the repositories the admission policy pins
+  scriptsOnly      true
+  tools            "none"
+  scriptPaths      kube-agents.helpersScriptPaths
+The operator withholds a gated row whose profile has no entry, or whose entry's
+admissionPolicy or profileShips is false, or whose live profile doesn't match the
+entry.
 ```
 
 ## kube-agents.thirdPartyImage
@@ -1332,8 +1388,10 @@ credentialsRef, a host that is a hostname and not GitHub's, and a namespace that
 is a GitLab group path, a self-managed forge (gitea) must
 name its host and credentialsRef, a bitbucket forge is at bitbucket.org with a credentialsRef and a
 workspace ID as its namespace, a bitbucket-datacenter forge names its host and credentialsRef and a
-project key as its namespace, only the Bitbucket providers accept an identity (an account UUID on
-bitbucket), only a self-managed forge may declare a port or plain http, and a repository must name a
+project key as its namespace, an azure-devops forge defaults to dev.azure.com (or names a self-hosted
+Azure DevOps Server host with optional caBundleRef, refusing caBundleRef on dev.azure.com) with a
+credentialsRef and an `<org>` or `<org>/<project>` namespace, only `bitbucket`, `bitbucket-datacenter`
+and `azure-devops` accept an identity (an account UUID on bitbucket; a bare GUID without braces or unique name on azure-devops), only a self-managed forge may declare a port or plain http, and a repository must name a
 declared forge, be neither empty nor the alias's `None`, and be qualified by a
 namespace if it is a bare name; and at most one repository has role gitops. The namespace checks matter beyond the error
 text: a single-forge declaration renders as the alias, so without them the
@@ -1352,11 +1410,11 @@ declares nothing -- reading it as a declaration would make it collide with the
 make.
 
 The provider list mirrors the CRD's enum on ForgeSpec.Provider. The self-managed list mirrors the
-providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the Bitbucket reserved
-domains mirror the bitbucket provider's ReservedDomains, and the GitLab, Gitea and Bitbucket
-namespace and identity patterns mirror gitlabNamespaceRegex, giteaNamespaceRegex,
-bitbucketWorkspaceRegex, bitbucketProjectKeyRegex and bitbucketAccountUUIDRegex, all in
-k8s-operator/api/v1alpha1.
+providers with AcceptsPort set (gitea), the host list mirrors githubHosts, the Bitbucket and Azure
+DevOps reserved domains (`$bitbucketReserved`, `$azureDevOpsReserved`) mirror their providers'
+ReservedDomains, and the GitLab, Gitea, Bitbucket and Azure DevOps namespace and identity patterns
+mirror gitlabNamespaceRegex, giteaNamespaceRegex, bitbucketWorkspaceRegex, bitbucketProjectKeyRegex,
+azureDevOpsNamespaceRegex, bitbucketAccountUUIDRegex and azureDevOpsIdentityRegex, all in k8s-operator/api/v1alpha1.
 ```
 
 _inside the define, above:_ `{{- $bitbucketReserved := "(^|\\.)(bitbucket\\.org|bitbucket\\.io|atlassian\\.com|atlassian\\.net)$" -}}`
@@ -2062,11 +2120,11 @@ The credential proxy's footprint entry with platformAgent.deployment.credentialP
 merged over it, per key, as resolveCredentialProxyResources does in the operator
 (k8s-operator/internal/controller/credential_proxy_manifests.go): a key the override
 carries replaces that number, a key it omits keeps footprint.yaml's -- with the exceptions below. The first
-follows the API server rather than the operator. The operator renders a CPU and a
+is the ephemeral-storage request. The operator renders a CPU and a
 memory request explicitly, so an override that raises only the limit leaves the request where
-the operator put it. It renders no ephemeral-storage request at all: the 8Gi request in
-footprint.yaml is the API server defaulting an absent request to the limit
-(scripts/generate_chart_footprint.py models the same rule), and that defaulting follows the
+the operator put it. It renders the ephemeral-storage request equal to the limit: the 8Gi
+request in footprint.yaml is that limit (scripts/generate_chart_footprint.py counts an absent
+request at the limit, the same figure), and the request follows the
 override's limit, so `limits: {ephemeral-storage: 10Gi}` alone is a 10Gi request too. Summing
 it at 8Gi would pass a quota the pod is then refused on. kube-agents.workloadResources
 applies the request-follows-limit rule to every key, which is right for a chart workload
@@ -2113,8 +2171,11 @@ merged over it, per key, as resolveShellSandboxResources does in the operator
 the credential proxy's, including the ephemeral-storage rule: the shell declares no
 ephemeral-storage at all (footprint.yaml carries 0 on both sides), so an override of
 limits.ephemeral-storage alone is a request of that size too, by the API server's
-defaulting. Takes (dict "workload" <footprint entry> "override" <resources block>) and
-returns the entry's six numbers and pod count as JSON.
+defaulting. Takes (dict "workload" <footprint entry> "override" <resources block>
+"autopilot" <bool> "tier" <small|medium|fleet>) and returns the entry's six numbers and
+pod count as JSON. autopilot and tier go to kube-agents.overriddenPodFootprint with the
+container shellSandbox, so on GKE Autopilot the entry starts from the tier's Autopilot
+requests.
 ```
 
 ## kube-agents.shellSandboxOverrideRefused
@@ -2148,14 +2209,21 @@ _before the define, above:_ `{{- define "kube-agents.overriddenPodFootprint" -}}
 The arithmetic behind the two footprint helpers above: a footprint entry with a
       per-key resources override merged over it, the ephemeral-storage request following
       an override of the limit unless set explicitly. The caller has run the container's
-      shape check on the override first, so every quantity here parses.
+      shape check on the override first, so every quantity here parses. Takes "autopilot",
+      "tier" and "container" (credentialProxy when absent, else shellSandbox) beside the
+      entry and the override. A limit set alone below the request lowers the request to
+      it, and on GKE Autopilot a CPU request the override does not set is lowered to
+      1 vCPU per GiB of the memory request, in 250m steps, as the operator clamps it
+      (clampAutopilotOverrideRequests).
 ```
 
 _inside the define, above:_ `{{- if .autopilot -}}`
 
 ```text
 On Autopilot the operator's default requests are the Autopilot pair, not the
-      Standard pair footprint.yaml was summed from.
+      Standard pair footprint.yaml was summed from: the proxy's from its defaults with
+      the tier laid over them, any other container's from the tier row's
+      autopilotRequests, which the small tier does not carry.
 ```
 
 _inside the define, above:_ `{{- with include "kube-agents.declaredQuantity" (dict "value" (index $req "cpu") "fallback" "") -}}`
@@ -2211,7 +2279,7 @@ default output cap, 544Mi (k8s-operator/internal/controller/credential_proxy_man
 tests/test_credential_proxy_sizing_parity.py holds them equal, the floor to the operator's and
 the broker's declared copies; each side's own test holds its copy to its formula. Change all
 sides together.
-The defaults carry no ephemeral-storage request because the operator renders none.
+The defaults carry no ephemeral-storage request because the operator renders it from the limit.
 autopilotRequests are the requests on GKE Autopilot (credentialProxyAutopilotCPURequest and
 credentialProxyAutopilotMemoryRequest), where the limits are clamped to the requests and only
 the request buys CPU; the quota preflight counts them where kube-agents.gkeAutopilot holds.
@@ -2251,11 +2319,15 @@ _before the define, above:_ `{{- define "kube-agents.sizingTierRows" -}}`
 The medium and fleet rows for the three sized containers: for each, the keys
       the row changes from the small row (the defaults above and in footprint.yaml).
       Copies of the credentialProxyMedium*, credentialProxyFleet*,
-      agentAPIAuthMediumMemoryLimit, agentAPIAuthFleetMemoryLimit and
-      shellSandboxFleetMemoryLimit constants in
+      agentAPIAuthMediumMemoryLimit, agentAPIAuthFleetMemoryLimit,
+      shellSandboxFleetMemoryLimit, agentAPIAuth{Medium,Fleet}Autopilot*Request and
+      shellSandbox{Medium,Fleet}Autopilot*Request constants in
       k8s-operator/internal/controller/sizing_profile.go;
       tests/test_sizing_profile_parity.py holds them equal. autopilotRequests are
-      the proxy's requests on GKE Autopilot, as in credentialProxyDefaults.
+      a container's requests on GKE Autopilot: the proxy's as in
+      credentialProxyDefaults, and the sidecar's and the shell's 500m and 2Gi on
+      medium, 1 CPU and 4Gi on fleet. The sidecar and the shell have no Standard
+      requests in a row: off Autopilot they keep the small row's.
 ```
 
 ## kube-agents.sizingTierOverlay
@@ -2306,9 +2378,12 @@ _before the define, above:_ `{{- define "kube-agents.sizingTierFootprintEntry" -
 A footprint entry at a sizing tier: the entry's six numbers with the tier row's
       requests and limits written over them, parsed as the footprint records them, so the
       override helpers merge over the row the operator renders. An ephemeral-storage
-      limit in a row sets the request too (the API server defaults it so). Takes
-      (dict "workload" <footprint entry> "tier" <name> "container" <key>) and returns the
-      entry as JSON. The small tier returns the entry unchanged.
+      limit in a row sets the request too (the pod requests its limit). Takes
+      (dict "workload" <footprint entry> "tier" <name> "container" <key> "autopilot"
+      <bool>) and returns the entry as JSON. With autopilot set, a row's
+      autopilotRequests are written in place of its requests; the quota preflight
+      passes false and leaves the Autopilot requests to the two footprint helpers.
+      The small tier returns the entry unchanged.
 ```
 
 ## kube-agents.gkeAutopilot
@@ -2603,7 +2678,9 @@ The row the override merges over: the small defaults with the release's sizing
         tier laid over them (kube-agents.agentAPIAuthRow), as resolveAgentAPIAuthResources
         starts from the tier's row in the operator. Under small the row is the defaults
         and the delta is the override's alone; under medium or fleet the row's raised
-        memory limit is part of the delta on every key the override leaves alone.
+        memory limit is part of the delta on every key the override leaves alone, and
+        on GKE Autopilot so are the row's autopilotRequests. The refusal rule is read
+        against the Standard row, as the operator's validator reads it.
 ```
 
 _inside the define, above:_ `{{- $mCpuReq := $rowCpuReq -}}{{- with include "kube-agents.declaredQuantity" (dict "value" (index $aaReq "cpu") "fallba`
@@ -2755,8 +2832,8 @@ The credential proxy and the shell sandbox are the operator-rendered workloads o
         the defaults the operator then renders: under auto, a proxy request set alone
         between the small and the fleet limits renders and is refused at the small tier. An
         ephemeral-storage limit set alone is counted as a request of that size too: the
-        operator renders no ephemeral-storage request and the API server defaults it to
-        the limit. On GKE Autopilot the proxy's helper runs without an override too,
+        operator renders the ephemeral-storage request equal to the limit where the
+        override sets none. On GKE Autopilot the proxy's helper runs without an override too,
         because the operator requests more there than footprint.yaml records. The
         agent-api-auth sidecar has a sizing override too, but it is a
         container of the agent pod, so its delta is added to agentPod above rather than
@@ -2769,9 +2846,10 @@ _inside the define, above:_ `{{- $sizingTier := include "kube-agents.sizingTier"
 platformAgent.deployment.sizingProfile: the proxy's and the shell's footprint
         entries are the small row, so under medium or fleet each entry is first taken
         to the tier's row (kube-agents.sizingTierFootprintEntry), and the override, the
-        Autopilot requests and the refusal rule are then read against that row, as the
-        operator reads them. auto counts as small: the operator promotes it later behind
-        its own ResourceQuota check.
+        Autopilot requests (the proxy's, and under medium or fleet the shell's) and the
+        refusal rule are then read against that row, as the operator reads them. auto
+        counts as small: the operator promotes it later behind its own ResourceQuota
+        check.
 ```
 
 _inside the define, above:_ `{{- /* footprint.yaml counts the bus at the default three NATS servers. With`

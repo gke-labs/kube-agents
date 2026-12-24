@@ -13,8 +13,11 @@ Two tables, one per route family, and a third family that reuses the Pub/Sub
 half of the first:
 
 - `/v1/watcher/gcp/<host>/<path>`: the GKE `clusters.get` the watchers use to
-  learn a cluster's Autopilot bit, and the four Pub/Sub calls the drift detector
-  makes, each pinned to the one subscription the operator configured.
+  learn a cluster's Autopilot bit, the four Pub/Sub calls the drift detector
+  makes (each pinned to the one subscription the operator configured), and the
+  narrow read-only Cloud Monitoring `timeSeries` reads (`GET` only, project ID
+  only, strictly parsed Stage 1 and Stage 2 ComputeClass metrics filters with
+  canonical query rebuilding and series-level exclusion/hold filtering).
 - `/v1/pubsub/gcp/<host>/<path>`: the same four Pub/Sub calls for the gateway's
   Pub/Sub platform adapter (agentplugins/pubsub-platform), under the `chat`
   role, pinned to the set of subscriptions the operator rendered from the
@@ -45,9 +48,12 @@ Standard library only, like `api_policy`. `Decision` is reused from
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import re
-from typing import Any
+from typing import Any, Callable
+import urllib.parse
 
 from command_policy import Decision
 import credential_proxy_client
@@ -65,15 +71,19 @@ METHOD_POST = "POST"
 DEFAULT_UNIVERSE_DOMAIN = credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
 GKE_SERVICE_NAME = "container"
 PUBSUB_SERVICE_NAME = "pubsub"
+MONITORING_SERVICE_NAME = "monitoring"
 GKE_HOST = f"{GKE_SERVICE_NAME}.{DEFAULT_UNIVERSE_DOMAIN}"
 PUBSUB_HOST = f"{PUBSUB_SERVICE_NAME}.{DEFAULT_UNIVERSE_DOMAIN}"
+MONITORING_HOST = f"{MONITORING_SERVICE_NAME}.{DEFAULT_UNIVERSE_DOMAIN}"
 
 # Rule ids, in the order the evaluators answer.
 RULE_GCP_METHOD = "gcp.watcher.method"
 RULE_GCP_ROUTE = "gcp.watcher.route"
 RULE_GCP_SUBSCRIPTION = "gcp.watcher.subscription"
 RULE_GCP_BODY = "gcp.watcher.body"
+RULE_GCP_QUERY = "gcp.watcher.query"
 RULE_GCP_CLUSTER_GET = "gcp.watcher.cluster-get"
+RULE_GCP_MONITORING_TIMESERIES = "gcp.watcher.monitoring-timeseries-list"
 RULE_PUBSUB_METHOD = "gcp.pubsub.method"
 RULE_PUBSUB_ROUTE = "gcp.pubsub.route"
 RULE_PUBSUB_SUBSCRIPTION = "gcp.pubsub.subscription"
@@ -109,6 +119,158 @@ SUBSCRIPTION = r"[A-Za-z][A-Za-z0-9._~+%-]{2,254}"
 _GKE_CLUSTER_GET = re.compile(rf"v1/projects/{PROJECT_REF}/locations/{LOCATION}/clusters/{CLUSTER}")
 _PUBSUB_SUBSCRIPTION = re.compile(
     rf"v1/(?P<sub>projects/{PUBSUB_PROJECT}/subscriptions/{SUBSCRIPTION})(?P<verb>:pull|:acknowledge|:modifyAckDeadline)?"
+)
+# Cloud Monitoring `timeSeries` reads for ComputeClass stockout detection:
+# project ID only (never a numeric project number), GET only, and only the two
+# autoscaler ComputeClass metrics with strictly parsed filters and query keys.
+MONITORING_STAGE_PENDING_PODS = "pending-pods"
+MONITORING_STAGE_FAILED_PROVISIONING = "failed-provisioning"
+MONITORING_METRIC_PENDING_PODS = "kubernetes.io/autoscaler/cluster_pending_pods_per_ccc"
+MONITORING_METRIC_FAILED_PROVISIONING = (
+    "kubernetes.io/autoscaler/cluster_node_provisioning_failed_attempts_count_per_ccc"
+)
+MONITORING_LABEL_USER_POD = "user_pod"
+MONITORING_LABEL_UNABLE_TO_PROVISION = "unable_to_provision"
+MONITORING_RESOURCE_K8S_ENTITY = "k8s_entity"
+MONITORING_ENTITY_TYPE_COMPUTE_CLASS = "ComputeClass"
+MONITORING_FILTER_AND = " AND "
+MONITORING_FILTER_EQUALS = "="
+MONITORING_QUOTE = '"'
+MONITORING_ONE_OF_PREFIX = "one_of("
+MONITORING_ONE_OF_SUFFIX = ")"
+MONITORING_ONE_OF_SEPARATOR = ","
+MONITORING_SPACE = " "
+MONITORING_ONE_OF_MIN = 1
+MONITORING_ONE_OF_MAX = 50
+MONITORING_MIN_PAGE_SIZE = 1
+MONITORING_MAX_PAGE_SIZE = 20000
+MONITORING_PAGE_TOKEN_MAX_LENGTH = 2048
+MONITORING_ENTITY_NAME_MAX_LENGTH = 253
+MONITORING_TIMESTAMP_FRAC_DIGITS = 9
+MONITORING_TIMESTAMP_PAD_CHAR = "0"
+MONITORING_QUERY_PAIR_SEPARATOR = "&"
+MONITORING_QUERY_KV_SEPARATOR = "="
+MONITORING_QUERY_REFUSED_SEPARATOR = ";"
+MONITORING_QUERY_DECODE_ERRORS = "strict"
+MONITORING_QUERY_FILTER = "filter"
+MONITORING_QUERY_START_TIME = "interval.startTime"
+MONITORING_QUERY_END_TIME = "interval.endTime"
+MONITORING_QUERY_VIEW = "view"
+MONITORING_QUERY_PAGE_SIZE = "pageSize"
+MONITORING_QUERY_PAGE_TOKEN = "pageToken"
+MONITORING_QUERY_ALT = "alt"
+MONITORING_QUERY_PRETTY_PRINT = "prettyPrint"
+MONITORING_QUERY_ALIGNMENT_PERIOD = "aggregation.alignmentPeriod"
+MONITORING_QUERY_PER_SERIES_ALIGNER = "aggregation.perSeriesAligner"
+MONITORING_VIEW_FULL = "FULL"
+MONITORING_STAGE2_ALIGNMENT_PERIOD = "86400s"
+MONITORING_STAGE2_PER_SERIES_ALIGNER = "ALIGN_SUM"
+MONITORING_ALLOWED_ALT_VALUES = frozenset({"json"})
+MONITORING_ALLOWED_PRETTY_PRINT_VALUES = frozenset({"true", "false"})
+MONITORING_STAGE1_QUERY_KEYS = frozenset(
+    {
+        MONITORING_QUERY_FILTER,
+        MONITORING_QUERY_START_TIME,
+        MONITORING_QUERY_END_TIME,
+        MONITORING_QUERY_VIEW,
+        MONITORING_QUERY_PAGE_SIZE,
+        MONITORING_QUERY_PAGE_TOKEN,
+        MONITORING_QUERY_ALT,
+        MONITORING_QUERY_PRETTY_PRINT,
+    }
+)
+MONITORING_STAGE2_QUERY_KEYS = MONITORING_STAGE1_QUERY_KEYS | frozenset(
+    {
+        MONITORING_QUERY_ALIGNMENT_PERIOD,
+        MONITORING_QUERY_PER_SERIES_ALIGNER,
+    }
+)
+MONITORING_FILTER_METRIC_TYPE = "metric.type"
+MONITORING_FILTER_METRIC_LABEL_TYPE = "metric.labels.type"
+MONITORING_FILTER_METRIC_LABEL_REASON = "metric.labels.reason"
+MONITORING_FILTER_RESOURCE_TYPE = "resource.type"
+MONITORING_FILTER_ENTITY_TYPE = "resource.labels.entity_type"
+MONITORING_FILTER_PROJECT_ID = "resource.labels.project_id"
+MONITORING_FILTER_LOCATION = "resource.labels.location"
+MONITORING_FILTER_CLUSTER_NAME = "resource.labels.cluster_name"
+MONITORING_FILTER_ENTITY_NAME = "resource.labels.entity_name"
+MONITORING_STAGE1_FILTER_KEYS = frozenset(
+    {
+        MONITORING_FILTER_METRIC_TYPE,
+        MONITORING_FILTER_METRIC_LABEL_TYPE,
+        MONITORING_FILTER_METRIC_LABEL_REASON,
+        MONITORING_FILTER_RESOURCE_TYPE,
+        MONITORING_FILTER_ENTITY_TYPE,
+        MONITORING_FILTER_PROJECT_ID,
+        MONITORING_FILTER_CLUSTER_NAME,
+    }
+)
+MONITORING_STAGE2_FILTER_KEYS = frozenset(
+    {
+        MONITORING_FILTER_METRIC_TYPE,
+        MONITORING_FILTER_RESOURCE_TYPE,
+        MONITORING_FILTER_ENTITY_TYPE,
+        MONITORING_FILTER_PROJECT_ID,
+        MONITORING_FILTER_LOCATION,
+        MONITORING_FILTER_CLUSTER_NAME,
+        MONITORING_FILTER_ENTITY_NAME,
+    }
+)
+MONITORING_QUOTED_METRIC_PENDING_PODS = f"{MONITORING_QUOTE}{MONITORING_METRIC_PENDING_PODS}{MONITORING_QUOTE}"
+MONITORING_QUOTED_METRIC_FAILED_PROVISIONING = (
+    f"{MONITORING_QUOTE}{MONITORING_METRIC_FAILED_PROVISIONING}{MONITORING_QUOTE}"
+)
+MONITORING_QUOTED_LABEL_USER_POD = f"{MONITORING_QUOTE}{MONITORING_LABEL_USER_POD}{MONITORING_QUOTE}"
+MONITORING_QUOTED_LABEL_UNABLE_TO_PROVISION = (
+    f"{MONITORING_QUOTE}{MONITORING_LABEL_UNABLE_TO_PROVISION}{MONITORING_QUOTE}"
+)
+MONITORING_QUOTED_RESOURCE_K8S_ENTITY = f"{MONITORING_QUOTE}{MONITORING_RESOURCE_K8S_ENTITY}{MONITORING_QUOTE}"
+MONITORING_QUOTED_ENTITY_TYPE_COMPUTE_CLASS = (
+    f"{MONITORING_QUOTE}{MONITORING_ENTITY_TYPE_COMPUTE_CLASS}{MONITORING_QUOTE}"
+)
+# Built-in Autopilot ComputeClass names carry uppercase letters (`Balanced`,
+# `Scale-Out`, `Performance`, `Accelerator`), while custom CRDs are DNS-1123
+# names. Neither contains spaces, quotes, slashes, or filter operators.
+MONITORING_ENTITY_NAME = rf"[A-Za-z0-9._-]{{1,{MONITORING_ENTITY_NAME_MAX_LENGTH}}}"
+_MONITORING_TIMESERIES = re.compile(rf"v3/projects/(?P<project>{PROJECT})/timeSeries")
+_MONITORING_ENCODED_SEMICOLON_RE = re.compile(r"%3b", re.IGNORECASE)
+_MONITORING_BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_MONITORING_FILTER_CLAUSE_RE = re.compile(r"(?P<key>[a-z][a-z0-9_.]*)=(?P<value>.+)")
+_MONITORING_QUOTED_CLUSTER_RE = re.compile(rf"{MONITORING_QUOTE}(?P<cluster>{CLUSTER}){MONITORING_QUOTE}")
+_MONITORING_QUOTED_LOCATION_RE = re.compile(rf"{MONITORING_QUOTE}(?P<location>{LOCATION}){MONITORING_QUOTE}")
+_MONITORING_QUOTED_ENTITY_NAME_RE = re.compile(
+    rf"{MONITORING_QUOTE}(?P<entity>{MONITORING_ENTITY_NAME}){MONITORING_QUOTE}"
+)
+_MONITORING_TIMESTAMP_RE = re.compile(
+    rf"(?P<year>[0-9]{{4}})-(?P<month>[0-9]{{2}})-(?P<day>[0-9]{{2}})"
+    rf"T(?P<hour>[0-9]{{2}}):(?P<minute>[0-9]{{2}}):(?P<second>[0-9]{{2}})"
+    rf"(?:\.(?P<frac>[0-9]{{1,{MONITORING_TIMESTAMP_FRAC_DIGITS}}}))?Z"
+)
+_MONITORING_PAGE_SIZE_RE = re.compile(r"[1-9][0-9]{0,4}")
+# Printable non-space ASCII; raw and percent-encoded `;` are refused at query entry.
+_MONITORING_PAGE_TOKEN_RE = re.compile(rf"[\x21-\x7e]{{1,{MONITORING_PAGE_TOKEN_MAX_LENGTH}}}")
+MONITORING_RESPONSE_SERIES_KEY = "timeSeries"
+MONITORING_RESPONSE_EXECUTION_ERRORS_KEY = "executionErrors"
+# Keeps the same two extra fields as monitoring_exclusion.ANSWER_KEYS
+# (`nextPageToken`, `unit`). Unlike the profile relay (which strips
+# `executionErrors` and still answers 200), this watcher route fails closed
+# with MonitoringExecutionErrors (-> 502) whenever `executionErrors` is
+# present and neither null nor `[]`, so partial reads never look empty and
+# upstream error text (which can name projects in a metrics scope) is never
+# relayed.
+MONITORING_RESPONSE_EXTRA_FIELDS = ("nextPageToken", "unit")
+MONITORING_SERIES_RESOURCE_KEY = "resource"
+MONITORING_SERIES_LABELS_KEY = "labels"
+MONITORING_LABEL_PROJECT_ID = "project_id"
+MONITORING_LABEL_LOCATION = "location"
+MONITORING_LABEL_CLUSTER_NAME = "cluster_name"
+MONITORING_JSON_SEPARATORS = (",", ":")
+MONITORING_JSON_ENCODING = "utf-8"
+WATCHER_GCP_HOST_MESSAGE = "The watcher relay reaches the GKE, Pub/Sub and Cloud Monitoring APIs only."
+MONITORING_ROUTE_MESSAGE = "The watcher relay lists Cloud Monitoring timeSeries for a project ID only."
+MONITORING_METHOD_MESSAGE = "Cloud Monitoring timeSeries is read with GET."
+MONITORING_QUERY_MESSAGE = (
+    "That Cloud Monitoring timeSeries query is outside the watcher's ComputeClass metrics filter."
 )
 # The body keys each Pub/Sub POST may carry, and the type of each.
 PUBSUB_BODIES: dict[str, dict[str, type]] = {
@@ -306,12 +468,17 @@ CLUSTER_FIELDS = frozenset(
     {"name", "location", "status", "endpoint", "controlPlaneEndpointsConfig", "autopilot", "currentNodeCount"}
 )
 CLUSTER_MASTER_AUTH_FIELDS = frozenset({"clusterCaCertificate"})
+CLUSTER_NODE_POOL_FIELDS = frozenset({"name"})
 # Google API partial-response `fields` selectors matching `project_cluster` and
 # `watcher_cluster_address`, so high node-pool clusters stay far under the
-# broker's 8 MiB response cap and `masterAuth.clientKey` is never sent over the
-# wire.
+# broker's 8 MiB response cap (only `nodePools/name` is requested for
+# fleet-shape counting) and `masterAuth.clientKey` is never sent over the wire.
 GKE_CLUSTER_UPSTREAM_FIELDS = ",".join(
-    (*sorted(CLUSTER_FIELDS), *(f"masterAuth/{f}" for f in sorted(CLUSTER_MASTER_AUTH_FIELDS)))
+    (
+        *sorted(CLUSTER_FIELDS),
+        *(f"masterAuth/{f}" for f in sorted(CLUSTER_MASTER_AUTH_FIELDS)),
+        *(f"nodePools/{f}" for f in sorted(CLUSTER_NODE_POOL_FIELDS)),
+    )
 )
 WATCHER_ENDPOINT_UPSTREAM_FIELDS = (
     "endpoint,controlPlaneEndpointsConfig,masterAuth/clusterCaCertificate"
@@ -369,6 +536,13 @@ def project_cluster(body: bytes) -> bytes | None:
     master_auth = cluster.get("masterAuth")
     if isinstance(master_auth, dict):
         kept["masterAuth"] = {k: v for k, v in master_auth.items() if k in CLUSTER_MASTER_AUTH_FIELDS}
+    node_pools = cluster.get("nodePools")
+    if isinstance(node_pools, list):
+        kept["nodePools"] = [
+            {k: v for k, v in pool.items() if k in CLUSTER_NODE_POOL_FIELDS}
+            for pool in node_pools
+            if isinstance(pool, dict)
+        ]
     return json.dumps(kept, separators=(",", ":")).encode()
 
 
@@ -424,6 +598,347 @@ def pubsub_host(universe_domain: str = DEFAULT_UNIVERSE_DOMAIN) -> str:
     return credential_proxy_client.google_api_host(PUBSUB_SERVICE_NAME, universe_domain)
 
 
+def monitoring_host(universe_domain: str = DEFAULT_UNIVERSE_DOMAIN) -> str:
+    return credential_proxy_client.google_api_host(MONITORING_SERVICE_NAME, universe_domain)
+
+
+@dataclass(frozen=True)
+class MonitoringTimeSeriesQuery:
+    """Validated watcher Cloud Monitoring `timeSeries` request ready for upstream forwarding."""
+
+    project: str
+    stage: str
+    clusters: tuple[str, ...]
+    location: str | None
+    entity_name: str | None
+    rebuilt_query: str
+
+
+def _parse_rfc3339_utc(value: str) -> tuple[int, int, int, int, int, int, int] | None:
+    """Parse an RFC 3339 UTC timestamp ending in `Z` into a sortable 7-tuple."""
+    match = _MONITORING_TIMESTAMP_RE.fullmatch(value)
+    if match is None:
+        return None
+    year = int(match.group("year"))
+    month = int(match.group("month"))
+    day = int(match.group("day"))
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute"))
+    second = int(match.group("second"))
+    try:
+        datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    frac = match.group("frac") or ""
+    nanos = int(frac.ljust(MONITORING_TIMESTAMP_FRAC_DIGITS, MONITORING_TIMESTAMP_PAD_CHAR))
+    return (year, month, day, hour, minute, second, nanos)
+
+
+def _parse_monitoring_cluster_selector(raw_value: str) -> tuple[tuple[str, ...], bool] | None:
+    """Parse Stage 1's `cluster_name` RHS (`"<cluster>"` or `one_of("<c1>",...)`)."""
+    single = _MONITORING_QUOTED_CLUSTER_RE.fullmatch(raw_value)
+    if single is not None:
+        return (single.group("cluster"),), False
+    if not (
+        raw_value.startswith(MONITORING_ONE_OF_PREFIX)
+        and raw_value.endswith(MONITORING_ONE_OF_SUFFIX)
+    ):
+        return None
+    inner = raw_value[len(MONITORING_ONE_OF_PREFIX) : -len(MONITORING_ONE_OF_SUFFIX)]
+    if not inner:
+        return None
+    parts = inner.split(MONITORING_ONE_OF_SEPARATOR)
+    if not (MONITORING_ONE_OF_MIN <= len(parts) <= MONITORING_ONE_OF_MAX):
+        return None
+    clusters: list[str] = []
+    for index, raw_part in enumerate(parts):
+        part = raw_part[1:] if index > 0 and raw_part.startswith(MONITORING_SPACE) else raw_part
+        match = _MONITORING_QUOTED_CLUSTER_RE.fullmatch(part)
+        if match is None:
+            return None
+        clusters.append(match.group("cluster"))
+    return tuple(clusters), True
+
+
+def _parse_monitoring_filter(
+    raw_filter: str, path_project: str
+) -> tuple[str, tuple[str, ...], str | None, str | None, str] | None:
+    """Parse and canonically rebuild a Stage 1 or Stage 2 ComputeClass Monitoring filter."""
+    if not raw_filter:
+        return None
+    clauses: dict[str, str] = {}
+    for raw_clause in raw_filter.split(MONITORING_FILTER_AND):
+        match = _MONITORING_FILTER_CLAUSE_RE.fullmatch(raw_clause)
+        if match is None:
+            return None
+        key = match.group("key")
+        value = match.group("value")
+        if key in clauses:
+            return None
+        clauses[key] = value
+    metric_type = clauses.get(MONITORING_FILTER_METRIC_TYPE)
+    expected_project = f"{MONITORING_QUOTE}{path_project}{MONITORING_QUOTE}"
+    if metric_type == MONITORING_QUOTED_METRIC_PENDING_PODS:
+        if set(clauses) != MONITORING_STAGE1_FILTER_KEYS:
+            return None
+        if (
+            clauses[MONITORING_FILTER_METRIC_LABEL_TYPE] != MONITORING_QUOTED_LABEL_USER_POD
+            or clauses[MONITORING_FILTER_METRIC_LABEL_REASON] != MONITORING_QUOTED_LABEL_UNABLE_TO_PROVISION
+            or clauses[MONITORING_FILTER_RESOURCE_TYPE] != MONITORING_QUOTED_RESOURCE_K8S_ENTITY
+            or clauses[MONITORING_FILTER_ENTITY_TYPE] != MONITORING_QUOTED_ENTITY_TYPE_COMPUTE_CLASS
+            or clauses[MONITORING_FILTER_PROJECT_ID] != expected_project
+        ):
+            return None
+        parsed_clusters = _parse_monitoring_cluster_selector(clauses[MONITORING_FILTER_CLUSTER_NAME])
+        if parsed_clusters is None:
+            return None
+        clusters, is_one_of = parsed_clusters
+        if is_one_of:
+            quoted_list = MONITORING_ONE_OF_SEPARATOR.join(
+                f"{MONITORING_QUOTE}{cluster}{MONITORING_QUOTE}" for cluster in clusters
+            )
+            cluster_expr = f"{MONITORING_ONE_OF_PREFIX}{quoted_list}{MONITORING_ONE_OF_SUFFIX}"
+        else:
+            cluster_expr = f"{MONITORING_QUOTE}{clusters[0]}{MONITORING_QUOTE}"
+        canonical = MONITORING_FILTER_AND.join(
+            (
+                f"{MONITORING_FILTER_METRIC_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_METRIC_PENDING_PODS}",
+                f"{MONITORING_FILTER_METRIC_LABEL_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_LABEL_USER_POD}",
+                f"{MONITORING_FILTER_METRIC_LABEL_REASON}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_LABEL_UNABLE_TO_PROVISION}",
+                f"{MONITORING_FILTER_RESOURCE_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_RESOURCE_K8S_ENTITY}",
+                f"{MONITORING_FILTER_ENTITY_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_ENTITY_TYPE_COMPUTE_CLASS}",
+                f"{MONITORING_FILTER_PROJECT_ID}{MONITORING_FILTER_EQUALS}{expected_project}",
+                f"{MONITORING_FILTER_CLUSTER_NAME}{MONITORING_FILTER_EQUALS}{cluster_expr}",
+            )
+        )
+        return MONITORING_STAGE_PENDING_PODS, clusters, None, None, canonical
+    if metric_type == MONITORING_QUOTED_METRIC_FAILED_PROVISIONING:
+        if set(clauses) != MONITORING_STAGE2_FILTER_KEYS:
+            return None
+        if (
+            clauses[MONITORING_FILTER_RESOURCE_TYPE] != MONITORING_QUOTED_RESOURCE_K8S_ENTITY
+            or clauses[MONITORING_FILTER_ENTITY_TYPE] != MONITORING_QUOTED_ENTITY_TYPE_COMPUTE_CLASS
+            or clauses[MONITORING_FILTER_PROJECT_ID] != expected_project
+        ):
+            return None
+        loc_match = _MONITORING_QUOTED_LOCATION_RE.fullmatch(clauses[MONITORING_FILTER_LOCATION])
+        cluster_match = _MONITORING_QUOTED_CLUSTER_RE.fullmatch(clauses[MONITORING_FILTER_CLUSTER_NAME])
+        entity_match = _MONITORING_QUOTED_ENTITY_NAME_RE.fullmatch(clauses[MONITORING_FILTER_ENTITY_NAME])
+        if loc_match is None or cluster_match is None or entity_match is None:
+            return None
+        location = loc_match.group("location")
+        cluster = cluster_match.group("cluster")
+        entity_name = entity_match.group("entity")
+        if entity_name in DOT_SEGMENTS:
+            return None
+        canonical = MONITORING_FILTER_AND.join(
+            (
+                f"{MONITORING_FILTER_METRIC_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_METRIC_FAILED_PROVISIONING}",
+                f"{MONITORING_FILTER_RESOURCE_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_RESOURCE_K8S_ENTITY}",
+                f"{MONITORING_FILTER_ENTITY_TYPE}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTED_ENTITY_TYPE_COMPUTE_CLASS}",
+                f"{MONITORING_FILTER_PROJECT_ID}{MONITORING_FILTER_EQUALS}{expected_project}",
+                f"{MONITORING_FILTER_LOCATION}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTE}{location}{MONITORING_QUOTE}",
+                f"{MONITORING_FILTER_CLUSTER_NAME}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTE}{cluster}{MONITORING_QUOTE}",
+                f"{MONITORING_FILTER_ENTITY_NAME}{MONITORING_FILTER_EQUALS}{MONITORING_QUOTE}{entity_name}{MONITORING_QUOTE}",
+            )
+        )
+        return MONITORING_STAGE_FAILED_PROVISIONING, (cluster,), location, entity_name, canonical
+    return None
+
+
+def parse_monitoring_timeseries_request(path: str, query: str) -> MonitoringTimeSeriesQuery | None:
+    """Validate and canonically rebuild a watcher Cloud Monitoring `timeSeries` request.
+
+    Raw keys are matched un-decoded against the stage allowlist so percent-encoded
+    or BOM-prefixed key spellings cannot smuggle duplicate parameters past the
+    parser. Both raw `;` and percent-encoded `%3B`/`%3b` are refused.
+    """
+    path_match = _MONITORING_TIMESERIES.fullmatch(path)
+    if (
+        path_match is None
+        or not query
+        or MONITORING_QUERY_REFUSED_SEPARATOR in query
+        or _MONITORING_ENCODED_SEMICOLON_RE.search(query) is not None
+    ):
+        return None
+    path_project = path_match.group("project")
+    params: dict[str, str] = {}
+    for piece in query.split(MONITORING_QUERY_PAIR_SEPARATOR):
+        if not piece or MONITORING_QUERY_KV_SEPARATOR not in piece:
+            return None
+        raw_key, raw_value = piece.split(MONITORING_QUERY_KV_SEPARATOR, 1)
+        if raw_key not in MONITORING_STAGE2_QUERY_KEYS or raw_key in params:
+            return None
+        if _MONITORING_BAD_PERCENT_RE.search(raw_value) is not None:
+            return None
+        try:
+            value = urllib.parse.unquote_plus(raw_value, errors=MONITORING_QUERY_DECODE_ERRORS)
+        except UnicodeDecodeError:
+            return None
+        params[raw_key] = value
+    raw_filter = params.get(MONITORING_QUERY_FILTER)
+    start_raw = params.get(MONITORING_QUERY_START_TIME)
+    end_raw = params.get(MONITORING_QUERY_END_TIME)
+    view_raw = params.get(MONITORING_QUERY_VIEW)
+    if (
+        raw_filter is None
+        or start_raw is None
+        or end_raw is None
+        or view_raw != MONITORING_VIEW_FULL
+    ):
+        return None
+    start_ts = _parse_rfc3339_utc(start_raw)
+    end_ts = _parse_rfc3339_utc(end_raw)
+    if start_ts is None or end_ts is None or start_ts > end_ts:
+        return None
+    parsed_filter = _parse_monitoring_filter(raw_filter, path_project)
+    if parsed_filter is None:
+        return None
+    stage, clusters, location, entity_name, canonical_filter = parsed_filter
+    allowed_keys = (
+        MONITORING_STAGE1_QUERY_KEYS
+        if stage == MONITORING_STAGE_PENDING_PODS
+        else MONITORING_STAGE2_QUERY_KEYS
+    )
+    if not set(params) <= allowed_keys:
+        return None
+    if stage == MONITORING_STAGE_FAILED_PROVISIONING:
+        if (
+            params.get(MONITORING_QUERY_ALIGNMENT_PERIOD) != MONITORING_STAGE2_ALIGNMENT_PERIOD
+            or params.get(MONITORING_QUERY_PER_SERIES_ALIGNER) != MONITORING_STAGE2_PER_SERIES_ALIGNER
+        ):
+            return None
+    rebuilt_pairs: list[tuple[str, str]] = [
+        (MONITORING_QUERY_FILTER, canonical_filter),
+        (MONITORING_QUERY_START_TIME, start_raw),
+        (MONITORING_QUERY_END_TIME, end_raw),
+    ]
+    if stage == MONITORING_STAGE_FAILED_PROVISIONING:
+        rebuilt_pairs.extend(
+            (
+                (MONITORING_QUERY_ALIGNMENT_PERIOD, MONITORING_STAGE2_ALIGNMENT_PERIOD),
+                (MONITORING_QUERY_PER_SERIES_ALIGNER, MONITORING_STAGE2_PER_SERIES_ALIGNER),
+            )
+        )
+    rebuilt_pairs.append((MONITORING_QUERY_VIEW, MONITORING_VIEW_FULL))
+    if MONITORING_QUERY_PAGE_SIZE in params:
+        page_size_raw = params[MONITORING_QUERY_PAGE_SIZE]
+        if _MONITORING_PAGE_SIZE_RE.fullmatch(page_size_raw) is None:
+            return None
+        page_size = int(page_size_raw)
+        if not (MONITORING_MIN_PAGE_SIZE <= page_size <= MONITORING_MAX_PAGE_SIZE):
+            return None
+        rebuilt_pairs.append((MONITORING_QUERY_PAGE_SIZE, str(page_size)))
+    if MONITORING_QUERY_PAGE_TOKEN in params:
+        page_token = params[MONITORING_QUERY_PAGE_TOKEN]
+        if _MONITORING_PAGE_TOKEN_RE.fullmatch(page_token) is None:
+            return None
+        rebuilt_pairs.append((MONITORING_QUERY_PAGE_TOKEN, page_token))
+    if MONITORING_QUERY_ALT in params:
+        alt = params[MONITORING_QUERY_ALT]
+        if alt not in MONITORING_ALLOWED_ALT_VALUES:
+            return None
+        rebuilt_pairs.append((MONITORING_QUERY_ALT, alt))
+    if MONITORING_QUERY_PRETTY_PRINT in params:
+        pretty_print = params[MONITORING_QUERY_PRETTY_PRINT]
+        if pretty_print not in MONITORING_ALLOWED_PRETTY_PRINT_VALUES:
+            return None
+        rebuilt_pairs.append((MONITORING_QUERY_PRETTY_PRINT, pretty_print))
+    rebuilt_query = urllib.parse.urlencode(rebuilt_pairs, quote_via=urllib.parse.quote)
+    return MonitoringTimeSeriesQuery(
+        project=path_project,
+        stage=stage,
+        clusters=clusters,
+        location=location,
+        entity_name=entity_name,
+        rebuilt_query=rebuilt_query,
+    )
+
+
+class MonitoringExecutionErrors(ValueError):
+    """Upstream Monitoring `timeSeries` response reported non-empty or malformed `executionErrors`."""
+
+
+def filter_monitoring_timeseries(
+    body: bytes,
+    project: str,
+    is_blocked: Callable[[str, str, str], bool],
+) -> bytes | None:
+    """Drop out-of-project, excluded, or held series from a Monitoring 2xx JSON body.
+
+    This response filter differs deliberately from the profile Cloud API relay
+    (`monitoring_exclusion.py`), which anchors a single-cluster profile task's
+    `timeSeries` read to that task's cluster (and refuses unanchored reads while
+    any cluster is excluded). The event watcher polls batches of up to 50
+    clusters per project in Stage 1, so no single cluster can anchor the query;
+    the broker therefore filters `timeSeries[]` series by series after enforcing
+    project exclusions, `spec.hold.all`, and scope/hold readability.
+
+    Returns None if `body` is not a JSON object or if `timeSeries` (when
+    present) is not a list of JSON objects, so the broker answers 502. Raises
+    MonitoringExecutionErrors (carrying no upstream text) if `executionErrors`
+    is present and neither null nor `[]`, so partial reads fail closed with 502
+    and upstream error messages (which can name projects in a metrics scope)
+    are never relayed. Keeps only `timeSeries` plus
+    MONITORING_RESPONSE_EXTRA_FIELDS (omitting empty `executionErrors`).
+    Any exception from `is_blocked` (such as unreadable scope/hold files)
+    propagates fail-closed.
+    """
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if MONITORING_RESPONSE_EXECUTION_ERRORS_KEY in payload:
+        execution_errors = payload[MONITORING_RESPONSE_EXECUTION_ERRORS_KEY]
+        if execution_errors is not None and execution_errors != []:
+            raise MonitoringExecutionErrors()
+    filtered: dict[str, Any] = {}
+    if MONITORING_RESPONSE_SERIES_KEY in payload:
+        raw_series = payload[MONITORING_RESPONSE_SERIES_KEY]
+        if not isinstance(raw_series, list):
+            return None
+        kept: list[dict[str, Any]] = []
+        for entry in raw_series:
+            if not isinstance(entry, dict):
+                return None
+            resource = entry.get(MONITORING_SERIES_RESOURCE_KEY)
+            labels = resource.get(MONITORING_SERIES_LABELS_KEY) if isinstance(resource, dict) else None
+            if not isinstance(labels, dict):
+                continue
+            series_project = labels.get(MONITORING_LABEL_PROJECT_ID)
+            series_location = labels.get(MONITORING_LABEL_LOCATION)
+            series_cluster = labels.get(MONITORING_LABEL_CLUSTER_NAME)
+            if (
+                not isinstance(series_project, str)
+                or series_project != project
+                or not isinstance(series_location, str)
+                or not series_location
+                or not isinstance(series_cluster, str)
+                or not series_cluster
+            ):
+                continue
+            if is_blocked(series_project, series_location, series_cluster):
+                continue
+            kept.append(entry)
+        filtered[MONITORING_RESPONSE_SERIES_KEY] = kept
+    for key in MONITORING_RESPONSE_EXTRA_FIELDS:
+        if key in payload:
+            filtered[key] = payload[key]
+    return json.dumps(filtered, separators=MONITORING_JSON_SEPARATORS).encode(MONITORING_JSON_ENCODING)
+
+
+def _evaluate_monitoring_timeseries(method: str, path: str, query: str) -> Decision:
+    if method != METHOD_GET:
+        return _refuse(RULE_GCP_METHOD, MONITORING_METHOD_MESSAGE)
+    if _MONITORING_TIMESERIES.fullmatch(path) is None:
+        return _refuse(RULE_GCP_ROUTE, MONITORING_ROUTE_MESSAGE)
+    if parse_monitoring_timeseries_request(path, query) is None:
+        return _refuse(RULE_GCP_QUERY, MONITORING_QUERY_MESSAGE)
+    return Decision(allowed=True, rule_id=RULE_GCP_MONITORING_TIMESERIES, message="")
+
+
 def _evaluate_subscription_call(
     method: str, path: str, body: bytes, subscriptions: frozenset[str], rules: _SubscriptionRules
 ) -> Decision:
@@ -452,6 +967,7 @@ def evaluate_gcp(
     body: bytes,
     subscription: str,
     *,
+    query: str = "",
     universe_domain: str = DEFAULT_UNIVERSE_DOMAIN,
 ) -> Decision:
     """Allow or refuse one `/v1/watcher/gcp/` call.
@@ -466,8 +982,9 @@ def evaluate_gcp(
     try:
         expected_gke = gke_host(universe_domain)
         expected_pubsub = pubsub_host(universe_domain)
+        expected_monitoring = monitoring_host(universe_domain)
     except ValueError:
-        return _refuse(RULE_GCP_ROUTE, "The watcher relay reaches the GKE and Pub/Sub APIs only.")
+        return _refuse(RULE_GCP_ROUTE, WATCHER_GCP_HOST_MESSAGE)
     if host == expected_gke:
         if method == METHOD_GET and _GKE_CLUSTER_GET.fullmatch(path):
             return Decision(allowed=True, rule_id=RULE_GCP_CLUSTER_GET, message="")
@@ -475,7 +992,9 @@ def evaluate_gcp(
     if host == expected_pubsub:
         allowed = frozenset({subscription}) if subscription else frozenset()
         return _evaluate_subscription_call(method, path, body, allowed, _WATCHER_SUBSCRIPTION_RULES)
-    return _refuse(RULE_GCP_ROUTE, "The watcher relay reaches the GKE and Pub/Sub APIs only.")
+    if host == expected_monitoring:
+        return _evaluate_monitoring_timeseries(method, path, query)
+    return _refuse(RULE_GCP_ROUTE, WATCHER_GCP_HOST_MESSAGE)
 
 
 def evaluate_pubsub(

@@ -53,6 +53,8 @@ on:
       # agentprofile_model_key_test.go reads the AI workload audit's patterns
       # from this file.
       - "agents/platform/skills/fleet-audit/scripts/collect.py"
+      # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
+      - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
       # platformagent_image_cron_test.go holds the operator's list of roster
       # job ids to this file.
       - "agents/platform/cron/jobs.json"
@@ -66,8 +68,12 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
+      # clusterprofiles' resolved-scope parity tests read the shared vectors
+      # and gateway constants here.
+      - "a2a/gateway/testdata/**"
+      - "a2a/gateway/resolved_scope.go"
       # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures:
-      # a2a/capability reads the first, and kube-proxy and the broker will read the second.
+      # a2a/capability reads the first, and kube-proxy and the broker read the second.
       - "a2a/capability/testdata/**"
       - "agents/platform/scripts/testdata/operator-tier-permissions.json"
       # platformagent_a2a_cap_bucket_setting_test.go holds the operator's cap
@@ -77,6 +83,9 @@ on:
       # task credential gate to this fixture, which the kube-proxy binary's
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
       - "kube-proxy/testdata/**"
+      # served_forges_test.go holds the operator's served_forges value to the
+      # shared table the gateway and the broker read too.
+      - "tests/data/served_forge_keys.json"
       # kwok-seed's payload_test.go holds the scale lane's profile files to
       # the shapes the seeder documents (smoke-heavy is smoke plus a payload),
       # and kwok-fake-upstream's main_test.go reads every one of them too.
@@ -87,6 +96,9 @@ on:
       # gate and that test.
       - "scripts/gen_crd_docs.go"
       - "scripts/generate_docs.py"
+      # The gosec step builds the scanner from hack/gosec/go.mod's pin.
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
       - ".github/workflows/k8s-operator-test.yml"
   workflow_dispatch:
 
@@ -142,19 +154,26 @@ jobs:
               - "a2a/authcallout/testdata/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
+              # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               # platformagent_image_cron_test.go holds the operator's list of roster
               # job ids to this file.
               - "agents/platform/cron/jobs.json"
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "a2a/gateway/testdata/**"
+              - "a2a/gateway/resolved_scope.go"
               - "a2a/capability/testdata/**"
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
               - "a2a/cmd/verifier/capbucket.go"
               - "kube-proxy/testdata/**"
+              - "tests/data/served_forge_keys.json"
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"
               - "scripts/generate_docs.py"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - ".github/workflows/k8s-operator-test.yml"
 
       - name: Set up Go
@@ -163,7 +182,10 @@ jobs:
         with:
           go-version-file: "k8s-operator/go.mod"
           cache: true
-          cache-dependency-path: "k8s-operator/go.sum"
+          # Both modules: the gosec step below builds from hack/gosec.
+          cache-dependency-path: |
+            k8s-operator/go.sum
+            hack/gosec/go.sum
 
       # `make test` fetches the envtest binaries from GitHub's release-asset
       # CDN on every run of every operator pull request, and a 504 there failed
@@ -278,7 +300,7 @@ jobs:
       # today trace back to it — one of them, a log.Printf whose only
       # argument is an int, is the analyzer being imprecise. G304 stays
       # enabled and still catches a file path that does come from outside.
-      # The pin is k8s-operator/go.mod's; the module's tools.go imports it.
+      # The pin is hack/gosec/go.mod's.
       #
       # gosec hands golang.org/x/tools/go/packages one absolute path per
       # file, and go/packages loads a list over 16383 bytes in separate
@@ -291,15 +313,22 @@ jobs:
         if: steps.filter.outputs.operator == 'true'
         run: |
           set -o pipefail
+          go -C hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           link="$(mktemp -d /tmp/ko.XXXXXX)/m"
           trap 'rm -rf "$(dirname "$link")"' EXIT
           ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
           cd "$link"
-          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
+          "$RUNNER_TEMP/gosec" -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
+      # Earlier steps in this job already verified gofmt and ran `make manifests`
+      # and `make generate` against the committed files. Skip those prerequisites
+      # here instead of running controller-gen, CRD doc/trim generation,
+      # prettier, and go fmt a second time, while keeping `vet`, `test-python`,
+      # `envtest-path`, `GO_TEST_TIMEOUT`, and the `go test` recipe in
+      # k8s-operator/Makefile as the single source of truth.
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
-        run: make -C k8s-operator test
+        run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
 
       # The one writer, per the restore step's note. Gated on the restore having
       # missed as well as on main, because actions/cache/save is unconditional

@@ -1098,8 +1098,71 @@ class ChartGiteaForgeTest(unittest.TestCase):
         result = _render(_CR_TEMPLATE, *_forge(0, name="gogs", provider="gogs"))
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(
-            f'{_P}forges[0].provider is "gogs"; must be one of github, gitlab, gitea, bitbucket, bitbucket-datacenter',
+            f'{_P}forges[0].provider is "gogs"; must be one of github, gitlab, gitea, bitbucket, bitbucket-datacenter, azure-devops',
             result.stderr)
+
+    def test_azure_devops_forges_render_and_validate(self):
+        result = _render(
+            _CR_TEMPLATE,
+            *_forge(
+                0,
+                name="ado",
+                provider="azure-devops",
+                namespace="myorg/myproj",
+                identity="agent@example.com",
+                **{"credentialsRef.name": "ado-token"},
+            ),
+            *_forge(
+                1,
+                name="ado-server",
+                provider="azure-devops",
+                host="ado.example.com",
+                namespace="DefaultCollection/myproj",
+                **{"credentialsRef.name": "ado-srv-token", "caBundleRef.name": "ado-ca"},
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bad_cases = (
+            ("ado without secret", ("name=ado", "provider=azure-devops", "namespace=myorg"), "credentialsRef"),
+            ("ado ca on default host", ("name=ado", "provider=azure-devops", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
+            ("ado ca on dev.azure.com", ("name=ado", "provider=azure-devops", "host=dev.azure.com", "credentialsRef.name=t", "caBundleRef.name=ca"), "caBundleRef"),
+            ("ado bad namespace depth", ("name=ado", "provider=azure-devops", "namespace=a/b/c", "credentialsRef.name=t"), "namespace"),
+            ("ado .git org namespace", ("name=ado", "provider=azure-devops", "namespace=myorg.git", "credentialsRef.name=t"), ".git"),
+            ("ado .git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/myproj.git", "credentialsRef.name=t"), ".git"),
+            ("ado _git org namespace", ("name=ado", "provider=azure-devops", "namespace=_git", "credentialsRef.name=t"), "_git"),
+            ("ado _git project namespace", ("name=ado", "provider=azure-devops", "namespace=myorg/_git", "credentialsRef.name=t"), "_git"),
+            ("ado host-prefixed namespace", ("name=ado", "provider=azure-devops", "namespace=dev.azure.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("ado custom host-prefixed namespace", ("name=ado", "provider=azure-devops", "host=ado.example.com", "namespace=ado.example.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("ado other forge host namespace", ("name=ado", "provider=azure-devops", "namespace=github.com/myproj", "credentialsRef.name=t"), "starts with the forge host"),
+            ("gitlab dev.azure.com namespace", ("name=gl", "provider=gitlab", "namespace=dev.azure.com/grp", "credentialsRef.name=t"), "starts with the forge host"),
+            ("gitea at visualstudio.com", ("name=g", "provider=gitea", "host=acme.visualstudio.com", "credentialsRef.name=t"), "host"),
+            ("gitea at sub.dev.azure.com", ("name=g", "provider=gitea", "host=sub.dev.azure.com", "credentialsRef.name=t"), "host"),
+        )
+        for label, args, want in bad_cases:
+            with self.subTest(case=label):
+                bad = _render(_CR_TEMPLATE, *_forge(0, **dict(a.split("=", 1) for a in args)))
+                self.assertNotEqual(bad.returncode, 0, bad.stdout)
+                self.assertIn(want, bad.stderr)
+        for bad_identity in ("{0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", "user{1}"):
+            with self.subTest(identity=bad_identity):
+                bad = _render_values(
+                    _CR_TEMPLATE,
+                    {
+                        "platformAgent": {
+                            "integration": {
+                                "forges": [{
+                                    "name": "ado",
+                                    "provider": "azure-devops",
+                                    "namespace": "myorg/myproj",
+                                    "credentialsRef": {"name": "ado-token"},
+                                    "identity": bad_identity,
+                                }],
+                            },
+                        },
+                    },
+                )
+                self.assertNotEqual(bad.returncode, 0, bad.stdout)
+                self.assertIn("without braces", bad.stderr)
 
 
 if __name__ == "__main__":

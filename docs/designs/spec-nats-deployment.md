@@ -57,7 +57,7 @@ through several versions keeps the same record. Removing the annotation clears t
 minor line at a time, since upstream supports upgrading a cluster that way and an install can
 take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
 renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
-copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.11. From the version in the
 record (or the StatefulSet's, with no record), the operator renders each listed hop above it
 and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
 is a rolling restart, recorded before it starts as the guard records any newer version. The
@@ -241,7 +241,7 @@ another `busReplicas` change while one runs.
   stream in order, checked against the operator's policy for it before and after (an attempt that fails partway is
   retried only after the server's cleanup of it has had time to run, and every restored stream
   is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes of post-raise wait across all streams) until every replica is
-  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader — immediately deleting, restoring again at one replica, and raising again any stream whose replicas settle below that sequence, within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
+  current at or above the snapshot's last sequence and every restored durable consumer answers from its leader with its pre-raise ack floor and delivered sequence intact — immediately deleting, restoring again at one replica, and raising again any stream whose elected leader reports a last sequence below that sequence, or whose raised durable leader loses its pre-raise progress (without waiting for followers to catch up), within the stream's 30 total restore attempts — before restoring the next stream. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
   moment it can grow, and a wider stream's consumers must still fit (amended 11/18). The way
@@ -547,7 +547,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Eleven KV buckets ride the same JetStream deployment:
+Fourteen KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -699,6 +699,26 @@ Eleven KV buckets ride the same JetStream deployment:
   writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
   `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
+- `SCHEDULED_RUN_STEPS` and `EVENT_RUN_STEPS` - one record per finished run of a schedule and
+  of an event trigger: the run's steps (progress and tool titles, never thinking) and its
+  result, under the same `<jobKey>.<taskID>` key as its record in `SCHEDULED_REPORTS` or
+  `EVENT_REPORTS`, so a run can be shown after `TASKS` has aged its events out. Separate from
+  the report buckets so the steps never take the reports' byte budget, and an older gateway
+  that rewrites a report it read back never drops them. The gateway is their only reader and
+  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULED_RUN_STEPS` and
+  `KV_EVENT_RUN_STEPS` and no consumer verb: a record is read by its key. Each max age
+  matches its report bucket's, 90 days (`--ttl=2160h`) and 14 days (`--ttl=336h`), and a
+  change to one needs the same change to the other; a 256KiB value cap, and a 1GiB and a
+  256MiB bucket cap. Provision and seed hold CREATE and INFO on them for the info-then-add
+  guard. The gateway writes a run's record at the run's end (#10231); the reader comes in a
+  follow-up.
+- `user-memory` - per-user and shared conversational memory notes for the gateway's file-mode
+  memory store (`a2a/usermemory`), keyed `u.<sanitized_user_id>` for private personal notes and
+  `shared` for shared organizational notes. The gateway is its only reader and writer by grant,
+  with STREAM.INFO and DIRECT.GET on `KV_user-memory` and no consumer verb: every read addresses
+  a known key directly, and session pods and profile workers hold no grant on it. No max age
+  (notes persist until forgotten), a 64KiB value cap and a 64MiB bucket cap. Provision and seed
+  hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 
@@ -1082,7 +1102,11 @@ Layout:
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
   fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
   and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
-  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  `kubeagents.x-k8s.io/a2a-component` labels; **amended 12/15 (#9346):** and, only while
+  `spec.integration.console.webConsoleBus` is set (the chart's `webConsole.gatewayTurns`),
+  the chart's web console pod, by `app.kubernetes.io/name: web-console` and its release's
+  `app.kubernetes.io/instance`, in its own rule on 4222 alone: the first network path from the
+  web console to the bus, used as its `web-console` identity's grants allow), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's
@@ -1095,8 +1119,10 @@ Layout:
   client sitting on the connection path, so a fence that does not name it refuses the
   one peer every new connection depends on - and nothing looks broken when that
   happens, because established connections are already authorized and keep working
-  while the fabric silently accepts no new client. Still owed as they arm: the audit
-  exporter and the janitor. The metrics scrape landed (amended 11/9, #4477) without a
+  while the fabric silently accepts no new client. Still owed as they arm: a dedicated
+  audit exporter pod (if split out of the gateway later; **amended 12/23:**
+  `a2a/auditexport` ships opt-in inside the gateway pod behind `A2A_AUDIT_EXPORT=true`,
+  reusing its existing NetworkPolicy peer) and the janitor. The metrics scrape landed (amended 11/9, #4477) without a
   new peer on 8222, whose one peer stays the operator's pod (for reload
   confirmation): a `prometheus-nats-exporter` sidecar in each NATS pod reads 8222 over
   loopback and serves on 7777, and a separate rule admits the managed collector's
@@ -1224,6 +1250,16 @@ Layout:
   the gateway posted in that thread, so within a served channel the gateway's word is taken.
   Core NATS.
 
+- **The session tool-call route.** A session pod's RPC calls to gateway-served tools
+  (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
+  grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
+  `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
+  `gateway` subscribes (`a2a/gateway/session_tools.go`, starting with the memory provider in
+  `a2a/gateway/usermemory_tools.go`); `TRUSTED` (where only `gateway` publishes) exports
+  `tools.session.reply.>` to `APP`, where each session pod subscribes only to its own
+  `tools.session.reply.{pod}.*`. No other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either
+  subject.
+
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
   their streams - and the deny-by-default map grants them explicitly per role: the
@@ -1258,9 +1294,11 @@ keyed on the agent's own ServiceAccount and carries the blackboard grants and no
 else. The bridge sidecar is **not** among them and cannot be, for the ServiceAccount
 reason in the status section above: it would key to the agent's entry (**amended 12/15:**
 on the bus audience; an extra audience mounted into the bridge alone would not, but
-nothing renders one). Nor is the
+nothing renders one for the bridge). Nor is the
 gateway - also a static `nats.conf` user for now - and there is no audit exporter or
-janitor yet. **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
+janitor yet (**amended 12/23:** `a2a/auditexport` ships opt-in inside the gateway pod on
+the gateway's own credentials; no dedicated `audit` callout identity or janitor exists
+yet). **Amended 11/16 (#5301):** the gateway has an entry too, keyed on its own
 ServiceAccount. Its grants carry deny lists, a shape the map gained for it: the only thing
 keeping its consumer-create wildcard on `TASKS` off the pre-created durables is a publish
 deny naming them. It uses the entry only at `A2A_GATEWAY_BUS_AUTH=token`; its static user
@@ -1594,8 +1632,15 @@ render, and that the policy carries its pin. RBAC an install adds outside the op
 such as a GitOps overlay, is outside that check. On those terms it is a boundary between
 the containers of one pod, which the paragraph above says a bus-audience token cannot be,
 and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
-container, in the same two layers as `a2a-bus`. Nothing projects it or maps it yet, and no
-install sets the extra-audience list.
+container, in the same two layers as `a2a-bus`. The operator projects it into
+`agent-api-auth`, sets it as the callout's extra audience and maps it to `triage-watchers`
+(the event watcher's and the drift detector's triage submissions, and nothing else) only
+with `spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
+gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
+import for each of its two submit subjects from APP to TRUSTED and each of its two reply
+namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies
+all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
+crosses accounts.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to
 a `$SYS.REQ.*` subject - with 2 replicas, joined in a queue group. The queue group is
@@ -1867,6 +1912,33 @@ deployment's job is to keep the substrate intact and reachable:
   than no salt.
 - W stays a tenancy decision as well as a cost one - the bus holds labelled content at rest
   for the whole window.
+- **Amended 12/23:** `a2a/auditexport` ships the `TASKS` stdout JSONL exporter over the
+  reserved durable `audit` pull consumer (`a2a.tasks.>`, explicit `DoubleAck` after each
+  JSONL record is written and flushed). Each record emits structured metadata (stream
+  timestamp, sequence, subject, task/conversation/correlation IDs, addressee/profile,
+  pseudonymized requester/actor metadata, `authority.audience` kind, roster count, and
+  `conversation_sha256` rather than raw conversation strings, event kind/state, bounded
+  reason/error codes, and payload/wire byte counts and SHA-256 digests) and omits raw
+  prompts, model outputs, tool bodies, raw audience conversation strings, and secrets.
+  The gateway arms it opt-in via `A2A_AUDIT_EXPORT=true` (optional `A2A_AUDIT_DURABLE`)
+  inside the active leader loop, writing JSONL to stdout while operational logs stay on
+  stderr and reusing `gateway`'s existing `TASKS` consumer grants and
+  `a2aTasksAuditDurableHeadroom`. Note that `a2aTasksFixedDurableDenyPublish()` in
+  `k8s-operator/internal/controller/platformagent_a2a_identities.go` currently locks only
+  `gateway-relay` and `bridge-platform`, not `audit` (and also applies to
+  `gatewayIdentity`, while `auditexport` currently calls `CreateOrUpdateConsumer` and
+  `a2aGatewayJetStreamGrants()` only grants `$JS.API.CONSUMER.INFO.TASKS.gateway-relay`):
+  principals holding `CONSUMER.CREATE.TASKS.>` (`web`, `console-mcp`, `bridge`) can still
+  retune or reap `audit` via create-as-update until an operator follow-up pairs locking
+  `audit` in `a2aTasksFixedDurableDenyPublish()` with pre-creating `audit`, adding a
+  bind-only `Precreated` mode to `auditexport`, and granting
+  `$JS.API.CONSUMER.INFO.TASKS.audit` to `gateway` (or moves the exporter onto a
+  standalone read-only `audit` principal). Do that before enabling
+  `A2A_AUDIT_EXPORT=true` on installs exposing untrusted `web`, `console-mcp`, or
+  `bridge` principals. `a2a/auditexport` carries no dependency on `a2a/gateway`, so a
+  standalone pod with a dedicated read-only `audit` principal (`$JS.API.STREAM.INFO.TASKS`,
+  `$JS.API.CONSUMER.CREATE.TASKS.audit[.>]`, `$JS.API.CONSUMER.MSG.NEXT.TASKS.audit`,
+  `$JS.ACK.TASKS.audit.>`, and `_INBOX.audit.>`) runs the same exporter unchanged.
 
 **Tracing.** Trace context and the correlation identifier travel in the message envelope,
 next to the capability identifier - the payload spec owns those fields. What this layer
@@ -1971,7 +2043,12 @@ Both run against `kind`.
   product; it is a tenancy call, not ours to guess.
 - ~~**Who owns the audit exporter.**~~ Decided 8/24: stage 2, landing with the parity
   suite - that is when there is evidence worth archiving. Stage 1 ships the reserved
-  consumer only. Owner assigned when stage 2 staffs.
+  consumer only. Owner assigned when stage 2 staffs. **Amended 12/23:** `a2a/auditexport`
+  ships the opt-in `TASKS` stdout JSONL exporter inside the gateway leader
+  (`A2A_AUDIT_EXPORT=true`); pre-creating and locking `audit` in
+  `a2aTasksFixedDurableDenyPublish()` (paired with a bind-only `Precreated` mode in
+  `auditexport` and `$JS.API.CONSUMER.INFO.TASKS.audit` on `gateway`) or migrating to a
+  dedicated read-only `audit` principal remain operator follow-ups.
 - **Which server error flips a client to terminal close** rather than transient reconnect is
   unconfirmed - the worked example never logged it. NR-3 closes this for the future and the
   uncertainty does not change NR-1 or NR-2.

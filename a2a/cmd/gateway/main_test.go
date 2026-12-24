@@ -47,6 +47,7 @@ func TestMain(m *testing.M) {
 		"A2A_INJECT_LISTEN", "A2A_INJECT_TOKEN", "A2A_INJECT_PRINCIPAL_MAP",
 		"A2A_SPAWN_SESSIONS", "A2A_SESSION_SERVICE_ACCOUNT", "A2A_DEFAULT_ADDRESSEE",
 		"A2A_TEAMS_RELAY_URL",
+		"A2A_AUDIT_EXPORT", "A2A_AUDIT_DURABLE",
 	} {
 		os.Unsetenv(k)
 	}
@@ -343,7 +344,7 @@ func TestTheInjectRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
 // reports, as the gateway's own conversations do.
 type keepingConversations struct{ stubConversations }
 
-func (keepingConversations) KeepPlantedReport(string, string, string) {}
+func (keepingConversations) KeepPlantedReport(string, string, string, bool) {}
 
 // TestThePlantRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
 // plant route's gate: the door's plant route stays refused (404) until

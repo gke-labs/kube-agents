@@ -370,6 +370,10 @@ type TeamsAdapter struct {
 	typing         map[string]*teamsTyping
 	typingInterval time.Duration
 	typingMax      time.Duration
+	// typingLoops counts the typing loops still running. A loop that is
+	// stopped may have one post in flight, so a test that counts the posts
+	// waits here for the loops to end first.
+	typingLoops sync.WaitGroup
 }
 
 // NewTeamsAdapter builds the adapter against the credential proxy's relay

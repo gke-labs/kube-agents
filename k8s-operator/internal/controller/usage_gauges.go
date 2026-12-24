@@ -39,6 +39,12 @@ const (
 	// The two cluster gauges' field names, which share one pruning record.
 	usageExportClustersRegistered = "clustersRegistered"
 	usageExportClustersMonitored  = "clustersMonitored"
+	// The five fleet-shape gauges' field names, which share one pruning record.
+	usageExportFleetNodes          = "fleetNodes"
+	usageExportFleetNodePools      = "fleetNodePools"
+	usageExportFleetControllers    = "fleetControllers"
+	usageExportFleetPods           = "fleetPods"
+	usageExportFleetMaxClusterPods = "fleetMaxClusterPods"
 	// The six broker proposal readings' field names (usageReadingSpecs), which
 	// share one pruning record (usageNewerFieldReadings); the two people
 	// readings below share another.
@@ -135,8 +141,15 @@ var usageExportFields = []usageExportField{
 	{name: usageCounterInputTokens, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.InputTokensTotal })},
 	{name: usageCounterOutputTokens, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.OutputTokensTotal })},
 	{name: usageCounterSpendMicros, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.SpendMicrosUSDTotal })},
+	{name: usageCounterStockoutReportsPosted, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.StockoutReportsPostedTotal })},
+	{name: usageCounterStockoutReportsStoredNoHome, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.StockoutReportsStoredNoHomeTotal })},
 	usageGaugeField(usageExportClustersRegistered, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersRegistered }),
 	usageGaugeField(usageExportClustersMonitored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ClustersMonitored }),
+	usageGaugeField(usageExportFleetNodes, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetNodes }),
+	usageGaugeField(usageExportFleetNodePools, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetNodePools }),
+	usageGaugeField(usageExportFleetControllers, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetControllers }),
+	usageGaugeField(usageExportFleetPods, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetPods }),
+	usageGaugeField(usageExportFleetMaxClusterPods, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetMaxClusterPods }),
 	usageGaugeField(usageExportRemediationsMerged, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsMergedTotal }),
 	usageGaugeField(usageExportRemediationsOpen, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsOpen }),
 	usageGaugeField(usageExportProposalsAuthored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ProposalsAuthored }),
@@ -285,14 +298,21 @@ func usageExportFieldSet(extra []string) map[string]bool {
 // to the exported fields it covers: the cluster gauges share one record, the
 // six proposal readings another, the two people readings a third, the nine
 // origin readings a fourth, the four stockout proposal readings a fifth, the
-// three inference totals a sixth, and every other record is named for its
-// field.
+// three inference totals a sixth, the five fleet-shape readings a seventh,
+// and every other record is named for its field.
 func usageExportFieldsOfRecord(record string) []string {
 	switch record {
 	case usageNewerFieldInference:
 		return append([]string(nil), usageLiteLLMCounters...)
+	case usageNewerFieldStockoutReports:
+		return append([]string(nil), usageStockoutReportCounters...)
 	case usageNewerFieldGauges:
 		return []string{usageExportClustersRegistered, usageExportClustersMonitored}
+	case usageNewerFieldFleetShape:
+		return []string{
+			usageExportFleetNodes, usageExportFleetNodePools, usageExportFleetControllers,
+			usageExportFleetPods, usageExportFleetMaxClusterPods,
+		}
 	case usageNewerFieldReadings:
 		return []string{
 			usageExportRemediationsMerged, usageExportRemediationsOpen, usageExportProposalsAuthored,

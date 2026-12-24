@@ -166,6 +166,14 @@ That inversion is the point: a prompt job spends model turns — persona, skill,
 
 The pull-request sweep carries three further bounds of its own — a per-tick cap, a total refusal budget per pull request, and a bot allowlist — because its input arrives from a thread anyone can write in, where the issues sweep's does not. All three are `PR_AGENT_`-prefixed environment variables, and [`docs/designs/pr-comment-conversation.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/pr-comment-conversation.md) gives their defaults and the reasoning for each.
 
+On an install of more than 50 managed repositories, the pull-request sweep first reads the credential broker's kept listing of the install's open pull requests. It then asks the repositories that hold one, and any the broker has no current listing for. The rest cost no forge call. At 50 or fewer it asks each repository. `PR_AGENT_SHARED_LISTING` in `platformAgent.deployment.env` decides it whatever the count: `on` reads the listing and `off` does not. Where the broker keeps no listing, the sweep asks each repository.
+
+A pull request the agent opens is in the listing at once. One that is reopened, or loses its `agent:ignore` label, shows so in the listing after the broker's next refresh, 10 minutes at most while the refreshes succeed, so a comment on it can wait up to 20 minutes.
+
+When a forge refuses the sweep for its rate limit, the sweep reads nothing more from that quota in that run and posts one line in chat for it. A quota is one owner on GitHub and the whole host on any other forge, so one refused GitHub owner does not stop the others. What the run read before the refusal is kept, and the next run, 10 minutes later, starts with the repositories it did not reach.
+
+Runs that stop again on the same quota post nothing more for an hour. While the stop holds, the line is said again once an hour, with how long it has lasted.
+
 ### The retired jobs
 
 `github-issue-resolver` was a prompt job on this roster until `github-repo-watcher` replaced it. Its skill is unchanged and still does the triage — only the trigger moved.
@@ -228,6 +236,14 @@ The field counts every chat message the gateway accepts, and every turn posted t
 While the field is absent but `status.usage.chatMessagesInboundTotal` counts messages, the signal is unknown: an operator upgraded, or rolled back and returned, since the last message, or a served CRD predates the field. That reading replaces the cached one, so within about ten minutes of the message nothing new is held. A job already held runs at the slot it was pushed to, since no reading says when the person wrote. A served CRD that predates the counter too leaves the install idling from its creation time; the supported upgrade path refreshes the CRDs, a hand `helm upgrade` may not.
 
 When the field cannot be read (the sandbox is off, or the agent's Role no longer reaches the resource) the last reading stands for a day and then nothing new is held; the dispatcher says so once in its output. A held occurrence leaves no row in the job's history: the hold moves the slot rather than skipping it.
+
+The operator holds `AgentSchedule` resources the same way, so the hold outlasts Hermes cron. It uses the same signal, the same two stages and the same two variables, read from the `PlatformAgent`'s `spec.deployment.env`.
+
+- It holds a schedule that prompts a model: a built-in row, a job migrated from Hermes cron, or a schedule a person created through chat.
+- In the throttle stage a slot is held when the schedule's last scheduled run was within the window. A run-now doesn't restart the window.
+- In the hibernate stage every slot is held.
+- A held slot doesn't run, and counts in the schedule's `status.skipCounts.idleHeld`. The next slot is checked afresh, so a person writing releases it.
+- Scripts and canaries aren't held, and neither is a schedule made directly from a manifest, with no creator.
 
 ### Catch-ups after a pause
 
