@@ -1138,22 +1138,29 @@ func TestASlowStartingScriptIsStillToldTheTasksDeadline(t *testing.T) {
 	}
 	// And the kill follows it: a script that would outlive the task's deadline is cut there.
 	p := filepath.Join(root, "slow.sh")
-	writeScript(t, p, "#!/bin/sh\nsleep 30\n", 0o755)
-	slow := &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(1500 * time.Millisecond)}
+	writeScript(t, p, "#!/bin/sh\nsleep 60\n", 0o755)
+	slow := &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: 2 * time.Minute, end: time.Now().Add(5 * time.Second)}
 	began := time.Now()
 	r := execScript(context.Background(), slow, scriptSignals{})
+	if r.notStarted {
+		t.Fatalf("the run missed its 5s window before starting: %+v", r)
+	}
 	if !r.timedOut {
 		t.Fatalf("a script past the task's deadline wasn't killed at its bound: %+v", r)
 	}
-	if took := time.Since(began); took > 20*time.Second {
+	if took := time.Since(began); took > 40*time.Second {
 		t.Errorf("killed after %s: the timer ran to the script's own timeout, not the task's deadline", took)
 	}
-	// Its reason names the bound it was held to, not the minute its timeoutSeconds gave.
-	if r.bound <= 0 || r.bound > 1500*time.Millisecond {
-		t.Errorf("held to %s; want the task deadline's cut of at most 1.5s", r.bound)
+	// Its reason names the bound it was held to, in whole seconds, and that the task's deadline
+	// cut it; not the two minutes its timeoutSeconds gave.
+	if r.bound <= 0 || r.bound > 5*time.Second {
+		t.Errorf("held to %s; want the task deadline's cut of at most 5s", r.bound)
 	}
-	if why := scriptTimeoutReason("slow", r); strings.Contains(why, "1m0s") || !strings.Contains(why, "ran past its") {
-		t.Errorf("reason %q; want the bound it was held to", why)
+	if why := scriptTimeoutReason("slow", slow.timeout, r); strings.Contains(why, "2m0s") || !strings.Contains(why, "cut to the task's deadline") || strings.Contains(why, ".") {
+		t.Errorf("reason %q; want the bound it was held to, whole seconds, cut to the task's deadline", why)
+	}
+	if why := scriptTimeoutReason("slow", time.Minute, scriptResult{timedOut: true, bound: time.Minute}); why != "reason: script-timeout - script slow ran past its 1m0s bound" {
+		t.Errorf("a run held to its own timeout: reason %q", why)
 	}
 }
 
@@ -1184,7 +1191,7 @@ func TestAScriptWhoseDeadlinePassedDuringSetupDoesNotStart(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the script ran after its task's deadline had passed")
 	}
-	if why := scriptTimeoutReason("late", r); !strings.Contains(why, "passed before script late could start") {
+	if why := scriptTimeoutReason("late", time.Minute, r); !strings.Contains(why, "passed before script late could start") {
 		t.Errorf("reason %q; want it to say the script never started", why)
 	}
 	// A SIGTERM during the setup is still an eviction, not a timeout.

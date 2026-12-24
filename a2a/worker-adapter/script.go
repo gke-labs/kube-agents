@@ -105,11 +105,14 @@ const scriptDeadlineEnv = "KA_SCRIPT_DEADLINE"
 // timeoutSeconds, and says so when the deadline passed before the script
 // could start, so the reason never points at a timeoutSeconds that changing
 // wouldn't help.
-func scriptTimeoutReason(name string, res scriptResult) string {
+func scriptTimeoutReason(name string, timeout time.Duration, res scriptResult) string {
 	if res.notStarted {
 		return fmt.Sprintf("reason: script-timeout - the task's deadline passed before script %s could start", name)
 	}
-	return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", name, res.bound)
+	if res.bound < timeout {
+		return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound, cut to the task's deadline", name, res.bound.Round(time.Second))
+	}
+	return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", name, res.bound.Round(time.Second))
 }
 
 // withScriptDeadline is env with scriptDeadlineEnv added for a script that
@@ -765,7 +768,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s could not start: %v", sr.name, res.startErr), ""))
 	case res.timedOut:
 		state := lib.StateFailed
-		return done(Result{State: state}, a.finalize(state, scriptTimeoutReason(sr.name, res), ""))
+		return done(Result{State: state}, a.finalize(state, scriptTimeoutReason(sr.name, sr.timeout, res), ""))
 	case res.exitCode != 0:
 		state := lib.StateFailed
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s exited %d", sr.name, res.exitCode), ""))
