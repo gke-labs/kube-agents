@@ -809,9 +809,10 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
     _RECORD_HANDLER = "post_post_merge_record"
     _RECORD_INSERT_START = "INSERT OR IGNORE INTO post_merge_records "
     _RECORD_INSERT_RE = r"^INSERT OR IGNORE INTO post_merge_records \([a-z_]+(?:, [a-z_]+)*\) VALUES \(\?(?:, \?)*\)$"
+    # The table name as a statement can write it: plain, in quotes or brackets, and behind a schema name.
     _RECORD_OTHER_WRITE_RE = (
         r"(?i)\b(?:UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO|INSERT\s+INTO|INSERT\s+OR\s+(?!IGNORE\b)\w+\s+INTO)"
-        r"\s+post_merge_records\b"
+        r"""\s+(?:[\w"'`\[\]]+\s*\.\s*)?["'`\[]?post_merge_records\b"""
     )
     _SQL_CALLS = ("execute", "executemany", "executescript")
     _RECORD_CONNECTION = "conn"
@@ -824,9 +825,16 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
         the first record of a pull request url. So the route has no second
         method and no path below it, its handler makes one database call, and
         that call is an `INSERT OR IGNORE` of one row with no clause that
-        changes a row that is there. The handler uses its connection for
-        that call alone and gives it to no helper. No statement of the
-        server updates, replaces or deletes a row of `post_merge_records`.
+        changes a row that is there. The handler uses the name of its
+        connection for its `with conn:` block and that call alone, so no
+        helper gets the connection by that name. No statement in the source
+        of the server updates, replaces or deletes a row of
+        `post_merge_records`, with the table name plain, in quotes or behind
+        a schema name, when the source holds the statement in one piece of
+        text. Outside this row: a statement in more pieces, a quote behind a
+        backslash, an SQL comment behind the verb, a second
+        `INSERT OR IGNORE`, and a table name that a statement builds at run
+        time.
         The post-merge check changes its records in the database file and
         not through the server, so it is not in this row.
 

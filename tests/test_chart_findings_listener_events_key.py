@@ -1,4 +1,4 @@
-"""No rendered object of the chart carries the findings listener's events key or its record insert key (#10605).
+"""No rendered object of the chart carries the findings listener's events key or its record insert key (#10605, #6673).
 
 The events key opens `GET /v1/events` of Session KV, the read of the events
 ledger. The record insert key opens `POST /v1/post-merge/records`, the insert

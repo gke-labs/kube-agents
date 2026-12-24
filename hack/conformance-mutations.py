@@ -5722,11 +5722,35 @@ MUTATIONS: list[Mutation] = [
          '\n'
          '\n'
          'def _refresh_record(conn, row) -> None:\n'
-         '    conn.execute(\'UPDATE "post_merge_records" SET cluster = ?, object = ? WHERE url = ?\', (row[7], row[9], row[0]))\n'),
+         '    statement = "UPDATE " + "post_merge" + "_records SET cluster = ?, object = ? WHERE url = ?"\n'
+         '    conn.execute(statement, (row[7], row[9], row[0]))\n'),
         "test_A3_the_record_route_of_session_kv_only_inserts",
         "refresh the workload of a record in a helper that the handler calls with its connection, behind "
         "the insert -- a second request then points the record of a pull request at another workload, "
-        "and the handler itself still holds one INSERT OR IGNORE",
+        "and the handler itself still holds one INSERT OR IGNORE (the helper builds the table name, so "
+        "only the use of the connection shows it)",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record-through-the-cursor",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                row,\n'
+         '            )\n'
+         '    return {"recorded": cursor.rowcount > 0}\n',
+         '                row,\n'
+         '            )\n'
+         '        _refresh_record(cursor, row)\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         'def _refresh_record(cursor, row) -> None:\n'
+         '    with cursor.connection:\n'
+         '        cursor.connection.execute(\n'
+         '            \'UPDATE "post_merge_records" SET origin = ?, task_id = ? WHERE url = ?\', (row[11], row[14], row[0])\n'
+         '        )\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "refresh the origin and the task of a record in a helper that gets the cursor, with the table "
+        "name in quotes -- a second request then changes a record that is there, the handler never "
+        "names its connection again, and a search for the plain table name finds no update",
     ),
     Mutation(
         "A3-record-route-gains-a-delete",

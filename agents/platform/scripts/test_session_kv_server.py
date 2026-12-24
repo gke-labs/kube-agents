@@ -17380,10 +17380,14 @@ class TestProposalOrigin(unittest.TestCase):
         }
         with patch.object(session_kv_server.board_snapshot, "PROFILES_DIR", profiles):
             first = self.client.post("/v1/post-merge/records", json=body)
-            # Another workload and another thread: the first record stands in each field.
+            # Another finding, workload, origin, time, task and thread: the first record stands in each field.
             second = self.client.post(
                 "/v1/post-merge/records",
-                json=dict(body, thread_chat_id="C2", cluster="staging", object="Deployment/cart"),
+                json=dict(
+                    body, finding_id="no-pdb.staging.cart.Deployment/cart", cluster="staging", namespace="cart",
+                    object="Deployment/cart", origin="chat", platform="slack", opened_at="2026-11-11T11:00:00+00:00",
+                    task_id="t_2", thread_platform="chat", thread_chat_id="C2", thread_id="18.2",
+                ),
             )
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(first.json(), {"recorded": True})
@@ -17395,11 +17399,11 @@ class TestProposalOrigin(unittest.TestCase):
         row = rows[0]
         self.assertEqual(
             (row["repo"], row["number"], row["kind"], row["finding_id"], row["project"], row["location"], row["cluster"],
-             row["namespace"], row["object"], row["origin"], row["opened_at"], row["task_id"], row["thread_platform"],
-             row["thread_chat_id"], row["thread_id"]),
+             row["namespace"], row["object"], row["origin"], row["origin_platform"], row["opened_at"], row["task_id"],
+             row["thread_platform"], row["thread_chat_id"], row["thread_id"]),
             ("https://github.com/example/fleet", 12, "no-pdb", "no-pdb.prod.shop.Deployment/checkout", "acme-prod",
-             "us-central1", "prod", "shop", "Deployment/checkout", "audit", "2026-11-10T10:00:00+00:00", "t_1", "slack",
-             "C1", "17.1"),
+             "us-central1", "prod", "shop", "Deployment/checkout", "audit", "", "2026-11-10T10:00:00+00:00", "t_1",
+             "slack", "C1", "17.1"),
         )
         for column in ("environment", "merged_at", "merge_commit", "closed_at", "merge_checked_at", "applied_at",
                        "sync_state", "health_baseline", "health_result", "health_detail", "health_at", "health_checked_at", "human_edited",
