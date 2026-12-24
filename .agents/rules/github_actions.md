@@ -224,7 +224,7 @@ carries no OS release and relies on that. The envtest entry, which the A2A and o
 share, holds downloaded binaries that do not depend on the image. Two jobs on the pool that
 give `setup-go` the same Go version and the same `cache-dependency-path` get one key, and the
 action saves nothing on a hit, so the job that runs second never caches its own build: the
-operator job adds `go.mod` to its path to keep a key apart from the shards'. The one entry that needs more, the
+operator job's path names `hack/gosec/go.sum` as well, which keeps its key apart from the shards'. The one entry that needs more, the
 shards' Python toolcache (#10568), is written only from the pool, and its key carries the image's
 OS release and the month, so a hosted run never writes it and a new image or Python patch release
 gets an entry of its own. A pull request's entry is scoped
