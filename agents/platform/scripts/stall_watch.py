@@ -3387,15 +3387,13 @@ def tick(ledger: FileLedger | RecordLedger | Path, *, dry_run: bool, persist: bo
         if lookup_error:
             raise lookup_error
         sweep = sweep_fleet(project, state.get(CURSOR_KEY), state.get(CREDENTIALS_KEY), now, state.get(DISCOVERED_KINDS_KEY), state.get(CLUSTER_TIMINGS_KEY))
-    except (DelegateUnavailable, NoClusterRead):
-        # A helper run's own failure, said once through its run record.
-        raise
-    except Exception as exc:  # noqa: BLE001 - a failed sweep is reported once, not raised every tick
+    except Exception as exc:  # noqa: BLE001 - on the Hermes path a failed sweep is reported once, not raised every tick
         if _record_mode:
-            # A helper run records every sweep failure as a failed run at its
-            # stage: said once and silent while it stands, with the loaded
-            # record kept. Stored here as sweep_error, it would save as a good
-            # run, and spend the stream's first good run on a sweep of nothing.
+            # A helper run records every sweep failure, its own delegate
+            # failures included, as a failed run at its stage: said once and
+            # silent while it stands, with the loaded record kept. Stored here
+            # as sweep_error, it would save as a good run, and spend the
+            # stream's first good run on a sweep of nothing.
             raise
         text = failure_text(exc)
         if state.get("sweep_error") != text:
@@ -4228,6 +4226,9 @@ def run_as_script(dry_run: bool) -> int:
             else:
                 os.environ[name] = value
     if dry_run:
+        if failure is not None:
+            # No record keeps a dry run's failure, so its detail goes here.
+            sys.stderr.write(f"stall_watch: {failure['detail']}\n")
         emit(lines if failure is None else [failure_line(failure)])
         return 0
     try:

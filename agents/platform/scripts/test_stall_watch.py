@@ -22,7 +22,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -4524,6 +4524,12 @@ class RunRecord(ResolvedScope):
         other = FakeHelperState({}, failure={"stage": "delegate-unavailable", "error_class": "DelegateUnavailable"})
         out, _, _ = self.run_script(other, {})
         self.assertNotIn(stall_watch.RUN_RECORD_RECOVERED_LINE, out)
+        # A hand dry run saves no record, so it prints the detail on stderr.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, _, _ = self.run_script(FakeHelperState(), {}, argv=["--dry-run"])
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="RuntimeError") + "\n")
+        self.assertIn("no GCP project", err.getvalue())
         # Any other sweep error, with the project set, the same.
         self.assertTrue(project)
         os.environ[stall_watch.MANAGEMENT_PROJECT_PARAM_ENV] = project
