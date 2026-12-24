@@ -92,6 +92,10 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "gcloud_project_filter_spoof": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj --filter='name=--project <project_id>'\n```",
             "jq_extra_file_arg": "```bash\nkubectl get pod <pod> -n <namespace> -o json | jq '.' /etc/passwd\n```",
             "jq_unexpanded_var": '```bash\nkubectl get pod <pod> -n <namespace> -o json | jq "$EVIL"\n```',
+            "inline_paren_and": "Run `(true)&&kubectl delete pod foo`.",
+            "backslash_line_continuation": "```bash\nkubectl get pods -n <namespace> \\\nkubectl get pods -n <namespace>\n```",
+            "double_backslash_cont": "```bash\nkubectl get pods -n <namespace> \\\\\nkubectl get pods -n <namespace>\n```",
+            "yaml_flow_mapping_cli": "```yaml\n{run: kubectl delete pod foo}\n```",
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
