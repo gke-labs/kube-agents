@@ -13,7 +13,9 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	// Held below v2.9: with v2.9.1, TestARealV1CredentialIsRefused (taskcred) fails at its
 	// precondition, because the library refuses the hand-made v1 token. The hold ends when that
-	// test has a v1 token that v2.9 accepts as v1. k8s-operator and kube-proxy stay in step.
+	// test has a v1 token that v2.9 accepts as v1. k8s-operator and kube-proxy stay in step. Ending
+	// it also removes the nats-server ignore entry in .github/dependabot.yml and the two comments
+	// beside the nats-server pins here and in k8s-operator/go.mod.
 	github.com/nats-io/jwt/v2 v2.8.3
 	// v2.15.4 requires jwt/v2 v2.9.1, so it waits for the jwt/v2 hold above to end.
 	github.com/nats-io/nats-server/v2 v2.15.3
