@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -82,6 +85,12 @@ type builtinSchedule struct {
 	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
 	// none as failed (#7966).
 	StoredReport bool
+	// TriageTerms is the triage the row's script runs may ask for (#10779): the source the
+	// triage runs are submitted under, the profile and tier they run at, and their caps. The
+	// operator stamps them as builtinTriageTermsAnnotation and puts the annotation back if it is
+	// edited, removed or added, and the builtin admission policy lets no one else write it; the
+	// gateway reads it on a built-in only. Nil, as on every row shipped so far, gives none.
+	TriageTerms *builtinTriageTerms
 	// WriteCeiling is the write families an entry of
 	// spec.schedules.unattendedWrites can give the row: the operator cuts an
 	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
@@ -538,6 +547,67 @@ const (
 	builtinStoredReportRequired   = "required"
 )
 
+// builtinTriageTermsAnnotation carries a built-in row's triage terms, as
+// builtinTriageTerms.annotation renders them. It is the operator's alone: the builtin admission
+// policy refuses anyone else's create carrying it or update adding, changing or removing it,
+// on any AgentSchedule. a2a/gateway/triage_requests.go reads it (parseTriageTerms), and
+// tests/conformance/fixtures/triage-terms-v1.json holds both sides to one format.
+const builtinTriageTermsAnnotation = "kubeagents.x-k8s.io/triage-terms"
+
+// The bounds on a row's triage terms, the gateway's own (parseTriageTerms): a row outside them
+// would be refused there, so the table may not ship one.
+const (
+	builtinTriageTermsVersion   = 1
+	builtinTriageRunCapMax      = 10
+	builtinTriageEpisodeObjsMax = 50 // a2a/lib TriageRequestsMax
+)
+
+var builtinTriageSourceRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+
+// builtinTriageTerms are a row's triage terms (builtinSchedule.TriageTerms).
+type builtinTriageTerms struct {
+	Source            string
+	Profile           string
+	Tier              string
+	RunCap            int
+	EpisodeObjectsCap int
+}
+
+// annotation is the terms as builtinTriageTermsAnnotation carries them: one JSON object in a
+// fixed key order, so the same terms always render the same bytes and the operator's
+// byte-for-byte check sees any edit.
+func (t builtinTriageTerms) annotation() string {
+	b, err := json.Marshal(struct {
+		V                 int    `json:"v"`
+		Source            string `json:"source"`
+		Profile           string `json:"profile"`
+		Tier              string `json:"tier"`
+		RunCap            int    `json:"runCap"`
+		EpisodeObjectsCap int    `json:"episodeObjectsCap"`
+	}{builtinTriageTermsVersion, t.Source, t.Profile, t.Tier, t.RunCap, t.EpisodeObjectsCap})
+	if err != nil {
+		panic(err) // strings and ints only: Marshal can't fail
+	}
+	return string(b)
+}
+
+// problem is why the terms fall outside the gateway's bounds, or "" when they are within them.
+func (t builtinTriageTerms) problem() string {
+	switch {
+	case !builtinTriageSourceRE.MatchString(t.Source):
+		return "source is not a source token"
+	case len(validation.IsDNS1123Label(t.Profile)) > 0:
+		return "profile is not a profile name"
+	case t.Tier != "read" && t.Tier != "unattended":
+		return "tier is neither read nor unattended"
+	case t.RunCap < 1 || t.RunCap > builtinTriageRunCapMax:
+		return fmt.Sprintf("runCap %d, want 1 to %d", t.RunCap, builtinTriageRunCapMax)
+	case t.EpisodeObjectsCap < 1 || t.EpisodeObjectsCap > builtinTriageEpisodeObjsMax:
+		return fmt.Sprintf("episodeObjectsCap %d, want 1 to %d", t.EpisodeObjectsCap, builtinTriageEpisodeObjsMax)
+	}
+	return ""
+}
+
 // builtinAnnotationsCurrent reports whether sched carries the operator's annotations for row:
 // the applied suspend value (nil when it kept a directly set one) and the stored-report mark.
 func builtinAnnotationsCurrent(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) bool {
@@ -545,10 +615,14 @@ func builtinAnnotationsCurrent(row builtinSchedule, sched *agentv1alpha1.AgentSc
 		return false
 	}
 	v, ok := sched.Annotations[builtinStoredReportAnnotation]
-	if row.StoredReport {
-		return v == builtinStoredReportRequired
+	if row.StoredReport && v != builtinStoredReportRequired || !row.StoredReport && ok {
+		return false
 	}
-	return !ok
+	terms, has := sched.Annotations[builtinTriageTermsAnnotation]
+	if row.TriageTerms != nil {
+		return has && terms == row.TriageTerms.annotation()
+	}
+	return !has
 }
 
 // setBuiltinAnnotations writes the operator's annotations for row onto sched, leaving every
@@ -564,6 +638,11 @@ func setBuiltinAnnotations(row builtinSchedule, sched *agentv1alpha1.AgentSchedu
 		sched.Annotations[builtinStoredReportAnnotation] = builtinStoredReportRequired
 	} else {
 		delete(sched.Annotations, builtinStoredReportAnnotation)
+	}
+	if row.TriageTerms != nil {
+		sched.Annotations[builtinTriageTermsAnnotation] = row.TriageTerms.annotation()
+	} else {
+		delete(sched.Annotations, builtinTriageTermsAnnotation)
 	}
 	if len(sched.Annotations) == 0 {
 		sched.Annotations = nil

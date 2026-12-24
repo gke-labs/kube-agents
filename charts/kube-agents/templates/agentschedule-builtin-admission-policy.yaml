@@ -39,6 +39,17 @@ spec:
         has(object.metadata.ownerReferences) ?
         object.metadata.ownerReferences.filter(r, has(r.controller) && r.controller)
           .map(r, r.apiVersion + '/' + r.kind + '/' + r.name + '/' + r.uid) : []
+    - name: triageTermsKey
+      expression: "'kubeagents.x-k8s.io/triage-terms'"
+    - name: newTriageTerms
+      expression: >-
+        has(object.metadata.annotations) && variables.triageTermsKey in object.metadata.annotations ?
+        object.metadata.annotations[variables.triageTermsKey] : null
+    - name: oldTriageTerms
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&
+        variables.triageTermsKey in oldObject.metadata.annotations ?
+        oldObject.metadata.annotations[variables.triageTermsKey] : null
     - name: oldControllers
       expression: >-
         request.operation == 'UPDATE' && has(oldObject.metadata.ownerReferences) ?
@@ -58,6 +69,9 @@ spec:
         (object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
          oldObject.spec.all(k, k == 'suspend' || k in object.spec))
       message: "only the operator may change a built-in AgentSchedule's spec (spec.suspend excepted)"
+      reason: Forbidden
+    - expression: "variables.newTriageTerms == variables.oldTriageTerms"
+      message: "only the operator may set, change or remove an AgentSchedule's kubeagents.x-k8s.io/triage-terms annotation"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

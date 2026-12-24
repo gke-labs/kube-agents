@@ -3765,6 +3765,68 @@ class C1IsolationIsStructural(unittest.TestCase):
             self.assertIsNotNone(theirs, f"the operator's {operator_const} moved")
             self.assertEqual(ours.group(1), theirs.group(1), f"the gateway's {gateway_const} no longer matches the operator's {operator_const}")
 
+    def test_C_triage_terms_are_the_operators(self) -> None:
+        """A built-in row's triage terms come from the install, never from a writer.
+
+        The `kubeagents.x-k8s.io/triage-terms` annotation names the profile,
+        tier and caps of the triage a built-in's script runs may ask for
+        (#10779). The operator renders it from its own table and puts it back
+        when it differs (`builtinAnnotationsCurrent`, `setBuiltinAnnotations`).
+        The builtin admission policy refuses anyone else's create carrying it
+        and update adding, changing or removing it, on every AgentSchedule,
+        and the chart ships that policy verbatim. The gateway parses it under
+        its own bounds, and both sides hold to one fixture.
+        """
+        builtin = h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
+        src = builtin.read_text(encoding="utf-8")
+        self.assertIn('builtinTriageTermsAnnotation = "kubeagents.x-k8s.io/triage-terms"', src)
+        current = _go_code(src, "builtinAnnotationsCurrent")
+        self.assertIn(
+            "return has && terms == row.TriageTerms.annotation()",
+            current,
+            "the operator no longer compares a row's triage-terms annotation byte for byte",
+        )
+        self.assertIn("return !has", current, "the operator no longer takes triage terms off a row without them")
+        setter = _go_code(src, "setBuiltinAnnotations")
+        self.assertIn("sched.Annotations[builtinTriageTermsAnnotation] = row.TriageTerms.annotation()", setter)
+        self.assertIn("delete(sched.Annotations, builtinTriageTermsAnnotation)", setter)
+
+        source = h.REPO_ROOT / "k8s-operator" / "config" / "admission" / "agentschedule-builtin-policy.yaml"
+        chart = h.REPO_ROOT / "charts" / "kube-agents" / "templates" / "agentschedule-builtin-admission-policy.yaml"
+        # The chart's copy is a Helm template (`make chart-sync` writes it, `make chart-check`
+        # holds it to the source), so it is checked as text; the source is parsed.
+        chart_text = chart.read_text(encoding="utf-8")
+        for line in ('expression: "variables.newTriageTerms == variables.oldTriageTerms"', "expression: \"'kubeagents.x-k8s.io/triage-terms'\""):
+            self.assertIn(line, chart_text, f"the chart's builtin policy lacks: {line}")
+        for path in (source,):
+            docs = [d for d in yaml.safe_load_all(path.read_text(encoding="utf-8")) if d]
+            policy = next(d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy")
+            spec = policy["spec"]
+            self.assertEqual(
+                sorted(spec["matchConstraints"]["resourceRules"][0]["operations"]),
+                ["CREATE", "UPDATE"],
+                f"{path.name}: the builtin policy no longer matches both create and update",
+            )
+            variables = {v["name"]: v["expression"] for v in spec["variables"]}
+            self.assertEqual(variables.get("triageTermsKey"), "'kubeagents.x-k8s.io/triage-terms'", f"{path.name}: the triage-terms key moved")
+            for name in ("newTriageTerms", "oldTriageTerms"):
+                self.assertTrue(variables.get(name, "").rstrip().endswith(": null"), f"{path.name}: {name} no longer tells an absent annotation from an empty one")
+            self.assertIn(
+                "variables.newTriageTerms == variables.oldTriageTerms",
+                [v["expression"] for v in spec["validations"]],
+                f"{path.name}: the builtin policy no longer refuses a writer's triage-terms annotation",
+            )
+
+        gateway = h.REPO_ROOT / "a2a" / "gateway" / "triage_requests.go"
+        self.assertIn("dec.DisallowUnknownFields()", _go_code(gateway.read_text(encoding="utf-8"), "parseTriageTerms"))
+        fixture = json.loads((h.REPO_ROOT / "tests" / "conformance" / "fixtures" / "triage-terms-v1.json").read_text(encoding="utf-8"))
+        self.assertTrue(fixture["valid"] and fixture["invalid"], "the shared triage-terms fixture is empty")
+        for reader in (
+            h.REPO_ROOT / "a2a" / "gateway" / "triage_terms_fixture_test.go",
+            h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_triage_terms_test.go",
+        ):
+            self.assertIn("triage-terms-v1.json", reader.read_text(encoding="utf-8"), f"{reader.name} no longer reads the shared fixture")
+
     def test_C1_the_delegate_text_cap_is_spelled_once(self) -> None:
         """Both halves of the length check reference the one constant.
 

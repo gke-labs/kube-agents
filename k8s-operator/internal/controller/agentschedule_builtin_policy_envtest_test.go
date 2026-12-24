@@ -197,6 +197,44 @@ func TestTheBuiltinPolicyLeavesBuiltinToTheOperator(t *testing.T) {
 	}), "a writer changing a built-in schedule's spec beside its suspend")
 	refused(writer.Patch(ctx, schedule("w-user", false, false), client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"labels":{"kubeagents.x-k8s.io/origin":"builtin"}}}`))), "a writer's merge patch adding the builtin label")
+
+	// The triage-terms annotation is the operator's on every schedule (rule 4): no one else's
+	// create carries it, and no one else's update adds, changes or removes it. Another
+	// annotation beside it still passes.
+	terms := builtinTriageTerms{Source: "stall-watch", Profile: "triage", Tier: "read", RunCap: 1, EpisodeObjectsCap: 1}.annotation()
+	wider := builtinTriageTerms{Source: "stall-watch", Profile: "fleet-audit", Tier: "unattended", RunCap: 10, EpisodeObjectsCap: 50}.annotation()
+	withTerms := func(s *agentv1alpha1.AgentSchedule, v string) *agentv1alpha1.AgentSchedule {
+		s.Annotations = map[string]string{builtinTriageTermsAnnotation: v}
+		return s
+	}
+	refused(writer.Create(ctx, withTerms(schedule("w-terms", false, false), terms)), "a writer's user schedule carrying triage terms")
+	allowed(operator.Create(ctx, withTerms(schedule("builtin-terms", true, true), terms)), "the operator's built-in schedule with triage terms")
+	setTerms := func(v *string) func(*agentv1alpha1.AgentSchedule) {
+		return func(s *agentv1alpha1.AgentSchedule) {
+			if s.Annotations == nil {
+				s.Annotations = map[string]string{}
+			}
+			if v == nil {
+				delete(s.Annotations, builtinTriageTermsAnnotation)
+			} else {
+				s.Annotations[builtinTriageTermsAnnotation] = *v
+			}
+		}
+	}
+	empty := ""
+	refused(update(writer, "builtin-terms", setTerms(&wider)), "a writer changing a built-in schedule's triage terms")
+	refused(update(writer, "builtin-terms", setTerms(nil)), "a writer removing a built-in schedule's triage terms")
+	refused(update(writer, "builtin-terms", setTerms(&empty)), "a writer emptying a built-in schedule's triage terms")
+	refused(update(writer, "builtin", setTerms(&wider)), "a writer adding triage terms to a built-in schedule without them")
+	refused(update(writer, "w-user", setTerms(&terms)), "a writer adding triage terms to a user schedule")
+	refused(writer.Patch(ctx, schedule("builtin", true, true), client.RawPatch(types.MergePatchType,
+		[]byte(`{"metadata":{"annotations":{"kubeagents.x-k8s.io/triage-terms":"{}"}}}`))), "a writer's merge patch adding triage terms")
+	allowed(update(writer, "builtin-terms", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t2"
+	}), "a writer asking a built-in schedule with triage terms to run now")
+	allowed(update(operator, "builtin-terms", setTerms(&wider)), "the operator changing its built-in schedule's triage terms")
+	allowed(update(operator, "builtin-terms", setTerms(nil)), "the operator removing its built-in schedule's triage terms")
+
 	allowed(update(operator, "builtin", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "Run the audit again." }),
 		"the operator changing its built-in schedule's spec")
 	allowed(kustomizeOperator.Create(ctx, schedule("builtin-kustomize", true, true)), "the kustomize path's operator creating a built-in schedule")

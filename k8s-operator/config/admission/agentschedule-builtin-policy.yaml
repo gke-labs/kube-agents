@@ -28,6 +28,12 @@
 #      supported way to pause a built-in is PlatformAgent.spec.schedules.overrides, which the
 #      operator writes into spec.suspend; with no override for it, a suspend set here stands
 #      unless PlatformAgent.spec.schedules.suspendAll is set, which the operator writes over it.
+#   4. The `kubeagents.x-k8s.io/triage-terms` annotation doesn't appear, change or go, on any
+#      AgentSchedule: a create may not carry it, and an update may not add, change or remove it.
+#      It is a built-in row's triage terms (the source, profile, tier and caps of the triage its
+#      script runs may ask for), which the operator renders from its own table and the gateway
+#      reads on a built-in; it is the operator's alone, like the spec. A user schedule is held
+#      to it too, so the annotation means one thing wherever it is.
 #
 # Anything else passes, so a person may still annotate a built-in schedule (`run-now`) or
 # edit a user schedule. A built-in schedule written before this policy existed isn't refused for
@@ -91,6 +97,18 @@ spec:
         has(object.metadata.ownerReferences) ?
         object.metadata.ownerReferences.filter(r, has(r.controller) && r.controller)
           .map(r, r.apiVersion + '/' + r.kind + '/' + r.name + '/' + r.uid) : []
+    - name: triageTermsKey
+      expression: "'kubeagents.x-k8s.io/triage-terms'"
+    # The annotation's value, or null for none, so absent and empty differ.
+    - name: newTriageTerms
+      expression: >-
+        has(object.metadata.annotations) && variables.triageTermsKey in object.metadata.annotations ?
+        object.metadata.annotations[variables.triageTermsKey] : null
+    - name: oldTriageTerms
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&
+        variables.triageTermsKey in oldObject.metadata.annotations ?
+        oldObject.metadata.annotations[variables.triageTermsKey] : null
     - name: oldControllers
       expression: >-
         request.operation == 'UPDATE' && has(oldObject.metadata.ownerReferences) ?
@@ -115,6 +133,10 @@ spec:
         (object.spec.all(k, k == 'suspend' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
          oldObject.spec.all(k, k == 'suspend' || k in object.spec))
       message: "only the operator may change a built-in AgentSchedule's spec (spec.suspend excepted)"
+      reason: Forbidden
+    # A built-in row's triage terms are the operator's, on every schedule (rule 4 above).
+    - expression: "variables.newTriageTerms == variables.oldTriageTerms"
+      message: "only the operator may set, change or remove an AgentSchedule's kubeagents.x-k8s.io/triage-terms annotation"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
