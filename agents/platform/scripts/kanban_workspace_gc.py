@@ -99,7 +99,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Collection
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -135,6 +135,10 @@ REMOTE_RM = "/bin/rm"
 # the disk disagreeing until the next one.
 LS_TIMEOUT_SECONDS = 60
 RM_TIMEOUT_SECONDS = 120
+# How long the read-only board connection waits on a busy writer lock, in
+# seconds. Matches sqlite3.connect's implicit 5 s default so behaviour stays
+# unchanged while keeping the limit explicit alongside sibling kanban scripts.
+BOARD_BUSY_TIMEOUT_SECONDS = 5.0
 
 # How much of a failed `rm`'s stderr reaches the warning. Enough for the first
 # few paths it could not unlink; the rest is the same message repeated once per
@@ -273,7 +277,7 @@ def _removable(db: Path, root: Path) -> list[Path]:
     """
     paths: list[Path] = []
     uri = f"file:{db}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with closing(sqlite3.connect(uri, uri=True, timeout=BOARD_BUSY_TIMEOUT_SECONDS)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT id, workspace_path FROM tasks "

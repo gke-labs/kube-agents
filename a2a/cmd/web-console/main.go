@@ -136,8 +136,14 @@ const (
 	// host, on its project and repository path.
 	providerBitbucket           = "bitbucket"
 	providerBitbucketDataCenter = "bitbucket-datacenter"
+	providerAzureDevOps         = "azure-devops"
 	bitbucketCloudHost          = "bitbucket.org"
 	bitbucketDataCenterRepoPath = "/projects/%s/repos/%s"
+	azureDevOpsHost             = "dev.azure.com"
+	azureDevOpsRepoPath         = "/%s/%s/_git/%s"
+	azureDevOpsGitSegment       = "_git"
+	azureDevOpsPathSegments     = 3
+	azureDevOpsGitURLSegments   = 4
 
 	// turnTimeout matches the in-tree callers of the same endpoint
 	// (session_kv_server.py's _start_agent_turn): a diagnostic turn that
@@ -417,7 +423,7 @@ func repositoryURL(r repositoryInfo) string {
 	browseScheme := ""
 	if scheme, _, isURL := strings.Cut(repo, "://"); isURL {
 		web := browseSchemes[strings.ToLower(scheme)]
-		if web && r.Provider != providerBitbucketDataCenter {
+		if web && r.Provider != providerBitbucketDataCenter && r.Provider != providerAzureDevOps {
 			return repo
 		}
 		u, err := url.Parse(repo)
@@ -432,7 +438,9 @@ func repositoryURL(r repositoryInfo) string {
 		}
 	} else if m := scpRemotePattern.FindStringSubmatch(repo); m != nil && !portPathPattern.MatchString(m[2]) {
 		host, repo = browseHost(r.Provider, m[1]), m[2]
-	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") && (host == "" || browseHost(r.Provider, first) == host) {
+	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") &&
+		((host == "" && (r.Provider != providerAzureDevOps || browseHost(r.Provider, first) == azureDevOpsHost)) ||
+			(host != "" && browseHost(r.Provider, first) == host)) {
 		host, repo = browseHost(r.Provider, first), rest
 	}
 	scheme := "https"
@@ -444,6 +452,8 @@ func repositoryURL(r repositoryInfo) string {
 			return ""
 		case providerBitbucket:
 			host = bitbucketCloudHost
+		case providerAzureDevOps:
+			host = azureDevOpsHost
 		default:
 			host = "github.com"
 		}
@@ -463,6 +473,18 @@ func repositoryURL(r repositoryInfo) string {
 		}
 		return scheme + "://" + host + fmt.Sprintf(bitbucketDataCenterRepoPath, project, slug)
 	}
+	if r.Provider == providerAzureDevOps {
+		parts := strings.Split(strings.Trim(repo, "/"), "/")
+		if len(parts) == azureDevOpsGitURLSegments && parts[2] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[1], parts[3]}
+		} else if len(parts) == azureDevOpsPathSegments && parts[1] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[2], parts[2]}
+		}
+		if len(parts) != azureDevOpsPathSegments || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return ""
+		}
+		return scheme + "://" + host + fmt.Sprintf(azureDevOpsRepoPath, parts[0], parts[1], parts[2])
+	}
 	return scheme + "://" + host + "/" + strings.Trim(repo, "/")
 }
 
@@ -471,9 +493,10 @@ func repositoryURL(r repositoryInfo) string {
 // operator's k8s-operator/api/v1alpha1/gitprovider.go, which folds a host the
 // same way (canonicalHost): keep the two in step.
 var providerHostSpellings = map[string][]string{
-	"github":          {"github.com", "www.github.com", "ssh.github.com"},
-	"gitlab":          {"gitlab.com", "www.gitlab.com"},
-	providerBitbucket: {bitbucketCloudHost, "www.bitbucket.org"},
+	"github":            {"github.com", "www.github.com", "ssh.github.com"},
+	"gitlab":            {"gitlab.com", "www.gitlab.com"},
+	providerBitbucket:   {bitbucketCloudHost, "www.bitbucket.org"},
+	providerAzureDevOps: {azureDevOpsHost},
 }
 
 // browseHost is host as the operator reads it for provider: lowercased (a
@@ -519,7 +542,10 @@ type server struct {
 	cfg config
 	// identity checks the ingress gateway's login token on a listed host;
 	// nil without webConsole.gateway.identityToken. See identitytoken.go.
-	identity      *tokenVerifier
+	identity *tokenVerifier
+	// door sends turns on the console door (consoledoor.go); nil keeps them
+	// on the agent API door.
+	door          *consoleDoor
 	client        *http.Client
 	createTimeout time.Duration
 
@@ -718,7 +744,16 @@ type statusResponse struct {
 	ChatPlatform string         `json:"chat_platform,omitempty"`
 	SignOutURL   string         `json:"sign_out_url,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
+	// Door is where this console sends its turns: "gateway" with
+	// webConsole.gatewayTurns on (the A2A gateway's console door), else
+	// "agent-api". The page reads it to say what it is talking to.
+	Door string `json:"door"`
 }
+
+const (
+	doorGateway  = "gateway"
+	doorAgentAPI = "agent-api"
+)
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
@@ -740,7 +775,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ChatPlatform: s.cfg.ChatPlatform,
 		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
+		Door:         s.doorName(),
 	})
+}
+
+// doorName is the status's door: the gateway's when the console door is on.
+func (s *server) doorName() string {
+	if s.door != nil {
+		return doorGateway
+	}
+	return doorAgentAPI
 }
 
 // recentSession is the subset of a Hermes session row the page shows.
@@ -757,9 +801,18 @@ type recentSession struct {
 	Console      bool            `json:"console"`
 	Kind         string          `json:"kind"`
 	Summary      *sessionSummary `json:"summary,omitempty"`
+	// Report, on a channel post with the console door on, is the run's
+	// report, shown in place of a transcript.
+	Report *doorReport `json:"report,omitempty"`
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		// The console door is on: the person's console conversations
+		// from the gateway.
+		s.doorRecentSessions(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
@@ -869,6 +922,11 @@ func (s *server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		after = v
+	}
+	if s.door != nil {
+		// The console door is on: the thread is the gateway's conversation.
+		s.doorSessionMessages(w, r, sid, after)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), messagesTimeout)
 	defer cancel()
@@ -1006,6 +1064,10 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurn(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)
@@ -1627,6 +1689,15 @@ func main() {
 		}
 		go s.identity.warm(context.Background())
 	}
+	// A door connection closed for good never reconnects, so every turn
+	// would fail until a restart: exit non-zero so the pod restarts with a
+	// fresh one, as the cap verifier does on the same close.
+	if s.door, err = newConsoleDoorFromEnv(func(err error) {
+		log.Fatalf(logPrefix+"console door: the bus connection closed for good and will not reconnect; exiting so the pod restarts: %v", err)
+	}); err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	defer s.door.close()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,

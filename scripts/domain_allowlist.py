@@ -76,7 +76,3 @@ def load(path: pathlib.Path = DOMAINS_FILE) -> tuple[dict, list]:
         if isinstance(row, dict) and isinstance(row.get("slug"), str)
     }
     return owners, data.get("allowlist") or []
-
-
-def utc_today() -> datetime.date:
-    return datetime.datetime.now(datetime.timezone.utc).date()

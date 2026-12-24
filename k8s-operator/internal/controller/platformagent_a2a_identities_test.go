@@ -33,6 +33,15 @@ func identityTestAgent() *agentv1alpha1.PlatformAgent {
 	}
 }
 
+// identityTestAgentWithTriageWatchers is identityTestAgent with
+// spec.harness.tuning.triage.watcherSubmit on, so the set-wide properties
+// below cover the principal only the switch renders.
+func identityTestAgentWithTriageWatchers() *agentv1alpha1.PlatformAgent {
+	agent := identityTestAgent()
+	withTriageWatcherSubmit(agent, true)
+	return agent
+}
+
 // The inbox trap, pinned. Push delivery and every JetStream API request come
 // back on an inbox subject, each principal is granted only its own prefix, and
 // the client sets that prefix from its user name. A principal whose subscribe
@@ -41,7 +50,7 @@ func identityTestAgent() *agentv1alpha1.PlatformAgent {
 // succeed; no consumer could ever ack). This asserts the property rather than
 // the spelling of any one grant.
 func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
-	for _, id := range a2aIdentities(identityTestAgent()) {
+	for _, id := range a2aIdentities(identityTestAgentWithTriageWatchers()) {
 		if id.account == a2aAccountSys {
 			// $SYS holds no application inbox grants; its user is a
 			// human with the system account's own privileges.
@@ -71,6 +80,12 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 			// pinned in TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone.
 			continue
 		}
+		if id.user == a2aTriageWatchersUser {
+			// Waits on no reply in its inbox either: its submissions are
+			// answered in the trigger reply namespace, pinned in
+			// TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone.
+			continue
+		}
 		if !slices.Contains(id.subscribe, want) {
 			t.Errorf("%s: subscribe list lacks %q; every reply it waits on would time out", id.user, want)
 		}
@@ -85,7 +100,7 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 // subscribe to another's inbox reads what that principal's subject grants
 // withheld.
 func TestNoPrincipalHoldsAnotherPrincipalsInbox(t *testing.T) {
-	ids := a2aIdentities(identityTestAgent())
+	ids := a2aIdentities(identityTestAgentWithTriageWatchers())
 	for _, id := range ids {
 		for _, other := range ids {
 			if other.user == id.user {
@@ -101,8 +116,11 @@ func TestNoPrincipalHoldsAnotherPrincipalsInbox(t *testing.T) {
 
 func TestPrincipalsAreDistinct(t *testing.T) {
 	seenUser := map[string]bool{}
-	seenSA := map[string]bool{}
-	for _, id := range a2aIdentities(identityTestAgent()) {
+	// Keyed as the callout keys its map: one ServiceAccount may hold an
+	// entry for the bus audience and one per extra audience.
+	type saAudience struct{ serviceAccount, audience string }
+	seenSA := map[saAudience]bool{}
+	for _, id := range a2aIdentities(identityTestAgentWithTriageWatchers()) {
 		if seenUser[id.user] {
 			t.Errorf("two principals share the NATS user %q", id.user)
 		}
@@ -115,10 +133,11 @@ func TestPrincipalsAreDistinct(t *testing.T) {
 		// shared credential the callout exists to end, and the callout
 		// refuses such a map outright — better to fail here than to
 		// render a map the callout will reject at startup.
-		if seenSA[id.serviceAccount] {
-			t.Errorf("two principals share the ServiceAccount %q", id.serviceAccount)
+		key := saAudience{id.serviceAccount, id.audience}
+		if seenSA[key] {
+			t.Errorf("two principals share the ServiceAccount %q for audience %q", id.serviceAccount, id.audience)
 		}
-		seenSA[id.serviceAccount] = true
+		seenSA[key] = true
 	}
 }
 

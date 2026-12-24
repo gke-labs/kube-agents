@@ -226,9 +226,22 @@ Not each line carries the `correlationId`. The places in the code that write `ta
   gateway holds an id for the task: a lookup that misses, an entry from before the id was recorded
   or a pod with no annotation gives a line with no `correlationId`. The count of this part is of
   `main` at `daa751768` and the change that gave the task id to the lines that have it in hand.
+- The library client (`a2a/lib`), 8 lines. The client writes on the logger that its process gives
+  it, so its lines are in the log of each process that opens it, the gateway, the dispatcher and
+  the adapter among them. 3 lines of the fold of a task's stored events and 3 lines of the replay
+  behind it get the task id from their caller, and no correlation id. 2 lines hold an envelope
+  whose writer disagrees with its subject, in the read of the newest message of a subject and in
+  the delivery of a subscription. The correlation id of a stored or a delivered envelope is its
+  writer's word and is never logged as the task's. One more line of the client carries both keys
+  on a logger with no task key: the line of a publish whose writer disagrees with its subject
+  holds the envelope that the process itself made. On the logger of a task, each of the 9 lines
+  has the keys of that logger alone. The count of this part is of `main` at `c3545fd14` and the
+  change that gave these lines the task id.
 
 The source test of each part (`taskkeys_test.go` in `a2a/worker-adapter`, `a2a/dispatch` and
-`a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines.
+`a2a/gateway`) holds these lines as closed lists, and it is the home of the single lines. The
+test of the library client (`tasklog_test.go` in `a2a/lib`) holds these 9 lines of the client by
+name: a line that loses its key fails it. It keeps no list of the other lines of the client.
 
 The source test of the gateway also names functions that work on one task: they delegate for it,
 start, steer, cancel, stop, heal or wake it, write a notice on its line in the chat, draw a mark on
@@ -287,15 +300,18 @@ The adapter gives the NATS library five lines at the dial of a bus connection, e
 connection: a refusal by the bus, another asynchronous error of the library, and the drop, the
 return and the last close of the connection. They are on the logger that the dial has, for as
 long as the connection lives. The library client that the same dial opens writes its lines on
-that logger (`a2a/lib/client.go`), and what follows holds for them too. A profile worker opens a
-connection for each task with the logger of that task, so there the five lines carry `task` and
-the `correlationId`. A pod of one task dials with the logger that `Run` makes for its task before
-the fetch of the envelope. Its connection lives as long as its task, so there the five lines
-carry `task`, and no `correlationId`. Each other connection is opened with the pod's logger, and
-its five lines are lines of the pod and have no `task`. The pod connection of a profile worker
-reaches no subject of a task ([`spec-subagent-profiles.md`](spec-subagent-profiles.md)). A warm
-pod dials with no task. A session pod with reuse runs each later task on the same connection, so
-the id at the dial is the id of the first task only.
+that logger (`a2a/lib/client.go`), and what follows holds for its connection lines too. A profile
+worker opens a connection for each task with the logger of that task, so there the five lines
+carry `task` and the `correlationId`. A pod of one task dials with the logger that `Run` makes for
+its task before the fetch of the envelope. Its connection lives as long as its task, so there the
+five lines carry `task`, and no `correlationId`. Each other connection is opened with the pod's
+logger, and its five lines are lines of the pod and have no `task`. The pod connection of a
+profile worker reaches no subject of a task
+([`spec-subagent-profiles.md`](spec-subagent-profiles.md)). A warm pod dials with no task. A
+session pod with reuse runs each later task on the same connection, so the id at the dial is the
+id of the first task only. On a dial with the logger of a task, the library client passes no task
+key and no correlation id of its own, so no line has a key two times. On a dial with the pod's
+logger, the 9 lines of the client that the list above names carry the task id of the line itself.
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must

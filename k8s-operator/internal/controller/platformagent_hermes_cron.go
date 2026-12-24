@@ -63,8 +63,11 @@ const (
 	reasonHermesCronYieldUnreadable  = "YieldUnreadable"
 	reasonHermesCronImagesOverridden = "ImagesOverridden"
 	reasonHermesCronOverBound        = "YieldListOverBound"
-	// hermesCronTickJob runs the profiles' own jobs and carries no work of its
-	// own; remaining leaves it out, as the agent's gauge does.
+	// hermesCronTickJob is the only ticker for every named profile's store,
+	// the platform profile's included, and applies the spec.schedules suspend
+	// policy before each tick (agents/chat/scripts/profile_cron_tick.py); it
+	// runs no job of its own, so remaining leaves it out, as the agent's gauge
+	// does.
 	hermesCronTickJob   = "profile-cron-tick"
 	reasonHermesCronOff = "Off"
 	hermesCronMaxNamed  = 5
@@ -89,12 +92,24 @@ const (
 	hermesCronYieldConfigMapFileMode = int32(0o444)
 )
 
-// hermesCronGate is one Hermes cron job's way off the roster: replaced by the
-// built-in AgentSchedule of the same name once it is live, or retired with an
-// issue's change. Exactly one of the two is set.
+// hermesCronGate is one Hermes cron job's way off the roster. Every gate is
+// release arithmetic: it reads this release's built-in rows and roster, never
+// an install's state, so retiring Hermes cron never waits on a customer (#10647).
+// Exactly one of the four kinds is set:
+//   - replaced: the built-in AgentSchedule of the same name, once it is live;
+//   - droppedWith: the job leaves the roster with the named change, its work
+//     gone with what it served or moved elsewhere whole;
+//   - sweeps: the job leaves the roster once each of its sweeps has a home
+//     (sweep name to the change that moves it);
+//   - derived: met when every other roster job's gate is met and the release
+//     carries the migration (the tick, which every named profile's jobs need,
+//     the platform roster's included). It never yields: a met derived gate
+//     only lets Off take effect, and the tick keeps ticking until removal.
 type hermesCronGate struct {
 	replaced    bool
-	retiresWith string
+	droppedWith string
+	sweeps      map[string]string
+	derived     bool
 	// liveSince is the release ("0.N.0") whose operator first renders the
 	// replacing built-in row live, not as a canary. Required on a replaced row
 	// once that row is live (TestEveryLiveReplacementCarriesItsRelease); it
@@ -122,11 +137,20 @@ var hermesCronGates = map[string]hermesCronGate{
 	"upgrade-retrospective":       {replaced: true},
 	// The helper scripts (#5622) and post-merge-check (#9819).
 	"findings-morning-nudge": {replaced: true},
-	// Its issue and pull-request-comment sweeps move under #5622; its three
-	// decision-memory curator sweeps stay on the job until #9951 moves them, and
-	// it yields whole only once all five are replaced (sweep by sweep until then,
-	// through the yield list's sweeps map, #9951).
-	"github-repo-watcher":             {retiresWith: "#9951"},
+	// It moves fully: it leaves the roster once every one of its six sweeps
+	// (github_scan_gate.py's SWEEPS, held equal by
+	// TestTheRepoWatcherGateNamesEverySweep) has its home. The pull request
+	// that drops it from the roster also requires each memory sweep's live row
+	// to carry the helpers pin gate and pins (after the pin gate lands); that
+	// check belongs beside the roster edit, not here.
+	"github-repo-watcher": {sweeps: map[string]string{
+		"issues":           "#5622",
+		"pr_comments":      "#5622",
+		"memory_proposals": "#9951",
+		"repo_memory":      "#9951",
+		"memory_dream":     "#9951",
+		"listing_none":     "#10647 (no home named yet)",
+	}},
 	"feedback-prompt":                 {replaced: true},
 	"eod-event-watcher-daily-report":  {replaced: true},
 	"stall-watch":                     {replaced: true},
@@ -141,20 +165,23 @@ var hermesCronGates = map[string]hermesCronGate{
 	// built-in row (#5622): the Hermes job watches Hermes-scheduled reports
 	// only, and leaves the roster when the last chat-delivered Hermes job
 	// moves to a built-in row.
-	"chat-delivery-watch": {retiresWith: "#5622"},
+	"chat-delivery-watch": {droppedWith: "#5622"},
 	// Onboarding (#5623).
 	"oobe":                         {replaced: true},
-	"bootstrap-inventory-delivery": {retiresWith: "#5623"},
+	"bootstrap-inventory-delivery": {droppedWith: "#5623"},
 	// Retired with kanban and the Hermes volume (#6526, #6538).
-	"kanban-workspace-gc":     {retiresWith: "#6526"},
-	"kanban-board-health":     {retiresWith: "#6526"},
-	"kanban-block-recheck":    {retiresWith: "#6526"},
-	"session-retention":       {retiresWith: "#6526"},
-	"cluster-agent-reconcile": {retiresWith: "#6526"},
-	// Already off in the roster.
-	"bootstrap-inventory-scan": {retiresWith: "#5625"},
-	// The tick runs every profile's own jobs, so it stays while any does.
-	"profile-cron-tick": {retiresWith: "#5625"},
+	"kanban-workspace-gc":     {droppedWith: "#6526"},
+	"kanban-board-health":     {droppedWith: "#6526"},
+	"kanban-block-recheck":    {droppedWith: "#6526"},
+	"session-retention":       {droppedWith: "#6526"},
+	"cluster-agent-reconcile": {droppedWith: "#6526"},
+	// Already off in the roster: oobe runs its work (oobe.py), so it leaves
+	// with oobe's replacement, together with cron_jobs_sync's re-enable path.
+	"bootstrap-inventory-scan": {droppedWith: "#5623"},
+	// The tick runs every named profile's store, the platform roster's
+	// included, so it goes only after every other job, the migration and the
+	// idle hold (hermesCronIdleHoldInRelease).
+	"profile-cron-tick": {derived: true},
 }
 
 // hermesCronShippedRoster is every job id the image's two rosters ship,
@@ -177,12 +204,47 @@ var hermesCronRoster = hermesCronShippedRoster
 // piece 5). That pull request sets it.
 var hermesCronMigrationInRelease = false
 
+// hermesCronIdleHoldInRelease is whether this release's AgentSchedule
+// reconciler holds an idle install's built-in, migrated and chat-made schedules
+// (agentschedule_idle_hold.go, #10784), as profile-cron-tick's idle policy
+// does on Hermes. The tick's derived gate waits for it, so stopping the tick
+// never ends that hold before the operator's starts. True from the release
+// that ports it.
+var hermesCronIdleHoldInRelease = true
+
+// hermesCronIdleHoldSince is the first release whose operator holds idle
+// installs' schedules (hermesCronIdleHoldInRelease). The release a rollback
+// out of removal lands on may already have the tick off, so its operator
+// must already hold them: removal needs this strictly before that release,
+// like the other removal prerequisites (hermesCronRemovalSinces). "" until
+// that release is cut.
+var hermesCronIdleHoldSince = ""
+
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
-// it). "" until that release is known: nothing is marked. Set it only once
-// #10537 has landed: until a marked job's recorded enabled is refreshed, an
-// in-process lift can give back a stale one.
-var hermesCronMarkerSince = ""
+// it, and #10537: they refresh a marked job's recorded enabled, so a lift
+// gives back today's value). 0.62.0 is the first whose agent image carries
+// both (#9913 and #10662, the fix for #10537, checked against the released
+// platform-agent image, which 0.61.0's lacks). It marks nothing by itself: a
+// job is marked only once its gate row's liveSince is set too
+// (hermesCronMarked), and a live replacing row must go live at or after it
+// (hermesCronLiveRowProblems).
+var hermesCronMarkerSince = "0.62.0"
+
+// hermesCronRemovalSince is the release that removes Hermes cron from the
+// image, "" until it is known. TestTheRemovalReleaseMeetsEveryGate refuses a
+// value while any roster job's gate is unmet or the release lacks the
+// migration, and unless the release before it could keep every yielded job off
+// (hermesCronRemovalProblems). A person's job the import doesn't carry still
+// runs only through profile-cron-tick until then; #10783 makes the import carry
+// every job.
+var hermesCronRemovalSince = ""
+
+// hermesCronScheduleSettingsSince is the first release whose operator writes a
+// built-in row's helper settings (spec.settings, #10787), "" until that release
+// is known. A row carrying settings may replace its Hermes job only from the
+// release after (hermesCronLiveRowProblems).
+var hermesCronScheduleSettingsSince = ""
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
 // which the chart sets from its appVersion, taken only when checkOperatorImage
@@ -301,6 +363,14 @@ func hermesCronReplacingRow(row builtinSchedule) bool {
 func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 	var problems []string
 	for _, row := range rows {
+		if row.ReplacesHermes && !slices.Contains(hermesCronShippedRoster, row.Name) {
+			// A replacing row takes its Hermes job's name, which is also the
+			// name spec.schedules.overrides suspends both by: a row named for
+			// no shipped job would replace nothing and take no suspension
+			// meant for the job (#10784).
+			problems = append(problems, row.Name+": it sets ReplacesHermes, but no Hermes cron roster the image ships has a job of that name")
+			continue
+		}
 		if row.Canary || !slices.Contains(hermesCronShippedRoster, row.Name) {
 			continue
 		}
@@ -325,6 +395,17 @@ func hermesCronLiveRowProblems(rows []builtinSchedule) []string {
 		case hermesCronBefore(liveMajor, liveMinor, markerMajor, markerMinor):
 			problems = append(problems, row.Name+": live since "+gate.liveSince+", before "+hermesCronMarkerSince+" honours the yield mark, so a rollback would run it twice")
 		}
+		// A row that carries helper settings (spec.settings, #10787) goes live
+		// only once the release before it also wrote them: a rollback one
+		// release then lands on an operator that keeps the row's settings, so
+		// the script, which no longer has its Hermes job behind it, never runs
+		// without them.
+		if row.Spec.Settings != nil && liveOK {
+			settingsMajor, settingsMinor, settingsOK := hermesCronRowRelease(hermesCronScheduleSettingsSince)
+			if !settingsOK || !hermesCronBefore(settingsMajor, settingsMinor, liveMajor, liveMinor) {
+				problems = append(problems, row.Name+": it carries settings, but the release that first writes them (hermesCronScheduleSettingsSince "+strconv.Quote(hermesCronScheduleSettingsSince)+") isn't strictly before the one it went live in, so a rollback would run its script without them")
+			}
+		}
 	}
 	return problems
 }
@@ -339,16 +420,23 @@ func hermesCronSetting(agent *agentv1alpha1.PlatformAgent) string {
 
 // hermesCronUnmetInRelease lists the release's unmet gates: each roster job
 // with no built-in row of its name that replaces it (hermesCronReplacingRow),
-// or still rostered though it retires, and the migration when this release
-// lacks it.
+// or still rostered though it retires, the migration when this release
+// lacks it, and the derived gate while any of those, or the idle hold, is
+// unmet.
 func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string {
+	return hermesCronUnmet(rows, roster, hermesCronMigrationInRelease, hermesCronIdleHoldInRelease)
+}
+
+// hermesCronUnmet is hermesCronUnmetInRelease for a release that does or
+// doesn't carry the migration and the idle hold.
+func hermesCronUnmet(rows []builtinSchedule, roster []string, migration, idleHold bool) []string {
 	live := map[string]bool{}
 	for _, row := range rows {
 		if hermesCronReplacingRow(row) {
 			live[row.Name] = true
 		}
 	}
-	var unmet []string
+	var unmet, derived []string
 	for _, id := range roster {
 		gate, known := hermesCronGates[id]
 		switch {
@@ -356,14 +444,104 @@ func hermesCronUnmetInRelease(rows []builtinSchedule, roster []string) []string 
 			unmet = append(unmet, id+" (no gate)")
 		case gate.replaced && !live[id]:
 			unmet = append(unmet, id)
-		case gate.retiresWith != "":
-			unmet = append(unmet, fmt.Sprintf("%s (retires with %s)", id, gate.retiresWith))
+		case gate.droppedWith != "":
+			unmet = append(unmet, fmt.Sprintf("%s (dropped with %s)", id, gate.droppedWith))
+		case gate.sweeps != nil:
+			unmet = append(unmet, fmt.Sprintf("%s (moves with its sweeps: %s)", id, hermesCronSweepHomes(gate.sweeps)))
+		case gate.derived:
+			derived = append(derived, id)
 		}
 	}
-	if !hermesCronMigrationInRelease {
+	if !migration {
 		unmet = append(unmet, hermesCronMigrationPrerequisite)
 	}
+	// A derived gate is met by the others: it waits while any of them does,
+	// and while this release lacks the idle hold that takes over the tick's
+	// idle policy (#10784).
+	if len(unmet) > 0 || !idleHold {
+		for _, id := range derived {
+			unmet = append(unmet, id+" (after every other job, the migration and the idle hold)")
+		}
+	}
 	return unmet
+}
+
+// hermesCronRemovalSinces are the releases a removal release depends on: the
+// ones whose operator first writes the yield marks, the profiles map, fires
+// migrated schedules, marks time-zoned jobs and holds idle installs.
+type hermesCronRemovalSinces struct {
+	marker, profiles, migrated, timeZone, idleHold string
+}
+
+// hermesCronRemovalProblems is why removal can't be the release that removes
+// Hermes cron, given this release's built-in rows, roster and migration; nil
+// when removal is "" (not yet chosen) or nothing stands in the way.
+//
+// A rollback out of removal lands on the release before it, which must be able
+// to keep every yielded job off: its operator writes the marks and the
+// profiles map, fires migrated schedules and marks zoned jobs only when each
+// of those releases is strictly before its own, so each must be at least two
+// releases before removal. With the tick off there, idle installs are held by
+// the operator's idle hold alone, which is under the same rule. And Off must
+// have been able to take effect there, so every replaced job's row must have
+// gone live before removal.
+func hermesCronRemovalProblems(removal string, rows []builtinSchedule, roster []string, migration bool, since hermesCronRemovalSinces) []string {
+	if removal == "" {
+		return nil
+	}
+	rMajor, rMinor, ok := hermesCronRowRelease(removal)
+	if !ok {
+		return []string{"the removal release " + removal + " isn't a release (X.Y.0)"}
+	}
+	if rMinor == 0 {
+		return []string{"the removal release " + removal + " opens a major version, so the release before it can't be told"}
+	}
+	pMajor, pMinor := rMajor, rMinor-1
+	prior := fmt.Sprintf("%d.%d.0", pMajor, pMinor)
+	var problems []string
+	for _, u := range hermesCronUnmet(rows, roster, migration, hermesCronIdleHoldInRelease) {
+		problems = append(problems, "unmet: "+u)
+	}
+	const yielded, unheld = "run yielded jobs again", "run idle installs' schedules unheld"
+	for _, s := range []struct{ name, value, risk string }{
+		{"hermesCronMarkerSince", since.marker, yielded}, {"hermesCronProfilesSince", since.profiles, yielded},
+		{"hermesCronMigratedSince", since.migrated, yielded}, {"hermesCronTimeZoneSince", since.timeZone, yielded},
+		{"hermesCronIdleHoldSince", since.idleHold, unheld},
+	} {
+		major, minor, ok := hermesCronRowRelease(s.value)
+		switch {
+		case !ok:
+			problems = append(problems, s.name+" names no release (X.Y.0), so a rollback out of "+removal+" would "+s.risk)
+		case !hermesCronBefore(major, minor, pMajor, pMinor):
+			problems = append(problems, s.name+" "+s.value+" isn't strictly before "+prior+", the release a rollback out of "+removal+" lands on")
+		}
+	}
+	for _, id := range roster {
+		gate := hermesCronGates[id]
+		if !gate.replaced {
+			continue
+		}
+		major, minor, ok := hermesCronRowRelease(gate.liveSince)
+		if !ok || !hermesCronBefore(major, minor, rMajor, rMinor) {
+			problems = append(problems, id+": its replacement isn't live before "+removal+" (liveSince "+strconv.Quote(gate.liveSince)+"), so Off couldn't take effect in "+prior)
+		}
+	}
+	return problems
+}
+
+// hermesCronSweepHomes is a sweeps gate's homes, "sweep (change)", in sweep
+// order.
+func hermesCronSweepHomes(sweeps map[string]string) string {
+	names := make([]string, 0, len(sweeps))
+	for name := range sweeps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, fmt.Sprintf("%s (%s)", name, sweeps[name]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // hermesCronYield is the job ids that yield: every replaced roster job whose
@@ -644,7 +822,8 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		if v.inEffect && migrated.overBound > 0 && v.status == metav1.ConditionTrue {
 			// The list is written within the reader's bounds (a list past them
 			// would read as unreadable, so nothing at all would yield);
-			// the jobs left off run on Hermes cron beside their schedules.
+			// the jobs left off run on Hermes cron alone, held by their schedules
+			// (migratedYielded).
 			v.status, v.reason = metav1.ConditionFalse, reasonHermesCronOverBound
 		}
 		v.message += hermesCronMigratedClause(migrated, profilesWritable, v.reason != reasonHermesCronYieldUnreadable)
