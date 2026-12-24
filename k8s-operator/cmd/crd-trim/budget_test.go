@@ -61,8 +61,9 @@ func TestEveryCommittedCRDFitsTheStoredSizeBudget(t *testing.T) {
 		}
 		if len(stored) > storedCRDBudget {
 			t.Errorf("%s is %d bytes as stored JSON, over the %d-byte budget. "+
-				"Shorten the longest field comments in api/v1alpha1 (the CRD carries every paragraph; "+
-				"the docs pages show only the first), or move long prose to the docs site.",
+				"cmd/crd-trim already strips upstream type descriptions and compacts local ones to "+
+				"one-sentence summaries, so crossing this budget means shrinking the schema surface "+
+				"or splitting fields across CRDs.",
 				filepath.Base(path), len(stored), storedCRDBudget)
 		}
 	}
