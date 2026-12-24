@@ -3668,6 +3668,41 @@ MUTATIONS: list[Mutation] = [
         "close the block, outside the record's indented text",
     ),
     Mutation(
+        "A3-project-record-text-line-ends-at-a-line-feed-alone",
+        "a2a/gateway/project_recall.go",
+        ("lines[i] = projectRecallIndent + projectRecallLineEnds.Replace(l)",
+         "lines[i] = projectRecallIndent + l"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "end a line of a record's text at a line feed alone -- the text behind "
+        "a vertical tab, a form feed, a file, group or record separator, a "
+        "next line, a line separator or a paragraph separator then gets no "
+        "indent",
+    ),
+    Mutation(
+        "A3-project-record-text-one-carriage-return-step-less",
+        "a2a/gateway/project_recall.go",
+        ('\ts = strings.ReplaceAll(s, projectRecallCarriageReturn, "")\n', ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "take a line that removes the carriage returns out of "
+        "projectRecallBody",
+    ),
+    Mutation(
+        "A3-project-record-text-keeps-its-nul-characters",
+        "a2a/gateway/project_recall.go",
+        ('\ts = strings.ReplaceAll(s, projectRecallNUL, "")\n', ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave the NUL characters in a record's text -- the block then "
+        "carries them",
+    ),
+    Mutation(
+        "A3-project-record-field-keeps-nul-and-its-separators",
+        "a2a/gateway/project_recall.go",
+        ("\ts = projectRecallFieldSpaces.Replace(s)\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave NUL and the separators U+001C to U+001F in a one-line field -- "
+        "the block then carries them in a record's header",
+    ),
+    Mutation(
         "A3-browser-reads-the-project-query",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),

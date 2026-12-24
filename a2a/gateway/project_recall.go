@@ -67,6 +67,54 @@ const (
 	projectRecallUntrustedBlockName = "project-memory"
 )
 
+// projectRecallIndent goes in front of every line of a record's text
+// (projectRecallBody), and projectRecallNextIndented starts the next one.
+// projectRecallNUL and projectRecallCarriageReturn go out of the text. The
+// characters from projectRecallVerticalTab to projectRecallParagraphSeparator
+// end a line there as "\n" does. In a one-line field (projectRecallField)
+// projectRecallNUL goes out, and projectRecallSpace stands for the file, group
+// and record separator and for projectRecallUnitSeparator.
+const (
+	projectRecallIndent             = "  "
+	projectRecallNextIndented       = "\n" + projectRecallIndent
+	projectRecallNUL                = "\x00"
+	projectRecallCarriageReturn     = "\r"
+	projectRecallVerticalTab        = "\v"
+	projectRecallFormFeed           = "\f"
+	projectRecallFileSeparator      = "\u001c"
+	projectRecallGroupSeparator     = "\u001d"
+	projectRecallRecordSeparator    = "\u001e"
+	projectRecallNextLine           = "\u0085"
+	projectRecallLineSeparator      = "\u2028"
+	projectRecallParagraphSeparator = "\u2029"
+	projectRecallUnitSeparator      = "\u001f"
+	projectRecallSpace              = " "
+)
+
+// projectRecallLineEnds turns each character that ends a line into a "\n"
+// with the indent behind it.
+var projectRecallLineEnds = strings.NewReplacer(
+	projectRecallVerticalTab, projectRecallNextIndented,
+	projectRecallFormFeed, projectRecallNextIndented,
+	projectRecallFileSeparator, projectRecallNextIndented,
+	projectRecallGroupSeparator, projectRecallNextIndented,
+	projectRecallRecordSeparator, projectRecallNextIndented,
+	projectRecallNextLine, projectRecallNextIndented,
+	projectRecallLineSeparator, projectRecallNextIndented,
+	projectRecallParagraphSeparator, projectRecallNextIndented,
+)
+
+// projectRecallFieldSpaces takes NUL out of a one-line field and turns each
+// separator from U+001C to U+001F into a space, which strings.Fields folds
+// with the other white space.
+var projectRecallFieldSpaces = strings.NewReplacer(
+	projectRecallNUL, "",
+	projectRecallFileSeparator, projectRecallSpace,
+	projectRecallGroupSeparator, projectRecallSpace,
+	projectRecallRecordSeparator, projectRecallSpace,
+	projectRecallUnitSeparator, projectRecallSpace,
+)
+
 // projectRecallRefusal is why a task gets no project recall, or "" when it
 // does. The recall runs only for a task the gateway itself dispatched to the
 // configured planner, exactly (planner is A2A_PROJECT_PLANNER_PROFILE,
@@ -469,17 +517,24 @@ func projectRecallText(kept []memory.HindsightRecallResult) string {
 
 // projectRecallBody is a record's text, sanitized, with every line indented
 // two spaces, so no line of it can pass for the next record's header or
-// sources, which start at the beginning of a line.
+// sources, which start at the beginning of a line. The text holds no NUL and
+// no carriage return. A line ends at "\n" and at a vertical tab, a form feed,
+// a file, group or record separator (U+001C to U+001E), a next line (U+0085),
+// a line separator (U+2028) and a paragraph separator (U+2029).
 func projectRecallBody(s string) string {
+	s = strings.ReplaceAll(s, projectRecallNUL, "")
+	s = strings.ReplaceAll(s, projectRecallCarriageReturn, "")
 	lines := strings.Split(strings.ReplaceAll(projectRecallSanitize(s), "\r", ""), "\n")
 	for i, l := range lines {
-		lines[i] = "  " + l
+		lines[i] = projectRecallIndent + projectRecallLineEnds.Replace(l)
 	}
 	return strings.Join(lines, "\n")
 }
 
-// projectRecallField is a one-line field: sanitized, newlines folded.
+// projectRecallField is a one-line field: without NUL, sanitized, white space
+// folded. A separator from U+001C to U+001F is white space there.
 func projectRecallField(s string) string {
+	s = projectRecallFieldSpaces.Replace(s)
 	return strings.Join(strings.Fields(projectRecallSanitize(s)), " ")
 }
 

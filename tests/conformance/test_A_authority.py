@@ -11944,13 +11944,23 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("projectRecallField(src.Type), projectRecallField(src.Ref)", text)
         self.assertIn("lines := strings.Split(strings.ReplaceAll(projectRecallSanitize(s), ",
                       self._go_body(recall, "func projectRecallBody("))
+        self.assertIn('\ts = strings.ReplaceAll(s, projectRecallCarriageReturn, "")\n\tlines := strings.Split(',
+                      self._go_body(recall, "func projectRecallBody("))
+        self.assertIn("lines[i] = projectRecallIndent + projectRecallLineEnds.Replace(l)",
+                      self._go_body(recall, "func projectRecallBody("))
+        self.assertIn('\ts = strings.ReplaceAll(s, projectRecallNUL, "")\n\ts = strings.ReplaceAll(s, projectRecallCarriageReturn, ',
+                      self._go_body(recall, "func projectRecallBody("))
         self.assertIn("return strings.Join(strings.Fields(projectRecallSanitize(s)), ",
+                      self._go_body(recall, "func projectRecallField("))
+        self.assertIn("\ts = projectRecallFieldSpaces.Replace(s)\n\treturn strings.Join(strings.Fields(projectRecallSanitize(s)), ",
                       self._go_body(recall, "func projectRecallField("))
         self.assertIn('sb.WriteString("</untrusted_memory_data>")', text)
         tests = (h.REPO_ROOT / "a2a/gateway/project_recall_test.go").read_text()
         for name in ("func TestProjectRecordRefusal(", "func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(",
                      "func TestAPlannerTurnCarriesTheVisibleProjectRecords(", "func TestAManagedListIsKeyedPerForge(",
-                     "func TestAManagedListOutsideTheBrokersShapeIsUnreadable("):
+                     "func TestAManagedListOutsideTheBrokersShapeIsUnreadable(",
+                     "func TestProjectRecallBodyIndentsEveryLine(", "func TestProjectRecallTextCarriesNoCarriageReturn(",
+                     "func TestProjectRecallTextCarriesNoNUL(", "func TestProjectRecallFieldFoldsEverySeparator("):
             self.assertIn(name, tests)
 
 
