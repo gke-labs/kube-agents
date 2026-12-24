@@ -105,6 +105,38 @@ func TestRequestProjectQuerySendsTheAgreedRequest(t *testing.T) {
 	}
 }
 
+// The records field goes out as set, in a request the curator's strict decode
+// takes, and a request without it is the request as it was: no records key.
+func TestRequestProjectQuerySendsTheRecordsField(t *testing.T) {
+	url := startProjectBus(t, curatorRendersPublish)
+	got := serveRepliesOnRawReply(t, url, 0, projectReplyBytes(t, ProjectReplySchema, "x"))
+	gw := connectAs(t, url, "gateway", "g")
+	for _, tc := range []struct {
+		records, wantBody, wantDecoded string
+	}{
+		{"", `{"schema":"kube-agents.memory.project-query.v1","query":"q","max_records":10,"task":"task-1"}`, ProjectQueryRecordsProject},
+		{ProjectQueryRecordsProject, `{"schema":"kube-agents.memory.project-query.v1","query":"q","max_records":10,"records":"project","task":"task-1"}`, ProjectQueryRecordsProject},
+		{ProjectQueryRecordsDecisions, `{"schema":"kube-agents.memory.project-query.v1","query":"q","max_records":10,"records":"decisions","task":"task-1"}`, ProjectQueryRecordsDecisions},
+	} {
+		// The deadline only ends a hang: the stand-in answers at once.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_, err := RequestProjectQuery(ctx, gw, ProjectQueryRequest{Query: "q", MaxRecords: 10, Records: tc.records, Task: "task-1"})
+		cancel()
+		if err != nil {
+			t.Fatalf("records %q: %v", tc.records, err)
+		}
+		// The stand-in hands the request over before it replies.
+		raw := <-got
+		if string(raw) != tc.wantBody {
+			t.Errorf("records %q: sent %s, want %s", tc.records, raw, tc.wantBody)
+		}
+		req, err := decodeProjectQuery(raw)
+		if err != nil || req.Records != tc.wantDecoded {
+			t.Errorf("records %q: the curator's decode read %q, err %v, want %q", tc.records, req.Records, err, tc.wantDecoded)
+		}
+	}
+}
+
 // A reply that isn't the project reply's schema (a shared-path reply) is
 // refused, and an empty query is never sent.
 func TestRequestProjectQueryRefusesAnotherSchemaAndAnEmptyQuery(t *testing.T) {

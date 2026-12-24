@@ -259,7 +259,7 @@ account's egress limit falls through to a cold install instead of holding the st
 ensure compilation succeeds.
 
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
-module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
+module; the CI step scans `a2a/` alone, with the same binary built from `hack/gosec/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
 `A2A Module Tests` CI job runs for this module (its slowest package has run close to go test's
 default 10 minutes under `-race`). Then run `go test -timeout 20m ./lib/answerscrub/` there, without
@@ -562,7 +562,7 @@ exception (`make gosec`, below). The per-area targets, for a faster loop while y
 - `make docs-check`, plus `cd docs/site && npm ci && npm run build` if you touched `docs/site/`.
   `make docs-check` needs `go` on `PATH`: the CRD field pages are read from the operator's Go API
   types, and the check fails without it.
-- `make gosec` — gosec, built once from `k8s-operator/go.mod`'s pin, over every Go module; the
+- `make gosec` — gosec, built once from `hack/gosec/go.mod`'s pin, over every Go module; the
   scan CI runs on each module. Not part of `make verify`: a cold build and scan take minutes.
 
 ## The automated review
@@ -1178,7 +1178,7 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards or upstream jobs gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone

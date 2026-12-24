@@ -4824,7 +4824,7 @@ func asNativeSidecar(c corev1.Container) corev1.Container {
 }
 
 // resolveAgentAPIAuthResources merges the CR's spec.deployment.agentAPIAuth
-// override over the tier's row (agentAPIAuthTierResources; the small row is
+// override over the tier's row (agentAPIAuthTierResourcesFor; the small row is
 // the operator's defaults), one key at a time, so a CR that sets only
 // limits.memory keeps every other figure of the row. A nil override on the
 // small row returns the defaults unchanged, which the goldens and the chart's
@@ -5522,6 +5522,12 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// broker at a tier table the operator did not render.
 	_, _, tiersEnv := a2aTiersVolumeAndMount(agent)
 	envVars = append(envVars, tiersEnv)
+	// The table of streams (credential_proxy_findings_write_streams.go): the
+	// queue verbs of each live built-in row, rendered from the operator's own
+	// table and nothing of the CR. Declared in the managed set and reserved
+	// by name in mergeCredentialProxyEnv, so no spec.deployment.env entry can
+	// give a stream a queue write.
+	envVars = append(envVars, corev1.EnvVar{Name: credentialProxyFindingsWriteStreamsEnv, Value: findingsWriteStreamsTable(builtinSchedules(agent))})
 	// The Pub/Sub platform relay's subscription set, from the AgentPlugin
 	// configs (platformagent_pubsub_relay.go). Absent when no plugin configures
 	// a Pub/Sub platform, and the broker refuses every relayed Pub/Sub call.
@@ -5681,6 +5687,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// One that could set the revocation switch would start the
 		// revocation process on a broker the operator did not arm for it.
 		credentialProxySessionRevocationsEnvVar,
+		// The schedule tool's switch on the broker: one that could set it
+		// would offer the tool where no run claims are minted.
+		a2aMintRunClaimsEnvVar,
 		// The revocation process's bus client reads these too: one that
 		// could set the TLS server name would point its certificate check at
 		// a name the bus does not carry, and one that could set the token
@@ -5794,6 +5803,12 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// would make the broker refuse the operator's list, or accept
 		// another.
 		credentialProxyPinnedBasesDigestEnv,
+		// The table of streams: one that could set it would give a stream a
+		// write to the findings queue that no built-in row declares. In the
+		// broker's managed set on every render; listed by name for
+		// agent-api-auth, whose managed set does not carry it, so a
+		// spec.deployment.env entry never reaches that container either.
+		credentialProxyFindingsWriteStreamsEnv,
 		"CREDENTIAL_PROXY_STATE_DIR",
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",

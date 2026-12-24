@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -309,13 +310,20 @@ func threadIncidentSource(thread *ScheduleThread, source string) string {
 }
 
 // keepIncidentAs is keepIncident with the row's source named; "" is a
-// scheduled report's.
+// scheduled report's. A report under lib.IncidentSourceTriage is kept only
+// when triageIncidentRefusal takes it.
 func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report ScheduledReport, source string, logArgs []any) {
+	if source == lib.IncidentSourceTriage {
+		if why := g.triageIncidentRefusal(report); why != "" {
+			g.log.Info("triage report not kept for replies: "+why, append(logArgs, lib.LogKeyTrigger, report.TriggerName)...)
+			return
+		}
+	}
 	if g.reportIncidents == nil {
 		g.log.Debug("no incident writer; the posted report is not kept for replies", logArgs...)
 		return
 	}
-	if post.Platform != lib.NotifyPlatformSlack && post.Platform != lib.NotifyPlatformGchat {
+	if !incidentKeptOn(post.Platform) {
 		g.log.Debug("the bridge keeps no incident on this platform; the posted report is not kept for replies", append(logArgs, "platform", post.Platform)...)
 		return
 	}
@@ -326,6 +334,37 @@ func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report Sche
 	if err := g.reportIncidents.keepReportIncident(context.WithoutCancel(ctx), post.Platform, post.ChatID, thread, report.Text, source); err != nil {
 		g.log.Warn("posted report not kept for replies in its thread", append(logArgs, "err", err)...)
 	}
+}
+
+// incidentKeptOn reports whether the bridge keeps an incident row for a
+// post on platform: Slack and Google Chat. It keeps no Teams incident.
+func incidentKeptOn(platform string) bool {
+	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat
+}
+
+// triageIncidentRefusal is why report may not be kept or relayed under
+// lib.IncidentSourceTriage, or "" when it may. The source is held to the
+// standard of one an apply acts on, as the kanban notifier holds its own,
+// ahead of its place on lib.IncidentApplySources (an apply under it is
+// refused until it is added there): the run is a triage trigger's
+// (lib.TriageIncidentTrigger) from a source the install takes a thread
+// delivery from (Config.TriggerThreadSources), read again here since the
+// list can change between the submission and the post; the run completed;
+// and its report offers options (lib.ActionableReport), so a failure notice
+// or a report with nothing to apply is never one.
+func (g *Gateway) triageIncidentRefusal(report ScheduledReport) string {
+	source, _, _ := strings.Cut(report.TriggerName, "/")
+	switch {
+	case !lib.TriageIncidentTrigger(report.TriggerName):
+		return fmt.Sprintf("trigger %q is not a triage trigger", report.TriggerName)
+	case !slices.Contains(g.cfg.TriggerThreadSources, source):
+		return fmt.Sprintf("trigger source %q is not one the install takes a thread delivery from", source)
+	case report.State != lib.StateCompleted:
+		return fmt.Sprintf("the run ended %s, not completed", report.State)
+	case !lib.ActionableReport(report.Text):
+		return "the report offers no options"
+	}
+	return ""
 }
 
 // getScheduleThread reads key's thread, its revision and when the server

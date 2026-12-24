@@ -38,11 +38,12 @@ READS = (
     f"{PREFIX}/additions",
     f"{PREFIX}/publication/{PUBLISHER}",
 )
-# The six write pairs of the queue: the broker relays none.
+# The write pairs of the queue that the broker relays for no one: the register
+# and the verification by POST, and the update and the publisher's record
+# below. The surfaced mark and the snooze expiry are the nudge's row's
+# (test_findings_write_routes.py).
 POST_WRITES = (
     PREFIX,
-    f"{PREFIX}/expire-snoozes",
-    f"{PREFIX}/finding-1/surfaced",
     f"{PREFIX}/finding-1/verified",
 )
 OTHER_METHOD_WRITES = (
@@ -504,7 +505,7 @@ class RouteAndQueryTest(FindingsTestCase):
 
 
 class WriteTest(FindingsTestCase):
-    """The broker relays no write of the queue: a write pair gets what an unknown route gets."""
+    """The broker relays none of the other four writes of the queue: each gets what an unknown route gets."""
 
     def test_a_post_pair_is_an_unknown_route_for_a_profile_caller(self):
         for path in POST_WRITES:
