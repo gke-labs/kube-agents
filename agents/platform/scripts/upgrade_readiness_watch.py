@@ -2848,8 +2848,15 @@ def announce_failure_once(detail: str, key: str | None = None) -> bool:
 # when there is none.
 SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 BROKER_URL_ENV = "CREDENTIAL_PROXY_URL"
-#: Where the worker image puts the report script and its readiness modules.
-WORKER_SKILL_SCRIPTS_DIR = "/opt/kube-agents/fleet-upgrade-verification/scripts"
+#: Where the worker image puts the report script for this watch: a directory of
+#: its own, not the fleet-upgrade-verification scripts directory, where the
+#: security-patch audit's patch_readiness.py looks for a reporter of its own.
+WORKER_SKILL_SCRIPTS_DIR = "/opt/kube-agents/scripts/helpers/fleet-upgrade-report"
+#: Where the readiness modules the report imports sit, from the report's own
+#: directory when they aren't beside it: in the image, two levels up from
+#: helpers/fleet-upgrade-report/, under fleet-upgrade-verification/scripts.
+READINESS_DIR_FROM_REPORT = ("..", "..", "..", "fleet-upgrade-verification", "scripts")
+READINESS_MODULE_FILE = "upgrade_readiness.py"
 #: The exit a refused command gets from the route runner: never a gcloud's.
 SCRIPT_REFUSED_EXIT = 126
 SCRIPT_REFUSED_DETAIL = "script mode reads only the broker's version routes; refused: {command}"
@@ -2884,10 +2891,13 @@ def script_mode() -> bool:
     return bool(os.environ.get(SCRIPT_MODE_ENV, "").strip())
 
 
-# Each read of a broker answer waits at most this long, as sa-role-watch's
-# reads do: a broker that stalls after the connect ends the run with a stored
-# failure, rather than holding it until the profile's script timeout kills it.
-SCRIPT_BROKER_READ_TIMEOUT_SECONDS = 60
+# Each read of a broker answer waits at most this long: a broker that stalls
+# after the connect ends the run with a stored failure, rather than holding it
+# until the profile's script timeout kills it. The broker answers a versions read
+# only once all of its own reads are done (the roster, the cluster listing, and a
+# server config per location, each bounded on its side), so the bound is the
+# version table's own budget, not one read's.
+SCRIPT_BROKER_READ_TIMEOUT_SECONDS = VERSION_TABLE_TIMEOUT_SECONDS
 
 
 class BrokerVersions:
@@ -2908,7 +2918,9 @@ class BrokerVersions:
     def versions(self, project: str) -> dict:
         import credential_proxy_client as client
 
-        query = urllib.parse.urlencode({client.UPGRADE_READINESS_WATCH_PROJECT_QUERY: project})
+        # The broker matches the raw query, so a domain-scoped project's colon
+        # goes as itself (example.com:proj), never percent-encoded.
+        query = urllib.parse.urlencode({client.UPGRADE_READINESS_WATCH_PROJECT_QUERY: project}, safe=":")
         answer = self._get(f"{client.UPGRADE_READINESS_WATCH_VERSIONS_ROUTE}?{query}")
         if not isinstance(answer, dict) or not isinstance(answer.get("clusters"), list):
             raise RuntimeError(f"the broker's versions answer for {project} is not a cluster list")
@@ -3000,6 +3012,12 @@ def report_module():
         if (Path(candidate) / (REPORT_MODULE + PYTHON_SOURCE_SUFFIX)).is_file():
             if candidate not in sys.path:
                 sys.path.insert(0, candidate)
+            # In the image the report sits apart from the readiness modules it
+            # imports (WORKER_SKILL_SCRIPTS_DIR); in a checkout they share a directory.
+            if not (Path(candidate) / READINESS_MODULE_FILE).is_file():
+                readiness = str(Path(candidate).joinpath(*READINESS_DIR_FROM_REPORT).resolve())
+                if readiness not in sys.path:
+                    sys.path.append(readiness)
             return importlib.import_module(REPORT_MODULE)
     raise RuntimeError("the upgrade report script is not in this image")
 
@@ -3063,8 +3081,15 @@ def script_sweep(ledger: dict, roster: dict, now: datetime) -> tuple[list[str], 
     read_errors = report.get(ERRORS_KEY) or []
     complete = not read_errors and not members_gap
     pending = pending_targets(report, ledger[PROJECT_IDS_KEY])
-    prune_read_projects(ledger, pending, names, read_errors, ledger[PROJECT_IDS_KEY])
-    carry_forward_unlisted(pending, ledger, read_errors, names, ledger[PROJECT_IDS_KEY])
+    # Scope members the broker couldn't read are outside the table as an
+    # unresolved scope is on the Hermes path (resolved_scope_gap): their
+    # clusters' pending versions carry forward rather than drop out.
+    carry_errors = read_errors
+    if members_gap:
+        carry_errors = [*read_errors, {MEMBER_ID_KEYS[0]: fleet_scope_targets.UNRESOLVED_SCOPE_ROW, MEMBER_ID_KEYS[1]: None,
+                                       ERROR_KIND_KEY: ERROR_KIND_RESOLVED_SCOPE_UNREAD, MESSAGE_KEY: str(members_gap)}]
+    prune_read_projects(ledger, pending, names, carry_errors, ledger[PROJECT_IDS_KEY])
+    carry_forward_unlisted(pending, ledger, carry_errors, names, ledger[PROJECT_IDS_KEY])
     due, retired = decide(ledger, pending, now, days, retire=complete)
     lines = [RETIRED_LINE.format(version=v) for v in retired]
     for version in sorted(due):
@@ -3137,18 +3162,24 @@ def script_envelope(stream: str, repo: str, run: str, lines: list[str], gaps: li
     return (json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def script_save(store, stream: str, repo: str, run: str, ledger: dict, envelope: bytes) -> bool:
+def script_save(store, stream: str, repo: str, run: str, ledger: dict, envelope: bytes, now: datetime) -> bool:
     """Claim the run with its state record, then publish the ring entry and
-    ``latest``. False when an earlier attempt of this run already claimed it."""
+    ``latest``, the entry named for ``now``, the run's ``finished_at``. False
+    when an earlier attempt of this run already claimed it. The listener's 409
+    is also its answer for a store path it can't use, so the record is read
+    back, as helper_state does: only a record that is there is this run's, and
+    any other 409 raises."""
     import report_status
 
     try:
         store.write_run_record(report_status.STATE_RECORD_PREFIX, stream, repo, run, script_state_record(run, ledger))
     except report_status.ReportStoreError as exc:
-        if exc.status == 409:
-            return False
-        raise
-    stamp = now_utc().strftime(report_status.RUN_STAMP_FORMAT) + ".json"
+        if exc.status != 409 or isinstance(exc, report_status.ReportStoreUnavailable):
+            raise
+        if store.read_run_record(report_status.STATE_RECORD_PREFIX, stream, repo, run) is None:
+            raise
+        return False
+    stamp = now.strftime(report_status.RUN_STAMP_FORMAT) + ".json"
     store.write_run(stream, repo, stamp, envelope)
     store.write_latest(stream, repo, envelope)
     return True
@@ -3212,7 +3243,7 @@ def run_script(out=None, err=None, dry_run: bool = False) -> int:
         SCRIPT_BROKER = None
     if not dry_run:
         try:
-            claimed = script_save(store, stream, repo, run, ledger, script_envelope(stream, repo, run, lines, gaps, now, failure))
+            claimed = script_save(store, stream, repo, run, ledger, script_envelope(stream, repo, run, lines, gaps, now, failure), now)
         except Exception as exc:  # noqa: BLE001 - unsaved, so unsaid
             print(f"{SCRIPT_PREFIX}: the run state could not be written: {type(exc).__name__}: {exc}", file=err)
             return 1

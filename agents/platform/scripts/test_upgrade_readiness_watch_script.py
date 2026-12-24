@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -240,6 +240,24 @@ class ParityOnAProjectWithItsApiDisabled(unittest.TestCase):
         self.assertEqual(watch.SCRIPT_BROKER_READ_TIMEOUT_SECONDS, seen["read_timeout"])
 
 
+    def test_a_domain_scoped_project_goes_with_its_colon(self):
+        import credential_proxy_client as client
+
+        seen = {}
+
+        def answers(request, *, read_timeout=None):
+            seen["url"] = request.full_url
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(client, "open_broker_request", answers), \
+                mock.patch.object(client, "authorization_headers", return_value={}), \
+                mock.patch.object(client, "task_credential_headers", return_value={}):
+            with self.assertRaises(RuntimeError):
+                watch.BrokerVersions("http://broker.invalid").versions("example.com:my-proj")
+        self.assertIn("=example.com:my-proj", seen["url"])
+        self.assertNotIn("%3A", seen["url"])
+
+
 class TheScriptSweep(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 20, 10, 10, tzinfo=timezone.utc)
@@ -287,6 +305,20 @@ class TheScriptSweep(unittest.TestCase):
         _, lines, gaps = self.sweep(FakeBroker(roster=roster), ledger)
         self.assertEqual(0, sum("declared scope wasn't listed" in line for line in lines))
         self.assertTrue(any("scope members" in g for g in gaps), "still a gap in the store")
+
+    def test_a_member_gap_carries_the_members_pending_clusters_forward(self):
+        # A scope member the broker couldn't list is outside the table, as an
+        # unresolved scope is on the Hermes path: its clusters stay pending.
+        member = "proj-m"
+        answers = {PROJECT: versions_answer(clusters=(CURRENT,)), member: dict(versions_answer(clusters=(dict(CLUSTER, name="m1"),)), project=member)}
+        ledger, _, _ = self.sweep(FakeBroker(roster={"projects": [PROJECT, member], "notChecked": [], "membersNotRead": None}, answers=answers))
+        self.assertEqual([f"{member}/us-east4/m1"], ledger[watch.TARGETS_KEY][TARGET]["pending"])
+        # On the refresh day, with the member unlisted, the version is still said, with its cluster.
+        self.now = self.now + timedelta(days=watch.refresh_days() + 1)
+        gap = {"projects": [PROJECT], "notChecked": [], "membersNotRead": "no resolved scope"}
+        _, lines, _ = self.sweep(FakeBroker(roster=gap, answers=answers), ledger)
+        self.assertEqual([f"{member}/us-east4/m1"], ledger[watch.TARGETS_KEY][TARGET]["pending"])
+        self.assertEqual(1, sum(TARGET in line and "m1" in line for line in lines), lines)
 
     def test_a_project_that_failed_keeps_its_clusters_and_is_a_partial_line_once(self):
         other = "proj-b"
@@ -354,6 +386,25 @@ class TheScriptRun(unittest.TestCase):
         self.run_once()
         self.assertIs(True, json.loads(self.store.latest).get(report_status.SHADOW_KEY))
         self.assertNotIn(report_status.SHADOW_KEY, json.loads(watch.script_envelope("upgrade-readiness-watch", REPO, "r", [], [], datetime.now(timezone.utc), None)))
+
+    def test_the_ring_entry_is_named_for_the_runs_finished_at(self):
+        # A ring entry named after finished_at reads as a later run whose latest
+        # failed to write (report_status._newer_ring_entry).
+        with mock.patch.object(watch, "now_utc", side_effect=[datetime(2026, 12, 24, 10, 40, 0, tzinfo=timezone.utc),
+                                                               datetime(2026, 12, 24, 10, 40, 9, tzinfo=timezone.utc)] * 3):
+            self.run_once()
+        finished = json.loads(self.store.latest)["finished_at"]
+        stamp = datetime.fromisoformat(finished).strftime(report_status.RUN_STAMP_FORMAT) + ".json"
+        self.assertEqual([stamp], sorted(self.store.ring))
+
+    def test_a_409_with_no_record_of_this_run_is_a_store_failure_not_a_claimed_run(self):
+        def refuses(prefix, audit_id, repo, run, data):
+            raise report_status.ReportStoreError("the store path is a symlink", 409)
+
+        with mock.patch.object(self.store, "write_run_record", refuses):
+            code, out, _ = self.run_once()
+        self.assertEqual(1, code)
+        self.assertEqual("", out)
 
     def test_the_next_run_reads_the_ledger_back_and_is_silent(self):
         self.run_once()

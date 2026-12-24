@@ -484,9 +484,11 @@ RUN cd /opt/kube-agents/scripts/helpers \
 # upgrade_readiness_watch.py the same way (#5622): it reads the broker's
 # upgrade-readiness routes for its roster and version table, keeps its ledger
 # in the store, and grades the table with the fleet-upgrade-verification report
-# script in its own process (fleet_upgrade_report.py, beside the readiness
-# modules above, which it imports from there), whose commands it answers from
-# the routes and refuses otherwise. Its module-level imports sit flat beside it;
+# script in its own process (fleet_upgrade_report.py, in a directory of its own
+# under helpers/, and not beside the readiness modules above, where the
+# security-patch audit's patch_readiness.py would find it and run its 3.11 on a
+# worker; the watch imports the readiness modules from there), whose commands it
+# answers from the routes and refuses otherwise. Its module-level imports sit flat beside it;
 # none of them runs a sandbox or a gcloud in script mode.
 # tests/test_worker_upgrade_readiness_watch.py holds the lists to their sources.
 COPY --chmod=0755 agents/platform/scripts/upgrade_readiness_watch.py /opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py
@@ -498,7 +500,7 @@ COPY --chmod=0644 agents/platform/scripts/cron_schedule.py \
      agents/platform/scripts/collector_run.py \
      /opt/kube-agents/scripts/helpers/
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/fleet_upgrade_report.py \
-     /opt/kube-agents/fleet-upgrade-verification/scripts/
+     /opt/kube-agents/scripts/helpers/fleet-upgrade-report/
 RUN cd /opt/kube-agents/scripts/helpers \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' upgrade_readiness_watch.py \
     && test "$(head -n 1 upgrade_readiness_watch.py)" = '#!/usr/bin/python3 -sE' \
