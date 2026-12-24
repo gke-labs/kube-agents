@@ -29,6 +29,7 @@ var triageReportParams = map[string][]string{
 // fix to a cluster skill reaches the triage run in the change that makes it,
 // and the triage persona grants nothing the cluster persona does not.
 func TestTheTriagePersonaIsTheClusterPersonasSkillsAndTools(t *testing.T) {
+	t.Parallel()
 	cluster := load(t, clusterPersonaDir)
 	triage := load(t, triagePersonaDir)
 
@@ -109,6 +110,7 @@ func TestTheTriagePersonaIsTheClusterPersonasSkillsAndTools(t *testing.T) {
 // open_pull_request row and the To authorize sentence are pinned, and no
 // other line may promise a pull request opened without one.
 func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
+	t.Parallel()
 	text := load(t, triagePersonaDir).Instructions
 	norm := normalizeMarkdown(text)
 	for what, pinned := range map[string]string{"the confirm-the-target block": confirmTargetBlockTriage, "the read-only rule": readOnlyRule} {
@@ -170,5 +172,6 @@ var confirmTargetBlockTriage = strings.Replace(confirmTargetBlock, "allowed one 
 // Every file the triage persona's rendered text points at resolves where a
 // profile worker reads it, as for the cluster persona (#9029).
 func TestTheTriagePersonasFileReferencesResolveOnTheWorker(t *testing.T) {
+	t.Parallel()
 	assertPersonaFileReferencesResolve(t, triagePersonaDir)
 }
