@@ -261,19 +261,22 @@ func TestABuiltInScheduleFiresWhateverTheRunClaims(t *testing.T) {
 	}
 }
 
-// Run claims on leave a migrated schedule (marked, creatorless) exactly as
-// before: it has no creator to run at, and its own path decides when it fires.
-func TestRunClaimsLeaveAMigratedScheduleDeferred(t *testing.T) {
+// Run claims don't touch a migrated schedule: it has no creator, so it is
+// accepted by its own path (acceptMigrated, ScheduleValid) and anything it
+// submits goes under the migrated origin, never the user one.
+func TestRunClaimsLeaveAMigratedScheduleOnItsOwnPath(t *testing.T) {
 	f := newScheduleFixture(t, migratedMut, agentv1alpha1.AgentProfileTierRead, agentv1alpha1.AgentProfileTierUnattended)
+	pinFixtureProfile(t, f)
 	f.setRunClaims(t, metav1.ConditionTrue)
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(1, 0))
-	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != agentScheduleReasonUserDeferred ||
-		!strings.Contains(cond.Message, "migrated") {
-		t.Fatalf("Accepted = %+v, want False/%s as migrated", cond, agentScheduleReasonUserDeferred)
+	if cond := acceptedOf(t, f); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != agentScheduleReasonValid {
+		t.Fatalf("Accepted = %+v, want True/%s from the migrated path", cond, agentScheduleReasonValid)
 	}
-	if len(f.gw.sends) != 0 {
-		t.Fatalf("sends = %v, want none", f.gw.sends)
+	for _, o := range f.gw.origins {
+		if o == agentv1alpha1.AgentScheduleOriginUser {
+			t.Fatalf("origins = %v, want none under the user origin", f.gw.origins)
+		}
 	}
 }
 
@@ -452,6 +455,7 @@ func TestRunClaimsOnIgnoresTheConditionsGeneration(t *testing.T) {
 // watches the policy, and its return would push the schedule past the cap.
 func TestAnAdmittedScheduleCappedByMigratedNeighboursIsRetriedWithRunClaims(t *testing.T) {
 	f, mk := capFixture(t)
+	pinFixtureProfile(t, f)
 	for i := range maxUserSchedules {
 		mk(fmt.Sprintf("m%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), migratedMut)
 	}
