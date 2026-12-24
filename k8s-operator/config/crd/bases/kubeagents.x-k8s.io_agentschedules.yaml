@@ -406,10 +406,10 @@ spec:
                       format: date-time
                       type: string
                     submitOutcomeUnknown:
-                      description: |-
-                        SubmitOutcomeUnknown is set once a submission of this slot reached
-                        the bus and its answer did not arrive: the gateway may have started
-                        the run. It stays set until the slot is taken or dropped.
+                      description:
+                        "SubmitOutcomeUnknown is set once a submission of
+                        this slot reached the bus and its answer did not arrive: the
+                        gateway may have started the run."
                       type: boolean
                   required:
                     - claimedAt
