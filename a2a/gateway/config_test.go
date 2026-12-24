@@ -1612,9 +1612,10 @@ func TestSharedRecallProfileFromEnv(t *testing.T) {
 	}
 }
 
-// The list of unattended-write schedules is a JSON array of names, each kept
-// as written. An absent or blank value is an empty list; any other value that
-// is not such an array could not be read, and gives no name.
+// The list of unattended-write schedules is a JSON array of names, each a
+// valid object name. An absent or blank value is an empty list; any other
+// value that is not such an array could not be read, and gives no name: one
+// entry that is no valid object name makes the whole list unreadable.
 func TestParseUnattendedWriteSchedules(t *testing.T) {
 	for _, c := range []struct {
 		name, value string
@@ -1626,7 +1627,13 @@ func TestParseUnattendedWriteSchedules(t *testing.T) {
 		{"an empty array", "[]", nil, false},
 		{"one name", `["compliance-audit"]`, []string{"compliance-audit"}, false},
 		{"two names", ` ["compliance-audit", "cost-report"]` + "\n", []string{"compliance-audit", "cost-report"}, false},
-		{"a name is kept as written", `[" Padded ", ""]`, []string{" Padded ", ""}, false},
+		{"a name with dots and dashes", `["audit-2.compliance.v1"]`, []string{"audit-2.compliance.v1"}, false},
+		{"the longest name", `["` + strings.Repeat("a", 253) + `"]`, []string{strings.Repeat("a", 253)}, false},
+		{"a padded name", `["compliance-audit", " cost-report "]`, nil, true},
+		{"an empty name", `["compliance-audit", ""]`, nil, true},
+		{"an upper-case name", `["Compliance-Audit"]`, nil, true},
+		{"a name with a slash", `["kubeagents-system/compliance-audit"]`, nil, true},
+		{"a name longer than an object name", `["` + strings.Repeat("a", 254) + `"]`, nil, true},
 		{"null", "null", nil, true},
 		{"an object", `{"compliance-audit": true}`, nil, true},
 		{"a bare name", `"compliance-audit"`, nil, true},
@@ -1660,6 +1667,7 @@ func TestUnattendedWriteSchedulesFromEnv(t *testing.T) {
 		{"", nil, false},
 		{`["compliance-audit", "cost-report"]`, []string{"compliance-audit", "cost-report"}, false},
 		{`["compliance-audit", 7]`, nil, true},
+		{`["compliance-audit", "Cost Report"]`, nil, true},
 	} {
 		t.Setenv(envUnattendedWriteSchedules, c.value)
 		cfg, err := FromEnv()

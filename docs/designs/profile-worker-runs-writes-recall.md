@@ -190,8 +190,8 @@ Three things that row 6 left open, with the answer of the security approver to e
   ([`unattended-write-permit.md`](unattended-write-permit.md), #6672). The gateway decides when
   it sends the task, on what it has there: a task whose change was requested gets no part, and a
   run of a schedule that `A2A_UNATTENDED_WRITE_SCHEDULES` names gets none. That variable is a
-  JSON array of schedule names. When it is set and cannot be read, no run of a schedule gets a
-  part.
+  JSON array of schedule names. When it is set and cannot be read, or one of its names is no
+  valid object name, no run of a schedule gets a part.
 
 What build item 3 adds to the product. The build has a boundary change for each bank that it
 recalls. The answer of the security approver in the same comment is "yes, for both banks", and
@@ -223,8 +223,9 @@ it names the way to each bank.
   the project bank alone ends. The curator answers a request with `records: decisions` from
   `kube-agents-decisions` under the tag `scope:shared`, behind its switch
   `CURATOR_PROJECT_QUERY_DECISIONS`. The gateway sends that request for a task of the named
-  profile and attaches the records in the block `shared-memory`. The first way and the third way
-  are no part of the proposal.
+  profile and attaches the records in the block `shared-memory`. A record that the curator
+  marked as untrusted has the line `untrusted: true` below its id in that block. The first way
+  and the third way are no part of the proposal.
 
 Beside that, the build adds a setting that names the profile and one more text part in a task.
 The build recalls both banks, as the platform agent gets both today. Of the build, the gateway

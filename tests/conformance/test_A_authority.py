@@ -11831,11 +11831,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             "func (g *Gateway) unattendedWriteSchedule(s lib.TriggerSubmit) bool {\n"
             '\tif s.Schedule.Name == "" {\n\t\treturn false\n\t}\n'
             "\treturn g.cfg.UnattendedWriteSchedulesUnreadable || slices.Contains(g.cfg.UnattendedWriteSchedules, s.Schedule.Name)"))
-        # The part is one untrusted block: a record's id and its text go
-        # through the project recall's sanitizers, and no other field of a
-        # record is rendered.
+        # The part is one untrusted block: a record's id, the source name of
+        # its untrusted mark and its text go through the project recall's
+        # sanitizers. A record the curator marked untrusted says so on a
+        # header line below its id, by the record's own flag. No other field
+        # of a record is rendered.
         text = self._go_body(shared, "func sharedRecallText(")
-        self.assertEqual(re.findall(r"\br\.(\w+)", text), ["DocumentID", "Text"])
+        self.assertEqual(re.findall(r"\br\.(\w+)", text), ["DocumentID", "Untrusted", "UntrustedSource", "Text"])
         block = (
             '\tfmt.Fprintf(&sb, "<untrusted_memory_data source=%q>\\n", sharedRecallUntrustedBlockName)\n'
             "\tfor i, r := range kept {\n"
@@ -11843,6 +11845,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             '\t\t\tsb.WriteString("\\n---\\n")\n'
             "\t\t}\n"
             '\t\tfmt.Fprintf(&sb, "record: %s\\n", projectRecallField(r.DocumentID))\n'
+            "\t\tif r.Untrusted {\n"
+            '\t\t\tif source := projectRecallField(r.UntrustedSource); source != "" {\n'
+            '\t\t\t\tfmt.Fprintf(&sb, "untrusted: true (%s)\\n", source)\n'
+            "\t\t\t} else {\n"
+            '\t\t\t\tsb.WriteString("untrusted: true\\n")\n'
+            "\t\t\t}\n"
+            "\t\t}\n"
             "\t\tsb.WriteString(projectRecallBody(r.Text))\n"
             '\t\tsb.WriteString("\\n")\n'
             "\t}\n"
@@ -11879,7 +11888,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("\n\tcfg.SharedRecallProfile = strings.TrimSpace(os.Getenv(envSharedRecallProfile))\n", config)
         # The list of unattended-write schedules is read from its variable. A
         # value that is set and is not a JSON array of names is marked
-        # unreadable, never read as an empty list.
+        # unreadable, never read as an empty list. An entry that is no valid
+        # object name is no schedule's name: it makes the list unreadable too,
+        # where an entry kept as written would refuse no run.
         self.assertIn("\n\tcfg.UnattendedWriteSchedules, cfg.UnattendedWriteSchedulesUnreadable = "
                       "parseUnattendedWriteSchedules(os.Getenv(envUnattendedWriteSchedules))\n", config)
         parse = "\n".join(l for l in self._go_body(config, "func parseUnattendedWriteSchedules(").splitlines()
@@ -11890,7 +11901,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             "\tvar entries []*string\n"
             "\tif err := json.Unmarshal([]byte(value), &entries); err != nil || entries == nil {\n\t\treturn nil, true\n\t}\n"
             "\tfor _, entry := range entries {\n"
-            "\t\tif entry == nil {\n\t\t\treturn nil, true\n\t\t}\n"
+            "\t\tif entry == nil || len(validation.IsDNS1123Subdomain(*entry)) > 0 {\n\t\t\treturn nil, true\n\t\t}\n"
             "\t\tnames = append(names, *entry)\n"
             "\t}\n"
             "\treturn names, false"))

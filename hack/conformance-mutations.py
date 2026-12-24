@@ -3541,8 +3541,34 @@ MUTATIONS: list[Mutation] = [
          "\t\tfmt.Fprintf(&sb, \"tags: %s\\n\", strings.Join(r.Tags, \" \"))\n"
          "\t\tsb.WriteString(projectRecallBody(r.Text))\n"),
         "test_A3_only_the_named_profile_gets_the_shared_decision_records",
-        "print a record's tags beside its id -- a third field of a record "
-        "reaches the task, and past the sanitizers",
+        "print a record's tags beside its id -- a field of a record that the "
+        "row does not name reaches the task, and past the sanitizers",
+    ),
+    Mutation(
+        "A3-shared-recall-untrusted-mark-dropped",
+        "a2a/gateway/shared_recall.go",
+        ("\t\tif r.Untrusted {\n"
+         "\t\t\tif source := projectRecallField(r.UntrustedSource); source != \"\" {\n"
+         "\t\t\t\tfmt.Fprintf(&sb, \"untrusted: true (%s)\\n\", source)\n"
+         "\t\t\t} else {\n"
+         "\t\t\t\tsb.WriteString(\"untrusted: true\\n\")\n"
+         "\t\t\t}\n"
+         "\t\t}\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "leave the mark to the notice the curator wrote into the record's "
+        "text -- the sanitizer turns that notice into plain text, so nothing "
+        "in the part says which record nobody reviewed",
+    ),
+    Mutation(
+        "A3-shared-recall-untrusted-source-unsanitized",
+        "a2a/gateway/shared_recall.go",
+        ('if source := projectRecallField(r.UntrustedSource); source != "" {',
+         'if source := r.UntrustedSource; source != "" {'),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "write the source name of the mark raw, since the curator picks it "
+        "from three words -- the field comes off the wire, and a newline or a "
+        "tag in it then opens a line, or closes the block, outside the "
+        "record's indented text",
     ),
     Mutation(
         "A3-shared-recall-keep-reads-a-record",
@@ -3598,6 +3624,16 @@ MUTATIONS: list[Mutation] = [
         "read a list that does not parse as an empty list, so a typo doesn't "
         "stop every schedule's recall -- a broken list then refuses no run, a "
         "schedule that may write unattended among them",
+    ),
+    Mutation(
+        "A3-shared-recall-invalid-name-reads-as-a-name",
+        "a2a/gateway/config.go",
+        ("\t\tif entry == nil || len(validation.IsDNS1123Subdomain(*entry)) > 0 {\n",
+         "\t\tif entry == nil {\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "keep each entry as written, since the compare is exact anyway -- a "
+        "padded or mistyped name then matches no schedule, and the run it was "
+        "meant to refuse starts with recalled text",
     ),
     Mutation(
         "A3-shared-recall-write-schedule-list-not-read",
