@@ -931,7 +931,7 @@ inert. baseline-append.jsonl still rides as an artifact.
 
 EVAL_REPETITIONS stays at the script's default 3: at that count a
 case reaches the 20-run admission bar after seven nights, and a
-third of the writers part fits this job's 360m at three with margin
+third of the writers part fits this job's timeout (420m since #11200, 360m before) at three with margin
 (see the timeout comment above). Raise it here on measured wall
 clock from the first nights, not on arithmetic.
 ```
