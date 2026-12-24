@@ -2207,6 +2207,9 @@ class StallingBroker:
     def __init__(self, pages=()):
         self.pages = list(pages)
         self.released = threading.Event()
+        # Set once a request the broker will never answer has been read and
+        # its path recorded, so a test can wait for that instead of for time.
+        self.stalled = threading.Event()
         self.paths = []
         broker = self
 
@@ -2217,6 +2220,7 @@ class StallingBroker:
                     pass
                 broker.paths.append(line.split(" ")[1] if line.count(" ") >= 2 else "")
                 if not broker.pages:
+                    broker.stalled.set()
                     broker.released.wait(broker.HOLD_SECONDS)
                     return
                 body = json.dumps(broker.pages.pop(0)).encode()
@@ -2474,10 +2478,26 @@ class TestScriptMode(unittest.TestCase):
         self.assertIn(f"the broker did not answer within {STALL_TIMEOUT:g}s", problems[0])
 
     def test_a_stall_on_a_later_page_fails_the_whole_window(self):
+        import credential_proxy_client
+
+        # Page 1 has to answer, so it keeps the module's bound; only page 2,
+        # the read meant to stall, gets STALL_TIMEOUT.
+        real, calls = credential_proxy_client.open_broker_request, []
+
+        def stall_bound_on_the_second_read(request, **kwargs):
+            calls.append(kwargs.get("read_timeout"))
+            if len(calls) > 1:
+                kwargs["read_timeout"] = STALL_TIMEOUT
+            return real(request, **kwargs)
+
         first = {"events": [{"id": 1, "created_at": "2026-12-23 10:00:00"}], "truncated": True, "next_since_id": 1}
         broker = self.stalling_broker([first])
-        with mock.patch.object(eod_report_generator, "EVENTS_READ_TIMEOUT_SECONDS", STALL_TIMEOUT):
+        with mock.patch.object(credential_proxy_client, "open_broker_request", stall_bound_on_the_second_read):
             events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([eod_report_generator.EVENTS_READ_TIMEOUT_SECONDS] * 2, calls)
+        # The client's bound runs whether or not the handler has reached page
+        # 2 yet; wait for the broker to have read it before counting paths.
+        self.assertTrue(broker.stalled.wait(30), "the broker never read page 2's request")
         self.assertEqual(2, len(broker.paths))
         self.assertEqual([], events)
         self.assertIn("did not answer", problems[0])
