@@ -461,6 +461,41 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
         self.assertEqual(name, _go_const(_SCRAPE_GO, "a2aPostFeedbackSeries"))
         self.assertNotEqual(name, _go_const(_SCRAPE_GO, "a2aAnswerFeedbackSeries"))
 
+    def test_the_a2a_gateways_event_reports_counter_is_the_stockout_reports_counters_family(self):
+        """The A2A gateway's settled event-reports counter feeds stockoutReportsPostedTotal
+        (trigger=event-watcher/ccc-stockout, status=posted) and
+        stockoutReportsStoredNoHomeTotal (trigger=event-watcher/ccc-stockout,
+        status in local, stored_no_home); labels and values must match on both sides."""
+        name = "_".join(_go_const(_A2A_METRICS_GO, c) for c in ("metricsNamespace", "metricsSubsystem", "eventReportsName"))
+        self.assertEqual(name, "kubeagents_a2a_gateway_event_reports_total")
+        self.assertEqual(name, _go_const(_SCRAPE_GO, "a2aEventReportsSeries"))
+        self.assertEqual(_go_const(_A2A_METRICS_GO, "labelTrigger"), _go_const(_SCRAPE_GO, "a2aEventTriggerLabel"))
+        self.assertEqual(_go_const(_A2A_METRICS_GO, "labelStatus"), _go_const(_SCRAPE_GO, "a2aEventStatusLabel"))
+        self.assertEqual(_go_const(_A2A_METRICS_GO, "eventTriggerCCCStockout"), _go_const(_SCRAPE_GO, "a2aTriggerCCCStockout"))
+        scheduled_go = _REPO_ROOT / "a2a" / "gateway" / "scheduled_reports.go"
+        for gw_const, op_const in (
+            ("scheduledPosted", "a2aEventStatusPosted"),
+            ("scheduledLocal", "a2aEventStatusLocal"),
+            ("scheduledStoredNoHome", "a2aEventStatusStoredNoHome"),
+        ):
+            with self.subTest(status=op_const):
+                self.assertEqual(_go_const(scheduled_go, gw_const), _go_const(_SCRAPE_GO, op_const))
+        triggers = re.search(r"metricsEventReportTriggers\s*=\s*\[\]string\{([^}]*)\}", _A2A_METRICS_GO.read_text())
+        self.assertIsNotNone(triggers, "metricsEventReportTriggers not found")
+        self.assertEqual(
+            set(_go_words(_A2A_METRICS_GO, triggers.group(1))),
+            {"event-watcher/ccc-stockout", "event-watcher/k8s-event", "drift-detector/gitops-drift"},
+        )
+        statuses = re.search(r"metricsEventReportStatuses\s*=\s*\[\]string\{([^}]*)\}", _A2A_METRICS_GO.read_text())
+        self.assertIsNotNone(statuses, "metricsEventReportStatuses not found")
+        status_tokens = set(_go_words(scheduled_go, statuses.group(1)))
+        self.assertEqual(
+            status_tokens,
+            {"posted", "local", "stored_no_home", "post_failed", "post_unknown", "silent", "no_delivery"},
+        )
+        self.assertNotIn("posting", status_tokens)
+        self.assertNotIn("scheduled_delivery", status_tokens)
+
     def test_the_errored_states_the_poller_filters_on_are_the_a2a_libs_failed_and_rejected(self):
         """The state values are the A2A library's constants; the gateway emits them
         through its terminal list, and the operator's map is the second copy."""
