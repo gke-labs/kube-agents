@@ -3872,6 +3872,26 @@ RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
 # Why `precheck` closes nothing in a shadow run.
 PRECHECK_SHADOW_REASON = "a shadow run closes nothing from the live stream's stored document"
+# A report-only run (#11071): a live run on the schedule's own stream that
+# writes the report store's envelope and nothing else, as an install with no
+# forge does: no forge probe or clone, no ledger, no labels, no remediation.
+# The operator sets the task's `report_only` parameter on a live built-in
+# fleet-audit row, so the worker exports it as REPORT_ONLY_TASK_ENV. A shadow
+# run wins over it (`run_report_only`). Unlike SHADOW_TASK_ENV it fails closed
+# the other way: only an explicit true (REPORT_ONLY_TASK_TRUE) is report-only,
+# and anything else is the normal path, which a profile's broker refuses.
+REPORT_ONLY_TASK_ENV = "PROFILE_TASK_REPORT_ONLY"
+REPORT_ONLY_TASK_TRUE = frozenset({"true", "1", "yes", "on"})
+# The JSON line's mark of a report-only run.
+REPORT_ONLY_KEY = "report_only"
+REPORT_ONLY_NOTE = (
+    "This run is report-only, so it kept its report in the report store and opened "
+    "no ledger issue or fix pull requests."
+)
+REPORT_ONLY_UNSTORED_NOTE = (
+    "This run is report-only, so it opened no ledger issue or fix pull requests. "
+    "This run could not be saved on the install, so keep this message."
+)
 
 
 def task_is_shadow() -> bool | None:
@@ -3883,6 +3903,31 @@ def task_is_shadow() -> bool | None:
     if raw is None or not raw.strip():
         return None
     return raw.strip().lower() not in SHADOW_TASK_FALSE
+
+
+def task_is_report_only() -> bool:
+    """Whether the runtime says this task is report-only (REPORT_ONLY_TASK_ENV).
+
+    Fails closed toward the normal path: only an explicit true
+    (REPORT_ONLY_TASK_TRUE) is report-only; unset, blank or any other value
+    is not.
+    """
+    raw = os.environ.get(REPORT_ONLY_TASK_ENV)
+    return raw is not None and raw.strip().lower() in REPORT_ONLY_TASK_TRUE
+
+
+def run_report_only(audit_id: str) -> bool:
+    """Whether this run is report-only: the runtime says so and it is not a shadow run (`run_shadow`), which wins."""
+    return task_is_report_only() and not run_shadow(audit_id)
+
+
+def delegated_search_stream(audit_id: str) -> str:
+    """The stream a delegated declared-intent search is asked and read on: the run's own.
+
+    A report-only run is live on the audit's own stream; a shadow run's is
+    `shadow_stream`.
+    """
+    return audit_id if run_report_only(audit_id) else shadow_stream(audit_id)
 
 
 def run_is_shadow(audit_id: str) -> bool:
@@ -3968,6 +4013,11 @@ def shadow_mode(args: argparse.Namespace, command: str) -> bool:
             f"{STORE_ONLY_FLAG}: this task is live ({SHADOW_TASK_ENV} is false), so it "
             "publishes as a live run; leave the flag out."
         )
+    if runtime is None and flag and task_is_report_only():
+        raise ValidationError(
+            f"{STORE_ONLY_FLAG}: this task is report-only ({REPORT_ONLY_TASK_ENV}), a live run "
+            "on its own stream that keeps its report in the store alone; leave the flag out."
+        )
     return flag
 
 
@@ -4002,6 +4052,11 @@ def refuse_remediate_in_shadow(args: argparse.Namespace, audit_id: str) -> None:
         raise ValidationError(
             f"remediate: this is a shadow run ({STORE_ONLY_FLAG}, {SHADOW_TASK_ENV}, or this run's `start`), "
             "which writes its report to the store and nothing else; it opens no remediation."
+        )
+    if run_report_only(audit_id):
+        raise ValidationError(
+            f"remediate: this task is report-only ({REPORT_ONLY_TASK_ENV}), which writes its "
+            "report to the store and nothing else; it opens no remediation."
         )
 
 
@@ -20886,7 +20941,7 @@ def request_delegated_search(audit_id: str) -> bool:
         log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
         return False
     try:
-        store.request_declared(shadow_stream(audit_id), store_repo, run_id)
+        store.request_declared(delegated_search_stream(audit_id), store_repo, run_id)
     except Exception as exc:  # noqa: BLE001 - no record is the one answer
         log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
         return False
@@ -20921,7 +20976,7 @@ def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[st
         log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
         return None
     try:
-        raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
+        raw = store.read_declared(delegated_search_stream(audit_id), repo, run_id)
     except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
         log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
         return None
@@ -23860,10 +23915,17 @@ def handle_start(args: argparse.Namespace) -> None:
     shadow = shadow_mode(args, "start")
     if shadow and getattr(args, "repo", None):
         raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    # Decided by this `start`'s own mode, not the record a previous run left.
+    report_only = not shadow and task_is_report_only()
+    if report_only and getattr(args, "repo", None):
+        raise ValidationError(f"--repo: a report-only run ({REPORT_ONLY_TASK_ENV}) publishes to no repository.")
     run_id = new_run_id()
     claim_in_flight(audit_id, run_id)
     try:
-        _start(args, audit_id, run_id, shadow=shadow)
+        if report_only:
+            _start(args, audit_id, run_id, report_only=True)
+        else:
+            _start(args, audit_id, run_id, shadow=shadow)
     except BaseException:
         # A `start` that raised left no run in flight, so the retry must not
         # be refused for its own failure. The refusal above sits outside this
@@ -23873,7 +23935,7 @@ def handle_start(args: argparse.Namespace) -> None:
         raise
 
 
-def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *, shadow: bool = False) -> None:
+def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *, shadow: bool = False, report_only: bool = False) -> None:
     # Yesterday's run record goes first, before anything below can fail. Every
     # step from here to the write can raise, and a `start` that died between
     # them would otherwise leave the previous run's repository list for a
@@ -23902,6 +23964,11 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
         # does, so the two runs' findings compare.
         decision = LedgerDecision(NO_FORGE_REPO, LEDGER_STORE, False, None)
         log(f"SHADOW RUN: this run's report goes to the report store alone ({shadow_stream(audit_id)}).")
+    elif report_only:
+        # A report-only run is live on its own stream, but like a shadow run it
+        # asks the forge nothing: it decides as an install with no forge does.
+        decision = LedgerDecision(NO_FORGE_REPO, LEDGER_STORE, False, None)
+        log(f"REPORT-ONLY RUN: this run's report goes to the report store alone ({audit_id}).")
     else:
         decision = resolve_reachable_repo(audit_id, opt_repo)
     repo, unreachable = decision.publish_repo, decision.unreachable
@@ -23913,7 +23980,9 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     if run_id and not shadow:
         record_run_start(
             audit_id,
-            repo,
+            # A report-only run's envelope goes under the install's store key
+            # (`shadow_store_repo`), where `finish` marks the record done.
+            shadow_store_repo(audit_id) if report_only else repo,
             run_id,
             run_is_scheduled(bool(getattr(args, "scheduled", False))),
             datetime.now(timezone.utc),
@@ -23927,7 +23996,10 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     no_forge = repo == NO_FORGE_REPO
     if no_forge:
         # The checks still run; only the ledger and the fixes have nowhere to go.
-        log(f"NO FORGE: {unreachable_note(unreachable, probe=decision.probe)}")
+        if report_only:
+            log(f"NO FORGE: {REPORT_ONLY_NOTE}")
+        else:
+            log(f"NO FORGE: {unreachable_note(unreachable, probe=decision.probe)}")
         root = no_forge_workspace(audit_id)
         existing_issue, pending, carried = None, [], []
     elif decision.store_ledger:
@@ -23953,7 +24025,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # not get this far leaves no record at all, and `finish` withholds rather
     # than measuring the document against yesterday's list.
     context_entries = context_repo_entries()
-    if shadow:
+    if shadow or report_only:
         # A live run's search starts from the install's GitOps repository; a
         # shadow run has no ledger repository, so that repository joins the
         # search as a context repository (read, never written), and the two
@@ -23979,7 +24051,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     #
     # A delegated search reads nothing here: the run's credential reads no
     # repository, so the broker searches, and the record says so.
-    search_delegated = search_is_delegated(shadow)
+    search_delegated = search_is_delegated(shadow or report_only)
     if search_delegated:
         declarations, searched, sources = [], [], []
     else:
@@ -24016,10 +24088,11 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
                 # publishes the fixes, and the workspace is empty.
                 "mode": NO_FORGE_MODE if no_forge else ("content" if content_mode() else "directory"),
                 **(
-                    {"no_forge": unreachable_note(unreachable, probe=decision.probe)}
+                    {"no_forge": REPORT_ONLY_NOTE if report_only else unreachable_note(unreachable, probe=decision.probe)}
                     if no_forge
                     else {}
                 ),
+                **({REPORT_ONLY_KEY: True} if report_only else {}),
                 **diverted_marker(unreachable),
                 # The ledger is in the report store and chat; the fixes still
                 # open on the forge. There is no ledger issue, so `issue` is
@@ -27657,6 +27730,7 @@ def _finish_without_forge(
     probe: str = REACHABILITY_PROBE_VERB,
     shadow_to: str | None = None,
     shadow_repo: str | None = None,
+    report_only: bool = False,
 ) -> dict | None:
     """Keep a run on an install with no forge in the report store, and print its line.
 
@@ -27694,8 +27768,18 @@ def _finish_without_forge(
     envelope goes there, marked `shadow` with the summary a live run would post, and
     nothing goes to chat. The store is a shadow run's only output, so a write
     that fails raises instead of returning None.
+
+    `report_only` is a report-only run (`run_report_only`): live on the
+    audit's own stream, with `shadow_repo` the install's store key and no
+    `shadow_to`. It is this path with the store key the broker lets a profile
+    write, its note says it is report-only, and its line is marked so.
     """
     shadow = shadow_to is not None
+
+    def run_note(stored: bool) -> str:
+        if report_only:
+            return REPORT_ONLY_NOTE if stored else REPORT_ONLY_UNSTORED_NOTE
+        return unreachable_note(unreachable, stored=stored, probe=probe)
     stream = shadow_to or audit_id
     findings = list(data["findings"])
     declared = [entry for entry in data.get("declared") or [] if isinstance(entry, dict)]
@@ -27895,7 +27979,7 @@ def _finish_without_forge(
             resolved_ids,
             delta_known,
             held,
-            unreachable_note(unreachable, stored=True, probe=probe),
+            run_note(True),
             len(unpublished),
             since_scheduled=since_scheduled_line(payload, delta_known),
             unread=unread,
@@ -27920,7 +28004,7 @@ def _finish_without_forge(
             resolved_ids,
             delta_known,
             held,
-            unreachable_note(unreachable, stored=held_by_store, probe=probe),
+            run_note(held_by_store),
             len(unpublished),
             since_scheduled=since_scheduled,
             unread=unread,
@@ -27944,9 +28028,11 @@ def _finish_without_forge(
             f"the report store did not keep this shadow run's report ({stream}); the "
             "store is its only output, so the run fails."
         )
-    note = unreachable_note(unreachable, stored=stored, probe=probe)
+    note = run_note(stored)
     payload["no_forge"] = note
     payload.update(marker)
+    if report_only:
+        payload[REPORT_ONLY_KEY] = True
     # For the same reason, a run the store does not hold is never quiet. A
     # run whose repository could not be reached is never quiet either, on
     # every run: the install is set up to publish, and nothing else tells the
@@ -28763,6 +28849,8 @@ def handle_finish(args: argparse.Namespace) -> None:
     audit_id = validate_audit_id(args.audit)
     if shadow_mode(args, "finish") and getattr(args, "repo", None):
         raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    if getattr(args, "repo", None) and run_report_only(audit_id):
+        raise ValidationError(f"--repo: a report-only run ({REPORT_ONLY_TASK_ENV}) publishes to no repository.")
     if getattr(args, "dry_run", False):
         # A preview taken mid-run: the run is still in flight and keeps its note.
         _finish(args, audit_id)
@@ -29087,10 +29175,16 @@ def stored_scheduled_document(audit_id: str, repo: str | None, record: dict | No
     read is a reason to run the audit in full, never an error: the gate costs
     a full run when it cannot vouch for a close.
     """
+    # A report-only run reads its envelopes under the install's store key
+    # (`shadow_store_repo`), where it writes them, and is otherwise a run with
+    # no forge: its run record and declarations are `NO_FORGE_REPO`'s, and it
+    # has no ledger issue to carry requests.
+    report_only = run_report_only(audit_id)
     try:
-        store_repo = resolve_repo_or_no_forge(audit_id, repo)
+        store_repo = shadow_store_repo(audit_id) if report_only else resolve_repo_or_no_forge(audit_id, repo)
     except Exception as exc:  # noqa: BLE001 -- a resolver failure is a reason to run in full
         return None, f"the repository could not be resolved ({exc})"
+    run_repo = NO_FORGE_REPO if report_only else store_repo
     try:
         directory = report_store_dir(audit_id, store_repo)
     except ValueError as exc:
@@ -29114,10 +29208,10 @@ def stored_scheduled_document(audit_id: str, repo: str | None, record: dict | No
     document = newest.get("document")
     if not isinstance(document, dict) or not isinstance(document.get("findings"), list):
         return None, "the newest stored run carries no usable findings document"
-    unreplayable = stored_document_replay_problem(document, audit_id, store_repo)
+    unreplayable = stored_document_replay_problem(document, audit_id, run_repo)
     if unreplayable:
         return None, unreplayable
-    pending, unread = pending_ledger_requests(audit_id, store_repo)
+    pending, unread = pending_ledger_requests(audit_id, run_repo)
     if unread:
         return None, PRECHECK_LEDGER_UNREAD_REASON.format(error=unread)
     if pending:
@@ -29284,7 +29378,12 @@ def _close_from_stored_document(
     document.pop(DECLARED_INTENT_SEARCHED_KEY, None)
     declared = [entry for entry in document.get("declared") or [] if isinstance(entry, dict)]
     if declared:
-        store_repo = resolve_repo_or_no_forge(audit_id, getattr(args, "repo", None))
+        # A report-only run's `start` filed its declarations as a run with no forge.
+        store_repo = (
+            NO_FORGE_REPO
+            if run_report_only(audit_id)
+            else resolve_repo_or_no_forge(audit_id, getattr(args, "repo", None))
+        )
         scoped, fleet_wide = _declaration_lookup(read_declarations(audit_id, repo=store_repo))
         for entry in declared:
             match = scoped.get(_declaration_key(entry, with_cluster=True)) or fleet_wide.get(
@@ -29593,8 +29692,10 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     unreachable: tuple[str, str] | None = None
     decision: LedgerDecision | None = None
     store_only = bool(getattr(args, "store_only", False))
-    if args.dry_run or store_only:
-        # A shadow run, like a dry run, asks the forge nothing.
+    # A report-only run (#11071), decided by the task; a shadow run wins.
+    report_only = not store_only and run_report_only(audit_id)
+    if args.dry_run or store_only or report_only:
+        # A shadow run and a report-only run, like a dry run, ask the forge nothing.
         repo_hint = opt_repo
     else:
         decision = finish_target(audit_id, opt_repo)
@@ -29613,11 +29714,15 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # wording never comes from the live stream's record or a forge lookup.
     # The preview of a shadow run (`--dry-run` in a shadow task) reads what
     # the shadow run will, so the two publish the same words.
+    # A report-only run reads its own stream under the install's key, which
+    # is the key it writes.
     is_shadow = store_only or run_shadow(audit_id)
-    shadow_repo = shadow_store_repo(audit_id) if is_shadow else None
+    shadow_repo = shadow_store_repo(audit_id) if is_shadow or report_only else None
     previous_document = (
         previous_run_document(shadow_stream(audit_id), shadow_repo)
         if is_shadow
+        else previous_run_document(audit_id, shadow_repo)
+        if report_only
         else previous_run_document(audit_id, _dry_run_repo(audit_id, repo_hint))
     )
     for fid in carry_unchanged_findings(data["findings"], previous_document):
@@ -29704,6 +29809,22 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             scheduled=scheduled,
             shadow_to=shadow_stream(audit_id),
             shadow_repo=shadow_repo,
+        )
+
+    if report_only:
+        # Live on the audit's own stream, under the key the broker lets a
+        # profile write; the store is all it writes.
+        return _finish_without_forge(
+            audit_id,
+            data,
+            now,
+            run_started=run_started,
+            manifest=manifest,
+            waiver=waiver,
+            timers=timer_payload,
+            scheduled=scheduled,
+            shadow_repo=shadow_repo,
+            report_only=True,
         )
 
     repo = repo_hint
