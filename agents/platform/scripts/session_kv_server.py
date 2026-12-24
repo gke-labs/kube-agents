@@ -4412,14 +4412,18 @@ def _blunt_markers(text: str) -> str:
 # keeps its own form.
 # The dropped set: every code point in Mn, Me, Mc, Cf, Cc, Co or Cn, or with
 # the Default_Ignorable_Code_Point property, and U+2800, as of Unicode 17.0.0,
-# as inclusive hex ranges, held as ranges and searched (never expanded). It is a literal so every runtime drops the same set whatever
-# Unicode version its own tables are at, and any other copy in the tree is
-# pinned to the same SHA-256. Tests pin its count (954981 code points)
-# and the SHA-256 of its "XXXX-YYYY\n" lines (5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6),
-# and fail ("Unicode added a member: regenerate the table") when this
-# runtime's category tables hold a member it lacks, Cn aside (an older
-# runtime's Cn holds code points 17.0 assigned; Python has no
-# Default_Ignorable table; both halves are pinned by the hash alone). To
+# as inclusive hex ranges, held as ranges and searched (never expanded). It
+# is a literal so every runtime drops the same set whatever Unicode version
+# its own tables are at, and any other copy in the tree is pinned to the
+# same SHA-256. Tests pin its count (954981 code points) and the SHA-256 of
+# its "XXXX-YYYY\n" lines
+# (5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6), and
+# fail ("Unicode added a member: regenerate the table") when this runtime's
+# category tables hold a member it lacks, Cn aside (an older runtime's Cn
+# holds code points 17.0 assigned). Python has no Default_Ignorable table, so
+# the members this runtime assigns to none of those categories are pinned by
+# their own count and SHA-256, at every Unicode version, and fail ("Unicode
+# assigned a table member: regenerate the table") when that set changes. To
 # regenerate, run this Go program with a newer toolchain and replace the ranges:
 #     cats := []*unicode.RangeTable{unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Co, unicode.Other_Default_Ignorable_Code_Point}
 #     assigned := []*unicode.RangeTable{unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs}

@@ -4988,16 +4988,24 @@ class TestTheFieldDefangsHoldTheirVerdictUnderEquivalentForms(unittest.TestCase)
         self.control_re = control_re
         self.words_re = words_re
 
-    @staticmethod
-    def view(text):
+    # The table's members in none of the seven categories (the
+    # Default_Ignorable_Code_Point letters and the braille blank): unicodedata
+    # has no property for them, and TestTheTokenViewTable pins this set.
+    ASSIGNED_OUTSIDE = frozenset(_token_view_ignorable_sample(1 << 20))
+
+    @classmethod
+    def view(cls, text):
         # Written again here, from unicodedata's own categories, so a bug in
-        # the module's view or table can't hide itself.
+        # the module's view or table can't hide itself. It drops every class
+        # MARKS draws from, so a defang that leaves one of them in a token
+        # fails here.
         out = []
         for ch in text:
             kept = "".join(
                 c
                 for c in unicodedata.normalize("NFKD", ch)
-                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc")
+                if unicodedata.category(c) not in ("Mn", "Me", "Mc", "Cf", "Cc", "Co", "Cn")
+                and c not in cls.ASSIGNED_OUTSIDE
             )
             out.append(unicodedata.normalize("NFKC", kept))
         return "".join(out)
