@@ -53,6 +53,8 @@ on:
       # agentprofile_model_key_test.go reads the AI workload audit's patterns
       # from this file.
       - "agents/platform/skills/fleet-audit/scripts/collect.py"
+      # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
+      - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
       # platformagent_image_cron_test.go holds the operator's list of roster
       # job ids to this file.
       - "agents/platform/cron/jobs.json"
@@ -66,6 +68,10 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
+      # clusterprofiles' resolved-scope parity tests read the shared vectors
+      # and gateway constants here.
+      - "a2a/gateway/testdata/**"
+      - "a2a/gateway/resolved_scope.go"
       # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures:
       # a2a/capability reads the first, and kube-proxy and the broker read the second.
       - "a2a/capability/testdata/**"
@@ -145,12 +151,16 @@ jobs:
               - "a2a/authcallout/testdata/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
+              # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               # platformagent_image_cron_test.go holds the operator's list of roster
               # job ids to this file.
               - "agents/platform/cron/jobs.json"
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "a2a/gateway/testdata/**"
+              - "a2a/gateway/resolved_scope.go"
               - "a2a/capability/testdata/**"
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
               - "a2a/cmd/verifier/capbucket.go"
@@ -301,9 +311,15 @@ jobs:
           cd "$link"
           go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
+      # Earlier steps in this job already verified gofmt and ran `make manifests`
+      # and `make generate` against the committed files. Skip those prerequisites
+      # here instead of running controller-gen, CRD doc/trim generation,
+      # prettier, and go fmt a second time, while keeping `vet`, `test-python`,
+      # `envtest-path`, `GO_TEST_TIMEOUT`, and the `go test` recipe in
+      # k8s-operator/Makefile as the single source of truth.
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
-        run: make -C k8s-operator test
+        run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
 
       # The one writer, per the restore step's note. Gated on the restore having
       # missed as well as on main, because actions/cache/save is unconditional

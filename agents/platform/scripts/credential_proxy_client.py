@@ -771,13 +771,15 @@ def task_mode() -> bool:
     return bool(os.environ.get(TASK_TOKEN_FILE_ENV, "").strip())
 
 
-# The broker routes a report credential (one naming no target cluster:
-# task_credential.REPORT_TIER) is admitted on, and refused on every other,
-# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES), except the
-# version-control read verbs (report_vcs_read_permits), the sa-role-watch
-# reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES) and the
+# The broker routes a report credential (one naming no target cluster, with a
+# trigger: task_credential.TaskClaims.report_only) is admitted on, and refused
+# on every other, /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES),
+# except the version-control read verbs (report_vcs_read_permits), the
+# sa-role-watch reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES), the
 # upgrade-readiness watch's (report_upgrade_readiness_watch_permits,
-# UPGRADE_READINESS_WATCH_ROUTES). A claims-only
+# UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's
+# (report_listing_none_watch_permits) and the weekday recap's events read
+# (report_eod_report_permits, EOD_REPORT_EVENTS_ROUTE). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task
 # everywhere, so withholding it changes no answer, and on that route alone it
@@ -794,7 +796,9 @@ VCS_ROUTE = "/v1/vcs/"
 # REPORT_VCS_READ_SCHEDULES, I-145), and the client can't see that table, so
 # it sends the credential and the broker decides. For a schedule it doesn't
 # list, the request is refused as it was when sent with no task credential.
-REPORT_TIER = "unattended"
+# The same holds for the tier: a report credential is at a tier whose mode is
+# unattended, which only the broker's tiers file says (tier_modes), so the
+# client reads no tier and the broker refuses a credential at any other.
 REPO_READ_VCS_VERBS = frozenset({
     "identity",
     "clone",
@@ -898,6 +902,20 @@ LISTING_NONE_WATCH_ROUTE_PREFIX = "/v1/helpers/listing-none-watch/"
 LISTING_NONE_WATCH_LISTING_ROUTE = LISTING_NONE_WATCH_ROUTE_PREFIX + "listing"
 LISTING_NONE_WATCH_ROUTES = frozenset({LISTING_NONE_WATCH_LISTING_ROUTE})
 
+# The one read the helpers profile's weekday recap script
+# (eod_report_generator.py) makes in script mode (#10605): a GET of the events
+# ledger, which the broker relays to the findings listener and so to Session
+# KV's GET /v1/events. Its query is `since` (required), `since_id` and
+# `limit`, and nothing else. A report credential is sent on this path,
+# matched on the path before any query; the broker admits it only for a
+# built-in run of that script on that profile
+# (credential_proxy.report_eod_report_permits).
+EOD_REPORT_ROUTE_PREFIX = "/v1/helpers/eod-event-watcher-daily-report/"
+EOD_REPORT_EVENTS_ROUTE = EOD_REPORT_ROUTE_PREFIX + "events"
+EOD_REPORT_SINCE_QUERY = "since"
+EOD_REPORT_SINCE_ID_QUERY = "since_id"
+EOD_REPORT_LIMIT_QUERY = "limit"
+
 
 def _targetless_nats(token: str) -> dict | None:
     """A task credential's nats claims when it names no target cluster, read unverified, else None.
@@ -970,12 +988,19 @@ def _listing_none_watch_path(path: str) -> bool:
     return path in LISTING_NONE_WATCH_ROUTES
 
 
+def _eod_report_path(path: str) -> bool:
+    # As _sa_role_watch_path: the path before any query, matched whole.
+    return path.partition("?")[0] == EOD_REPORT_EVENTS_ROUTE
+
+
 def _is_report_credential(nats: dict) -> bool:
-    # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
-    # repository read (a claims-only credential carries no trigger). The origin
-    # is unchecked here: only a credential with no target reaches this, and a
-    # migrated credential always names a target.
-    return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
+    # taskcred's ReportOnly, read unverified and without the tier: a trigger
+    # and no repository read. A claims-only credential carries no trigger, so
+    # the two never overlap. The tier's mode is the broker's to check: the
+    # agent pod has no tiers file, and a send filter decides nothing. The
+    # origin is unchecked here too: only a credential with no target reaches
+    # this, and a migrated credential always names a target.
+    return isinstance(nats.get("trigger"), dict) and nats.get("repo_read") is not True
 
 
 def _audit_reports_path(path: str) -> bool:
@@ -996,8 +1021,9 @@ def task_credential_headers(path: str) -> dict[str, str]:
     (UNATTENDED_WRITE_VCS_VERBS), the read routes of the findings queue
     (FINDINGS_READ_ROUTES), the sa-role-watch reads
     (SA_ROLE_WATCH_ROUTES), the upgrade-readiness watch's reads
-    (UPGRADE_READINESS_WATCH_ROUTES) and the listing-none watch's read
-    (LISTING_NONE_WATCH_ROUTES), the only ones the broker may admit it on
+    (UPGRADE_READINESS_WATCH_ROUTES), the listing-none watch's read
+    (LISTING_NONE_WATCH_ROUTES) and the weekday recap's events read
+    (EOD_REPORT_EVENTS_ROUTE), the only ones the broker may admit it on
     (the read verbs only for a schedule its table lists; the three write
     verbs not at all today; a findings read, by its design, only for a
     profile on the broker's read allowlist): on any other call the task goes
@@ -1045,6 +1071,7 @@ def task_credential_headers(path: str) -> dict[str, str]:
                     or _sa_role_watch_path(path)
                     or _upgrade_readiness_watch_path(path)
                     or _listing_none_watch_path(path)
+                    or _eod_report_path(path)
                 )
             )
         if not allowed:

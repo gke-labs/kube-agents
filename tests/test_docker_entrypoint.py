@@ -3802,7 +3802,7 @@ class _JournalModeCase(unittest.TestCase):
     def pin(self, text=_DELETE_PIN):
         (self.managed / "config.yaml").write_text(text, encoding="utf-8")
 
-    def env(self, managed=True, script=None):
+    def env(self, managed=True, script=None, session_kv=None):
         env = {
             **os.environ,
             "TARGET_DIR": str(self.target),
@@ -3810,8 +3810,11 @@ class _JournalModeCase(unittest.TestCase):
             "SQLITE_JOURNAL_MIGRATE_SCRIPT": str(script or _JOURNAL_SCRIPT),
         }
         env.pop("HERMES_MANAGED_DIR", None)
+        env.pop("SESSION_KV_DB_PATH", None)
         if managed:
             env["HERMES_MANAGED_DIR"] = str(self.managed)
+        if session_kv is not None:
+            env["SESSION_KV_DB_PATH"] = str(session_kv)
         return env
 
 
@@ -3840,6 +3843,25 @@ class JournalModeConversionStepTest(_JournalModeCase):
         self.assertEqual(_header_versions(db), (1, 1), proc.stderr)
         self.assertIn("converted to delete", proc.stderr, "the conversion has to reach the container log")
         self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_the_owner_converts_the_session_kv_store_named_by_its_env(self):
+        """It lives on the system-metadata volume, outside the agent home the scan covers."""
+        session_kv = _wal_database(self.tmp / "session" / "session_kv.db")
+        unnamed = _wal_database(self.tmp / "elsewhere" / "session_kv.db")
+        self.pin()
+        proc = self._run(session_kv=session_kv)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header_versions(session_kv), (1, 1), proc.stderr)
+        self.assertEqual(_header_versions(unnamed), (2, 2), "only the env's path is named")
+        self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_without_a_session_kv_path_the_step_still_converts_the_volume(self):
+        """Images with no Session KV store (no SESSION_KV_DB_PATH) keep the scan alone."""
+        db = _wal_database(self.target / "state.db")
+        self.pin()
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header_versions(db), (1, 1), proc.stderr)
 
     def test_no_pin_leaves_the_database_in_wal(self):
         db = _wal_database(self.target / "state.db")
@@ -4057,6 +4079,16 @@ class JournalModeWaitTest(_JournalModeCase):
         self.assertIn("still reads WAL after 2s", proc.stderr)
         self.assertIn("REACHED-EXEC", proc.stdout)
         self.assertEqual(_header_versions(db), (2, 2), "the waiter converted the database itself")
+
+    def test_the_wait_covers_the_session_kv_store(self):
+        """A sidecar holds off while the Session KV store, named by its env, still reads WAL."""
+        session_kv = _wal_database(self.tmp / "session" / "session_kv.db")
+        self.pin()
+        proc, _ = self._run(wait_secs=2, session_kv=session_kv)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("still reads WAL after 2s", proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+        self.assertEqual(_header_versions(session_kv), (2, 2), "the waiter converted the database itself")
 
     def test_no_pin_means_no_wait_however_many_databases_read_wal(self):
         _wal_database(self.target / "state.db")

@@ -77,7 +77,7 @@ Topic grants are written without the `a2a.topics.` prefix, as `shared.{topic}` o
 
 ## From the chart's values
 
-The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit`, `helpers` and `helpers-cluster` profiles:
+The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner` and `triage` profiles:
 
 ```yaml
 profiles:
@@ -91,7 +91,9 @@ profiles:
 
 An entry needs `name`, `description` and `persona.image`. It may also set `harness.image`, `harness.model`, `harness.maxTurns`, `allowedTiers` (`read`, `unattended` or both), `parameters`, `lifecycle`, `concurrency` and `resources`; the chart's `values.yaml` lists the defaults. `persona.image` is your image's full reference, with a tag or a digest, and is used as written; `harness.image` is `{repository, tag}`, as for the chart's other images. Any other field of the spec, such as a ServiceAccount, topic grants, tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`, needs an `AgentProfile` manifest applied beside the release.
 
-The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster` and `project-planner`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
+The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner` and `triage`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
+
+The `triage` profile has no key under `profiles`: it renders while `platformAgent.harness.tuning.triage.watcherSubmit` is true, the value that also gives the event watcher and the drift detector their own bus principal. It runs the cluster profile's persona, worker image, model, turn cap, lifetime, concurrency and resources from `profiles.cluster`, with the persona's `project`, `cluster` and `location` parameters. It lists the `unattended` tier alone, sets no `yieldToPinned`, and the gateway takes a run on it only from the watchers' own triggers, `event-watcher/k8s-event` and `drift-detector/gitops-drift`; a schedule or any other trigger that names it is refused `invalid`. The gateway refuses those other triggers' runs on any profile named `triage`, including one applied by hand.
 
 ## What the operator renders
 
@@ -216,9 +218,13 @@ If a server's reload can't be confirmed within three minutes, the operator resta
 
 It also waits for the credential proxy, and for `<agent>-kube-proxy` where it runs the task credential gate. Both check a worker's ServiceAccount against the profile identity map. Every replica of each, and of the broker's exec tier where it runs, reports the map it has loaded on its metrics port, and the operator reads it there. A newly bound profile is dispatched and its card published only once every replica reports the new map, so no replica still on the older one refuses its worker. A profile already serving keeps serving, through a tier change too.
 
-Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's `ProxyProfileMapLoaded` condition names a replica still on the older map.
+Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's [`ProxyProfileMapLoaded`](/operator/platformagent-crd/#status) condition names a replica still on the older map.
 
-If a replica still reports the older map three minutes after the change, the operator restarts that pod and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+If a replica still reports the older map three minutes after the change, the operator restarts that pod through the Eviction API and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. It restarts one pod at a time, only once the proxy has finished any roll and its other replicas have been Ready for 30 seconds. A request in flight on that pod fails, as on any restart. The credential broker runs one pod, so restarting it takes its routes down for that time, as a roll did.
+
+The proxy's PodDisruptionBudget applies to that eviction. While the budget refuses it, no `ProxyReplicaRestarted` Warning is recorded, the operator tries again at its next check, within 15 seconds, and `ProxyProfileMapLoaded`, when it names that replica, says why the eviction did not go through.
+
+A pod that no ReplicaSet of the proxy's Deployment controls is not restarted.
 
 Some proxies can't report the map: one on an older image, or one the operator can't reach on its metrics port. Such a proxy falls back to rolling on each change, as before, and the operator waits for its Deployment to roll onto the map instead.
 

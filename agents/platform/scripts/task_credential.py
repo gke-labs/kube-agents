@@ -15,11 +15,17 @@ import the Go package. So this is a second implementation of
     verified again here by ``test_task_credential.py``, so the two verifiers
     are held to one verdict per token.
   * ``target`` is ``{project, location, cluster}`` or ``{project}`` (#6667),
-    and is required except on a report credential, a claims-only one and a
-    repository-read one (a proxy credential with no target confines nothing;
-    see REPORT_TIER, ``TaskClaims.claims_only`` and
-    ``TaskClaims.repo_read_only``), and Go holds the same rule, so the
+    and is required except on a report credential, a claims-only one, a
+    repository-read one and an audit-report-read one (a proxy credential with
+    no target confines nothing; see ``TaskClaims.report_only``,
+    ``TaskClaims.claims_only``, ``TaskClaims.repo_read_only`` and
+    ``TaskClaims.audit_report_read_only``), and Go holds the same rule, so the
     dispatcher never mints one this refuses.
+  * A report credential is at a tier whose mode is unattended, and no other
+    targetless shape, interactive claim or scheduled run is (``unattended``).
+    The mode is the tiers file's (``tier_modes``), which Go's minter reads
+    from its own config. With no file, only the built-in ``unattended`` tier
+    is in that mode, which is the golden fixtures' setting.
   * Where this is stricter it says so: base64url must be canonical, the header
     must carry exactly ``typ`` and ``alg``, and a JSON ``null`` is refused where
     Go would read the zero value (a null target included). Each of those is a
@@ -39,7 +45,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from typing import Any, Iterable, Mapping
 
 # The Ed25519 primitive. The credential-proxy image installs `cryptography`
@@ -52,6 +58,8 @@ from typing import Any, Iterable, Mapping
 # rather than refusing every task credential with an ImportError.
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+import tier_modes
 
 # The audience this verifier is for. taskcred.AudienceCredentialProxy.
 AUDIENCE = "credential-proxy"
@@ -110,13 +118,14 @@ ED25519_SIGNATURE_LENGTH = 64
 TOP_LEVEL_CLAIMS = frozenset({"jti", "iat", "iss", "name", "sub", "aud", "exp", "nbf", "nats"})
 NATS_CLAIMS = frozenset({
     "type", "version", "task", "profile", "tier", "pod", "pod_uid", "target", "trigger", "permits",
-    "requester", "interactive", "scheduled_run", "child_script", "repo_read",
+    "requester", "interactive", "scheduled_run", "child_script", "repo_read", "audit_report_read",
 })
 # Every nats key but target, trigger, permits and the run claims is required. Permits is
 # taskcred's Permits, which Mint omits when there is none (#3993). Target may be
 # absent only on a report credential (below), a claims-only one
-# (``TaskClaims.claims_only``) or a repository-read one
-# (``TaskClaims.repo_read_only``), in Go as here. Trigger is optional
+# (``TaskClaims.claims_only``), a repository-read one
+# (``TaskClaims.repo_read_only``) or an audit-report-read one
+# (``TaskClaims.audit_report_read_only``), in Go as here. Trigger is optional
 # in both, except beside PERMIT_VCS_UNATTENDED_WRITE.
 NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", "pod_uid"})
 # A report credential (#5619): a proxy credential with no target, which only an
@@ -124,9 +133,11 @@ NATS_REQUIRED = frozenset({"type", "version", "task", "profile", "tier", "pod", 
 # run (#9880) always names a target. A fleet audit names no
 # cluster, so it confines nothing; the broker admits it to the audit-report
 # routes alone (credential_proxy.REPORT_CREDENTIAL_ROUTES) and refuses it on
-# every other route, /v1/exec and the relays included. capability.TierUnattended.
-# A claims-only credential (#5624), the other shape with no target, is never at
-# this tier.
+# every other route, /v1/exec and the relays included. It is at a tier whose
+# mode is unattended (``unattended``): the built-in one, REPORT_TIER
+# (capability.TierUnattended), or one the tiers file defines in that mode. A
+# claims-only credential (#5624), the other shape with no target, is never at
+# such a tier.
 REPORT_TIER = "unattended"
 TARGET_CLAIMS = frozenset({"project", "location", "cluster"})
 # The keys a target must carry: a project target is {project} alone (#6667).
@@ -164,10 +175,21 @@ SCHEDULED_RUN_ORIGIN_USER = "user"
 CHILD_SCRIPT_TIER = "read"
 # The repository-read claim (#8290), taskcred's RepoRead: true or absent. A
 # proxy credential that claims it names no target, permit, trigger,
-# interactive or scheduled run, and is never at REPORT_TIER; a
+# interactive or scheduled run, and is never at an unattended-mode tier; a
 # requester may come with it. The broker admits it to the version-control read
 # verbs alone (credential_proxy.REPO_READ_CREDENTIAL_ROUTES). Read here before
 # anything mints it, since a reader refuses a nats key it doesn't know.
+#
+# The audit-report-read claim (docs/designs/platform-as-profile-persona.md row
+# 12), taskcred's AuditReportRead: true or absent. A proxy credential that
+# claims it names no target, permit, trigger, interactive, scheduled run,
+# child script or repo_read, and is at AUDIT_REPORT_READ_TIER only
+# (taskcred.AuditReportReadTier, capability.TierRead); a requester may come
+# with it. The broker admits it to the read routes of the audit-report store
+# alone (credential_proxy.AUDIT_REPORT_READ_CREDENTIAL_ROUTES). Read here one
+# release before anything mints it, since a reader refuses a nats key it
+# doesn't know.
+AUDIT_REPORT_READ_TIER = "read"
 HEADER_KEYS = frozenset({"typ", "alg"})
 
 # taskcred.PermitVCSProposalCreate: what a profile worker's credential carries
@@ -212,6 +234,20 @@ class TaskCredentialError(ValueError):
     value the verifier already decoded, which is what makes a refusal
     diagnosable from the broker's log.
     """
+
+
+def unattended(tier: Any) -> bool:
+    """Whether a credential's tier is known to run in unattended mode.
+
+    The one definition of the report credential's tier, read by its positive
+    check (``TaskClaims.report_only``) and by every negative guard: the
+    claims-only and repository-read shapes, and interactive or a scheduled run.
+    A tier with no known mode (``tier_modes.tier_mode`` None: not in the tiers
+    file, or no usable file) is not unattended here: the report credential
+    refuses it, and the guards let it through as they let any custom tier
+    through before the mode was read.
+    """
+    return tier_modes.tier_mode(tier) == tier_modes.MODE_UNATTENDED
 
 
 @dataclass(frozen=True)
@@ -290,8 +326,9 @@ class TaskClaims:
     issued_at: int
     jti: str
     issuer: str
-    # None only on a report, claims-only or repository-read credential: see
-    # ``report_only``, ``claims_only`` and ``repo_read_only``.
+    # None only on a report, claims-only, repository-read or audit-report-read
+    # credential: see ``report_only``, ``claims_only``, ``repo_read_only`` and
+    # ``audit_report_read_only``.
     target: TaskTarget | None
     # The unattended trigger that started the task, when one did (#4685).
     trigger: TaskTrigger | None = None
@@ -308,21 +345,34 @@ class TaskClaims:
     child_script: str = ""
     # The repository-read claim (#8290), False when absent.
     repo_read: bool = False
+    # The audit-report-read claim, False when absent.
+    audit_report_read: bool = False
+    # Whether the tier runs in unattended mode (``unattended``), read once
+    # when the claims are built, so every check in one request sees the same
+    # answer even if the tiers file changes mid-request. Not an init field:
+    # ``dataclasses.replace`` with another tier works it out again.
+    tier_unattended: bool = dataclass_field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tier_unattended", unattended(self.tier))
 
     @property
     def report_only(self) -> bool:
         """True for a report credential (#5619, taskcred's ReportOnly).
 
-        No target, at REPORT_TIER, started by a builtin trigger: it confines
-        no cluster, and the broker holds it to the audit-report routes. A
-        migrated schedule's run (#9880) binds no report stream, so it is none.
+        No target, at a tier whose mode is unattended (``unattended``),
+        started by a builtin trigger: it confines no cluster, and the broker
+        holds it to the audit-report routes. A tier with no known mode is no
+        such tier. A migrated schedule's run (#9880) binds no report stream,
+        so it is none.
         """
         return (
             self.target is None
-            and self.tier == REPORT_TIER
+            and self.tier_unattended
             and self.trigger is not None
             and self.trigger.origin == TRIGGER_ORIGIN_BUILTIN
             and not self.repo_read
+            and not self.audit_report_read
         )
 
     @property
@@ -330,7 +380,7 @@ class TaskClaims:
         """True for a claims-only credential (#5624, taskcred's ClaimsOnly).
 
         No target, a requester and interactive, and no permit, trigger or
-        scheduled run, at any tier but REPORT_TIER: a person's own turn's run
+        scheduled run, at any tier not known to be unattended: a person's own turn's run
         claims and nothing else. It confines no cluster and grants nothing;
         the broker treats its holder as a pod with no task, bound to its pod,
         UID, profile and tier. Stated in full, as in Go, so a later change to
@@ -345,7 +395,8 @@ class TaskClaims:
             and self.scheduled_run is None
             and not self.child_script
             and not self.repo_read
-            and self.tier != REPORT_TIER
+            and not self.audit_report_read
+            and not self.tier_unattended
         )
 
     @property
@@ -353,7 +404,7 @@ class TaskClaims:
         """True for a repository-read credential (#8290, taskcred's RepoReadOnly).
 
         No target, repo_read, and no permit, trigger, interactive or scheduled
-        run, at any tier but REPORT_TIER; a requester may come
+        run, at any tier not known to be unattended; a requester may come
         with it. It confines no cluster, and the broker holds it to the
         version-control read verbs (REPO_READ_CREDENTIAL_ROUTES). Stated in
         full, as in Go, so a later change to _repo_read_claim cannot widen it.
@@ -366,7 +417,31 @@ class TaskClaims:
             and not self.interactive
             and self.scheduled_run is None
             and not self.child_script
-            and self.tier != REPORT_TIER
+            and not self.audit_report_read
+            and not self.tier_unattended
+        )
+
+    @property
+    def audit_report_read_only(self) -> bool:
+        """True for an audit-report-read credential (taskcred's AuditReportReadOnly).
+
+        No target, audit_report_read, and no permit, trigger, interactive,
+        scheduled run, child script or repo_read, at AUDIT_REPORT_READ_TIER; a
+        requester may come with it. It confines no cluster, and the broker
+        holds it to the read routes of the audit-report store
+        (AUDIT_REPORT_READ_CREDENTIAL_ROUTES). Stated in full, as in Go, so a
+        later change to _audit_report_read_claim cannot widen it.
+        """
+        return (
+            self.target is None
+            and self.audit_report_read
+            and not self.permits
+            and self.trigger is None
+            and not self.interactive
+            and self.scheduled_run is None
+            and not self.child_script
+            and not self.repo_read
+            and self.tier == AUDIT_REPORT_READ_TIER
         )
 
 
@@ -728,11 +803,15 @@ def verify(
             "task credential requester, interactive, scheduled_run and repo_read may appear only on a "
             f"{AUDIENCE!r} credential"
         )
+    # And for audit_report_read, taskcred's rule too.
+    if "audit_report_read" in nats and audience != AUDIENCE:
+        raise TaskCredentialError(f"task credential audit_report_read may appear only on a {AUDIENCE!r} credential")
     requester, interactive, scheduled_run = _run_claims(nats, trigger)
     if "child_script" in nats and audience != AUDIENCE:
         raise TaskCredentialError(f"task credential child_script may appear only on a {AUDIENCE!r} credential")
     child_script = _child_script_claim(nats, trigger, interactive)
     repo_read = _repo_read_claim(nats, target_claim, permits, trigger, interactive, scheduled_run)
+    audit_report_read = _audit_report_read_claim(nats, target_claim, permits, trigger, interactive, scheduled_run)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
 
@@ -783,23 +862,34 @@ def verify(
         scheduled_run=scheduled_run,
         child_script=child_script,
         repo_read=repo_read,
+        audit_report_read=audit_report_read,
     )
     # A permit is a write grant, and a project task writes nothing but its
     # report stream (#7260 row 2); taskcred's validate holds the same rule.
     if claims.target is not None and claims.target.is_project and claims.permits:
         raise TaskCredentialError("task credential with a project target may not carry permits")
-    # Only three shapes omit the target, taskcred's ReportOnly, ClaimsOnly and
-    # RepoReadOnly: a report credential (an unattended task that a builtin
-    # trigger started), a claims-only one (a requester, interactive, and nothing else,
-    # at any tier but REPORT_TIER) and a repository-read one (repo_read, no
-    # permit, trigger, interactive or run claim, at any tier but REPORT_TIER).
-    # The properties state each shape whole, so this check stands without
-    # _run_claims or _repo_read_claim refusing first. Anything else with no
-    # target is refused as before.
-    if claims.target is None and not claims.report_only and not claims.claims_only and not claims.repo_read_only:
+    # Only four shapes omit the target, taskcred's ReportOnly, ClaimsOnly,
+    # RepoReadOnly and AuditReportReadOnly: a report credential (an unattended
+    # task that a builtin trigger started, at an unattended-mode tier), a
+    # claims-only one (a requester, interactive, and nothing else, at any
+    # other tier), a repository-read one (repo_read, no permit, trigger,
+    # interactive or run claim, at any other tier) and an audit-report-read
+    # one (audit_report_read, no permit, trigger, interactive, scheduled run,
+    # child script or repo_read, at AUDIT_REPORT_READ_TIER). The properties
+    # state each shape whole, so this check stands without _run_claims,
+    # _repo_read_claim or _audit_report_read_claim refusing first. Anything
+    # else with no target is refused as before.
+    if (
+        claims.target is None
+        and not claims.report_only
+        and not claims.claims_only
+        and not claims.repo_read_only
+        and not claims.audit_report_read_only
+    ):
         raise TaskCredentialError(
             "task credential names no target; only an unattended task started by a builtin trigger, "
-            "an interactive one naming its requester and nothing else, or a repository-read one may omit it"
+            "an interactive one naming its requester and nothing else, a repository-read one or an "
+            "audit-report-read one may omit it"
         )
     return claims
 
@@ -876,7 +966,7 @@ def bind_session(claims: TaskClaims, *, pod: str, pod_uid: str, profile: str) ->
     token, never from the request, as bind's do. ``profile`` is the session
     profile the gateway runs every session turn as. The tier is the
     requester's at turn start, which the broker has no record of to compare;
-    verify has held it to a label that is not REPORT_TIER.
+    verify has held it to a label not known to be unattended.
     """
     if not pod or claims.pod != pod:
         raise TaskCredentialError("session credential is for another pod")
@@ -914,8 +1004,10 @@ def _run_claims(
     if requester is not None and trigger is not None and trigger.origin == TRIGGER_ORIGIN_MIGRATED:
         # A migrated schedule's run carries no run claims (#9880).
         raise TaskCredentialError("task credential names a requester beside a migrated trigger")
-    if (interactive or scheduled_run is not None) and nats.get("tier") == REPORT_TIER:
-        raise TaskCredentialError(f"task credential is interactive or names a scheduled run at tier {REPORT_TIER!r}")
+    if (interactive or scheduled_run is not None) and unattended(nats.get("tier")):
+        raise TaskCredentialError(
+            f"task credential is interactive or names a scheduled run at tier {nats.get('tier')!r}, an unattended-mode tier"
+        )
     return requester, interactive, scheduled_run
 
 
@@ -970,6 +1062,9 @@ def _child_script_claim(nats: Mapping[str, Any], trigger: TaskTrigger | None, in
     if "repo_read" in nats:
         # Refused here as well as in _repo_read_claim, so neither check alone decides it.
         raise TaskCredentialError("task credential names both a child script and repo_read")
+    if "audit_report_read" in nats:
+        # And here as well as in _audit_report_read_claim.
+        raise TaskCredentialError("task credential names both a child script and audit_report_read")
     if not _is_label(script):
         raise TaskCredentialError("task credential child script is not a dot-free DNS-1123 label")
     return script
@@ -987,8 +1082,8 @@ def _repo_read_claim(
 
     True or absent: anything else, null included, is refused. A credential
     that claims it names no target and carries no permit (it never writes),
-    trigger, interactive or scheduled run, and is never at
-    REPORT_TIER.
+    trigger, interactive or scheduled run, and is never at an
+    unattended-mode tier.
     """
     if "repo_read" not in nats:
         return False
@@ -1002,11 +1097,52 @@ def _repo_read_claim(
         raise TaskCredentialError("a repository-read task credential names a trigger")
     if interactive or scheduled_run is not None:
         raise TaskCredentialError("a repository-read task credential is interactive or names a scheduled run")
-    if nats.get("tier") == REPORT_TIER:
-        raise TaskCredentialError(f"a repository-read task credential is at tier {REPORT_TIER!r}")
+    if unattended(nats.get("tier")):
+        raise TaskCredentialError(
+            f"a repository-read task credential is at tier {nats.get('tier')!r}, an unattended-mode tier"
+        )
     if "child_script" in nats:
         # A script child is held to its cluster; a repository-read credential names none.
         raise TaskCredentialError("a repository-read task credential names a child script")
+    return True
+
+
+def _audit_report_read_claim(
+    nats: Mapping[str, Any],
+    target_claim: Any,
+    permits: frozenset[str],
+    trigger: TaskTrigger | None,
+    interactive: bool,
+    scheduled_run: TaskScheduledRun | None,
+) -> bool:
+    """The nats.audit_report_read claim, checked as taskcred's validateAuditReportRead.
+
+    True or absent: anything else, null included, is refused. A credential
+    that claims it names no target and carries no permit (it never writes),
+    no trigger and no scheduled run (a task that a schedule started), no
+    interactive, no child script and no repo_read, and is at
+    AUDIT_REPORT_READ_TIER only. The shape does not say that its task is a
+    top-level task: the credential has no claim for that, and the minter is
+    what must hold it.
+    """
+    if "audit_report_read" not in nats:
+        return False
+    if nats["audit_report_read"] is not True:
+        raise TaskCredentialError("task credential audit_report_read is present and not true")
+    if target_claim is not None:
+        raise TaskCredentialError("an audit-report-read task credential names a target")
+    if permits:
+        raise TaskCredentialError("an audit-report-read task credential carries a permit")
+    if trigger is not None:
+        raise TaskCredentialError("an audit-report-read task credential names a trigger")
+    if interactive or scheduled_run is not None:
+        raise TaskCredentialError("an audit-report-read task credential is interactive or names a scheduled run")
+    if "child_script" in nats:
+        raise TaskCredentialError("an audit-report-read task credential names a child script")
+    if "repo_read" in nats:
+        raise TaskCredentialError("an audit-report-read task credential claims repo_read")
+    if nats.get("tier") != AUDIT_REPORT_READ_TIER:
+        raise TaskCredentialError(f"an audit-report-read task credential is not at tier {AUDIT_REPORT_READ_TIER!r}")
     return True
 
 

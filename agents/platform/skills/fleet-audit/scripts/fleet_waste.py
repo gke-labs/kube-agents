@@ -8025,6 +8025,14 @@ def cluster_record(
     run = _describing_once(run)
     target = target_name(project, location, cluster)
     body = _empty_record(project, target)
+    # As the sweep and the sibling split collectors do: on an install that
+    # declares a scope, a project outside it, or a run with no scope flags, is
+    # refused before anything is read. A task-scoped run passes (the check
+    # returns None there).
+    refusal = declared_scope.override_error(project)
+    if refusal:
+        body["error"] = refusal[:ERROR_EXCERPT_CHARS]
+        return body
     listing_error: str | None = None
     running: list[dict] = []
     not_running: list[dict] = []
@@ -8475,6 +8483,8 @@ def merge_records(
             body, claimed, reason = parse_record(lines[0])
         except RecursionError:
             body, claimed, reason = None, "", "the record nests deeper than the merge reads"
+        except Exception as exc:  # noqa: BLE001 -- a shape no validator foresaw (an array where a string goes) is a bad record, never the whole merge's end
+            body, claimed, reason = None, "", f"the record's shape couldn't be read ({type(exc).__name__})"
         if body is None:
             refused[target] = reason
         elif claimed != target:

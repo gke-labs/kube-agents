@@ -29,6 +29,7 @@ import types
 import os
 import re
 import sys
+import shutil
 import tempfile
 import textwrap
 import threading
@@ -67,6 +68,43 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     _NO_PROJECT_REPOS.pop().stop()
+
+def _report_store_listener():
+    """agents/platform/scripts/audit_report_store.py, its HTTP server stubbed out.
+
+    The suite installs no FastAPI (requirements.txt), and the listener needs
+    it only to serve: `handle`, the request logic, is the standard library's.
+    The stubs are in sys.modules for the import alone.
+    """
+    import importlib.util
+
+    class _App:
+        def __init__(self, *args, **kwargs) -> None:
+            self.state = types.SimpleNamespace()
+
+        def middleware(self, _kind):
+            return lambda handler: handler
+
+    stubs = {name: types.ModuleType(name) for name in ("fastapi", "fastapi.responses", "starlette", "starlette.concurrency")}
+    stubs["fastapi"].FastAPI, stubs["fastapi"].Request = _App, object
+    stubs["fastapi.responses"].JSONResponse = stubs["fastapi.responses"].Response = object
+    stubs["starlette.concurrency"].run_in_threadpool = None
+    name = "_conformance_audit_report_store"
+    saved = {stub: sys.modules.get(stub) for stub in stubs}
+    sys.modules.update(stubs)
+    try:
+        spec = importlib.util.spec_from_file_location(name, h.REPO_ROOT / "agents/platform/scripts/audit_report_store.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    finally:
+        for stub, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(stub, None)
+            else:
+                sys.modules[stub] = previous
+    return module
+
 
 class A1AuthorityIsNotObtainableThroughUs(unittest.TestCase):
     """A1: a refusal must not become an oracle over what the caller can't see."""
@@ -1053,7 +1091,9 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     #: assignment from the checked entry, the target check that reads it,
     #: the two mint log lines that name it (#9080), the grant's mint from
     #: the route,
-    #: the block's field and its one rendering from the route.
+    #: the block's field and its one rendering from the route, and one read
+    #: that writes nothing: a scheduled script child's install settings
+    #: (#10787) go only on a child whose route names a script.
     CHILD_SCRIPT_DOOR = [
         ("authority.go", 'ChildScript string `json:"childScript,omitempty"`'),
         ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
@@ -1063,6 +1103,7 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         ("delegation.go", 'log.Info("delegation minted", append([]any{"parent", taskID, "child", childID, '
                           '"addressee", addressee, "batch", len(tasks)}, scriptAttr(routeChildScript(routes[i]))...)...)'),
         ("gateway.go", "ts.Authority.ChildScript = routeChildScript(ts.Route)"),
+        ("gateway.go", 'if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {'),
         ("profiles.go", "ChildScript: route.ChildScript,"),
         ("profiles.go", "func routeChildScript(route *profileRoute) string {"),
         ("profiles.go", "return route.ChildScript"),
@@ -1533,12 +1574,18 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         # P5 (#6667, row 4): Mint writes a project target only under a
         # built-in schedule's trigger (validate already refuses one with a
         # repository read).
-        code = self._code(h.text("a2a_taskcred_mint"), "Mint")
+        # Mint is MintWith with no tier table, so the check lives in MintWith.
+        self.assertIn(
+            "return MintWith(kp, c, nil)",
+            self._code(h.text("a2a_taskcred_mint"), "Mint"),
+            "Mint no longer goes through MintWith, so MintWith's project-target check may not cover it",
+        )
+        code = self._code(h.text("a2a_taskcred_mint"), "MintWith")
         self.assertIn(
             "if c.Target != nil && c.Target.IsProject() { if c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || "
             '!strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") { return "", fmt.Errorf(',
             code,
-            "Mint no longer refuses a project target outside a built-in schedule's own run",
+            "MintWith no longer refuses a project target outside a built-in schedule's own run",
         )
 
     def test_A3_the_dispatcher_admits_a_project_target_for_a_builtin_schedule_run_alone(self) -> None:
@@ -1727,6 +1774,7 @@ FORGE_MERGE_OR_ASSENT_SEGMENTS = frozenset(
 # of each adapter's answer to that read, and the kind word `review` of a
 # comment that was read.
 FORGE_MERGE_OR_ASSENT_TEXTS = {
+    ("azure_devops/forge.py", "reviews"): 1,
     ("bitbucket/forge.py", "reviews"): 1,
     ("bitbucket_datacenter/forge.py", "reviews"): 1,
     ("gitea/forge.py", "/reviews"): 2,
@@ -2055,6 +2103,29 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
 
+    def test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer(self) -> None:
+        # The quota read's project is its --consumer; the --project the broker
+        # puts on every call does not choose whose quotas come back. So there
+        # is exactly one consumer, it is the task's project as a whole value,
+        # and the service is the compute one, held by confinement itself.
+        refusal = h.task_confinement.ConfinementRefusal
+        quota = ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com"]
+        confined = h.task_confinement.confine([*quota, "--consumer=projects/proj-a"], None, self.TARGET)
+        self.assertIn("--consumer=projects/proj-a", confined.argv)
+        self.assertIn("--project=proj-a", confined.argv)
+        for argv in (
+            quota,
+            [*quota, "--project=proj-a"],
+            [*quota, "--consumer=projects/proj-b"],
+            [*quota, "--consumer=projects/proj-a,proj-b"],
+            [*quota, "--consumer=folders/9"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service=iam.googleapis.com",
+             "--consumer=projects/proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(refusal):
+                    h.task_confinement.confine(argv, None, self.TARGET)
+
     def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
         # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
         # so a fleet collector run there without scope flags lists nothing rather than falling back to its
@@ -2179,7 +2250,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # its task (the relay rows below). The sa-role-watch reads (#5622)
         # the upgrade-readiness watch's (#5622) and the listing-none watch's
         # (#5622) each answer only a report credential their own gate admits
-        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows).
+        # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
+        # and the weekday recap's events read likewise (the eod_report row).
         # The findings read routes hold it to the findings read rule (the
         # findings rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
@@ -2189,7 +2261,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
                 h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
                 h.credential_proxy.SA_ROLE_WATCH_PREFIX, h.credential_proxy.UPGRADE_READINESS_WATCH_PREFIX,
-                h.credential_proxy.LISTING_NONE_WATCH_PREFIX, h.credential_proxy.FINDINGS_PREFIX,
+                h.credential_proxy.LISTING_NONE_WATCH_PREFIX,
+                h.credential_proxy.EOD_REPORT_PREFIX,
+                h.credential_proxy.FINDINGS_PREFIX,
             ]),
             reached,
         )
@@ -2497,17 +2571,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertEqual("SECURITY_POLICY_BLOCKED", answer.get("code"), answer)
             self.assertEqual([], calls, "a refused call reached the executor")
 
-    def test_A3_only_the_chat_role_reports_the_dial(self) -> None:
+    def test_A3_only_the_chat_role_and_session_kv_report_the_dial(self) -> None:
         # The handler row holds that the role table refuses a profile caller on
         # the dial route. This row names the dial. The table gives the route to
-        # the chat role alone. The route's own handler refuses each other
-        # caller, also one with no role, which the table admits on every route.
-        # A refused report stores no level: a dial that a profile task or the
-        # shell could move is no dial.
+        # two roles alone: the chat role, and the session-kv role, which is
+        # Session KV's own (the row below holds what that role reaches). The
+        # route's own handler refuses each other caller, also one with no role,
+        # which the table admits on every route. A refused report stores no
+        # level: a dial that a profile task or the shell could move is no dial.
         cp = h.credential_proxy
         broker = cp.vcs_broker
         chat = cp.CALLER_ROLE_CHAT
-        self.assertIn((cp.DIAL_PATH, (chat,)), cp.ROUTE_ROLES)
+        reporters = (chat, cp.CALLER_ROLE_SESSION_KV)
+        self.assertEqual(reporters, cp.SESSION_KV_REPORT_ROLES)
+        self.assertIn((cp.DIAL_PATH, reporters), cp.ROUTE_ROLES)
 
         def principal_of(role: str) -> object:
             return cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
@@ -2535,7 +2612,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for role in cp.CALLER_ROLES:
             with self.subTest(table=role):
                 admitted, replies = authenticated(role)
-                if role == chat:
+                if role in reporters:
                     self.assertIsNotNone(admitted, replies)
                     continue
                 self.assertIsNone(admitted)
@@ -2551,8 +2628,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             stack.enter_context(mock.patch.object(broker, "_dial_reported", False))
             status, answer = reported(principal_of(chat), broker.DIAL_PROPOSE)
             self.assertEqual((200, broker.DIAL_PROPOSE), (status, answer.get("level")), answer)
-            others = [role for role in cp.CALLER_ROLES if role != chat]
+            others = [role for role in cp.CALLER_ROLES if role not in reporters]
             self.assertIn(cp.CALLER_ROLE_PROFILE, others)
+            # The session role's name is the start of the session-kv role's name.
+            self.assertIn(cp.CALLER_ROLE_SESSION, others)
             callers = [(role, principal_of(role)) for role in others]
             callers += [("a caller with no role", principal_of("")), ("no principal", None)]
             for case, principal in callers:
@@ -2562,6 +2641,184 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
                     with open(stored, encoding="utf-8") as level:
                         self.assertEqual(broker.DIAL_PROPOSE, level.read().strip())
+
+    def test_A3_the_session_kv_role_reaches_its_two_reports_alone(self) -> None:
+        # The session-kv role is Session KV's own (the design
+        # platform-as-profile-operator-side.md, question 1). Its route list is
+        # the two routes that Session KV calls with its own token: POST on the
+        # dial route and POST on the track-record route. The role table names
+        # the role on these two entries and on no other. The handler's
+        # authentication step admits it by POST on the two exact paths. It
+        # refuses the role each other method, each longer path, each other
+        # entry of the table, and a path that the table does not name, which
+        # each other role reaches. The two handlers store its report, and the
+        # track-record handler refuses each caller that is not one of the two
+        # report roles, as the dial row holds for the dial handler.
+        #
+        # The role comes from one fixed audience of the broker. A broker with
+        # the variables of an operator that renders nothing for Session KV
+        # confers it, so the broker accepts the audience one release before an
+        # operator renders the token. A variable with a name in the form of
+        # the other audiences' variables does not set or remove the audience:
+        # the operator reserves each audience variable against a CR entry, and
+        # it reserves none for this role. The row sets that one name; the unit
+        # test test_no_variable_sets_or_removes_the_audience
+        # (test_credential_proxy.py) sets each name that the broker reads. An
+        # operator audience of the same value keeps its own role. A token of
+        # the chat audience is the chat role, and a token of both audiences is
+        # refused. The audience has no callers list, so the row holds one
+        # caller that it must refuse: a session pod, which its binding holds
+        # to its own audience, is refused with this audience as with the chat
+        # one. The unit test
+        # test_the_audience_admits_the_callers_that_the_chat_audience_admits
+        # holds the other bound callers.
+        cp = h.credential_proxy
+        broker = cp.vcs_broker
+        chat, session_kv = cp.CALLER_ROLE_CHAT, cp.CALLER_ROLE_SESSION_KV
+        routes = (cp.DIAL_PATH, cp.TRACK_RECORD_PATH)
+        self.assertEqual(("/v1/dial", "/v1/track-record"), routes)
+        self.assertEqual(frozenset(routes), cp.SESSION_KV_ROLE_ROUTES)
+        self.assertEqual("POST", cp.SESSION_KV_ROLE_METHOD)
+        self.assertIn(session_kv, cp.CALLER_ROLES)
+        self.assertEqual(list(routes), [prefix for prefix, roles in cp.ROUTE_ROLES if session_kv in roles])
+        self.assertEqual((chat, session_kv), cp.required_roles(cp.TRACK_RECORD_PATH))
+
+        def principal_of(role: str) -> object:
+            return cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
+
+        principal = principal_of(session_kv)
+
+        def authenticated(method: str, path: str, caller: object = principal) -> tuple[object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: caller)
+            handler.headers = email.message.Message()
+            handler.command, handler.path, handler.profile_gate = method, path, None
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        for path in routes:
+            with self.subTest(reached=path):
+                admitted, replies = authenticated("POST", path)
+                self.assertIs(principal, admitted, replies)
+        others = [prefix for prefix, _ in cp.ROUTE_ROLES if prefix not in routes]
+        for prefix in (
+            "/v1/chat/", "/v1/chat/api", "/v1/exec", "/v1/vcs/", h.mcp_policy.MCP_RELAY_PREFIX,
+            cp.watcher_policy.PLATFORM_PUBSUB_PREFIX, cp.AUDIT_REPORTS_PREFIX,
+        ):
+            self.assertIn(prefix, others)
+        unnamed = "/v1/a-path-that-the-table-does-not-name"
+        self.assertEqual((), cp.required_roles(unnamed))
+        refused = [("POST", prefix) for prefix in others] + [("GET", prefix) for prefix in others]
+        refused += [("POST", unnamed), ("GET", unnamed), ("POST", cp.HEALTHZ_PATH)]
+        for path in routes:
+            refused += [("GET", path), ("PUT", path), ("DELETE", path)]
+            refused += [("POST", path + "/"), ("POST", path + "/more"), ("POST", path + "s"), ("POST", path + "?level=automerge")]
+        for method, path in refused:
+            with self.subTest(refused=(method, path)), self.assertLogs(cp.LOGGER, level="WARNING"):
+                admitted, replies = authenticated(method, path)
+                self.assertIsNone(admitted)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (replies[0][0], replies[0][1]["code"]), replies)
+        # The control: the chat role reaches the path that the table does not
+        # name, and both report routes by GET, as it did before this role.
+        chat_caller = principal_of(chat)
+        for method, path in (("POST", unnamed), ("GET", cp.DIAL_PATH), ("GET", cp.TRACK_RECORD_PATH)):
+            with self.subTest(chat=(method, path)):
+                self.assertIs(chat_caller, authenticated(method, path, chat_caller)[0])
+
+        def posted(handle: str, path: str, caller: object, payload: dict) -> tuple[int, dict]:
+            body = json.dumps(payload).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = {"Content-Length": str(len(body))}
+            handler.rfile, handler.path = io.BytesIO(body), path
+            replies: list = []
+            handler._json = lambda status, data: replies.append((int(status), data))
+            getattr(handler, handle)(caller)
+            return replies[0]
+
+        repository, kind = "https://github.com/acme/fleet", "no-pdb"
+        counts = {"counts": [{"repo_key": "github.com/acme/fleet", "kind": kind, "clean": 2, "reverted": 0, "total": 2}]}
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(mock.patch.dict("os.environ", {broker.DIAL_ENV: "on", broker.WRITE_MODE_ENV: ""}))
+            stack.enter_context(mock.patch.object(broker, "DIAL_STATE_FILE", f"{folder}/dial-level"))
+            stack.enter_context(mock.patch.object(broker, "_dial_level", None))
+            stack.enter_context(mock.patch.object(broker, "_dial_reported", False))
+            stack.enter_context(mock.patch.object(broker, "TRACK_RECORD_STATE_FILE", f"{folder}/track-record.json"))
+            stack.enter_context(mock.patch.object(broker, "_track_record", None))
+            status, answer = posted("_handle_dial_post", cp.DIAL_PATH, principal, {"level": broker.DIAL_PROPOSE})
+            self.assertEqual((200, broker.DIAL_PROPOSE), (status, answer.get("level")), answer)
+            self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
+            self.assertEqual(
+                (200, {"entries": 1}), posted("_handle_track_record_post", cp.TRACK_RECORD_PATH, principal, counts)
+            )
+            callers = [(role, principal_of(role)) for role in cp.CALLER_ROLES if role not in (chat, session_kv)]
+            self.assertIn(cp.CALLER_ROLE_SHELL, [role for role, _ in callers])
+            callers += [("a caller with no role", principal_of("")), ("no principal", None)]
+            for case, caller in callers:
+                with self.subTest(track_record=case), self.assertLogs(cp.LOGGER, level="WARNING"):
+                    status, answer = posted("_handle_track_record_post", cp.TRACK_RECORD_PATH, caller, {"counts": []})
+                    self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (status, answer.get("code")), answer)
+                    self.assertEqual((2, 0, 2), broker.read_track_record(repository, kind))
+
+        # The audience. `base` is what an operator renders for a broker, with
+        # nothing for Session KV.
+        audience = "kubeagents-credential-proxy-session-kv"
+        self.assertEqual(audience, cp.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE)
+        agent, sandbox = "system:serviceaccount:ns:agent", "system:serviceaccount:ns:agent-shell-sandbox"
+        session_pod = "system:serviceaccount:ns:agent-a2a-session"
+        base = {
+            "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
+            "CREDENTIAL_PROXY_ALLOWED_CALLERS": f"{agent},{sandbox},{session_pod}",
+            "CREDENTIAL_PROXY_AUDIENCE": "shell-aud", "CREDENTIAL_PROXY_CHAT_AUDIENCE": "chat-aud",
+            "KUBERNETES_SERVICE_HOST": "127.0.0.1",
+        }
+
+        def built(**extra: str) -> object:
+            with mock.patch.dict("os.environ", {**base, **extra}, clear=True):
+                return cp.build_authenticator()
+
+        def holders(authenticator: object) -> list:
+            return [name for name, role in authenticator.audience_roles.items() if role == session_kv]
+
+        authenticator = built()
+        self.assertEqual(
+            {"shell-aud": cp.CALLER_ROLE_SHELL, "chat-aud": chat, audience: session_kv}, authenticator.audience_roles
+        )
+        for value in ("another-aud", "", "chat-aud"):
+            with self.subTest(variable=value):
+                self.assertEqual([audience], holders(built(CREDENTIAL_PROXY_SESSION_KV_AUDIENCE=value)))
+        for name, role in (
+            ("CREDENTIAL_PROXY_CHAT_AUDIENCE", chat),
+            ("CREDENTIAL_PROXY_SESSION_AUDIENCE", cp.CALLER_ROLE_SESSION),
+            ("CREDENTIAL_PROXY_WATCHER_AUDIENCE", cp.CALLER_ROLE_WATCHER),
+        ):
+            with self.subTest(repeated=name), self.assertLogs(cp.LOGGER, level="WARNING"):
+                repeated = built(**{name: audience})
+                self.assertEqual([], holders(repeated))
+                self.assertEqual(role, repeated.audience_roles[audience])
+
+        def review(username: str, *audiences: str) -> dict:
+            return {"status": {"authenticated": True, "audiences": list(audiences), "user": {"username": username, "uid": "u"}}}
+
+        def role_of(authority: object, username: str, *audiences: str) -> str | None:
+            try:
+                return authority._principal_from(review(username, *audiences)).role
+            except cp.AuthenticationError:
+                return None
+
+        self.assertEqual(session_kv, role_of(authenticator, agent, audience))
+        self.assertEqual(chat, role_of(authenticator, agent, "chat-aud"))
+        self.assertEqual(cp.CALLER_ROLE_SHELL, role_of(authenticator, sandbox, "shell-aud"))
+        self.assertIsNone(role_of(authenticator, agent, "chat-aud", audience))
+        self.assertIsNone(role_of(authenticator, "system:serviceaccount:other:stranger", audience))
+        # With the session pods' binding as the operator renders it, a session
+        # pod gets neither the chat role nor the session-kv role.
+        bound = built(CREDENTIAL_PROXY_SESSION_AUDIENCE="session-aud", CREDENTIAL_PROXY_SESSION_CALLERS=session_pod)
+        self.assertEqual(cp.CALLER_ROLE_SESSION, role_of(bound, session_pod, "session-aud"))
+        self.assertIsNone(role_of(bound, session_pod, "chat-aud"))
+        self.assertIsNone(role_of(bound, session_pod, audience))
+        self.assertEqual(session_kv, role_of(bound, agent, audience))
 
     def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
         # The route row holds the routes of the profile role, the Cloud API
@@ -4061,6 +4318,163 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_an_audit_report_read_credential_reaches_the_read_routes_of_the_report_store_alone(self) -> None:
+        # An audit-report-read credential
+        # (docs/designs/platform-as-profile-persona.md, row 12): no target,
+        # six reads of the audit-report store and nothing else. Its verdict
+        # is task_credential's, pinned by the golden fixtures in the Python
+        # suite; this is the handler's gate on what an admitted one may reach,
+        # driven through _admit_task with a gate that admits a stand-in for
+        # it. The stand-in carries a write permit that the verifier would
+        # never pass, so the gate is seen holding the writes on its own.
+        cp = h.credential_proxy
+        read_task = types.SimpleNamespace(
+            audit_report_read_only=True, repo_read_only=False, report_only=False, claims_only=False,
+            permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+        )
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        class AdmitsAnAuditReportReadCredential:
+            def admit(self, principal, token, carry_schedule_claims=False):
+                return dataclasses.replace(principal, task=read_task, task_target=None)
+
+        def admit(method: str, path: str) -> tuple[bool, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "an-audit-report-read-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = AdmitsAnAuditReportReadCredential()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        stream = "/v1/audit-reports/compliance-audit/acme%2Fgitops"
+        run = "20261113T120000.123456Z"
+        reads = [
+            ("GET", "/v1/audit-reports"),
+            ("GET", f"{stream}/latest"),
+            ("GET", f"{stream}/runs"),
+            ("GET", f"{stream}/runs/{run}"),
+            ("GET", f"{stream}/runs/state-task-1"),
+            ("GET", f"{stream}/runs/report-task-1"),
+        ]
+        for method, path in reads:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertTrue(admitted, replies)
+        # The list is these six and no more: each entry is a GET, each entry
+        # is an entry of the report credential's list, and one request above
+        # is for each entry.
+        self.assertEqual(len(reads), len(cp.AUDIT_REPORT_READ_CREDENTIAL_ROUTES))
+        report_routes = [(method, pattern.pattern) for method, pattern in cp.REPORT_CREDENTIAL_ROUTES]
+        for method, pattern in cp.AUDIT_REPORT_READ_CREDENTIAL_ROUTES:
+            with self.subTest(pattern=pattern.pattern):
+                self.assertEqual("GET", method)
+                self.assertIn((method, pattern.pattern), report_routes)
+                self.assertEqual(1, sum(1 for _, path in reads if pattern.fullmatch(path)))
+
+        refused = [
+            # Each write of the store, and the two records that a run reads
+            # back about itself.
+            ("PUT", f"{stream}/runs/{run}"),
+            ("PUT", f"{stream}/latest"),
+            ("DELETE", f"{stream}/latest"),
+            ("PUT", f"{stream}/runs/started-task-1"),
+            ("PUT", f"{stream}/runs/declared-task-1"),
+            ("PUT", f"{stream}/runs/state-task-1"),
+            ("PUT", f"{stream}/runs/report-task-1"),
+            ("GET", f"{stream}/runs/started-task-1"),
+            ("GET", f"{stream}/runs/declared-task-1"),
+            # A listed path that is not matched whole, or with another method.
+            ("GET", "/v1/audit-reports/"),
+            ("GET", f"{stream}/latest?x=1"),
+            ("GET", f"{stream}/runs/{run}/more"),
+            ("POST", f"{stream}/latest"),
+            ("GET", "/v1/audit-reports/compliance-audit/..%2Fgitops/latest"),
+            # Each other route group that a report credential reaches.
+            ("GET", cp.FINDINGS_RANKED_ROUTE),
+            ("GET", cp.FINDINGS_LIST_ROUTE),
+            # And the rest of the broker.
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("POST", cp.schedule_tool.SCHEDULE_ROUTE),
+            ("GET", "/v1/a-route-added-later"),
+        ]
+        client = cp.credential_proxy_client
+        watch_routes = client.SA_ROLE_WATCH_ROUTES | client.UPGRADE_READINESS_WATCH_ROUTES | client.LISTING_NONE_WATCH_ROUTES
+        self.assertEqual(6, len(watch_routes))
+        refused += [("GET", path) for path in sorted(watch_routes)]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])]
+        self.assertIn(("POST", "/v1/vcs/clone"), refused)
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        # The MCP relay, which the gate already closes, reads it as no task too.
+        decision, _ = cp.mcp_relay_decision(
+            dataclasses.replace(principal, task=read_task), "developer_knowledge",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_documents"}},
+        )
+        self.assertFalse(decision.allowed)
+
+        # The shape, by the two verifiers on the golden fixtures: the read
+        # tier and no target; never a permit; no claim of a schedule (a
+        # trigger, a scheduled run); no child script. Each other form is
+        # refused by the Go verifier (go_ok) and by the broker's. A task below
+        # a scheduled chain that carries none of these claims is not told
+        # apart by the shape: the minter must hold that.
+        credential = h.task_credential
+        doc = json.loads(h.text("task_credential_fixtures"))
+        cases = {case["name"]: case for case in doc["cases"]}
+
+        def verify(name: str):
+            case = cases[name]
+            return credential.verify(
+                case["token"], tuple(doc["trusted"]), case["now"], doc["max_lifetime_seconds"], doc["skew_seconds"]
+            )
+
+        accepted = verify("an audit-report-read credential: audit_report_read, no target")
+        self.assertTrue(accepted.audit_report_read_only)
+        self.assertIsNone(accepted.target)
+        self.assertEqual((frozenset(), None, None, ""), (accepted.permits, accepted.trigger, accepted.scheduled_run, accepted.child_script))
+        self.assertFalse(accepted.report_only or accepted.claims_only or accepted.repo_read_only)
+        for name in (
+            "an audit-report-read credential with a write permit",
+            "an audit-report-read credential with the unattended write permit",
+            "an audit-report-read credential with a trigger",
+            "an audit-report-read credential with a scheduled run",
+            "an audit-report-read credential with a child script",
+            "an audit-report-read credential with interactive",
+            "an audit-report-read credential claiming repo_read",
+            "an audit-report-read credential with a target",
+            "a project target with audit_report_read",
+            "an audit-report-read credential at a custom tier",
+            "an audit-report-read credential at the report tier with a trigger",
+            "an audit-report-read credential on the nats audience",
+        ):
+            with self.subTest(case=name):
+                self.assertFalse(cases[name]["go_ok"])
+                self.assertFalse(cases[name]["proxy_ok"])
+                with self.assertRaises(credential.TaskCredentialError):
+                    verify(name)
+        # A verifier that does not know the claim refuses the credential: the
+        # broker of the release before this one, which has no such name in
+        # its list of claims, and each of the two for a claim that neither
+        # knows.
+        known = credential.NATS_CLAIMS
+        credential.NATS_CLAIMS = known - {"audit_report_read"}
+        try:
+            with self.assertRaisesRegex(credential.TaskCredentialError, "unknown key 'audit_report_read'"):
+                verify("an audit-report-read credential: audit_report_read, no target")
+        finally:
+            credential.NATS_CLAIMS = known
+        self.assertFalse(cases["an unknown nats claim"]["go_ok"])
+        with self.assertRaises(credential.TaskCredentialError):
+            verify("an unknown nats claim")
+
     def test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs(self) -> None:
         # docs/designs/unattended-write-permit.md, row 9: with the unattended
         # permit, a credential with no target reaches the three write verbs and
@@ -4149,17 +4563,35 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a
         # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
-        # it. The table lists the compliance audit and the security-patch
-        # audit, each on the fleet-audit profile, and nothing else. Driven
+        # it. The table lists the compliance audit, the AI security audit, the
+        # fleet-wide cost analysis, the obtainability audit, the security-patch
+        # audit and the stockout audit, each on the fleet-audit profile, and
+        # nothing else. Driven
         # through _admit_task with a gate that admits a stand-in: first the
         # table as shipped, then one schedule listed for the test.
         cp = h.credential_proxy
         self.assertEqual(
-            {"compliance-audit": "fleet-audit", "security-patch-orchestrator": "fleet-audit"},
+            {"compliance-audit": "fleet-audit", "ai-security-audit": "fleet-audit",
+             "fleet-wide-cost-analysis": "fleet-audit", "obtainability-audit": "fleet-audit",
+             "security-patch-orchestrator": "fleet-audit", "stockout-prevention": "fleet-audit"},
             dict(cp.REPORT_VCS_READ_SCHEDULES),
-            "the table names the compliance audit and the security-patch audit, "
+            "the table names the compliance, AI security, cost, obtainability, security-patch and stockout audits, "
             "each on the fleet-audit profile, and nothing else",
         )
+        # Each fleet-audit entry is a fleet audit's flip, keyed on its Hermes
+        # job's name, which the operator's gate row (hermesCronGates) and the
+        # built-in row that replaces the job carry: a key the flip's row
+        # doesn't carry would leave that run's reads refused, and one that
+        # names another job would admit that job. Other profiles' entries
+        # aren't Hermes jobs and are held by their own tests.
+        gates = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_hermes_cron.go").read_text()
+        replaced = set(re.findall(r'^\t"([a-z0-9-]+)":\s*\{[^}\n]*\breplaced: true\b[^}\n]*\},', gates, re.MULTILINE))
+        self.assertIn("compliance-audit", replaced, "the gate table's shape changed; re-read it")
+        for stream, profile in cp.REPORT_VCS_READ_SCHEDULES.items():
+            if profile != "fleet-audit":
+                continue
+            with self.subTest(gate=stream):
+                self.assertIn(stream, replaced)
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
 
         def tick(**over):
@@ -4209,13 +4641,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
         self.assertIn(("POST", "/v1/vcs/publish"), refused)
         # As shipped: each listed audit's built-in run (the compliance audit,
-        # and the security-patch audit, keyed on its Hermes job's name,
-        # security-patch-orchestrator, which its built-in row will carry)
-        # reaches the reads on the
-        # fleet-audit profile, and no write, exec or relay. Its canary,
-        # another schedule, and the audit on another profile get no
+        # the AI security audit, the fleet-wide cost analysis, the obtainability
+        # audit and the security-patch audit, each keyed on its Hermes job's
+        # name, which its built-in row carries or will carry, and the stockout
+        # audit, stockout-prevention, whose row a later release adds) reaches
+        # the reads on the fleet-audit profile, and no write, exec or relay. Its
+        # canary, another schedule, and the audit on another profile get no
         # version-control read verb.
-        for stream in ("compliance-audit", "security-patch-orchestrator"):
+        for stream in ("compliance-audit", "ai-security-audit", "fleet-wide-cost-analysis", "obtainability-audit",
+                       "security-patch-orchestrator", "stockout-prevention"):
             audit = dict(name=f"schedule/{stream}", origin="builtin", stream=stream)
             listed = tick(trigger=audit, profile="fleet-audit")
             for method, path in reads + [("GET", f"/v1/audit-reports/{stream}/no_forge%2Flocal/latest")]:
@@ -4241,7 +4675,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for method, path in reads:
             with self.subTest(table="shipped", refused="another fleet audit", path=path):
                 admitted, replies = admit(tick(profile="fleet-audit", trigger=dict(
-                    name="schedule/ai-security-audit", stream="ai-security-audit")), method, path)
+                    name="schedule/fleet-consistency-drift", stream="fleet-consistency-drift")), method, path)
                 self.assertFalse(admitted)
                 self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
         original = cp.REPORT_VCS_READ_SCHEDULES
@@ -4412,7 +4846,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_the_helper_route_switches_render_only_where_the_helpers_pin_ships(self) -> None:
         # #5622: the broker's sa-role-watch, upgrade-readiness watch and
-        # listing-none watch routes trust the helpers profile's script entries, which only the
+        # listing-none watch routes, and the weekday recap's read (#10605),
+        # trust the helpers profile's script entries, which only the
         # kube-agents-helpers-script-paths admission policy holds. The chart
         # sets each route switch on the broker exactly where it renders that
         # policy, so with admission policies off neither the policy nor a
@@ -4421,6 +4856,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES",
             "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES",
             "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES",
+            "CREDENTIAL_PROXY_EOD_REPORT_ROUTES",
         )
         for sets, ships in (((), True), (("admissionPolicy.enabled=false",), False)):
             with self.subTest(sets=sets):
@@ -4437,6 +4873,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'", pinned)
                     self.assertIn("'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py'", pinned)
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
+                    self.assertIn("'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py'", pinned)
 
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
@@ -4723,6 +5160,134 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertNotIn("proposals", json.dumps(body))
         self.assertNotIn("kage-bot", json.dumps(body))
         self.assertNotIn("acme/b", json.dumps(body), "a repository the broker can list was passed on")
+
+    def test_A3_the_eod_report_read_admits_that_scripts_report_credential_alone(self) -> None:
+        # #10605: a report credential also reaches the broker's one events
+        # read for the weekday recap, but only for a built-in run whose script
+        # claim is eod-event-watcher-daily-report, on the helpers profile, by
+        # GET on the route matched whole with `since` and no parameter but
+        # `since_id` and `limit`. Driven through _admit_task with a gate that
+        # admits a stand-in, and through the route itself, which relays
+        # nothing for any other caller and passes the listener only the three
+        # parameters. The route answers only while the broker's switch is on:
+        # the chart sets it where the helpers profile's admission pin ships.
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        switch = mock.patch.dict("os.environ", {cp.EOD_REPORT_ROUTES_ENV: cp.EOD_REPORT_ROUTES_ON})
+        switch.start()
+        self.addCleanup(switch.stop)
+        script = "eod-event-watcher-daily-report"
+
+        def tick(**over):
+            trigger = dict(name=f"schedule/{script}", origin="builtin", stream=script, script=script)
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="helpers", target=None,
+                trigger=None if changes is None else types.SimpleNamespace(**trigger), permits=frozenset(),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        read = cp.EOD_REPORT_EVENTS_ROUTE + "?since=2026-12-18+21%3A00%3A00"
+        paged = read + "&since_id=7&limit=500"
+        for path in (read, paged):
+            with self.subTest(admitted=path):
+                admitted, replies = admit(tick(), "GET", path)
+                self.assertTrue(admitted, replies)
+        for off in ("", "0", "true", " 1"):
+            with mock.patch.dict("os.environ", {cp.EOD_REPORT_ROUTES_ENV: off}):
+                with self.subTest(switch=off):
+                    admitted, replies = admit(tick(), "GET", read)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        refused_paths = [
+            ("POST", read),
+            ("PUT", read),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "/?since=2026-12-18+21%3A00%3A00"),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "?since_id=1"),
+            ("GET", read + "&reason=OutOfBandChange"),
+            ("GET", read + "&since_id=1&since_id=2"),
+            ("GET", cp.EOD_REPORT_EVENTS_ROUTE + "?since=yesterday"),
+            ("GET", "/v1/events?since=2026-12-18+21%3A00%3A00"),
+            ("GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            ("POST", "/v1/exec"),
+        ]
+        for method, path in refused_paths:
+            with self.subTest(refused_path=(method, path)):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        others = (
+            ("another script", tick(trigger=dict(script="sa-role-watch"))),
+            ("an empty script claim", tick(trigger=dict(script=""))),
+            ("another profile", tick(profile="helpers-cluster")),
+            ("not a built-in", tick(trigger=dict(origin="user"))),
+            ("no trigger", tick(trigger=None)),
+        )
+        for name, task in others:
+            with self.subTest(refused=name):
+                admitted, replies = admit(task, "GET", read)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+
+        # The route itself, behind the gate: a caller with no task, or a task
+        # with a target, is refused and nothing is relayed; the script's read
+        # goes to the listener's events route with the three parameters alone.
+        relayed: list = []
+
+        class Relay:
+            def read(self, target):
+                relayed.append(target)
+                return 200, json.dumps({"events": [], "truncated": False, "next_since_id": 0}).encode()
+
+        def serve(task, method: str, path: str) -> tuple[int, dict]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = dataclasses.replace(principal, task=task)
+            handler.command, handler.path = method, path
+            handler.findings_relay = Relay()
+            handler.broker_role = "stateful"
+            replies: list = []
+            handler._json = lambda status, body: replies.append((int(status), body))
+            handler._write_audit_report_answer = lambda status, payload: replies.append((int(status), json.loads(payload)))
+            handler._log_eod_report_read = lambda *a, **k: None
+            handler._handle_eod_report()
+            return replies[0]
+
+        for name, task in (("no task", None), ("a task with a target", tick(report_only=False, target=object())), *others):
+            with self.subTest(route_refused=name):
+                status, body = serve(task, "GET", read)
+                self.assertEqual((403, cp.RULE_EOD_REPORT_ROUTE), (status, body.get("rule")))
+        status, body = serve(tick(), "GET", read + "&cluster=prod")
+        self.assertEqual((403, cp.RULE_EOD_REPORT_ROUTE), (status, body.get("rule")))
+        self.assertEqual([], relayed)
+        status, body = serve(tick(), "GET", cp.EOD_REPORT_EVENTS_ROUTE + "?limit=500&since_id=7&since=2026-12-18+21%3A00%3A00")
+        self.assertEqual(200, status, body)
+        self.assertEqual(["/v1/events?since=2026-12-18+21%3A00%3A00&since_id=7&limit=500"], relayed)
+        # The answer passes a findings read's redaction: a ledger row's text in
+        # the form of a token does not come back, and the page keeps its form.
+        token_shape = "ghp_" + "Z" * 36
+        page = {"events": [{"id": 1, "message": f"a key {token_shape} in a ConfigMap"}], "truncated": False, "next_since_id": 1}
+        Relay.read = lambda self, target: (200, json.dumps(page).encode())
+        status, body = serve(tick(), "GET", read)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(token_shape, json.dumps(body))
+        self.assertEqual(json.loads(json.dumps(page).replace(token_shape, "[REDACTED]")), body)
 
     def test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger(self) -> None:
         # docs/designs/unattended-write-permit.md, row 10: the broker refuses
@@ -5414,6 +5979,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "gitea": ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS"),
             "bitbucket": (".bitbucket/CODEOWNERS",),
             "bitbucket-datacenter": (".bitbucket/CODEOWNERS",),
+            "azure-devops": ("CODEOWNERS", ".azuredevops/CODEOWNERS"),
         }
 
         def reader(files: dict, fails: tuple = ()):
@@ -5971,6 +6537,94 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
+
+    def test_A3_a_streams_seed_is_refused_once_one_of_its_scheduled_runs_completed(self) -> None:
+        # The one-time seed a stream starts from (#5619) stops being readable
+        # once one of the stream's scheduled runs completed: published a ring
+        # entry stamped by the broker for its task and saved a record named for
+        # the same task (#10820). The shell can rewrite the ring and `latest`,
+        # which is what current_run_record walks, so without this a stream
+        # with runs behind it could be sent back to its seed at any time.
+        # Driven end to end: report_status's own client, through a relay that
+        # passes the listener's answer on whole (as the broker's does), to the
+        # listener's own handler, on a store in a temp dir.
+        listener = _report_store_listener()
+        scripts = h.REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        import report_status as rs
+
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        audit, repo = "upgrade-retrospective", "acme/fleet"
+        key = rs.broker_store_key(repo)
+
+        class Relay:
+            """An opener whose every request is the listener's, its refusals relayed whole."""
+
+            def open(self, request, timeout=None):
+                path = urllib.parse.urlsplit(request.full_url).path
+                try:
+                    status, payload, writer = listener.handle(
+                        root, request.get_method(), listener._raw_segments(path.encode("ascii")), request.data or b""
+                    )
+                except listener.Refused as exc:
+                    raise urllib.error.HTTPError(
+                        request.full_url, exc.status, exc.reason, {}, io.BytesIO(json.dumps({"error": exc.reason}).encode())
+                    ) from None
+                body = payload if isinstance(payload, bytes) else json.dumps(payload).encode() if payload is not None else b""
+                headers = {rs.REPORT_WRITER_HEADER: writer} if writer else {}
+                return contextlib.nullcontext(types.SimpleNamespace(read=lambda: body, headers=headers))
+
+        def put(segments: list[str], body: dict, writer: str | None = None) -> None:
+            status, _, _ = listener.handle(root, "PUT", [audit, key, *segments], json.dumps(body).encode(), writer)
+            self.assertEqual(204, status)
+
+        def publish(stamp: str, task: str | None) -> None:
+            put(["runs", stamp], {"finished_at": stamp}, f"{rs.REPORT_WRITER_BUILTIN}:{audit}:{task}" if task else "shell")
+            put(["latest"], {"finished_at": stamp})
+
+        def current():
+            return rs.current_run_record(rs.BrokerReportStore("http://broker.invalid"), rs.STATE_RECORD_PREFIX, audit, repo)
+
+        seed = json.dumps({"run_id": rs.SEED_RUN}, sort_keys=True).encode()
+        with mock.patch.object(rs, "_broker_opener", Relay):
+            put(["runs", f"state-{rs.SEED_RUN}"], {"run_id": rs.SEED_RUN})
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            # A shell run, a run that saved and never published, a run that
+            # published and saved nothing: none completed, the seed stands.
+            publish("20261101T010000.000001Z", None)
+            put(["runs", "state-task-1"], {"run_id": "task-1"})
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            publish("20261101T010100.000001Z", "task-2")
+            self.assertEqual((rs.SEED_RUN, seed), current())
+            # A run that completed: its record is current.
+            put(["runs", "state-task-3"], {"run_id": "task-3"})
+            publish("20261101T010200.000001Z", "task-3")
+            self.assertEqual("task-3", current()[0])
+            # The shell can't rewrite a scheduled run's entry: only its own
+            # writer replaces it.
+            with self.assertRaises(listener.Refused) as refused:
+                put(["runs", "20261101T010200.000001Z"], {"finished_at": "rewritten"}, "shell")
+            self.assertEqual((409, listener.SCHEDULED_ENTRY_KEPT), (refused.exception.status, refused.exception.reason))
+            # So it pushes the ring past its bound and drops latest: a raise
+            # naming the stream, never the seed, never a first run.
+            for minute in range(3, 3 + listener.REPORT_HISTORY):
+                publish(f"20261101T01{minute:02d}00.000001Z", None)
+            listener.handle(root, "DELETE", [audit, key, "latest"], b"")
+            with self.assertRaises(rs.SeedSuperseded) as raised:
+                current()
+            self.assertIn(audit, str(raised.exception))
+            # A carry that can't be reached is no empty carry either.
+            with self.assertRaises(rs.SeedSuperseded):
+                rs.read_carry_record(rs.BrokerReportStore("http://broker.invalid"), audit, repo)
+            # And no seed lands after: the shell's write of one, through the
+            # same client the export uses, is refused with the same answer.
+            with self.assertRaises(rs.SeedSuperseded):
+                rs.BrokerReportStore("http://broker.invalid").write_run_record(
+                    rs.REPORT_RECORD_PREFIX, audit, repo, rs.SEED_RUN, json.dumps({"run_id": rs.SEED_RUN}).encode()
+                )
+            self.assertEqual([], list((Path(root) / "_report").rglob(f"{rs.SEED_RUN}.json")))
 
     def test_A3_a_builtin_scheduled_run_of_a_listed_pair_reads_the_whole_findings_queue(self) -> None:
         # The full read (docs/designs/platform-as-profile-state-homes.md, "How
@@ -7063,6 +7717,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                         (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
                         (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
                         (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                        # #10820: the shell seeds the retrospective's stream alone, named exactly.
+                        (shell, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}seed", cp.RULE_REPORT_SEED_STREAM),
+                        (shell, f"/v1/audit-reports/upgrade-retrospective-canary/{publish}/runs/{prefix}seed", cp.RULE_REPORT_SEED_STREAM),
                     ):
                         with self.subTest(path=path, role=principal.role):
                             received.clear()
@@ -8088,6 +8745,160 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
         self.assertIn("IsControlledBy(&dep, agent)", rendered, "the list names a gateway the agent doesn't control")
 
 
+class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
+    """The gateway's schedule writer (cron epic #4685, piece 4).
+
+    The broker relays a person's schedule tool call to the gateway with the
+    caller's credential, and the gateway decides: it verifies the credential
+    itself and acts as its own ServiceAccount. Each row holds one check it
+    makes, so a refactor that drops it fails here, not on a person's schedule.
+    """
+
+    def body(self, name: str) -> str:
+        return re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_gateway_schedule_writer"), name))
+
+    def test_A3_the_writer_refuses_all_but_a_persons_own_claims_only_credential(self) -> None:
+        """Claims-only (interactive and a requester), bound to the pod the ask's subject names."""
+        body = self.body("scheduleCallerRefusal")
+        for check in ("!c.ClaimsOnly(nil)", "!c.Interactive", "c.Requester == nil", "c.Pod != pod"):
+            self.assertIn(check, body, f"the writer no longer refuses on {check}")
+        handle = self.body("handleScheduleAsk")
+        caller = handle.index("scheduleCallerRefusal(")
+        task = handle.index("scheduleTaskRefusal(")
+        action = handle.index("scheduleAction(")
+        self.assertLess(caller, action, "the writer acts before checking the caller")
+        self.assertLess(task, action, "the writer acts before checking the caller's task is live")
+        self.assertIn("verifyScheduleCredential(", handle[:caller], "the writer checks claims it didn't verify")
+
+    def test_A3_the_writer_holds_the_task_live_and_the_credential_unrevoked(self) -> None:
+        """A copied credential is useful only while its own task runs; a revoked one not at all."""
+        body = self.body("scheduleTaskRefusal")
+        for check in (
+            "TerminalObserved", "Canceled", "r.Subject != c.Requester.Subject",
+            "rec.ActiveTask.Detached", "cred.ID != c.ID", "sessionTurnCredentialPod(rec, pod) != pod",
+        ):
+            self.assertIn(check, body, f"the writer no longer checks {check}")
+
+    def test_A3_a_task_credential_is_verified_and_held_to_its_live_task(self) -> None:
+        """A dispatcher's claims-only credential gets the same liveness checks as a session's, and only once it verifies."""
+        body = self.body("scheduleTaskRefusal")
+        gate = body.index("if session {")
+        before = body[:gate]
+        for check in ("TerminalObserved", "Canceled", "r.Subject != c.Requester.Subject"):
+            self.assertIn(check, before, f"{check} is checked for session credentials alone")
+        self.assertNotRegex(before, r"if\s+!session\s*\{", "a task credential skips the liveness checks")
+        verify = re.sub(r"\s+", " ", self.body("verifyScheduleCredential"))
+        self.assertIn("c, err := taskcred.Verify(token, g.cfg.TaskSigningPublicKeys, taskcred.AudienceCredentialProxy,", verify)
+        self.assertIn("if err == nil { return c, false, nil }", verify,
+                      "a verified task credential is read as a session's, or returned unverified")
+        self.assertEqual(1, verify.count("return c, false, nil"), "a task credential is returned from more than one place")
+
+    def test_A3_the_writer_answers_only_a_schedule_reply_subject(self) -> None:
+        """NATS doesn't check reply-to against grants: any other subject could aim the answer elsewhere."""
+        body = self.body("startScheduleAsks")
+        drop = body.index("lib.ValidScheduleReplySubject(m.Reply)")
+        self.assertLess(drop, body.index("handleScheduleAsk("), "the reply subject is checked after the ask is handled")
+        self.assertIn("|| !lib.ValidScheduleReplySubject(m.Reply)", re.sub(r"\s+", " ", body),
+                      "an invalid reply subject no longer drops the ask")
+
+    def confirm_body(self, name: str) -> str:
+        return re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_gateway_schedule_confirm"), name))
+
+    def test_A3_create_and_update_write_nothing_on_the_call(self) -> None:
+        """The call only proposes the exact schedule (I-453 A); nothing is written until the person confirms."""
+        ask = self.body("handleScheduleAsk")
+        self.assertIn("g.proposeScheduleWrite(ctx, call, ask.Action, ask.Arguments)", ask,
+                      "create or update no longer goes to the proposal path")
+        propose = self.confirm_body("proposeScheduleWrite")
+        for write in ("g.scheduleStore.Create(", "g.scheduleStore.Update(", "g.scheduleStore.Delete("):
+            self.assertNotIn(write, propose, f"the call writes ({write})")
+        self.assertIn("g.Propose(ctx, ProposalSchedule, call.requester, call.taskID, call.conversation, canonical)", propose)
+        self.assertLess(propose.index("if !g.scheduleConfirmReady()"), propose.index("g.scheduleStore."),
+                        "the store is read before the confirm path is known to be there")
+
+    def test_A3_the_confirmed_commit_stamps_the_records_requester_alone(self) -> None:
+        """The creator is the proposal record's requester, whom the press matched, never the call's arguments."""
+        commit = self.confirm_body("commitScheduleProposal")
+        self.assertIn("newUserSchedule(c, p.Requester, g.cfg.CreatorPolicyUID)", commit,
+                      "the commit stamps a creator other than the record's requester")
+        self.assertIn("parseScheduleCanonical(p.Canonical)", commit, "the commit reads its change from somewhere but the record")
+        self.assertNotIn("Arguments", commit, "the commit reads a tool call's arguments")
+        new = self.confirm_body("newUserSchedule")
+        self.assertIn("agentScheduleCreatedByBackendAnnotation:   requester.Backend", new)
+        self.assertIn("agentScheduleCreatedBySubjectAnnotation:   requester.Subject", new)
+        self.assertIn("agentScheduleCreatedUnderPolicyAnnotation: policyUID", new)
+        args = re.search(r"type scheduleWriteArguments struct \{(.*?)\n\}", h.text("a2a_gateway_schedule_confirm"), re.DOTALL)
+        self.assertIsNotNone(args)
+        self.assertNotRegex(args.group(1), r"(?i)creat(ed|or)|subject|backend|annotation",
+                            "the tool call can name a creator")
+
+    def test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version(self) -> None:
+        """Create never overwrites a name; update writes only over the version the proposal was read at, keeping the creator."""
+        commit = self.confirm_body("commitScheduleProposal")
+        create = commit[commit.index("case scheduleActionCreate:"):commit.index("default:")]
+        self.assertIn("g.scheduleStore.Create(ctx, u)", create)
+        self.assertNotIn("g.scheduleStore.Update(", create, "the confirmed create can overwrite an existing schedule")
+        update = commit[commit.index("default:"):]
+        self.assertIn("u.GetGeneration() != form.Metadata.Generation", update,
+                      "the confirmed update writes over a schedule whose spec changed since the proposal")
+        self.assertIn("!scheduleOwnedBy(u, p.Requester)", update)
+        self.assertIn("scheduleAdoptionRefusal(u, g.cfg.CreatorPolicyUID)", update,
+                      "the confirmed update can re-stamp a schedule under an earlier policy")
+        self.assertNotIn("SetAnnotations(", update, "the confirmed update changes the creator")
+
+    def test_A3_the_writer_acts_on_the_requesters_own_user_schedules_alone(self) -> None:
+        """Never a built-in, never another person's: one answer for each, so a name says nothing."""
+        owned = self.body("scheduleOwnedBy")
+        self.assertIn("scheduleIsBuiltin(u)", owned)
+        self.assertIn("a[agentScheduleCreatedByBackendAnnotation] == requester.Backend", owned)
+        self.assertIn("a[agentScheduleCreatedBySubjectAnnotation] == requester.Subject", owned)
+        builtin = self.body("scheduleIsBuiltin")
+        self.assertIn("||", builtin, "a schedule half-marked as built-in is treated as a user schedule")
+        action = self.body("scheduleAction")
+        self.assertIn("!scheduleOwnedBy(u, requester)", action)
+        self.assertIn("scheduleOwnedBy(&items[i], requester)", action, "list shows schedules that aren't the requester's")
+
+    def test_A3_the_creator_is_never_taken_from_the_call(self) -> None:
+        """The writer reads a name from the call, nothing else, and writes no creator annotation."""
+        args = re.search(r"type scheduleArguments struct \{(.*?)\}", h.text("a2a_gateway_schedule_writer"), re.DOTALL)
+        self.assertIsNotNone(args)
+        self.assertEqual(["Name"], re.findall(r"^\s*(\w+)\s", args.group(1), re.MULTILINE),
+                         "the writer reads more than the schedule's name from the call")
+        action = self.body("scheduleAction")
+        for key in ("agentScheduleCreatedByBackendAnnotation", "agentScheduleCreatedBySubjectAnnotation", "created-under-policy"):
+            self.assertNotIn(key, action, f"the writer writes {key}")
+
+    def test_A3_the_broker_relays_only_a_persons_own_turn(self) -> None:
+        """The broker forwards nothing the gateway would refuse; the gateway checks again anyway."""
+        source = h.text("credential_proxy")
+        start = source.index("    def _relay_schedule_call(")
+        body = source[start:source.index("\n    def ", start + 1)]
+        self.assertIn("claims.interactive is not True", body)
+        self.assertIn("claims.requester is None", body)
+        self.assertIn("principal.pod", body)
+        self.assertIn("schedule_tool.not_available(", body, "no answer from the relay no longer fails closed")
+
+    def test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer(self) -> None:
+        """Update and delete only where run claims are on and a broker can relay; create only with the creator policy's uid besides."""
+        body = h.go_function_body(h.text("a2a_gateway_role"), "buildA2AGatewayRole")
+        rules = re.findall(r'Resources:\s*\[\]string\{"agentschedules"\},\s*Verbs:\s*\[\]string\{([^}]*)\}', body)
+        verbs = sorted({v.strip().strip('"') for r in rules for v in r.split(",") if v.strip()})
+        self.assertEqual(["delete", "get", "list", "update", "watch"], verbs, "the gateway Role's AgentSchedule verbs")
+        write = body.index('Verbs:     []string{"update", "delete"}')
+        self.assertIn("scheduleWriterRendered(agent)", body[max(0, write - 400):write],
+                      "the gateway's schedule writes are granted without the schedule writer's condition")
+        create = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "withA2AGatewayScheduleCreate"))
+        self.assertIn('if creatorPolicyUID == "" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) { return role }', create,
+                      "create on AgentSchedules is granted without the creator policy's uid")
+        self.assertIn('Verbs: []string{"create"}', create)
+        uid = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "agentScheduleCreatorPolicyUID"))
+        self.assertIn("!creatorPolicyTakesRunners(&policy)", uid,
+                      "the uid, and with it create, is handed out under a policy that lets no gateway stamp a creator")
+        cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
+        self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
+                      "the schedule writer's condition no longer needs both run claims and a broker that relays")
+
+
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
     """A3: a kubectl read the broker runs of a Config Connector kind that
     carries VM metadata returns no metadata value, for every caller.
@@ -8332,13 +9143,15 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
 
 
 class A3TheScheduleToolFailsClosed(unittest.TestCase):
-    """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
+    """The schedule tool's route on the broker (scheduling-on-profiles.md §6) fails closed.
 
-    `POST /v1/mcp/schedule` answers every verb with SCHEDULE_NOT_AVAILABLE and
-    calls nothing behind it; the verified requester and interactive claims ride
-    that route alone; and the worker clients send a claims-only credential
-    there and on the audit-report routes, nowhere else. The gateway as the
-    schedule writer (#4685) replaces SCHEDULE_NOT_AVAILABLE verb by verb.
+    `POST /v1/mcp/schedule` reads no AgentSchedule itself and calls no
+    Kubernetes API or executor: a call it can't relay to the gateway is
+    SCHEDULE_NOT_AVAILABLE. The verified requester and interactive claims ride
+    that route alone, and the worker clients send a claims-only credential
+    there and on the audit-report routes, nowhere else. The gateway's side,
+    which serves the person's own schedules, is
+    A3TheScheduleWriterChecksTheCallerItself.
     """
 
     REQUESTER = types.SimpleNamespace(backend="slack", subject="hmac:0123456789abcdef0123456789abcdef")
@@ -8385,7 +9198,7 @@ class A3TheScheduleToolFailsClosed(unittest.TestCase):
                 for tool in st.TOOL_NAMES:
                     with self.subTest(verb=verb, tool=tool):
                         message = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
-                                   "params": {"name": tool, "arguments": {"verb": verb, "name": "x"}}}
+                                   "params": {"name": tool, "arguments": {"action": verb, "name": "x"}}}
                         handler, replies = self._handler(True, message)
                         handler._handle_schedule_tool()
                         self.assertEqual([(cp.HTTPStatus.OK, st.not_available(7))], replies)
@@ -8421,6 +9234,12 @@ class A3TheScheduleToolFailsClosed(unittest.TestCase):
                     raise Refused("does not verify")
                 return claims
 
+            # STUB: binding is stubbed out here (bind always passes), so this
+            # row says nothing about binding. That the claims are returned only
+            # after the credential is bound to the caller's pod, UID, profile
+            # and tier is covered by agents/platform/scripts/test_schedule_tool.py
+            # (ProfileBindingRefusalTest, SessionBindingRefusalTest). Moving the
+            # claims ahead of bind(), or skipping bind_session(), fails them.
             gate = cp.ProfileTaskGate.__new__(cp.ProfileTaskGate)
             gate._verifier = types.SimpleNamespace(verify=verify, bind=lambda *a, **k: None, TaskCredentialError=Refused)
             gate.trusted, gate.identities, gate.clock = (), {}, lambda: 0.0
@@ -10585,7 +11404,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # Slice 2's project store (Go, read as source). Hindsight has no
         # per-caller auth, so the bank split guards against mistakes; the
         # boundary is the broker's gate and the subject grants. What this row
-        # pins is that no code path crosses the split.
+        # pins is that no code path crosses the split but one: the project
+        # query's function that answers decision records from the shared bank.
         curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
         hindsight = (h.REPO_ROOT / "a2a/memory/hindsight.go").read_text()
         query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
@@ -10666,9 +11486,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.ListDocumentsTagged(ctx, ProjectBankID, []string{ProjectTagPrefix + repo})", sync)
         self.assertIn("hs.DeleteDocumentInBank(ctx, ProjectBankID, doc.ID)", sync)
         self.assertNotIn("ProjectBankID", body(curator, "func SyncRecordListToHindsight("))
-        # The project query: strict decode, the project bank alone, active
-        # records of a listed repository only, and the project-only fields
-        # never carried by a shared recall.
+        # The project query: strict decode, the project bank alone for project
+        # records, active records of a listed repository only, and the
+        # project-only fields never carried by a shared recall.
         decode = body(query, "func decodeProjectQuery(")
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
@@ -10678,7 +11498,15 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
         self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
-        self.assertNotIn("DefaultBankID", query)
+        # Decision records (records: decisions) are the one answer from the
+        # shared bank: the file names that bank in the body of the decision
+        # branch's one function and nowhere else, and that body names a tag
+        # list in one place, which sets it to the shared tag, fixed, with no
+        # value of the request.
+        decisions = body(query, "func (c *Curator) answerDecisionRecords(")
+        self.assertEqual(query.count("DefaultBankID"), decisions.count("DefaultBankID"))
+        self.assertEqual(re.findall(r"\bTags\b([^\n]*)", decisions),
+                         [": []string{SharedTag}, TagsMatch: tagsMatchAllStrict,"])
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 
@@ -11093,7 +11921,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # A github.com entry counts only on a github.com install, and another
         # forge's type on a spelling of github.com never counts.
         self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
-        self.assertIn('if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
+        self.assertIn('if !ok || host == "" || githubHostSpellings[host] {', key)
+        self.assertIn('if len(strings.Split(path, "/")) < githubRepoPathSegment {', key)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
         self.assertIn("func TestConfiguredManagedRepos(", tests)
@@ -13178,6 +14007,103 @@ def _temporary_state_dir():
 
 
 
+class A3AClusterTaskReadsAtItsOwnLocation(unittest.TestCase):
+    """A3: a cluster task's gcloud reads name its own location, or one level out where the read needs it.
+
+    Under a cluster target the broker holds each location a gcloud call names
+    to the target's: a location flag, a region positional, a zone or region
+    segment of a resource path, and capacity advice's zone policy. A flag that
+    names several locations at once is refused. Two read families may name
+    one level out by containment: capacity advice the region of a zonal
+    cluster, and recommender results a zone of a regional cluster's region.
+    Containment needs the public region and zone forms; any other form is
+    held to exact equality.
+    """
+
+    ZONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1-a", cluster="cluster-z")
+    REGIONAL = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-r")
+
+    def refused(self, argv: list[str], target: object) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, None, target)
+        return str(caught.exception)
+
+    def admitted(self, argv: list[str], target: object) -> None:
+        h.task_confinement.confine(argv, None, target)
+
+    def test_A3_a_cluster_task_names_one_location_at_a_time(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            for argv in (
+                ["gcloud", "compute", "machine-types", "list", "--zones=us-central1-a"],
+                ["gcloud", "compute", "instances", "list", "--zones=us-east1-b"],
+                ["gcloud", "compute", "addresses", "list", "--regions=us-central1"],
+            ):
+                with self.subTest(target=target.location, argv=argv):
+                    self.refused(argv, target)
+
+    def test_A3_a_cluster_tasks_region_positional_is_its_own_region(self) -> None:
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused(["gcloud", "compute", "regions", "describe", "us-east1"], target)
+                self.admitted(["gcloud", "compute", "regions", "describe", "us-central1"], target)
+
+    def test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is(self) -> None:
+        other = "projects/proj-a/zones/us-east1-b/instances/vm-1"
+        own = "projects/proj-a/zones/us-central1-a/instances/vm-1"
+        self.refused(["gcloud", "compute", "instances", "describe", other], self.ZONAL)
+        self.refused(["gcloud", "compute", "instances", "describe", f"https://www.googleapis.com/compute/v1/{other}"], self.ZONAL)
+        self.admitted(["gcloud", "compute", "instances", "describe", own], self.ZONAL)
+
+    def test_A3_capacity_advice_zone_policy_names_only_zones_of_the_tasks_region(self) -> None:
+        base = ["gcloud", "beta", "compute", "advice", "capacity", "--region=us-central1",
+                "--machine-type=n2-standard-4", "--size=1"]
+        for target in (self.ZONAL, self.REGIONAL):
+            with self.subTest(target=target.location):
+                self.refused([*base, "--location-policy=us-east1-b=ALLOW"], target)
+                self.refused([*base, "--location-policy=us-central1-a=ALLOW,us-east1-b=DENY"], target)
+                self.admitted([*base, "--location-policy=us-central1-a=ALLOW,us-central1-b=DENY"], target)
+
+    def test_A3_capacity_advice_may_name_a_zonal_clusters_region_and_nothing_wider(self) -> None:
+        history = ["gcloud", "beta", "compute", "advice", "capacity-history",
+                   "--machine-type=n2-standard-4", "--provisioning-model=SPOT"]
+        self.admitted([*history, "--region=us-central1"], self.ZONAL)
+        self.admitted([*history, "--region=us-central1"], self.REGIONAL)
+        for argv, target in (
+            ([*history, "--region=us-east1"], self.ZONAL),
+            ([*history, "--region=us-central1-b"], self.REGIONAL),
+            ([*history, "--region=US"], self.ZONAL),
+            ([*history, "--region=us-central1-"], self.ZONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_recommender_results_may_name_a_zone_of_a_regional_clusters_region_and_nothing_wider(self) -> None:
+        rec = ["gcloud", "recommender", "recommendations", "list",
+               "--recommender=google.compute.instance.IdleResourceRecommender"]
+        self.admitted([*rec, "--location=us-central1-b"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1"], self.REGIONAL)
+        self.admitted([*rec, "--location=us-central1-a"], self.ZONAL)
+        for argv, target in (
+            ([*rec, "--location=us-east1-b"], self.REGIONAL),
+            ([*rec, "--location=us-central1"], self.ZONAL),
+            ([*rec, "--location=us-central1-b"], self.ZONAL),
+            ([*rec, "--location=global"], self.REGIONAL),
+        ):
+            with self.subTest(argv=argv[-1], target=target.location):
+                self.refused(argv, target)
+
+    def test_A3_every_other_read_holds_its_location_to_the_targets_exactly(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--zone=us-central1-b"],
+            ["gcloud", "compute", "disks", "list", "--zone=us-central1-a"],
+            ["gcloud", "container", "operations", "list", "--location=us-central1-c"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv, self.REGIONAL)
+        self.refused(["gcloud", "compute", "instances", "list", "--zone=us-central1-b"], self.ZONAL)
+        self.refused(["gcloud", "compute", "addresses", "list", "--region=us-central1"], self.ZONAL)
+
+
 class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
     """A3: a profile task whose target is a project reads that project and no cluster.
 
@@ -13530,8 +14456,15 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
     def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
         body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
         verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
-        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit, before)")
         self.assertLess(verify, reports, "the report reads must come after the token check")
+        # A page cursor (#10223) is read only after the token check too, and a
+        # bad one is malformed, never the first page.
+        # Whitespace-agnostic: the check sits inside a per-op switch (each op reads its own
+        # cursor kind), and its nesting isn't what this holds.
+        found = re.search(r"if before, err = lib\.ParseConsoleReportCursor\(ask\.Before\); err != nil \{\s*return lib\.ConsoleReadAnswer\{Code: lib\.ConsoleReadMalformed", body)
+        self.assertIsNotNone(found, "a bad report cursor must be refused as malformed")
+        self.assertLess(verify, found.start(), "the cursor must be read after the token check")
         self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
 
     def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
@@ -13549,6 +14482,189 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
         self.assertNotIn("Creator", body)
         self.assertNotIn("Tier", body)
+
+
+class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase):
+    """The triage AgentProfile, where the event watcher's and the drift
+    detector's own triage runs go. The chart renders it only with
+    platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
+    on the watchers' bus principal. It runs the cluster persona, at the
+    unattended tier alone, whose built-in rules read and never write; and the
+    gateway's trigger ingress takes a run on it only from the watchers' two
+    triggers, the kinds the operator admits for them."""
+
+    SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
+    SWITCH_OFF = "platformAgent.harness.tuning.triage.watcherSubmit=false"
+    CLUSTER_ON = "profiles.cluster.enabled=true"
+    TIER_API = "kubeagents.x-k8s.io/v1alpha1/Tier"
+    TIER_IDENTITY_ON = "platformAgent.security.tierIdentity=Enabled"
+    READ_VERBS = {"get", "list", "watch"}
+
+    @staticmethod
+    def _profiles(documents: tuple[dict, ...]) -> dict[str, dict]:
+        return {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "AgentProfile")}
+
+    def test_A3_the_triage_profile_renders_only_with_the_watchers_switch(self) -> None:
+        for sets in ((), (self.SWITCH_OFF,), (self.CLUSTER_ON,), (self.CLUSTER_ON, self.SWITCH_OFF)):
+            with self.subTest(sets=sets):
+                off = h.helm_rendered(*sets)
+                self.assertNotIn("triage", self._profiles(off), "the triage profile renders with the switch off")
+                (agent,) = h.objects_of_kind(off, "PlatformAgent")
+                tuning = ((agent.get("spec") or {}).get("harness") or {}).get("tuning") or {}
+                # An explicit false writes nothing, so the render needs no newer CRD and matches unset.
+                self.assertNotIn("triage", tuning, "the switch off writes the triage field to the PlatformAgent")
+        documents = h.helm_rendered(self.SWITCH_ON)
+        self.assertIn("triage", self._profiles(documents), "the switch on renders no triage profile")
+        (agent,) = h.objects_of_kind(documents, "PlatformAgent")
+        triage = (((agent.get("spec") or {}).get("harness") or {}).get("tuning") or {}).get("triage")
+        self.assertEqual(triage, {"watcherSubmit": True}, "the profile renders without the switch it goes with on the PlatformAgent")
+
+    def test_A3_the_triage_profile_runs_the_cluster_persona_with_its_parameters(self) -> None:
+        mirror = "profiles.cluster.persona.image.repository=registry.example/mirror/persona-cluster"
+        for sets in ((self.SWITCH_ON, self.CLUSTER_ON), (self.SWITCH_ON, self.CLUSTER_ON, mirror)):
+            with self.subTest(sets=sets):
+                profiles = self._profiles(h.helm_rendered(*sets))
+                triage, cluster = profiles["triage"]["spec"], profiles["cluster"]["spec"]
+                self.assertEqual(triage["persona"], cluster["persona"], "the triage profile runs a persona other than the cluster profile's")
+                for key in ("image", "model", "maxTurns"):
+                    self.assertEqual(triage["harness"][key], cluster["harness"][key], f"the triage profile's harness {key} is not the cluster profile's")
+        persona = yaml.safe_load(h.text("cluster_persona"))
+        want = [{"name": p["name"], "required": bool(p.get("required", False))} for p in persona["parameters"]]
+        triage = self._profiles(h.helm_rendered(self.SWITCH_ON))["triage"]["spec"]
+        self.assertEqual(triage.get("parameters"), want, "the triage profile's parameters are not the cluster persona's")
+
+    def test_A3_the_triage_profile_takes_only_the_unattended_tier_whose_rules_read(self) -> None:
+        # A cluster profile set to more tiers changes nothing here: the
+        # triage profile's tier is no value.
+        widened = ("profiles.cluster.allowedTiers={read,unattended}",)
+        for sets in ((self.SWITCH_ON,), (self.SWITCH_ON, self.CLUSTER_ON) + widened):
+            with self.subTest(sets=sets):
+                spec = self._profiles(h.helm_rendered(*sets))["triage"]["spec"]
+                self.assertEqual(spec.get("allowedTiers"), ["unattended"], "the triage profile lists a tier other than unattended")
+                for field in ("yieldToPinned", "delegates", "clusterRef", "scripts", "scriptsOnly", "repositoryReads", "targetShape"):
+                    self.assertFalse(spec.get(field), f"the triage profile sets {field}")
+        documents = h.helm_rendered(self.SWITCH_ON, self.TIER_IDENTITY_ON, api_versions=(self.TIER_API,))
+        tiers = {d["metadata"]["name"]: d["spec"] for d in h.objects_of_kind(documents, "Tier")}
+        self.assertIn("unattended", tiers, "the chart rendered no unattended Tier")
+        unattended = tiers["unattended"]
+        self.assertEqual(unattended.get("mode"), "unattended")
+        self.assertEqual(unattended.get("writeMode"), "propose")
+        rules = ((unattended.get("permissions") or {}).get("kubernetes") or {}).get("rules") or []
+        self.assertTrue(rules, "the unattended Tier carries no rules with the tier identity on, so this reads nothing")
+        for rule in rules:
+            verbs = set(rule.get("verbs") or [])
+            self.assertTrue(verbs and verbs <= self.READ_VERBS, f"the unattended Tier grants {sorted(verbs - self.READ_VERBS)} on {rule.get('resources')}")
+            self.assertNotIn("*", rule.get("resources") or [], f"the unattended Tier grants every resource of {rule.get('apiGroups')}")
+
+    def test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers(self) -> None:
+        gateway = h.text("a2a_trigger_grant")
+        name = re.search(r'^\ttriageProfileName\s+=\s+"([^"]+)"$', gateway, re.M)
+        self.assertIsNotNone(name, "the gateway names no triage profile")
+        self.assertEqual(name.group(1), "triage")
+        self.assertIn(name.group(1), self._profiles(h.helm_rendered(self.SWITCH_ON)), "the gateway's triage profile is not the one the chart renders")
+        listed = re.search(r"^var triageProfileTriggers = \[\]string\{([^}]*)\}$", gateway, re.M)
+        self.assertIsNotNone(listed, "the gateway lists no triage triggers")
+        operator = h.text("operator_triage_watchers")
+        const = {k: v for k, v in re.findall(r'^\t(triage\w+(?:Source|Kind))\s+= "([^"]+)"$', operator, re.M)}
+        admitted = {
+            const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
+            const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
+        }
+        self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
+                         "the triage profile's triggers are not the event kinds the operator admits for the watchers")
+        body = h.go_function_body(gateway, "handleTriggerSubmit")
+        gate = "if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {"
+        self.assertIn(gate, body, "the trigger ingress no longer holds the triage profile to its triggers")
+        refused = body[body.index(gate):].split("\n", 2)[1]
+        self.assertIn("return g.triggerRefused(", refused, "the triage gate does not refuse")
+
+
+class A3AConsoleRunIsReadOnlyUnderItsReportsRule(unittest.TestCase):
+    """The console's run op (#10222), read as source.
+
+    It sits behind the read route's token check, reads the run's report
+    record and applies the rule the report page applies to it before it reads
+    anything from TASKS, takes the addressee from that record (the ask has no
+    field to name one), passes every step's text through the answer scrub's
+    shape rules, and never names a creator or a tier.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _RUN = "a2a/gateway/console_run.go"
+    _STEPS = "a2a/gateway/console_steps.go"
+    _LIB = "a2a/lib/console_read.go"
+
+    def test_A3_the_run_read_takes_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        run = body.index("return consoleRun(ctx, r, r, person, ask)")
+        self.assertLess(verify, run, "the run read must come after the token check")
+        self.assertEqual(body.count("consoleRun("), 1, "one run read, after the token check")
+
+    def test_A3_a_run_is_read_only_when_its_report_may_be(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._RUN).read_text(), "consoleRun")
+        self.assertIn("bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible", body)
+        self.assertIn("bucket, visible = lib.EventReportsBucket, eventReportVisible", body)
+        check = body.index("!visible(rec, person, src.ExplicitTier(person))")
+        read = body.index("runs.RunEvents(")
+        self.assertLess(check, read, "the report's rule must be applied before TASKS is read")
+
+    def test_A3_the_run_is_read_where_its_record_says_never_where_the_ask_says(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._RUN).read_text(), "consoleRun")
+        self.assertIn("runs.RunEvents(ctx, rec.Profile, rec.TaskID)", body)
+        self.assertEqual(body.count("RunEvents("), 1)
+        lib = (h.REPO_ROOT / self._LIB).read_text()
+        ask = lib[lib.index("type ConsoleReadAsk struct {"):]
+        ask = ask[: ask.index("\n}\n")]
+        for field in ("Addressee", "Subject", "Profile"):
+            self.assertNotIn(field, ask, f"the ask must not carry a {field}")
+
+    def test_A3_every_step_passes_the_shape_scrub(self) -> None:
+        src = (h.REPO_ROOT / self._STEPS).read_text()
+        self.assertIn("text = answerscrub.ScrubInline(text)", h.go_function_body(src, "consoleStepText"))
+        step = h.go_function_body(src, "consoleStepOf")
+        self.assertEqual(step.count("consoleStepText("), 3, "the prose, the tool, and the title")
+
+    def test_A3_a_runs_thinking_is_never_a_step(self) -> None:
+        # #10231: the model's thinking is not shown or kept. The step builder
+        # every reader and writer of steps shares has no case for it, so it
+        # never reaches the run op's answer while TASKS holds the run, as it
+        # never reaches the stored record after.
+        step = h.go_function_body((h.REPO_ROOT / self._STEPS).read_text(), "consoleStepOf")
+        self.assertNotIn("ArtifactThinking", step)
+        self.assertNotIn("ConsoleStepThinking", step)
+        self.assertIn("case lib.ArtifactProgress:", step)
+
+    def test_A3_a_run_answer_never_names_a_creator_or_a_tier(self) -> None:
+        lib = (h.REPO_ROOT / self._LIB).read_text()
+        for name in ("type ConsoleRun struct {", "type ConsoleStep struct {"):
+            body = lib[lib.index(name):]
+            body = body[: body.index("\n}\n")]
+            self.assertNotIn("Creator", body)
+            self.assertNotIn("Tier", body)
+
+
+class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
+    """The run steps record (#10231), read as source.
+
+    The gateway keeps a run's steps and its result past TASKS. The steps are
+    built by the run op's own builder (consoleRunSteps, whose scrub the
+    console run tests pin), and the result passes the same shape scrub
+    before it is cut and kept: the one scrub the writer owns.
+    """
+
+    _WRITER = "a2a/gateway/run_steps.go"
+
+    def test_A3_a_kept_runs_result_passes_the_shape_scrub(self) -> None:
+        src = (h.REPO_ROOT / self._WRITER).read_text()
+        scrub = h.go_function_body(src, "scrubRunResult")
+        self.assertIn("return runResult{text: answerscrub.ScrubInline(result)}\n", scrub)
+        self.assertIn("answerscrub.ScrubInline(result[:read])", scrub)
+        self.assertNotIn("text: result}", scrub)
+        build = h.go_function_body(src, "buildRunSteps")
+        self.assertIn("full = scrubRunResult(result)", build)
+        self.assertIn("rec.Result = cutRunResult(full, ", build)
+        self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
 
 
 if __name__ == "__main__":  # pragma: no cover

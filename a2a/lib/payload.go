@@ -653,8 +653,10 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
-// RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX). A gateway advertises at most
+// RoundsMax is how many delegate requests this turn's task may make: for a
+// script run's parent, the rounds recorded for its scope sweep (held to
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX), else the gateway's
+// A2A_DELEGATION_ROUNDS_MAX. A gateway advertises at most
 // DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
 // Absent means one, which is all a gateway built before rounds takes
 // (Rounds).
@@ -674,11 +676,13 @@ type DelegateTargets struct {
 	WidthMax       int              `json:"widthMax,omitempty"`
 	RoundsMax      int              `json:"roundsMax,omitempty"`
 	ScriptChildren bool             `json:"scriptChildren,omitempty"`
+	LeftOut        *DelegateLeftOut `json:"leftOut,omitempty"`
 }
 
 // DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
-// holds A2A_DELEGATION_ROUNDS_MAX to at most this bound, so it is the most a
-// gateway's delegateTargets part advertises. Every round reader takes up to
+// holds A2A_DELEGATION_ROUNDS_MAX and A2A_SCRIPT_DELEGATION_ROUNDS_MAX (which
+// bounds a script run's recorded rounds) to at most this bound, so it is the
+// most a gateway's delegateTargets part advertises. Every round reader takes up to
 // DelegateRoundsReadCeiling, so a release can raise this once the readers of
 // the one before take more, and a rollback to that one still reads what the
 // higher bound wrote.
@@ -764,6 +768,11 @@ func validateDelegateTargets(t DelegateTargets) error {
 	}
 	if t.WidthMax < 0 || t.WidthMax > DelegateBatchReadMax {
 		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchReadMax)
+	}
+	if t.LeftOut != nil {
+		if err := validateDelegateLeftOut(*t.LeftOut); err != nil {
+			return err
+		}
 	}
 	if !validRound(t.RoundsMax) {
 		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsReadCeiling)
@@ -955,8 +964,9 @@ func SessionTurnCredentialOf(parts []Part) (SessionTurnCredential, bool, error) 
 // the install's in-scope clusters, each one a `cluster` child delegation
 // would be accepted for, in (project, location, cluster) order. Count is
 // how many clusters are in scope in all, so Truncated is Count past the
-// page. Cursor is reserved for a later paging contract and is always empty
-// for now; a reader ignores it.
+// page. Cursor is reserved and always empty; a reader ignores it. A script
+// run that sweeps more than a page gets the clusters in a separate part,
+// ScopeClustersSweep.
 //
 // Three fields say what the page can't. Unknown is set when the gateway has
 // no full cluster list to count (the resolved scope carries none, or dropped
@@ -1443,7 +1453,9 @@ type PushedReport struct {
 	// IncidentSource is the incident source of the run that posted the
 	// report: IncidentSourceAlert for the post of an alert route's run, and
 	// for a report that the inject door planted with the mark of such a
-	// post. Empty for each other report, from a gateway from before the field,
+	// post; IncidentSourceTriage for a triage trigger's thread delivery that
+	// passed the gateway's gate (a completed run whose report offers
+	// options). Empty for each other report, from a gateway from before the field,
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a

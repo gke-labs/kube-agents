@@ -57,7 +57,7 @@ through several versions keeps the same record. Removing the annotation clears t
 minor line at a time, since upstream supports upgrading a cluster that way and an install can
 take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
 renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
-copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.11. From the version in the
 record (or the StatefulSet's, with no record), the operator renders each listed hop above it
 and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
 is a rolling restart, recorded before it starts as the guard records any newer version. The
@@ -710,7 +710,8 @@ Fourteen KV buckets ride the same JetStream deployment:
   matches its report bucket's, 90 days (`--ttl=2160h`) and 14 days (`--ttl=336h`), and a
   change to one needs the same change to the other; a 256KiB value cap, and a 1GiB and a
   256MiB bucket cap. Provision and seed hold CREATE and INFO on them for the info-then-add
-  guard. Provisioned ahead of their writer (#10231): nothing writes them yet.
+  guard. The gateway writes a run's record at the run's end (#10231); the reader comes in a
+  follow-up.
 - `user-memory` - per-user and shared conversational memory notes for the gateway's file-mode
   memory store (`a2a/usermemory`), keyed `u.<sanitized_user_id>` for private personal notes and
   `shared` for shared organizational notes. The gateway is its only reader and writer by grant,

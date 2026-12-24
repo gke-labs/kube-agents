@@ -536,6 +536,12 @@ type Gateway struct {
 	// the bucket's name: a slow store, a read held until the store's time
 	// ends, or a look at the time a store has.
 	scheduledKVHook func(ctx context.Context, bucket string)
+	// runSteps counts the run steps writes in flight (recordRunSteps),
+	// which a stop waits for; each ends within runStepsBudget.
+	// runStepsEvents, when a test sets it, reads a run's events in place
+	// of TASKS (lib.Client.TasksGetEvents).
+	runSteps       runStepsWrites
+	runStepsEvents func(ctx context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error)
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -581,6 +587,20 @@ type Gateway struct {
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
 	schedules scheduleSource
+	// scheduleStore is the AgentSchedules the schedule tool's writer acts on
+	// (schedule_writer.go); nil until SetScheduleSource, and then the tool
+	// answers not available.
+	scheduleStore scheduleStore
+	// scheduleCommitLocks serialize one requester's confirmed creates, so
+	// the per-person cap is counted and the schedule written as one step
+	// (schedule_confirm.go). The elected gateway alone commits.
+	scheduleCommitLocks sync.Map // requester key -> *sync.Mutex
+	// scheduleKindGeneration counts schedule-kind registrations, under
+	// proposals.mu, so a lease's end unregisters only its own.
+	scheduleKindGeneration uint64
+	// schedulePub is the session-signing seed's public half, derived once
+	// per version of the seed file (sessionPubCache).
+	schedulePub sessionPubCache
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -848,6 +868,10 @@ type Gateway struct {
 	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
 	// zero there is no early pass, only the interval's. Tests set it.
 	reportPruneFirst time.Duration
+	// sessionTools are the gateway-executed session tool providers projected
+	// into session turns and authorized on tools.session.ask.<pod>
+	// (session_tools.go). Registered before RunWith.
+	sessionTools []sessionToolProvider
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1062,6 +1086,12 @@ func New(o Options) (*Gateway, error) {
 		o.Config.DelegationWidthMax = lib.DelegateBatchMax
 	}
 	o.Config.DelegationRoundsMax = clampDelegationRounds(o.Config.DelegationRoundsMax, log)
+	// A script run's rounds are held to the wire's ceiling; unset is the
+	// ceiling (FromEnv's default).
+	if o.Config.ScriptDelegationRoundsMax < 1 {
+		o.Config.ScriptDelegationRoundsMax = defaultScriptDelegationRoundsMax
+	}
+	o.Config.ScriptDelegationRoundsMax = min(o.Config.ScriptDelegationRoundsMax, lib.DelegateRoundsCeiling)
 	if o.Config.TaskDeadline <= 0 {
 		o.Config.TaskDeadline = defaultTaskDeadline
 	}
@@ -1467,6 +1497,11 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		if sub != nil {
 			sub.Stop()
 		}
+		// The run steps writes the rendered terminals started, each on its
+		// own budget: waited for as long as the batches were, except on a
+		// lost lease (stopRunSteps), and after the give-back above, which
+		// they must not hold up.
+		g.stopRunSteps(context.Cause(ctx), drain)
 		closeAdapter(g.adapter)
 	}()
 
@@ -1475,6 +1510,10 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	g.startScheduleAsks(ctx)
+	// Session pods' asks for gateway-executed session tools (session_tools.go);
+	// inert when no provider is registered.
+	g.startSessionToolAsks(ctx)
 	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
 	if g.cfg.ConsoleRead {
 		g.startConsoleReads(ctx)
@@ -2558,7 +2597,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("session record write failed", "conversation", rec.Key, "err", err)
 	}
 }
@@ -2657,7 +2696,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 	// Tasks a stop canceled whose terminal never came are ended first,
 	// whatever holds the conversation now (healStoppedTasks).
 	if g.healStoppedTasks(ctx, rec) {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
 		}
 	}
@@ -2731,7 +2770,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		g.log.Info("healing an active task whose delegate request the relay never delivered",
 			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "state", task.State, "grace", g.relayLagGrace())
 		g.relayUnrelayedDelegation(ctx, rec, active.TaskID, addressee, task, terminalSubject)
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 		return
@@ -2939,7 +2978,7 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// returns early — a cap refusal, on exactly the Delegate that
 		// follows a wedge — would otherwise announce a release it never
 		// wrote and announce it again on the next turn.
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		}
 	}
@@ -5020,6 +5059,17 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Route != nil {
 		extra = append(extra, g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
 	}
+	// A script child delegated below a schedule's run carries the run's root
+	// row's install settings (#10787): taken from the row the record names,
+	// never from the parent, whose delegate request can carry no part.
+	if ts.Route != nil && ts.Route.ChildScript != "" && ts.scheduledChild() {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, correlationID)...)
+	}
+	if part, ok, err := g.sessionToolsPartForTurn(rec, ts, taskID, addressee, correlationID, ownSession, capRef, credentialed, sessionCredential, credentialDue); err != nil {
+		g.log.Warn("session tools not attached; the turn runs without them", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+	} else if ok {
+		extra = append(extra, part)
+	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
 		g.log.Error("message payload build failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
@@ -5472,7 +5522,7 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	if rec.AddressedToOwnSession() {
 		rec.addSessionAuthor(author)
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("steer author record write failed; steer not sent", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", rec.Key, "err", err)
 		g.post(rec.Key, noticeSteerNotSent)
 		return

@@ -8,7 +8,7 @@ It's published as the `persona-fleet-audit` image (`a2a/Dockerfile.persona-fleet
 
 ## The skill
 
-`skills/fleet-audit/` is the persona's own [`SKILL.md`](skills/fleet-audit/SKILL.md) and [`references/findings-document.md`](skills/fleet-audit/references/findings-document.md), a copy of the platform skill's with its one path and three links to references the persona doesn't carry rewritten. `a2a/lib/persona/coreagent/fleet_audit_persona_test.go` holds the copy to its source with only those edits.
+`skills/fleet-audit/` is the persona's own [`SKILL.md`](skills/fleet-audit/SKILL.md) and [`references/findings-document.md`](skills/fleet-audit/references/findings-document.md), a copy of the platform skill's with its one path and three links to references the persona doesn't carry rewritten. It also carries [`references/onboarding-audit.md`](skills/fleet-audit/references/onboarding-audit.md), a verbatim copy of the onboarding audit's SOP (`agents/platform/governance/onboarding_audit_sop.md`), which the onboarding canary's prompt points at for the ranking. `a2a/lib/persona/coreagent/fleet_audit_persona_test.go` holds both copies to their sources, the first with only those edits.
 
 The report scripts aren't in the persona: `audit_report.py` alone is over the persona loader's 1 MiB file limit. The worker image copies them from their sources at build time into `/opt/kube-agents/scripts/fleet-audit` (`a2a/Dockerfile.worker`), flat, with the modules they import beside them, and the build fails if one no longer imports from there. The image also carries the collectors a split run uses, each with a child mode that reads one cluster and a parent mode that reads none:
 

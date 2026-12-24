@@ -438,20 +438,22 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a `builtin` trigger started (and a claims-only or
+  no `proxyToken`, except a task a `builtin` trigger started at an unattended-mode tier (and a claims-only or
   repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. A migrated schedule's run (#9880) is no
   report run: with no cluster the dispatcher refuses it at admission (`parameters-invalid`), and
   with one it gets a `proxyToken` for that cluster carrying its trigger. The broker admits a report credential to
-  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are four exceptions. The
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are five exceptions. The
   first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
-  profile; the table lists the compliance audit and the security-patch audit (`security-patch-orchestrator`), each on the fleet-audit profile, ahead of its
+  profile; the table lists the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`), the obtainability audit, the security-patch audit (`security-patch-orchestrator`) and the stockout audit (`stockout-prevention`), each on the fleet-audit profile, ahead of its
   flip. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
   built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third
   is the upgrade-readiness watch's two reads under `/v1/helpers/upgrade-readiness-watch/`, for a built-in run of that script on
   the same profile while `CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES` is on, and the listing-none watch's one read,
   `/v1/helpers/listing-none-watch/listing`, for a built-in run of that script on the same profile while
-  `CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES` is on (I-1030). The fourth is the four read routes of the findings queue, for a run of a built-in schedule whose profile and stream are, together, on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
+  `CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES` is on (I-1030). The fourth is the weekday recap's one events read,
+  `GET /v1/helpers/eod-event-watcher-daily-report/events`, for a built-in run of the `eod-event-watcher-daily-report` script
+  there while `CREDENTIAL_PROXY_EOD_REPORT_ROUTES` is on (#10605). The fifth is the four read routes of the findings queue, for a run of a built-in schedule whose profile and stream are, together, on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on the helper scripts' reads above, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
@@ -471,6 +473,16 @@ leave open:
   `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
   gets this credential in place of a claims-only one. A task that names a cluster, carries a
   trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
+  The two verifiers and the broker read a fourth `proxyToken` with no cluster, an
+  audit-report-read credential: `audit_report_read` true at the `read` tier, no permit, trigger,
+  `interactive`, scheduled run, child script or `repo_read`; a `requester` may come with it
+  (#10882). The broker binds it as any other and then admits it to six reads of the audit-report
+  store alone (the stream list, one stream's latest run, its run index, one run, and one run's
+  state and report records), refusing it on every other route; the kube-proxy gate refuses it for
+  naming no cluster. Behind those six routes the store's reader list still decides the read: a
+  credential whose profile is not on that list reads nothing. Nothing mints it yet:
+  `taskcred.Mint` refuses the claim, so the broker knows the shape a release before anything
+  issues one.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half
@@ -484,10 +496,13 @@ leave open:
   The [unattended write permit](unattended-write-permit.md) design names version-control
   routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster (a migrated one never gets here: admission refuses
-  it) gets no `proxyToken`, and the dispatcher logs the trigger as dropped. The tier must be `unattended` exactly. A grant binds a trigger at any
-  unattended-mode tier (#9769), but taskcred and the broker grant a report credential at the
-  built-in one alone, so the gateway refuses a trigger run at a Tier resource of that mode that
-  names no cluster. When the submission's
+  it) gets no `proxyToken`, and the dispatcher logs the trigger as dropped. The tier is any
+  unattended-mode tier: the built-in `unattended`, or a Tier resource of that mode. The dispatcher
+  passes taskcred its own answer for the tier's mode, and the broker reads the mode again from its
+  tiers file (`tier_modes.py`), so a tier unknown to it gets no report credential. A script run is
+  the exception: the worker re-verifies its credential with no tier table, so the gateway starts a
+  script run that names no cluster at the built-in tier alone.
+  When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
@@ -546,7 +561,10 @@ leave open:
   connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
   a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
   when it isn't a delegated child: the socket it asks for script children through, and the targets
-  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). (A model
+  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). Any script run,
+  a delegated child included, whose task carries a `scheduleSettings` part also gets
+  `KA_SCHEDULE_SETTINGS_FILE`: its built-in row's install settings, which the gateway copies from the
+  run's root row (#10787) ([the script's settings file](profile-worker-hooks.md)). (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed

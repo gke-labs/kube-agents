@@ -29,6 +29,7 @@ const (
 )
 
 func TestParseClaimPath(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		path string
 		want []string
@@ -92,6 +93,7 @@ func signNested(is *issuer, mutate func(domain map[string]any)) string {
 }
 
 func TestAuthenticatorReadsNestedClaims(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	a := newAuth(t, nestedConfig(is))
 
@@ -118,6 +120,7 @@ func TestAuthenticatorReadsNestedClaims(t *testing.T) {
 
 // Without UIDClaim and PartitionClaim the UID is the subject and there is no partition.
 func TestAuthenticatorDefaultsUIDToTheSubject(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.UsernameClaim = testUserPath
@@ -131,6 +134,7 @@ func TestAuthenticatorDefaultsUIDToTheSubject(t *testing.T) {
 }
 
 func TestAuthenticatorRefusesMissingOrMistypedNestedClaims(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	a := newAuth(t, nestedConfig(is))
 
@@ -182,6 +186,7 @@ func TestAuthenticatorRefusesMissingOrMistypedNestedClaims(t *testing.T) {
 }
 
 func TestAuthenticatorAllowedPartitions(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.PartitionClaim = testFlatPartition
@@ -224,6 +229,7 @@ func TestAuthenticatorAllowedPartitions(t *testing.T) {
 }
 
 func TestAuthenticatorRequiredSubPrefix(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	cfg := is.config()
 	cfg.RequiredSubPrefix = testSubPrefix
@@ -265,6 +271,7 @@ func TestAuthenticatorRequiredSubPrefix(t *testing.T) {
 // A bearer token over the size bound is refused before any of it is parsed, so it never
 // triggers a key set fetch even though its signature would verify.
 func TestAuthenticatorRefusesAnOversizedBearerToken(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	a := newAuth(t, is.config())
 	padded := func(n int) string {
@@ -302,6 +309,7 @@ func TestAuthenticatorRefusesAnOversizedBearerToken(t *testing.T) {
 // TokenReview authenticator's to admit (and to hold to its pod), even when this issuer signs
 // it for an accepted audience.
 func TestAuthenticatorRefusesAServiceAccountToken(t *testing.T) {
+	t.Parallel()
 	is := newIssuer(t)
 	a := newAuth(t, is.config())
 	if _, err := a.AuthenticateRequest(bearer(is.sign(testKeyID, jose.RS256, nil))); err != nil {

@@ -49,6 +49,11 @@ func (s *server) handleChannelPosts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_channel", "The console has two channels: alerts and scheduled.")
 		return
 	}
+	if s.door != nil {
+		// The console door is on: the channel is the gateway's reports.
+		s.doorChannelPosts(w, r, name, kind)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	listed, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?source=%s&limit=%d", sourceAPIServer, channelListLimit))

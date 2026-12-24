@@ -9,6 +9,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,12 +21,76 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
+const (
+	// Distinct namespace prefixes for tests sharing one envtest API server.
+	sharedProfileNamespacePrefix           = "apns"
+	sharedProfileTiersNamespacePrefix      = "agentprofile-tiers"
+	sharedProfileTierBoundsNamespacePrefix = "agentprofile-tier-bounds"
+	sharedPlatformIntervalsNamespacePrefix = "platformagent-intervals"
+	sharedPlatformHarnessNamespacePrefix   = "platformagent-session-harness"
+	sharedProfileParamsNamespacePrefix     = "agentprofile-parameters"
+)
+
+// newSharedProfileAgent returns a PlatformAgent fixture in a fresh namespace
+// unique to the calling test invocation so tests in this file can share one
+// envtest API server without colliding on <agent-ns> or <agent-ns>-profiles.
+func newSharedProfileAgent() *agentv1alpha1.PlatformAgent {
+	agent := a2aTestAgent()
+	agent.Namespace = uniqueEnvtestNamespace(sharedProfileNamespacePrefix)
+	return agent
+}
+
+// createSharedNamespace creates name and removes any PlatformAgents left in it
+// during t.Cleanup. boundAgentProfiles lists PlatformAgents cluster-wide to
+// find the oldest active agent, so leaving one behind would park a later
+// test's PlatformAgent on the shared API server.
+func createSharedNamespace(t *testing.T, ctx context.Context, c client.Client, name string) {
+	t.Helper()
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		var agents agentv1alpha1.PlatformAgentList
+		if err := c.List(cleanupCtx, &agents, client.InNamespace(name)); err != nil {
+			t.Errorf("list PlatformAgents in %s for cleanup: %v", name, err)
+			return
+		}
+		for i := range agents.Items {
+			a := &agents.Items[i]
+			if len(a.Finalizers) > 0 {
+				a.Finalizers = nil
+				if err := c.Update(cleanupCtx, a); err != nil && !apierrors.IsNotFound(err) {
+					t.Errorf("clear finalizers on PlatformAgent %s/%s: %v", a.Namespace, a.Name, err)
+				}
+			}
+			if err := c.Delete(cleanupCtx, a); err != nil && !apierrors.IsNotFound(err) {
+				t.Errorf("delete PlatformAgent %s/%s: %v", a.Namespace, a.Name, err)
+			}
+		}
+	})
+}
+
+// cleanupCalloutClusterRoleBinding removes the cluster-scoped TokenReview
+// ClusterRoleBinding created by reconcileA2A so repeated runs do not leave
+// cluster-scoped RBAC objects behind on the shared API server.
+func cleanupCalloutClusterRoleBinding(t *testing.T, c client.Client, agent *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	crbName := a2aCalloutClusterRoleBindingName(agent)
+	t.Cleanup(func() {
+		crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: crbName}}
+		if err := c.Delete(context.Background(), crb); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("delete callout ClusterRoleBinding %s: %v", crbName, err)
+		}
+	})
+}
+
 // With the profile namespace present, the quota and the fence are applied
 // into it, against a real API server.
 func TestTheProfileQuotaAndFenceLandInTheNamespace(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	if err := c.Create(ctx, chartProfileNamespace(agent)); err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +103,7 @@ func TestTheProfileQuotaAndFenceLandInTheNamespace(t *testing.T) {
 		t.Fatalf("quota: %v", err)
 	}
 	var q corev1.ResourceQuota
-	if err := c.Get(ctx, types.NamespacedName{Namespace: "test-ns-profiles", Name: "test-agent-profile-quota"}, &q); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace + "-profiles", Name: "test-agent-profile-quota"}, &q); err != nil {
 		t.Fatalf("the profile quota: %v", err)
 	}
 	// No AgentProfiles, so no warm pools: the ceiling alone.
@@ -46,7 +111,7 @@ func TestTheProfileQuotaAndFenceLandInTheNamespace(t *testing.T) {
 		t.Errorf("quota pods = %s, want %d", pods.String(), defaultKanbanMaxInProgress)
 	}
 	var np networkingv1.NetworkPolicy
-	if err := c.Get(ctx, types.NamespacedName{Namespace: "test-ns-profiles", Name: "test-agent-profile-netpol"}, &np); err != nil {
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace + "-profiles", Name: "test-agent-profile-netpol"}, &np); err != nil {
 		t.Fatalf("the profile fence: %v", err)
 	}
 	if len(np.OwnerReferences) != 0 || len(q.OwnerReferences) != 0 {
@@ -60,15 +125,13 @@ func TestTheProfileQuotaAndFenceLandInTheNamespace(t *testing.T) {
 // The bus admits the profile namespace only once that namespace's own fence
 // is in place, on the refusal path's fence reconcile as on the render path.
 func TestTheNATSFenceAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
 		ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
 	}
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	createSharedNamespace(t, ctx, c, agent.Namespace)
 	if err := c.Create(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -105,16 +168,10 @@ func TestTheNATSFenceAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
 
 // allowedTiers admits read and unattended, once each, and nothing else.
 func TestTheAgentProfileCRDBoundsAllowedTiers(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, _ := startSharedEnvtest(t)
 	ctx := context.Background()
-	const ns = "agentprofile-tiers"
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatal(err)
-	}
+	ns := uniqueEnvtestNamespace(sharedProfileTiersNamespacePrefix)
+	createSharedNamespace(t, ctx, c, ns)
 	for i, tc := range []struct {
 		tiers []string
 		ok    bool
@@ -149,16 +206,10 @@ func TestTheAgentProfileCRDBoundsAllowedTiers(t *testing.T) {
 // label, so the name bound depends on the tiers: 50, or 44 with unattended.
 // And a named ServiceAccount is one identity, so it can serve one tier only.
 func TestTheAgentProfileCRDBoundsTheNameAndNamedServiceAccountByTier(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, _ := startSharedEnvtest(t)
 	ctx := context.Background()
-	const ns = "agentprofile-tier-bounds"
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatal(err)
-	}
+	ns := uniqueEnvtestNamespace(sharedProfileTierBoundsNamespacePrefix)
+	createSharedNamespace(t, ctx, c, ns)
 	both := []string{"read", "unattended"}
 	for _, tc := range []struct {
 		name  string
@@ -194,12 +245,10 @@ func TestTheAgentProfileCRDBoundsTheNameAndNamedServiceAccountByTier(t *testing.
 // LiteLLM admits the profile namespace only once that namespace's fence is
 // in place, at its own apply site.
 func TestLiteLLMAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	agent := newSharedProfileAgent()
+	createSharedNamespace(t, ctx, c, agent.Namespace)
 	labels := map[string]string{"app": "litellm"}
 	if err := c.Create(ctx, &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: litellmDeploymentName, Namespace: agent.Namespace},
@@ -265,9 +314,9 @@ func chartProfileNamespace(agent *agentv1alpha1.PlatformAgent) *corev1.Namespace
 // A namespace with the profile namespace's name but not the chart's markers
 // is treated as absent: no fence, no quota, and the bus doesn't admit it.
 func TestAnUnmarkedNamespaceIsNotTheProfileNamespace(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	for _, ns := range []*corev1.Namespace{
 		{ObjectMeta: metav1.ObjectMeta{Name: profileNamespaceName(agent)}},
 	} {
@@ -309,9 +358,9 @@ func TestAnUnmarkedNamespaceIsNotTheProfileNamespace(t *testing.T) {
 // from the profile namespace, and leave an object of the same name that
 // isn't its.
 func TestTheProfileDeleteHelpersTakeOnlyTheAgentsOwn(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	if err := c.Create(ctx, chartProfileNamespace(agent)); err != nil {
 		t.Fatal(err)
 	}
@@ -346,9 +395,9 @@ func TestTheProfileDeleteHelpersTakeOnlyTheAgentsOwn(t *testing.T) {
 // profileFenced trusts a fence only in a marked namespace and only if it's
 // this agent's.
 func TestProfileFencedChecksTheNamespaceAndTheFencesOwner(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	r := &PlatformAgentReconciler{Client: c, Scheme: scheme}
 	// A fence of the right name, unlabelled, in an unmarked namespace.
 	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: profileNamespaceName(agent)}}); err != nil {
@@ -398,15 +447,13 @@ func TestProfileFencedChecksTheNamespaceAndTheFencesOwner(t *testing.T) {
 // A terminating profile namespace is absent, and a failure confined to the
 // profile namespace doesn't cost the agent namespace its fences.
 func TestATerminatingProfileNamespaceWithholdsNoOtherFence(t *testing.T) {
-	c, scheme := startEnvtest(t)
+	c, scheme := startSharedEnvtest(t)
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
 		ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
 	}
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	createSharedNamespace(t, ctx, c, agent.Namespace)
 	if err := c.Create(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -415,6 +462,13 @@ func TestATerminatingProfileNamespaceWithholdsNoOtherFence(t *testing.T) {
 	if err := c.Create(ctx, ns); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		var live corev1.Namespace
+		if err := c.Get(context.Background(), types.NamespacedName{Name: ns.Name}, &live); err == nil && len(live.Finalizers) > 0 {
+			live.Finalizers = nil
+			_ = c.Update(context.Background(), &live)
+		}
+	})
 	if err := c.Delete(ctx, ns); err != nil {
 		t.Fatal(err)
 	}
@@ -434,30 +488,22 @@ func TestATerminatingProfileNamespaceWithholdsNoOtherFence(t *testing.T) {
 			t.Error("the NATS fence admits a terminating profile namespace")
 		}
 	}
-	// Unpin it so the API server can finish.
-	var live corev1.Namespace
-	if err := c.Get(ctx, types.NamespacedName{Name: ns.Name}, &live); err == nil {
-		live.Finalizers = nil
-		_ = c.Update(ctx, &live)
-	}
 }
 
 // A profile-fence write that fails still lets the other fences land, and
 // the error comes back after them.
 func TestAProfileFenceFailureStillAppliesTheOtherFences(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
+	cfg, scheme := startSharedEnvtestConfig(t)
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
 		ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
 	}
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	createSharedNamespace(t, ctx, c, agent.Namespace)
 	if err := c.Create(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -491,19 +537,18 @@ func TestAProfileFenceFailureStillAppliesTheOtherFences(t *testing.T) {
 // stack rendering, and isn't returned: the console and the session quota
 // still land, and the pass goes on to the status writes.
 func TestAProfileNamespaceRefusalDoesNotStopTheRender(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
+	cfg, scheme := startSharedEnvtestConfig(t)
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
 		ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
 	}
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	createSharedNamespace(t, ctx, c, agent.Namespace)
+	cleanupCalloutClusterRoleBinding(t, c, agent)
 	if err := c.Create(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -538,16 +583,14 @@ func TestAProfileNamespaceRefusalDoesNotStopTheRender(t *testing.T) {
 // LiteLLM's apply site withholds the peer on a profile-namespace read error
 // and applies the policy anyway, returning nothing.
 func TestLiteLLMWithholdsThePeerOnAProfileReadError(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
+	cfg, scheme := startSharedEnvtestConfig(t)
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	agent := a2aTestAgent()
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	agent := newSharedProfileAgent()
+	createSharedNamespace(t, ctx, c, agent.Namespace)
 	labels := map[string]string{"app": "litellm"}
 	if err := c.Create(ctx, &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: litellmDeploymentName, Namespace: agent.Namespace},
@@ -591,19 +634,18 @@ func TestLiteLLMWithholdsThePeerOnAProfileReadError(t *testing.T) {
 // and whoever made a namespace of that name must not get them.
 func TestTheIdentityMapRendersProfilesOnlyWithTheProfileNamespace(t *testing.T) {
 	withOperatorBusPrincipal(t)
-	cfg, scheme := startEnvtestConfig(t)
+	cfg, scheme := startSharedEnvtestConfig(t)
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	agent := a2aTestAgent()
+	agent := newSharedProfileAgent()
 	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
 		ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
 	}
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}}); err != nil {
-		t.Fatal(err)
-	}
+	createSharedNamespace(t, ctx, c, agent.Namespace)
+	cleanupCalloutClusterRoleBinding(t, c, agent)
 	if err := c.Create(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
@@ -668,16 +710,10 @@ func TestTheIdentityMapRendersProfilesOnlyWithTheProfileNamespace(t *testing.T) 
 // field counting at its default, and the child reserve stays below the
 // ceiling.
 func TestThePlatformAgentCRDBoundsTheDispatchIntervals(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, _ := startSharedEnvtest(t)
 	ctx := context.Background()
-	const ns = "platformagent-intervals"
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatal(err)
-	}
+	ns := uniqueEnvtestNamespace(sharedPlatformIntervalsNamespacePrefix)
+	createSharedNamespace(t, ctx, c, ns)
 	for i, tc := range []struct {
 		tuning        agentv1alpha1.ProfileTuning
 		want          string // "" admits
@@ -732,16 +768,10 @@ func TestThePlatformAgentCRDBoundsTheDispatchIntervals(t *testing.T) {
 // nothing): claude-code stays so an existing install validates on upgrade,
 // and antigravity is not selectable until its worker isolation lands.
 func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, _ := startSharedEnvtest(t)
 	ctx := context.Background()
-	const ns = "platformagent-session-harness"
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatal(err)
-	}
+	ns := uniqueEnvtestNamespace(sharedPlatformHarnessNamespacePrefix)
+	createSharedNamespace(t, ctx, c, ns)
 	for i, tc := range []struct {
 		worker *agentv1alpha1.SessionWorkerSpec
 		admit  bool
@@ -773,16 +803,10 @@ func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
 
 // A declared parameter is a lower-case identifier, named once.
 func TestTheAgentProfileCRDBoundsItsParameters(t *testing.T) {
-	cfg, scheme := startEnvtestConfig(t)
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, _ := startSharedEnvtest(t)
 	ctx := context.Background()
-	const ns = "agentprofile-parameters"
-	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
-		t.Fatal(err)
-	}
+	ns := uniqueEnvtestNamespace(sharedProfileParamsNamespacePrefix)
+	createSharedNamespace(t, ctx, c, ns)
 	p := func(name string) agentv1alpha1.AgentProfileParameter {
 		return agentv1alpha1.AgentProfileParameter{Name: name, Required: true}
 	}

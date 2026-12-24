@@ -1,0 +1,2 @@
+change: "the fleet-wide cost analysis's scheduled run can read repositories on the fleet-audit profile"
+meets: "Nothing yet. The credential broker now lists the fleet-wide-cost-analysis built-in schedule, on the fleet-audit profile, in its table of schedules whose report credential may use the seven version-control read verbs. No install runs that schedule until a later release adds it. Rolling back is safe: nothing relies on the entry, and an older broker refuses those reads as before."

@@ -205,6 +205,9 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
 	a2aBusUserEnv:                           true,
+	// The schedule tool's switch: its calls relay through the revocation
+	// process, which an exec pod doesn't run.
+	a2aMintRunClaimsEnvVar: true,
 	// The external MCP server list: the relay is the stateful broker's, and
 	// an exec pod mounts no credential of a server.
 	externalMCPServersEnv: true,
@@ -286,8 +289,8 @@ func credentialProxyExecTierResources(broker corev1.ResourceRequirements) corev1
 		list[corev1.ResourceCPU] = resource.MustParse(credentialProxyExecTierCPU)
 		list[corev1.ResourceMemory] = resource.MustParse(credentialProxyExecTierMemory)
 	}
-	// Declared on the limit, as the broker's is, so the API server defaults
-	// the request to it; a request the broker's override set follows it.
+	// The broker's request (withEphemeralStorageRequest, or its override's)
+	// follows the tier's limit.
 	out.Limits[corev1.ResourceEphemeralStorage] = resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)
 	if _, ok := out.Requests[corev1.ResourceEphemeralStorage]; ok {
 		out.Requests[corev1.ResourceEphemeralStorage] = resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)
