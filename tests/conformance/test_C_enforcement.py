@@ -2561,10 +2561,18 @@ class C1IsolationIsStructural(unittest.TestCase):
                 "verbatim: newVerbatimCapture(cfg.VerbatimResults).withLog(cfg.Logger),",
                 "a.verbatim.ended(ev)",
                 "a.verbatim.started(ev)",
+                # The record artifact (#9795): the whole record the seal wrote,
+                # published only through publishRecord's scrub check below.
+                "a.publishRecord(a.verbatim.recordArtifact())",
                 "return a.completeWith(a.verbatim.compose(resultText))",
             ],
             "the adapter reads the capture somewhere other than its event hooks and the task's result",
         )
+        # The child: the record artifact goes out only when the scrub leaves it
+        # as it is, and in its place the refusal when the scrub would change it.
+        record = _go_code(adapter, "publishRecord")
+        self.assertIn("if a.scrub(string(record)) != string(record) {", record)
+        self.assertIn("part, err = lib.RecordRefusedPart(), nil", record)
         self.assertIn("a.publishResult(resultText, layout)", _go_code(adapter, "completeWithLayout"))
         publish = _go_code(adapter, "publishResult")
         self.assertIn("shown, chat := a.resultParts(text, layout)", publish)
@@ -2577,6 +2585,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertIn("text := scrub(cut)", files)
         self.assertRegex(files, r"case text != cut:\s*why = unsavedScrubbed", "an end the scrub changed is saved anyway")
         self.assertIn("writeDelegationFile(dirfd, dir, c.ChildTaskID, text)", files)
+        # The parent: an end's record artifact is saved only when its scrub
+        # leaves it as it is; one the scrub or the gateway refused saves only
+        # the reason, never the record.
+        saved = _go_code(h.text("a2a_worker_adapter_delegationfiles"), "saveRecord")
+        self.assertIn("why := c.RecordRefused", saved)
+        self.assertRegex(saved, r"scrub\(string\(c\.Record\)\) != string\(c\.Record\)\s*\{\s*why = recordRefusedByParentScrub")
+        self.assertRegex(saved, r"case why != \"\":\s*_, err = writeDelegationFileAs\([^\n]*delegationRecordRefusedSuffix, scrub\(why\)")
 
     def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding(self) -> None:
         """The MCP relay answers 502 for a profile caller's reply with a body in a content coding.
