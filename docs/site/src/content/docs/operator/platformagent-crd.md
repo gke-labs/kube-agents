@@ -294,6 +294,15 @@ Only a Hindsight-backed provider reaches the specialist profiles, because only t
 read-only and scoped by tag. Under any other value the specialists get no provider at all and the
 Planning Agent keeps the store to itself.
 
+On session-routed conversations, `provider` also sets the A2A gateway's `A2A_MEMORY_MODE`.
+`multiuser_memory` (the default) maps to `file`, backed by the gateway's `user-memory` NATS KV bucket.
+A Hindsight-backed provider maps to `hindsight`, backed by the `kube-agents-memory` bank, and `none` maps to `off`.
+
+In both active modes, the gateway mediates every read and write.
+It frames recalled notes ahead of each human turn and serves narrow session memory tools to the session pod over NATS.
+Session pods hold no store credentials.
+Personal notes stay limited to attributed direct messages, and shared team notes are read-only from session turns.
+
 `memoryEnabled` and `userProfileEnabled` are a **different** mechanism — Hermes' built-in
 `MEMORY.md` / `USER.md` files, which have no per-user scoping. Both providers above replace that
 store rather than supplement it, so both run with `memoryEnabled: false`.
@@ -329,10 +338,10 @@ field pruned and an emergency stop that reports success and does nothing.
 kubectl apply --server-side -f k8s-operator/config/crd/bases/
 ```
 
-`--server-side` is not optional here. Client-side apply stores the whole object in the
-`kubectl.kubernetes.io/last-applied-configuration` annotation, and this CRD is far past the 262144-byte
-annotation cap, so a plain `kubectl apply` fails with `metadata.annotations: Too long` and leaves the
-CRD unchanged. `make install` in `k8s-operator/` applies them the same way.
+Keep `--server-side` here. Client-side apply stores a full copy of the object in the
+`kubectl.kubernetes.io/last-applied-configuration` annotation, which Kubernetes caps at 262,144
+bytes and older releases' CRDs exceed. Server-side apply avoids that annotation copy, and
+`make install` in `k8s-operator/` applies them the same way.
 
 **This is an emergency stop, not a tuning knob.** It exists for the case where events arrive faster
 than the agent can triage them — a fleet-wide rollout gone wrong, a node pool flapping — and the
@@ -2199,6 +2208,7 @@ The operator writes observed state to the `status` subresource; [PlatformAgent f
 
 `usage.toolExecutionsTotal`, `usage.toolExecutionsBlockedTotal`, `usage.eventsIngestedTotal`, `usage.sessionsTotal`, `usage.chatSessionsTotal`, `usage.remediationsProposedTotal`,
 `usage.chatMessagesInboundTotal`, `usage.brokerFailuresTotal`, `usage.chatTurnsErroredTotal`, `usage.backgroundTasksGaveUpTotal`, `usage.negativeFeedbackTotal`, `usage.positiveFeedbackTotal`, `usage.autonomousNegativeFeedbackTotal`, `usage.autonomousPositiveFeedbackTotal`,
+`usage.stockoutReportsPostedTotal`, `usage.stockoutReportsStoredNoHomeTotal`,
 `usage.lastActiveTime`, and `usage.lastHumanActiveTime` are produced by the operator on the leader and off the reconcile path. So are the two cluster gauges, the proposal, stockout proposal, people and origin readings, and the three inference totals (`usage.inputTokensTotal`, `usage.outputTokensTotal`, `usage.spendMicrosUSDTotal`). Every five
 minutes it reads the credential broker's, the event watcher's, the chat plugin's, LiteLLM's and the A2A gateway's metrics listeners over the pod network, folds the counter series into totals it keeps with their per-pod baseline in the
 `<name>-usage-counters` ConfigMap, so the counters stay monotonic across pod, process and operator
