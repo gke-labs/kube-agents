@@ -164,6 +164,12 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	if mutate != nil {
 		mutate(sched)
 	}
+	// A migrated run must name a cluster (migratedClusterProblem), so a
+	// migrated schedule that names no target gets a profile pinned to one,
+	// as an install's cluster agent is.
+	if migratedLabelled(sched) && len(sched.Spec.Parameters) == 0 {
+		profile.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	}
 	objs := []client.Object{&profile, sched}
 	if withAgent {
 		objs = append(objs, scheduleAgent())
@@ -803,6 +809,83 @@ func TestAgentScheduleNotAcceptedFiresNothing(t *testing.T) {
 			c := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
 			if len(f.gw.sends) != 0 || c == nil || c.Status != metav1.ConditionFalse || c.Reason != tc.reason {
 				t.Fatalf("sends = %v, Accepted = %+v; want none and reason %s", f.gw.sends, c, tc.reason)
+			}
+		})
+	}
+}
+
+// A built-in schedule's profile is held to a tier of the unattended mode by
+// its mode (#9769): a Tier resource the operator rendered at that mode fires,
+// as the built-in unattended does. One rendered interactive, or listed but
+// not yet rendered with a mode, doesn't.
+func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
+	cluster := func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Parameters = map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod"}
+	}
+	// The Tier resource itself, as an install holds it: the profile as stored
+	// carries no tier modes, so the schedule check reads them from the Tiers
+	// as the profile's renderers do. mode "" is no Tier at all.
+	for _, tc := range []struct {
+		name, mode string
+		mutate     func(*agentv1alpha1.AgentSchedule)
+		pinned     bool
+		script     bool
+		fires      bool
+	}{
+		{name: "a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, mutate: cluster, fires: true},
+		{name: "a Tier of the unattended mode, on a pinned profile", mode: tierModeUnattended, pinned: true, fires: true},
+		// A run naming no cluster gets its report credential at the tier's
+		// mode, so a Tier resource of the unattended mode takes it too.
+		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, fires: true},
+		// A script run's credential is re-verified by the worker with no tier
+		// table, so a script schedule there still needs a cluster.
+		{name: "a script at a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, script: true},
+		{name: "a script at a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, script: true, mutate: cluster, fires: true},
+		{name: "a Tier of the interactive mode", mode: tierModeInteractive, mutate: cluster},
+		{name: "no Tier", mode: "", mutate: cluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutate := tc.mutate
+			if tc.script {
+				mutate = func(s *agentv1alpha1.AgentSchedule) {
+					s.Spec.Prompt, s.Spec.Script = "", "stall-watch"
+					if tc.mutate != nil {
+						tc.mutate(s)
+					}
+				}
+			}
+			f := newScheduleFixture(t, mutate, agentv1alpha1.AgentProfileTierRead, "nightly")
+			if tc.script {
+				f.listScripts(t, "stall-watch")
+			}
+			var p agentv1alpha1.AgentProfile
+			if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode != "" {
+				tier := testTier("nightly", tc.mode)
+				tier.Namespace = "kubeagents-system"
+				if err := f.c.Create(context.Background(), &tier); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pinned {
+				p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+			}
+			if err := f.c.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+			f.at(t, hourAt(1, 0))
+			f.at(t, hourAt(2, 0))
+			c := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+			if tc.fires {
+				if len(f.gw.sends) == 0 || c == nil || c.Reason == agentScheduleReasonProfileDisallowed {
+					t.Fatalf("sends = %v, Accepted = %+v; want it fired", f.gw.sends, c)
+				}
+				return
+			}
+			if len(f.gw.sends) != 0 || c == nil || c.Reason != agentScheduleReasonProfileDisallowed {
+				t.Fatalf("sends = %v, Accepted = %+v; want none and reason %s", f.gw.sends, c, agentScheduleReasonProfileDisallowed)
 			}
 		})
 	}

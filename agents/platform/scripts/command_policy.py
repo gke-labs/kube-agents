@@ -239,7 +239,10 @@ KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
 # enumerating unknowns: the next release adds a new flag, and under an allowlist
 # that would cause a silent bypass nobody sees. Under this denylist of
 # value-taking flags, an unknown flag that takes a value becomes unreadable --
-# someone reports it, and we update this set.
+# someone reports it, and we update this set. The image builds report it first:
+# deploy/sandbox/check_kubectl_global_flags.py runs `kubectl options` on the
+# installed binary and fails the build for a global flag that is in none of
+# this set, _KUBECTL_BOOLEAN_FLAGS and _IMPERSONATION_FLAGS, or in the wrong one.
 #
 # Membership here means "we know this flag's arity", not "this flag is
 # permitted". Several of these are refused outright by _KUBECTL_IDENTITY_FLAGS

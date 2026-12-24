@@ -153,8 +153,9 @@ type notifyFeedbackTarget interface {
 // chat thread, so a reply under it can carry the report to the executor.
 // message is the id of the post the report landed as, which a click on one
 // of that post's buttons names. incidentSource is the incident source of
-// the run that posted the report (lib.PushedReport.IncidentSource), "" for
-// each report that is not the post of an alert route's run.
+// the run that posted the report (lib.PushedReport.IncidentSource), or the
+// card relay's source of a kanban card's report (lib.CardReportSource,
+// lib.PushedReport.CardSource); "" for each other report.
 type notifyReportKeeper interface {
 	KeepReport(conversation, root, message, text, incidentSource string)
 }
@@ -164,9 +165,9 @@ type notifyReportKeeper interface {
 // after the notify reply is sent: KeepReportMemory records the report in
 // memory at once and returns the bucket write to run after job.answer along
 // with a rollback closure that undoes the memory write if emitting the post
-// fails.
+// fails. incidentSource is notifyReportKeeper's.
 type notifyMemoryReportKeeper interface {
-	KeepReportMemory(conversation, root, message, text string) (store, rollback func())
+	KeepReportMemory(conversation, root, message, text, incidentSource string) (store, rollback func())
 }
 
 // notifyPostFeedback is the optional extension NotifyConversations
@@ -546,17 +547,30 @@ func (j notifyJob) fail(err error) {
 	}
 }
 
-// keepReport records a report in memory at once and returns the durable
-// bucket write to run after job.answer (nil when there is none).
-func (n *Notifier) keepReport(conversation, root, message, text string) func() {
+// keepReport records a report in memory at once, with source (the
+// request's card source, notifyCardSource), and returns the durable bucket
+// write to run after job.answer (nil when there is none).
+func (n *Notifier) keepReport(conversation, root, message, text, source string) func() {
 	if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
-		store, _ := keeper.KeepReportMemory(conversation, root, message, text)
+		store, _ := keeper.KeepReportMemory(conversation, root, message, text, source)
 		return store
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, root, message, text, "")
+		keeper.KeepReport(conversation, root, message, text, source)
 	}
 	return nil
+}
+
+// notifyCardSource is the source a request's report is kept with: its
+// Source when the request is a card's report (Report) and the source is on
+// lib.CardReportSources, else "". Any other value is kept as no source,
+// and the post goes out as it would with none. A sender from before the
+// field sends none, so its card's report is kept with no source.
+func notifyCardSource(req lib.NotifyRequest) string {
+	if !req.Report {
+		return ""
+	}
+	return lib.CardReportSource(req.Source)
 }
 
 // reply answers the job. When the answer says nothing was posted and the
@@ -584,7 +598,7 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 	// bucket write runs after job.answer so the requester never waits on KV.
 	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
 		if !job.reportKept {
-			job.storeReport = n.keepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text)
+			job.storeReport = n.keepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text, job.req.Source)
 		}
 	}
 	job.answer(r)
@@ -804,6 +818,13 @@ func (n *Notifier) validate(data []byte) (lib.NotifyRequest, string, *lib.Notify
 	}
 	if err := json.Unmarshal(data, &req); err != nil {
 		return refuse("request is not JSON: " + err.Error())
+	}
+	if source := notifyCardSource(req); source != req.Source {
+		// Kept as no source, never refused: the post goes out as it would
+		// with none.
+		n.log.Debug("notify: source kept as none: not a card report's listed source",
+			"conversation", req.Conversation, "report", req.Report, "bytes", len(req.Source))
+		req.Source = source
 	}
 	if strings.TrimSpace(req.Text) == "" {
 		// An empty request is how the kanban notifier's stand-in probes
@@ -1081,7 +1102,7 @@ func (n *Notifier) postConsole(job notifyJob) {
 		// the durable bucket write runs in reply after job.answer, and a
 		// failed frame rolls the memory entry back.
 		if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
-			job.storeReport, rollbackReport = keeper.KeepReportMemory(conversation, job.rootTask, messageID, job.req.Text)
+			job.storeReport, rollbackReport = keeper.KeepReportMemory(conversation, job.rootTask, messageID, job.req.Text, job.req.Source)
 			job.reportKept = true
 		}
 	}
@@ -1796,11 +1817,11 @@ func (c gatewayConversations) KeepReport(conversation, root, message, text, inci
 	c.g.reports.putAs(conversation, root, message, text, incidentSource)
 }
 
-// KeepReportMemory records a report in memory at once and returns the
-// durable bucket write to run after job.answer along with a rollback
-// closure if emitting the post fails (notifyMemoryReportKeeper).
-func (c gatewayConversations) KeepReportMemory(conversation, root, message, text string) (func(), func()) {
-	return c.g.reports.keepMemory(conversation, root, message, text)
+// KeepReportMemory records a report in memory at once, with incidentSource,
+// and returns the durable bucket write to run after job.answer along with a
+// rollback closure if emitting the post fails (notifyMemoryReportKeeper).
+func (c gatewayConversations) KeepReportMemory(conversation, root, message, text, incidentSource string) (func(), func()) {
+	return c.g.reports.keepMemoryAs(conversation, root, message, text, incidentSource)
 }
 
 // KeepPlantedReport keeps a report the inject door's plant route planted,
@@ -1861,7 +1882,7 @@ func (c gatewayConversations) MarkConversation(conversation, update string, mark
 	if !g.applyNotifyMark(rec, update, mark) {
 		return
 	}
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Error("notify: session record write failed after a mark", "conversation", conversation, "err", err)
 	}
 }

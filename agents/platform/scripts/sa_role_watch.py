@@ -801,7 +801,6 @@ def evaluate(
         return check_failed(exc)
 
     watch = merge_watch(identities, others)
-    emails = set(watch)
     allowed_by_email = {email: w.allowed for email, w in watch.items()}
     # Every account is checked in the management project and the scope; a
     # scoped pool account in the project it is mapped to as well, unless that
@@ -1016,49 +1015,52 @@ class BrokerReads:
     PlatformAgent, the ServiceAccount route (read once) for both namespaces'
     lists and for the agent's own ServiceAccount, and the policy route for a
     project's policy. Any other read, and any failure, raises RuntimeError
-    with a short text."""
+    with a short text. Each read waits at most its ``timeout`` for the broker
+    after the connect: one that accepts and then never answers fails the read,
+    and so the check, rather than holding the run until its spec.scripts
+    timeoutSeconds kills it with nothing said."""
 
     def __init__(self, url: str):
         self.url = url.rstrip("/")
         self._accounts: dict | None = None
 
-    def __call__(self, argv: list[str], *, timeout: float):  # noqa: ARG002 - the broker bounds each read
+    def __call__(self, argv: list[str], *, timeout: float):
         import credential_proxy_client as client
 
         if argv[:3] == ["kubectl", "get", PLATFORM_AGENT_RESOURCE]:
-            return self._get(client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE)
+            return self._get(client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE, timeout)
         if argv[:3] == ["kubectl", "get", SERVICE_ACCOUNTS_RESOURCE]:
-            return self._namespace(argv[argv.index("-n") + 1])
+            return self._namespace(argv[argv.index("-n") + 1], timeout)
         if argv[:3] == ["kubectl", "get", SERVICE_ACCOUNT_RESOURCE]:
             name, where = argv[3], argv[argv.index("-n") + 1]
-            for sa in self._namespace(where).get("items") or []:
+            for sa in self._namespace(where, timeout).get("items") or []:
                 if ((sa or {}).get("metadata") or {}).get("name") == name:
                     return sa
             raise RuntimeError(f"no ServiceAccount {where}/{name}")
         if argv[:3] == ["gcloud", "projects", "get-iam-policy"]:
             query = urllib.parse.urlencode({client.SA_ROLE_WATCH_PROJECT_QUERY: argv[3]})
-            return self._get(f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?{query}")
+            return self._get(f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?{query}", timeout)
         raise RuntimeError(f"no broker route answers {' '.join(argv[:3])}")
 
-    def _namespace(self, where: str) -> dict:
+    def _namespace(self, where: str, timeout: float) -> dict:
         import credential_proxy_client as client
 
         if self._accounts is None:
-            answer = self._get(client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE)
+            answer = self._get(client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE, timeout)
             self._accounts = (answer or {}).get("namespaces") or {} if isinstance(answer, dict) else {}
         listed = self._accounts.get(where)
         if not isinstance(listed, dict):
             raise RuntimeError(f"the broker lists no ServiceAccounts in namespace {where}")
         return listed
 
-    def _get(self, path: str):
+    def _get(self, path: str, timeout: float):
         import credential_proxy_client as client
 
         route = path.partition("?")[0]
         try:
             headers = {**client.authorization_headers(), **client.task_credential_headers(path)}
             request = urllib.request.Request(self.url + path, headers=headers, method="GET")
-            with client.open_broker_request(request) as response:
+            with client.open_broker_request(request, read_timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -1070,7 +1072,13 @@ class BrokerReads:
             finally:
                 exc.close()
             raise RuntimeError(f"the broker answered HTTP {exc.code} for {route}" + (f": {detail}" if detail else "")) from None
-        except (urllib.error.URLError, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
+        except (urllib.error.URLError, OSError) as exc:
+            # A stall after the connect: said as one, so the check-failed line
+            # reads as the broker not answering rather than as a URLError.
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise RuntimeError(f"the broker did not answer {route} within {timeout:g}s") from None
+            raise RuntimeError(f"the broker could not be read for {route} ({type(exc).__name__})") from None
+        except (UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
             raise RuntimeError(f"the broker could not be read for {route} ({type(exc).__name__})") from None
 
 

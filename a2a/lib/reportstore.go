@@ -72,11 +72,19 @@ type ReportRecord struct {
 	MessageID string `json:"message_id,omitempty"`
 	// IncidentSource is the incident source of the run that posted the
 	// report (PushedReport.IncidentSource): IncidentSourceAlert for the
-	// post of an alert route's run; "" for each other report, and on a row
+	// post of an alert route's run; IncidentSourceTriage for a triage
+	// thread delivery that passed the gateway's gate; "" for each other
+	// report, and on a row
 	// written before the field existed. It is not Source, which names the
 	// writer of this row. The gateway reads it back so that a report read
 	// from the bucket is relayed with the mark that it was kept with.
 	IncidentSource string `json:"incident_source,omitempty"`
+	// CardSource is the source the card relay named for a kanban card's
+	// report (PushedReport.CardSource), one of CardReportSources; "" for
+	// each other report, and on a row written before the field. A field of
+	// its own for the reason PushedReport.CardSource is: a gateway from
+	// before it ignores it, and relays the row's report with no source.
+	CardSource string `json:"card_source,omitempty"`
 	// Epoch is the gateway term that wrote the row, which fences a deposed
 	// gateway's write as a session record's epoch does. Zero when the
 	// writer runs unelected.

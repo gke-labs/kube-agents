@@ -112,6 +112,11 @@ jobs:
       # Requests` or its per-minute project quota, and again on the same answer
       # at the retry 60 seconds later (#7069). Docker Hub's anonymous limit can
       # refuse the retry's pull too; the job then fails as it did before.
+      #
+      # cleanup: false on both attempts: the action's post step otherwise removes
+      # the builder, a `docker buildx rm` that took a median of 110 seconds of this
+      # job (41 to 204 over 20 runs on 2026-12-21) and frees nothing, since the
+      # hosted runner is discarded when the job ends.
       - name: Set up Docker Buildx
         id: buildx
         continue-on-error: true
@@ -119,6 +124,7 @@ jobs:
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
 
       - name: Wait before retrying Set up Docker Buildx
         if: steps.buildx.outcome == 'failure'
@@ -135,6 +141,7 @@ jobs:
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=moby/buildkit:buildx-stable-1
+          cleanup: false
 
       # platforms: linux/amd64 on every deploy/docker/Dockerfile build: the images
       # deploy to amd64 GKE nodes, and the multi-arch bases otherwise resolve to

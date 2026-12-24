@@ -125,6 +125,10 @@ EXTERNAL_DOC_STATUS_MAP = {
 }
 SEVERITIES = ("block", "warn", "info")
 VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", "absent", "present", "regex")
+VALUELESS_OPS = ("absent", "present")
+TEXT_GUARD_PATH = "$text"
+EXPECT_BASE_FIELDS = ("file", "path", "op")
+EXPECT_VALUE_FIELDS = ("file", "path", "op", "value")
 SKIP_FILENAMES = frozenset({"index.md", "log.md", "readme.md", "template.md", "state_of_being.md"})
 SKIP_EXTERNAL_DOC_FILENAMES = SKIP_FILENAMES | frozenset({"0000-template.md"})
 RECORD_STRATEGY = "record"
@@ -1006,15 +1010,21 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         if exp is not None and not isinstance(exp, dict):
             errs.append("guard.expect must be a mapping")
         elif exp:
-            req_keys = ("file", "path", "op") if exp.get("op") in ("absent", "present") else ("file", "path", "op", "value")
-            if not all(k in exp for k in req_keys):
-                errs.append("guard.expect needs file, path, op, value")
+            op = exp.get("op")
+            req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+            missing_value = op not in VALUELESS_OPS and exp.get("value") is None
+            if not all(k in exp for k in req_fields) or missing_value:
+                errs.append(f"guard.expect needs {', '.join(req_fields)}")
             else:
-                if exp.get("op") not in VALID_OPS:
+                if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+                    errs.append("guard.expect.file must be a non-empty string")
+                if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+                    errs.append("guard.expect.path must be a non-empty string")
+                if op not in VALID_OPS:
                     errs.append(f"guard.expect.op must be one of {VALID_OPS}")
-                if exp.get("path") != "$text":
+                if isinstance(exp.get("path"), str) and exp["path"].strip() and exp["path"] != TEXT_GUARD_PATH:
                     try:
-                        _path_tokens(str(exp["path"]))
+                        _path_tokens(exp["path"])
                     except ValueError as exc:
                         errs.append(f"guard.expect.path is invalid: {exc}")
     raw_ev = rec.meta.get("evidence")
@@ -1097,7 +1107,7 @@ def load_records(repo: Path) -> List[Record]:
 def _plan_record_dirs(repo: Path) -> List[str]:
     """<root>/plan and <root>/plans for each knowledge root, as the curator's
     LoadPlanRecords finds them: the roots intent.yaml names (knowledge when it
-    names none), each with a trailing decision or lesson leaf dropped."""
+    names none or its decode fails, as on a list or mapping entry in paths), each with a trailing decision or lesson leaf dropped."""
     roots: List[str] = []
     intent_file = repo / ".kube-agents" / "intent.yaml"
     if intent_file.is_file():
@@ -1105,8 +1115,11 @@ def _plan_record_dirs(repo: Path) -> List[str]:
             loaded = yaml.safe_load(intent_file.read_text(encoding="utf-8", errors="replace"))
         except yaml.YAMLError:
             loaded = None
-        if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
-            for raw_p in loaded["paths"]:
+        paths = loaded.get("paths") if isinstance(loaded, dict) else None
+        # The curator decodes paths into []string, so a list or mapping entry fails the file,
+        # which reads as knowledge.
+        if isinstance(paths, list) and not any(isinstance(raw_p, (list, dict)) for raw_p in paths):
+            for raw_p in paths:
                 # In intentRoots' order: trim, then the ".." guard and the
                 # leaf strip on that raw string; only the joined directory
                 # is cleaned below, as filepath.Join cleans it.
@@ -1561,7 +1574,7 @@ def compare(actual: Any, op: str, expected: Any) -> bool:
         return actual is None
     if op == "present":
         return actual is not None
-    if actual is None:
+    if actual is None or expected is None:
         return False
     if op == "regex":
         return bool(re.search(str(expected), str(actual), re.M | re.S))
@@ -1626,14 +1639,16 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
                    scope_resources: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Evaluate a guard over {path: content}. One result per matching document."""
     results = []
-    op = expect["op"]
+    op = str(expect["op"])
     path_expr = str(expect["path"])
+    file_glob = str(expect["file"])
+    expected = expect.get("value")
     for fpath, content in sorted(files.items()):
-        if not _match_glob(str(expect["file"]), fpath):
+        if not _match_glob(file_glob, fpath):
             continue
-        if path_expr == "$text":
+        if path_expr == TEXT_GUARD_PATH:
             results.append({"file": fpath, "actual": "<text>",
-                            "ok": compare(content, op, expect["value"])})
+                            "ok": compare(content, op, expected)})
             continue
         try:
             docs = [d for d in yaml.safe_load_all(content) if d is not None]
@@ -1656,12 +1671,28 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
                 docs = applicable
         for doc in docs:
             actual = yaml_get(doc, path_expr)
-            if actual is None and op not in ("absent", "present"):
+            if actual is None and op not in VALUELESS_OPS:
                 results.append({"file": fpath, "actual": None, "ok": False})
                 continue
             results.append({"file": fpath, "actual": actual,
-                            "ok": compare(actual, op, expect["value"])})
+                            "ok": compare(actual, op, expected)})
     return results
+
+
+def _expect_signature(exp: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    op = str(exp["op"])
+    if op in VALUELESS_OPS:
+        return (op, None)
+    val = exp.get("value")
+    return (op, None if val is None else str(val))
+
+
+def _format_expect(exp: Dict[str, Any]) -> str:
+    op = str(exp["op"])
+    val = exp.get("value")
+    if op in VALUELESS_OPS or val is None:
+        return op
+    return f"{op} {val}"
 
 
 # --------------------------------------------------------------------------
@@ -2826,16 +2857,24 @@ def _guard_passes_on_head(repo: Path, guard: Dict[str, Any], resources: List[str
     exp = (guard or {}).get("expect")
     if not isinstance(exp, dict):
         return False
-    if not all(k in exp for k in ("file", "path", "op", "value")):
+    op = exp.get("op")
+    req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+    if not all(k in exp for k in req_fields):
         return False
-    if exp.get("op") not in VALID_OPS:
+    if op not in VALUELESS_OPS and exp.get("value") is None:
         return False
-    if exp.get("path") != "$text":
+    if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+        return False
+    if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+        return False
+    if op not in VALID_OPS:
+        return False
+    if exp["path"] != TEXT_GUARD_PATH:
         try:
-            _path_tokens(str(exp["path"]))
+            _path_tokens(exp["path"])
         except ValueError:
             return False
-    matched_files = worktree_files(repo, [str(exp["file"])])
+    matched_files = worktree_files(repo, [exp["file"]])
     if not matched_files:
         return False
     results = evaluate_guard(exp, matched_files, resources)
@@ -3115,11 +3154,13 @@ def cmd_dream(a) -> Dict[str, Any]:
     # what decides which one is "the fact" — precedence has to be written down.
     guarded: Dict[Tuple[str, str], List[Record]] = {}
     for rec in records:
+        if rec.status != STATUS_ACTIVE or validate_record(rec):
+            continue
         exp = rec.guard.get("expect")
-        if rec.status == "active" and isinstance(exp, dict) and exp.get("file") and exp.get("path"):
-            guarded.setdefault((exp["file"], exp["path"]), []).append(rec)
+        if isinstance(exp, dict) and exp.get("file") and exp.get("path") and exp.get("op"):
+            guarded.setdefault((str(exp["file"]), str(exp["path"])), []).append(rec)
     for (fglob, fpath), recs in sorted(guarded.items()):
-        exps = {(r.guard["expect"]["op"], str(r.guard["expect"]["value"])) for r in recs}
+        exps = {_expect_signature(r.guard["expect"]) for r in recs}
         if len(recs) > 1 and len(exps) > 1:
             linked = any(
                 o.id in (r.meta.get("supersedes") if isinstance(r.meta.get("supersedes"), list) else [])
@@ -3131,7 +3172,7 @@ def cmd_dream(a) -> Dict[str, Any]:
                 report["conflicts"].append({
                     "file": fglob, "path": fpath,
                     "records": [{"id": r.id, "date": str(r.meta.get("date", "")),
-                                 "expect": f"{r.guard['expect']['op']} {r.guard['expect']['value']}"}
+                                 "expect": _format_expect(r.guard["expect"])}
                                 for r in recs],
                     "proposal": f"newest is {newest.id}; propose it supersede the others, or narrow their scopes"})
     groups: Dict[str, List[Record]] = {}
@@ -3140,7 +3181,7 @@ def cmd_dream(a) -> Dict[str, Any]:
             continue
         keys = [f"check:{c}" for c in rec.scope["checks"]]
         exp = rec.guard.get("expect")
-        if exp:
+        if isinstance(exp, dict) and isinstance(exp.get("path"), str) and exp["path"].strip():
             keys.append(f"field:{exp['path']}")
         for k in keys:
             groups.setdefault(k, []).append(rec)

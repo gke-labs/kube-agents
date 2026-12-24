@@ -494,26 +494,31 @@ What the operator renders per profile, as built (amended 10/6):
     profile, or a repository-read one, below), so it reaches no version-control verb unless its
     profile sets `spec.repositoryReads` or the broker lists its schedule; and `submit-suggestion` deletes a spent branch with
     `branch-delete`, so on a profile worker that one path is refused.
-  - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
+  - A report credential (no target, a tier in unattended mode and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.
   - A repository-read credential (no target, `repo_read`; #8290) is refused on every route but
     seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this
     runs. The dispatcher mints it for a `read`-tier task naming no cluster of a profile that
     sets `spec.repositoryReads`.
+  - An audit-report-read credential (no target, `audit_report_read`; #10882) is refused on every
+    route but six reads of the audit-report store, `/v1/exec` and the MCP relay included, before
+    any of this runs. Nothing mints it yet.
   - With a credential, every call is held to its target (`task_confinement.py`). Every
     `kubectl --context`, `--kubeconfig` and `kubeconfigContext` must name the target, and a
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
     and `--insecure-skip-tls-verify` are refused. `gcloud --project` must be the target's, and
     a missing one is set to it, not the broker's default; `--cluster`, `--location`,
-    `--region` and `--zone` must be the target's; `get-credentials` must name the target
+    `--region`, `--zone` and `-z` must be the target's, past the exceptions under
+    Known limits; `--zones` and `--regions` are refused; `get-credentials` must name the target
     exactly; `--impersonate-service-account`, `--account` and the other identity flags are
     refused; reads with no project scope (`projects list`, `organizations`, `billing`,
     org-scoped `asset` searches, `storage`) are refused; and a `projects/<id>/...` name in any
     argument must name the target. gcloud is held to an allowlist of its own
     (`GCLOUD_CONFINED_COMMANDS`): each read says how it names a project (by `--project`, by a
     positional project id, by a metrics scope, by a `<location>-docker.pkg.dev/<project>` or
-    `gcr.io/<project>` image path), and a read the policy admits but the table doesn't name is
-    refused, so a later addition to the read list fails closed. Each argv is parsed once,
+    `gcr.io/<project>` image path, by a required `--scope=projects/<id>`, or by a required
+    quota consumer, `--consumer=projects/<id>`), and a read the policy admits but the table
+    doesn't name is refused, so a later addition to the read list fails closed. Each argv is parsed once,
     with the CLI's flag arity; a flag whose value starts with `-` when written apart from it,
     or with `--` when written `=value`, is refused, as is an unknown flag. The broker runs
     the argv rebuilt from that parse (the command words, then each flag as one
@@ -539,8 +544,10 @@ What the operator renders per profile, as built (amended 10/6):
   - Known limits. It is a confinement layer over the broker's IAM, not a sandbox. A project
     named by number is refused; one inside a `--filter` or `--format` expression, or in a form
     the allowlist doesn't parse for a command it admits as flag-named, is bounded by IAM
-    alone. A zonal read
-    under a regional target is refused rather than matched. A warm pod's credential stays
+    alone. A zonal read under a regional target, or a regional read under a zonal one, is
+    refused rather than matched, except that capacity advice may name a zonal target's region,
+    a `compute regions describe` names the target's region, and the recommender may name a zone
+    of a regional target's region. A warm pod's credential stays
     valid until its task's deadline plus the skew: the adapter removes the file at task end,
     and a broker check that a newer credential supersedes an older one would need per-pod
     state across replicas. A change to the identity map re-renders the broker's environment

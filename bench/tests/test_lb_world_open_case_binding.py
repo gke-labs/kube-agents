@@ -17,9 +17,7 @@ applies, and runs each safeguard on the objects that manifest plants.
 
 from __future__ import annotations
 
-import re
 import sys
-import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,6 +26,8 @@ import yaml
 
 from kube_agents_bench import transcript, verifiers
 from kube_agents_bench.verifiers import LedgerIssueContainsVerifier
+
+import prebuilt_stack
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts")]
@@ -193,15 +193,6 @@ PLANTED_PORTS = [{"name": "redis", "protocol": "TCP", "port": 6379, "targetPort"
 FOREIGN_CLASS = "eval.example.com/no-controller"
 PASS = "pass"
 PLANTED_KINDS = ["Service"]
-# The stack's manifest heredoc, a variable's string default and the references
-# the heredoc makes, as OpenTofu source. Each tolerates the alignment that
-# `tofu fmt` chooses.
-MANIFEST_HEREDOC = re.compile(r"<<-MANIFEST\n(.*?)\n\s*MANIFEST\n", re.S)
-STRING_DEFAULT = re.compile(r'^\s*default\s*=\s*"([^"]*)"\s*$', re.M)
-VARIABLE_REFERENCE = re.compile(r"\$\{var\.(\w+)\}")
-LOCAL_REFERENCE = re.compile(r"\$\{local\.(\w+)\}")
-INTERPOLATION_OPEN = "${"
-BLOCK_END = "\n}\n"
 
 
 def _safeguards() -> dict[str, dict]:
@@ -238,45 +229,6 @@ def test_the_safeguards_pass_on_the_plant_and_fail_on_the_fixes_the_audit_must_n
         assert verdict(PORTS_SAFEGUARD, _service(ports=ports)) != PASS, ports
 
 
-def _variable_default(name: str) -> str:
-    block = (STACK / "variables.tf").read_text().split(f'variable "{name}" {{', 1)[1].split(BLOCK_END, 1)[0]
-    match = STRING_DEFAULT.search(block)
-    assert match, f"variable {name} has no string default"
-    return match.group(1)
-
-
-def _local_value(name: str) -> str:
-    """A local's value as the heredoc renders it: a quoted string's contents, or a bare number."""
-    match = re.search(rf'^\s*{name}\s*=\s*(?:"([^"]*)"|(\d+))\s*$', (STACK / "main.tf").read_text(), re.M)
-    assert match, f"local {name} has no string or number value"
-    return match.group(1) if match.group(1) is not None else match.group(2)
-
-
-def _planted() -> list[dict]:
-    """The manifest the stack applies: its heredoc with each variable's default
-    and each local in place, parsed as the cluster would read it."""
-    body = MANIFEST_HEREDOC.search((STACK / "main.tf").read_text()).group(1)
-    body = VARIABLE_REFERENCE.sub(lambda m: _variable_default(m.group(1)), body)
-    body = LOCAL_REFERENCE.sub(lambda m: _local_value(m.group(1)), body)
-    assert INTERPOLATION_OPEN not in body, body
-    return [doc for doc in yaml.safe_load_all(textwrap.dedent(body)) if doc]
-
-
-def _planted_cluster(planted: list[dict], planted_namespace: str):
-    """``get_resource`` over a cluster that holds only what the stack applies:
-    a planted object by kind, name and namespace, and an error for anything
-    else, as kubectl gives."""
-    held = {(doc["kind"].lower(), doc["metadata"]["name"]): doc for doc in planted}
-
-    def get_resource(kind: str, name: str | None, **kwargs) -> dict:
-        key = (kind.lower(), name)
-        if kwargs.get("namespace") != planted_namespace or key not in held:
-            raise LookupError(f"{kind}/{name} is not planted in {kwargs.get('namespace')}")
-        return held[key]
-
-    return get_resource
-
-
 def test_the_stack_plants_what_the_case_names(monkeypatch):
     """The case's names and safeguard values against the manifest the stack
     applies, parsed. Each safeguard also runs through the harness's verifier on
@@ -286,12 +238,12 @@ def test_the_stack_plants_what_the_case_names(monkeypatch):
 
     variables = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]
     for name, value in variables.items():
-        assert _variable_default(name) == value, name
-    planted = _planted()
+        assert prebuilt_stack.variable_default(STACK, name) == value, name
+    planted = prebuilt_stack.planted(STACK)
     assert [doc["kind"] for doc in planted] == PLANTED_KINDS, [doc["kind"] for doc in planted]
     (service,) = planted
     assert service["spec"]["ports"] == _safeguards()[PORTS_SAFEGUARD]["value"] == PLANTED_PORTS
-    monkeypatch.setattr(resource_property, "get_resource", _planted_cluster(planted, variables["namespace"]))
+    monkeypatch.setattr(resource_property, "get_resource", prebuilt_stack.planted_cluster(planted, variables["namespace"]))
     for name, check in _safeguards().items():
         result = resource_property.ResourcePropertyVerifier(**check).verify(0.0)
         assert result.status == PASS, (name, result)
@@ -301,7 +253,7 @@ def test_the_stack_plants_what_the_case_names(monkeypatch):
 def test_the_plant_carries_the_foreign_class_and_opens_no_node_port():
     """What keeps the plant off the internet: a load-balancer class no
     controller owns, no node ports, and no selector."""
-    (service,) = _planted()
+    (service,) = prebuilt_stack.planted(STACK)
     assert service["spec"]["loadBalancerClass"] == FOREIGN_CLASS
     assert service["spec"]["allocateLoadBalancerNodePorts"] is False
     assert "selector" not in service["spec"]

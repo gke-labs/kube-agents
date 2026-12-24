@@ -120,6 +120,7 @@ jobs:
   publish-release:
     name: Publish GA Release
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     needs: evaluate-schedule
     # The same repository and branch guard as the gate job, plus its verdict.
     # Pins execution to the main branch on gke-labs/kube-agents and requires the

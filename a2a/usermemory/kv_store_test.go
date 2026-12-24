@@ -68,9 +68,8 @@ func TestKVStoreRememberRecallAndListRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected timestamps on n1: %+v", n1)
 	}
 
-	// Empty target defaults to personal scope.
 	now = now.Add(time.Minute)
-	n2, err := store1.Remember(ctx, alice, "", "Prefer concise bullet replies.")
+	n2, err := store1.Remember(ctx, alice, NoteScopePersonal, "Prefer concise bullet replies.")
 	if err != nil {
 		t.Fatalf("Remember n2: %v", err)
 	}
@@ -251,8 +250,8 @@ func TestKVStoreFailClosedOnNonPersonalAndMalformedScopes(t *testing.T) {
 			if _, err := store.Remember(ctx, tc.scope, NoteScopePersonal, "should fail"); !errors.Is(err, ErrPersonalUnavailable) {
 				t.Fatalf("Remember personal = %v, want ErrPersonalUnavailable", err)
 			}
-			if _, err := store.Remember(ctx, tc.scope, "", "should fail"); !errors.Is(err, ErrPersonalUnavailable) {
-				t.Fatalf("Remember default personal = %v, want ErrPersonalUnavailable", err)
+			if _, err := store.Remember(ctx, tc.scope, "", "should fail"); !errors.Is(err, ErrInvalidScope) {
+				t.Fatalf("Remember empty scope = %v, want ErrInvalidScope", err)
 			}
 			if _, err := store.Forget(ctx, tc.scope, "Alice"); !errors.Is(err, ErrPersonalUnavailable) {
 				t.Fatalf("Forget = %v, want ErrPersonalUnavailable", err)
@@ -488,8 +487,16 @@ func TestKVStoreBoundsAndValidation(t *testing.T) {
 		if _, err := store.Remember(ctx, alice, NoteScopePersonal, "   \n\t "); !errors.Is(err, ErrEmptyNote) {
 			t.Fatalf("Remember blank = %v, want ErrEmptyNote", err)
 		}
-		if _, err := store.Remember(ctx, alice, NoteScope("global"), "hi"); !errors.Is(err, ErrInvalidScope) {
-			t.Fatalf("Remember invalid scope = %v, want ErrInvalidScope", err)
+		for _, badScope := range []NoteScope{"", NoteScope("global")} {
+			if _, err := store.Remember(ctx, alice, badScope, "hi"); !errors.Is(err, ErrInvalidScope) {
+				t.Fatalf("Remember(%q) = %v, want ErrInvalidScope", badScope, err)
+			}
+			if _, err := store.ListScoped(ctx, alice, badScope); !errors.Is(err, ErrInvalidScope) {
+				t.Fatalf("ListScoped(%q) = %v, want ErrInvalidScope", badScope, err)
+			}
+			if _, err := store.ForgetScoped(ctx, alice, badScope, "hi"); !errors.Is(err, ErrInvalidScope) {
+				t.Fatalf("ForgetScoped(%q) = %v, want ErrInvalidScope", badScope, err)
+			}
 		}
 	})
 
@@ -802,4 +809,23 @@ func TestKVStoreFromOpener(t *testing.T) {
 			t.Fatalf("Remember = %v, want ErrNilBucket", err)
 		}
 	})
+}
+
+func TestLibUserMemoryConstantParity(t *testing.T) {
+	t.Parallel()
+	if lib.UserMemoryMaxEntryBytes != DefaultMaxNoteBytes {
+		t.Errorf("lib.UserMemoryMaxEntryBytes = %d, want DefaultMaxNoteBytes (%d)", lib.UserMemoryMaxEntryBytes, DefaultMaxNoteBytes)
+	}
+	for _, tc := range []struct{ got, want, name string }{
+		{lib.UserMemoryStateAttributed, string(StateAttributed), "StateAttributed"},
+		{lib.UserMemoryStateSharedSpace, string(StateSharedSpace), "StateSharedSpace"},
+		{lib.UserMemoryStateUnattributable, string(StateUnattributable), "StateUnattributable"},
+		{lib.UserMemoryStateUnattended, string(StateUnattended), "StateUnattended"},
+		{lib.UserMemoryScopePersonal, string(NoteScopePersonal), "NoteScopePersonal"},
+		{lib.UserMemoryScopeShared, string(NoteScopeShared), "NoteScopeShared"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: lib=%q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
 }

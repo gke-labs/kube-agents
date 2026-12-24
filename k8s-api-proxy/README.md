@@ -327,7 +327,7 @@ cannot redact, or a buffered one over 16 MiB, becomes a 502; on a watch, that or
 `pkg/k8sapiproxy/cache.go` provides an optional HTTP response cache (`CacheConfig`, `CacheStore`,
 `CacheStatsProvider`, and the default `MemoryCacheStore`). By default, `cmd/k8s-api-proxy` enables a
 64 MiB in-memory cache (`--cache-max-bytes` / `KUBE_PROXY_CACHE_MAX_BYTES`; `0` disables the cache)
-with a 2 MiB per-entry limit (`--cache-max-entry-bytes` / `KUBE_PROXY_CACHE_MAX_ENTRY_BYTES`), a `0s`
+with a 4 MiB per-entry limit (`--cache-max-entry-bytes` / `KUBE_PROXY_CACHE_MAX_ENTRY_BYTES`), a `0s`
 default TTL for resource `get` and `list` responses (`DefaultResourceCacheTTL`, configured via
 `--cache-resource-ttl` / `KUBE_PROXY_CACHE_RESOURCE_TTL`), and a `30s` default TTL for discovery
 responses (`DefaultDiscoveryCacheTTL`, configured via `--cache-discovery-ttl` /
@@ -945,7 +945,7 @@ go vet ./...
 go test -race ./...
 ```
 
-`k8sapiproxy-test.yml` runs those and gosec, built from `k8s-operator/go.mod`'s pin (this module
+`k8sapiproxy-test.yml` runs those and gosec, built from `hack/gosec/go.mod`'s pin (this module
 declares none); `make gosec` at the repository root runs the same scan over this module.
 
 A kube-agents release `X.Y.Z` below `1.0.0` tags this module `k8s-api-proxy/vX.Y.Z` at the release commit,

@@ -68,7 +68,7 @@ _GO_FLOOR = (1, 27, 5)
 
 _BUILDER_STAGE = "yq-builder"
 _BASE_STAGE = "base"
-_BASE_FROM = "FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base"
+_BASE_FROM = "FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION} AS base"
 _BUILDER_FROM = "FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS yq-builder"
 _IMAGE_FROM = "FROM base"
 _TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
@@ -360,7 +360,7 @@ class SandboxYqFromSourceTest(unittest.TestCase):
     def test_a_pin_outside_the_builder_stage_is_caught(self) -> None:
         # Before the first FROM, the RUN of the builder stage would read an empty value.
         line = self._arg(_SUM_ARG) + "\n"
-        moved = self._changed(line, "").replace("ARG PYTHON_IMAGE=", line + "ARG PYTHON_IMAGE=", 1)
+        moved = self._changed(line, "").replace("ARG UBUNTU_IMAGE=", line + "ARG UBUNTU_IMAGE=", 1)
         self._caught("YQ_MODULE_SUM is not an h1 module sum", moved)
 
     _FETCH_PROBLEM = _RULES[_FETCH]

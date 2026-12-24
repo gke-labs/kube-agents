@@ -29,6 +29,14 @@ The read is `gcloud container fleet rolloutsequences list --project <host> --for
 project and `roles/gkehub.viewer` there (`gkehub.rolloutSequences.list`); the fleet block
 comes with the cluster listing and costs no read of its own.
 
+A host named by number (a `fleet.project` number, or the membership's number when the block
+names no project) that is the filing member's own project is listed under that project's id.
+A profile task's credential broker holds `--project` to the task's project id, so it refuses
+the number. The rule tells the two apart with one `gcloud projects describe <own id>
+--format=value(projectNumber)` per own project per run. The host keeps the name the record
+gives it in every line. A number that is another project is listed as named, and on profile
+work the broker refuses it, which leaves an `unknown`.
+
 Sources: https://docs.cloud.google.com/kubernetes-engine/docs/concepts/rollout-sequencing-custom-stages/about-rollout-sequencing and
 https://docs.cloud.google.com/kubernetes-engine/docs/how-to/rollout-sequencing-custom-stages/manage-upgrades-with-rollout-sequencing
 """
@@ -72,6 +80,14 @@ ZONE_KEY = "zone"  # the record's older spelling of the location
 SELF_LINK_KEY = "selfLink"
 SELF_LINK_PROJECT_RE = re.compile(r"/projects/([^/]+)/")
 MEMBER_LABEL_SEPARATOR = "/"
+# The own project's number, to tell a host named by number apart from another project: a
+# profile task's broker holds `--project` to the task's project id, so a number is refused even
+# when it is the cluster's own project. `gcloud projects describe <id>` names the project by
+# its positional, which the broker admits for the task's own project.
+NUMBER_ARGV = ("projects", "describe")
+NUMBER_FORMAT = "--format=value(projectNumber)"
+# Where the own projects' numbers are kept in the context's cache: {project id: number or None}.
+NUMBER_CACHE_KEY = "rollout_sequences_project_numbers"
 # Where the host projects' lists are kept in the context's cache: {host: (sequences, error)}.
 CACHE_KEY = "rollout_sequences"
 # The RolloutSequence resource's fields (gkehub.googleapis.com/v1,
@@ -157,6 +173,47 @@ def host_members(host: str, clusters, cluster: dict) -> list[dict]:
     return sorted(members, key=cluster_key)
 
 
+def context_store(context: dict, key: str) -> dict | None:
+    """The dict under `key` in the context's cache, made on first use; None without a cache."""
+    cache = context.get(CONTEXT_CACHE)
+    if not isinstance(cache, dict):
+        return None
+    store = cache.get(key)
+    if not isinstance(store, dict):
+        store = cache[key] = {}
+    return store
+
+
+def own_project_number(context: dict, project: str) -> str | None:
+    """The project's number through the runner (`gcloud projects describe <id>`), read once per
+    context; None when there is no runner, the read fails or is cut, or it prints nothing. What it
+    prints counts only if it equals a host named by number."""
+    store = context_store(context, NUMBER_CACHE_KEY)
+    if store is not None and project in store:
+        return store[project]
+    number = None
+    run_cmd = context.get(CONTEXT_RUN_CMD)
+    if run_cmd is not None:
+        cmd = [GCLOUD, *NUMBER_ARGV, project, NUMBER_FORMAT]
+        timeout = context.get(CONTEXT_TIMEOUT_SECONDS)
+        rc, stdout, stderr = run_cmd(cmd, timeout) if timeout else run_cmd(cmd)
+        printed = str(stdout or "").strip()
+        if rc == 0 and PROXY_TRUNCATION_MARKER not in str(stderr or "") and printed:
+            number = printed
+    if store is not None:
+        store[project] = number
+    return number
+
+
+def read_project(context: dict, host: str, cluster: dict) -> str:
+    """The project the host's list is read under: the cluster's own project id when the host is
+    that project named by number, else the host as the record names it."""
+    own = record_project(cluster)
+    if host.isdigit() and own and not own.isdigit() and own_project_number(context, own) == host:
+        return own
+    return host
+
+
 def list_sequences(run_cmd, host: str, timeout=None) -> tuple[list | None, str | None]:
     """The host project's RolloutSequences through the runner: `(sequences, None)`, or
     `(None, error)` when there is no runner, the command failed, the credential proxy cut
@@ -182,17 +239,16 @@ def list_sequences(run_cmd, host: str, timeout=None) -> tuple[list | None, str |
     return [item for item in listed if isinstance(item, dict)], None
 
 
-def cached_sequences(context: dict, host: str) -> tuple[list | None, str | None]:
+def cached_sequences(context: dict, host: str, cluster: dict) -> tuple[list | None, str | None]:
     """`list_sequences` for the host, read once per context: the cache under CACHE_KEY holds
-    the answer per host, so a context shared across members reads each host once."""
-    cache = context.get(CONTEXT_CACHE)
-    store = cache.get(CACHE_KEY) if isinstance(cache, dict) else None
-    if isinstance(cache, dict) and not isinstance(store, dict):
-        store = cache[CACHE_KEY] = {}
+    the answer per host, so a context shared across members reads each host once. The read
+    goes under `read_project`, so a host that is the cluster's own project named by number is
+    read under the project's id."""
+    store = context_store(context, CACHE_KEY)
     if isinstance(store, dict) and host in store:
         sequences, error = store[host]
         return (list(sequences) if sequences is not None else None), error
-    sequences, error = list_sequences(context.get(CONTEXT_RUN_CMD), host, context.get(CONTEXT_TIMEOUT_SECONDS))
+    sequences, error = list_sequences(context.get(CONTEXT_RUN_CMD), read_project(context, host, cluster), context.get(CONTEXT_TIMEOUT_SECONDS))
     if isinstance(store, dict):
         store[host] = (list(sequences) if sequences is not None else None, error)
     return sequences, error
@@ -255,7 +311,7 @@ def evaluate(cluster: dict, member: dict, read, target, context) -> dict:
     if cluster_key(first) != cluster_key(cluster):
         out["notes"].append(NOTE_FILED_ON.format(host=host, cluster=member_label(first)))
         return out
-    sequences, error = cached_sequences(context, host)
+    sequences, error = cached_sequences(context, host, cluster)
     if error is not None:
         out["unknown"].append(UNKNOWN_READ.format(host=host, error=error))
         return out

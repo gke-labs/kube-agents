@@ -13,16 +13,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Deterministic report generator for the k8s-event-watcher daily activity summary."""
+"""Deterministic report generator for the k8s-event-watcher daily activity summary.
+
+Script mode (#10605). Run as the ``eod-event-watcher-daily-report`` script of
+the ``helpers`` AgentProfile, the worker starts it with no arguments and a
+cleared environment: the broker hand-off (``CREDENTIAL_PROXY_URL`` and the two
+token files) and the task's parameters as ``KA_PARAM_<NAME>``. There it can't
+open Session KV's database file, so it reads the window's rows through the
+broker route made for it (``credential_proxy_client.EOD_REPORT_EVENTS_ROUTE``),
+which the broker relays to the findings listener and so to Session KV's
+``GET /v1/events``: ``since`` is the start of the window
+(``default_window_hours``), and it pages with ``since_id`` until an answer is
+not truncated. The rows are the ones the database read returns, in its order,
+and the report is rendered from them by the same functions, so the same rows
+give the same report. A read that fails is reported in the recap's body, as an
+unreadable database is. It writes nothing, so ``KA_PARAM_DRY_RUN`` (checked to
+be true or false) changes nothing it does: a canary row's delivery is the
+row's to decide. The recap's title names the cluster from ``KA_PARAM_CLUSTER_NAME``
+(the row's ``cluster_name``, the operator's copy of what the Hermes job reads
+as ``GKE_CLUSTER_NAME``), and the namespace exclusions are the defaults
+(``DEFAULT_EXCLUDE_NAMESPACES``): the cleared environment carries no
+``EOD_EXCLUDE_NAMESPACES``. Run any other way (the platform agent's cron, a
+hand-run), it reads the database file as before.
+"""
 
 import argparse
 import datetime
+import http.client
+import json
 import os
 import re
 import sqlite3
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional
 
 
 DEFAULT_EXCLUDE_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node-lease"})
@@ -39,6 +66,37 @@ DEFAULT_EXCLUDE_NAMESPACES = frozenset({"kube-system", "kube-public", "kube-node
 DRIFT_LEDGER_REASON = "OutOfBandChange"
 # The same for the stall watch's rows, and copied for the same reason.
 STALL_LEDGER_REASON = "ControllerStall"
+
+# The ledger columns the recap reads, in the order the database read selects
+# them; also the keys of a row of `GET /v1/events`, where the alert-exclude
+# flag is `excluded` too.
+LEDGER_COLUMNS = (
+    "cluster", "namespace", "workload", "object_uid", "object_kind", "reason", "message",
+    "severity", "occurrences", "notified", "created_at", "delivery_error", "duplicate_of", "excluded",
+)
+
+# Script mode (the module docstring). Set by the worker on a script run's
+# environment, and on no Hermes process: its presence is script mode.
+SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
+BROKER_URL_ENV = "CREDENTIAL_PROXY_URL"
+PARAM_DRY_RUN_ENV = "KA_PARAM_DRY_RUN"
+# The cluster the recap titles itself with, as the row's `cluster_name`
+# parameter: a script run's environment has no GKE_CLUSTER_NAME.
+PARAM_CLUSTER_NAME_ENV = "KA_PARAM_CLUSTER_NAME"
+DRY_RUN_VALUES = frozenset({"", "true", "1", "yes", "false", "0", "no"})
+# The ledger's `created_at` form, UTC, no zone: what the read's `since` takes
+# (session_kv_server.FEED_EVENTS_SINCE_FORMAT).
+LEDGER_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+# Rows per page: Session KV's most (session_kv_server.EVENTS_READ_MAX_LIMIT).
+EVENTS_PAGE_LIMIT = 500
+# The most pages one run reads: Session KV keeps at most LEDGER_MAX_ROWS
+# (200000) rows in all, which is 400 pages; past this the cursor is not
+# advancing as it should, and the read is a failure rather than a loop.
+EVENTS_MAX_PAGES = 1000
+# How much of a refused read's answer is read for its plain text, and how much
+# of that text the recap prints.
+BROKER_ANSWER_MAX_BYTES = 4096
+BROKER_DETAIL_MAX_CHARS = 200
 
 
 def excluded_namespaces() -> FrozenSet[str]:
@@ -152,6 +210,31 @@ def resolve_cluster_name(cli_cluster: Optional[str] = None) -> str:
         return cli_cluster
 
     return os.getenv("GKE_CLUSTER_NAME") or os.getenv("CLUSTER_NAME") or "kubernetes-cluster"
+
+
+def event_from_ledger_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """One ledger row (LEDGER_COLUMNS) as the event the recap aggregates.
+
+    The one mapping for both reads, the database file's and the broker's, so
+    the same row is the same event whichever read returned it.
+    """
+    notified = row.get("notified")
+    return {
+        "cluster": row.get("cluster") or "",
+        "namespace": row.get("namespace") or "",
+        "workload": row.get("workload") or "",
+        "object_uid": row.get("object_uid") or "",
+        "object_kind": row.get("object_kind") or "",
+        "reason": row.get("reason") or "Unknown",
+        "message": row.get("message") or "",
+        "severity": row.get("severity") or "",
+        "occurrences": int(row.get("occurrences") or 1),
+        "notified": 2 if notified == 2 else bool(notified),
+        "created_at": row.get("created_at"),
+        "delivery_error": row.get("delivery_error") or "",
+        "duplicate_of": row.get("duplicate_of"),
+        "alert_excluded": bool(row.get("excluded")),
+    }
 
 
 def load_intercepted_events(
@@ -287,25 +370,7 @@ def load_intercepted_events(
             sys.stderr.write(f"Warning: Failed to query {path_str}: {e}\n")
             failures.append(f"`{path_str}` — query failed: {e}")
             continue
-        return [
-            {
-                "cluster": r[0] or "",
-                "namespace": r[1] or "",
-                "workload": r[2] or "",
-                "object_uid": r[3] or "",
-                "object_kind": r[4] or "",
-                "reason": r[5] or "Unknown",
-                "message": r[6] or "",
-                "severity": r[7] or "",
-                "occurrences": int(r[8] or 1),
-                "notified": 2 if r[9] == 2 else bool(r[9]),
-                "created_at": r[10],
-                "delivery_error": r[11] or "",
-                "duplicate_of": r[12],
-                "alert_excluded": bool(r[13]),
-            }
-            for r in rows
-        ]
+        return [event_from_ledger_row(dict(zip(LEDGER_COLUMNS, r))) for r in rows]
     # Distinguished from "the fleet was quiet". Two different faults end up
     # here and they point at different things, so they are not reported with
     # one message: nothing on any candidate path means the session volume is
@@ -320,6 +385,102 @@ def load_intercepted_events(
     if problems is not None:
         problems.extend(failures)
     return []
+
+
+class BrokerReadFailed(Exception):
+    """The broker's events read failed; its text is short and holds nothing of a row."""
+
+
+def _broker_detail(exc: urllib.error.HTTPError) -> str:
+    """The plain text of a refused read's answer, on one short line, or ""."""
+    try:
+        answer = json.loads(exc.read(BROKER_ANSWER_MAX_BYTES).decode("utf-8"))
+    except (http.client.HTTPException, OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return ""
+    finally:
+        exc.close()
+    if not isinstance(answer, dict):
+        return ""
+    detail = answer.get("message") or answer.get("error") or answer.get("detail") or ""
+    if not isinstance(detail, str):
+        return ""
+    return re.sub(r"[\r\n\t`]+", " ", detail).strip()[:BROKER_DETAIL_MAX_CHARS]
+
+
+def _broker_page(url: str, path: str) -> Dict[str, Any]:
+    """One page of the events read: GET ``path`` on the broker with the task credential."""
+    import credential_proxy_client as client
+
+    try:
+        headers = {**client.authorization_headers(), **client.task_credential_headers(path)}
+        request = urllib.request.Request(url.rstrip("/") + path, headers=headers, method="GET")
+        with client.open_broker_request(request) as response:
+            page = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = _broker_detail(exc)
+        raise BrokerReadFailed(f"the broker answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError, UnicodeDecodeError, ValueError, RecursionError, client.TokenUnavailable) as exc:
+        raise BrokerReadFailed(f"the broker could not be read ({type(exc).__name__})") from None
+    events = page.get("events") if isinstance(page, dict) else None
+    if (
+        not isinstance(events, list)
+        or not isinstance(page.get("truncated"), bool)
+        or not isinstance(page.get("next_since_id"), int)
+        or not all(isinstance(e, dict) and isinstance(e.get("id"), int) for e in events)
+    ):
+        raise BrokerReadFailed("the broker's answer is not a page of the events ledger")
+    return page
+
+
+def load_events_through_broker(
+    url: str,
+    window_hours: Optional[int] = None,
+    problems: Optional[List[str]] = None,
+    now: Optional[datetime.datetime] = None,
+) -> List[Dict[str, Any]]:
+    """The window's rows through the broker's events read, as load_intercepted_events returns them.
+
+    Script mode's read (the module docstring): ``since`` is ``now`` (UTC)
+    less the window, and the pages are read with ``since_id`` until one is not
+    truncated. The rows come back in the database read's order, newest first,
+    a tie on ``created_at`` the higher id first, as that read walks the
+    ledger's index backwards. Session KV already leaves the drift and stall
+    rows out. A read that fails returns ``[]`` and appends its reason to
+    ``problems``, as an unreadable database does, never a partial window.
+    """
+    import credential_proxy_client as client
+
+    if window_hours is None:
+        window_hours = default_window_hours(now)
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    since = (now.astimezone(datetime.timezone.utc) - datetime.timedelta(hours=int(window_hours))).strftime(LEDGER_TIME_FORMAT)
+    route = client.EOD_REPORT_EVENTS_ROUTE
+    rows: List[Dict[str, Any]] = []
+    since_id = 0
+    try:
+        for _ in range(EVENTS_MAX_PAGES):
+            query = urllib.parse.urlencode({
+                client.EOD_REPORT_SINCE_QUERY: since,
+                client.EOD_REPORT_SINCE_ID_QUERY: since_id,
+                client.EOD_REPORT_LIMIT_QUERY: EVENTS_PAGE_LIMIT,
+            })
+            page = _broker_page(url, f"{route}?{query}")
+            rows.extend(page["events"])
+            if not page["truncated"]:
+                break
+            if page["next_since_id"] <= since_id:
+                raise BrokerReadFailed("the broker's cursor did not advance")
+            since_id = page["next_since_id"]
+        else:
+            raise BrokerReadFailed(f"the window holds more than {EVENTS_MAX_PAGES} pages")
+    except BrokerReadFailed as exc:
+        sys.stderr.write(f"Warning: Cannot read the events ledger through the broker: {exc}\n")
+        if problems is not None:
+            problems.append(f"`{route}` — {exc}")
+        return []
+    rows.sort(key=lambda row: (str(row.get("created_at") or ""), row["id"]), reverse=True)
+    return [event_from_ledger_row(row) for row in rows]
 
 
 def _plural(count: int, noun: str) -> str:
@@ -942,7 +1103,43 @@ def generate_markdown_report(
     return "\n".join(lines)
 
 
+def script_mode() -> bool:
+    return bool(os.environ.get(SCRIPT_MODE_ENV, "").strip())
+
+
+def run_script(out=None, err=None) -> int:
+    """Script mode's one run (the module docstring). Exit 2 for a run that
+    can't start, with nothing printed to ``out``; a read that fails is the
+    recap's own read-failure card, exit 0, as on the database path."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    if os.environ.get(PARAM_DRY_RUN_ENV, "").strip().lower() not in DRY_RUN_VALUES:
+        print(f"eod_report_generator: {PARAM_DRY_RUN_ENV} must be true or false", file=err)
+        return 2
+    url = os.environ.get(BROKER_URL_ENV, "").strip()
+    if not url:
+        print(f"eod_report_generator: {BROKER_URL_ENV} is unset", file=err)
+        return 2
+    window_hours = default_window_hours()
+    problems: List[str] = []
+    events = load_events_through_broker(url, window_hours=window_hours, problems=problems)
+    # The namespace exclusions are DEFAULT_EXCLUDE_NAMESPACES here: the script
+    # run's environment carries no EOD_EXCLUDE_NAMESPACES. TODO(#10787): the
+    # install's list is to come from the schedule settings, section
+    # eodEventWatcherDailyReport.excludeNamespaces; until that lands a script
+    # run reads no settings file.
+    summary = filter_and_aggregate_events(events)
+    cluster = os.environ.get(PARAM_CLUSTER_NAME_ENV, "").strip() or resolve_cluster_name()
+    report = generate_markdown_report(
+        summary, cluster_name=cluster, problems=problems, window_hours=window_hours
+    )
+    print(report, file=out)
+    return 0
+
+
 def main() -> None:
+    if len(sys.argv) <= 1 and script_mode():
+        sys.exit(run_script())
     parser = argparse.ArgumentParser(description="Deterministic k8s-event-watcher Daily Activity Recap")
     parser.add_argument("--db", help="Path to session_kv.db")
     parser.add_argument("--cluster-name", help="Cluster name override")

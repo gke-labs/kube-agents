@@ -897,8 +897,9 @@ check(
     "the subscription carrying chat_id/thread_id is deleted there",
 )
 
-# The gate. POST /v1/incidents is INSERT OR IGNORE and keeps the FIRST report
-# per thread, so a row written for a card that has nothing to apply is not a
+# The gate. POST /v1/incidents keeps the notifier's FIRST report per thread
+# (taking over only a row that names no source), so a row written for a card
+# that has nothing to apply is not a
 # wasted row — it is the row a later real report cannot replace, for the whole
 # of the table's 14-day TTL.
 TRIAGE = (

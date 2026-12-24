@@ -163,6 +163,15 @@ func CoreAgentBuiltinNames() []string {
 	return names
 }
 
+// CoreAgentReservedToolNames is every name core-agent itself may register
+// (built-ins, model tools, and skill tools), sorted. Neither an MCP tool nor a
+// remote session tool may take one of these names.
+func CoreAgentReservedToolNames() []string {
+	names := slices.Concat(CoreAgentBuiltinNames(), coreAgentModelTools, CoreAgentSkillTools)
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // CoreAgentGrant is a Policy as core-agent needs it.
 type CoreAgentGrant struct {
 	// Builtins are the built-in tools to register, sorted.
@@ -309,11 +318,8 @@ func (p Policy) CoreAgent(workspace string) (CoreAgentGrant, error) {
 // adapter's.
 func CheckMCPNames(servers map[string][]string) error {
 	seen := map[string]bool{}
-	for _, b := range CoreAgentBuiltinNames() {
-		seen[b] = true
-	}
-	for _, s := range slices.Concat(coreAgentModelTools, CoreAgentSkillTools) {
-		seen[s] = true
+	for _, n := range CoreAgentReservedToolNames() {
+		seen[n] = true
 	}
 	names := make([]string, 0, len(servers))
 	for server := range servers {

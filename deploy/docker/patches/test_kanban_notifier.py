@@ -1445,6 +1445,21 @@ class ActionableReportTest(unittest.TestCase):
         for result in (None, "", "   ", 0):
             self.assertFalse(actionable_report(result), result)
 
+    def test_the_shared_table_of_reports(self):
+        # The table session_kv_server, incident_context and the A2A gateway's
+        # ActionableReport are tested on too, so their copies of this check
+        # answer as this one does.
+        table = json.loads(
+            (
+                Path(__file__).resolve().parents[3]
+                / "agents/platform/plugins/incident_context/testdata/actionable_reports.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertTrue(table["cases"])
+        for case in table["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(actionable_report(case["report"]), case["actionable"])
+
 
 class StoreIncidentReportTest(unittest.TestCase):
     def test_a_completed_triage_report_is_stored_against_its_thread(self):
@@ -1463,6 +1478,17 @@ class StoreIncidentReportTest(unittest.TestCase):
         # The whole report, not the status line: "apply Option B" has to resolve
         # to the option, and the option is three quarters of the way down.
         self.assertIn("Option B (Add a larger node pool)", body["report"])
+
+    def test_the_row_is_named_kanban_triage(self):
+        # An `apply` acts only on rows whose source is on the apply list
+        # (session_kv_server.INCIDENT_APPLY_SOURCES); this is the source on it.
+        with captured_post() as posted:
+            store_incident_report(
+                Event("completed"), _Task(TRIAGE_REPORT), sub_with_thread()
+            )
+        body = posted_body(posted[0])
+        self.assertEqual(body["source"], "kanban-triage")
+        self.assertNotIn("replace", body, "the thread keeps its first report")
 
     def test_the_api_key_is_sent(self):
         # Every /v1/incidents route is authenticated. Without the header the

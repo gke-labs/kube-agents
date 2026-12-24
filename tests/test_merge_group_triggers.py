@@ -38,8 +38,11 @@ _POOL_LABEL = "kube-agents-ubuntu-latest"
 #: `runs-on` to the hosted label alone, which this test accepts.
 _UPSTREAM = "gke-labs/kube-agents"
 _HOSTED_LABEL = "ubuntu-24.04"
+_POOL_IN_UPSTREAM_ONLY = f"${{{{ github.repository == '{_UPSTREAM}' && '{_POOL_LABEL}' || '{_HOSTED_LABEL}' }}}}"
 _REQUIRED_JOBS_ON_THE_POOL = {
-    ("python-tests.yml", "test-shard"): f"${{{{ github.repository == '{_UPSTREAM}' && '{_POOL_LABEL}' || '{_HOSTED_LABEL}' }}}}",
+    ("a2a-test.yml", "test"): _POOL_IN_UPSTREAM_ONLY,
+    ("k8sapiproxy-test.yml", "test"): _POOL_IN_UPSTREAM_ONLY,
+    ("python-tests.yml", "test-shard"): _POOL_IN_UPSTREAM_ONLY,
 }
 #: How a workflow expression starts. A `runs-on` that is one takes its label
 #: from somewhere this test does not read, a matrix for example.

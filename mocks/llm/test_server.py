@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+import weakref
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -29,9 +30,12 @@ from mocks.llm.server import (
     MockLLMState,
     decide_response,
     make_handler,
+    make_sigterm_handler,
     split_reply,
     validate_payload,
 )
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOOPBACK_HOST = "127.0.0.1"
@@ -116,7 +120,7 @@ class TestRequestHandling(unittest.TestCase):
         self.state = MockLLMState(sse_delay_ms=0)
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
         self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
 
@@ -192,7 +196,7 @@ class TestRequestHandling(unittest.TestCase):
 
     def test_a_connection_that_sends_nothing_is_closed(self) -> None:
         srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state, SHORT_SOCKET_TIMEOUT_S))
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=IDLE_CLOSE_DEADLINE_S) as idle:
@@ -213,6 +217,32 @@ class TestRequestHandling(unittest.TestCase):
             "".join(frame["choices"][0]["delta"]["content"] for frame in frames),
             "Mock fleet status verified: all virtual clusters reachable and healthy.",
         )
+
+
+class _Referent:
+    """An object a weak reference can point at."""
+
+
+class TestSigtermHandler(unittest.TestCase):
+    def test_a_sigterm_taken_inside_a_weakref_callback_still_stops_the_server(self) -> None:
+        # Python runs a signal handler in the frame the main thread is in. When
+        # that frame is a weakref callback, an exception the handler raises is
+        # printed and dropped, so a handler that stops the server by raising
+        # leaves it running. The callback below puts the handler in that frame.
+        srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(MockLLMState(sse_delay_ms=0)))
+        thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True
+        )
+        thread.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        on_sigterm = make_sigterm_handler(srv)
+        referent = _Referent()
+        ref = weakref.ref(referent, lambda _ref: on_sigterm(signal.SIGTERM, None))
+        del referent
+        self.assertIsNone(ref())
+        thread.join(STOP_DEADLINE_S)
+        self.assertFalse(thread.is_alive(), "serve_forever did not return after the SIGTERM handler ran")
 
 
 class TestProcess(unittest.TestCase):
@@ -346,7 +376,7 @@ class TestMockLLMServer(unittest.TestCase):
         state = MockLLMState(sse_delay_ms=1)
         srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(state))
         port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             status, raw_body = self._post_completions(
@@ -439,7 +469,7 @@ class TestMockLLMServer(unittest.TestCase):
         state = MockLLMState(sse_delay_ms=0)
         srv = ThreadingHTTPServer((LOOPBACK_HOST, 0), make_handler(state))
         port = srv.server_address[1]
-        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         thread.start()
         try:
             for bad_body in (b"[1, 2, 3]", b"null", b"\xff\xfe", b"{not-json"):

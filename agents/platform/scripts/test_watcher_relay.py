@@ -6,9 +6,11 @@ two events with a pause between them. `GoogleApiRelay.fetch` runs for real;
 only the connections are pointed at the fakes and the token is fixed.
 """
 
+import gzip
 import http.client
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -20,6 +22,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -27,6 +30,8 @@ from unittest import mock
 import credential_proxy
 import mcp_external_transport
 import mcp_policy
+import scope_exclude
+import scope_policy
 import watcher_policy
 from credential_proxy import CredentialProxyHandler, Policy
 
@@ -76,6 +81,7 @@ POD_METADATA_PROJECTED = {
 # the broker closes its side.
 SHORT_IDLE_S = 0.5
 CLOSE_WAIT_S = 5
+TCP_CLOSE_WAIT_S = 3.0
 SETTLE_S = 0.5
 UNREAD_STREAM_CHUNK = b"a" * (64 * 1024)
 # Captured before any test points the seam at a fake.
@@ -445,7 +451,7 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         cluster = json.loads(body)
         self.assertEqual(cluster["masterAuth"], {"clusterCaCertificate": "Q0EtUEVN"})
-        self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth"})
+        self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth", "nodePools"})
         self.assertNotIn(b"S0VZ", body)
         [(_, upstream_path, _, _)] = self.google_requests
         self.assertEqual(
@@ -656,10 +662,126 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
         self.assertIn(("kagents-dev", "us-east4", "fleet-a"), CredentialProxyHandler.watcher_endpoints)
 
+    def test_an_idle_watch_over_tcp_closes_promptly_when_the_downstream_watcher_disconnects(self):
+        # On real Linux TCP sockets, closing the peer sends TCP FIN, which
+        # puts the broker socket in CLOSE_WAIT and delivers POLLIN | POLLRDHUP
+        # rather than POLLHUP. The broker must still reap the idle watch
+        # handler and close the upstream API server connection in < 3 s.
+        self.idle_watch = True
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+            sock.sendall(
+                f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+            )
+            rfile = sock.makefile("rb")
+            status_line = rfile.readline()
+            self.assertIn(b"200", status_line)
+            while rfile.readline() not in (b"\r\n", b""):
+                pass
+            first = rfile.readline()
+            self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+            rfile.close()
+            closed_at = time.monotonic()
+            sock.close()
+            reaped = self.idle_watch_closed.wait(timeout=TCP_CLOSE_WAIT_S)
+            elapsed = time.monotonic() - closed_at
+            self.assertTrue(
+                reaped,
+                f"broker did not close upstream TCP watch connection within {TCP_CLOSE_WAIT_S:.1f}s after peer FIN (waited {elapsed:.2f}s)",
+            )
+            time.sleep(SETTLE_S)
+        self.assertFalse(any("upstream failed" in line for line in logs.output), logs.output)
+        self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
+        self.assertIn(("kagents-dev", "us-east4", "fleet-a"), CredentialProxyHandler.watcher_endpoints)
+
+    def test_an_idle_watch_over_tcp_closes_promptly_without_pollrdhup_via_msg_peek(self):
+        # On platforms where select.POLLRDHUP is unavailable (0), closing a
+        # real TCP peer must still reap the idle watch via POLLIN + MSG_PEEK EOF.
+        self.idle_watch = True
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with mock.patch.object(credential_proxy, "WATCHER_TCP_POLLRDHUP", 0):
+            with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10)
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+                )
+                rfile = sock.makefile("rb")
+                status_line = rfile.readline()
+                self.assertIn(b"200", status_line)
+                while rfile.readline() not in (b"\r\n", b""):
+                    pass
+                first = rfile.readline()
+                self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+                rfile.close()
+                closed_at = time.monotonic()
+                sock.close()
+                reaped = self.idle_watch_closed.wait(timeout=TCP_CLOSE_WAIT_S)
+                elapsed = time.monotonic() - closed_at
+                self.assertTrue(
+                    reaped,
+                    f"broker did not close upstream TCP watch via MSG_PEEK within {TCP_CLOSE_WAIT_S:.1f}s (waited {elapsed:.2f}s)",
+                )
+                time.sleep(SETTLE_S)
+        self.assertFalse(any("upstream failed" in line for line in logs.output), logs.output)
+        self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
+
+    def test_an_active_watch_over_tcp_keeps_streaming_without_false_disconnects(self):
+        # An active full-duplex HTTP/1.1 watch over a real loopback TCP socket
+        # must deliver all events across multiple poll intervals without false
+        # disconnects.
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):
+            with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+                )
+                rfile = sock.makefile("rb")
+                try:
+                    status_line = rfile.readline()
+                    self.assertIn(b"200", status_line)
+                    while rfile.readline() not in (b"\r\n", b""):
+                        pass
+                    body = rfile.read()
+                finally:
+                    rfile.close()
+        self.assertEqual(
+            ["e1", "e2"],
+            [json.loads(line)["object"]["metadata"]["name"] for line in body.splitlines()],
+        )
+
+    def test_an_idle_watch_over_tcp_with_unread_client_bytes_still_streams(self):
+        # Unexpected unread client bytes on a TCP watch socket must not be
+        # mistaken for EOF (disconnect) and must not prevent subsequent events
+        # from streaming cleanly.
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):
+            with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=10) as sock:
+                sock.sendall(
+                    f"GET {path} HTTP/1.1\r\nHost: broker\r\nAuthorization: Bearer watcher-token\r\n\r\n".encode()
+                )
+                rfile = sock.makefile("rb")
+                try:
+                    status_line = rfile.readline()
+                    self.assertIn(b"200", status_line)
+                    while rfile.readline() not in (b"\r\n", b""):
+                        pass
+                    first = rfile.readline()
+                    self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+                    sock.sendall(b"X")
+                    rest = rfile.read()
+                finally:
+                    rfile.close()
+        self.assertEqual(
+            ["e2"],
+            [json.loads(line)["object"]["metadata"]["name"] for line in rest.splitlines()],
+        )
+
     def test_a_half_closed_watch_client_keeps_streaming(self):
-        # An HTTP/1.1 client that calls shutdown(SHUT_WR) after sending GET is
-        # still reading the response; _wait_for_watch_read must not treat EOF
-        # on the client socket as a disconnect and cut the watch stream.
+        # On the Envoy Unix socket, an HTTP/1.1 client that calls
+        # shutdown(SHUT_WR) after sending GET is still reading the response;
+        # _wait_for_watch_read must not treat EOF on the Unix client socket as
+        # a disconnect and cut the watch stream.
         sock_path = self._start_unix_broker()
         path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
         with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):
@@ -2040,6 +2162,696 @@ class GoogleApiRelayProxyTLSTest(unittest.TestCase):
         self.assertIn("bigquery.googleapis.com", body["message"])
         self.assertIn("*.googleapis.com", body["message"])
         self.assertEqual(bq_proxy.inner_requests, [])
+
+
+class WatcherMonitoringRelayTest(unittest.TestCase):
+    """End-to-end socket tests for `/v1/watcher/gcp/monitoring.<universe>/v3/projects/<p>/timeSeries`."""
+
+    PROJECT = "kagents-dev"
+    START = "2026-12-22T18:00:00Z"
+    END = "2026-12-22T18:15:00Z"
+
+    def setUp(self):
+        owner = self
+        self.google_requests = []
+        self.upstream_status = 200
+        self.upstream_body = json.dumps({"timeSeries": []}).encode("utf-8")
+        self.upstream_headers = {"Content-Type": "application/json"}
+        self.on_upstream_request = None
+
+        class Google(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):  # noqa: N802
+                owner.google_requests.append(("GET", self.path, dict(self.headers)))
+                if owner.on_upstream_request is not None:
+                    owner.on_upstream_request(self.path)
+                body = owner.upstream_body
+                self.send_response(owner.upstream_status)
+                for key, value in owner.upstream_headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                owner.google_requests.append(("POST", self.path, dict(self.headers), self.rfile.read(length)))
+                body = b'{"receivedMessages":[]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                return
+
+        self.google = ThreadingHTTPServer(("127.0.0.1", 0), Google)
+        threading.Thread(target=self.google.serve_forever, daemon=True).start()
+        self.addCleanup(self.google.server_close)
+        self.addCleanup(self.google.shutdown)
+        google_port = self.google.server_address[1]
+
+        class FakeRelay(credential_proxy.GoogleApiRelay):
+            def authorization_header(self):
+                return "Bearer broker-token"
+
+            def connection(self, host):
+                return http.client.HTTPConnection("127.0.0.1", google_port, timeout=5)
+
+        for attribute in (
+            "api_relay",
+            "authenticator",
+            "policy",
+            "max_request_bytes",
+            "watcher_subscription",
+            "platform_pubsub_subscriptions",
+            "exclusions",
+            "universe_domain",
+        ):
+            self.addCleanup(
+                self._restore,
+                attribute,
+                attribute in CredentialProxyHandler.__dict__,
+                CredentialProxyHandler.__dict__.get(attribute),
+            )
+        CredentialProxyHandler.api_relay = FakeRelay()
+        CredentialProxyHandler.policy = Policy(rules=[], blocked_message="blocked")
+        CredentialProxyHandler.max_request_bytes = 1 << 20
+        CredentialProxyHandler.watcher_subscription = SUB
+        CredentialProxyHandler.platform_pubsub_subscriptions = frozenset({SUB})
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: "",
+            holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        # Isolate management-project env from the host so exclude.projects tests are hermetic.
+        mgmt_patcher = mock.patch.dict(os.environ, {scope_policy.MANAGEMENT_PROJECT_ENV: ""})
+        mgmt_patcher.start()
+        self.addCleanup(mgmt_patcher.stop)
+
+        authenticator = credential_proxy.ServiceAccountAuthenticator(
+            audience_roles={
+                "kubeagents-credential-proxy": credential_proxy.CALLER_ROLE_SHELL,
+                "kubeagents-credential-proxy-chat": credential_proxy.CALLER_ROLE_CHAT,
+                "kubeagents-credential-proxy-watcher": credential_proxy.CALLER_ROLE_WATCHER,
+            },
+            allowed_callers=frozenset({CALLER}),
+            api_host="10.0.0.1",
+            api_port="443",
+            ca_file="",
+            token_file="/nonexistent",
+            cache_seconds=0.0,
+        )
+        roles = {
+            "shell-token": credential_proxy.CALLER_ROLE_SHELL,
+            "chat-token": credential_proxy.CALLER_ROLE_CHAT,
+            "watcher-token": credential_proxy.CALLER_ROLE_WATCHER,
+        }
+
+        def fake_review(token):
+            if token not in roles:
+                raise credential_proxy.AuthenticationError("not our token")
+            return credential_proxy.Principal(workload=CALLER, uid="sa-uid", role=roles[token])
+
+        authenticator._review = fake_review
+        CredentialProxyHandler.authenticator = authenticator
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    @staticmethod
+    def _restore(attribute, was_set, original):
+        if was_set:
+            setattr(CredentialProxyHandler, attribute, original)
+        elif attribute in CredentialProxyHandler.__dict__:
+            delattr(CredentialProxyHandler, attribute)
+
+    def _request(self, method, path, token="watcher-token", body=None, response_headers=None):
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            if response_headers is not None:
+                response_headers.update(response.getheaders())
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    @classmethod
+    def _stage1_url(cls, *, host=watcher_policy.MONITORING_HOST, project=None, cluster_expr='"fleet-a"', extra=None):
+        proj = project or cls.PROJECT
+        filt = (
+            f'metric.type="{watcher_policy.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{proj}"'
+            f' AND resource.labels.cluster_name={cluster_expr}'
+        )
+        pairs = [("filter", filt), ("interval.startTime", cls.START), ("interval.endTime", cls.END), ("view", "FULL")]
+        if extra:
+            pairs.extend(extra)
+        return f"/v1/watcher/gcp/{host}/v3/projects/{proj}/timeSeries?{urllib.parse.urlencode(pairs)}"
+
+    @classmethod
+    def _stage2_url(
+        cls,
+        *,
+        host=watcher_policy.MONITORING_HOST,
+        project=None,
+        location="us-central1",
+        cluster="fleet-a",
+        entity="Scale-Out",
+        extra=None,
+    ):
+        proj = project or cls.PROJECT
+        filt = (
+            f'metric.type="{watcher_policy.MONITORING_METRIC_FAILED_PROVISIONING}"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{proj}"'
+            f' AND resource.labels.location="{location}"'
+            f' AND resource.labels.cluster_name="{cluster}"'
+            f' AND resource.labels.entity_name="{entity}"'
+        )
+        pairs = [
+            ("filter", filt),
+            ("interval.startTime", cls.START),
+            ("interval.endTime", cls.END),
+            ("view", "FULL"),
+            ("aggregation.alignmentPeriod", "86400s"),
+            ("aggregation.perSeriesAligner", "ALIGN_SUM"),
+        ]
+        if extra:
+            pairs.extend(extra)
+        return f"/v1/watcher/gcp/{host}/v3/projects/{proj}/timeSeries?{urllib.parse.urlencode(pairs)}"
+
+    @staticmethod
+    def _series(project, location, cluster, value="2"):
+        return {
+            "resource": {
+                "type": "k8s_entity",
+                "labels": {"project_id": project, "location": location, "cluster_name": cluster},
+            },
+            "points": [{"value": {"int64Value": value}}],
+        }
+
+    def test_stage1_rebuilds_query_forwards_broker_token_and_omits_empty_execution_errors(self):
+        keep = self._series(self.PROJECT, "us-central1", "fleet-a")
+        foreign = self._series("other-proj", "us-central1", "fleet-a")
+        self.upstream_body = json.dumps(
+            {
+                "timeSeries": [keep, foreign],
+                "nextPageToken": "page-2",
+                "unit": "1",
+                "executionErrors": [],
+            }
+        ).encode("utf-8")
+        self.upstream_headers = {"Content-Type": "text/plain; charset=utf-8"}
+        # Reordered params and spaced one_of must be rebuilt canonically upstream.
+        reordered = urllib.parse.urlencode(
+            [
+                ("prettyPrint", "false"),
+                ("pageSize", "20000"),
+                ("view", "FULL"),
+                ("interval.endTime", self.END),
+                (
+                    "filter",
+                    f'resource.labels.cluster_name=one_of("fleet-a", "fleet-b")'
+                    f' AND resource.labels.project_id="{self.PROJECT}"'
+                    f' AND resource.labels.entity_type="ComputeClass"'
+                    f' AND resource.type="k8s_entity"'
+                    f' AND metric.labels.reason="unable_to_provision"'
+                    f' AND metric.labels.type="user_pod"'
+                    f' AND metric.type="{watcher_policy.MONITORING_METRIC_PENDING_PODS}"',
+                ),
+                ("interval.startTime", self.START),
+            ]
+        )
+        resp_headers = {}
+        status, body = self._request(
+            "GET",
+            f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?{reordered}",
+            response_headers=resp_headers,
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(resp_headers.get("Content-Type"), "application/json")
+        self.assertEqual(json.loads(body), {"timeSeries": [keep], "nextPageToken": "page-2", "unit": "1"})
+        [(method, upstream_path, headers)] = self.google_requests
+        self.assertEqual(method, "GET")
+        self.assertEqual(headers["Authorization"], "Bearer broker-token")
+        # Upstream receives rebuilt query (starts with filter=metric.type=..., no space in one_of).
+        self.assertTrue(upstream_path.startswith(f"/v3/projects/{self.PROJECT}/timeSeries?filter=metric.type%3D"), upstream_path)
+        self.assertIn("one_of%28%22fleet-a%22%2C%22fleet-b%22%29", upstream_path)
+
+    def test_stage2_relays_with_required_aggregation_and_ai_zone_and_builtin_class(self):
+        keep = self._series(self.PROJECT, "us-central1-ai1a", "fleet-a", value="4")
+        self.upstream_body = json.dumps({"timeSeries": [keep]}).encode("utf-8")
+        status, body = self._request("GET", self._stage2_url(location="us-central1-ai1a", entity="Scale-Out"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body), {"timeSeries": [keep]})
+        [(_, upstream_path, _)] = self.google_requests
+        self.assertIn("aggregation.alignmentPeriod=86400s", upstream_path)
+        self.assertIn("aggregation.perSeriesAligner=ALIGN_SUM", upstream_path)
+
+    def test_container_and_pubsub_query_allowlists_remain_unchanged(self):
+        self.assertEqual(credential_proxy.WATCHER_GCP_QUERY_KEYS, frozenset({"alt", "prettyPrint"}))
+        for method, path, token, body in (
+            ("GET", "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a?filter=x", "watcher-token", None),
+            ("POST", f"/v1/watcher/gcp/pubsub.googleapis.com/v1/{SUB}:pull?pageSize=10", "watcher-token", b'{"maxMessages":1}'),
+            ("POST", f"/v1/pubsub/gcp/pubsub.googleapis.com/v1/{SUB}:pull?filter=x", "chat-token", b'{"maxMessages":1}'),
+            ("GET", f"/v1/pubsub/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?filter=x", "chat-token", None),
+        ):
+            with self.subTest(path=path):
+                status, resp = self._request(method, path, token=token, body=body)
+                self.assertEqual(status, 400, resp)
+                self.assertEqual(json.loads(resp)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        # /v1/pubsub/gcp/ also refuses monitoring.googleapis.com outright.
+        status, resp = self._request(
+            "GET",
+            f"/v1/pubsub/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?alt=json",
+            token="chat-token",
+        )
+        self.assertEqual(status, 403, resp)
+        self.assertEqual(json.loads(resp)["rule"], watcher_policy.RULE_PUBSUB_ROUTE)
+        self.assertEqual(self.google_requests, [])
+
+    def test_monitoring_refuses_bad_methods_paths_semicolons_duplicates_and_boundaries(self):
+        valid_url = self._stage1_url()
+        for label, method, url, expected_status, expected_key, expected_val in (
+            ("raw_semicolon", "GET", valid_url + ";alt=json", 400, "code", credential_proxy.API_RELAY_BAD_QUERY),
+            ("encoded_semicolon_upper", "GET", valid_url + "&pageToken=abc%3Bdef", 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("encoded_semicolon_lower", "GET", valid_url + "&pageToken=abc%3bdef", 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("dup_filter", "GET", valid_url + "&filter=x", 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("dup_pageSize", "GET", self._stage1_url(extra=[("pageSize", "1"), ("pageSize", "2")]), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("pageSize_0", "GET", self._stage1_url(extra=[("pageSize", "0")]), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("pageSize_20001", "GET", self._stage1_url(extra=[("pageSize", "20001")]), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("one_of_0", "GET", self._stage1_url(cluster_expr="one_of()"), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("one_of_51", "GET", self._stage1_url(cluster_expr="one_of(" + ",".join(f'"c-{i}"' for i in range(51)) + ")"), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("stage1_agg", "GET", self._stage1_url(extra=[("aggregation.perSeriesAligner", "ALIGN_SUM")]), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("stage2_reducer", "GET", self._stage2_url(extra=[("aggregation.crossSeriesReducer", "REDUCE_SUM")]), 403, "rule", watcher_policy.RULE_GCP_QUERY),
+            ("project_number", "GET", f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/123456789012/timeSeries?view=FULL", 403, "rule", watcher_policy.RULE_GCP_ROUTE),
+            ("alertPolicies", "GET", f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/alertPolicies", 403, "rule", watcher_policy.RULE_GCP_ROUTE),
+            ("metricDescriptors", "GET", f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/metricDescriptors", 403, "rule", watcher_policy.RULE_GCP_ROUTE),
+            ("query_verb", "GET", f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries:query", 403, "rule", watcher_policy.RULE_GCP_ROUTE),
+            ("post_method", "POST", valid_url, 403, "rule", watcher_policy.RULE_GCP_METHOD),
+        ):
+            with self.subTest(case=label):
+                status, body = self._request(method, url, body=b"{}" if method == "POST" else None)
+                self.assertEqual(status, expected_status, body)
+                self.assertEqual(json.loads(body)[expected_key], expected_val, body)
+        self.assertEqual(self.google_requests, [])
+
+    def test_scope_exclusions_holds_and_unreadable_files_fail_closed(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        scope_file = os.path.join(tmpdir.name, "scope.json")
+        hold_file = os.path.join(tmpdir.name, "hold.json")
+
+        def write_files(scope_obj, hold_obj):
+            with open(scope_file, "w", encoding="utf-8") as f:
+                json.dump(scope_obj, f)
+            with open(hold_file, "w", encoding="utf-8") as f:
+                json.dump(hold_obj, f)
+            CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+                path=lambda: scope_file,
+                holds=scope_exclude.Holds(path=lambda: hold_file),
+            )
+
+        # 1. Stage 1 drops excluded & held clusters while keeping unblocked cluster;
+        #    Stage 2 refuses excluded or held single cluster BEFORE calling upstream.
+        write_files(
+            {"exclude": {"projects": [], "clusters": [{"projectId": self.PROJECT, "location": "us-central1", "clusterName": "fleet-excl"}]}},
+            {"all": False, "clusters": [{"projectId": self.PROJECT, "location": "us-central1", "clusterName": "fleet-held"}], "reason": "maint"},
+        )
+        ok_series = self._series(self.PROJECT, "us-central1", "fleet-ok")
+        excl_series = self._series(self.PROJECT, "us-central1", "fleet-excl")
+        held_series = self._series(self.PROJECT, "us-central1", "fleet-held")
+        self.upstream_body = json.dumps({"timeSeries": [ok_series, excl_series, held_series]}).encode("utf-8")
+
+        status, body = self._request("GET", self._stage1_url(cluster_expr='one_of("fleet-ok","fleet-excl","fleet-held")'))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body), {"timeSeries": [ok_series]})
+        self.assertEqual(len(self.google_requests), 1)
+        self.google_requests.clear()
+
+        status, body = self._request("GET", self._stage2_url(cluster="fleet-excl"))
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_EXCLUDED_CLUSTER)
+        status, body = self._request("GET", self._stage2_url(cluster="fleet-held"))
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_HELD_CLUSTER)
+        self.assertEqual(self.google_requests, [])
+
+        # 2. spec.hold.all refuses both Stage 1 and Stage 2 before upstream.
+        write_files({"exclude": {"projects": [], "clusters": []}}, {"all": True, "clusters": [], "reason": "freeze"})
+        for url in (self._stage1_url(), self._stage2_url()):
+            status, body = self._request("GET", url)
+            self.assertEqual(status, 403, body)
+            self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_HELD_CLUSTER)
+        self.assertEqual(self.google_requests, [])
+
+        # 3. exclude.projects refuses matching project before upstream, except the
+        #    configured management project (CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT).
+        write_files({"exclude": {"projects": [self.PROJECT, "other-excl"], "clusters": []}}, {"all": False, "clusters": []})
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_EXCLUDED_CLUSTER)
+        self.assertEqual(self.google_requests, [])
+
+        self.upstream_body = json.dumps({"timeSeries": [ok_series]}).encode("utf-8")
+        with mock.patch.dict(os.environ, {scope_policy.MANAGEMENT_PROJECT_ENV: f" {self.PROJECT} "}):
+            status, body = self._request("GET", self._stage1_url())
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body), {"timeSeries": [ok_series]})
+            status, body = self._request("GET", self._stage1_url(project="other-excl"))
+            self.assertEqual(status, 403, body)
+            self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_EXCLUDED_CLUSTER)
+        self.assertEqual(len(self.google_requests), 1)
+        self.google_requests.clear()
+
+        # 4. Unreadable scope.json / hold.json fail closed pre-fetch.
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: os.path.join(tmpdir.name, "missing-scope.json"),
+            holds=scope_exclude.Holds(path=lambda: hold_file),
+        )
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_EXCLUDE_UNREADABLE)
+
+        write_files({"exclude": {"projects": [], "clusters": []}}, {"all": False, "clusters": []})
+        with open(hold_file, "w", encoding="utf-8") as f:
+            f.write("{not valid json")
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: scope_file,
+            holds=scope_exclude.Holds(path=lambda: hold_file),
+        )
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_HOLD_UNREADABLE)
+        self.assertEqual(self.google_requests, [])
+
+        # 5. Mid-request corruption of scope.json or hold.json fails closed even on empty `{}` 200 body!
+        for target_file, expected_rule in (
+            (scope_file, scope_exclude.RULE_EXCLUDE_UNREADABLE),
+            (hold_file, scope_exclude.RULE_HOLD_UNREADABLE),
+        ):
+            with self.subTest(mid_request=expected_rule):
+                write_files({"exclude": {"projects": [], "clusters": []}}, {"all": False, "clusters": []})
+                self.upstream_body = b"{}"
+
+                def corrupt(_path, path_to_corrupt=target_file):
+                    with open(path_to_corrupt, "w", encoding="utf-8") as f:
+                        f.write("not json")
+
+                self.on_upstream_request = corrupt
+                try:
+                    status, body = self._request("GET", self._stage1_url())
+                finally:
+                    self.on_upstream_request = None
+                self.assertEqual(status, 403, body)
+                self.assertEqual(json.loads(body)["rule"], expected_rule)
+
+        # 5b. Corruption of hold.json after the post-fetch scope check, during per-series
+        #     filtering, still fails closed via the handler's ExcludedCluster catch.
+        write_files({"exclude": {"projects": [], "clusters": []}}, {"all": False, "clusters": []})
+        self.upstream_body = json.dumps({"timeSeries": [ok_series]}).encode("utf-8")
+        real_filter = watcher_policy.filter_monitoring_timeseries
+
+        def corrupt_during_filter(body_bytes, project_id, is_blocked):
+            with open(hold_file, "w", encoding="utf-8") as f:
+                f.write("not json")
+            return real_filter(body_bytes, project_id, is_blocked)
+
+        with mock.patch.object(watcher_policy, "filter_monitoring_timeseries", side_effect=corrupt_during_filter):
+            status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], scope_exclude.RULE_HOLD_UNREADABLE)
+
+        # 6. _is_excluded_or_held_cluster propagates unreadable errors fail-closed
+        #    while returning True for excluded/held clusters.
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.exclusions = scope_exclude.Exclusions(
+            path=lambda: os.path.join(tmpdir.name, "missing-scope.json"),
+            holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        with self.assertRaises(scope_exclude.ExcludedCluster) as ctx:
+            handler._is_excluded_or_held_cluster(self.PROJECT, "us-central1", "fleet-a")
+        self.assertEqual(ctx.exception.rule, scope_exclude.RULE_EXCLUDE_UNREADABLE)
+
+        handler.exclusions = scope_exclude.Exclusions(
+            path=lambda: "",
+            holds=scope_exclude.Holds(path=lambda: os.path.join(tmpdir.name, "missing-hold.json")),
+        )
+        with self.assertRaises(scope_exclude.ExcludedCluster) as ctx:
+            handler._is_excluded_or_held_cluster(self.PROJECT, "us-central1", "fleet-a")
+        self.assertEqual(ctx.exception.rule, scope_exclude.RULE_HOLD_UNREADABLE)
+
+    def test_upstream_malformed_coded_over_cap_redirect_and_error_handling(self):
+        # 1. Malformed 200 JSON -> 502 UPSTREAM_UNRELAYABLE.
+        for bad in (b"not json", b"[]", b'{"timeSeries":"oops"}'):
+            with self.subTest(bad=bad):
+                self.upstream_status = 200
+                self.upstream_headers = {"Content-Type": "application/json"}
+                self.upstream_body = bad
+                status, body = self._request("GET", self._stage1_url())
+                self.assertEqual(status, 502, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+        # 2. Compressed (Content-Encoding: gzip) -> 502 (both on 200 and non-200 error bodies,
+        #    and even if bytes look like JSON); identity -> 200.
+        for coded_status, coded_body in (
+            (200, gzip.compress(b'{"timeSeries":[]}')),
+            (200, b'{"timeSeries":[]}'),
+            (403, gzip.compress(b'{"error":{"code":403}}')),
+        ):
+            with self.subTest(coded_status=coded_status, body_len=len(coded_body)):
+                self.upstream_status = coded_status
+                self.upstream_headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+                self.upstream_body = coded_body
+                status, body = self._request("GET", self._stage1_url())
+                self.assertEqual(status, 502, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+        self.upstream_status = 200
+        self.upstream_headers = {"Content-Type": "application/json", "Content-Encoding": "identity"}
+        self.upstream_body = b'{"timeSeries":[]}'
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 200, body)
+
+        # 3. 8 MiB cap (pin constant and test exact B / B+1 boundary under a smaller patched cap).
+        self.assertEqual(credential_proxy.API_RELAY_MAX_RESPONSE_BYTES, 8 * 1024 * 1024)
+        self.upstream_headers = {"Content-Type": "application/json"}
+        payload = json.dumps({"timeSeries": [], "nextPageToken": "x" * 200}).encode("utf-8")
+        self.upstream_body = payload
+        with mock.patch.object(credential_proxy, "API_RELAY_MAX_RESPONSE_BYTES", len(payload)):
+            status, _ = self._request("GET", self._stage1_url())
+            self.assertEqual(status, 200)
+        with mock.patch.object(credential_proxy, "API_RELAY_MAX_RESPONSE_BYTES", len(payload) - 1):
+            status, body = self._request("GET", self._stage1_url())
+            self.assertEqual(status, 502, body)
+            self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+        # 4. Upstream 302 -> 502; upstream 403 (e.g. missing IAM) passes through.
+        self.upstream_status = 302
+        self.upstream_headers = {"Location": "https://evil.example/"}
+        self.upstream_body = b""
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+        self.upstream_status = 403
+        self.upstream_headers = {"Content-Type": "application/json"}
+        self.upstream_body = b'{"error":{"code":403,"message":"missing roles/monitoring.viewer"}}'
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 403, body)
+        self.assertIn(b"roles/monitoring.viewer", body)
+
+        # 5. Non-200 2xx responses (201, 202, 206) still run scope/hold re-check,
+        #    timeSeries[] filtering, empty executionErrors omission, and JSON Content-Type;
+        #    empty 204 fails closed with 502 UPSTREAM_UNRELAYABLE.
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        scope_file = os.path.join(tmpdir.name, "scope.json")
+        with open(scope_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {"exclude": {"projects": [], "clusters": [{"projectId": self.PROJECT, "location": "us-central1", "clusterName": "fleet-excl"}]}},
+                f,
+            )
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: scope_file,
+            holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        keep_s = self._series(self.PROJECT, "us-central1", "fleet-ok")
+        excl_s = self._series(self.PROJECT, "us-central1", "fleet-excl")
+        foreign_s = self._series("other-proj", "us-central1", "fleet-ok")
+        for status_2xx in (201, 202, 206):
+            with self.subTest(status_2xx=status_2xx):
+                self.upstream_status = status_2xx
+                self.upstream_headers = {"Content-Type": "text/plain"}
+                self.upstream_body = json.dumps(
+                    {"timeSeries": [keep_s, excl_s, foreign_s], "executionErrors": []}
+                ).encode("utf-8")
+                resp_headers = {}
+                status, body = self._request("GET", self._stage1_url(), response_headers=resp_headers)
+                self.assertEqual(status, status_2xx, body)
+                self.assertEqual(resp_headers.get("Content-Type"), "application/json")
+                self.assertEqual(json.loads(body), {"timeSeries": [keep_s]})
+
+        self.upstream_status = 204
+        self.upstream_headers = {"Content-Type": "application/json"}
+        self.upstream_body = b""
+        status, body = self._request("GET", self._stage1_url())
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+        # 6. Non-empty or malformed executionErrors fails closed with 502
+        #    MONITORING_EXECUTION_ERRORS and leaks zero upstream text or partial series,
+        #    while absent, empty [], and null executionErrors relay 200 cleanly.
+        for clean_doc in (
+            {"timeSeries": [keep_s]},
+            {"timeSeries": [keep_s], "executionErrors": []},
+            {"timeSeries": [keep_s], "executionErrors": None},
+        ):
+            with self.subTest(clean_execution_errors=clean_doc.get("executionErrors", "<absent>")):
+                self.upstream_status = 200
+                self.upstream_headers = {"Content-Type": "application/json"}
+                self.upstream_body = json.dumps(clean_doc).encode("utf-8")
+                status, body = self._request("GET", self._stage1_url())
+                self.assertEqual(status, 200, body)
+                parsed_body = json.loads(body)
+                self.assertEqual(parsed_body, {"timeSeries": [keep_s]})
+                self.assertNotIn("executionErrors", parsed_body)
+
+        for status_2xx, partial_doc in (
+            (200, {"timeSeries": [], "executionErrors": [{"code": 13, "message": "secret-metrics-scope-project"}]}),
+            (200, {"timeSeries": [keep_s], "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}]}),
+            (206, {"timeSeries": [keep_s], "executionErrors": [{"code": 7, "message": "secret-metrics-scope-project"}]}),
+            (200, {"timeSeries": [], "executionErrors": {"code": 13, "message": "secret-metrics-scope-project"}}),
+            (200, {"timeSeries": [], "executionErrors": "secret-metrics-scope-project"}),
+            (200, {"timeSeries": [], "executionErrors": {}}),
+            (200, {"timeSeries": [], "executionErrors": ""}),
+            (200, {"timeSeries": [], "executionErrors": 0}),
+            (200, {"timeSeries": [], "executionErrors": False}),
+        ):
+            with self.subTest(status_2xx=status_2xx, partial_exec_errors=partial_doc["executionErrors"]):
+                self.upstream_status = status_2xx
+                self.upstream_headers = {"Content-Type": "application/json"}
+                self.upstream_body = json.dumps(partial_doc).encode("utf-8")
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as log_ctx:
+                    status, body = self._request("GET", self._stage1_url())
+                self.assertEqual(status, 502, body)
+                self.assertNotIn(b"secret-metrics-scope-project", body)
+                self.assertNotIn(b"timeSeries", body)
+                payload = json.loads(body)
+                self.assertEqual(payload["code"], credential_proxy.WATCHER_GCP_MONITORING_PARTIAL_CODE)
+                self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_MONITORING_PARTIAL_ERROR)
+                self.assertTrue(
+                    any(
+                        re.fullmatch(r"watcher gcp partial monitoring response request_id=[0-9a-f-]+", rec.getMessage())
+                        for rec in log_ctx.records
+                    ),
+                    log_ctx.output,
+                )
+                for msg in log_ctx.output:
+                    self.assertNotIn("secret-metrics-scope-project", msg)
+                    self.assertNotIn("timeSeries", msg)
+                    self.assertNotIn(self.PROJECT, msg)
+
+    def test_rebuilt_query_length_cap_and_expansion_boundary(self):
+        # Raw query under 8192 bytes that expands past API_RELAY_MAX_QUERY_BYTES
+        # after percent-encoding (e.g. raw `/` -> `%2F`) is refused
+        # with 400 API_RELAY_BAD_QUERY before calling upstream.
+        fifty_long = ",".join(f'"{"c" + str(i).zfill(2) + "-" + "a" * 35}"' for i in range(50))
+        filt = (
+            f'metric.type="{watcher_policy.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{self.PROJECT}"'
+            f' AND resource.labels.cluster_name=one_of({fifty_long})'
+        )
+        # Keep `/` unencoded in the raw query (admitted by API_RELAY_QUERY_SHAPE) so
+        # raw len <= 8192 while rebuilt_query expands `/` -> `%2F` past 8192 bytes.
+        raw_query = (
+            f"filter={urllib.parse.quote(filt, safe='/:,()=')}"
+            f"&interval.startTime={self.START}&interval.endTime={self.END}"
+            f"&view=FULL&pageToken={'/' * 2048}"
+        )
+        self.assertLessEqual(len(raw_query), credential_proxy.API_RELAY_MAX_QUERY_BYTES)
+        parsed = watcher_policy.parse_monitoring_timeseries_request(f"v3/projects/{self.PROJECT}/timeSeries", raw_query)
+        self.assertIsNotNone(parsed)
+        self.assertGreater(len(parsed.rebuilt_query), credential_proxy.API_RELAY_MAX_QUERY_BYTES)
+        status, body = self._request(
+            "GET",
+            f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?{raw_query}",
+        )
+        self.assertEqual(status, 400, body)
+        payload = json.loads(body)
+        self.assertEqual(payload["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_REBUILT_QUERY_TOO_LONG)
+        self.assertEqual(self.google_requests, [])
+
+        # Exact B / B+1 boundary on rebuilt_query length.
+        base_url = self._stage1_url()
+        base_parsed = watcher_policy.parse_monitoring_timeseries_request(
+            f"v3/projects/{self.PROJECT}/timeSeries", base_url.split("?", 1)[1]
+        )
+        self.assertIsNotNone(base_parsed)
+        rebuilt_len = len(base_parsed.rebuilt_query)
+        self.upstream_status = 200
+        self.upstream_headers = {"Content-Type": "application/json"}
+        self.upstream_body = b'{"timeSeries":[]}'
+        with mock.patch.object(credential_proxy, "API_RELAY_MAX_QUERY_BYTES", rebuilt_len):
+            status, body = self._request("GET", base_url)
+            self.assertEqual(status, 200, body)
+        self.google_requests.clear()
+        with mock.patch.object(credential_proxy, "API_RELAY_MAX_QUERY_BYTES", rebuilt_len - 1):
+            status, body = self._request("GET", base_url)
+            self.assertEqual(status, 400, body)
+            payload = json.loads(body)
+            self.assertEqual(payload["code"], credential_proxy.API_RELAY_BAD_QUERY)
+            self.assertEqual(payload["error"], credential_proxy.WATCHER_GCP_REBUILT_QUERY_TOO_LONG)
+        self.assertEqual(self.google_requests, [])
+
+    def test_custom_universe_domain_and_caller_role_isolation(self):
+        # Non-watcher roles are refused before policy.
+        for token in ("shell-token", "chat-token"):
+            with self.subTest(token=token):
+                status, body = self._request("GET", self._stage1_url(), token=token)
+                self.assertEqual(status, 403, body)
+                self.assertEqual(json.loads(body)["code"], "CALLER_ROLE_FORBIDDEN")
+        self.assertEqual(self.google_requests, [])
+
+        # Custom universe accepts monitoring.<universe> and refuses commercial monitoring.googleapis.com
+        # (both with Monitoring query keys -> 400 API_RELAY_BAD_QUERY and with alt=json -> 403 gcp.watcher.route).
+        custom = "universe.example.test"
+        CredentialProxyHandler.universe_domain = custom
+        status, body = self._request("GET", self._stage1_url(host=watcher_policy.MONITORING_HOST))
+        self.assertEqual(status, 400, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        status, body = self._request(
+            "GET",
+            f"/v1/watcher/gcp/{watcher_policy.MONITORING_HOST}/v3/projects/{self.PROJECT}/timeSeries?alt=json",
+        )
+        self.assertEqual(status, 403, body)
+        self.assertEqual(json.loads(body)["rule"], watcher_policy.RULE_GCP_ROUTE)
+        self.assertEqual(self.google_requests, [])
+
+        self.upstream_body = json.dumps({"timeSeries": []}).encode("utf-8")
+        status, body = self._request("GET", self._stage1_url(host=watcher_policy.monitoring_host(custom)))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(self.google_requests), 1)
 
 
 if __name__ == "__main__":

@@ -162,7 +162,15 @@ SOP_FILENAMES = {
     "gcp-networking-fabric-audit": "gcp_networking_fabric_sop.md",
     "gce-compute-fleet-audit": "gce_compute_fleet_sop.md",
     "upgrade-retrospective": "upgrade_retrospective_sop.md",
+    "onboarding": "onboarding_audit_sop.md",
 }
+
+# The streams the Hermes cron roster runs (`AuditSpec.hermes_cron`). The
+# catalogue tests about that roster itself (watchdogs, their names, delivery,
+# schedule display, enabled entries and the cron prompts) iterate these; every
+# other test holds every stream in AUDITS. They go with the field when Hermes
+# cron retires.
+HERMES_CRON_AUDITS = {audit_id: spec for audit_id, spec in audit_report.AUDITS.items() if spec.hermes_cron}
 
 # Rules that hold on every stream — because the harness enforces them, or
 # because a worker gets them wrong the same way whatever it is auditing — and
@@ -2903,7 +2911,7 @@ class TestAuditCatalogue(unittest.TestCase):
         # unittest orders alphabetically and two callers sort ahead of it, so a
         # stream that lost its watchdog would otherwise surface as three
         # KeyError tracebacks around one real failure.
-        missing = sorted(set(audit_report.AUDITS) - set(jobs))
+        missing = sorted(set(HERMES_CRON_AUDITS) - set(jobs))
         self.assertFalse(missing, f"no cron watchdog for {', '.join(missing)}")
         return jobs
 
@@ -3047,9 +3055,9 @@ class TestAuditCatalogue(unittest.TestCase):
         # a second one stays a deliberate act.
         non_audit_prompt_jobs = {"upgrade-readiness-weekly-brief"}
         self.assertLessEqual(non_audit_prompt_jobs, prompted, "the Saturday brief is on this roster as a prompt job")
-        self.assertEqual(non_audit_prompt_jobs & set(audit_report.AUDITS), set())
+        self.assertEqual(non_audit_prompt_jobs & set(HERMES_CRON_AUDITS), set())
         self.assertEqual(
-            set(audit_report.AUDITS),
+            set(HERMES_CRON_AUDITS),
             prompted - non_audit_prompt_jobs,
             "the platform roster's enabled agent runs are not the governance "
             "set; a stream switched off here simply stops running",
@@ -3244,6 +3252,21 @@ class TestAuditCatalogue(unittest.TestCase):
                     f"scaffold them and then delete them again",
                 )
 
+    def test_hermes_cron_is_the_watchdog_roster(self):
+        """`AuditSpec.hermes_cron` says whether a stream has a jobs.json
+        watchdog, both ways: a stream marked True has one, so a Hermes stream
+        can't drop out of the cron tests by flipping the field, and a stream
+        marked False has none, enabled or switched off, so the field can't
+        hide a watchdog gap behind a profile-only stream."""
+        jobs = self.cron_jobs(include_disabled=True)
+        for audit_id, spec in audit_report.AUDITS.items():
+            with self.subTest(audit=audit_id):
+                self.assertEqual(audit_id in jobs, spec.hermes_cron)
+        self.assertEqual(
+            {a for a, s in audit_report.AUDITS.items() if not s.hermes_cron}, {"onboarding"},
+            "a new profile-only stream: name it here once its PR says why it has no watchdog",
+        )
+
     def test_every_stream_has_a_watchdog_and_every_watchdog_a_stream(self):
         """The two catalogues are one set, not two that mostly overlap.
 
@@ -3262,21 +3285,21 @@ class TestAuditCatalogue(unittest.TestCase):
             if "fleet-audit" in (job.get("skills") or [])
         }
         self.assertEqual(
-            set(audit_report.AUDITS),
+            set(HERMES_CRON_AUDITS),
             scheduled,
-            "audit_report.AUDITS and the cron jobs carrying the fleet-audit "
+            "HERMES_CRON_AUDITS and the cron jobs carrying the fleet-audit "
             "skill have diverged",
         )
 
     def test_human_names_match_the_cron_watchdogs(self):
         """The PR title must name the same audit the cron catalogue does."""
         jobs = self.cron_jobs()
-        for audit_id, spec in audit_report.AUDITS.items():
+        for audit_id, spec in HERMES_CRON_AUDITS.items():
             with self.subTest(audit=audit_id):
                 self.assertEqual(
                     spec.title,
                     jobs[audit_id]["name"],
-                    f"audit_report.AUDITS[{audit_id!r}].title is "
+                    f"HERMES_CRON_AUDITS[{audit_id!r}].title is "
                     f"{spec.title!r} but cron/jobs.json calls it "
                     f"{jobs[audit_id]['name']!r}",
                 )
@@ -3485,18 +3508,19 @@ class TestAuditCatalogue(unittest.TestCase):
                 if sop_dir.is_dir():
                     self.assertTrue((sop_dir / spec.sop).is_file())
 
-    def collector_streams(self):
+    def collector_streams(self, hermes_cron=False):
         """The audit ids whose SOP tells the worker to run a collector.
 
         Keyed on the SOP's own "Run the collector" step rather than on a list
         kept here, so a stream that gains a collector joins the two tests
         below the moment its SOP says so, and a stream without one is held to
-        nothing about a script it does not have.
+        nothing about a script it does not have. `hermes_cron` keeps only the
+        streams with a cron watchdog, for the tests about their prompts.
         """
         sop_dir = self.sop_dir()
         return [
             audit_id
-            for audit_id in sorted(audit_report.AUDITS)
+            for audit_id in sorted(HERMES_CRON_AUDITS if hermes_cron else audit_report.AUDITS)
             if "Run the collector" in (sop_dir / SOP_FILENAMES[audit_id]).read_text(encoding="utf-8")
         ]
 
@@ -3511,7 +3535,7 @@ class TestAuditCatalogue(unittest.TestCase):
         """
         jobs = self.cron_jobs()
         sop_dir = self.sop_dir()
-        for audit_id, spec in sorted(audit_report.AUDITS.items()):
+        for audit_id, spec in sorted(HERMES_CRON_AUDITS.items()):
             with self.subTest(audit=audit_id):
                 self.assertIn(audit_id, jobs, f"{audit_id} has no cron job")
                 # `start` works out "scheduled" for the run-start record by
@@ -3571,7 +3595,7 @@ class TestAuditCatalogue(unittest.TestCase):
         """
         jobs = self.cron_jobs()
         sop_dir = self.sop_dir()
-        streams = self.collector_streams()
+        streams = self.collector_streams(hermes_cron=True)
         self.assertTrue(streams, "no SOP runs a collector; this test guards nothing")
         for audit_id in streams:
             prompt = jobs[audit_id]["prompt"]
@@ -3653,7 +3677,7 @@ class TestAuditCatalogue(unittest.TestCase):
         env = dict(os.environ)
         env["PATH"] = f"{stub}{os.pathsep}{env.get('PATH', '')}"
 
-        streams = self.collector_streams()
+        streams = self.collector_streams(hermes_cron=True)
         self.assertTrue(streams, "no SOP runs a collector; this test guards nothing")
         exercised = set()
         for audit_id in streams:
@@ -3720,7 +3744,7 @@ class TestAuditCatalogue(unittest.TestCase):
         generator = importlib.util.spec_from_file_location("generate_sop_geography", SOP_GEOGRAPHY_SCRIPT)
         fill = importlib.util.module_from_spec(generator)
         generator.loader.exec_module(fill)
-        for audit_id, spec in audit_report.AUDITS.items():
+        for audit_id, spec in HERMES_CRON_AUDITS.items():
             prompt = fill.rewrite_prompt_line(jobs[audit_id]["prompt"], sop_dir, fill=True)
             name = SOP_FILENAMES[audit_id]
             lines = (sop_dir / name).read_text(encoding="utf-8").splitlines()
@@ -3888,7 +3912,7 @@ class TestAuditCatalogue(unittest.TestCase):
         worker what its answer looks like while it still decides what to check.
         """
         jobs = self.cron_jobs()
-        for audit_id in audit_report.AUDITS:
+        for audit_id in HERMES_CRON_AUDITS:
             with self.subTest(audit=audit_id):
                 self.assertNotIn(
                     "SILENT",
@@ -25238,6 +25262,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             "https://gitea.example.com/acme/fleet/pulls/12",
             "https://bitbucket.org/acme/fleet/pull-requests/12",
             "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/12/overview",
+            "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/12",
         ):
             with self.subTest(url=carried):
                 self.assertTrue(audit_report.decline_names_a_pull_request(f"carried by {carried}"))
@@ -25259,6 +25284,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             "gitea": "http://gitea-http.gitea.svc.cluster.local:3000/demo/fleet/pulls/12",
             "bitbucket": "https://bitbucket.org/acme/fleet/pull-requests/12/_/diff#comment-42",
             "bitbucket-datacenter": "https://bitbucket.example.com/projects/ACME/repos/fleet/pull-requests/12/overview",
+            "azure-devops": "https://dev.azure.com/acme/proj/_git/fleet/pullrequest/12",
         }
         self.assertEqual(set(shapes), {cls.name for cls in providers.AVAILABLE}, "a forge the broker serves has no url shape here")
         for provider, url in shapes.items():
@@ -25971,7 +25997,7 @@ class TestManualRemediationRoutes(unittest.TestCase):
         return finding
 
     def disclose(self, finding, manifest, skip=frozenset()):
-        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip)
+        return audit_report.disclose_manual_remediation_routes([finding], manifest, skip, getattr(self, "locations", None))
 
     def note(self, finding):
         return finding["remediation"]["note"]
@@ -25985,6 +26011,59 @@ class TestManualRemediationRoutes(unittest.TestCase):
             self.WORKER_NOTE + "\n\n_(Declared in this repository at `apps/web/a.yaml`. "
             "Make the change in the repository, not on the live object.)_",
         )
+
+    # The records route's second source (#10462): `assemble --workspace`'s locations.
+
+    def assembled(self, finding, location):
+        """`finding` as an assembled document carries it, taken off by `finish`."""
+        finding[audit_report.LOCATION_KEY] = location
+        taken = audit_report.take_assembled_locations([finding], assembled=True)
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
+        self.locations = taken
+        return taken
+
+    def test_the_logging_pass_hands_its_locations_to_the_notes(self):
+        finding = self.manual()
+        taken = self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        with patch.object(audit_report, "log") as logged:
+            audit_report.disclose_manual_routes_and_log([finding], None, set(), locations=taken)
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+        logged.assert_called_once_with("a: its manual remediation now names where the fix belongs, from the collector.")
+        # Without them, nothing: the pass reads no state a previous command left.
+        other = self.manual()
+        audit_report.disclose_manual_routes_and_log([other], None, set())
+        self.assertEqual(self.note(other), self.WORKER_NOTE)
+
+    def test_an_assembled_location_names_the_file_with_no_manifest(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(Declared in this repository at `clusters/c1/web/a.yaml`.", self.note(finding))
+
+    def test_an_assembled_namespace_directory_names_where_a_new_object_belongs(self):
+        finding = self.manual()
+        self.assembled(finding, {"namespace_directory": {"path": "clusters/c1/web", "source": "sibling"}})
+        self.assertEqual(self.disclose(finding, None), ["a"])
+        self.assertIn("_(A new object for this namespace belongs under `clusters/c1/web`.)_", self.note(finding))
+
+    def test_a_manifest_candidate_wins_over_an_assembled_location(self):
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        manifest = self.manifest(declaration={"path": "apps/web/a.yaml", "directory": "apps/web"})
+        self.disclose(finding, manifest)
+        self.assertIn("`apps/web/a.yaml`", self.note(finding))
+        self.assertNotIn("from-clone.yaml", self.note(finding))
+        # Also where the candidate resolved nothing: that is the collector's answer.
+        finding = self.manual()
+        self.assembled(finding, {"declaration": {"path": "clusters/c1/web/from-clone.yaml", "directory": "clusters/c1/web"}})
+        self.assertEqual(self.disclose(finding, self.manifest()), [])
+        self.assertEqual(self.note(finding), self.WORKER_NOTE)
+
+    def test_a_location_on_a_document_not_assembled_is_dropped_unread(self):
+        finding = self.manual()
+        finding[audit_report.LOCATION_KEY] = {"declaration": {"path": "clusters/c1/web/a.yaml", "directory": "clusters/c1/web"}}
+        self.assertEqual(audit_report.take_assembled_locations([finding], assembled=False), {})
+        self.assertNotIn(audit_report.LOCATION_KEY, finding)
 
     def test_a_chart_rendered_object_names_the_release_file_and_says_a_patch_can_be_reverted(self):
         finding = self.manual()
@@ -29006,6 +29085,7 @@ class TestCollectorStreamsRequireAManifest(HarnessTestCase):
         import collect
         import fleet_drift
         import fleet_stockout
+        import cluster_inventory_collect
         import fleet_waste
         import patch_readiness
         import upgrade_retrospective
@@ -29026,6 +29106,7 @@ class TestCollectorStreamsRequireAManifest(HarnessTestCase):
         expected = set(collect.CHECK_TABLES) | {
             fleet_drift.AUDIT_ID, patch_readiness.AUDIT_ID, fleet_waste.AUDIT_NAME, fleet_stockout.AUDIT_ID,
             compute_fleet_audit.AUDIT_ID, networking_audit.AUDIT_SLUG, upgrade_retrospective.AUDIT_ID,
+            cluster_inventory_collect.MANIFEST_AUDIT,
         }
         self.assertEqual(set(REAL_COLLECTOR_AUDITS), expected)
         self.assertLessEqual(set(REAL_COLLECTOR_AUDITS), set(audit_report.AUDITS))
@@ -39430,6 +39511,16 @@ class TestPlainChatLines(unittest.TestCase):
         self.assertEqual(sorted(rostered - set(audit_report.CHECK_PHRASES)), [])
         self.assertEqual(sorted(set(audit_report.CHECK_PHRASES) - rostered), [])
 
+    def test_a_streams_own_phrases_are_for_its_own_checks(self):
+        for audit_id, phrases in audit_report.CHECK_PHRASES_BY_AUDIT.items():
+            with self.subTest(audit=audit_id):
+                self.assertLessEqual(set(phrases), set(audit_report.AUDITS[audit_id].checks))
+
+    def test_an_onboarding_row_says_the_setting_is_off_not_that_it_differs(self):
+        finding = make_finding(check="shielded-nodes", obj="seeded-c")
+        self.assertIn("Shielded Nodes are off", audit_report.summary_row(finding, "onboarding"))
+        self.assertIn("differs from its peers", audit_report.summary_row(finding, "fleet-consistency-drift"))
+
     def test_the_headline_drops_every_zero_count(self):
         findings = [make_finding(severity="major"), make_finding(severity="major")]
         self.assertEqual(
@@ -41578,6 +41669,33 @@ class TestPrecheck(BaseTestCase):
         self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
         self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
         self.assertFalse(self.in_flight_note().exists())
+
+    def test_a_close_that_published_discards_this_runs_workspace_checkout(self):
+        """A collector-manifest route never calls `assemble`, so the close removes the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        run_id = audit_report.this_run_id(AUDIT)
+        with patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 0, self.err)
+        self.assertEqual(self.stdout_json()[audit_report.PRECHECK_KEY], "unchanged")
+        discard.assert_called_once_with(AUDIT, run_id, "precheck")
+
+    def test_a_close_that_dies_discards_nothing(self):
+        """The SOP goes on to its own `finish`, which still needs the clone."""
+        self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        self.claim_for_real()
+        self.start()
+        with patch.object(audit_report, "_finish", side_effect=RuntimeError("the adapter went away")), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.assertEqual(self.precheck(self.manifest_file("day2"), start=False), 1)
+        discard.assert_not_called()
+
+    def test_a_finish_that_stored_discards_this_runs_workspace_checkout(self):
+        with patch.object(audit_report, "this_run_id", return_value="task-7"), \
+                patch.object(audit_report, "discard_run_workspace") as discard:
+            self.finish(make_doc(findings=[]), self.manifest_file("day1"))
+        discard.assert_called_once_with(AUDIT, "task-7", "finish")
 
     def test_a_close_that_dies_puts_the_draft_back_keeps_the_note_and_exits_1(self):
         """The SOP continues past an exit 1, so the run is still in flight."""

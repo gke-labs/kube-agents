@@ -20,14 +20,13 @@ profile worker checks the image's files against at start
 ([Content manifest](../../../a2a/lib/persona/README.md#content-manifest)).
 After changing any file here, run `make persona-manifests` (or `make docs-generate`, which runs it) from the repository root; `a2a/cmd/persona`'s tests fail until the manifest matches.
 
-The Hermes cluster profiles don't use it. The platform-agent image also builds
-it into `/opt/cluster-template/persona` with the rest of `agents/cluster/`, but
-`OVERLAY_ITEMS` in `agents/platform/scripts/cluster_agent_profile.py` leaves it
-out, so those profiles still come from `agents/cluster/` (`SOUL.md`,
-`AGENTS.md`, `config.yaml`, `skills/`). This directory is the
-generic version of the same agent, with the kanban loop, the per-cluster
-stamping and the pinned kubeconfig taken out: credentials for the task's target
-come from the credential proxy under the task's grant.
+The Hermes cluster profiles don't use it: `deploy/docker/Dockerfile` copies only
+the Hermes template items (`SOUL.md`, `AGENTS.md`, `CAPABILITIES.md`,
+`config.yaml`, `skills/`) into `/opt/cluster-template`, leaving this directory
+out of the `platform-agent` image. This directory is the generic version of the
+same agent, with the kanban loop, the per-cluster stamping and the pinned
+kubeconfig taken out: credentials for the task's target come from the credential
+proxy under the task's grant.
 
 The profile worker sets `PROFILE_TASK_PROJECT`, `PROFILE_TASK_LOCATION` and
 `PROFILE_TASK_CLUSTER` from the task's parameters; the instructions' first step
@@ -39,7 +38,16 @@ is its `agents/cluster/skills` source with only the edits
 `a2a/lib/persona/coreagent/cluster_persona_test.go` lists, except
 `version-control`, which has no cluster source: its `SKILL.md` is written for a
 profile, which reaches a narrower set of the broker's verbs than the platform
-agent, and `cluster_persona_vcs_test.go` holds it to that set. Every other file
+agent, and `cluster_persona_vcs_test.go` holds it to that set, and
+`gke-stockout-investigator`, whose source is the platform agent's
+`agentplugins/gke-stockout-investigator` plugin skill: the persona's copy only
+diagnoses and reports. `cluster_persona_stockout_test.go` pins both its rules and clauses and
+`pod-pending-scheduling`'s capacity hand-off, and
+`tests/test_stockout_persona_skill_commands.py` and
+`tests/test_pod_pending_persona_skill_commands.py` (alongside
+`TestAShippedPersonasCommandsGetPastTheGatesOwnChecks`) check their fenced and
+inline commands against `session_kubectl_flag_refusal`, `command_policy`, and
+`task_confinement`. Every other file
 is a byte-identical copy: the assets of the same path under
 `agents/cluster/skills`, and the four scripts of
 `agents/platform/scripts/stall_report.py`,
@@ -70,6 +78,7 @@ What it holds:
   [`gke-observability`](skills/gke-observability/SKILL.md),
   [`gke-reliability`](skills/gke-reliability/SKILL.md),
   [`gke-stall-detection`](skills/gke-stall-detection/SKILL.md),
+  [`gke-stockout-investigator`](skills/gke-stockout-investigator/SKILL.md),
   [`gke-storage`](skills/gke-storage/SKILL.md),
   [`gke-workload-scaling`](skills/gke-workload-scaling/SKILL.md),
   [`gke-workload-security`](skills/gke-workload-security/SKILL.md),

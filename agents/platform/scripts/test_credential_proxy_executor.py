@@ -44,6 +44,8 @@ from credential_proxy_test_support import (
     _wait_until,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 def _a_half_closed_peer_reports_a_hang_up() -> bool:
     """Whether this kernel reports POLLHUP on a socket whose peer shut only its
@@ -103,7 +105,7 @@ class SessionRoleExecutableTest(unittest.TestCase):
         CredentialProxyHandler.max_request_bytes = 65536
         CredentialProxyHandler.enforce_read_only = True
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -4225,8 +4227,8 @@ class GcloudRegionQuotaHintTest(unittest.TestCase):
                 self.assertEqual("", result.stderr)
 
     def test_a_profile_callers_confined_describe_is_unchanged(self):
-        # Task confinement admits no `alpha services quota` read, so a profile
-        # worker is never pointed at one.
+        # The confined run (_execute_confined) adds no hint line, so the broker
+        # never points a profile worker at the quota read.
         import task_confinement
 
         target = credential_proxy_client.ClusterTarget(

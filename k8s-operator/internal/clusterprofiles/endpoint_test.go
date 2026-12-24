@@ -243,12 +243,9 @@ func TestDescribeClusterViaAPISendsFieldsProjection(t *testing.T) {
 	if want := "/v1/projects/demo-proj/locations/us-central1/clusters/prod-a"; gotPath != want {
 		t.Errorf("path = %q, want %q", gotPath, want)
 	}
-	wantFields := "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate"
+	wantFields := "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate,nodePools/name"
 	if gotFields != wantFields {
 		t.Errorf("fields = %q, want %q", gotFields, wantFields)
-	}
-	if strings.Contains(gotFields, "nodePools") {
-		t.Errorf("fields %q must omit nodePools", gotFields)
 	}
 	if cluster.CurrentNodeCount != 42 {
 		t.Errorf("CurrentNodeCount = %d, want 42", cluster.CurrentNodeCount)

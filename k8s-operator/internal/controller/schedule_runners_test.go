@@ -178,8 +178,8 @@ func agedAgent(agent *agentv1alpha1.PlatformAgent, after time.Duration) *agentv1
 }
 
 // The list names one gateway at most: the namespace's active agent's, the
-// oldest by creationTimestamp then name, a terminating one included (#9261,
-// one PlatformAgent per namespace). A newer agent's gateway is never listed,
+// oldest by creationTimestamp then name, a terminating one included (#9261;
+// the cluster rule parks a newer agent elsewhere too). A newer agent's gateway is never listed,
 // so no gateway can stamp, change or run another agent's schedules. While the
 // active agent is terminating the list names no one: a newer agent's gateway
 // waits until the older one is gone.
@@ -343,7 +343,8 @@ func TestTheRunnersCreatorPolicyIsInPlaceOnlyWithThisNamespacesList(t *testing.T
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
 	a, b2 := agedAgent(testAgent(ns, "platform-agent"), 0), agedAgent(testAgent(ns, "second"), time.Minute)
 	gwA, gwB := scheduleRunnersUsername(a), scheduleRunnersUsername(b2)
-	elsewhere := testAgent("team-b", "platform-agent")
+	// Newer than both: parked across the cluster, so it runs no schedules.
+	elsewhere := agedAgent(testAgent("team-b", "platform-agent"), time.Hour)
 	rendered := append(renderedGateway(a), renderedGateway(b2)...)
 	for _, tc := range []struct {
 		name     string
@@ -509,7 +510,8 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 	ctx := context.Background()
 	// zeta is created first, so it stays the active agent when alpha joins.
 	a, b2 := agedAgent(testAgent(ns, "zeta"), 0), agedAgent(testAgent(ns, "alpha"), time.Minute)
-	other := testAgent("team-b", "platform-agent")
+	// Newer than zeta: parked across the cluster.
+	other := agedAgent(testAgent("team-b", "platform-agent"), time.Hour)
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(a, other).Build()
 	r := &PlatformAgentReconciler{Client: c, APIReader: c}
 	read := func() (*agentv1alpha1.ScheduleRunners, error) {

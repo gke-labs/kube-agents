@@ -222,9 +222,9 @@ func serveScriptDelegateConn(c net.Conn, ch chan<- scriptAsk, done <-chan struct
 	}
 }
 
-// scriptDelegateTargetsOf is the submission's delegateTargets and
-// scopeClusters parts as the targets file holds them: each nil when the
-// submission has none, or one that doesn't parse.
+// scriptDelegateTargetsOf is the submission's delegateTargets, scopeClusters
+// and scopeClustersSweep parts as the targets file holds them: each nil when
+// the submission has none, or one that doesn't parse.
 func scriptDelegateTargetsOf(origin *lib.Envelope) lib.ScriptDelegateTargets {
 	var out lib.ScriptDelegateTargets
 	var m lib.Message
@@ -236,6 +236,9 @@ func scriptDelegateTargetsOf(origin *lib.Envelope) lib.ScriptDelegateTargets {
 	}
 	if s, ok, err := lib.ScopeClustersOf(m.Parts); ok && err == nil {
 		out.ScopeClusters = &s
+	}
+	if s, ok, err := lib.ScopeClustersSweepOf(m.Parts); ok && err == nil {
+		out.ScopeClustersSweep = &s
 	}
 	return out
 }

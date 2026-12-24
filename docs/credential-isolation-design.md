@@ -272,7 +272,7 @@ every caller that is not asking for `/healthz`: the caller presents an
 audience-bound projected ServiceAccount token (one hour; the audience is per
 caller, `kubeagents-credential-proxy` for the sandbox, `kubeagents-credential-proxy-chat` for
 the gateway, `kubeagents-credential-proxy-watcher` for the gateway's `agent-api-auth` container
-alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go through the
+alone (the event watcher and drift detector, whose fleet, Cloud Monitoring, and Pub/Sub calls go through the
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
@@ -999,7 +999,7 @@ Consequences:
   with the region and project from the argv when they are plain IDs and
   placeholders otherwise. It says how to read the value (`-1` is unlimited, an
   empty value is unconfirmed) and that the read carries no usage. A profile
-  caller's confined call never gets it: task confinement admits no such read.
+  caller's confined call never gets it: the confined run does not add the line.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to

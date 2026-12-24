@@ -61,7 +61,8 @@ A project without it still passes every eval: Vertex accepts the field and ignor
 A long-lived GKE cluster hosting the Platform Agent and evaluation infrastructure:
 
 - **Cluster Name**: `platform-agent-host`
-- **Location**: `us-central1` (regional or zonal, matching `hack/ci-env.sh`)
+- **Location**: `us-central1` (regional, as Autopilot requires, matching `hack/ci-env.sh`)
+- **Mode**: Autopilot. `scripts/provision_ci_pool_project.sh` sets no `cluster_mode`, so `full-install` builds its default, and the eval install's settings assume it (`hack/ci-deploy.sh` sizes the credential-proxy memory limit for Autopilot with bursting). The verifier (section 7) fails a Standard host cluster with the `gke/host-autopilot` finding. GKE cannot change a cluster's mode in place, so the repair is deleting the cluster and recreating it while Boskos holds the project, then running the managed OpenTelemetry scope update below again; the recreate issues a new `api_server_key` (section 8).
 - **Database Encryption**: CMEK encryption enabled (`ALL_OBJECTS_ENCRYPTION_ENABLED`). `full-install` creates the cluster this way, so any other state is drift.
 - **Managed OpenTelemetry scope**: `COLLECTION_AND_INSTRUMENTATION_COMPONENTS`. Neither google Terraform provider has a field for it, so `full-install` cannot set it; `scripts/provision_ci_pool_project.sh` sets it with one `gcloud container clusters update` after the apply, and the verifier (section 7) fails a project whose host cluster lacks it and prints that command as the repair. Without it an install on the cluster exports no traces: the operator's collector discovery ([Telemetry, Discovery](site/src/content/docs/deploy/telemetry.md#discovery)) finds no `gke-managed-otel` collector, resolves `status.telemetry.otlpEndpointSource` to `None` and starts the agent with `OTEL_SDK_DISABLED=true`, so the project's Cloud Trace stays empty and nothing on the lease says so.
 

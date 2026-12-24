@@ -282,7 +282,7 @@ accepts those URLs, and it reduces them to `PROJECTKEY/repo-slug` first.
 
 The chart refuses what the operator refuses. On a Cloud forge, it refuses another host, a port, a
 CA, and an identity that is not a UUID. On a Data Center forge, it refuses a missing host, a port and
-plain HTTP. On any other provider, it refuses `identity`. `helm upgrade` does not update CRDs: apply
+plain HTTP. On `github`, `gitlab`, and `gitea`, it refuses `identity` (`azure-devops` also accepts `identity`). `helm upgrade` does not update CRDs: apply
 `charts/kube-agents/crds/` first.
 
 ## Check the connection

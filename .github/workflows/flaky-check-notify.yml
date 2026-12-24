@@ -130,6 +130,7 @@ jobs:
     # and none of the secrets, so without it every fork sync mails its owner.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # No pull-requests scope: the pull request is found by listing pulls,
     # which needs no permission on a public repository. On a private one
     # this would need `pull-requests: read`. The cache steps use the

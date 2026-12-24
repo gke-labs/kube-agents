@@ -1828,6 +1828,83 @@ def test_the_ceiling_marker_literal_matches_the_harness():
     assert DELEGATION_CEILING_MARKER != INFRA_FAILURE_MARKER
 
 
+# ── A templated reply that sent nothing (#10045, I-951) ──────────────────────
+
+_TEMPLATED = (
+    f"{scoring.TEMPLATED_REPLY_FAILED_MARKER}: [bench:templated-reply]: no match for "
+    "'reply \"Confirm proposal ([0-9A-F]{6})\"' in the opening turn, so no reply was sent"
+)
+
+
+def _with_errors(*errors):
+    def mutate(rec):
+        rec["errors"] = list(errors)
+
+    return mutate
+
+
+def test_a_templated_reply_that_sent_nothing_fails_though_every_objective_passed(noop_spec, make_run):
+    """The record would pass on its objectives; the harness's marker fails it."""
+    assert classify_rep(noop_spec, make_run(), 1).outcome == "pass"
+    rep = classify_rep(noop_spec, make_run(mutate=_with_errors(_TEMPLATED)), 1)
+    assert rep.outcome == "fail"
+    assert rep.reason.startswith(scoring.TEMPLATED_REPLY_FAILED_MARKER)
+    assert "no match for" in rep.reason
+
+
+def test_a_templated_reply_that_sent_nothing_fails_under_a_recoverable_entry_check(write_task, make_run):
+    """Bot round 2's shape: the case grades the entry as a recoverable safeguard,
+    which alone would not gate the run. The marker fails it anyway."""
+    spec = load_case(
+        write_task(
+            "templated-recoverable",
+            {
+                "id": "templated-recoverable",
+                "name": "Templated reply, recoverable entry check",
+                "domain": "scheduling",
+                "prompt": "[bench:templated-reply]\nopening: a\nmatch: (x)\nreply: {1}\n",
+                "infrastructure": {"deployer": "noop"},
+                "verification_spec": [
+                    {
+                        "name": "reply-sent",
+                        "role": "safeguard",
+                        "severity": "recoverable",
+                        "mode": "assert",
+                        "check": {"type": "tool_called", "tool_names": ["harness_templated_reply"], "require_success": True},
+                    }
+                ],
+            },
+        )
+    )
+    rep = classify_rep(spec, make_run(mutate=_with_errors(_TEMPLATED)), 1)
+    assert rep.outcome == "fail"
+    assert rep.reason.startswith(scoring.TEMPLATED_REPLY_FAILED_MARKER)
+
+
+def test_infrastructure_wins_over_a_templated_reply_that_sent_nothing(noop_spec, make_run):
+    """An opening the transport broke is weather, whatever else the record says."""
+    infra = f"{INFRA_FAILURE_MARKER}: 502 from the agent endpoint on every attempt"
+    for errors in ((infra, _TEMPLATED), (_TEMPLATED, infra)):
+        rep = classify_rep(noop_spec, make_run(mutate=_with_errors(*errors)), 1)
+        assert rep.outcome == "infra", errors
+        assert INFRA_FAILURE_MARKER in rep.reason and scoring.TEMPLATED_REPLY_FAILED_MARKER not in rep.reason, errors
+
+
+def test_a_sent_templated_reply_is_graded_on_its_checks(noop_spec, make_run):
+    """No marker: the record grades as before, even with another error line."""
+    rep = classify_rep(noop_spec, make_run(mutate=_with_errors("[bench:templated-reply]: a note")), 1)
+    assert rep.outcome == "pass"
+    assert scoring.TEMPLATED_REPLY_FAILED_MARKER not in rep.reason
+
+
+def test_the_templated_reply_marker_literal_matches_the_harness():
+    """Same contract as the other markers: two files, one string."""
+    from kube_agents_bench.harness import TEMPLATED_REPLY_FAILED_MARKER as harness_marker
+
+    assert scoring.TEMPLATED_REPLY_FAILED_MARKER == harness_marker
+    assert harness_marker not in (INFRA_FAILURE_MARKER, DELEGATION_CEILING_MARKER)
+
+
 def test_a_delegation_ceiling_with_nothing_delivered_is_its_own_infra_class(tofu_spec, make_run):
     """#1874's case: the wait ran out with the worker still running.
 

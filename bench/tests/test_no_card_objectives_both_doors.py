@@ -22,8 +22,9 @@ import yaml
 from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry
 
-from kube_agents_bench import transcript
+from kube_agents_bench import board_seed, stop_hook, transcript
 from kube_agents_bench.cases import load_case
+from kube_agents_bench.stop_hook import STOP_DIRECTIVE
 
 TASKS = Path(__file__).resolve().parent.parent / "tasks"
 
@@ -188,6 +189,28 @@ def test_every_rostered_case_that_grades_filing_a_card_is_platform_only() -> Non
             missing.append(case)
     assert not missing, (
         f"cases that grade filing a card but don't declare requires_route: platform: {missing}"
+    )
+
+
+def test_every_session_door_stop_case_is_session_only() -> None:
+    """A ``[bench:stop-after-first-card]`` case that opens with ``/session``
+    times its observation window from a stop sent through the session door.
+    Through the platform front door the stop lands about 200s in, after the
+    card has run, so every objective reads red (#10868). Such a case declares
+    ``requires_route: session``, and the platform-door nightly sets it aside."""
+    missing = []
+    for path in sorted(TASKS.glob("*/task.yaml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        # As the harness hands it on: the ask after a seed line, if any.
+        prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+        stop = stop_hook.parse(prompt)
+        if stop is None or STOP_DIRECTIVE not in prompt:
+            continue
+        opening = stop.prompt.strip().split(None, 1)
+        if opening and opening[0] == "/session" and doc.get("requires_route") != "session":
+            missing.append(path.parent.name)
+    assert not missing, (
+        f"session-door stop-after-first-card cases that don't declare requires_route: session: {missing}"
     )
 
 

@@ -36,10 +36,11 @@ CRD_DOC_BLOCK_PREFIX := crd-
 
 # The kinds whose CRDs `manifests` trims after controller-gen: cmd/crd-trim drops
 # the descriptions copied in from Kubernetes' own types (corev1.Volume and the
-# like) and keeps every description on kube-agents' fields, to hold the CRDs and
-# the Helm release record under their size limits. The list is the kinds the
-# docs site's field pages cover (CRD_KINDS in scripts/generate_docs.py), whose
-# shared intro tells the reader `kubectl explain` shows no text inside those types.
+# like) and compacts kube-agents' own field descriptions to one-sentence summaries
+# (plus any Deprecated: notice), to hold the CRDs and the Helm release record
+# under their size limits. The list is the kinds the docs site's field pages cover
+# (CRD_KINDS in scripts/generate_docs.py), whose shared intro tells the reader what
+# `kubectl explain` carries.
 CRD_TRIM_KINDS := PlatformAgent,AgentProfile,AgentPlugin,Tier,AgentSchedule,TeamBinding,ScheduleRunners
 
 # Setting SHELL to bash allows bash commands to be executed by recipes.

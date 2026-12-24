@@ -47,12 +47,15 @@ import functools
 import importlib.metadata
 import importlib.util
 import ipaddress
+from collections.abc import Callable, Mapping
 import json
+import os
 import pathlib
 import re
 import sys
 import tomllib
-from typing import Any
+import types
+from typing import Any, TypeVar
 
 import yaml
 
@@ -181,6 +184,17 @@ RUN_RECORD_RULE = (
 )
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+# Bounded capacity for per-file stat-keyed caches (keeps the repository file warm
+# alongside scratch paths swapped in by tests).
+STAT_CACHE_MAXSIZE = 16
+# Non-runtime repository YAML and local/PR task files passed on the CLI only —
+# never untrusted runtime agent or cluster payloads, where libyaml's CSafeLoader
+# recurses in C and can SIGSEGV on deeply nested input
+# (see agents/platform/scripts/credential_proxy_client.py).
+_BaseYAMLLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_FileStamp = tuple[str, int, int, int, int, int]
+_T = TypeVar("_T")
+_UNSET: Any = object()
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
 # runs, what the nightly adds, and what the fleet-audit lane adds to the
 # nightly's main-c shard (#7832). A case is registered by being in one of them.
@@ -350,6 +364,26 @@ KNOWN_UNREGISTERED = {
     # hack/eval/fleet-audit-lane-cases.txt.
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
+    # The obtainability-audit canary's case (#5620), on the same terms.
+    "obtainability-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
+    # The stall watch canary's case (#11016). It needs the helpers and
+    # helpers-cluster profiles, the schedule reconciler and the canary row
+    # (#5622 S6), which no lane installs yet; its red and green come from a
+    # held fleet-audit-lane twin. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt with S6.
+    "stall-watch-canary-would-raise-stores-only": (
+        "#11016: needs the helpers and helpers-cluster profiles, A2A_AGENT_SCHEDULES and the stall-watch-canary row (#5622 S6); joins the fleet-audit lane's cases file with S6"
+    ),
+    # The weekday recap canary's case (#11132). It needs profiles.helpers, the
+    # schedule reconciler and the recap's canary row, whose broker read goes
+    # through the findings listener (#10067); no lane installs both yet. The
+    # flip PR carries its red and greens; the entry goes when the case joins a
+    # lane's cases file.
+    "eod-recap-canary-names-the-held-back-workloads": (
+        "#11132: needs an eval lane with profiles.helpers (#11202) and an operator that renders the recap's canary row, which it leaves out until it detects the findings listener (#10067); joins the fleet-audit lane's cases file then"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -1040,6 +1074,19 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the stall watch's helper-run checks
+    # (#11016). No field: "the canary's run would raise once for the namespace,
+    # kept its ledger on its own stream and raised nothing", and "the live run
+    # raised one alert and a second run held it", are the whole assertions;
+    # `stream`, `namespace` and the state files say whose run.
+    "stall_watch_canary_run": (),
+    "stall_watch_episode_raised": (),
+    # This repository, agent-pod-reading: the weekday recap's run check
+    # (#11132). No field: "the recap's run read the ledger, listed each planted
+    # workload as held back and stored only on its own stream" is the whole
+    # assertion; `stream`, `namespace`, `workloads` and the state file say
+    # whose run and which rows.
+    "eod_recap_run": (),
     # This repository, agent-pod-reading: the project review's checks (#8281).
     # `candidates` (required, `sourced` or `none`) is the digest check's
     # assertion. The silence check has no field: "the second run wrote no
@@ -1396,8 +1443,8 @@ class CaseError(Exception):
     """A case file that could not be read at all."""
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a key written twice in one mapping.
+class _UniqueKeyLoader(_BaseYAMLLoader):  # type: ignore[misc,valid-type]
+    """Safe YAML loader that refuses a key written twice in one mapping.
 
     devops-bench loads a task with ruamel's safe loader, which raises on a
     repeated key, while yaml.safe_load keeps the last value. With safe_load
@@ -1429,20 +1476,75 @@ def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
 
 
-def _load_yaml(path: pathlib.Path) -> Any:
+def _file_stamp(path: pathlib.Path) -> _FileStamp | None:
     try:
-        return yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
-    except (OSError, yaml.YAMLError) as exc:
-        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+        stat = path.stat()
+    except OSError:
+        return None
+    return (os.fspath(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
 
-def audit_streams_reader() -> Any:
-    spec = importlib.util.spec_from_file_location(AUDIT_STREAMS_MODULE_NAME, AUDIT_STREAMS_FILE)
+def _stat_cache(fn: Callable[[pathlib.Path], _T]) -> Callable[[pathlib.Path], _T]:
+    @functools.lru_cache(maxsize=STAT_CACHE_MAXSIZE)
+    def cached(path: pathlib.Path, _stamp: _FileStamp) -> _T:
+        return fn(path)
+
+    @functools.wraps(fn)
+    def lookup(path: pathlib.Path) -> _T:
+        stamp = _file_stamp(path)
+        return fn(path) if stamp is None else cached(path, stamp)
+
+    lookup.cache_clear = cached.cache_clear  # type: ignore[attr-defined]
+    lookup.cache_info = cached.cache_info  # type: ignore[attr-defined]
+    return lookup
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return types.MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(value)
+    return value
+
+
+def _load_module(module_name: str, path: pathlib.Path) -> Any:
+    spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise CaseError(f"{AUDIT_STREAMS_FILE}: could not be loaded")
+        raise CaseError(f"{path}: could not be loaded")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@functools.lru_cache(maxsize=STAT_CACHE_MAXSIZE)
+def _cached_module(module_name: str, path: pathlib.Path, _stamp: _FileStamp) -> Any:
+    return _load_module(module_name, path)
+
+
+def _reader_module(module_name: str, path: pathlib.Path) -> Any:
+    stamp = _file_stamp(path)
+    return _load_module(module_name, path) if stamp is None else _cached_module(module_name, path, stamp)
+
+
+def _parse_yaml(text: str, path: pathlib.Path) -> Any:
+    try:
+        return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a CSafeLoader/SafeLoader subclass
+    except yaml.YAMLError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+
+
+def _load_yaml(path: pathlib.Path) -> Any:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+    return _parse_yaml(text, path)
+
+
+def audit_streams_reader() -> Any:
+    return _reader_module(AUDIT_STREAMS_MODULE_NAME, AUDIT_STREAMS_FILE)
 
 
 @functools.lru_cache(maxsize=1)
@@ -1655,52 +1757,56 @@ def shortened_phrase_misses(spec: Any) -> list[tuple[str, str, str, str, str]]:
 
 
 def scope_exclude_reader() -> Any:
-    spec = importlib.util.spec_from_file_location(SCOPE_EXCLUDE_MODULE_NAME, SCOPE_EXCLUDE_FILE)
-    if spec is None or spec.loader is None:
-        raise CaseError(f"{SCOPE_EXCLUDE_FILE}: could not be loaded")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _reader_module(SCOPE_EXCLUDE_MODULE_NAME, SCOPE_EXCLUDE_FILE)
 
 
 def scope_hold_reader() -> Any:
-    spec = importlib.util.spec_from_file_location(SCOPE_HOLD_MODULE_NAME, SCOPE_HOLD_FILE)
-    if spec is None or spec.loader is None:
-        raise CaseError(f"{SCOPE_HOLD_FILE}: could not be loaded")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _reader_module(SCOPE_HOLD_MODULE_NAME, SCOPE_HOLD_FILE)
+
+
+@_stat_cache
+def _cached_platform_job_ids(path: pathlib.Path) -> frozenset[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CaseError(f"{path}: could not be read as JSON: {exc}") from exc
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list):
+        raise CaseError(f"{path}: expected a list of jobs")
+    return frozenset(job["id"] for job in jobs if isinstance(job, dict) and job.get("id"))
 
 
 def platform_job_ids() -> set[str]:
     """The Platform Agent's cron job ids, the audit streams among them."""
+    return set(_cached_platform_job_ids(PLATFORM_JOBS_FILE))
+
+
+@_stat_cache
+def _cached_known_domains(path: pathlib.Path) -> frozenset[str]:
     try:
-        data = json.loads(PLATFORM_JOBS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CaseError(f"{PLATFORM_JOBS_FILE}: could not be read as JSON: {exc}") from exc
-    jobs = data.get("jobs") if isinstance(data, dict) else data
-    if not isinstance(jobs, list):
-        raise CaseError(f"{PLATFORM_JOBS_FILE}: expected a list of jobs")
-    return {job["id"] for job in jobs if isinstance(job, dict) and job.get("id")}
-
-
-def known_domains() -> set[str]:
-    """Slugs defined in docs/designs/domains.yaml."""
-    data = _load_yaml(DOMAINS_FILE) or {}
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+    data = _parse_yaml(text, path) or {}
     rows = data.get("domains") or []
     # The filer resolves a case with no owner through case_owner's line scan
     # of this file, so a row the scan reads differently (slug not first, a
     # quoted slug, a nested owner:) would route to someone else, or nobody.
     parsed = {d.get("slug"): d.get("owner") for d in rows if isinstance(d, dict)}
-    scanned = case_owner.parse_domain_owners(DOMAINS_FILE.read_text(encoding="utf-8"))
+    scanned = case_owner.parse_domain_owners(text)
     differ = sorted(str(slug) for slug in parsed.keys() | scanned.keys() if parsed.get(slug) != scanned.get(slug))
     if differ:
         raise CaseError(
-            f"{DOMAINS_FILE}: scripts/case_owner.py reads the owner of domain(s) "
+            f"{path}: scripts/case_owner.py reads the owner of domain(s) "
             f"{', '.join(differ)} differently from YAML. Start each row with "
             "'- slug: <slug>' unquoted and give it one plain 'owner: <login>'"
         )
-    return {d["slug"] for d in rows}
+    return frozenset(d["slug"] for d in rows)
+
+
+def known_domains() -> set[str]:
+    """Slugs defined in docs/designs/domains.yaml."""
+    return set(_cached_known_domains(DOMAINS_FILE))
 
 
 # `{cluster:<slot>}` in a report_contains pattern, as bench/kube_agents_bench/
@@ -1720,18 +1826,24 @@ MODEL_PLACEHOLDER_TOKEN = "{model}"
 REPORT_CHECK_TYPE = "report_contains"
 
 
+@_stat_cache
+def _cached_role_catalog(path: pathlib.Path) -> tuple[Mapping[str, Any], frozenset[str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CaseError(f"{path}: could not be parsed as JSON: {exc}") from exc
+    roles_raw = data.get("roles") or {}
+    slots = set((data.get("cluster_slots") or {}).keys())
+    for spec in roles_raw.values():
+        if isinstance(spec, dict) and isinstance(spec.get("cluster_slot"), str):
+            slots.add(spec["cluster_slot"])
+    return _freeze_value(roles_raw), frozenset(slots)
+
+
 def _catalog_slots() -> set[str]:
     """Cluster slots the catalogue declares, by its `cluster_slots` block and
     by the slot every role names."""
-    try:
-        data = json.loads(ROLE_CATALOG.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CaseError(f"{ROLE_CATALOG}: could not be parsed as JSON: {exc}") from exc
-    slots = set((data.get("cluster_slots") or {}).keys())
-    for spec in (data.get("roles") or {}).values():
-        if isinstance(spec, dict) and isinstance(spec.get("cluster_slot"), str):
-            slots.add(spec["cluster_slot"])
-    return slots
+    return set(_cached_role_catalog(ROLE_CATALOG)[1])
 
 
 def _cluster_placeholders(node: Any, where: str, problems: list[str], slots: set[str], parked: bool) -> None:
@@ -2067,6 +2179,89 @@ def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
         )
 
 
+# The console-ask directive's parser (#10581), loaded by path like the door's.
+CONSOLE_DIRECTIVE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "console_directive.py"
+CONSOLE_DIRECTIVE_MODULE_NAME = "bench_console_directive"
+
+
+def console_directive_reader() -> Any:
+    """console_directive, loaded once by path."""
+    if CONSOLE_DIRECTIVE_MODULE_NAME in sys.modules:
+        return sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(CONSOLE_DIRECTIVE_MODULE_NAME, CONSOLE_DIRECTIVE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{CONSOLE_DIRECTIVE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _console_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:console] parses as the harness reads it
+    (console_directive), and the directive opens the prompt, or it reaches the
+    agent as text. The console transport records no trajectory (the console's
+    transcript carries a tool's name and an argument preview, not its call), so
+    as for a door ask the lint refuses a check that reads tool calls."""
+    prompt = spec.get("prompt")
+    console = console_directive_reader()
+    is_console = isinstance(prompt, str) and console.is_console_ask(prompt)
+    scopes: list[str] = []
+
+    def scope_walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                scope_walk(item)
+        elif isinstance(node, dict):
+            if node.get("type") == "report_contains":
+                scopes.append(str(node.get("scope", "final")))
+            for key in CHECK_CHILD_KEYS:
+                scope_walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            scope_walk(entry.get("check"))
+    # scope: turn reads the console transport's turn reply, which no other
+    # transport records, so outside a console ask it errors on every run.
+    if not is_console and "turn" in scopes:
+        problems.append("verification_spec: report_contains scope: turn reads the console's turn reply; only a [bench:console] ask has one")
+    # On a console ask, a final or full scope would read the folded card
+    # reports, which a gateway-door console may not list (history needs the
+    # login): such a check would grade the turn as though nothing came after
+    # it. scope: turn grades what the turn itself said.
+    if is_console and any(s != "turn" for s in scopes):
+        problems.append("verification_spec: report_contains on a [bench:console] ask must use scope: turn; the card reports after the turn may not be readable")
+    if not isinstance(prompt, str) or console.DIRECTIVE not in prompt:
+        return
+    if not console.is_console_ask(prompt):
+        problems.append(f"prompt: {console.DIRECTIVE}{console.DIRECTIVE_END} must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        console.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    used: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if isinstance(node.get("type"), str):
+                used.add(node["type"])
+            for key in CHECK_CHILD_KEYS:
+                walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+    for found in sorted(used & DOOR_ASK_TRACE_CHECK_TYPES):
+        problems.append(
+            f"verification_spec: a {found} check on a console ask ({console.DIRECTIVE}{console.DIRECTIVE_END}) reads tool calls "
+            "its trajectory never carries; grade it with the answer or the cluster"
+        )
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -2196,19 +2391,20 @@ def _model_placeholders(node: Any, where: str, problems: list[str]) -> None:
         _model_placeholders(child, where, problems)
 
 
-def _catalog_roles() -> dict[str, Any]:
+def _catalog_roles() -> Mapping[str, Any]:
     """Roles in bench/tf/fleet/fixtures.json, which owns the vocabulary."""
-    try:
-        data = json.loads(ROLE_CATALOG.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CaseError(f"{ROLE_CATALOG}: could not be parsed as JSON: {exc}") from exc
-    return data.get("roles") or {}
+    return _cached_role_catalog(ROLE_CATALOG)[0]
 
 
-def _overlay_fixtures() -> list[dict[str, Any]]:
+@_stat_cache
+def _cached_overlay_fixtures(path: pathlib.Path) -> tuple[Mapping[str, Any], ...]:
+    data = _load_yaml(path) or {}
+    return tuple(_freeze_value(f) for f in (data.get("fixtures") or []) if isinstance(f, dict))
+
+
+def _overlay_fixtures() -> tuple[Mapping[str, Any], ...]:
     """Entries in bench/fleet-fixtures.yaml."""
-    data = _load_yaml(FIXTURES_FILE) or {}
-    return [f for f in (data.get("fixtures") or []) if isinstance(f, dict)]
+    return _cached_overlay_fixtures(FIXTURES_FILE)
 
 
 def known_fixture_roles() -> set[str]:
@@ -2267,7 +2463,7 @@ def fixture_catalog_disagreements() -> list[str]:
     # The other direction for a project-scoped catalogue role: the overlay is
     # where such a role's day-N gate and objects are written down.
     for role, spec in sorted(catalog.items()):
-        if not isinstance(spec, dict):
+        if not isinstance(spec, Mapping):
             problems.append(
                 f"bench/tf/fleet/fixtures.json: {role!r} is not a mapping, so it "
                 "has no cluster_slot, probes or state the runner can read"
@@ -2562,13 +2758,13 @@ def _singular_fixture_roles(node: Any, found: set[str]) -> None:
 def _catalog_slot_roles() -> set[str]:
     """Catalogue roles on a cluster slot: the ones the runner records a slot
     and writes a kubeconfig for."""
-    return {role for role, spec in _catalog_roles().items() if isinstance(spec, dict) and spec.get("cluster_slot") is not None}
+    return {role for role, spec in _catalog_roles().items() if isinstance(spec, Mapping) and spec.get("cluster_slot") is not None}
 
 
 def _catalog_project_roles() -> set[str]:
     """Catalogue roles with `cluster_slot: null`: Compute Engine objects the
     runner probes in the project and publishes with no kubeconfig."""
-    return {role for role, spec in _catalog_roles().items() if isinstance(spec, dict) and spec.get("cluster_slot") is None}
+    return {role for role, spec in _catalog_roles().items() if isinstance(spec, Mapping) and spec.get("cluster_slot") is None}
 
 
 def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) -> None:
@@ -2619,14 +2815,19 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
 
 
 def validate_case(
-    name: str, path: pathlib.Path, *, registered: set[str] | None, validated_capabilities: set[str] | None = None
+    name: str,
+    path: pathlib.Path,
+    *,
+    registered: set[str] | None,
+    validated_capabilities: set[str] | None = None,
+    _spec: Any = _UNSET,
 ) -> list[str]:
     """Every problem with one case file, as reader-facing sentences.
 
     ``validated_capabilities`` is the set of case names the presubmit, nightly and fleet-audit lane files
     hold, which a suite case must stay off; None skips that rule."""
     problems: list[str] = []
-    spec = _load_yaml(path)
+    spec = _load_yaml(path) if _spec is _UNSET else _spec
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
     _seed_done_cards(spec, problems)
@@ -2634,6 +2835,7 @@ def validate_case(
     _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
     _profile_directive(asked, problems)
     _door_ask_directive(asked, problems)
+    _console_ask_directive(asked, problems)
     _delegating_profile(name, asked, problems)
     for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
         if (name, text) not in SHORTENED_PHRASE_OK:
@@ -3097,20 +3299,28 @@ def validate_case(
     return problems
 
 
-def greet_phrase_collisions(cases: dict[str, pathlib.Path]) -> dict[str, list[str]]:
+def greet_phrase_collisions(
+    cases: dict[str, pathlib.Path], *, specs: Mapping[str, Any] | None = None
+) -> dict[str, list[str]]:
     """Cases on the greet stack whose phrase is inside another case's prompt.
 
     The plugin takes the first request, in file-name order, whose phrase is in
     the turn's message, so the other case's turn can be greeted with this
     case's variant. Unreadable files are skipped; validate_case reports them.
+    When ``specs`` is given, entries already present in it are reused instead
+    of re-parsing their paths (``validate_all`` passes the specs it parsed,
+    recording ``None`` for unreadable files so they are skipped).
     """
     phrases: dict[str, str] = {}
     prompts: dict[str, str] = {}
     for name, path in cases.items():
-        try:
-            spec = _load_yaml(path)
-        except CaseError:
-            continue
+        if specs is not None and name in specs:
+            spec = specs[name]
+        else:
+            try:
+                spec = _load_yaml(path)
+            except CaseError:
+                continue
         if not isinstance(spec, dict):
             continue
         if isinstance(spec.get("prompt"), str):
@@ -3174,16 +3384,22 @@ def validate_all() -> dict[str, list[str]]:
             ]
         }
     results: dict[str, list[str]] = {}
+    parsed: dict[str, Any] = {}
     cases = bench_cases()
     # The one-lane rule: a suite case named in a roster file runs on two lanes.
     other_lanes = roster_file_cases()
     for name, path in cases.items():
         # One unreadable file must not hide every other case's findings.
         try:
-            results[name] = validate_case(name, path, registered=registered, validated_capabilities=other_lanes)
+            spec = _load_yaml(path)
+            parsed[name] = spec
+            results[name] = validate_case(
+                name, path, registered=registered, validated_capabilities=other_lanes, _spec=spec
+            )
         except CaseError as exc:
+            parsed.setdefault(name, None)
             results[name] = [str(exc)]
-    for name, problems in greet_phrase_collisions(cases).items():
+    for name, problems in greet_phrase_collisions(cases, specs=parsed).items():
         results[name].extend(problems)
     # The retired parking state: a case path inside a roster-file comment. It
     # is a finding against the case when the case exists, and against the

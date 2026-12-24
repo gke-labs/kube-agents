@@ -1,6 +1,6 @@
 """The credential-proxy image declares what it runs on.
 
-The image is built on the python base, not on the Hermes image, so nothing
+The image is built on the Ubuntu base, not on the Hermes image, so nothing
 reaches it by inheritance: a Python package the broker imports is there only if
 deploy/docker/credential-proxy-requirements.in names it, and the build installs
 only what the lock beside that file pins by hash. While the image was built on
@@ -35,7 +35,7 @@ PROXY_TOOLS_STAGE = "proxy-tools"
 HERMES_STAGES = frozenset(
     {"hermes-upstream", "hermes-pruned", "agent-base", "platform"}
 )
-PYTHON_BASE = "${PYTHON_IMAGE}:${PYTHON_VERSION}"
+UBUNTU_BASE = "${UBUNTU_IMAGE}:${UBUNTU_VERSION}"
 
 # Where the image's /opt/defaults/scripts comes from (the COPY in the
 # credential-proxy stage), in the order a flat copy lets a later name win.
@@ -45,7 +45,10 @@ SCRIPT_SOURCES = (
 )
 # The scripts start-services.sh runs, plus the two helpers the broker runs by
 # path (credential_proxy.py FORGE_REFRESH_HELPER_DIR, providers/credentials.py
-# TOKEN_FILE_HELPER). The import closure starts from these.
+# TOKEN_FILE_HELPER), plus the scope publisher, which the operator's Job runs
+# from this image (OPERATOR_JOB_ENTRY_MODULES). The import closure starts from
+# these.
+OPERATOR_JOB_ENTRY_MODULES = ("scope_publisher",)
 ENTRY_MODULES = (
     "credential_proxy",
     "wif_credentials",
@@ -54,7 +57,25 @@ ENTRY_MODULES = (
     "findings_listener",
     "github_token_refresh",
     "git_credential_token_file",
+    *OPERATOR_JOB_ENTRY_MODULES,
 )
+# Where the operator names the command of the scope publisher Job: the
+# interpreter and the script, both paths in this image.
+SCOPE_PUBLISHER_GO = (
+    REPO_ROOT
+    / "k8s-operator"
+    / "internal"
+    / "controller"
+    / "platformagent_scope_publisher.go"
+)
+SCOPE_PUBLISHER_PYTHON_RE = re.compile(r'^\s*scopePublisherPython\s*=\s*"([^"]+)"$', re.MULTILINE)
+SCOPE_PUBLISHER_SCRIPT_RE = re.compile(r'^\s*scopePublisherScript\s*=\s*"([^"]+)"$', re.MULTILINE)
+# The publisher, the module it takes its lookups from and the name it imports
+# that module under, and the module whose profile seeding it must not reach.
+SCOPE_PUBLISHER = REPO_ROOT / "agents" / "platform" / "scripts" / "scope_publisher.py"
+RECONCILE = REPO_ROOT / "agents" / "platform" / "scripts" / "cluster_agent_reconcile.py"
+RECONCILE_ALIAS = "rec"
+PROFILE_MODULE = "cluster_agent_profile"
 ENTRY_SCRIPT_RE = re.compile(r"/opt/defaults/scripts/(\w+)\.py")
 
 # The package that provides each third-party module the closure imports, by the
@@ -88,9 +109,17 @@ GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 # read_platform_agent and management_watch). Its fleet-scope path imports
 # fleet_scope_targets, which the agent pod runs, and its script mode imports
 # report_status, which a2a/Dockerfile.worker ships beside it in the worker image.
+# The scope publisher imports cluster_agent_reconcile for its lookups, and with
+# it cluster_agent_profile, whose profile seeding imports four helpers of
+# deploy/shared (one of them imports Hermes). The agent pod runs that seeding;
+# the publisher creates no profile.
 UNTAKEN_IMPORTS = frozenset({
     ("fleet_scope_targets", "agents/platform/scripts/sa_role_watch.py"),
     ("report_status", "agents/platform/scripts/sa_role_watch.py"),
+    ("otel_config", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("profile_overlay", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("profile_plugins", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("terminal_env_pin", "agents/platform/scripts/cluster_agent_profile.py"),
 })
 
 # A pinned requirement: the name, then the version. pip-compile, which Dependabot
@@ -109,8 +138,17 @@ BIN_DIR = "/usr/local/bin"
 PROGRAM_RE = re.compile(re.escape(BIN_DIR) + r"/([A-Za-z0-9_.-]+)")
 # A download a RUN writes straight into that directory: `curl ... -o <path>`.
 DOWNLOAD_RE = re.compile(r"-o\s+" + re.escape(BIN_DIR) + r"/([A-Za-z0-9_.-]+)")
-# What the python base image itself puts there.
-BASE_IMAGE_PROGRAMS = frozenset({"python3"})
+# A symlink a RUN places in that directory: `ln ... <target> /usr/local/bin/<name>`.
+# Require a non-option target so a flag like `-s` is never mistaken for the
+# target of a symlink whose source happens to live in /usr/local/bin.
+SYMLINK_RE = re.compile(
+    r"\bln\s+(?:-\S+\s+)*[^-\s]\S*\s+"
+    + re.escape(BIN_DIR)
+    + r"/([A-Za-z0-9_.-]+)(?=\s|$)"
+)
+# The line that symlinks Ubuntu's /usr/bin/python3 into /usr/local/bin, for the
+# test that takes it away.
+PYTHON3_SYMLINK = "ln -sf /usr/bin/python3 /usr/local/bin/python3"
 # Programs the image must carry whether or not start-services.sh names them on
 # this tree: the A2A bus CLI, which a broker-side process started from
 # start-services runs, and which the image used to get from the agent image.
@@ -131,6 +169,9 @@ CLIENT_PACKAGE = "google-api-python-client"
 LOCK_INSTALL_FLAG = "--require-hashes"
 LOCK_NAME = REQUIREMENTS_LOCK.name
 HERMES_VENV_PYTHON = "/opt/hermes/.venv/bin/python3"
+# The line that makes that path a symlink to the image's interpreter, for the
+# scope publisher Job, whose command names the path.
+HERMES_VENV_SYMLINK = f"ln -s /usr/local/bin/python3 {HERMES_VENV_PYTHON}"
 
 
 def _normalise(name: str) -> str:
@@ -263,7 +304,7 @@ class ImageIsNotBuiltOnHermesTest(unittest.TestCase):
             stage = parents[stage]
         self.assertEqual(chain, [PROXY_TARGET, PROXY_TOOLS_STAGE])
         self.assertFalse(HERMES_STAGES & set(chain))
-        self.assertEqual(stage, PYTHON_BASE)
+        self.assertEqual(stage, UBUNTU_BASE)
 
     def test_no_instruction_of_the_image_copies_from_a_hermes_stage(self) -> None:
         text = DOCKERFILE.read_text(encoding="utf-8")
@@ -322,6 +363,73 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
         )
         self.assertLessEqual(launched, set(ENTRY_MODULES))
         self.assertLessEqual(set(ENTRY_MODULES), set(_local_modules()))
+
+    def test_the_closure_starts_from_the_script_the_scope_publisher_job_runs(self) -> None:
+        # The operator runs the Job from this image, so the script it names is
+        # an entry of the closure, and its interpreter is the one that holds
+        # the packages of the lock.
+        source = SCOPE_PUBLISHER_GO.read_text(encoding="utf-8")
+        (script,) = SCOPE_PUBLISHER_SCRIPT_RE.findall(source)
+        (python,) = SCOPE_PUBLISHER_PYTHON_RE.findall(source)
+        self.assertEqual(ENTRY_SCRIPT_RE.findall(script), list(OPERATOR_JOB_ENTRY_MODULES))
+        # The Job names the path every released image of this lineage has. In
+        # this image it is the symlink the proxy-tools stage makes to the
+        # interpreter that start-services uses.
+        self.assertEqual(python, HERMES_VENV_PYTHON)
+        tools = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        self.assertIn(HERMES_VENV_SYMLINK, tools)
+        self.assertIn(PYTHON3_SYMLINK, tools)
+
+    def test_the_scope_publisher_reaches_no_profile_seeding(self) -> None:
+        # The four untaken imports of cluster_agent_profile.py sit in its
+        # profile seeding. The publisher reaches that module only through the
+        # functions and classes of cluster_agent_reconcile it uses, so none of
+        # them, nor one they use in turn, may name a symbol the reconcile
+        # imports from it.
+        publisher = ast.parse(SCOPE_PUBLISHER.read_text(encoding="utf-8"))
+        reconcile = ast.parse(RECONCILE.read_text(encoding="utf-8"))
+        definitions = {
+            node.name: node
+            for node in reconcile.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        }
+        profile_names = {
+            alias.asname or alias.name
+            for node in reconcile.body
+            if isinstance(node, ast.ImportFrom) and node.module == PROFILE_MODULE
+            for alias in node.names
+        }
+        self.assertTrue(profile_names, f"{RECONCILE.name} imports nothing from {PROFILE_MODULE}; the walk is stale")
+        todo = [
+            node.attr
+            for node in ast.walk(publisher)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == RECONCILE_ALIAS
+        ]
+        self.assertTrue(
+            set(todo) & set(definitions),
+            f"the publisher uses no function of {RECONCILE.name} as `{RECONCILE_ALIAS}.<name>`; the walk is stale",
+        )
+        # The two direct ways, which the walk below does not see: a symbol of
+        # the profile module taken through the reconcile's own namespace, and
+        # an import of the profile module in the publisher itself.
+        self.assertFalse(set(todo) & profile_names)
+        self.assertNotIn(
+            PROFILE_MODULE,
+            {module.split(".")[0] for node in ast.walk(publisher) for module in _imported_modules(node)},
+        )
+        reached: set[str] = set()
+        while todo:
+            name = todo.pop()
+            if name in reached or name not in definitions:
+                continue
+            reached.add(name)
+            todo += [node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name)]
+        for name in sorted(reached):
+            named = {node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name)}
+            with self.subTest(function=name):
+                self.assertFalse(named & profile_names)
 
     def test_every_third_party_import_has_a_declared_package(self) -> None:
         declared = set(_pins(REQUIREMENTS_IN))
@@ -471,8 +579,17 @@ class ImageInstallsTheLockTest(unittest.TestCase):
         step = self._install_step()
         self.assertIn(LOCK_INSTALL_FLAG, step)
         self.assertIn(LOCK_NAME, step)
-        install = step.replace("\\\n", " ").split("&&")[0]
-        words = install.split("pip install", 1)[1].split()
+        clauses = [
+            clause
+            for clause in step.replace("\\\n", " ").split("&&")
+            if "pip install" in clause
+        ]
+        self.assertEqual(
+            len(clauses),
+            1,
+            "the proxy-tools stage must run pip install once in that RUN",
+        )
+        words = clauses[0].split("pip install", 1)[1].split()
         named = [
             word
             for index, word in enumerate(words)
@@ -512,7 +629,8 @@ def _programs_provided(stage_bodies: list[str]) -> set[str]:
 
     A COPY whose destination is the directory provides each source under its
     own name; a COPY whose destination is a path in it provides that name; a
-    RUN that downloads with `-o` to a path in it provides that name.
+    RUN that downloads with `-o` or symlinks with `ln` to a path in it
+    provides that name.
     """
     provided: set[str] = set()
     for body in stage_bodies:
@@ -533,6 +651,7 @@ def _programs_provided(stage_bodies: list[str]) -> set[str]:
                 provided.add(destination[len(BIN_DIR) + 1 :])
         for instruction in RUN_RE.findall(body):
             provided.update(DOWNLOAD_RE.findall(instruction))
+            provided.update(SYMLINK_RE.findall(instruction))
     return provided
 
 
@@ -555,11 +674,11 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
         self.assertLessEqual(
             KNOWN_PROGRAMS, run, "the walk of start-services.sh is stale"
         )
-        provided = _programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS
+        provided = _programs_provided(_proxy_stage_bodies())
         self.assertEqual(
             sorted(run - provided),
             [],
-            f"start-services.sh runs these from {BIN_DIR}, and no COPY or download in the "
+            f"start-services.sh runs these from {BIN_DIR}, and no COPY, download or symlink in the "
             "proxy-tools or credential-proxy stage puts them there",
         )
 
@@ -590,13 +709,14 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
         ]
         self.assertNotIn("a2a", _programs_provided(without))
         run = _programs_run("/usr/local/bin/a2a session-revocations || true\n")
-        self.assertEqual(
-            run - (_programs_provided(without) | BASE_IMAGE_PROGRAMS), {"a2a"}
-        )
-        self.assertEqual(
-            run - (_programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS),
-            set(),
-        )
+        self.assertEqual(run - _programs_provided(without), {"a2a"})
+        self.assertEqual(run - _programs_provided(_proxy_stage_bodies()), set())
+        # Removing the python3 compatibility symlink fails the same way.
+        without_python = [
+            "\n".join(line for line in body.splitlines() if PYTHON3_SYMLINK not in line)
+            for body in _proxy_stage_bodies()
+        ]
+        self.assertNotIn("python3", _programs_provided(without_python))
 
     def test_the_dockerfile_walk_reads_each_form(self) -> None:
         body = (
@@ -604,10 +724,13 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
             "COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services\n"
             "COPY --chmod=0644 deploy/x.yaml /etc/x/x.yaml\n"
             'RUN curl -fsSL -o /usr/local/bin/kubectl "https://example.invalid/kubectl" && \\\n'
+            "    ln -sf /usr/bin/python3 /usr/local/bin/python3 && \\\n"
+            "    ln -s /usr/local/bin/outbound-only /opt/other/outbound-only && \\\n"
             "    chmod 0755 /usr/local/bin/kubectl\n"
         )
         self.assertEqual(
-            _programs_provided([body]), {"one", "two", "start-services", "kubectl"}
+            _programs_provided([body]),
+            {"one", "two", "start-services", "kubectl", "python3"},
         )
         provided = _programs_provided(_proxy_stage_bodies())
         self.assertLessEqual(
@@ -617,6 +740,7 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
                 "drift-detector",
                 "start-services",
                 "kubectl",
+                "python3",
                 "a2a",
             },
             provided,
@@ -649,20 +773,31 @@ class GcloudPinTest(unittest.TestCase):
         self.assertGreaterEqual(pin, GCLOUD_VERSION_FLOOR)
 
 
-# The Debian packages of the tools stage. `apt-get install` does not move a
-# package the base already holds, so the RUN that installs must upgrade first,
-# on the same package lists. It names the snapshot date so that a build which
-# reuses cached layers runs it again when the date moves.
+# The Ubuntu packages of the tools stage. `apt-get install` does not move a
+# package the base already holds, so every persistent apt-install RUN must
+# upgrade first, on the same package lists, and name DEBIAN_SNAPSHOT so a
+# cached build rebuilds when the date moves. A RUN that installs only
+# `python3-pip` and purges it with `--auto-remove` in the same RUN leaves no
+# apt package behind and is exempt.
 APT_UPDATE = "apt-get update"
 APT_UPGRADE = "apt-get upgrade"
 APT_INSTALL = "apt-get install"
 # An install however its options are placed, an option with its argument as a
 # second word included: `apt-get -o Key=Value install` is one too.
 APT_INSTALL_RE = re.compile(r"apt-get(?:\s+[^&|;\s]+)*\s+install(?=\s|$)")
+TRANSIENT_PIP_INSTALL_RE = re.compile(
+    r"(?:^|&&\s*)(?:DEBIAN_FRONTEND=noninteractive\s+)?apt-get\s+install\s+-y\s+--no-install-recommends\s+python3-pip(?=\s*(?:&&|$))"
+)
+TRANSIENT_PIP_PURGE_RE = re.compile(
+    r"(?:^|&&\s*)(?:DEBIAN_FRONTEND=noninteractive\s+)?apt-get\s+purge\s+-y\s+--auto-?remove\s+python3-pip(?=\s*(?:&&|$))"
+)
 STEP_END = " && \\\n"
 # The upgrade as the RUN must write it: answered yes, and the next command
 # only on its success.
-APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends" + STEP_END
+APT_UPGRADE_STEP = (
+    "DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends"
+    + STEP_END
+)
 # `upgrade` leaves out a package on hold, and an update that needs a new
 # package. The two commands after it fail the RUN on either, each in full: a
 # guard that prints and does not exit holds nothing.
@@ -678,12 +813,27 @@ SNAPSHOT_REFERENCE = "${" + SNAPSHOT_ARG + "}"
 NOT_FOUND = -1
 LAST_COMMAND = "mkdir -p /etc/envoy"
 # The update before the RUN's second install, of the Google Cloud CLI.
-SECOND_UPDATE = "apt-get update && apt-get install"
+SECOND_UPDATE = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install"
+
+
+def _is_transient_pip_install(run: str) -> bool:
+    """True only when a RUN installs python3-pip alone and purges it with --auto-remove in the same RUN."""
+    flat = re.sub(r"\s+", " ", run.replace(CONTINUATION, " "))
+    installs = list(APT_INSTALL_RE.finditer(flat))
+    if len(installs) != 1:
+        return False
+    pip_install = TRANSIENT_PIP_INSTALL_RE.search(flat)
+    pip_purge = TRANSIENT_PIP_PURGE_RE.search(flat)
+    return bool(pip_install and pip_purge and pip_install.end() < pip_purge.start())
 
 
 def _apt_layer_problems(stage: str) -> list[str]:
-    """What is wrong with the stage's apt RUNs; empty when each upgrades first."""
-    runs = [run for run in RUN_RE.findall(stage) if APT_INSTALL_RE.search(run)]
+    """What is wrong with the stage's apt RUNs; empty when each persistent install upgrades first."""
+    runs = [
+        run
+        for run in RUN_RE.findall(stage)
+        if APT_INSTALL_RE.search(run) and not _is_transient_pip_install(run)
+    ]
     if not runs:
         return ["the stage has no RUN that installs packages with apt-get"]
     problems = []
@@ -763,6 +913,17 @@ class DebianUpgradeTest(unittest.TestCase):
             "ARG after the RUN": stage.replace(f"ARG {SNAPSHOT_ARG}\n", "")
             + f"ARG {SNAPSHOT_ARG}\n",
             "no install": stage.replace(APT_INSTALL, "apt-get check"),
+            "transient pip RUN installs another package": stage.replace(
+                "install -y --no-install-recommends python3-pip",
+                "install -y --no-install-recommends python3-pip jq",
+            ),
+            "transient pip RUN does not purge pip": stage.replace(
+                "apt-get purge -y --auto-remove python3-pip", "true"
+            ),
+            "transient pip RUN purges without auto-remove": stage.replace(
+                "apt-get purge -y --auto-remove python3-pip",
+                "apt-get purge -y python3-pip",
+            ),
         }
         for name, text in broken.items():
             with self.subTest(name):

@@ -122,6 +122,8 @@ type consoleReader interface {
 	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 	// The report channels' reads (consoleReports).
 	consoleReportSource
+	// The run op's read of a run's events (consoleRun).
+	consoleRunSource
 }
 
 type gatewayConsoleReader struct {
@@ -157,19 +159,36 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	switch {
 	case errors.Is(err, identitytoken.ErrUnchecked):
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnchecked, Message: "your login could not be checked; try again"}
-	case err != nil || subject == "":
+	case err != nil || !consoleSubjectUsable(subject):
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "your login was refused; reload the page to sign in again"}
 	}
-	person := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+subject)}
+	person := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+consolePersonID(identity.Issuer(), subject))}
 	notFound := lib.ConsoleReadAnswer{Code: lib.ConsoleReadNotFound, Message: "no such conversation of yours"}
 	unavailable := lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnavailable, Message: "the gateway could not read its conversations; try again"}
 
 	owned := func(rec *SessionRecord) bool {
 		return rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)
 	}
+	var before uint64
+	if ask.Before != "" {
+		// A cursor pages a report op or the run op, each with its own kind, and
+		// a bad one is refused, never read as the first page (#10223). The run
+		// op reads its step cursor itself (consoleRun).
+		switch op {
+		case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
+			if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {
+				return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}
+			}
+		case lib.ConsoleReadRun:
+		default:
+			return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "before pages the scheduled, alerts and run asks alone"}
+		}
+	}
 	switch op {
 	case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
-		return consoleReports(ctx, r, person, op, ask.Limit)
+		return consoleReports(ctx, r, person, op, ask.Limit, before)
+	case lib.ConsoleReadRun:
+		return consoleRun(ctx, r, r, person, ask)
 	case lib.ConsoleReadConversations:
 		recs, err := r.Sessions(ctx)
 		if err != nil {

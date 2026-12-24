@@ -5,7 +5,9 @@ root (`https://kubeagents.dev/<script>`). On `main`,
 `BAKED_RELEASE_VERSION` is empty (`""`), and `release-publish.yml` pushes
 `refs/tags/<X.Y.Z>` before promoting container images and publishing the Helm
 chart, so `docs-deploy.yml` resolves the latest completed, published GA GitHub
-Release (`X.Y.Z`) and extracts the stamped scripts from that tag.
+Release (`X.Y.Z`), extracts `uninstall.sh` and `upgrade.sh` verbatim from that
+tag, and stamps `docs/site/install-bootstrap.sh` into `public/install.sh` with
+the tag, the SHA-256 of `refs/tags/<X.Y.Z>:install.sh`, and the source repo.
 
 These tests parse `.github/workflows/docs-deploy.yml` and execute the actual
 `run:` shell blocks from its staging and post-build verification steps against
@@ -15,6 +17,7 @@ workflow logic is exercised end to end.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,7 +37,10 @@ CHECKOUT_USES_PREFIX = "actions/checkout@"
 BUILD_RUN_CMD = "npm run build"
 UPLOAD_USES_PREFIX = "actions/upload-pages-artifact@"
 INSTALLER_SCRIPTS = ("install.sh", "uninstall.sh", "upgrade.sh")
+RELEASE_VERBATIM_SCRIPTS = ("uninstall.sh", "upgrade.sh")
+BOOTSTRAP_TEMPLATE_PATH = REPO_ROOT / "docs" / "site" / "install-bootstrap.sh"
 UPSTREAM_REPO = "gke-labs/kube-agents"
+SAMPLE_SHA256 = hashlib.sha256(b"sample-installer").hexdigest()
 EXPRESSION_RE = re.compile(r"\$\{\{.*?\}\}", re.DOTALL)
 
 
@@ -95,6 +101,7 @@ def _shallow_checkout_without_tags(remote_repo: Path, dest: Path) -> Path:
     site_dist = dest / "docs" / "site" / "dist"
     site_public.mkdir(parents=True, exist_ok=True)
     site_dist.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(BOOTSTRAP_TEMPLATE_PATH, dest / "docs" / "site" / "install-bootstrap.sh")
     return dest
 
 
@@ -208,6 +215,8 @@ class DocsDeployWorkflowTest(unittest.TestCase):
             "GH_TOKEN",
             "UPSTREAM_REPO_URL",
             "EXPECTED_GA_TAG",
+            "EXPECTED_INSTALLER_SHA256",
+            "EXPECTED_RELEASE_REPO",
         ):
             env.pop(key, None)
         if prepend_path is not None:
@@ -246,6 +255,14 @@ class DocsDeployWorkflowTest(unittest.TestCase):
         self.assertEqual(
             verify_step.get("env", {}).get("EXPECTED_GA_TAG"),
             "${{ steps.stage_scripts.outputs.ga_tag }}",
+        )
+        self.assertEqual(
+            verify_step.get("env", {}).get("EXPECTED_INSTALLER_SHA256"),
+            "${{ steps.stage_scripts.outputs.installer_sha256 }}",
+        )
+        self.assertEqual(
+            verify_step.get("env", {}).get("EXPECTED_RELEASE_REPO"),
+            "${{ steps.stage_scripts.outputs.release_repo }}",
         )
         # No ${{ ... }} expression interpolation inside shell `run:` bodies.
         self.assertIsNone(EXPRESSION_RE.search(stage_step["run"]))
@@ -311,12 +328,34 @@ class DocsDeployWorkflowTest(unittest.TestCase):
                 prepend_path=fake_bin,
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr)
-            self.assertEqual(gh_output.read_text(encoding="utf-8").strip(), "ga_tag=0.10.0")
+            expected_installer_bytes = _git(origin, "show", "refs/tags/0.10.0:install.sh").encode("utf-8")
+            expected_sha = hashlib.sha256(expected_installer_bytes).hexdigest()
+            outputs = dict(
+                line.split("=", 1) for line in gh_output.read_text(encoding="utf-8").splitlines() if line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "ga_tag": "0.10.0",
+                    "installer_sha256": expected_sha,
+                    "release_repo": UPSTREAM_REPO,
+                },
+            )
 
             # Simulate Astro copying public/* -> dist/* during `npm run build`.
             public_dir = checkout / "docs" / "site" / "public"
             dist_dir = checkout / "docs" / "site" / "dist"
-            for script in INSTALLER_SCRIPTS:
+            staged_bootstrap = public_dir / "install.sh"
+            self.assertTrue(staged_bootstrap.is_file())
+            self.assertTrue(os.access(staged_bootstrap, os.X_OK))
+            bootstrap_content = staged_bootstrap.read_text(encoding="utf-8")
+            self.assertIn('BAKED_RELEASE_VERSION="0.10.0"', bootstrap_content)
+            self.assertIn(f'BAKED_INSTALLER_SHA256="{expected_sha}"', bootstrap_content)
+            self.assertIn(f'BAKED_RELEASE_REPO="{UPSTREAM_REPO}"', bootstrap_content)
+            self.assertNotIn("# marker=release-0.10.0", bootstrap_content)
+            shutil.copy2(staged_bootstrap, dist_dir / "install.sh")
+
+            for script in RELEASE_VERBATIM_SCRIPTS:
                 staged = public_dir / script
                 self.assertTrue(staged.is_file())
                 self.assertTrue(os.access(staged, os.X_OK))
@@ -328,7 +367,11 @@ class DocsDeployWorkflowTest(unittest.TestCase):
             verify_res = self._run_step_by_id(
                 VERIFY_STEP_ID,
                 checkout,
-                {"EXPECTED_GA_TAG": "0.10.0"},
+                {
+                    "EXPECTED_GA_TAG": "0.10.0",
+                    "EXPECTED_INSTALLER_SHA256": expected_sha,
+                    "EXPECTED_RELEASE_REPO": UPSTREAM_REPO,
+                },
             )
             self.assertEqual(verify_res.returncode, 0, msg=verify_res.stderr)
 
@@ -339,7 +382,19 @@ class DocsDeployWorkflowTest(unittest.TestCase):
             checkout = Path(tmp) / "checkout"
             dist_dir = checkout / "docs" / "site" / "dist"
             dist_dir.mkdir(parents=True, exist_ok=True)
-            for script in INSTALLER_SCRIPTS:
+            valid_env = {
+                "EXPECTED_GA_TAG": "0.19.0",
+                "EXPECTED_INSTALLER_SHA256": SAMPLE_SHA256,
+                "EXPECTED_RELEASE_REPO": UPSTREAM_REPO,
+            }
+            valid_bootstrap = (
+                "#!/usr/bin/env bash\n"
+                'BAKED_RELEASE_VERSION="0.19.0"\n'
+                f'BAKED_INSTALLER_SHA256="{SAMPLE_SHA256}"\n'
+                f'BAKED_RELEASE_REPO="{UPSTREAM_REPO}"\n'
+            )
+            (dist_dir / "install.sh").write_text(valid_bootstrap, encoding="utf-8")
+            for script in RELEASE_VERBATIM_SCRIPTS:
                 (dist_dir / script).write_text(
                     '#!/usr/bin/env bash\nBAKED_RELEASE_VERSION="0.19.0"\n',
                     encoding="utf-8",
@@ -352,45 +407,74 @@ class DocsDeployWorkflowTest(unittest.TestCase):
                     bad_env_res = self._run_step_by_id(
                         VERIFY_STEP_ID,
                         checkout,
-                        {"EXPECTED_GA_TAG": bad_tag},
+                        {**valid_env, "EXPECTED_GA_TAG": bad_tag},
                     )
                     self.assertNotEqual(bad_env_res.returncode, 0)
                     self.assertIn("Invalid or empty EXPECTED_GA_TAG", bad_env_res.stderr)
 
+            # Invalid expected digest or repo slug.
+            for bad_sha in ("", "abc123", "Z" * 64):
+                with self.subTest(expected_sha=bad_sha):
+                    bad_sha_res = self._run_step_by_id(
+                        VERIFY_STEP_ID,
+                        checkout,
+                        {**valid_env, "EXPECTED_INSTALLER_SHA256": bad_sha},
+                    )
+                    self.assertNotEqual(bad_sha_res.returncode, 0)
+                    self.assertIn("EXPECTED_INSTALLER_SHA256", bad_sha_res.stderr)
+
+            for bad_repo in ("", "no-slash", "../evil", "a/..", "./foo", "foo/.", "./."):
+                with self.subTest(expected_repo=bad_repo):
+                    bad_repo_res = self._run_step_by_id(
+                        VERIFY_STEP_ID,
+                        checkout,
+                        {**valid_env, "EXPECTED_RELEASE_REPO": bad_repo},
+                    )
+                    self.assertNotEqual(bad_repo_res.returncode, 0)
+                    self.assertIn("EXPECTED_RELEASE_REPO", bad_repo_res.stderr)
+
             # Zero-byte dist/<script>.
             (dist_dir / "install.sh").write_text("", encoding="utf-8")
-            empty_file_res = self._run_step_by_id(
-                VERIFY_STEP_ID,
-                checkout,
-                {"EXPECTED_GA_TAG": "0.19.0"},
-            )
+            empty_file_res = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
             self.assertNotEqual(empty_file_res.returncode, 0)
             self.assertIn("Missing or empty built Pages script dist/install.sh", empty_file_res.stderr)
 
             # Missing dist/<script>.
             (dist_dir / "install.sh").unlink()
-            missing_file_res = self._run_step_by_id(
-                VERIFY_STEP_ID,
-                checkout,
-                {"EXPECTED_GA_TAG": "0.19.0"},
-            )
+            missing_file_res = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
             self.assertNotEqual(missing_file_res.returncode, 0)
             self.assertIn("Missing or empty built Pages script dist/install.sh", missing_file_res.stderr)
 
-            # Restore install.sh and test empty stamp on upgrade.sh.
+            # Unstamped SHA-256 on dist/install.sh.
             (dist_dir / "install.sh").write_text(
-                '#!/usr/bin/env bash\nBAKED_RELEASE_VERSION="0.19.0"\n',
+                valid_bootstrap.replace(SAMPLE_SHA256, ""),
                 encoding="utf-8",
             )
+            bad_bootstrap_sha = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
+            self.assertNotEqual(bad_bootstrap_sha.returncode, 0)
+            self.assertIn("BAKED_INSTALLER_SHA256", bad_bootstrap_sha.stderr)
+
+            # Wrong repo stamp on dist/install.sh.
+            (dist_dir / "install.sh").write_text(
+                valid_bootstrap.replace(UPSTREAM_REPO, "other/repo"),
+                encoding="utf-8",
+            )
+            bad_bootstrap_repo = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
+            self.assertNotEqual(bad_bootstrap_repo.returncode, 0)
+            self.assertIn("BAKED_RELEASE_REPO", bad_bootstrap_repo.stderr)
+
+            # Broken bash syntax in dist/install.sh.
+            (dist_dir / "install.sh").write_text(valid_bootstrap + "if then\n", encoding="utf-8")
+            bad_syntax = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
+            self.assertNotEqual(bad_syntax.returncode, 0)
+
+            # Restore install.sh and test empty stamp on upgrade.sh.
+            (dist_dir / "install.sh").write_text(valid_bootstrap, encoding="utf-8")
             (dist_dir / "upgrade.sh").write_text(
                 '#!/usr/bin/env bash\nBAKED_RELEASE_VERSION=""\n',
                 encoding="utf-8",
             )
-            unstamped = self._run_step_by_id(
-                VERIFY_STEP_ID,
-                checkout,
-                {"EXPECTED_GA_TAG": "0.19.0"},
-            )
+            unstamped = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
             self.assertNotEqual(unstamped.returncode, 0)
             self.assertIn("dist/upgrade.sh", unstamped.stderr)
 
@@ -399,11 +483,7 @@ class DocsDeployWorkflowTest(unittest.TestCase):
                 '#!/usr/bin/env bash\nBAKED_RELEASE_VERSION="0.18.0"\n',
                 encoding="utf-8",
             )
-            mismatch = self._run_step_by_id(
-                VERIFY_STEP_ID,
-                checkout,
-                {"EXPECTED_GA_TAG": "0.19.0"},
-            )
+            mismatch = self._run_step_by_id(VERIFY_STEP_ID, checkout, valid_env)
             self.assertNotEqual(mismatch.returncode, 0)
             self.assertIn("0.18.0", mismatch.stderr)
 
@@ -471,6 +551,12 @@ class DocsDeployWorkflowTest(unittest.TestCase):
                     'BAKED_RELEASE_VERSION="0.19.0"',
                     staged.read_text(encoding="utf-8"),
                 )
+            upstream_sha = hashlib.sha256(
+                _git(upstream_with_tags, "show", "refs/tags/0.19.0:install.sh").encode("utf-8")
+            ).hexdigest()
+            fallback_install = (checkout / "docs" / "site" / "public" / "install.sh").read_text(encoding="utf-8")
+            self.assertIn(f'BAKED_RELEASE_REPO="{UPSTREAM_REPO}"', fallback_install)
+            self.assertIn(f'BAKED_INSTALLER_SHA256="{upstream_sha}"', fallback_install)
 
             # Case 3: Fork with its own published GA release (0.19.1) prefers origin over upstream (0.19.0).
             own_release_fork_bin = _install_fake_gh(
@@ -500,6 +586,12 @@ class DocsDeployWorkflowTest(unittest.TestCase):
                     'BAKED_RELEASE_VERSION="0.19.1"',
                     staged.read_text(encoding="utf-8"),
                 )
+            fork_sha = hashlib.sha256(
+                _git(fork_origin, "show", "refs/tags/0.19.1:install.sh").encode("utf-8")
+            ).hexdigest()
+            fork_install = (checkout / "docs" / "site" / "public" / "install.sh").read_text(encoding="utf-8")
+            self.assertIn('BAKED_RELEASE_REPO="contributor-fork/kube-agents"', fork_install)
+            self.assertIn(f'BAKED_INSTALLER_SHA256="{fork_sha}"', fork_install)
 
             # Case 4: gh api error on a fork must abort loudly rather than silently
             # falling back to upstream's 0.19.0 scripts.
@@ -567,6 +659,110 @@ class DocsDeployWorkflowTest(unittest.TestCase):
                 ),
                 msg=f"expected AUTHORIZATION extraheader in {logged_args!r}",
             )
+
+    def test_stage_step_rejects_unstamped_release_installer_and_missing_bootstrap_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            origin = tmp_path / "origin"
+            _init_git_repo(origin)
+            _write_scripts(origin, baked_version="", marker="main")
+            _git(origin, "add", *INSTALLER_SCRIPTS)
+            _git(origin, "commit", "-q", "-m", "initial")
+            _git(origin, "tag", "-a", "0.20.0", "-m", "Unstamped release")
+
+            fake_bin = _install_fake_gh(
+                tmp_path / "bin",
+                {UPSTREAM_REPO: [{"tag_name": "0.20.0", "draft": False, "prerelease": False}]},
+            )
+            checkout = _shallow_checkout_without_tags(origin, tmp_path / "checkout")
+            bad_tag_res = self._run_step_by_id(
+                STAGE_STEP_ID,
+                checkout,
+                {"REPO_NAME": UPSTREAM_REPO},
+                prepend_path=fake_bin,
+            )
+            self.assertNotEqual(bad_tag_res.returncode, 0)
+            self.assertIn("refs/tags/0.20.0:install.sh", bad_tag_res.stderr)
+
+            _create_stamped_ga_tag(origin, "0.21.0", annotated=True)
+            fake_bin_ok = _install_fake_gh(
+                tmp_path / "bin_ok",
+                {UPSTREAM_REPO: [{"tag_name": "0.21.0", "draft": False, "prerelease": False}]},
+            )
+            bootstrap_file = checkout / "docs" / "site" / "install-bootstrap.sh"
+            bootstrap_file.write_text("#!/usr/bin/env bash\nBAKED_RELEASE_VERSION=\"\"\n", encoding="utf-8")
+            bad_tpl_res = self._run_step_by_id(
+                STAGE_STEP_ID,
+                checkout,
+                {"REPO_NAME": UPSTREAM_REPO},
+                prepend_path=fake_bin_ok,
+            )
+            self.assertNotEqual(bad_tpl_res.returncode, 0)
+            self.assertIn("BAKED_INSTALLER_SHA256", bad_tpl_res.stderr)
+
+            # Duplicate empty placeholder.
+            bootstrap_file.write_text(
+                '#!/usr/bin/env bash\nBAKED_RELEASE_VERSION=""\nBAKED_INSTALLER_SHA256=""\n'
+                'BAKED_INSTALLER_SHA256=""\nBAKED_RELEASE_REPO=""\n',
+                encoding="utf-8",
+            )
+            dup_tpl_res = self._run_step_by_id(
+                STAGE_STEP_ID,
+                checkout,
+                {"REPO_NAME": UPSTREAM_REPO},
+                prepend_path=fake_bin_ok,
+            )
+            self.assertNotEqual(dup_tpl_res.returncode, 0)
+            self.assertIn("exactly one empty BAKED_INSTALLER_SHA256", dup_tpl_res.stderr)
+
+            # Missing bootstrap template.
+            bootstrap_file.unlink()
+            missing_tpl_res = self._run_step_by_id(
+                STAGE_STEP_ID,
+                checkout,
+                {"REPO_NAME": UPSTREAM_REPO},
+                prepend_path=fake_bin_ok,
+            )
+            self.assertNotEqual(missing_tpl_res.returncode, 0)
+            self.assertIn("Missing or empty install-bootstrap.sh", missing_tpl_res.stderr)
+
+            # Invalid source_repo slug.
+            shutil.copy2(BOOTSTRAP_TEMPLATE_PATH, bootstrap_file)
+            for bad_repo in ("../evil", "./foo", "foo/.", "./."):
+                with self.subTest(bad_repo=bad_repo):
+                    bad_repo_bin = _install_fake_gh(
+                        tmp_path / f"bin_bad_{bad_repo.replace('/', '_').replace('.', 'd')}",
+                        {bad_repo: [{"tag_name": "0.21.0", "draft": False, "prerelease": False}]},
+                    )
+                    bad_repo_res = self._run_step_by_id(
+                        STAGE_STEP_ID,
+                        checkout,
+                        {"REPO_NAME": bad_repo},
+                        prepend_path=bad_repo_bin,
+                    )
+                    self.assertNotEqual(bad_repo_res.returncode, 0)
+                    self.assertIn("Invalid source repository slug", bad_repo_res.stderr)
+
+            # Empty refs/tags/<ga_tag>:install.sh.
+            main_sha = _git(origin, "rev-parse", "main").strip()
+            _git(origin, "checkout", "-q", "--detach", main_sha)
+            (origin / "install.sh").write_text("", encoding="utf-8")
+            _git(origin, "add", "install.sh")
+            _git(origin, "commit", "-q", "-m", "empty installer")
+            _git(origin, "tag", "-a", "0.22.0", "-m", "Empty installer release")
+            _git(origin, "checkout", "-q", "main")
+            empty_bin = _install_fake_gh(
+                tmp_path / "bin_empty_installer",
+                {UPSTREAM_REPO: [{"tag_name": "0.22.0", "draft": False, "prerelease": False}]},
+            )
+            empty_res = self._run_step_by_id(
+                STAGE_STEP_ID,
+                checkout,
+                {"REPO_NAME": UPSTREAM_REPO},
+                prepend_path=empty_bin,
+            )
+            self.assertNotEqual(empty_res.returncode, 0)
+            self.assertIn("Missing or empty refs/tags/0.22.0:install.sh", empty_res.stderr)
 
 
 if __name__ == "__main__":

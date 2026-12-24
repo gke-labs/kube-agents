@@ -33,6 +33,8 @@ import credential_proxy  # noqa: E402
 import scope_publisher  # noqa: E402
 from test_forge_ca_trust import make_pki  # noqa: E402
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 OPENSSL = shutil.which("openssl")
 AUDIENCE = "kubeagents-credential-proxy"
 CALLER = "system:serviceaccount:kubeagents-system:agent"
@@ -70,7 +72,7 @@ class _ApiServer:
         context.load_cert_chain(str(cert), str(key))
         server.socket = context.wrap_socket(server.socket, server_side=True)
         test.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         test.addCleanup(server.shutdown)
         self.port = server.server_address[1]
 
@@ -88,7 +90,7 @@ class _CountingProxy:
 
         server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
         test.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         test.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_address[1]}"
 
