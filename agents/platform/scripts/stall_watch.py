@@ -1775,6 +1775,9 @@ class Sweep:
         self.cluster_resume: dict[str, str] = {}
         self.resume_cut: list[str] = []
         self.no_progress: list[str] = []
+        #: This run's clusters a child read to the end from a resume point,
+        #: past namespaces it did not read: not a whole read of the cluster.
+        self.resumed: list[str] = []
         #: When each listed cluster's credentials were last fetched, for the
         #: ledger: the records this tick reused or renewed, less the clusters a
         #: fresh fetch did not make readable and the ones no longer listed.
@@ -1927,8 +1930,11 @@ class Sweep:
         (cluster_resume), and a cluster read to the end starts at its first
         namespace again. A cut that read nothing names no namespace and keeps
         the entry, as a failed or unstarted cluster does. The fleet still was
-        not read whole while any cluster is unstarted or cut."""
-        self.resume_cut, self.no_progress = [], []
+        not read whole while any cluster is unstarted or cut, or was read to
+        the end from a resume point past its first namespace: that run did not
+        read the namespaces before it, so the flag stays up until a run reads
+        the cluster from the top."""
+        self.resume_cut, self.no_progress, self.resumed = [], [], []
         for part in parts:
             if not part.started:
                 if self.cursor is None:
@@ -1942,7 +1948,9 @@ class Sweep:
                     self.no_progress.append(part.cid)
             elif not part.failed:
                 self.cluster_resume.pop(part.cid, None)
-        self.budget_exhausted = self.cursor is not None or any(p.started and p.cut for p in parts)
+                if resumed_past_namespaces(part):
+                    self.resumed.append(part.cid)
+        self.budget_exhausted = self.cursor is not None or bool(self.resumed) or any(p.started and p.cut for p in parts)
         if self.budget_exhausted:
             self.unreadable[BUDGET_SCOPE] = self.coverage_text()
 
@@ -1966,6 +1974,12 @@ class Sweep:
             more = len(self.no_progress) - NO_PROGRESS_NAMED
             named += f" and {more} more" if more > 0 else ""
             cut += f"; no progress in {named}, cut where it started (#11242)"
+        if self.resumed:
+            # Read to the end from where it resumed: its namespaces before
+            # that point were read on an earlier run, not this one.
+            n = len(self.resumed)
+            cut += (f"; {n} cluster was read from where it resumed, not from its first namespace" if n == 1
+                    else f"; {n} clusters were read from where they resumed, not from their first namespace")
         read = f"read {self.clusters} of {len(self.sweepable_clusters)} clusters ({self.namespaces} namespaces){failed}"
         if self.cursor is None:
             # Every cluster was asked, and some were cut part-way.
@@ -1986,6 +2000,23 @@ class Sweep:
 
 #: How many no-progress clusters the coverage line names before "and N more".
 NO_PROGRESS_NAMED = 3
+
+
+def resumed_past_namespaces(part: "ClusterPart") -> bool:
+    """Whether a script child that was given a start namespace left listed
+    namespaces before it unread, so its read to the end was not a whole read
+    of the cluster. The child walks the sorted listing from its start, so with
+    the whole listing that is: the start is listed (one no longer listed
+    reads from the first namespace) and some listed namespace sorts before it.
+    With the listing omitted only the namespaces read are known: one read
+    before the start says the child read from the first namespace; else it is
+    counted as resumed, so the flag errs up, never down."""
+    start = part.start_namespace
+    if start is None:
+        return False
+    if part.namespaces is not None and not part.listing_omitted:
+        return start in part.namespaces and any(ns < start for ns in part.namespaces)
+    return not any(ns is not None and ns < start for ns in (split_scope(s)[1] for s in part.read_scopes))
 
 
 #: What one scope may fail with and the sweep carry on. SandboxUnavailable is a
@@ -3628,6 +3659,9 @@ RUN_RECORD_STAGE_DELEGATE = "delegate-unavailable"
 RUN_RECORD_STAGE_NO_CLUSTER_READ = "no-cluster-read"
 RUN_RECORD_LINES_KEY = "lines"
 RUN_RECORD_TRIMMED_KEY = "trimmed_discoveries"
+#: The clusters whose resume entry trim_state dropped (their next child reads
+#: from the first namespace), beside the dropped discoveries.
+RUN_RECORD_TRIMMED_RESUME_KEY = "trimmed_resume"
 RUN_RECORD_FAILED_LINE = "Stall watch: the tick failed ({error_class}); it runs again on the next tick."
 RUN_RECORD_UNSAVED_LINE = "⚠️ Stall watch: the run record was not saved ({error_class}); the next tick starts from the last saved record."
 RUN_RECORD_RECOVERED_LINE = "Stall watch: the tick runs again after a failure."
@@ -3907,7 +3941,9 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
     part.started = data.get("started") is True
     part.cut = data.get("cut") is True
     cut_namespace = data.get("cut_namespace")
-    part.cut_namespace = cut_namespace if isinstance(cut_namespace, str) else None
+    # Only a namespace name: it becomes the cluster's resume entry and the
+    # next child's start_namespace parameter.
+    part.cut_namespace = cut_namespace if namespace_label(cut_namespace) else None
     read = _str_set(data.get("read", []))
     listing = data.get("listing")
     if listing == LISTING_FULL:
@@ -4455,10 +4491,13 @@ def run_as_script(dry_run: bool) -> int:
         lines = [RUN_RECORD_RECOVERED_LINE, *lines]
     # Printed before the save: a save that fails repeats an announcement rather than losing it.
     emit(lines)
-    state, dropped = trim_state(ledger.saved or empty_state())
+    saved = ledger.saved or empty_state()
+    state, dropped = trim_state(saved)
     summary = {RUN_RECORD_LINES_KEY: lines}
     if dropped:
         summary[RUN_RECORD_TRIMMED_KEY] = dropped
+    if dropped_resume := sorted(set(saved.get(CLUSTER_RESUME_KEY) or {}) - set(state.get(CLUSTER_RESUME_KEY) or {})):
+        summary[RUN_RECORD_TRIMMED_RESUME_KEY] = dropped_resume
     if _record_coverage:
         summary[RUN_RECORD_COVERAGE_KEY] = dict(_record_coverage)
     if _record_seeded.get(RUN_RECORD_SEEDED_KEY):

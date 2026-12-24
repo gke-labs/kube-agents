@@ -5000,6 +5000,93 @@ class RunRecord(ResolvedScope):
         big_starts = [s for r in runs for c, s in r if c == big]
         self.assertEqual(big_starts[:5], [None, "ns03", "ns06", "ns09", None], "read to the end, it starts at 0 again")
 
+    def coverage_lines(self, out):
+        return [ln for ln in out.splitlines() if ln.startswith(stall_watch.COVERAGE_EXHAUSTED_PREFIX) or ln == stall_watch.COVERAGE_RECOVERED_LINE]
+
+    def test_a_resumed_read_to_the_end_is_not_a_whole_read_of_the_cluster(self):
+        listing = ["api", "web", "zoo"]
+        # Run 1, from the top: cut at web. The ⏳ line is posted once.
+        answers = self.quiet()
+        answers[self.c] = self.cut_part(self.c, ["api"], listing, "web")
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, answers)
+        [line] = self.coverage_lines(out)
+        self.assertTrue(line.startswith(stall_watch.COVERAGE_EXHAUSTED_PREFIX))
+        self.assertTrue(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
+        # Run 2 resumes at web and reads to the end. It never read api, so
+        # the fleet was not swept in one tick: no ✅, and the standing ⏳ is
+        # not posted again.
+        store = store.then()
+        answers[self.c] = ("completed", listed_part_text(self.c, ["web", "zoo"], listing))
+        out, client, _ = self.run_script(store, answers, now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web")
+        self.assertEqual(self.coverage_lines(out), [], "no recovered line mid-pass, and the standing ⏳ is not repeated")
+        state = store.saves[-1]["state"]
+        self.assertTrue(state[stall_watch.BUDGET_EXHAUSTED_KEY])
+        self.assertEqual(state[stall_watch.CLUSTER_RESUME_KEY], {}, "read to the end, the entry goes")
+        self.assertEqual(state["unreadable"][stall_watch.BUDGET_SCOPE],
+                         "read 2 of 2 clusters (3 namespaces); the next tick starts from the top; "
+                         "1 cluster was read from where it resumed, not from its first namespace")
+        # Run 3 starts from the top and is cut again: still standing, nothing posted.
+        store = store.then()
+        answers[self.c] = self.cut_part(self.c, ["api"], listing, "web")
+        out, client, _ = self.run_script(store, answers, now="2026-10-02T13:30:00+00:00")
+        self.assertEqual(dict(self.asked_starts(client))[self.c], None)
+        self.assertEqual(self.coverage_lines(out), [])
+        self.assertTrue(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
+        # A run that reads the cluster whole from the top clears it.
+        store = FakeHelperState({**store.saves[-1]["state"], stall_watch.CLUSTER_RESUME_KEY: {}})
+        answers[self.c] = ("completed", listed_part_text(self.c, listing, listing))
+        out, _, _ = self.run_script(store, answers, now="2026-10-02T14:00:00+00:00")
+        self.assertEqual(self.coverage_lines(out), [stall_watch.COVERAGE_RECOVERED_LINE])
+        self.assertFalse(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
+
+    def test_a_resume_at_the_first_listed_namespace_or_one_no_longer_listed_is_a_whole_read(self):
+        # Nothing listed before the start: the child read the whole cluster.
+        # A start no longer listed: the child read from the first namespace.
+        for start, read in (("api", ["api", "web"]), ("gone", ["api", "web"])):
+            with self.subTest(start=start):
+                answers = self.quiet()
+                answers[self.c] = ("completed", listed_part_text(self.c, read, ["api", "web"]))
+                store = FakeHelperState({**self.resume_state({self.c: start}), stall_watch.BUDGET_EXHAUSTED_KEY: True})
+                out, _, _ = self.run_script(store, answers)
+                self.assertEqual(self.coverage_lines(out), [stall_watch.COVERAGE_RECOVERED_LINE])
+
+    def test_a_childs_cut_namespace_must_be_a_namespace_name(self):
+        for bad in ("w" * 64, "`web`", "Web"):
+            with self.subTest(cut_namespace=bad):
+                text = listed_part_text(self.c, ["api"], ["api", "web"], cut=True, cut_namespace=bad)
+                self.assertIsNone(stall_watch.part_from_child(self.c, text).cut_namespace)
+                answers = self.quiet()
+                answers[self.c] = ("completed", text)
+                store = FakeHelperState(self.resume_state({self.c: "api"}))
+                self.run_script(store, answers)
+                self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "api"}, "the prior entry stands")
+                fresh = FakeHelperState()
+                self.run_script(fresh, answers)
+                self.assertEqual(fresh.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {}, "nothing new is stored")
+
+    def test_a_cluster_in_a_later_round_is_asked_with_its_start_namespace(self):
+        cids = self.fleet_of(5)
+        client = self.rounds_client(cids, width=2, rounds_max=3)
+        _, asked, _ = self.rounds_run(client, store=FakeHelperState(self.resume_state({cids[3]: "web", cids[4]: "zoo"})))
+        self.assertEqual(asked, [cids[0:2], cids[2:4], cids[4:5]])
+        starts = [[t["parameters"].get(stall_watch.CHILD_START_PARAM) for t in r] for r in client.rounds]
+        self.assertEqual(starts, [[None, None], [None, "web"], ["zoo"]])
+
+    def test_a_trimmed_resume_map_is_named_in_the_summary(self):
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        answers = self.quiet()
+        answers[self.c] = ("failed", "")
+        with patch.object(stall_watch, "RUN_RECORD_STATE_MAX_BYTES", 10):
+            self.run_script(store, answers)
+        save = store.saves[-1]
+        self.assertEqual(save["state"][stall_watch.CLUSTER_RESUME_KEY], {})
+        self.assertEqual(save["summary"][stall_watch.RUN_RECORD_TRIMMED_RESUME_KEY], [self.c])
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        self.run_script(store, answers)
+        self.assertNotIn(stall_watch.RUN_RECORD_TRIMMED_RESUME_KEY, store.saves[-1]["summary"], "untrimmed, the summary says nothing")
+
 
 class ClusterResumeUnits(unittest.TestCase):
     """The resume map's pieces on their own (#11233)."""
@@ -5037,6 +5124,17 @@ class ClusterResumeUnits(unittest.TestCase):
         self.assertEqual(sweep.cursor, {"cluster": self.C, "namespace": None})
         self.assertTrue(sweep.budget_exhausted)
         self.assertEqual(sweep.cluster_resume, {self.B: "ns2"}, "the cut cluster's entry moves on; the one read whole goes")
+
+    def test_a_resumed_part_with_its_listing_omitted_counts_as_not_whole_unless_it_read_before_the_start(self):
+        part = stall_watch.ClusterPart(self.A)
+        part.started, part.listing_omitted, part.start_namespace = True, True, "ns2"
+        part.read_scopes = {stall_watch.scope_key(self.A, "ns2")}
+        part.namespaces = ["ns2"]
+        self.assertTrue(stall_watch.resumed_past_namespaces(part))
+        part.read_scopes.add(stall_watch.scope_key(self.A, "ns1"))
+        self.assertFalse(stall_watch.resumed_past_namespaces(part), "a namespace read before the start: read from the top")
+        part.start_namespace = None
+        self.assertFalse(stall_watch.resumed_past_namespaces(part), "no start, no resume")
 
     def test_a_child_task_carries_only_a_namespace_name(self):
         cid_ = stall_watch.cluster_id("proj", "c", LOCATION)
