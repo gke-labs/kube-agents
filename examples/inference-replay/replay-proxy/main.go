@@ -29,12 +29,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -97,14 +100,22 @@ const (
 	trailingSlash = "/"
 	logPrefix     = "replay-proxy-v1: "
 
-	jsonNull       = "null"
-	jsonTrue       = "true"
-	jsonFalse      = "false"
-	jsonCommaSep   = ", "
-	jsonColonSep   = ": "
-	asciiPrintable = 0x20
-	asciiLimit     = 0x80
-	bmpLimit       = 0x10000
+	jsonNull         = "null"
+	jsonTrue         = "true"
+	jsonFalse        = "false"
+	jsonCommaSep     = ", "
+	jsonColonSep     = ": "
+	jsonNegZeroFloat = "-0.0"
+	jsonZeroFloat    = "0.0"
+	jsonFloatSuffix  = ".0"
+	jsonFloatChars   = ".eE"
+	decimalBase      = 10
+	float64Bits      = 64
+	pythonFixedMin   = 1e-4
+	pythonFixedMax   = 1e16
+	asciiPrintable   = 0x20
+	asciiLimit       = 0x7f
+	bmpLimit         = 0x10000
 )
 
 var (
@@ -416,6 +427,39 @@ func encodePythonJSONString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
 }
 
+func encodePythonJSONNumber(buf *bytes.Buffer, num json.Number) error {
+	raw := num.String()
+	if !strings.ContainsAny(raw, jsonFloatChars) {
+		if i, ok := new(big.Int).SetString(raw, decimalBase); ok {
+			buf.WriteString(i.String())
+			return nil
+		}
+	}
+	f, err := strconv.ParseFloat(raw, float64Bits)
+	if err != nil {
+		return err
+	}
+	if f == 0 {
+		if math.Signbit(f) {
+			buf.WriteString(jsonNegZeroFloat)
+		} else {
+			buf.WriteString(jsonZeroFloat)
+		}
+		return nil
+	}
+	abs := math.Abs(f)
+	if abs >= pythonFixedMin && abs < pythonFixedMax {
+		formatted := strconv.FormatFloat(f, 'f', -1, float64Bits)
+		if !strings.ContainsRune(formatted, '.') {
+			formatted += jsonFloatSuffix
+		}
+		buf.WriteString(formatted)
+		return nil
+	}
+	buf.WriteString(strconv.FormatFloat(f, 'e', -1, float64Bits))
+	return nil
+}
+
 func encodePythonJSONValue(buf *bytes.Buffer, v any) error {
 	switch val := v.(type) {
 	case nil:
@@ -427,7 +471,7 @@ func encodePythonJSONValue(buf *bytes.Buffer, v any) error {
 			buf.WriteString(jsonFalse)
 		}
 	case json.Number:
-		buf.WriteString(val.String())
+		return encodePythonJSONNumber(buf, val)
 	case string:
 		encodePythonJSONString(buf, val)
 	case []any:
@@ -731,7 +775,11 @@ func (p *replayProxy) forwardStream(w http.ResponseWriter, r *http.Request, rawB
 	streamComplete := false
 
 	for {
+		readTimer := time.AfterFunc(p.timeout, func() {
+			_ = resp.Body.Close()
+		})
 		line, readErr := reader.ReadString(lineDelim)
+		readTimer.Stop()
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, crTrimCutset)
 			if record {

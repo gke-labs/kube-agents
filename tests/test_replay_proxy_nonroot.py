@@ -76,14 +76,16 @@ EXPECTED_CONTAINER_SECURITY_CONTEXT = {
 
 COMMENT_PREFIX = "#"
 CONTINUATION = "\\"
+ARG_PREFIX = "ARG "
 FROM_PREFIX = "FROM "
 USER_PREFIX = "USER "
 EXPOSE_PREFIX = "EXPOSE "
 DATA_DIR_COPY = f"COPY --from=builder --chown={NONROOT_UID}:{NONROOT_UID} /out/data {DATA_DIR}"
 ENTRYPOINT_PREFIX = "ENTRYPOINT "
 EXPECTED_ENTRYPOINT = ["/usr/local/bin/replay-proxy"]
-DISTROLESS_MARKER = "DISTROLESS"
-BUILDKIT_ONLY_FLAGS = ("--chmod=", "--mount=", "--platform=$BUILDPLATFORM")
+DISTROLESS_REPO_PREFIX = "gcr.io/distroless/"
+ARG_VAR_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
+BUILDKIT_ONLY_FLAGS = ("--chmod=", "--mount=", "--platform=")
 
 
 def _all_instructions(text: str) -> list[str]:
@@ -117,14 +119,34 @@ def _final_stage(text: str) -> tuple[str, list[str]]:
     return all_instructions[last_from], all_instructions[last_from + 1 :]
 
 
+def _resolved_final_from_repo(all_insts: list[str], from_inst: str) -> str:
+    """Resolve global ARG defaults above the first FROM and return the final FROM repository."""
+    global_args: dict[str, str] = {}
+    for inst in all_insts:
+        if inst.upper().startswith(FROM_PREFIX):
+            break
+        if inst.upper().startswith(ARG_PREFIX):
+            for word in inst[len(ARG_PREFIX) :].split():
+                name, sep, default = word.partition("=")
+                if sep:
+                    global_args[name] = default.strip("\"'")
+    words = [w for w in from_inst.split()[1:] if not w.startswith("--")]
+    image = words[0] if words else ""
+    resolved = ARG_VAR_RE.sub(lambda m: global_args.get(m.group(1) or m.group(2), m.group(0)), image)
+    return resolved.split("@", 1)[0].split(":", 1)[0]
+
+
 def _dockerfile_problems(text: str) -> list[str]:
     """Return violations of the non-root and hardening invariants on the replay-proxy Dockerfile."""
     all_insts = _all_instructions(text)
     from_inst, stage = _final_stage(text)
     problems: list[str] = []
 
-    if DISTROLESS_MARKER not in from_inst.upper():
-        problems.append(f"final stage does not use a distroless base image: {from_inst!r}")
+    resolved_repo = _resolved_final_from_repo(all_insts, from_inst)
+    if not resolved_repo.startswith(DISTROLESS_REPO_PREFIX):
+        problems.append(
+            f"final stage base repository {resolved_repo!r} does not start with {DISTROLESS_REPO_PREFIX!r}"
+        )
 
     users = [
         inst[len(USER_PREFIX) :].strip()
@@ -138,7 +160,7 @@ def _dockerfile_problems(text: str) -> list[str]:
             f"final stage ends with USER {users[-1]!r}, expected {NONROOT_USER_SPEC!r}"
         )
 
-    if not any(DATA_DIR_COPY in inst for inst in stage):
+    if not any(inst == DATA_DIR_COPY for inst in stage):
         problems.append(f"final stage does not pre-create {DATA_DIR} owned by {NONROOT_USER_SPEC}")
 
     for flag in BUILDKIT_ONLY_FLAGS:
@@ -168,9 +190,10 @@ def _dockerfile_problems(text: str) -> list[str]:
         try:
             argv = json.loads(entrypoints[-1])
         except json.JSONDecodeError:
-            argv = entrypoints[-1].split()
-        if argv != EXPECTED_ENTRYPOINT:
-            problems.append(f"ENTRYPOINT is {argv!r}, expected {EXPECTED_ENTRYPOINT!r}")
+            problems.append(f"ENTRYPOINT must use JSON exec form for distroless: {entrypoints[-1]!r}")
+        else:
+            if argv != EXPECTED_ENTRYPOINT:
+                problems.append(f"ENTRYPOINT is {argv!r}, expected {EXPECTED_ENTRYPOINT!r}")
 
     return problems
 
@@ -277,6 +300,12 @@ class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
             "non-distroless base": self.text.replace(
                 "FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}", "FROM ubuntu:resolute"
             ),
+            "non-distroless ARG default": self.text.replace(
+                "ARG DISTROLESS_IMAGE=gcr.io/distroless/static", "ARG DISTROLESS_IMAGE=debian"
+            ),
+            "non-distroless base with distroless stage alias": self.text.replace(
+                "FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}", "FROM ubuntu:resolute AS distroless"
+            ),
             "missing USER": self.text.replace(f"USER {NONROOT_USER_SPEC}\n", ""),
             "USER root": self.text.replace(f"USER {NONROOT_USER_SPEC}", "USER root"),
             "USER 0:0": self.text.replace(f"USER {NONROOT_USER_SPEC}", "USER 0:0"),
@@ -284,9 +313,16 @@ class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
             "missing /data ownership": self.text.replace(
                 DATA_DIR_COPY, f"COPY --from=builder /out/data {DATA_DIR}"
             ),
+            "wrong /data destination prefix": self.text.replace(
+                DATA_DIR_COPY, f"{DATA_DIR_COPY}-other"
+            ),
             "privileged EXPOSE port": self.text.replace("EXPOSE 8080", "EXPOSE 80"),
             "missing ENTRYPOINT": self.text.replace(
                 'ENTRYPOINT ["/usr/local/bin/replay-proxy"]\n', ""
+            ),
+            "shell-form ENTRYPOINT": self.text.replace(
+                'ENTRYPOINT ["/usr/local/bin/replay-proxy"]',
+                "ENTRYPOINT /usr/local/bin/replay-proxy",
             ),
             "BuildKit-only COPY --chmod": self.text.replace(
                 "COPY --from=builder /out/replay-proxy /usr/local/bin/replay-proxy",
@@ -295,6 +331,10 @@ class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
             "BuildKit-only FROM --platform=$BUILDPLATFORM": self.text.replace(
                 "FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
                 "FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
+            ),
+            "BuildKit-only FROM --platform=${BUILDPLATFORM}": self.text.replace(
+                "FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
+                "FROM --platform=${BUILDPLATFORM} ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
             ),
         }
         for case, mutated in mutations.items():

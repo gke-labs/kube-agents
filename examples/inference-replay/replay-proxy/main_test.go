@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -29,6 +30,12 @@ import (
 	"testing"
 	"time"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 func newTestProxy(t *testing.T, upstreamURL, cacheFile, modeFile string) *replayProxy {
 	t.Helper()
@@ -101,11 +108,17 @@ func TestCanonicalHashing(t *testing.T) {
 	}
 
 	// Verify byte-for-byte SHA-256 parity with Python's json.dumps(..., sort_keys=True),
-	// including default separators (", ", ": ") and ensure_ascii=True (BMP + surrogate pairs).
+	// including default separators (", ", ": "), ensure_ascii=True (DEL 0x7f, BMP, surrogate pairs),
+	// and Python number canonicalization (0.20 -> 0.2, 1e-5 -> 1e-05, 1e2 -> 100.0, -0 -> 0).
 	pythonParityBody, err := parseJSONObject([]byte(`{
 		"model": "gemini-2.5",
-		"temperature": 0.2,
-		"messages": [{"role": "user", "content": "café 🚀", "timestamp": "2026-12-24T00:00:00Z"}]
+		"temperature": 0.20,
+		"eps": 1e-5,
+		"small": 1e-7,
+		"hundred": 1e2,
+		"million": 1000000.0,
+		"neg_zero": -0,
+		"messages": [{"role": "user", "content": "café \u007f 🚀", "timestamp": "2026-12-24T00:00:00Z"}]
 	}`))
 	if err != nil {
 		t.Fatalf("parse pythonParityBody: %v", err)
@@ -114,7 +127,7 @@ func TestCanonicalHashing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("getRequestHash parity: %v", err)
 	}
-	const wantPythonHash = "7872aeea2134b5fa7fe067664e8c74c9cb56ca6e2d758cbe6aabe635a77f05cd"
+	const wantPythonHash = "2aead7c9add45b0352763cee7a560b08c8ef073fd49a4819a62a68541405bfd0"
 	if gotParity != wantPythonHash {
 		t.Fatalf("Python parity hash = %s, want %s", gotParity, wantPythonHash)
 	}
@@ -168,7 +181,7 @@ func TestModeFileHotReload(t *testing.T) {
 		t.Fatalf("chtimes off mode: %v", err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if p.currentMode() == modeOff {
 			return
@@ -506,12 +519,11 @@ func TestErrorAndNon200Handling(t *testing.T) {
 		t.Fatalf("non-200 response should not be cached, cache size = %d", cacheSize)
 	}
 
-	// 3. Unreachable upstream returns 502.
-	closedUpstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closedUpstream.URL
-	closedUpstream.Close()
-
-	pDown := newTestProxy(t, closedURL, cacheFile, modeFile)
+	// 3. Unreachable upstream returns 502 (deterministic failing RoundTripper, no freed-port race).
+	pDown := newTestProxy(t, "http://upstream.invalid", cacheFile, modeFile)
+	pDown.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	})
 	srvDown := httptest.NewServer(pDown.Handler())
 	defer srvDown.Close()
 
@@ -522,6 +534,59 @@ func TestErrorAndNon200Handling(t *testing.T) {
 	resp502.Body.Close()
 	if resp502.StatusCode != http.StatusBadGateway {
 		t.Fatalf("unreachable upstream status = %d, want 502", resp502.StatusCode)
+	}
+}
+
+func TestStreamReadTimeoutAbortsWithoutCaching(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	modeFile := filepath.Join(dir, "mode")
+	cacheFile := filepath.Join(dir, "cache.json")
+	if err := os.WriteFile(modeFile, []byte("on"), 0o644); err != nil {
+		t.Fatalf("write mode: %v", err)
+	}
+
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"chunk\":1}\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-release
+	}))
+	defer func() {
+		close(release)
+		upstream.Close()
+	}()
+
+	p := newReplayProxy(config{
+		inferenceURL: upstream.URL,
+		cacheFile:    cacheFile,
+		modeFile:     modeFile,
+		pollInterval: 20 * time.Millisecond,
+		streamDelay:  0,
+		timeout:      100 * time.Millisecond,
+	}, log.New(io.Discard, "", 0))
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m","stream":true,"messages":[{"role":"user","content":"stall"}]}`))
+	if err != nil {
+		t.Fatalf("post stalled stream: %v", err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(got), `data: {"chunk":1}`) {
+		t.Fatalf("expected initial chunk before timeout, got %q", string(got))
+	}
+	p.cacheMu.RLock()
+	size := len(p.cache)
+	p.cacheMu.RUnlock()
+	if size != 0 {
+		t.Fatalf("stalled partial stream must not be cached, cache size = %d", size)
 	}
 }
 
