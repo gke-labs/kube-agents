@@ -432,6 +432,23 @@ func TestAKeptCursorPastTheEndReadsAsTheEnd(t *testing.T) {
 	if first := read(""); first.Run == nil || first.Run.NotKept == nil {
 		t.Errorf("the first page = %+v, want the gap after the last kept step", first.Run)
 	}
+
+	// With no kept steps the cursor clamps to 0, the first page's start, but
+	// the page it reaches is still past the end: the gap went on the first
+	// page and isn't sent again (#11189).
+	reader.kept[lib.EventRunStepsBucket]["k8s-event.t-end"] = keptJSON(t, lib.ConsoleRunRecord{
+		V: 1, TaskID: "t-end", State: string(lib.StateCompleted), Cut: 5, Result: "r",
+	})
+	ans = read("k1.999")
+	if ans.Code != "" || ans.Run == nil || ans.Run.Expired || len(ans.Run.Steps) != 0 || ans.More || ans.Next != "" {
+		t.Fatalf("a kept cursor past the end of a run with no kept steps = %+v, want the run with no steps and no next", ans)
+	}
+	if ans.Run.NotKept != nil || ans.Run.Result != "" {
+		t.Errorf("a page past the end of a run with no kept steps = %+v, want no gap and no result", ans.Run)
+	}
+	if first := read(""); first.Run == nil || first.Run.NotKept == nil || *first.Run.NotKept != (lib.ConsoleRunGap{At: 0, Count: 5}) {
+		t.Errorf("the first page of a run with no kept steps = %+v, want the gap {0 5}", first.Run)
+	}
 }
 
 // A cursor of the other kind than the answer's source restarts the run at
