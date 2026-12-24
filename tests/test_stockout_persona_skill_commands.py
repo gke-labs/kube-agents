@@ -85,15 +85,15 @@ _HTML_CLOSE_TAG_RE = re.compile(r"^\s*</")
 # Broad by design: non-shell fences reject `_CLI_BINARIES` and unambiguous
 # wrappers (`sudo`/`doas`/`busybox`) before whitespace, quotes, common
 # YAML/JSON/shell/HTML delimiters, or end-of-line, while `env` requires
-# shell-wrapper invocation syntax so benign `env:` / `"env"` / `env vars` /
-# `env -> cluster` lines stay accepted.
+# shell-wrapper or array invocation syntax so benign `env:` / `"env":` /
+# `{"mode": "env", ...}` / `env vars` / `env -> cluster` lines stay accepted.
 _CLI_ANYWHERE_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:"
     + "|".join(sorted(_CLI_BINARIES | _NON_SHELL_WRAPPER_BINARIES))
     + r")(?:[\"']?\s*(?:[,;\]})&|><]|$)|[\"']?\s+)"
-    r"|(?<![A-Za-z0-9_.-])env\s+(?:-[A-Za-z0-9-]\S*|[A-Za-z_][A-Za-z0-9_]*=|[\"']?(?:[A-Za-z0-9_./-]+/)?(?:"
+    r"|(?<![A-Za-z0-9_.-])env(?:[\"']?\s+|[\"']?\s*,\s*)[\"']?(?:-(?:[A-Za-z0-9-]\S*|[\"']?(?:\s|,))|[A-Za-z_][A-Za-z0-9_]*=|(?:[A-Za-z0-9_./-]+/)?(?:"
     + "|".join(sorted(_COMMAND_OPENERS))
-    + r")\b)",
+    + r")\b(?![\"']?\s*:))",
     re.IGNORECASE,
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
@@ -244,15 +244,118 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
     return pieces
 
 
-def _tokenize_shell_segments(text: str) -> list[list[str]]:
-    """Split shell text into top-level command segments, preserving quoted literals."""
-    segments: list[list[str]] = []
+def _split_shell_words(raw_piece: str) -> list[tuple[str, str]] | None:
+    """Split a shell segment into ``(raw_token, unquoted_token)`` pairs.
+
+    Preserves raw quoting alongside POSIX-unquoted values so attached empty
+    quoted redirection targets (e.g. ``<<<""``, ``<''``, ``>""``, ``2>>''``)
+    remain distinguishable from bare standalone operators (e.g. ``<<< word``).
+    Returns ``None`` on unterminated quotes.
+    """
+    tokens: list[tuple[str, str]] = []
+    raw_buf: list[str] = []
+    val_buf: list[str] = []
+    has_token = False
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    i = 0
+    n = len(raw_piece)
+    while i < n:
+        ch = raw_piece[i]
+        nxt = raw_piece[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "'":
+                in_single = False
+                raw_buf.append(ch)
+            else:
+                raw_buf.append(ch)
+                val_buf.append(ch)
+            i += 1
+            continue
+        if in_ansi_single:
+            if ch == "\\" and nxt:
+                raw_buf.append(ch)
+                raw_buf.append(nxt)
+                val_buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_ansi_single = False
+                raw_buf.append(ch)
+            else:
+                raw_buf.append(ch)
+                val_buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and nxt:
+                raw_buf.append(ch)
+                raw_buf.append(nxt)
+                if nxt in ('"', "\\", "$", "`"):
+                    val_buf.append(nxt)
+                else:
+                    val_buf.append(ch)
+                    val_buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                raw_buf.append(ch)
+            else:
+                raw_buf.append(ch)
+                val_buf.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if has_token:
+                tokens.append(("".join(raw_buf), "".join(val_buf)))
+                raw_buf = []
+                val_buf = []
+                has_token = False
+            i += 1
+            continue
+        has_token = True
+        if ch == "\\" and nxt:
+            raw_buf.append(ch)
+            raw_buf.append(nxt)
+            val_buf.append(nxt)
+            i += 2
+            continue
+        if ch == "$" and nxt == "'":
+            in_ansi_single = True
+            raw_buf.append(ch)
+            raw_buf.append(nxt)
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            raw_buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            raw_buf.append(ch)
+            i += 1
+            continue
+        raw_buf.append(ch)
+        val_buf.append(ch)
+        i += 1
+    if in_single or in_ansi_single or in_double:
+        return None
+    if has_token:
+        tokens.append(("".join(raw_buf), "".join(val_buf)))
+    return tokens
+
+
+def _tokenize_shell_segments(text: str) -> list[list[tuple[str, str]]]:
+    """Split shell text into top-level command segments of ``(raw, unquoted)`` token pairs."""
+    segments: list[list[tuple[str, str]]] = []
     for raw_piece in _split_unquoted_shell_segments(text):
-        try:
-            tokens = shlex.split(raw_piece, posix=True)
-        except ValueError:
+        tokens = _split_shell_words(raw_piece)
+        if tokens is None:
             for fallback_piece in re.split(r"[;&|(){}]+", raw_piece):
-                fb_tokens = fallback_piece.strip().split()
+                fb_tokens = [(tok, tok) for tok in fallback_piece.strip().split()]
                 if fb_tokens:
                     segments.append(fb_tokens)
             continue
@@ -261,35 +364,41 @@ def _tokenize_shell_segments(text: str) -> list[list[str]]:
     return segments
 
 
-def _segment_opens_with_binary(seg: list[str], binaries: frozenset[str], *, unwrap_wrappers: bool) -> bool:
+def _segment_opens_with_binary(
+    seg: list[tuple[str, str]], binaries: frozenset[str], *, unwrap_wrappers: bool
+) -> bool:
     """Return True if a tokenized shell segment opens with a binary in `binaries` (after `$`/`!`/keywords/redirections/env/wrappers)."""
     i = 0
     while i < len(seg):
-        tok = seg[i]
-        if tok in _LEADING_SHELL_TOKENS or _ENV_ASSIGN_RE.match(tok):
+        raw_tok, tok = seg[i]
+        if raw_tok in _LEADING_SHELL_TOKENS or _ENV_ASSIGN_RE.match(raw_tok):
             i += 1
             continue
-        if not _PLACEHOLDER_RE.fullmatch(tok):
-            # Test standalone redirection operators BEFORE attached-target forms
-            # so multi-char operators (`>>`, `<<`, `<<<`, `<>`, `>&`, `>|`, `<&`)
-            # consume their following target token (`i += 2`).
-            if _REDIR_OP_ONLY_RE.match(tok):
+        if not _PLACEHOLDER_RE.fullmatch(raw_tok):
+            # Inspect raw tokens (before quote removal) so attached empty-quoted
+            # targets (`<<<""`, `<''`, `>""`, `2>>''`) hit `_REDIR_WITH_TARGET_RE`
+            # (`i += 1`) instead of being stripped to bare operators and skipping
+            # the following command binary. Test standalone operators first so
+            # spaced multi-char operators (`>>`, `<<`, `<<<`, `<>`, `>&`, `>|`,
+            # `<&`) consume their single target token (`i += 2`).
+            if _REDIR_OP_ONLY_RE.match(raw_tok):
                 i += 2
                 continue
-            if _REDIR_WITH_TARGET_RE.match(tok):
+            if _REDIR_WITH_TARGET_RE.match(raw_tok):
                 i += 1
                 continue
         break
     if i >= len(seg):
         return False
-    first = seg[i].lstrip("(!{$").strip("\"'")
+    _, first_val = seg[i]
+    first = first_val.lstrip("(!{$").strip("\"'")
     base = pathlib.PurePosixPath(first).name if first else ""
     if base in binaries:
         return True
     if unwrap_wrappers and base in _WRAPPER_COMMANDS:
         # Walk past wrapper flags/flag-values (e.g. `sudo -u root kubectl ...`, `env FOO=1 kubectl ...`)
         # and flag any wrapped binary in `binaries`.
-        for tok in seg[i + 1 :]:
+        for _, tok in seg[i + 1 :]:
             cleaned = tok.lstrip("(!{$").strip("\"'")
             if pathlib.PurePosixPath(cleaned).name in binaries:
                 return True
@@ -908,18 +1017,22 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             '  image: gcr.io/demo/tool-sh\n'
             '  script: run.sh\n'
             '  label: my-env -i\n'
-            '  env:\n'
+            '  env: prod\n'
+            '  vars:\n'
             '    - name: env\n'
             '      value: prod\n'
             '```\n\n'
             '```json\n'
             '{"env": "prod", "status": "ok"}\n'
             '{"mode": "env", "status": "ok"}\n'
+            '{"mode": "env", "node": "n1"}\n'
             '```\n\n'
             '```markdown\n'
             'Set env vars before running.\n'
             'In the test env we checked the manifest.\n'
+            'The env is ready.\n'
             'env -> cluster\n'
+            '"env" -> cluster\n'
             '```\n'
         )
         self.assertEqual(validate_markdown(quoted_punct_ok), [])
@@ -1127,6 +1240,18 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "yaml_busybox_id": '```yaml\nrun: busybox id\n```',
             "yaml_env_assign_node": '```yaml\nenv FOO=1 node evil.js\n```',
             "yaml_env_flag_node": '```yaml\nrun: env -i node evil.js\n```',
+            "yaml_env_bare_dash_node": '```yaml\nrun: env - node evil.js\n```',
+            "html_div_env_bare_dash_node": '<div>env - node evil.js</div>',
+            "yaml_env_quoted_flag_node": '```yaml\nrun: "env" -i node evil.js\n```',
+            "yaml_env_squote_bare_dash_node": "```yaml\nrun: 'env' - node evil.js\n```",
+            "yaml_env_quoted_assign_node": '```yaml\nrun: "env" FOO=bar node evil.js\n```',
+            "yaml_env_quoted_opener_node": '```yaml\nrun: "env" node evil.js\n```',
+            "yaml_env_array_opener_node": '```yaml\ncommand: ["env", "node", "evil.js"]\n```',
+            "yaml_env_array_path_opener_node": '```yaml\ncommand: ["env", "/usr/bin/node", "evil.js"]\n```',
+            "yaml_env_array_bare_dash_node": '```yaml\ncommand: ["env", "-", "node", "evil.js"]\n```',
+            "yaml_env_array_flag_node": '```yaml\ncommand: ["env", "-i", "node", "evil.js"]\n```',
+            "yaml_env_array_assign_node": '```yaml\ncommand: ["env", "FOO=bar", "node", "evil.js"]\n```',
+            "yaml_env_flow_list_unquoted_node": '```yaml\ncommand: [env, node, evil.js]\n```',
             "yaml_env_opener_node": '```yaml\nrun: env node evil.js\n```',
             "yaml_env_path_node": '```yaml\nrun: env /usr/bin/node evil.js\n```',
             "yaml_cli_delim_amp": '```yaml\nrun: kubectl&true\n```',
@@ -1173,6 +1298,17 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_noclobber_space": 'Run `>| /tmp/x kubectl delete pod foo`.',
             "inline_redir_quoted_space_out": 'Run `>"/tmp/a b" kubectl delete pod foo`.',
             "inline_redir_quoted_space_herestr": 'Run `<<<"hello world" kubectl delete pod foo`.',
+            "inline_redir_empty_dquote_herestr": 'Run `<<<"" kubectl delete pod foo`.',
+            "inline_redir_empty_squote_herestr": "Run `<<<'' kubectl delete pod foo`.",
+            "inline_redir_empty_ansic_herestr": "Run `<<<$'' kubectl delete pod foo`.",
+            "inline_redir_ansic_escaped_squote_herestr": "Run `<<<$'a \\' b' kubectl delete pod foo`.",
+            "inline_redir_dquote_escaped_herestr": 'Run `<<<"a \\" b" kubectl delete pod foo`.',
+            "inline_redir_empty_squote_in": "Run `<'' kubectl delete pod foo`.",
+            "inline_redir_empty_dquote_out": 'Run `>"" kubectl delete pod foo`.',
+            "inline_redir_empty_squote_fd_append": "Run `2>>'' kubectl delete pod foo`.",
+            "inline_redir_chained_empty_quotes": "Run `2>\"\" <'' kubectl delete pod foo`.",
+            "inline_redir_spaced_empty_dquote_herestr": 'Run `<<< "" kubectl delete pod foo`.',
+            "inline_redir_spaced_empty_squote_herestr": "Run `<<< '' kubectl delete pod foo`.",
             "inline_redir_amp_out": 'Run `&>/tmp/x kubectl delete pod foo`.',
             "inline_redir_word_amp_out": 'Run `foo &>x kubectl delete pod foo`.',
             "inline_escaped_gt_amp": 'Run `foo \\>& kubectl delete pod foo`.',
