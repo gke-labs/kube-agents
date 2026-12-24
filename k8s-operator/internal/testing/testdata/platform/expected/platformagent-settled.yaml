@@ -2732,6 +2732,16 @@ spec:
               value: "true"
             - name: EVENT_WATCHER_METRICS_PORT
               value: "9095"
+            - name: KUBEAGENTS_SCOPE_FILE
+              value: /etc/kube-agents/scope/scope.json
+            - name: KUBEAGENTS_RESOLVED_SCOPE_FILE
+              value: /etc/kube-agents-resolved/resolved-scope.json
+            - name: KUBEAGENTS_SCOPE_CLUSTERS_FILE
+              value: /etc/kube-agents-scope-clusters/scope-clusters.json.gz
+            - name: KUBEAGENTS_MANAGEMENT_PROJECT
+              value: example-project
+            - name: EVENT_WATCHER_CLUSTER_LOCATION
+              value: us-central1-a
             - name: DRIFT_DETECTOR_ENABLED
               value: "false"
             - name: CREDENTIAL_PROXY_ROLE
@@ -2783,6 +2793,15 @@ spec:
               readOnly: true
             - mountPath: /etc/kube-agents/event-watcher
               name: event-watcher-alert-exclude
+              readOnly: true
+            - mountPath: /etc/kube-agents/scope
+              name: platform-agent-scope-vol
+              readOnly: true
+            - mountPath: /etc/kube-agents-resolved
+              name: platform-agent-resolved-scope-vol
+              readOnly: true
+            - mountPath: /etc/kube-agents-scope-clusters
+              name: platform-agent-scope-clusters-vol
               readOnly: true
       securityContext:
         fsGroup: 10000

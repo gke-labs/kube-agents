@@ -336,6 +336,12 @@ const (
 	// in bytes, so it can set the Go runtime's soft limit to a share of it. The
 	// watcher reads it under the same name (cmd/k8s-event-watcher/main.go).
 	eventWatcherMemoryLimitEnv = "EVENT_WATCHER_MEMORY_LIMIT_BYTES"
+	// eventWatcherClusterLocationEnv carries the install's GKE location
+	// (spec.harness.location) to deploy/shared/start-services.sh, which passes
+	// it as --cluster-location alongside --management-project and
+	// --cluster-name so the watcher's direct in-cluster watch carries an exact
+	// cluster identity triple for scope ConfigMap deduplication.
+	eventWatcherClusterLocationEnv = "EVENT_WATCHER_CLUSTER_LOCATION"
 	// watcherAlertExcludeEnv carries spec.harness.eventWatcher.alertExclude to
 	// the watcher as JSON; start-services.sh passes it as --alert-exclude when
 	// watcherAlertExcludeFileEnv is unset.
@@ -1275,13 +1281,14 @@ const (
 	// moves the config hash and rolls the pod (docs/designs/multi-project-scope.md §5).
 	scopeConfigKey = "scope.json"
 
-	// scopeVolumeName projects scopeConfigKey into scopeDir for the agent container (and,
-	// under mode next, for the scope publisher, and into brokerScopeDir for the broker). The
-	// volume is marked optional so a ConfigMap written by an older operator, which has no
-	// such key, still mounts (as an empty directory) instead of holding the pod in
-	// ContainerCreating during a roll; the reader treats the missing file as "no render",
-	// not as an empty scope. It is not under managedScopeDir on purpose: /etc/hermes is
-	// Hermes' administrator policy directory and holds exactly what managed_scope.py reads.
+	// scopeVolumeName projects scopeConfigKey into scopeDir for the agent container and
+	// the scope publisher, and into brokerScopeDir for the broker, kube-proxy, and
+	// agent-api-auth. The volume is marked optional so a ConfigMap written by an older
+	// operator, which has no such key, still mounts (as an empty directory) instead of
+	// holding the pod in ContainerCreating during a roll; the reader treats the missing
+	// file as "no render", not as an empty scope. It is not under managedScopeDir on
+	// purpose: /etc/hermes is Hermes' administrator policy directory and holds exactly
+	// what managed_scope.py reads.
 	scopeVolumeName = "platform-agent-scope-vol"
 	scopeDir        = "/etc/kube-agents"
 	scopeFileName   = "scope.json"
@@ -4852,6 +4859,67 @@ func resolveAgentAPIAuthResourcesFor(deployment *agentv1alpha1.DeploymentSpec, a
 	return resolved
 }
 
+// eventWatcherScopeMounts mounts the three scope ConfigMaps read-only as
+// directories (no subPath, so the kubelet updates them in place) into
+// agent-api-auth for k8s-event-watcher's scope ConfigMap cluster discovery. All
+// three volumes are already declared on the gateway Pod by buildDefaultVolumes
+// with Optional: true, so cold boot before the scope publisher writes its
+// ConfigMaps never blocks Pod startup.
+//
+// scopeVolumeName mounts at brokerScopeDir (/etc/kube-agents/scope) rather than
+// scopeDir (/etc/kube-agents): agent-api-auth already mounts
+// eventWatcherAlertExcludeVolume at /etc/kube-agents/event-watcher, and the
+// container runtime cannot create a mount point inside a read-only ConfigMap
+// volume (the same reason the broker and kube-proxy use brokerScopeDir).
+func eventWatcherScopeMounts(agent *agentv1alpha1.PlatformAgent) []corev1.VolumeMount {
+	if !scopePublisherRendered(agent) {
+		return nil
+	}
+	return []corev1.VolumeMount{
+		scopeConfigMount(brokerScopeDir),
+		{Name: resolvedScopeVolumeName, MountPath: resolvedScopeDir, ReadOnly: true},
+		{Name: scopeClustersVolumeName, MountPath: scopeClustersDir, ReadOnly: true},
+	}
+}
+
+// eventWatcherScopeEnv returns the five opt-in environment variables that
+// deploy/shared/start-services.sh translates into k8s-event-watcher's scope
+// ConfigMap discovery and direct-cluster identity flags.
+//
+// The three file paths are always emitted together (never partially, which
+// start-services.sh warns on and ignores) whenever scopePublisherRendered
+// mounts their volumes. KUBEAGENTS_MANAGEMENT_PROJECT and
+// EVENT_WATCHER_CLUSTER_LOCATION come from spec.harness when the install is not
+// on kind (where location is the sentinel "kind" and projectId is not a GCP
+// project). EVENT_WATCHER_CLUSTER_LOCATION is emitted only when projectId,
+// location, and clusterName are all explicitly set: when clusterName is empty,
+// EVENT_WATCHER_CLUSTER_NAME falls back to "platform-agent-host", and pairing a
+// real location with that fallback name would fabricate a direct cluster triple
+// that never matches scope-clusters.json.gz.
+//
+// All five names are reserved in mergeCredentialProxyEnv so spec.deployment.env
+// can neither duplicate them (which server-side apply rejects) nor spoof them
+// when conditional fields are omitted.
+func eventWatcherScopeEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	var env []corev1.EnvVar
+	if scopePublisherRendered(agent) {
+		env = append(env,
+			corev1.EnvVar{Name: scopeFileEnvKey, Value: path.Join(brokerScopeDir, scopeFileName)},
+			corev1.EnvVar{Name: resolvedScopeFileEnvKey, Value: path.Join(resolvedScopeDir, scopeResolvedDataKey)},
+			corev1.EnvVar{Name: scopeClustersFileEnvKey, Value: path.Join(scopeClustersDir, scopeClustersDataKey)},
+		)
+	}
+	if harness := agent.Spec.Harness; harness != nil && !harnessOnKind(harness) {
+		if harness.ProjectID != "" {
+			env = append(env, corev1.EnvVar{Name: scopePublisherManagementProjectEnvVar, Value: harness.ProjectID})
+			if harness.Location != "" && harness.ClusterName != "" {
+				env = append(env, corev1.EnvVar{Name: eventWatcherClusterLocationEnv, Value: harness.Location})
+			}
+		}
+	}
+	return env
+}
+
 // buildAgentAPIAuthSidecar returns what is left in the gateway pod after the
 // credential runtime moved out: the authenticated front door for the Hermes API,
 // the k8s-event-watcher, and the drift-detector where an install has enabled it.
@@ -4886,13 +4954,14 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 	}
 	envVars := buildAgentAPIAuthEnv(agent)
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_WORKSPACE_ROOT", Value: homeDir})
-	// The one piece of the event watcher's configuration that varies per
-	// install. Set unconditionally and from the same resolver the rest of the
-	// operator uses, rather than letting the entrypoint fall back to
-	// GKE_CLUSTER_NAME: that variable is only set when projectID, location and
-	// clusterName are all present, so a CR naming its cluster but omitting the
-	// project would silently label every payload and metric with the default
-	// name instead of the one the user chose. The watcher's remaining flags
+	// The event watcher's direct cluster name. Set unconditionally from the
+	// same resolver the rest of the operator uses, rather than letting the
+	// entrypoint fall back to GKE_CLUSTER_NAME: that variable is only set when
+	// projectID, location and clusterName are all present, so a CR naming its
+	// cluster but omitting the project would silently label every payload and
+	// metric with the default name instead of the one the user chose. The scope
+	// ConfigMap paths and optional management-project / cluster-location vars
+	// follow below (eventWatcherScopeEnv); the watcher's remaining flags
 	// describe loopback plumbing inside this container and live in the
 	// entrypoint.
 	envVars = append(envVars, corev1.EnvVar{Name: "EVENT_WATCHER_CLUSTER_NAME", Value: resolveHarnessClusterName(agent)})
@@ -4929,6 +4998,12 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 	// reason: a CR that moved the listener would leave the container port and
 	// the policy pointing at a port nothing answers on.
 	envVars = append(envVars, corev1.EnvVar{Name: eventWatcherMetricsPortEnv, Value: strconv.Itoa(int(eventWatcherMetricsPort))})
+	// Scope ConfigMap discovery paths and direct-cluster identity for
+	// k8s-event-watcher (eventWatcherScopeEnv). Appended after
+	// mergeCredentialProxyEnv and reserved there like the four watcher
+	// variables above, so spec.deployment.env can neither duplicate them nor
+	// spoof them when conditional fields are omitted.
+	envVars = append(envVars, eventWatcherScopeEnv(agent)...)
 	// The drift-detector's switch, the second peer process in this container.
 	// Written on every reconcile rather than only when on, for the reason the
 	// watcher's block above gives: the pod stays Ready either way, so the Deployment
@@ -5024,11 +5099,13 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 		// through EVENT_WATCHER_MEMORY_LIMIT_BYTES below and sets GOMEMLIMIT to
 		// half of it, so a raised limit raises the soft limit with no other change.
 		Resources: resolveAgentAPIAuthResourcesFor(agent.Spec.Deployment, autopilot, renderedSizingTier(agent)),
-		// The watchers' bus token and the bus CA come last, and only with
-		// spec.harness.tuning.triage.watcherSubmit on: the token here and in
-		// no other container of this Pod, since it is what the callout maps
-		// to triage-watchers (triageWatchersAgentAPIAuthMounts).
-		VolumeMounts: append([]corev1.VolumeMount{
+		// Scope ConfigMap mounts follow the alert-exclude mount (read-only
+		// directories, no subPath, backed by optional volumes declared in
+		// buildDefaultVolumes). The watchers' bus token and the bus CA come
+		// last, and only with spec.harness.tuning.triage.watcherSubmit on: the
+		// token here and in no other container of this Pod, since it is what
+		// the callout maps to triage-watchers (triageWatchersAgentAPIAuthMounts).
+		VolumeMounts: append(append([]corev1.VolumeMount{
 			// No policy mount: the executor it configures is not built in this
 			// role, and a policy file here would only be misleading.
 			{Name: "credential-proxy-tmp", MountPath: "/tmp"},
@@ -5046,7 +5123,7 @@ func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir str
 			// The alert-exclude rules. No subPath: a subPath mount never sees
 			// a change to the ConfigMap.
 			{Name: eventWatcherAlertExcludeVolume, MountPath: eventWatcherAlertExcludeMountPath, ReadOnly: true},
-		}, triageWatchersAgentAPIAuthMounts(agent)...),
+		}, eventWatcherScopeMounts(agent)...), triageWatchersAgentAPIAuthMounts(agent)...),
 		SecurityContext: securityContext,
 	}
 }
@@ -5813,7 +5890,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
 		"CREDENTIAL_PROXY_WORKSPACE_ROOT",
-		// These twelve are appended by buildAgentAPIAuthSidecar after this merge
+		// These seventeen are appended by buildAgentAPIAuthSidecar after this merge
 		// runs, so none is in `managed` above and none reserves its own name.
 		// Without them here a same-named entry in spec.deployment.env is kept
 		// and the operator's is appended alongside it — two entries with one
@@ -5824,6 +5901,11 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"EVENT_WATCHER_ENABLED",
 		eventWatcherMemoryLimitEnv,
 		eventWatcherMetricsPortEnv,
+		scopeFileEnvKey,
+		resolvedScopeFileEnvKey,
+		scopeClustersFileEnvKey,
+		scopePublisherManagementProjectEnvVar,
+		eventWatcherClusterLocationEnv,
 		driftDetectorEnabledEnv,
 		driftDetectorProjectEnv,
 		driftDetectorLocationEnv,
