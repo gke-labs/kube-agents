@@ -20,6 +20,9 @@
 # The drift canary's case (#8845): green on a held twin on main's build with
 # the lane on.
 ./tasks/fleet-drift-canary-votes-over-child-records/task.yaml
+# The stockout-prevention canary's case (#11010, #11014): the pinned pool's
+# spot-scarcity-risk finding stored from a merged child record.
+./tasks/stockout-prevention-canary-merges-child-records/task.yaml
 # The onboarding canary's case (#5623, #10424): its children's sealed records
 # merged, a child's finding stored, nothing delivered. Not run on the lane yet.
 # Its red on main holds by construction (main has no onboarding row to fire);
