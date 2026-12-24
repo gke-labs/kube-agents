@@ -1086,6 +1086,9 @@ class UntakenPlacesTest(unittest.TestCase):
         # Two names that both cannot run it stay fine.
         both_fine = "from seed import name_of as pick\n\ndef serve():\n    from seed import name_of as pick\n    pick()\n"
         self.assertEqual(self._problems(entry=both_fine), [])
+        # The same through a module between them, which passes the local name on.
+        between = "ON = True\nif ON:\n    from seed import plant as pick\nelse:\n    from seed import name_of as pick\n"
+        self.assertTrue(self._problems(between=between, entry="from between import pick\n\ndef serve():\n    pick()\n"))
 
     def test_an_entry_that_holds_the_module_as_a_value_fails(self) -> None:
         self.assertTrue(self._problems(entry="import seed\n\ndef serve():\n    return seed\n"))
@@ -1355,6 +1358,10 @@ class CallSiteGuardedImportsTest(unittest.TestCase):
         ):
             with self.subTest(case=name):
                 self.assertTrue(self._ways(caught + more))
+        # The same through a module between them, which passes the local name on.
+        between = "ON = True\nif ON:\n    from held import load as pick\nelse:\n    from held import other as pick\n"
+        through = caught + "from between import pick\n\ndef open_call():\n    pick()\n"
+        self.assertTrue(self._ways(through, between=between))
 
     def test_a_call_through_a_module_that_passes_the_function_on_is_a_way(self) -> None:
         guarded = "from held import load\n\ndef route():\n    try:\n        load()\n    except ImportError:\n        pass\n"
