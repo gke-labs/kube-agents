@@ -8,26 +8,30 @@ name: Mock Fleet Tests
 # Not a required check, so the `paths:` filters on the triggers decide whether
 # it runs: a change that does not touch the mock starts no run. The module
 # imports k8s-operator/pkg/fakeapiserver through a `replace`, so that package
-# is an input. The gosec step builds the scanner from k8s-operator/go.mod's
-# pin (the module declares none), so that module's go.mod and go.sum are
-# inputs too.
+# and k8s-operator/go.{mod,sum} are inputs. The gosec step builds the scanner
+# from hack/gosec/go.mod's pin (the module declares none), so that module's
+# go.mod and go.sum are inputs too.
 on:
   pull_request:
     branches: [main, "release/**"]
     paths:
       - "mocks/fleet/**"
       - "k8s-operator/pkg/fakeapiserver/**"
-      - ".github/workflows/mock-fleet-test.yml"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
+      - ".github/workflows/mock-fleet-test.yml"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
   push:
     branches: [main]
     paths:
       - "mocks/fleet/**"
       - "k8s-operator/pkg/fakeapiserver/**"
-      - ".github/workflows/mock-fleet-test.yml"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
+      - ".github/workflows/mock-fleet-test.yml"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
   workflow_dispatch:
 
 concurrency:
@@ -61,10 +65,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "mocks/fleet/go.mod"
-          # Both modules: the gosec step below builds from the operator's.
+          # Both modules: the gosec step below builds from hack/gosec.
           cache-dependency-path: |
             mocks/fleet/go.sum
-            k8s-operator/go.sum
+            hack/gosec/go.sum
 
       - name: Check formatting
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
@@ -74,7 +78,7 @@ jobs:
 
       - name: Run gosec
         run: |
-          go -C ../../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          go -C ../../hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           "$RUNNER_TEMP/gosec" ./...
 
       - name: Test

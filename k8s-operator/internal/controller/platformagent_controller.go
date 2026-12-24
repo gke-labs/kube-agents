@@ -750,7 +750,8 @@ type PlatformAgentReconciler struct {
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
 	// (usageNewerFieldOrigins), the four stockout proposal readings as one
 	// (usageNewerFieldStockoutProposals), the three inference totals as one
-	// (usageNewerFieldInference), lastHumanActiveTime, and each other
+	// (usageNewerFieldInference), the two stockout report totals as one
+	// (usageNewerFieldStockoutReports), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
 	// the first-schema counters and not every later field. A record per field
@@ -5089,19 +5090,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialBrokerTokenReviewRBAC(ctx c
 	return nil
 }
 
-// deleteIfManaged removes a cluster-scoped object this controller created.
-// Cluster-scoped objects cannot carry an owner reference to a namespaced agent,
-// so the managed-by label is the only evidence of provenance there is.
-func (r *PlatformAgentReconciler) deleteIfManaged(ctx context.Context, object client.Object) error {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if object.GetLabels()[labelManagedBy] != fieldOwner {
-		return fmt.Errorf("refusing to delete unmanaged %T %s", object, object.GetName())
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, object))
-}
-
 // reasonEgressAllowlistRefused refuses the contents of an egress policy: the
 // policy is fine and still gets rendered, minus the destinations that were
 // refused.
@@ -5235,8 +5223,9 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // open one.
 //
 // The cost is a stale policy after an opt-out: the door stays shut for anything
-// the agent Pod later needs to reach. The egressPolicy CRD field description
-// carries that warning, so it reaches kubectl explain.
+// the agent Pod later needs to reach. The EgressPolicy Go doc comment carries
+// that warning (cmd/crd-trim keeps the CRD description itself to a one-sentence
+// summary).
 //
 // otlpEndpoint is the endpoint resolveOTLPEndpoint returned for this
 // reconcile; the policy's OTel rule names the namespace it reads off it, so

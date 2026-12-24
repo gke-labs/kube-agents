@@ -27,49 +27,32 @@ spec:
       name: v1alpha1
       schema:
         openAPIV3Schema:
-          description: |-
-            Tier is a set of what a task may do, which an AgentProfile allows and a
-            requester runs at. It lives in the install's namespace. Only cluster
-            administrators should write it: no agent ServiceAccount gets a verb on
-            tiers, and its RBAC does not aggregate to the admin or edit roles.
+          description:
+            Tier is a set of what a task may do, which an AgentProfile allows
+            and a requester runs at.
           properties:
             apiVersion:
-              description: |-
-                APIVersion defines the versioned schema of this representation of an object.
-                Servers should convert recognized schemas to the latest internal value, and
-                may reject unrecognized values.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
               type: string
             kind:
-              description: |-
-                Kind is a string value representing the REST resource this object represents.
-                Servers may infer this from the endpoint the client submits requests to.
-                Cannot be updated.
-                In CamelCase.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
               type: string
             metadata:
               type: object
             spec:
-              description: |-
+              description:
                 TierSpec is what a tier lets the tasks that run at it do
-                (docs/designs/spec-profiles-dispatch.md, "Tiers and identity"). A tier's
-                capability verb set follows from its mode, so a tier can't name a capability verb of its own and
-                the vocabulary stays closed.
-
-                The operator renders the Tiers in the install's namespace into a file the
-                capability verifier, the gateway and the auth callout load into their tier
-                table (#3659); the read and unattended tiers stay built in and can't be
-                redefined.
+                (docs/designs/spec-profiles-dispatch.md, "Tiers and identity").
               properties:
                 mode:
-                  description: |-
-                    Mode is whether people or triggers run at this tier: interactive
-                    gives the read tier's verbs and unattended the unattended tier's. It
-                    can't change once set: a grant already minted at the tier would gain or
-                    lose verbs with it. A tier that needs another mode is a new tier.
-                    (Deleting a tier and recreating it under the same name with another
-                    mode still re-scopes live grants, until GrantTTL ends them.)
+                  description:
+                    "Mode is whether people or triggers run at this tier:
+                    interactive gives the read tier's verbs and unattended the unattended
+                    tier's."
                   enum:
                     - interactive
                     - unattended
@@ -80,23 +63,16 @@ spec:
                         would gain or lose verbs; create a new tier instead"
                       rule: self == oldSelf
                 permissions:
-                  description: |-
-                    Permissions is what the tier's tasks may do on a cluster, as rules the
-                    operator renders into a ClusterRole bundle and into a tier table (#9329).
-                    Absent, the tier keeps the install's default read policy. Phase one holds
-                    read rules only, and they can only narrow that policy.
+                  description:
+                    Permissions is what the tier's tasks may do on a cluster,
+                    as rules the operator renders into a ClusterRole bundle and into
+                    a tier table (#9329).
                   properties:
                     kubernetes:
-                      description: |-
-                        Kubernetes is the tier's Kubernetes permission set. Required: an empty
-                        permissions block would mean something other than an absent one.
+                      description: Kubernetes is the tier's Kubernetes permission set.
                       properties:
                         rules:
-                          description: |-
-                            Rules are the tier's RBAC rules, each read-only. A Secret can't be
-                            read through them, no rule may use a wildcard, and none may name a
-                            proxy, exec, attach or portforward subresource, or any subresource of
-                            a node.
+                          description: Rules are the tier's RBAC rules, each read-only.
                           items:
                             description:
                               TierRule is one read rule, the read-only subset
@@ -124,9 +100,9 @@ spec:
                                 type: array
                                 x-kubernetes-list-type: set
                               resources:
-                                description: |-
-                                  Resources are the resources the rule covers, with a subresource as
-                                  resource/subresource (pods/log).
+                                description:
+                                  Resources are the resources the rule covers,
+                                  with a subresource as resource/subresource (pods/log).
                                 items:
                                   maxLength: 253
                                   type: string
@@ -135,9 +111,7 @@ spec:
                                 type: array
                                 x-kubernetes-list-type: set
                               verbs:
-                                description: |-
-                                  Verbs are the read verbs the rule allows. A tier has no write verb in
-                                  phase one: a task proposes a change, it doesn't make it.
+                                description: Verbs are the read verbs the rule allows.
                                 items:
                                   enum:
                                     - get
@@ -190,10 +164,9 @@ spec:
                   type: object
                 writeMode:
                   default: propose
-                  description: |-
-                    WriteMode is what a task at this tier may do with a change it finds:
-                    propose it (the default), or explain only (none). It has no effect
-                    yet: the VCS broker reads it in a later change (#3659).
+                  description:
+                    "WriteMode is what a task at this tier may do with a
+                    change it finds: propose it (the default), or explain only (none)."
                   enum:
                     - none
                     - propose
@@ -247,9 +220,9 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 observedGeneration:
-                  description: |-
-                    ObservedGeneration is the .metadata.generation the status was last
-                    computed from.
+                  description:
+                    ObservedGeneration is the .metadata.generation the status
+                    was last computed from.
                   format: int64
                   type: integer
               type: object
