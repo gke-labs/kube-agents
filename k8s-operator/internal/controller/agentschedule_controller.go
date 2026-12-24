@@ -767,9 +767,11 @@ func (r *AgentScheduleReconciler) acceptMigrated(ctx context.Context, sched *age
 		return nil, nil, false, err
 	}
 	pass.origin = scheduleTriggerOriginMigrated
-	if prior := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); prior != nil && prior.Reason == agentScheduleReasonMigratedRunRefused {
-		// Its refusals' basis changed (the profile, the install or the
-		// schedule): admitted again, with the count started afresh.
+	if rf := sched.Status.MigratedRefused; rf != nil && rf.Count >= migratedRefusedStop {
+		// It reached the stop and is admitted now, so its refusals' basis
+		// changed (the profile, the install or the schedule): the count
+		// starts afresh, whatever reason Accepted carried in between (a
+		// profile deleted and recreated reads ProfileNotFound first).
 		sched.Status.MigratedRefused = nil
 		if r.Recorder != nil {
 			job := sched.Annotations[MigratedJobIDAnnotation]

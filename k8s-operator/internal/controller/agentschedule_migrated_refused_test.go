@@ -152,7 +152,7 @@ func TestTheGatewaysWeatherIsNotARefusal(t *testing.T) {
 
 // A stop lasts while its basis is unchanged, and ends when any part of it
 // changes: the profile's generation or UID, the PlatformAgent's generation,
-// or the operator's release. A Normal event says it fires again.
+// or the schedule's own generation. A Normal event says it fires again.
 func TestAStoppedMigratedScheduleResumesWhenItsBasisChanges(t *testing.T) {
 	stopped := func(t *testing.T) (*scheduleFixture, *record.FakeRecorder) {
 		t.Helper()
@@ -314,5 +314,47 @@ func TestRefusalsAcrossABasisChangeStillStopIt(t *testing.T) {
 	f.at(t, hourAt(2, 1))
 	if acceptedReason(t, f) != agentScheduleReasonMigratedRunRefused {
 		t.Fatalf("two refusals across a basis change: Accepted %s, want %s", acceptedReason(t, f), agentScheduleReasonMigratedRunRefused)
+	}
+}
+
+// A stop cleared after another hold replaced its reason (the profile deleted,
+// so ProfileNotFound, then recreated) still starts the count afresh: one
+// refusal after it doesn't stop the schedule again.
+func TestAStopClearedBehindAnotherReasonStartsTheCountAfresh(t *testing.T) {
+	f, rec := firingMigrated(t)
+	f.gw.err = refusedByGateway
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	f.at(t, hourAt(2, 0))
+	f.at(t, hourAt(2, 1))
+	if acceptedReason(t, f) != agentScheduleReasonMigratedRunRefused {
+		t.Fatalf("setup: Accepted %s", acceptedReason(t, f))
+	}
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Delete(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(2, 10))
+	if acceptedReason(t, f) != agentScheduleReasonProfileNotFound {
+		t.Fatalf("profile gone: Accepted %s, want %s", acceptedReason(t, f), agentScheduleReasonProfileNotFound)
+	}
+	p.ResourceVersion, p.UID = "", "uid-fleet-audit-2"
+	if err := f.c.Create(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(2, 20))
+	if s := f.get(t); s.Status.MigratedRefused != nil || acceptedReason(t, f) != agentScheduleReasonValid {
+		t.Fatalf("profile back: refused %+v, Accepted %s; want cleared and %s", s.Status.MigratedRefused, acceptedReason(t, f), agentScheduleReasonValid)
+	}
+	if n := eventsWith(rec, agentScheduleEventMigratedRunResumed); n != 1 {
+		t.Fatalf("%d %s events, want 1", n, agentScheduleEventMigratedRunResumed)
+	}
+	f.at(t, hourAt(3, 0))
+	f.at(t, hourAt(3, 1))
+	if acceptedReason(t, f) != agentScheduleReasonValid {
+		t.Fatalf("one refusal after the clear: Accepted %s, want still %s", acceptedReason(t, f), agentScheduleReasonValid)
 	}
 }
