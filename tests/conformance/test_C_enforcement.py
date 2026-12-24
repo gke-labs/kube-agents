@@ -3773,7 +3773,8 @@ class C1IsolationIsStructural(unittest.TestCase):
         (#10779). The operator renders it from its own table and puts it back
         when it differs (`builtinAnnotationsCurrent`, `setBuiltinAnnotations`),
         on a pass its schedule watch queues for that edit alone
-        (`builtinTriageTermsChanged`), since an annotation bumps no generation.
+        (`builtinAnnotationsChanged`, over `builtinOwnedAnnotations`), since an
+        annotation bumps no generation.
         The builtin admission policy refuses anyone else's create carrying it
         and update adding, changing or removing it, on every AgentSchedule,
         and the chart ships that policy verbatim. The annotation is the format
@@ -3796,11 +3797,15 @@ class C1IsolationIsStructural(unittest.TestCase):
         controller = (h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_controller.go").read_text(encoding="utf-8")
         self.assertRegex(
             controller,
-            r"bld\.Owns\(&agentv1alpha1\.AgentSchedule\{\}, builder\.WithPredicates\(predicate\.Or\([^\n]*builtinTriageTermsChanged\(\)",
+            r"bld\.Owns\(&agentv1alpha1\.AgentSchedule\{\}, builder\.WithPredicates\(predicate\.Or\([^\n]*builtinAnnotationsChanged\(\)",
             "the PlatformAgent's schedule watch no longer queues a pass for a triage-terms edit",
         )
-        changed = _go_code(src, "builtinTriageTermsChanged")
-        self.assertIn("return was != is || wasSet != isSet", changed, "builtinTriageTermsChanged no longer passes every change to the annotation")
+        changed = _go_code(src, "builtinAnnotationsChanged")
+        self.assertIn("for _, key := range builtinOwnedAnnotations", changed, "builtinAnnotationsChanged no longer reads the owned annotations")
+        self.assertIn("if was != is || wasSet != isSet", changed, "builtinAnnotationsChanged no longer passes every change to an owned annotation")
+        owned = re.search(r"var builtinOwnedAnnotations = \[\]string\{([^}]*)\}", src)
+        self.assertIsNotNone(owned, "builtinOwnedAnnotations is gone")
+        self.assertIn("builtinTriageTermsAnnotation", owned.group(1), "a triage-terms edit no longer queues the operator's pass")
 
         source = h.REPO_ROOT / "k8s-operator" / "config" / "admission" / "agentschedule-builtin-policy.yaml"
         chart = h.REPO_ROOT / "charts" / "kube-agents" / "templates" / "agentschedule-builtin-admission-policy.yaml"

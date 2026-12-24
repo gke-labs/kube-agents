@@ -90,9 +90,9 @@ type builtinSchedule struct {
 	// TriageTerms is the triage the row's script runs may ask for (#10779): the source the
 	// triage runs are submitted under, the profile and tier they run at, and their caps. The
 	// operator stamps them as builtinTriageTermsAnnotation and puts the annotation back if it is
-	// edited, removed or added (builtinTriageTermsChanged queues that pass), and the builtin
+	// edited, removed or added (builtinAnnotationsChanged queues that pass), and the builtin
 	// admission policy lets no one else write it. It is the format the gateway's
-	// parseTriageTerms reads, on a built-in only. Nil, as on every row shipped so far, gives none.
+	// parseTriageTerms reads. Nil, as on every row shipped so far, gives none.
 	TriageTerms *builtinTriageTerms
 	// WriteCeiling is the write families an entry of
 	// spec.schedules.unattendedWrites can give the row: the operator cuts an
@@ -611,19 +611,32 @@ func (t builtinTriageTerms) problem() string {
 	return ""
 }
 
-// builtinTriageTermsChanged passes an update that changes a schedule's triage-terms annotation.
-// An annotation edit doesn't bump metadata.generation, so without it the operator would put
-// the terms back only on its next unrelated pass; with it, at once, also where no admission
-// policy refuses the edit.
-func builtinTriageTermsChanged() predicate.Predicate {
+// builtinOwnedAnnotations are the annotations builtinAnnotationsCurrent compares and
+// setBuiltinAnnotations writes: the operator's on a built-in schedule.
+var builtinOwnedAnnotations = []string{
+	builtinAppliedSuspendAnnotation,
+	builtinStoredReportAnnotation,
+	builtinTriageTermsAnnotation,
+}
+
+// builtinAnnotationsChanged passes an update that changes one of builtinOwnedAnnotations, in
+// value or presence. An annotation edit doesn't bump metadata.generation, so without it the
+// operator would put the annotation back only on its next unrelated pass; with it, at once,
+// also where no admission policy refuses the edit.
+func builtinAnnotationsChanged() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			if e.ObjectOld == nil || e.ObjectNew == nil {
 				return false
 			}
-			was, wasSet := e.ObjectOld.GetAnnotations()[builtinTriageTermsAnnotation]
-			is, isSet := e.ObjectNew.GetAnnotations()[builtinTriageTermsAnnotation]
-			return was != is || wasSet != isSet
+			for _, key := range builtinOwnedAnnotations {
+				was, wasSet := e.ObjectOld.GetAnnotations()[key]
+				is, isSet := e.ObjectNew.GetAnnotations()[key]
+				if was != is || wasSet != isSet {
+					return true
+				}
+			}
+			return false
 		},
 		CreateFunc:  func(event.CreateEvent) bool { return false },
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },

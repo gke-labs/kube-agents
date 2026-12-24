@@ -143,11 +143,11 @@ func TestTheTriageTermsAnnotationIsTheOperatorsAndPutBack(t *testing.T) {
 	}
 }
 
-// An update that changes a schedule's triage-terms annotation queues the PlatformAgent's pass,
-// though it bumps no generation, so an edited annotation is put back at once; any other
-// annotation's change doesn't.
-func TestATriageTermsEditQueuesThePass(t *testing.T) {
-	p := builtinTriageTermsChanged()
+// An update that changes an annotation the operator owns on a built-in (the triage terms, the
+// stored-report mark, the applied suspend) queues the PlatformAgent's pass, though it bumps no
+// generation, so an edited annotation is put back at once; any other annotation's change doesn't.
+func TestAnOwnedAnnotationEditQueuesThePass(t *testing.T) {
+	p := builtinAnnotationsChanged()
 	sched := func(ann map[string]string) *agentv1alpha1.AgentSchedule {
 		return &agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Name: "stall-watch", Annotations: ann}}
 	}
@@ -156,18 +156,20 @@ func TestATriageTermsEditQueuesThePass(t *testing.T) {
 		old, new map[string]string
 		want     bool
 	}{
-		"changed":            {terms, map[string]string{builtinTriageTermsAnnotation: `{"v":2}`}, true},
-		"removed":            {terms, nil, true},
-		"added":              {nil, terms, true},
-		"added empty":        {nil, map[string]string{builtinTriageTermsAnnotation: ""}, true},
-		"unchanged":          {terms, terms, false},
-		"another annotation": {nil, map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: "t1"}, false},
+		"changed":                 {terms, map[string]string{builtinTriageTermsAnnotation: `{"v":2}`}, true},
+		"removed":                 {terms, nil, true},
+		"added":                   {nil, terms, true},
+		"added empty":             {nil, map[string]string{builtinTriageTermsAnnotation: ""}, true},
+		"unchanged":               {terms, terms, false},
+		"stored-report removed":   {map[string]string{builtinStoredReportAnnotation: builtinStoredReportRequired}, nil, true},
+		"applied suspend changed": {map[string]string{builtinAppliedSuspendAnnotation: "true"}, map[string]string{builtinAppliedSuspendAnnotation: "false"}, true},
+		"another annotation":      {nil, map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: "t1"}, false},
 	} {
 		if got := p.Update(event.UpdateEvent{ObjectOld: sched(tc.old), ObjectNew: sched(tc.new)}); got != tc.want {
 			t.Errorf("%s: queued %v, want %v", name, got, tc.want)
 		}
 	}
 	if p.Create(event.CreateEvent{Object: sched(terms)}) || p.Delete(event.DeleteEvent{Object: sched(terms)}) {
-		t.Error("a create or delete is queued by the triage-terms predicate; the generation predicate already covers both")
+		t.Error("a create or delete is queued by the owned-annotations predicate; the generation predicate already covers both")
 	}
 }

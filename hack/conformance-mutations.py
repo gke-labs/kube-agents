@@ -10962,13 +10962,24 @@ Mutation(
         "C-triage-terms-edit-queues-no-pass",
         "k8s-operator/internal/controller/platformagent_controller.go",
         (
-            "onboardingScheduleStatusChanged(), builtinTriageTermsChanged())))",
+            "onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))",
             "onboardingScheduleStatusChanged())))",
         ),
         "test_C_triage_terms_are_the_operators",
         "the PlatformAgent's schedule watch drops the triage-terms predicate, "
         "so an edited annotation, which bumps no generation, waits for an "
         "unrelated pass to be put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-an-owned-annotation",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\tbuiltinStoredReportAnnotation,\n\tbuiltinTriageTermsAnnotation,\n}",
+            "\tbuiltinStoredReportAnnotation,\n}",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the owned-annotations predicate stops watching the triage terms, so "
+        "an edit to them waits for an unrelated pass to be put back (#10779)",
     ),
     Mutation(
         "C-canary-report-no-schedule-check",
