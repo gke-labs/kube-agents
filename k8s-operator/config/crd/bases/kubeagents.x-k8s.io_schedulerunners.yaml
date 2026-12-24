@@ -21,47 +21,37 @@ spec:
       name: v1alpha1
       schema:
         openAPIV3Schema:
-          description: |-
-            ScheduleRunners is the AgentSchedule creator admission policy's param in
-            one namespace: the identity that may run a creator's schedule now, stamp a
-            creator on create, or change a creator's schedule's spec with its creator
-            kept, there. The operator owns it; it has no status.
+          description:
+            "ScheduleRunners is the AgentSchedule creator admission policy's
+            param in one namespace: the identity that may run a creator's schedule
+            now, stamp a creator on create, or change a creator's schedule's spec
+            with its creator kept, there."
           properties:
             apiVersion:
-              description: |-
-                APIVersion defines the versioned schema of this representation of an object.
-                Servers should convert recognized schemas to the latest internal value, and
-                may reject unrecognized values.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
               type: string
             kind:
-              description: |-
-                Kind is a string value representing the REST resource this object represents.
-                Servers may infer this from the endpoint the client submits requests to.
-                Cannot be updated.
-                In CamelCase.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
               type: string
             metadata:
               type: object
             spec:
-              description: |-
-                ScheduleRunnersSpec names who, beside the operator, may run a creator's
-                AgentSchedule now, stamp a creator on create, or change a creator's
-                schedule's spec with its creator unchanged, in this namespace (#9233): the
-                A2A gateway of the cluster's active PlatformAgent (the oldest), when it is
-                in this namespace, the schedule tool's writer, which acts for a person whose
-                credential it verified.
+              description:
+                "ScheduleRunnersSpec names who, beside the operator, may
+                run a creator's AgentSchedule now, stamp a creator on create, or change
+                a creator's schedule's spec with its creator unchanged, in this namespace
+                (#9233): the A2A gateway of the cluster's active..."
               properties:
                 usernames:
-                  description: |-
-                    Usernames are A2A gateway ServiceAccount usernames as the API server
-                    reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway: the
-                    cluster's active (oldest) PlatformAgent's, when it is here, while its A2A
-                    gateway Deployment and ServiceAccount are the agent's own and it isn't
-                    being deleted, else none.
-                    The operator writes them; nothing else writes this object (no aggregated
-                    role grants it).
+                  description:
+                    "Usernames are A2A gateway ServiceAccount usernames as
+                    the API server reports them, system:serviceaccount:<namespace>:<agent>-a2a-gateway:
+                    the cluster's active (oldest) PlatformAgent's, when it is here,
+                    while its A2A gateway Deployment and ServiceAccount..."
                   items:
                     maxLength: 253
                     minLength: 1

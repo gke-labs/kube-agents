@@ -1472,10 +1472,10 @@ type TriageTuning struct {
 	//
 	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
 	// runs the cluster profile's persona at the unattended tier alone, and
-	// the gateway takes a run on it only from the event-watcher/k8s-event and
-	// drift-detector/gitops-drift triggers. The operator renders no
-	// AgentProfile, so the field set on the PlatformAgent outside the chart
-	// provisions the principal and no profile.
+	// the gateway takes a run on it only from the event-watcher/k8s-event,
+	// event-watcher/ccc-stockout and drift-detector/gitops-drift triggers.
+	// The operator renders no AgentProfile, so the field set on the
+	// PlatformAgent outside the chart provisions the principal and no profile.
 	//
 	// The auth callout must be at the release that keys its identity map on
 	// audience before this is turned on: an older one refuses the map. Turn
@@ -4189,6 +4189,28 @@ type AgentUsageStatus struct {
 	// while the served CRD predates it.
 	// +optional
 	SpendMicrosUSDTotal int64 `json:"spendMicrosUSDTotal,omitempty"`
+	// StockoutReportsPostedTotal is the cumulative count of ComputeClass
+	// stockout investigation reports the A2A gateway posted to a chat thread:
+	// kubeagents_a2a_gateway_event_reports_total under trigger
+	// event-watcher/ccc-stockout and status posted. Read every five minutes
+	// and kept monotonic across pod, process and operator restarts the same
+	// way as ToolExecutionsTotal; failed or unknown-outcome posts are not
+	// counted. Moves LastActiveTime; does not move LastHumanActiveTime. Absent
+	// while the served CRD predates it.
+	// +optional
+	StockoutReportsPostedTotal int64 `json:"stockoutReportsPostedTotal,omitempty"`
+	// StockoutReportsStoredNoHomeTotal is the cumulative count of ComputeClass
+	// stockout investigation reports the A2A gateway stored locally without
+	// posting to chat (headless installs, threadless alerts submitted in local
+	// mode, or thread deliveries whose platform had no home channel):
+	// kubeagents_a2a_gateway_event_reports_total under trigger
+	// event-watcher/ccc-stockout summed over status local and stored_no_home.
+	// Read every five minutes and kept monotonic across restarts the same way
+	// as ToolExecutionsTotal; failed or unknown-outcome posts are not counted.
+	// Moves LastActiveTime; does not move LastHumanActiveTime. Absent while
+	// the served CRD predates it.
+	// +optional
+	StockoutReportsStoredNoHomeTotal int64 `json:"stockoutReportsStoredNoHomeTotal,omitempty"`
 	// RemediationsClosedUnmergedTotal is the forge's count now of this
 	// install's proposals closed without a merge by a person or a bot:
 	// kubeagents_vcs_proposals_closed_by under actor human plus actor bot. A

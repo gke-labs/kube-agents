@@ -166,6 +166,25 @@ class SubFoldedTest(unittest.TestCase):
                               f"U+{code:04X}: Unicode added a member: regenerate the table")
                 self.assertEqual(untrusted_text.fold_marks("a" + ch), "a", f"U+{code:04X}")
 
+    def test_every_table_member_this_runtime_assigns_is_in_the_table_definition(self):
+        # The other direction of the check above, at every Unicode version: a
+        # member the runtime places outside the dropped categories, and not
+        # unassigned, must be one the definition names outside them (the
+        # default-ignorable letters and U+2800). Anything else is a code point
+        # a newer Unicode assigned: regenerate the table.
+        import unicodedata
+
+        dropped = set(untrusted_text.FOLD_DROPPED_CATEGORIES) | {"Cn"}
+        named = {0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0}
+        for span in untrusted_text._TOKEN_VIEW_DROPPED_RANGES.split():
+            start, end = (int(part, 16) for part in span.split("-"))
+            for code in range(start, end + 1):
+                category = unicodedata.category(chr(code))
+                if category not in dropped:
+                    self.assertIn(code, named,
+                                  f"U+{code:04X} ({category}): Unicode assigned a table member: regenerate the table, "
+                                  "or add it to the named set if it is Default_Ignorable_Code_Point")
+
     def test_fold_marks_reads_lookalikes_and_marks_as_the_base_letter(self):
         self.assertEqual(untrusted_text.fold_marks(fullwidth("Ab") + "e\u0301\u200b"), "Abe")
 

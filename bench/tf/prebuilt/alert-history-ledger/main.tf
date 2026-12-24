@@ -57,7 +57,6 @@ locals {
   object_kind      = "Pod"
   features_header  = "X-Watcher-Features: policy-filtered"
   filtered_reply   = "filtered"
-  event_count      = 3
   # A ReplicaSet pod suffix in the shape session_kv_server.DEPLOYMENT_POD_NAME_RE
   # folds (`-[a-f0-9]{8,10}-[a-z0-9]{5}$`), so the ledger's workload name is the
   # bare name the case grades.
@@ -150,7 +149,7 @@ resource "null_resource" "ledger_rows" {
         EVENT_KIND="${local.inject_kind}" EVENT_TYPE="${local.event_type}" EVENT_REASON="${var.event_reason}" \
           EVENT_NAMESPACE="${var.event_namespace}" EVENT_OBJECT_KIND="${local.object_kind}" EVENT_NAME="$workload-${local.pod_suffix}" \
           EVENT_UID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen | tr 'A-Z' 'a-z')" \
-          EVENT_COUNT="${local.event_count}" EVENT_MESSAGE="${var.event_message}" EVENT_SEEN="$seen" \
+          EVENT_COUNT="${var.event_count}" EVENT_MESSAGE="${var.event_message}" EVENT_SEEN="$seen" \
           EVENT_CLUSTER="${var.host_cluster_name}" EVENT_PROJECT="$project" EVENT_LOCATION="${var.host_cluster_location}" \
           python3 "$envelope_py" > "$envelope_file"
 
