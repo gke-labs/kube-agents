@@ -14536,7 +14536,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
     platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
     on the watchers' bus principal. It runs the cluster persona, at the
     unattended tier alone, whose built-in rules read and never write; and the
-    gateway's trigger ingress takes a run on it only from the watchers' two
+    gateway's trigger ingress takes a run on it only from the watchers' own
     triggers, the kinds the operator admits for them."""
 
     SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
