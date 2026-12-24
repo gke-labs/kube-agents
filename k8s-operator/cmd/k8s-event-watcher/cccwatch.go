@@ -354,18 +354,14 @@ func (w *cccWatcher) isDryRunEpisodeCounted(key cccEpisodeKey, _ time.Time) bool
 }
 
 // deferCountedClears moves any cleared key that was counted as detected_dry_run
-// in this watcher process out of dryRunCounted into dryRunPendingClears, unless
-// the key matches an active alert-exclude rule on this poll (hot-reloading an
-// exclude rule mid-stockout strips the class's points before Evaluate, which
-// must drop the open episode without synthesizing a false cleared_dry_run).
+// in this watcher process out of dryRunCounted into dryRunPendingClears.
 // Calling this before returning on a Persist() error ensures the failed poll
-// emits zero alert metrics while preserving pending cleared_dry_run counts for
-// non-excluded clears so pruneDryRunCounted cannot drop them as stale and a new
-// episode on the same key is not confused with the old FirstUnhealthyAt.
-// Bounded naturally by maxCCCEpisodes because only keys already in
-// dryRunCounted can enter and no new detected_dry_run entries are recorded
-// while Persist() fails.
-func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey, excludeRules []alertExcludeRule) {
+// emits zero alert metrics while preserving pending cleared_dry_run counts so
+// pruneDryRunCounted cannot drop them as stale and a new episode on the same
+// key is not confused with the old FirstUnhealthyAt. Bounded naturally by
+// maxCCCEpisodes because only keys already in dryRunCounted can enter and no
+// new detected_dry_run entries are recorded while Persist() fails.
+func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey) {
 	if len(cleared) == 0 {
 		return
 	}
@@ -373,9 +369,7 @@ func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey, excludeRules []
 	for _, key := range cleared {
 		if _, wasCounted := w.dryRunCounted[key]; wasCounted {
 			delete(w.dryRunCounted, key)
-			if !isCCCExcluded(excludeRules, key) {
-				w.dryRunPendingClears[key]++
-			}
+			w.dryRunPendingClears[key]++
 		}
 	}
 	w.dryRunMu.Unlock()
@@ -601,6 +595,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	}
 
 	excludedAllowed := make(map[cccClusterKey]bool)
+	completeClusters := make(map[cccClusterKey]bool)
 	var excludedPoints []cccPoint
 
 	for _, res := range results {
@@ -626,6 +621,9 @@ func (w *cccWatcher) poll(ctx context.Context) {
 				continue
 			}
 			w.m.cccPolls.WithLabelValues(res.batch.project, res.outcome).Inc()
+			for _, ck := range clusterKeys {
+				completeClusters[ck] = true
+			}
 			kept := make([]cccPoint, 0, len(parsed))
 			for _, pt := range parsed {
 				if isCCCExcluded(excludeRules, pt.Key) {
@@ -674,8 +672,16 @@ func (w *cccWatcher) poll(ctx context.Context) {
 	}
 
 	detector := w.ensureDetector()
+	if len(excludeRules) > 0 && len(completeClusters) > 0 {
+		// End tracking immediately for active episodes on complete-read
+		// clusters that now match alert-exclude so excluded polls never accrue
+		// healthy ticks, trigger false clears, or start a clear cooldown.
+		detector.DropActiveMatching(func(key cccEpisodeKey) bool {
+			return completeClusters[key.clusterKey()] && isCCCExcluded(excludeRules, key)
+		})
+	}
 	decision, err := detector.Evaluate(evalBatches)
-	w.deferCountedClears(decision.Cleared, excludeRules)
+	w.deferCountedClears(decision.Cleared)
 	w.pruneDryRunCounted(detector)
 	if err != nil {
 		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()

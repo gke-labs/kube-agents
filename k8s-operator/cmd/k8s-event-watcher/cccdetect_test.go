@@ -2266,3 +2266,170 @@ func TestCCCPersistRecoveryAfterTransientFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestCCCDetectorDropActiveMatching(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c1 := cccTestCluster("c1")
+	c2 := cccTestCluster("c2")
+	kA := cccTestKey("c1", "cls-a")
+	kB := cccTestKey("c1", "cls-b")
+	kOther := cccTestKey("c2", "cls-a")
+
+	t.Run("drops-active-alerted-without-clear-or-cooldown-and-persists", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+
+		// Open and mark kA alerted (simulating live alerting) alongside unalerted kB and kOther.
+		pts := append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)
+		dec := mustEvaluate(t, d, []cccPollBatch{
+			{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: pts},
+			{Clusters: []cccClusterKey{c2}, Status: cccReadComplete, Points: cccSustainedPoints(kOther, now)},
+		})
+		if len(dec.Candidates) != 2 {
+			t.Fatalf("seed candidates = %+v, want 2", dec.Candidates)
+		}
+		if err := d.RecordOutcome(kA, now, cccOutcomeAccepted); err != nil {
+			t.Fatalf("RecordOutcome(kA): %v", err)
+		}
+
+		// Drop only kA on c1.
+		dropped := d.DropActiveMatching(func(key cccEpisodeKey) bool {
+			return key == kA
+		})
+		if dropped != 1 {
+			t.Fatalf("DropActiveMatching = %d, want 1", dropped)
+		}
+		if ep, ok := d.Episode(kA); ok {
+			t.Fatalf("kA should be removed without cooldown, got %+v", ep)
+		}
+		if ep, ok := d.Episode(kB); !ok || !ep.active() {
+			t.Fatalf("unmatched kB should remain active, got ok=%v ep=%+v", ok, ep)
+		}
+		if ep, ok := d.Episode(kOther); !ok || !ep.active() {
+			t.Fatalf("unmatched kOther should remain active, got ok=%v ep=%+v", ok, ep)
+		}
+
+		// Subsequent Evaluate emits NO Cleared for kA and persists the drop to disk.
+		now = now.Add(5 * time.Minute)
+		dec2 := mustEvaluate(t, d, []cccPollBatch{
+			{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kB, now)},
+			{Clusters: []cccClusterKey{c2}, Status: cccReadComplete, Points: cccSustainedPoints(kOther, now)},
+		})
+		if len(dec2.Cleared) != 0 {
+			t.Fatalf("Evaluate after DropActiveMatching emitted Cleared = %+v, want empty", dec2.Cleared)
+		}
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if ep, ok := reloaded.Episode(kA); ok {
+			t.Fatalf("reloaded kA still present after drop persist: %+v", ep)
+		}
+
+		// Because no 4h cooldown was started on kA, a later sustained poll
+		// immediately re-opens and selects kA without SuppressedCooldown.
+		now = now.Add(5 * time.Minute)
+		dec3 := mustEvaluate(t, d, []cccPollBatch{
+			{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: append(cccSustainedPoints(kA, now), cccSustainedPoints(kB, now)...)},
+		})
+		if len(dec3.SuppressedCooldown) != 0 {
+			t.Fatalf("kA unexpectedly suppressed by cooldown: %+v", dec3.SuppressedCooldown)
+		}
+		foundA := false
+		for _, c := range dec3.Candidates {
+			if c.Key == kA {
+				foundA = true
+			}
+		}
+		if !foundA {
+			t.Fatalf("kA not re-selected after drop (got candidates %+v)", dec3.Candidates)
+		}
+	})
+
+	t.Run("preserves-existing-cooldown-and-ignores-inactive-or-nil-match", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), cccEpisodesFilename)
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		coolUntil := now.Add(2 * time.Hour)
+		d.episodes[kA] = &cccEpisode{
+			FirstUnhealthyAt: now.Add(-10 * time.Minute),
+			LastAlertAt:      now.Add(-5 * time.Minute),
+			HealthyTicks:     1,
+			CooldownUntil:    coolUntil,
+		}
+		d.episodes[kB] = &cccEpisode{CooldownUntil: coolUntil}
+		if err := d.Persist(); err != nil {
+			t.Fatal(err)
+		}
+		beforeStat, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// nil matcher and non-matching / cooldown-only matcher return 0 and do not dirty state.
+		if got := d.DropActiveMatching(nil); got != 0 {
+			t.Fatalf("nil matcher dropped %d, want 0", got)
+		}
+		if got := d.DropActiveMatching(func(key cccEpisodeKey) bool { return key == kB }); got != 0 {
+			t.Fatalf("cooldown-only matcher dropped %d, want 0", got)
+		}
+		mustEvaluate(t, d, nil)
+		afterNoopStat, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(beforeStat, afterNoopStat) {
+			t.Fatalf("no-op DropActiveMatching + Evaluate(nil) unexpectedly rewrote state file")
+		}
+
+		// Dropping active kA with pre-existing cooldown clears active fields but keeps CooldownUntil.
+		if got := d.DropActiveMatching(func(key cccEpisodeKey) bool { return key == kA }); got != 1 {
+			t.Fatalf("DropActiveMatching(kA) = %d, want 1", got)
+		}
+		ep, ok := d.Episode(kA)
+		if !ok || ep.active() || !ep.LastAlertAt.IsZero() || !ep.CooldownUntil.Equal(coolUntil) || ep.HealthyTicks != 0 {
+			t.Fatalf("kA after drop = ok:%v %+v, want inactive with cleared LastAlertAt/HealthyTicks and CooldownUntil=%v", ok, ep, coolUntil)
+		}
+		mustEvaluate(t, d, nil)
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		rep, ok := reloaded.Episode(kA)
+		if !ok || rep.active() || !rep.CooldownUntil.Equal(coolUntil) {
+			t.Fatalf("reloaded kA = ok:%v %+v, want inactive with CooldownUntil=%v", ok, rep, coolUntil)
+		}
+	})
+
+	t.Run("failed-persist-after-drop-retries-on-next-evaluate", func(t *testing.T) {
+		stateDir := filepath.Join(t.TempDir(), "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(stateDir, cccEpisodesFilename)
+		d := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		mustEvaluate(t, d, []cccPollBatch{{Clusters: []cccClusterKey{c1}, Status: cccReadComplete, Points: cccSustainedPoints(kA, now)}})
+
+		// Break persistence, drop kA, and confirm Evaluate returns error while memory is dropped.
+		if err := os.RemoveAll(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := d.DropActiveMatching(func(key cccEpisodeKey) bool { return key == kA }); got != 1 {
+			t.Fatalf("DropActiveMatching = %d, want 1", got)
+		}
+		if _, err := d.Evaluate(nil); err == nil {
+			t.Fatal("expected Persist error after DropActiveMatching")
+		}
+
+		// Restore persistence; next Evaluate(nil) retries Persist and writes empty episodes.
+		if err := os.Remove(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Evaluate(nil); err != nil {
+			t.Fatalf("recovery Evaluate(nil): %v", err)
+		}
+		reloaded := newTestCCCDetector(t, cccDetectorConfig{PersistPath: p}, &now)
+		if ep, ok := reloaded.Episode(kA); ok {
+			t.Fatalf("kA still present on disk after recovery persist: %+v", ep)
+		}
+	})
+}

@@ -3321,10 +3321,11 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 			t.Fatalf("poll 1 detected_dry_run = %v, want 1", got)
 		}
 
-		// (i) Hot-reload alert-exclude mid-stockout: Polls 2 & 3 keep cls-a
-		// sustained; Evaluate sees cls-a absent for 2 ticks and closes the
-		// episode, but MUST emit suppressed_excluded (2) and ZERO cleared_dry_run.
+		// (i) Hot-reload alert-exclude mid-stockout: the very first excluded
+		// complete poll drops cls-a immediately without accruing a healthy tick
+		// or synthesizing cleared_dry_run, while emitting suppressed_excluded.
 		setRules([]alertExcludeRule{{Kind: "ComputeClass", Name: "cls-a", Reason: "ComputeClassStockout"}})
+		keyA := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-a"}
 		for i := 1; i <= 2; i++ {
 			cur = cur.Add(5 * time.Minute)
 			setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 3)})
@@ -3335,10 +3336,9 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 			if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
 				t.Fatalf("excluded poll %d cleared_dry_run = %v, want 0 (must not synthesize clear on alert-exclude)", i+1, got)
 			}
-		}
-		keyA := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-a"}
-		if _, exists := w.getDetector().Episode(keyA); exists {
-			t.Fatalf("expected cls-a episode to be dropped from detector after 2 excluded polls")
+			if _, exists := w.getDetector().Episode(keyA); exists {
+				t.Fatalf("excluded poll %d: expected cls-a episode dropped immediately from detector", i+1)
+			}
 		}
 		w.dryRunMu.Lock()
 		_, stillCounted := w.dryRunCounted[keyA]
@@ -3598,6 +3598,184 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 			t.Fatalf("re-stuck poll detected_dry_run = %v, want 3", got)
 		}
 	})
+
+	// 16. Table-driven verification of single-poll and multi-poll alert-exclude
+	// sequences, persist failures, holds, and non-complete reads (failed,
+	// truncated, per-cluster held).
+	// Token legend (1 poll per symbol; '!' breaks Persist() for the NEXT poll):
+	//   S = stuck (un-excluded), H = healthy (un-excluded),
+	//   s = stuck (excluded),    h = healthy (excluded),
+	//   # = spec.hold.all,       X = HTTP 500 while excluded,
+	//   T = truncated while excluded, D = per-cluster held while excluded.
+	t.Run("alert-exclude-sequence-table-and-non-complete-reads", func(t *testing.T) {
+		captureLog(t)
+		cases := []struct {
+			seq      string
+			wantDet  float64
+			wantClr  float64
+			checkDsk bool
+		}{
+			{seq: "SHS", wantDet: 1, wantClr: 0},
+			{seq: "SsHS", wantDet: 2, wantClr: 0},
+			{seq: "Ss#HS", wantDet: 2, wantClr: 0},
+			{seq: "SH!Hs", wantDet: 1, wantClr: 1},
+			{seq: "SH!HsS", wantDet: 2, wantClr: 1},
+			{seq: "SsS", wantDet: 2, wantClr: 0},
+			{seq: "SssS", wantDet: 2, wantClr: 0},
+			{seq: "SHh", wantDet: 1, wantClr: 0},
+			{seq: "Shh", wantDet: 1, wantClr: 0},
+			{seq: "Ss!ssS", wantDet: 2, wantClr: 0},
+			{seq: "S!sH", wantDet: 1, wantClr: 0, checkDsk: true},
+			// Non-complete reads while excluded MUST NOT drop the active episode.
+			{seq: "SXHH", wantDet: 1, wantClr: 1},
+			{seq: "STHH", wantDet: 1, wantClr: 1},
+			{seq: "SDHH", wantDet: 1, wantClr: 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.seq, func(t *testing.T) {
+				// Include a second cluster c2 in project p2 that always gets a
+				// complete read so len(completeClusters) > 0 even when c1 is
+				// failed, truncated, or per-cluster held.
+				clusters := []targetCluster{
+					{Name: "c1", ProjectID: "p1", Location: "us-central1"},
+					{Name: "c2", ProjectID: "p2", Location: "us-central1"},
+				}
+				cur := now
+
+				var mu sync.Mutex
+				var respMode string // "ok", "500", "trunc"
+				var currentSeries []monitoringTimeSeries
+				var currentRules []alertExcludeRule
+
+				w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+					if strings.Contains(r.URL.Path, "/projects/p2/") {
+						_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{})
+						return
+					}
+					mu.Lock()
+					mode := respMode
+					s := append([]monitoringTimeSeries(nil), currentSeries...)
+					mu.Unlock()
+					switch mode {
+					case "500":
+						rw.WriteHeader(http.StatusInternalServerError)
+					case "trunc":
+						_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{NextPageToken: "more"})
+					default:
+						_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: s})
+					}
+				}), clusters, "")
+				w.now = func() time.Time { return cur }
+				w.maxPages = 2
+				w.alertExclude = func() []alertExcludeRule {
+					mu.Lock()
+					defer mu.Unlock()
+					return append([]alertExcludeRule(nil), currentRules...)
+				}
+
+				holdNone := w.holdFile
+				holdAll := writeTempJSON(t, dir, "hold-all.json", `{"all":true}`+"\n")
+				holdC1 := writeTempJSON(t, dir, "hold-c1.json", `{"clusters":[{"projectId":"p1","location":"us-central1","clusterName":"c1"}]}`+"\n")
+
+				stateDir := filepath.Join(dir, "state")
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				persistPath := filepath.Join(stateDir, cccEpisodesFilename)
+				w.persistPath = persistPath
+
+				persistBroken := false
+				setBroken := func(broken bool) {
+					if broken == persistBroken {
+						return
+					}
+					if broken {
+						if err := os.RemoveAll(stateDir); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if err := os.Remove(stateDir); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.MkdirAll(stateDir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					persistBroken = broken
+				}
+
+				exclRule := []alertExcludeRule{{Kind: "ComputeClass", Name: "cls-a"}}
+				nextBroken := false
+				for _, ch := range tc.seq {
+					if ch == '!' {
+						nextBroken = true
+						continue
+					}
+					setBroken(nextBroken)
+					nextBroken = false
+					cur = cur.Add(5 * time.Minute)
+					w.holdFile = holdNone
+
+					mu.Lock()
+					respMode = "ok"
+					currentRules = nil
+					currentSeries = nil
+					switch ch {
+					case 'S':
+						currentSeries = []monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2)}
+					case 'H':
+						currentSeries = []monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-a", cur)}
+					case 's':
+						currentRules = exclRule
+						currentSeries = []monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2)}
+					case 'h':
+						currentRules = exclRule
+						currentSeries = []monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-a", cur)}
+					case '#':
+						w.holdFile = holdAll
+					case 'X':
+						currentRules = exclRule
+						respMode = "500"
+					case 'T':
+						currentRules = exclRule
+						respMode = "trunc"
+					case 'D':
+						currentRules = exclRule
+						w.holdFile = holdC1
+					default:
+						mu.Unlock()
+						t.Fatalf("unknown sequence token %q", ch)
+					}
+					mu.Unlock()
+
+					w.poll(context.Background())
+				}
+
+				gotDet := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun))
+				gotClr := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun))
+				if gotDet != tc.wantDet || gotClr != tc.wantClr {
+					t.Fatalf("seq %q: got detected=%v cleared=%v, want detected=%v cleared=%v",
+						tc.seq, gotDet, gotClr, tc.wantDet, tc.wantClr)
+				}
+				w.dryRunMu.Lock()
+				pendingLen := len(w.dryRunPendingClears)
+				w.dryRunMu.Unlock()
+				if pendingLen != 0 {
+					t.Fatalf("seq %q: leaked %d dryRunPendingClears entries", tc.seq, pendingLen)
+				}
+				if tc.checkDsk {
+					reloaded := newCCCDetector(cccDetectorConfig{PersistPath: persistPath, Now: w.clock})
+					keyA := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-a"}
+					if ep, ok := reloaded.Episode(keyA); ok {
+						t.Fatalf("seq %q: expected dropped episode absent on disk, got %+v", tc.seq, ep)
+					}
+				}
+			})
+		}
+	})
 }
 
 // TestCCCWatchDryRunStateMachineInvariants runs deterministic randomized poll
@@ -3608,7 +3786,7 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 func TestCCCWatchDryRunStateMachineInvariants(t *testing.T) {
 	captureLog(t)
 	const (
-		numSeeds    = 60
+		numSeeds    = 100
 		pollsPerRun = 60
 		maxEpisodes = 2
 	)
@@ -3630,6 +3808,7 @@ func TestCCCWatchDryRunStateMachineInvariants(t *testing.T) {
 		{Name: "c3", ProjectID: "p1", Location: "us-central1"},
 	}
 
+	var totalDetected, totalCleared, totalExcl, totalPollErr float64
 	for seed := uint64(1); seed <= numSeeds; seed++ {
 		rng := rand.New(rand.NewPCG(seed, seed*31+7))
 		cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -3795,14 +3974,17 @@ func TestCCCWatchDryRunStateMachineInvariants(t *testing.T) {
 				}
 
 				// Invariant 2: feature-off emits zero alert outcomes; when persist
-				// is broken, detected and cleared never increment, and whenever
-				// Persist() actually fails (dPollErr > 0), suppressed_excluded also
-				// stays 0.
+				// is broken, cleared never increments (a clear always requires a
+				// save or flushes a prior dirty save), and whenever Persist()
+				// actually fails (dPollErr > 0), detected and suppressed_excluded
+				// also stay 0. (An already-persisted episode whose cursor is
+				// unchanged may legitimately count detected with dPollErr == 0
+				// even if the directory is broken again.)
 				if !featureOn && (dDetected != 0 || dCleared != 0 || dExcl != 0) {
 					t.Fatalf("seed=%d step=%d %s featureOn=false emitted alert deltas det=%v clr=%v excl=%v",
 						seed, step, tgt.class, dDetected, dCleared, dExcl)
 				}
-				if wantBroken && (dDetected != 0 || dCleared != 0 || (dPollErr > 0 && dExcl != 0)) {
+				if wantBroken && (dCleared != 0 || (dPollErr > 0 && (dDetected != 0 || dExcl != 0))) {
 					t.Fatalf("seed=%d step=%d %s persistBroken=true dPollErr=%v emitted alert deltas det=%v clr=%v excl=%v",
 						seed, step, tgt.class, dPollErr, dDetected, dCleared, dExcl)
 				}
@@ -3860,5 +4042,17 @@ func TestCCCWatchDryRunStateMachineInvariants(t *testing.T) {
 					seed, step, len(pendingSnap))
 			}
 		}
+		for i := range targets {
+			totalDetected += prevDetected[i]
+			totalCleared += prevCleared[i]
+			totalExcl += prevExcl[i]
+		}
+		totalPollErr += prevPollErr
+	}
+	// Non-vacuity guard: confirm randomized runs actually exercised detections,
+	// clears, exclusions, and persist/hold errors.
+	if totalDetected == 0 || totalCleared == 0 || totalExcl == 0 || totalPollErr == 0 {
+		t.Fatalf("vacuous randomized invariant run: detected=%v cleared=%v excluded=%v pollErr=%v (all must be > 0)",
+			totalDetected, totalCleared, totalExcl, totalPollErr)
 	}
 }
