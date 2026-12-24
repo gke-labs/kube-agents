@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import socketserver
 import sqlite3
 import sys
 import tempfile
@@ -2195,6 +2196,58 @@ class LedgerBroker:
         self.server.server_close()
 
 
+class StallingBroker:
+    """A broker on 127.0.0.1 that answers its first requests with ``pages``
+    (one JSON body each, in order) and then accepts each request and never
+    answers. A held connection is closed at close() or after HOLD_SECONDS, so
+    a read with no bound ends in a closed connection, which the tests tell
+    apart from a timeout by its message, instead of hanging the suite."""
+
+    HOLD_SECONDS = 10
+
+    def __init__(self, pages=()):
+        self.pages = list(pages)
+        self.released = threading.Event()
+        # Set once a request the broker will never answer has been read and
+        # its path recorded, so a test can wait for that instead of for time.
+        self.stalled = threading.Event()
+        self.paths = []
+        broker = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline().decode("latin-1")
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                broker.paths.append(line.split(" ")[1] if line.count(" ") >= 2 else "")
+                if not broker.pages:
+                    broker.stalled.set()
+                    broker.released.wait(broker.HOLD_SECONDS)
+                    return
+                body = json.dumps(broker.pages.pop(0)).encode()
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                    b"Connection: close\r\n\r\n" % len(body) + body
+                )
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# A stalled read's bound in the tests: far below StallingBroker.HOLD_SECONDS,
+# so a read that times out is told apart from one the broker's close ended.
+STALL_TIMEOUT = 0.3
+
+
 def report_credential():
     """A report credential of the recap script's built-in run, as the worker hands it over (unsigned)."""
     def segment(value):
@@ -2400,9 +2453,9 @@ class TestScriptMode(unittest.TestCase):
             return err
 
         cases = (
-            ("a body cut short", lambda req: Cut(http.client.IncompleteRead(b"{", 10))),
-            ("a malformed status line", lambda req: (_ for _ in ()).throw(http.client.BadStatusLine("x"))),
-            ("a refusal whose body is cut short", lambda req: (_ for _ in ()).throw(refused(http.client.IncompleteRead(b"{", 10)))),
+            ("a body cut short", lambda req, **kw: Cut(http.client.IncompleteRead(b"{", 10))),
+            ("a malformed status line", lambda req, **kw: (_ for _ in ()).throw(http.client.BadStatusLine("x"))),
+            ("a refusal whose body is cut short", lambda req, **kw: (_ for _ in ()).throw(refused(http.client.IncompleteRead(b"{", 10)))),
         )
         import credential_proxy_client
         for name, opener in cases:
@@ -2411,6 +2464,90 @@ class TestScriptMode(unittest.TestCase):
                 self.assertEqual([], events)
                 self.assertEqual(1, len(problems))
 
+    def stalling_broker(self, pages=()):
+        broker = StallingBroker(pages)
+        self.addCleanup(broker.close)
+        return broker
+
+    def test_a_broker_that_stops_answering_fails_the_read_on_time(self):
+        broker = self.stalling_broker()
+        with mock.patch.object(eod_report_generator, "EVENTS_READ_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([], events)
+        self.assertEqual(1, len(problems))
+        self.assertIn("/v1/helpers/eod-event-watcher-daily-report/events", problems[0])
+        self.assertIn(f"the broker did not answer within {STALL_TIMEOUT:g}s", problems[0])
+
+    def test_a_stall_on_a_later_page_fails_the_whole_window(self):
+        import credential_proxy_client
+
+        # Page 1 has to answer, so it keeps the module's bound; only page 2,
+        # the read meant to stall, gets STALL_TIMEOUT.
+        real, calls = credential_proxy_client.open_broker_request, []
+
+        def stall_bound_on_the_second_read(request, **kwargs):
+            calls.append(kwargs.get("read_timeout"))
+            if len(calls) > 1:
+                kwargs["read_timeout"] = STALL_TIMEOUT
+            return real(request, **kwargs)
+
+        first = {"events": [{"id": 1, "created_at": "2026-12-23 10:00:00"}], "truncated": True, "next_since_id": 1}
+        broker = self.stalling_broker([first])
+        with mock.patch.object(credential_proxy_client, "open_broker_request", stall_bound_on_the_second_read):
+            events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([eod_report_generator.EVENTS_READ_TIMEOUT_SECONDS] * 2, calls)
+        # The client's bound runs whether or not the handler has reached page
+        # 2 yet; wait for the broker to have read it before counting paths.
+        self.assertTrue(broker.stalled.wait(30), "the broker never read page 2's request")
+        self.assertEqual(2, len(broker.paths))
+        self.assertEqual([], events)
+        self.assertIn("did not answer", problems[0])
+
+    def test_a_stall_while_sending_is_a_timeout_too(self):
+        # urllib wraps only the send, as a URLError whose reason is the
+        # TimeoutError; a stall while the answer is read raises it bare (the
+        # real-socket tests above).
+        import urllib.error
+
+        import credential_proxy_client
+
+        def stalled_send(request, **kwargs):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+        with mock.patch.object(credential_proxy_client, "open_broker_request", stalled_send):
+            events, problems = self.through_broker(self.broker(), window_hours=24)
+        self.assertEqual([], events)
+        self.assertIn("did not answer within", problems[0])
+
+    def test_each_page_read_carries_the_recap_read_bound(self):
+        import credential_proxy_client
+
+        real, bounds = credential_proxy_client.open_broker_request, []
+
+        def recording(request, **kwargs):
+            bounds.append(kwargs.get("read_timeout"))
+            return real(request, **kwargs)
+
+        broker = self.broker()
+        with mock.patch.object(eod_report_generator, "EVENTS_PAGE_LIMIT", 4), \
+                mock.patch.object(credential_proxy_client, "open_broker_request", recording):
+            events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([], problems)
+        self.assertTrue(events)
+        self.assertGreater(len(bounds), 1)
+        self.assertEqual({eod_report_generator.EVENTS_READ_TIMEOUT_SECONDS}, set(bounds))
+
+    def test_a_stalled_broker_gives_the_read_failure_card(self):
+        broker = self.stalling_broker()
+        env = {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true"}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(eod_report_generator, "EVENTS_READ_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+        self.assertIn("could not read the event ledger", out.getvalue())
+        self.assertIn("did not answer", out.getvalue())
+        self.assertNotIn("🟢", out.getvalue())
+
     def test_no_broker_is_the_read_failure_card(self):
         # A refused connection, raised by the opener rather than by connecting
         # to a port this test freed: another listener could take a freed port
@@ -2418,7 +2555,7 @@ class TestScriptMode(unittest.TestCase):
         broker = self.broker()
         url = broker.url
 
-        def refused(request):
+        def refused(request, *, read_timeout=None):
             raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
 
         import credential_proxy_client

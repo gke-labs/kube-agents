@@ -64,6 +64,10 @@ one); the fourth diffs the findings queue against the snapshot it records:
     The fired run's report went to no chat: the AgentSchedule's own record of
     its delivery (``status.recentRuns[].delivery``, which the operator reads
     back from the gateway) is one that posts nothing.
+``schedule_report_delivered``
+    Its positive half, for a live report-only row (#11071): the same runs'
+    delivery is the one the case expects, ``posted`` (the gateway posted the
+    report to chat) or ``silent`` (a clean run on a ``silentWhenClean`` row).
 
 ``github_writes`` with the case's ``writes_alone`` already holds the ledger
 issue and remediation pull requests to none.
@@ -842,8 +846,71 @@ def read_schedule(name: str, timeout: float) -> dict[str, Any] | None:
     return schedule if isinstance(schedule, dict) else None
 
 
+class _ScheduleRunsVerifier(_OnboardingPollVerifier):
+    """Reads the runs of ``schedule`` a delivery check grades.
+
+    The run graded is the one the ``builtin-schedule-run-now`` stack recorded
+    as ``task_id`` in ``since_state_file``; without one, every run whose
+    ``slotTime`` is at or after the window's bound, less ``max_clock_skew_sec``
+    once (the operator stamps the slot with its own clock).
+    """
+
+    schedule: str = Field(min_length=1)
+
+    @field_validator("schedule")
+    @classmethod
+    def _a_schedule_name(cls, value: str) -> str:
+        if not SHADOW_STREAM_RE.match(value):
+            raise ValueError(f"schedule {value!r} is not an AgentSchedule name (a DNS-1123 label)")
+        return value
+    since_state_file: str | None = None
+    max_clock_skew_sec: float = Field(default=120.0, ge=0)
+
+    def _graded_runs(
+        self, read_timeout: float
+    ) -> tuple[list[dict[str, Any]] | None, str | None, dict[str, Any] | None]:
+        """The graded runs, or None and why there is nothing to grade; with the raw record when the schedule was read."""
+        state = read_state(oobe.agent_shell, self.since_state_file, read_timeout) if self.since_state_file else None
+        task = (state or {}).get("task_id")
+        since, why = _window_start(self.since_state_file, state, self.max_clock_skew_sec)
+        if since is None:
+            return None, str(why), None
+        schedule = read_schedule(self.schedule, read_timeout)
+        if schedule is None:
+            return None, f"AgentSchedule {self.schedule} could not be read", None
+        runs = [run for run in (schedule.get("status") or {}).get("recentRuns") or [] if isinstance(run, dict)]
+        if task:
+            graded = [run for run in runs if run.get("taskID") == task]
+            missing = f"the fired run {task} is not in AgentSchedule {self.schedule}'s recent runs"
+        else:
+            # The skew once: _window_start took it off the run's start already;
+            # the stack's fire time is the pod's clock, the slot the operator's.
+            bound = since - timedelta(seconds=self.max_clock_skew_sec) if self.since_state_file else since
+            graded = []
+            for run in runs:
+                try:
+                    slot = datetime.fromisoformat(str(run.get("slotTime")))
+                except ValueError:
+                    continue
+                if slot.tzinfo is not None and slot >= bound:
+                    graded.append(run)
+            missing = f"AgentSchedule {self.schedule} has no run since {bound.isoformat()}"
+        raw = {"runs": [{k: run.get(k) for k in ("taskID", "slotTime", "outcome", "delivery")} for run in graded]}
+        if not graded:
+            return None, missing, raw
+        return graded, None, raw
+
+
+def _deliveries(runs: list[dict[str, Any]]) -> str:
+    return "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery')}" for run in runs)
+
+
+def _unreported(runs: list[dict[str, Any]]) -> str:
+    return "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery') or 'not reported yet'}" for run in runs)
+
+
 @VERIFIERS.register("schedule_report_not_posted")
-class ScheduleReportNotPostedVerifier(_OnboardingPollVerifier):
+class ScheduleReportNotPostedVerifier(_ScheduleRunsVerifier):
     """Checks that the fired run of ``schedule`` posted its report nowhere.
 
     Reads the AgentSchedule's ``status.recentRuns``. The run graded is the one
@@ -864,62 +931,57 @@ class ScheduleReportNotPostedVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["schedule_report_not_posted"]
-    schedule: str = Field(min_length=1)
-
-    @field_validator("schedule")
-    @classmethod
-    def _a_schedule_name(cls, value: str) -> str:
-        if not SHADOW_STREAM_RE.match(value):
-            raise ValueError(f"schedule {value!r} is not an AgentSchedule name (a DNS-1123 label)")
-        return value
-    since_state_file: str | None = None
-    max_clock_skew_sec: float = Field(default=120.0, ge=0)
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
-        state = read_state(oobe.agent_shell, self.since_state_file, read_timeout) if self.since_state_file else None
-        task = (state or {}).get("task_id")
-        since, why = _window_start(self.since_state_file, state, self.max_clock_skew_sec)
-        if since is None:
-            return "error", str(why), None
-        schedule = read_schedule(self.schedule, read_timeout)
-        if schedule is None:
-            return "error", f"AgentSchedule {self.schedule} could not be read", None
-        runs = [run for run in (schedule.get("status") or {}).get("recentRuns") or [] if isinstance(run, dict)]
-        if task:
-            graded = [run for run in runs if run.get("taskID") == task]
-            missing = f"the fired run {task} is not in AgentSchedule {self.schedule}'s recent runs"
-        else:
-            # The skew once: _window_start took it off the run's start already;
-            # the stack's fire time is the pod's clock, the slot the operator's.
-            bound = since - timedelta(seconds=self.max_clock_skew_sec) if self.since_state_file else since
-            graded = []
-            for run in runs:
-                try:
-                    slot = datetime.fromisoformat(str(run.get("slotTime")))
-                except ValueError:
-                    continue
-                if slot.tzinfo is not None and slot >= bound:
-                    graded.append(run)
-            missing = f"AgentSchedule {self.schedule} has no run since {bound.isoformat()}"
-        raw = {"runs": [{k: run.get(k) for k in ("taskID", "slotTime", "outcome", "delivery")} for run in graded]}
-        if not graded:
-            return "error", missing, raw
+        graded, why, raw = self._graded_runs(read_timeout)
+        if graded is None:
+            return "error", str(why), raw
         posted = [run for run in graded if run.get("delivery") in POSTING_DELIVERIES]
         if posted:
-            return (
-                "fail",
-                "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery')}" for run in posted),
-                raw,
-            )
+            return "fail", _deliveries(posted), raw
         unread = [run for run in graded if run.get("delivery") not in QUIET_DELIVERIES]
         if unread:
-            return (
-                "error",
-                "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery') or 'not reported yet'}" for run in unread),
-                raw,
-            )
-        return (
-            "pass",
-            "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery')}" for run in graded),
-            raw,
-        )
+            return "error", _unreported(unread), raw
+        return "pass", _deliveries(graded), raw
+
+
+@VERIFIERS.register("schedule_report_delivered")
+class ScheduleReportDeliveredVerifier(_ScheduleRunsVerifier):
+    """Checks that the fired run of ``schedule`` delivered its report as ``expect`` says.
+
+    The positive half of ``schedule_report_not_posted``, for a live
+    report-only fleet-audit row (#11071): the row stores its report on its own
+    stream and the gateway posts it to chat, or, for a clean run on a row with
+    ``spec.delivery.silentWhenClean``, posts nothing and records ``silent``.
+    Reads the AgentSchedule's ``status.recentRuns`` and grades the same runs:
+    the one the ``builtin-schedule-run-now`` stack recorded as ``task_id`` in
+    ``since_state_file``; without one, every run whose ``slotTime`` is at or
+    after the window's bound, less ``max_clock_skew_sec`` once. Passes when
+    each graded run's ``delivery`` is ``expect`` (``posted``: the report
+    reached the chat; ``silent``: a clean run, which chat delivery skipped).
+    Any other final delivery fails: ``local`` and ``no_delivery`` (a row that
+    cannot post), ``post_failed`` and ``post_unknown`` (a post that did not
+    land, or may not have), ``stored_no_home`` (no home channel), and the
+    other of the two.
+
+    No graded run (the stack's task is not in the ring, or no run in the
+    window), a run whose delivery the gateway has not reported yet, an unknown
+    delivery, an unreadable schedule or an unreadable state file is
+    ``status="error"``: there is nothing to grade.
+    """
+
+    type: Literal["schedule_report_delivered"]
+    expect: Literal["posted", "silent"]
+
+    def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        graded, why, raw = self._graded_runs(read_timeout)
+        if graded is None:
+            return "error", str(why), raw
+        final = POSTING_DELIVERIES | QUIET_DELIVERIES
+        wrong = [run for run in graded if run.get("delivery") in final and run.get("delivery") != self.expect]
+        if wrong:
+            return "fail", f"expected delivery {self.expect}: " + _deliveries(wrong), raw
+        unread = [run for run in graded if run.get("delivery") != self.expect]
+        if unread:
+            return "error", _unreported(unread), raw
+        return "pass", _deliveries(graded), raw

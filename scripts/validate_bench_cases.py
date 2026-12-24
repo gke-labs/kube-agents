@@ -380,6 +380,11 @@ KNOWN_UNREGISTERED = {
     "obtainability-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The report-only live finish's cases (#11071). They fire a live built-in
+    # fleet-audit row, which none ships yet: each audit's flip pull request
+    # adds its row, points `schedule` at it and gets both green first.
+    "fleet-audit-live-row-report-only-finish-posts-the-report": "no live fleet-audit row ships until a flip",
+    "fleet-audit-live-row-report-only-finish-is-quiet-when-clean": "no live fleet-audit row ships until a flip",
     # The stall watch canary's case (#11016). It needs the helpers and
     # helpers-cluster profiles, the schedule reconciler and the canary row
     # (#5622 S6), which no lane installs yet; its red and green come from a
@@ -1085,6 +1090,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, schedule-status-reading: the fired run's delivery. The
+    # `expect` the verifier's model requires (`posted` or `silent`) is the
+    # assertion.
+    "schedule_report_delivered": ("expect",),
     # This repository, agent-pod-reading: the stall watch's helper-run checks
     # (#11016). No field: "the canary's run would raise once for the namespace,
     # kept its ledger on its own stream and raised nothing", and "the live run

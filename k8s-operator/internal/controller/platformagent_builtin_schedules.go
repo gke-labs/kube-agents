@@ -53,6 +53,14 @@ const builtinCanarySuffix = "-canary"
 // profile declares it on its card, so the gateway's declared-parameter check carries it.
 const builtinDryRunParameter = "dry_run"
 
+// builtinReportOnlyParameter is the task parameter a live fleet-audit row carries, set to
+// "true" (#11071): the fleet-audit skill then finishes live on the schedule's own stream but
+// writes only the report (no forge ledger, labels or pull requests), and a scheduled run that
+// found nothing new is silent. The operator sets it from the row, never the prompt: a canary
+// never carries it (dry_run wins, and the operator removes it), and a live fleet-audit row
+// always does. The chart's fleet-audit profile declares it, and its admission policy admits it.
+const builtinReportOnlyParameter = "report_only"
+
 // builtinSchedule is one row of the built-in table.
 type builtinSchedule struct {
 	// Name is the schedule's exact, reserved name. A canary's ends in builtinCanarySuffix.
@@ -137,15 +145,34 @@ const complianceAuditCanaryClones = false
 // fleetAuditScripts is where the worker image carries the fleet-audit scripts (a2a/Dockerfile.worker).
 const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
 
+// fleetAuditFinish is how a row's parent ends `finish`: the flag that says which run it is.
+type fleetAuditFinish string
+
+const (
+	// fleetAuditFinishShadow is a canary's: the report goes to its own shadow stream and
+	// nothing else is written (dry_run=true; the skill refuses any other finish).
+	fleetAuditFinishShadow fleetAuditFinish = "--store-only"
+	// fleetAuditFinishReportOnly is a live fleet-audit row's (#11071): the scheduled finish on
+	// the row's own stream, which the skill keeps report-only under report_only=true, and
+	// which is silent when the run found nothing new.
+	fleetAuditFinishReportOnly fleetAuditFinish = "--scheduled"
+)
+
+// fleetAuditLiveRow is a row whose runs finish live on the fleet-audit profile: not a canary,
+// storing its report, on that profile. desiredBuiltinSpec gives it report_only=true.
+func fleetAuditLiveRow(row builtinSchedule) bool {
+	return !row.Canary && row.StoredReport && row.Spec.ProfileRef.Name == fleetAuditProfileName
+}
+
 // fleetAuditFinishSteps is the parent's route from a document source to `finish` (#9572): one
 // `assemble`, a `fill` per finding it lists, and `finish --assembled`, all on one findings path.
 // source is assemble's flag for what it builds from; finishFlag is finish's collector
-// manifest flag, or its waiver.
-func fleetAuditFinishSteps(audit, source, finishFlag string) string {
+// manifest flag, or its waiver; finish is the row's kind of finish.
+func fleetAuditFinishSteps(audit, source, finishFlag string, finish fleetAuditFinish) string {
 	return "Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-" + audit + ".json`: " +
 		"run `assemble --audit " + audit + " --out <that path> " + source + "` once, adding `--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere; " +
 		"run `fill --audit " + audit + " --findings-file <that path> --finding <id> --action ... --rationale ... --risk ...` once for each finding it lists; " +
-		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " --store-only`. " +
+		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " " + string(finish) + "`. " +
 		"Never write the document by hand or copy a child's text into it."
 }
 
@@ -202,7 +229,7 @@ func collectorChildRecordSteps(audit string, workspace bool) string {
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
 		before +
-		fleetAuditFinishSteps(audit, source, collectorRecordWaiver) +
+		fleetAuditFinishSteps(audit, source, collectorRecordWaiver, fleetAuditFinishShadow) +
 		" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
 }
 
@@ -227,7 +254,7 @@ var fleetDriftCanaryPrompt = "Run the fleet-consistency-drift fleet audit (audit
 	"A cluster whose report has no `Saved verbatim to` line, or no report, is not compared: name an empty file for it. " +
 	"Run that vote once. If it refuses a record, that cluster is not compared: never edit a record file or run the vote again. " +
 	"Save the vote's output as the collector manifest, `/tmp/manifest-fleet-consistency-drift.json`. " +
-	fleetAuditFinishSteps("fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>") +
+	fleetAuditFinishSteps("fleet-consistency-drift", "--manifest-file <that manifest>", "--manifest-file <that manifest>", fleetAuditFinishShadow) +
 	" `assemble` lists each candidate the vote named as a finding and each gate-failed row as a cluster not compared."
 
 // The obtainability-audit canary (#5620): the obtainability audit in shadow on the fleet-audit
@@ -317,7 +344,7 @@ var upgradeRetroCanaryPrompt = "Run the upgrade-retrospective fleet audit (audit
 	"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
 	"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
 	"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
-	fleetAuditFinishSteps("upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>") +
+	fleetAuditFinishSteps("upgrade-retrospective", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow) +
 	" `assemble` lists each cluster the manifest holds, or names under reads that failed, as a cluster not reviewed. " +
 	"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 
@@ -369,7 +396,7 @@ func patchReadinessChildSteps() string {
 		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
 		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
-		fleetAuditFinishSteps(securityPatchAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+		fleetAuditFinishSteps(securityPatchAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow)
 }
 
 var securityPatchCanaryPrompt = "Run the security-patch-orchestrator fleet audit (audit id security-patch-orchestrator) on every cluster the delegate tool lists as in scope.\n\n" +
@@ -427,7 +454,7 @@ func stockoutChildSteps() string {
 		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file, `/dev/null`, for it. " +
 		"Run that merge once. A record it can't read leaves that cluster not inspected: never edit a saved file or run the merge again. " +
-		fleetAuditFinishSteps(stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+		fleetAuditFinishSteps(stockoutAudit, "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>", fleetAuditFinishShadow)
 }
 
 var stockoutCanaryPrompt = "Run the stockout-prevention fleet audit (audit id stockout-prevention) on every cluster the delegate tool lists as in scope.\n\n" +
@@ -688,6 +715,16 @@ func desiredBuiltinSpec(agent *agentv1alpha1.PlatformAgent, row builtinSchedule,
 			spec.Parameters = map[string]string{}
 		}
 		spec.Parameters[builtinDryRunParameter] = "true"
+		// A shadow run is never a live finish, whatever its row says.
+		delete(spec.Parameters, builtinReportOnlyParameter)
+	} else if fleetAuditLiveRow(row) {
+		// A live fleet-audit row finishes report-only, and a run that found nothing new posts
+		// nothing, as the Hermes job's scheduled finish answers [SILENT] (#11071).
+		if spec.Parameters == nil {
+			spec.Parameters = map[string]string{}
+		}
+		spec.Parameters[builtinReportOnlyParameter] = "true"
+		spec.Delivery.SilentWhenClean = true
 	}
 	o, overridden := overrideFor(agent, row.Name)
 	switch {

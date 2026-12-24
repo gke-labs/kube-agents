@@ -63,4 +63,4 @@ A record over 60 KiB drops its project reads first; that project's checks are th
 ## What a run needs that isn't here
 
 - The profile's opt-in to delegation, which delegation from a profile task requires.
-- A live finish.
+- A live finish other than a built-in schedule's report-only one (`report_only=true` on a run a built-in schedule started, #11071).
