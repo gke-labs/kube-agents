@@ -1881,8 +1881,8 @@ second release's operator, which then uses no entry of
 `kube-agents-helpers-script-paths`, so its broker does not serve the
 sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
 routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
-profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
-nor `eod-event-watcher-daily-report-canary`.
+profile's `admissionPolicy` false, so it renders none of `sa-role-watch-canary`,
+`upgrade-readiness-watch-canary` and `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 
@@ -2202,7 +2202,17 @@ detect the listener, so it leaves the row out of its table and says nothing. It 
 Hermes job titles it with (`spec.harness.clusterName`, left out on kind) as
 `cluster_name`; a script run takes the script's default namespace exclusions
 (`kube-system`, `kube-public`, `kube-node-lease`), since
-`EOD_EXCLUDE_NAMESPACES` doesn't reach it. The profile's persona is the `persona-helpers`
+`EOD_EXCLUDE_NAMESPACES` doesn't reach it.
+`upgrade-readiness-watch`, which reads the fleet's projects and their clusters'
+versions through the broker's upgrade-readiness routes, is at the path the
+worker image puts that script (the same policy pins it), run by the
+`upgrade-readiness-watch-canary` built-in at 10:40 UTC daily, half an hour after
+the Hermes job, a shadow run that keeps its ledger and report in the report
+store and posts nothing. It doesn't grade readiness yet: each pending version's
+line says so. The operator renders it on the same terms as
+`sa-role-watch-canary`, the management project included, since the broker builds
+its project list from it.
+The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,

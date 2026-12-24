@@ -54,10 +54,11 @@ const (
 const testSARoleWatchPath = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
 
 // testHelpersPins is the helpers entry of the pin document the chart writes, with the
-// chart's default repositories and the sa-role-watch path.
+// chart's default repositories and the paths of the pinned scripts the chart's profile lists
+// (sa-role-watch and upgrade-readiness-watch).
 func testHelpersPins(admissionPolicy bool) string {
-	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q}}`,
-		admissionPolicy, saRoleWatchTestWorkerRepo, saRoleWatchTestPersonaRepo, testSARoleWatchPath)
+	return fmt.Sprintf(`{"admissionPolicy":%t,"profileShips":true,"images":{"harness":%q,"persona":%q},"scriptsOnly":true,"tools":"none","scriptPaths":{"sa-role-watch":%q,"upgrade-readiness-watch":%q}}`,
+		admissionPolicy, saRoleWatchTestWorkerRepo, saRoleWatchTestPersonaRepo, testSARoleWatchPath, testUpgradeReadinessWatchPath)
 }
 
 // withHelpersImageRepositories sets the chart's pin document with the helpers entry.
@@ -84,6 +85,7 @@ func passingHelpersProfile(namespace string) *agentv1alpha1.AgentProfile {
 			Scripts: []agentv1alpha1.AgentProfileScript{
 				{Name: feedbackPromptScript, Path: "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py"},
 				{Name: saRoleWatchScript, Path: testSARoleWatchPath},
+				{Name: upgradeReadinessWatchScript, Path: testUpgradeReadinessWatchPath},
 			},
 		},
 	}

@@ -198,7 +198,9 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
         files = rules = None
         for line in text.splitlines():
             words = line.split()
-            if words[:1] == ["COPY"] and words[-1] == READINESS_DEST:
+            # The readiness files' own copy; the upgrade-readiness watch's report
+            # script is copied to the same directory on its own line.
+            if words[:1] == ["COPY"] and words[-1] == READINESS_DEST and any(w.endswith("/upgrade_readiness.py") for w in words):
                 files = [w for w in words[1:-1] if not w.startswith("--")]
             if words[:1] == ["COPY"] and words[-1] == READINESS_DEST + "readiness_rules/":
                 rules = [w for w in words[1:-1] if not w.startswith("--")]

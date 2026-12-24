@@ -840,19 +840,22 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	deadline := func(string) int64 { return 3600 }
 	rows := builtinSchedules(builtinTestAgent())
 	// The fleet-audit canaries, the helpers profile's canaries: feedback-prompt,
-	// memory-dream and sa-role-watch (TestFeedbackPromptCanaryRow, TestMemoryDreamCanaryRow
-	// and TestSARoleWatchCanaryRow hold their shapes), and the run-now-only onboarding
-	// canary (TestTheShippedOnboardingRowIsARunNowOnlyCanary holds its).
-	others := []string{feedbackPromptCanaryName, memoryDreamCanaryName, saRoleWatchCanaryName, onboardingCanaryName}
+	// memory-dream, sa-role-watch and upgrade-readiness-watch (TestFeedbackPromptCanaryRow,
+	// TestMemoryDreamCanaryRow, TestSARoleWatchCanaryRow and TestUpgradeReadinessWatchCanaryRow
+	// hold their shapes), and the run-now-only onboarding canary
+	// (TestTheShippedOnboardingRowIsARunNowOnlyCanary holds its).
+	others := []string{feedbackPromptCanaryName, memoryDreamCanaryName, saRoleWatchCanaryName, upgradeReadinessWatchCanaryName, onboardingCanaryName}
 	if len(rows) != len(want)+len(others) || !slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == feedbackPromptCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == memoryDreamCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == saRoleWatchCanaryName }) ||
+		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == upgradeReadinessWatchCanaryName }) ||
 		!slices.ContainsFunc(rows, func(r builtinSchedule) bool { return r.Name == onboardingCanaryName }) {
 		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), others)
 	}
 	for _, row := range rows {
-		// Only sa-role-watch runs a script the broker grants reads to.
-		if row.PinGate != (row.Name == saRoleWatchCanaryName) {
+		// Only sa-role-watch and upgrade-readiness-watch run a script the broker grants
+		// reads to, of the rows this table always holds.
+		if row.PinGate != (row.Name == saRoleWatchCanaryName || row.Name == upgradeReadinessWatchCanaryName) {
 			t.Errorf("%s pinned %v", row.Name, row.PinGate)
 		}
 		if slices.Contains(others, row.Name) {
