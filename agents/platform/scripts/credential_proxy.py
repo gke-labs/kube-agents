@@ -2088,10 +2088,10 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store, the schedule tool's route, the findings read routes and
-# the two groups of helper read routes (the sa-role-watch reads and the
-# upgrade-readiness watch's reads) write them, and so does the refusal line of
-# a task credential's route list.
+# audit-report store, the schedule tool's route, the findings read routes, the
+# sa-role-watch reads, the upgrade-readiness watch's reads and the listing-none
+# watch's read write them, and so does the refusal line of a task credential's
+# route list.
 # A caller with no task gets none: one with no credential, and one whose
 # credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
@@ -5493,9 +5493,10 @@ SA_ROLE_WATCH_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z0-9][a
 _SA_ROLE_WATCH_PROJECT_QUERY_RE = re.compile(
     re.escape(credential_proxy_client.SA_ROLE_WATCH_PROJECT_QUERY) + "=(" + SA_ROLE_WATCH_PROJECT_RE.pattern + ")"
 )
-# The audit vocabulary of a helper read, for the sa-role-watch reads here and
-# for the upgrade-readiness watch's reads below: the tool is one fixed word for
-# each group, and the subcommand is the word of the read route, else
+# The audit vocabulary of a helper read, for the sa-role-watch reads here and,
+# below, for the upgrade-readiness watch's reads and the listing-none watch's
+# read: the tool is one fixed word for each of these watches, and the
+# subcommand is the word of the read route, else
 # LABEL_OTHER (`helper_read_audit_subcommand`). The handler writes one record
 # at each of its exits (`_log_helper_read`): the status is the word of the
 # answer's HTTP status (`audit_report_audit_status`), AUDIT_STATUS_BUSY for a
@@ -5507,22 +5508,22 @@ SA_ROLE_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
     SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: "service-accounts",
     SA_ROLE_WATCH_IAM_POLICY_ROUTE: "iam-policy",
 })
-# The line of a helper read's audit record: the tool word, the method, the
-# caller, the status word of the record and the path. The path is caller text,
+# The line of the audit record that `_log_helper_read` writes: the tool word,
+# the method, the caller, the status word of the record and the path. The path is caller text,
 # so it is the last word: it can't stand in front of a word the broker sets.
 HELPER_READ_LOG = "%s read %s principal=%s status=%s path=%s"
 # Longer than the default 64, so the line names the project of a read: the
 # longest target a route admits has 180 characters (the versions route and a
 # domain-scoped project id). The same 256 the Cloud API relay gives a path.
 HELPER_READ_PATH_LOG_LENGTH = 256
-# The statuses whose record is an info line. Each other record is a warning
-# line, so a broker that logs at the warning level keeps the record of a
-# refusal, of a failed read and of a read that got no slot.
+# The statuses whose record of `_log_helper_read` is an info line. Each other
+# record of it is a warning line, so a broker that logs at the warning level
+# keeps the record of a refusal, of a failed read and of a read that got no slot.
 HELPER_READ_INFO_STATUSES = frozenset({AUDIT_STATUS_COMPLETED, AUDIT_STATUS_ABANDONED})
 
 
 def helper_read_audit_subcommand(path: str, words: Mapping[str, str]) -> str:
-    """The subcommand label of a helper read's audit record: the word of its route in ``words``, else LABEL_OTHER.
+    """The subcommand label of the audit record that `_log_helper_read` writes: the word of its route in ``words``, else LABEL_OTHER.
 
     The path part in front of the query is matched whole. The label is a word
     of ``words``, never a text of the path or of the query.
@@ -5976,6 +5977,12 @@ LISTING_NONE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
 LISTING_NONE_WATCH_ROUTES_ON = "1"
 LISTING_NONE_WATCH_PREFIX = credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX
 LISTING_NONE_WATCH_LISTING_ROUTE = credential_proxy_client.LISTING_NONE_WATCH_LISTING_ROUTE
+# The audit vocabulary of the listing-none watch's read, in the form of
+# SA_ROLE_WATCH_AUDIT_TOOL and SA_ROLE_WATCH_AUDIT_SUBCOMMANDS.
+LISTING_NONE_WATCH_AUDIT_TOOL = "listing-none-watch"
+LISTING_NONE_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
+    LISTING_NONE_WATCH_LISTING_ROUTE: "listing",
+})
 # What the view keeps: the repositories the broker cannot list, and only
 # those (a listed repository is dropped whole); of each, its key, its state
 # (none, or unknown past the bound or before a first read), its forge path,
@@ -24685,8 +24692,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         (vcs_broker.VcsBroker.proposal_listing, no forge call) and answers it
         cut by listing_none_watch_view. The listing's own refusal (off, or not
         kept) is answered with its status, message and code, and its detail,
-        so the script tells "off" from "not kept" as the sweep does.
+        so the script tells "off" from "not kept" as the sweep does. Each exit
+        writes the route's audit record (`_log_helper_read`).
         """
+        audit = functools.partial(self._log_helper_read, LISTING_NONE_WATCH_AUDIT_TOOL, LISTING_NONE_WATCH_AUDIT_SUBCOMMANDS)
         principal = self.principal
         task = principal.task if principal is not None else None
         if task is None or not getattr(task, "report_only", False) or not report_listing_none_watch_permits(task, self.command, self.path):
@@ -24696,6 +24705,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _sanitize_for_logging(self.path),
                 _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
             )
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_LISTING_NONE_WATCH_ROUTE)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
@@ -24708,6 +24718,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         broker = getattr(self, "vcs", None)
         if broker is None:
+            audit(audit_report_audit_status(HTTPStatus.SERVICE_UNAVAILABLE))
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": LISTING_NONE_WATCH_NO_LISTING})
             return
         try:
@@ -24719,9 +24730,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except CallerHungUp:
             # The caller hung up while queued for a slot: no one reads an
             # answer, and a 502 here would count a broker failure that didn't happen.
+            audit(AUDIT_STATUS_ABANDONED)
             return
         except CommandSlotUnavailable as exc:
             LOGGER.warning("a listing-none watch read %s: %s", _busy_phrase(exc), exc)
+            audit(AUDIT_STATUS_BUSY)
             self._busy(exc)
             return
         except providers.WorkspaceError as refused:
@@ -24730,12 +24743,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             for key in ("code", "detail"):
                 if isinstance(fields.get(key), str):
                     body[key] = fields[key]
+            # The listing was not read, whatever status its refusal carries.
+            audit(AUDIT_STATUS_FAILED)
             self._json(getattr(refused, "status", HTTPStatus.SERVICE_UNAVAILABLE), body)
             return
         except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
             LOGGER.warning("a listing-none watch read failed type=%s", type(exc).__name__)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
             self._json(HTTPStatus.BAD_GATEWAY, {"error": LISTING_NONE_WATCH_READ_FAILED})
             return
+        audit(audit_report_audit_status(HTTPStatus.OK))
         self._json(HTTPStatus.OK, listing_none_watch_view(answer))
 
     def _log_eod_report_read(self, status: int, outcome: str, rule: str | None = None) -> None:
