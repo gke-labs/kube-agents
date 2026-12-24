@@ -187,6 +187,33 @@ class TestReportOnlyRun(base.BaseTestCase):
         self.assertEqual(len(warnings), 1, self.err)
         self.assertIn("repository list unreadable", warnings[0])
 
+    def test_a_stored_finish_never_asks_for_the_store_key_at_the_mark(self):
+        # The envelope names the key, so a repository list unreadable by then
+        # costs nothing and logs nothing.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        audit_report._RUN_START_LOGGED.clear()
+        self.addCleanup(audit_report._RUN_START_LOGGED.clear)
+        self.finish(base.make_doc(findings=[]))
+        before = set(self.run_starts())
+        real_key, real_write = audit_report.shadow_store_repo, audit_report.write_report
+        written = []
+
+        def write(*args, **kwargs):
+            written.append(True)
+            return real_write(*args, **kwargs)
+
+        def key(audit_id):
+            if written:
+                raise RuntimeError("repository list unreadable")
+            return real_key(audit_id)
+
+        self.patch_attr("write_report", write)
+        self.patch_attr("shadow_store_repo", key)
+        self.finish(base.make_doc(findings=[]))
+        (run_id,) = set(self.run_starts()) - before
+        self.assertIsInstance(self.run_starts()[run_id].get("done_at"), str)
+        self.assertNotIn("was not marked done", self.err)
+
     def test_start_probes_and_clones_nothing(self):
         record = mock.MagicMock(name="record_run_start")
         self.patch_attr("record_run_start", record)
