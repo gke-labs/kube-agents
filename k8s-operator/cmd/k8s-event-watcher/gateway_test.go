@@ -84,23 +84,35 @@ func waitForLogUntil(logs *lockedBuffer, line string, done <-chan struct{}) bool
 }
 
 // sigtermWhenLogged stops a running realMain, which exits on SIGTERM, once
-// line is logged or realMainStopAfter passes. The test registers for SIGTERM
-// too, and keeps that registration until the signal has been sent, so the
-// signal cannot kill the test binary after realMain has returned.
-func sigtermWhenLogged(t *testing.T, logs *lockedBuffer, line string) {
+// line is logged or realMainStopAfter passes. Calling the returned stop
+// function unblocks the helper early without sending SIGTERM when realMain
+// returns before line appears. The test registers for SIGTERM too, and keeps
+// that registration until the helper exits, so the signal cannot kill the test
+// binary after realMain has returned.
+func sigtermWhenLogged(t *testing.T, logs *lockedBuffer, line string) func() {
 	t.Helper()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM)
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { close(done) }) }
 	sent := make(chan struct{})
 	go func() {
 		defer close(sent)
-		waitForLog(logs, line)
-		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		waitForLogUntil(logs, line, done)
+		select {
+		case <-done:
+			return
+		default:
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		}
 	}()
 	t.Cleanup(func() {
+		stop()
 		<-sent
 		signal.Stop(sigs)
 	})
+	return stop
 }
 
 // The Hermes API answers 401 to a caller without its key. That still proves
@@ -129,7 +141,7 @@ func TestWaitForGateway_WaitsUntilTheGatewayBinds(t *testing.T) {
 
 	srv := &http.Server{
 		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}),
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: realMainStopAfter,
 	}
 	bindErr := make(chan error, 1)
 	stopStart := make(chan struct{})
@@ -291,7 +303,7 @@ func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 		}
 		metricsAddr := fields[0]
 		client := &http.Client{
-			Timeout:   5 * time.Second,
+			Timeout:   realMainStopAfter,
 			Transport: &http.Transport{Proxy: nil},
 		}
 		resp, err := client.Get("http://" + metricsAddr + "/metrics")
@@ -391,7 +403,8 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 func TestRealMain_DryRunDoesNotWaitForTheGateway(t *testing.T) {
 	logs := captureLog(t)
 	url := refusingURL(t)
-	sigtermWhenLogged(t, logs, "starting: preflight")
+	stop := sigtermWhenLogged(t, logs, "starting: preflight")
+	defer stop()
 
 	start := time.Now()
 	if err := realMain([]string{

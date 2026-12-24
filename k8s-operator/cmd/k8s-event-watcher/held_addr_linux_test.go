@@ -148,4 +148,19 @@ func TestHeldAddrCannotBeBoundByAnother(t *testing.T) {
 			t.Fatalf("ephemeral port-0 bind reused held address %s", addr)
 		}
 	}
+
+	// Releasing a held address must close its OS socket descriptor, not only
+	// mark it released in memory. Checking Getsockname on the closed fd proves
+	// the kernel released the socket without racing another process to rebind
+	// the freed port.
+	released := holdLoopbackAddr(t)
+	fd := released.fd
+	released.release()
+	if sa, err := syscall.Getsockname(fd); err == nil {
+		if in4, ok := sa.(*syscall.SockaddrInet4); ok {
+			if got := (&net.TCPAddr{IP: net.IP(in4.Addr[:]), Port: in4.Port}).String(); got == released.addr {
+				t.Fatalf("release did not close fd %d: still bound to %s", fd, got)
+			}
+		}
+	}
 }
