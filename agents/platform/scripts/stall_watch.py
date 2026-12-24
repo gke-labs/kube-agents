@@ -88,6 +88,14 @@ library, the per-cluster kubeconfigs stay in ``hermes``'s own home where the
 model cannot reach them, and the sandbox image's copy of the script being
 older than the agent image's stops mattering. Nothing here mutates a cluster.
 
+That is the Hermes job. On the helpers profile the script runs instead as a
+script-run task (see "the helpers profile's script-run task" below): the
+parent keeps its ledger in its run record and reads no cluster, and each
+cluster is a ``stall-scan`` script child on helpers-cluster. A child has no
+sandbox and no kubeconfig: its kubectl goes through the worker's broker shims
+(``script_task_exec``), it passes ``stall_report.py --skip-secret-referents``,
+and both read their settings from ``KA_SCHEDULE_SETTINGS_FILE``.
+
 Why a bounded kind list. ``stall_report.py`` defaults to every namespaced kind
 the API server knows, one ``kubectl get`` each, which is right for one
 namespace a user asked about and wrong for a fleet sweep every half hour.
@@ -872,7 +880,9 @@ def run_sandbox(
 ) -> subprocess.CompletedProcess:
     """One hop into the shell sandbox. Only KUBECONFIG and the shim's retry
     deadline cross; the rest of this process's environment has no business on
-    the other side. `deadline`, a `time.monotonic` reading, is the budget's
+    the other side. In a stall-scan child there is no sandbox: the command runs
+    here through script_task_exec, with the hand-off environment and no
+    KUBECONFIG. `deadline`, a `time.monotonic` reading, is the budget's
     end: the timeout is cut to it once the slot is held, so a wait for the
     slot is not added on top of a timeout sized before the wait."""
     remote_env = {credential_proxy_client.RETRY_DEADLINE_ENV: str(SHIM_RETRY_DEADLINE_SECONDS)}
@@ -1050,13 +1060,15 @@ def join_kinds(base: str | None, extra: list[str] | None) -> str | None:
 
 
 def excluded_namespaces() -> frozenset[str]:
-    """The namespaces STALL_WATCH_EXCLUDE_NAMESPACES names, matched exactly."""
+    """The namespaces STALL_WATCH_EXCLUDE_NAMESPACES names, or on a helpers
+    run the handed settings' excludeNamespaces, matched exactly."""
     return frozenset(_setting_list(EXCLUDE_NAMESPACES_ENV, NAMESPACES_SEPARATOR))
 
 
 def min_age_seconds() -> int:
     """How old a namespace's oldest stall must be before a new alert, from
-    STALL_WATCH_MIN_AGE_MINUTES. Empty is the default; a value that is not a
+    STALL_WATCH_MIN_AGE_MINUTES (on a helpers run, the handed settings'
+    minStallAgeMinutes). Empty is the default; a value that is not a
     whole number of minutes, or is negative, is the default too, and says so on
     stderr: a typo must not stop the watch."""
     raw = _setting(MIN_AGE_ENV).strip()
@@ -3465,9 +3477,10 @@ RUN_RECORD_TRIAGE_PROFILE = "cluster"
 CHILD_PROFILE = "helpers-cluster"
 CHILD_SCRIPT = "stall-scan"
 CHILD_TARGET_PARAMS = ("project", "location", "cluster")
-#: One round's width when the gateway advertises none (defaultDelegationWidthMax
-#: in a2a/gateway/config.go), and the most any round carries (DelegateBatchMax
-#: in a2a/lib/payload.go).
+#: One round's width when the gateway advertises none, a conservative fallback
+#: (the gateway gives a script parent scriptDelegationWidth, 16, in
+#: a2a/gateway/config.go, and advertises it), and the most any round carries
+#: (DelegateBatchMax in a2a/lib/payload.go).
 DEFAULT_ROUND_WIDTH = 10
 DELEGATE_BATCH_MAX = 16
 #: The run record summary's key for how many clusters this tick read of
@@ -3752,7 +3765,7 @@ def rounds_max(targets: object) -> int:
 
 def round_width(targets: object) -> int:
     """How many children one round may ask for: the gateway's advertised
-    widthMax, else its default. A run asks up to rounds_max rounds of it, so
+    widthMax, else the fallback. A run asks up to rounds_max rounds of it, so
     a tick reads at most width x rounds clusters; the cursor carries the rest
     to the next."""
     width = _delegate_targets_part(targets).get("widthMax")
@@ -3788,7 +3801,7 @@ def part_from_child(cid: str, text: object) -> ClusterPart:
     listing = data.get("listing")
     if listing == LISTING_FULL:
         part.excluded = _str_set(data.get("excluded"))
-        part.namespaces = sorted(read | _str_set(data.get("unread")) | part.excluded)
+        part.namespaces = sorted(read | _str_set(data.get("unread")))
     elif listing == LISTING_OMITTED:
         part.listing_omitted = True
         part.namespaces = sorted(read)
