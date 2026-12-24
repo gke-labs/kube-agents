@@ -138,7 +138,8 @@ CREDENTIAL_PROXY_EOD_REPORT_ROUTES=1 on the broker under it, and
 kube-agents.profilePins sets the helpers entry's admissionPolicy from it. The
 broker serves its sa-role-watch, upgrade-readiness watch, listing-none watch and
 weekday recap routes only with those variables, and the operator renders
-sa-role-watch-canary and eod-event-watcher-daily-report-canary only where that
+sa-role-watch-canary, upgrade-readiness-watch-canary and
+eod-event-watcher-daily-report-canary only where that
 admissionPolicy is true, so none of them is on where the profile they trust
 isn't pinned.
 ```

@@ -436,8 +436,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   Hermes job, copied into the worker image under /opt/kube-agents/scripts/
   (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
   operator's rows name these. The credential broker gives a run of
-  sa-role-watch or eod-event-watcher-daily-report on this profile reads of its
-  own, as it does upgrade-readiness-watch and listing-none-watch, which aren't
+  sa-role-watch, eod-event-watcher-daily-report or upgrade-readiness-watch on
+  this profile reads of its own, as it does listing-none-watch, which isn't
   listed here yet. The kube-agents-helpers-script-paths admission policy pins
   all four paths (kube-agents.helpersScriptPaths) and refuses any such entry at
   any other path, scriptsOnly other than true, any spec.tools, and an image
@@ -456,6 +456,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
     - name: eod-event-watcher-daily-report
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "eod-event-watcher-daily-report" }}
       timeoutSeconds: 300
+    - name: upgrade-readiness-watch
+      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "upgrade-readiness-watch" }}
+      timeoutSeconds: 1800
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}

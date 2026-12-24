@@ -53,24 +53,24 @@ func TestUpgradeReadinessWatchCanaryRow(t *testing.T) {
 	}
 }
 
-// The row's script is the chart helpers profile's entry, at the path the
-// helpers script-paths admission policy pins: a row naming a script the
-// profile doesn't carry would fail every run.
+// The row's script is the chart helpers profile's entry, at the pin document's path for it,
+// which is where the worker image puts the script: a row naming a script the profile doesn't
+// carry would fail every run, and a path the document doesn't pin would withhold the row.
 func TestUpgradeReadinessWatchScriptIsTheProfilesEntry(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "charts", "kube-agents", "templates")
 	profiles, err := os.ReadFile(filepath.Join(root, "profiles.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy, err := os.ReadFile(filepath.Join(root, "helpers-script-paths-admission-policy.yaml"))
+	helpers, err := os.ReadFile(filepath.Join(root, "_helpers.tpl"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	const path = upgradeReadinessWatchScriptPath
-	if !strings.Contains(string(profiles), "- name: "+upgradeReadinessWatchScript+"\n      path: "+path+"\n") {
-		t.Fatalf("charts/kube-agents/templates/profiles.yaml has no helpers entry %s at %s", upgradeReadinessWatchScript, path)
+	entry := "- name: " + upgradeReadinessWatchScript + "\n      path: {{ index (include \"kube-agents.helpersScriptPaths\" . | fromJson) \"" + upgradeReadinessWatchScript + "\" }}\n"
+	if !strings.Contains(string(profiles), entry) {
+		t.Fatalf("charts/kube-agents/templates/profiles.yaml has no helpers entry %s at the pin document's path", upgradeReadinessWatchScript)
 	}
-	if !strings.Contains(string(policy), "'"+upgradeReadinessWatchScript+"': '"+path+"'") {
-		t.Fatalf("the helpers script-paths policy doesn't pin %s to %s", upgradeReadinessWatchScript, path)
+	if !strings.Contains(string(helpers), `"`+upgradeReadinessWatchScript+`":"`+testUpgradeReadinessWatchPath+`"`) {
+		t.Fatalf("kube-agents.helpersScriptPaths doesn't pin %s to %s", upgradeReadinessWatchScript, testUpgradeReadinessWatchPath)
 	}
 }

@@ -39,6 +39,8 @@ SHARED = (
 REPORT = "agents/platform/skills/fleet-upgrade-verification/scripts/fleet_upgrade_report.py"
 SKILL_SOURCE = REPO_ROOT / "agents" / "platform" / "skills" / "fleet-upgrade-verification" / "scripts"
 POLICY = REPO_ROOT / "charts" / "kube-agents" / "templates" / "helpers-script-paths-admission-policy.yaml"
+HELPERS_TPL = REPO_ROOT / "charts" / "kube-agents" / "templates" / "_helpers.tpl"
+PROFILES = REPO_ROOT / "charts" / "kube-agents" / "templates" / "profiles.yaml"
 SOURCE_SHEBANG = "#!/usr/bin/env python3"
 IMAGE_SHEBANG = "#!/usr/bin/python3 -sE"
 
@@ -83,8 +85,15 @@ class WorkerUpgradeReadinessWatchTest(unittest.TestCase):
         self.assertIn(f"test \"$(head -n 1 upgrade_readiness_watch.py)\" = '{IMAGE_SHEBANG}'", joined)
         self.assertTrue((REPO_ROOT / SCRIPT).read_text().startswith(SOURCE_SHEBANG + "\n"))
 
-    def test_the_path_is_the_policys(self):
-        self.assertIn(f"'upgrade-readiness-watch': '{SCRIPT_DEST}'", POLICY.read_text())
+    def test_the_path_is_the_profiles_and_the_policys(self):
+        # The path is written once, in kube-agents.helpersScriptPaths; the policy's pins and
+        # the profile's entry both render from it (the render itself is checked in
+        # test_chart_helpers_script_paths_policy.py).
+        m = re.search(r'define "kube-agents\.helpersScriptPaths" -\}\}\n(\{.*\})\n', HELPERS_TPL.read_text())
+        self.assertTrue(m)
+        self.assertEqual(SCRIPT_DEST, json.loads(m.group(1))["upgrade-readiness-watch"])
+        self.assertIn('include "kube-agents.helpersScriptPaths"', POLICY.read_text())
+        self.assertRegex(PROFILES.read_text(), r'- name: upgrade-readiness-watch\n\s+path: \{\{ index \(include "kube-agents\.helpersScriptPaths" \. \| fromJson\) "upgrade-readiness-watch" \}\}\n')
 
     def test_the_layout_imports_answers_help_and_grades_in_script_mode(self):
         with tempfile.TemporaryDirectory() as tmp:

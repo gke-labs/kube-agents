@@ -52,7 +52,7 @@ var helpersScriptPathsPolicyFiles = []string{
 const (
 	helpersScriptPathsNamespace = "kubeagents-system"
 	// Parts of the policy's messages that no other refusal of the API server has.
-	helpersScriptPathRefusal     = "must have the path the worker image puts it at"
+	helpersScriptPathRefusal     = "must have its reserved path in the worker image"
 	helpersScriptsOnlyRefusal    = "must keep spec.scriptsOnly true"
 	helpersToolsRefusal          = "must have no spec.tools"
 	helpersHarnessImageRefusal   = "harness image must be in the worker image repository"
