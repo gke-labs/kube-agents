@@ -258,8 +258,22 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"KA_PARAM_NAMESPACE":          "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands sa_role_watch.py itself; the script is not run as a tool child",
 	"KA_PARAM_DRY_RUN":            "a script-mode parameter (script.go's scriptParamPrefix), which script mode hands the script itself (sa_role_watch.py, the findings nudge); a script is not run as a tool child",
 	"SA_ROLE_WATCH_STATE":         "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
-	"SA_ROLE_WATCH_PROJECT":       "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
-	"GCP_PROJECT_ID":              "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	// upgrade_readiness_watch.py ships in the image as the helpers profile's script entry,
+	// with the modules it imports. Script mode starts it with the script runner's own
+	// environment (scriptHandoffEnv plus KA_PARAM_<NAME>), never a tool child's; it reads
+	// its roster and versions through the broker and keeps its ledger in the report store.
+	// Its Hermes path, which reads these, runs on the Platform Agent, outside this image.
+	"UPGRADE_READINESS_PROJECTS":      "an override of upgrade_readiness_watch.py's Hermes path for a run started by hand on the Platform Agent; script mode takes its projects from the broker",
+	"UPGRADE_READINESS_WATCH_HOME":    "the ledger directory of upgrade_readiness_watch.py's Hermes path on the Platform Agent; script mode keeps its ledger in the report store",
+	"UPGRADE_READINESS_REFRESH_DAYS":  "an override for a run of upgrade_readiness_watch.py started by hand; a script run's environment doesn't carry it, so script mode takes the default interval",
+	"UPGRADE_READINESS_SKILL_SCRIPTS": "an override of where upgrade_readiness_watch.py finds the report script, for a run started by hand; script mode finds the worker image's copy",
+	"MONITORED_PROJECT_IDS":           "read by fleet_upgrade_report.py's project discovery on the Hermes path; in script mode upgrade_readiness_watch.py hands the report its projects from the broker",
+	"KUBEAGENTS_SCOPE_FILE":           "read by fleet_scope_targets.py, which upgrade_readiness_watch.py imports, on its Hermes path in the agent pod; script mode reads its roster through the broker",
+	"KUBEAGENTS_SCOPE_CLUSTERS_FILE":  "read by fleet_scope_targets.py, which upgrade_readiness_watch.py imports, on its Hermes path in the agent pod; script mode reads its roster through the broker",
+	"KUBEAGENTS_RESOLVED_SCOPE_FILE":  "read by fleet_scope_targets.py, which upgrade_readiness_watch.py imports, on its Hermes path in the agent pod; script mode reads its roster through the broker",
+	"HERMES_MANAGED_CONFIG_PATH":      "read by sandbox_exec.py, which upgrade_readiness_watch.py imports, for the Hermes path's sandbox runs on the Platform Agent; script mode starts no sandbox",
+	"SA_ROLE_WATCH_PROJECT":           "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
+	"GCP_PROJECT_ID":                  "read on sa_role_watch.py's Hermes path, which runs on the Platform Agent, not in this image",
 	// The findings nudge and the modules it imports (scripts/findings-nudge,
 	// #5622): run as a profile's script task, which gets the script runner's
 	// own environment, never a tool child's.
