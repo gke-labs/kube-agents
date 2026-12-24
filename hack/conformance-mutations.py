@@ -3376,6 +3376,248 @@ MUTATIONS: list[Mutation] = [
         "differing only in case reads the planner's records",
     ),
     Mutation(
+        "A3-shared-recall-folds-case",
+        "a2a/gateway/shared_recall.go",
+        ("\tcase profile != named:\n", "\tcase !strings.EqualFold(profile, named):\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "compare the shared-recall profile's name case-insensitively -- a "
+        "second profile differing only in case gets the decision records",
+    ),
+    Mutation(
+        "A3-shared-recall-with-a-change-request",
+        "a2a/gateway/shared_recall.go",
+        ("\tcase changeRequested:\n\t\treturn sharedRecallChangeRequested\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "recall for a task whose change a person requested too -- a task that "
+        "may carry a write permit then starts with recalled text",
+    ),
+    Mutation(
+        "A3-shared-recall-on-a-write-schedule",
+        "a2a/gateway/shared_recall.go",
+        ("\tcase writeSchedule:\n\t\treturn sharedRecallWriteSchedule\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "recall for every schedule's run alike -- a run that may write "
+        "unattended then starts with recalled text",
+    ),
+    Mutation(
+        "A3-shared-recall-without-a-grant",
+        "a2a/gateway/shared_recall.go",
+        ("\tcase !credential:\n\t\treturn projectRecallNoCredential\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "recall for a task of the named profile whether or not the gateway "
+        "minted its grant -- a task it holds no grant for gets the records",
+    ),
+    Mutation(
+        "A3-shared-recall-below-a-schedule",
+        "a2a/gateway/shared_recall.go",
+        ("\tcase scheduledChild:\n\t\treturn projectRecallBelowSchedule\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "recall for a child delegated below a schedule's run too -- a "
+        "scheduled parent then gets the records through a child",
+    ),
+    Mutation(
+        "A3-shared-recall-reads-the-planner-name",
+        "a2a/gateway/shared_recall.go",
+        ("sharedRecallRefusal(g.cfg.SharedRecallProfile, profile,", "sharedRecallRefusal(g.cfg.ProjectPlannerProfile, profile,"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "name the shared recall's profile by the planner's setting, one name "
+        "for both recalls -- the planner then gets the decision records on "
+        "an install that named no profile for them",
+    ),
+    Mutation(
+        "A3-shared-recall-asks-for-project-records",
+        "a2a/gateway/shared_recall.go",
+        ("MaxRecords: projectRecallMaxRecords, Records: memory.ProjectQueryRecordsDecisions, Task:",
+         "MaxRecords: projectRecallMaxRecords, Task:"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "leave the kind of record off the shared request -- the curator then "
+        "answers project records, and the part attaches them with no source "
+        "check",
+    ),
+    Mutation(
+        "A3-shared-recall-asks-again-with-no-kind",
+        "a2a/gateway/shared_recall.go",
+        ("\tswitch {\n\tcase err != nil:\n\t\treason := projectRecallErrorName(err)\n",
+         "\tif err != nil {\n\t\tresp, err = g.projectRecallQuery(rctx, memory.ProjectQueryRequest{Query: query, MaxRecords: projectRecallMaxRecords, Task: projectQueryTask(taskID)})\n\t}\n"
+         "\tswitch {\n\tcase err != nil:\n\t\treason := projectRecallErrorName(err)\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "ask one more time when the request fails, in the plain form -- the "
+        "retry names no kind, so its answer is project records",
+    ),
+    Mutation(
+        "A3-shared-recall-asks-the-bus-itself",
+        "a2a/gateway/shared_recall.go",
+        ("resp, err := g.projectRecallQuery(rctx, memory.ProjectQueryRequest{",
+         "resp, err := memory.RequestProjectQuery(rctx, g.client.Conn(), memory.ProjectQueryRequest{"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "publish the shared request from its own file, past the gateway's one "
+        "round trip -- the project query then has a second asker",
+    ),
+    Mutation(
+        "A3-project-recall-asks-for-decisions",
+        "a2a/gateway/project_recall.go",
+        ("Query: query, MaxRecords: projectRecallMaxRecords, Task: projectQueryTask(taskID),",
+         "Query: query, MaxRecords: projectRecallMaxRecords, Records: memory.ProjectQueryRecordsDecisions, Task: projectQueryTask(taskID),"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "name the decision records on the planner's request -- the project "
+        "recall then asks for the shared decision records, for a profile the "
+        "shared recall never named",
+    ),
+    Mutation(
+        "A3-shared-recall-turn-ignores-the-change-request",
+        "a2a/gateway/gateway.go",
+        ("ts.scheduledChild(), ts.ChangeRequested, false)...)", "ts.scheduledChild(), false, false)...)"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "pass no requested change from a turn's task -- the rule's case then "
+        "never fires, and a confirmed change starts with recalled text",
+    ),
+    Mutation(
+        "A3-shared-recall-turn-asks-again-for-a-change",
+        "a2a/gateway/gateway.go",
+        ("ts.scheduledChild(), ts.ChangeRequested, false)...)\n",
+         "ts.scheduledChild(), ts.ChangeRequested, false)...)\n"
+         "\t\tif ts.ChangeRequested {\n"
+         "\t\t\textra = append(extra, g.sharedRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Text, capRef != nil, ts.scheduledChild(), false, false)...)\n"
+         "\t\t}\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "build the part a second time for a task whose change was requested, "
+        "as a plain task -- the held call line stays, and the refusal is "
+        "undone beside it",
+    ),
+    Mutation(
+        "A3-shared-recall-run-ignores-the-write-schedule",
+        "a2a/gateway/trigger_ingress.go",
+        ("run.Capability != nil, false, false, writeSchedule)...)", "run.Capability != nil, false, false, false)...)"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "pass no write schedule from a run -- the rule's case then never "
+        "fires, and a run that may write unattended starts with recalled text",
+    ),
+    Mutation(
+        "A3-shared-recall-run-reads-no-write-schedule",
+        "a2a/gateway/trigger_ingress.go",
+        ("\twriteSchedule := g.unattendedWriteSchedule(s)\n", "\twriteSchedule := false\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "count no run as a run of an unattended-write schedule until the "
+        "install lists them -- the list is then read by nothing",
+    ),
+    Mutation(
+        "A3-shared-recall-unread-list-passes",
+        "a2a/gateway/shared_recall.go",
+        ("return g.cfg.UnattendedWriteSchedulesUnreadable || slices.Contains(", "return slices.Contains("),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "refuse only the schedules the list names -- a list that could not be "
+        "read names none, so every run that may write unattended recalls",
+    ),
+    Mutation(
+        "A3-shared-recall-write-schedule-by-trigger-name",
+        "a2a/gateway/shared_recall.go",
+        ("slices.Contains(g.cfg.UnattendedWriteSchedules, s.Schedule.Name)",
+         "slices.Contains(g.cfg.UnattendedWriteSchedules, s.Trigger.Name)"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "look the run up in the list by its trigger's name -- the list holds "
+        "schedule names, so no run matches and none is refused",
+    ),
+    Mutation(
+        "A3-shared-recall-record-id-unsanitized",
+        "a2a/gateway/shared_recall.go",
+        ('fmt.Fprintf(&sb, "record: %s\\n", projectRecallField(r.DocumentID))',
+         'fmt.Fprintf(&sb, "record: %s\\n", r.DocumentID)'),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "write a decision record's id raw -- its newlines and tags then open "
+        "a line, or close the block, outside the record's indented text",
+    ),
+    Mutation(
+        "A3-shared-recall-record-text-unsanitized",
+        "a2a/gateway/shared_recall.go",
+        ("sb.WriteString(projectRecallBody(r.Text))", "sb.WriteString(r.Text)"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "write a decision record's text as the curator answered it -- a "
+        "closing tag or a forged record line in it then ends the block early",
+    ),
+    Mutation(
+        "A3-shared-recall-record-carries-raw-tags",
+        "a2a/gateway/shared_recall.go",
+        ("\t\tsb.WriteString(projectRecallBody(r.Text))\n",
+         "\t\tfmt.Fprintf(&sb, \"tags: %s\\n\", strings.Join(r.Tags, \" \"))\n"
+         "\t\tsb.WriteString(projectRecallBody(r.Text))\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "print a record's tags beside its id -- a third field of a record "
+        "reaches the task, and past the sanitizers",
+    ),
+    Mutation(
+        "A3-shared-recall-keep-reads-a-record",
+        "a2a/gateway/shared_recall.go",
+        ("\t\tkept = append(kept, r)\n",
+         "\t\tif r.Untrusted {\n\t\t\tcontinue\n\t\t}\n\t\tkept = append(kept, r)\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "drop the records the curator framed as untrusted in the keep rule -- "
+        "which records a task gets then changes with no word of the row that "
+        "holds the rule",
+    ),
+    Mutation(
+        "A3-shared-recall-keep-has-no-cap",
+        "a2a/gateway/shared_recall.go",
+        ("\t\tif len(kept) >= projectRecallMaxRecords {\n\t\t\tover++\n\t\t\tcontinue\n\t\t}\n", ""),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "keep every record the curator answers -- a reply longer than the "
+        "request's ceiling then lands whole in the task",
+    ),
+    Mutation(
+        "A3-shared-recall-part-skips-the-keep",
+        "a2a/gateway/shared_recall.go",
+        ("kept, over := sharedRecallKeep(resp.Results)", "kept, over := resp.Results, 0"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "attach what the curator answered as it is -- the one record rule is "
+        "then read by nothing",
+    ),
+    Mutation(
+        "A3-shared-recall-profile-read-untrimmed",
+        "a2a/gateway/config.go",
+        ("cfg.SharedRecallProfile = strings.TrimSpace(os.Getenv(envSharedRecallProfile))",
+         "cfg.SharedRecallProfile = os.Getenv(envSharedRecallProfile)"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "keep the profile's name as written, since the rule strips it again -- "
+        "the next reader of the setting compares a name with a space around it",
+    ),
+    Mutation(
+        "A3-shared-recall-profile-read-from-the-planner-variable",
+        "a2a/gateway/config.go",
+        ('const envSharedRecallProfile = "A2A_SHARED_RECALL_PROFILE"',
+         'const envSharedRecallProfile = "A2A_PROJECT_PLANNER_PROFILE"'),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "read the shared recall's profile from the planner's variable, one "
+        "setting for both -- naming a planner then also gives it the decision "
+        "records",
+    ),
+    Mutation(
+        "A3-shared-recall-unread-list-reads-as-empty",
+        "a2a/gateway/config.go",
+        ("&entries); err != nil || entries == nil {\n\t\treturn nil, true\n",
+         "&entries); err != nil || entries == nil {\n\t\treturn nil, false\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "read a list that does not parse as an empty list, so a typo doesn't "
+        "stop every schedule's recall -- a broken list then refuses no run, a "
+        "schedule that may write unattended among them",
+    ),
+    Mutation(
+        "A3-shared-recall-write-schedule-list-not-read",
+        "a2a/gateway/config.go",
+        ("parseUnattendedWriteSchedules(os.Getenv(envUnattendedWriteSchedules))",
+         'parseUnattendedWriteSchedules("")'),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "leave the list unread until something renders it -- the list an "
+        "install sets then refuses no run",
+    ),
+    Mutation(
+        "A3-shared-recall-refusal-with-no-name",
+        "a2a/gateway/shared_recall.go",
+        ('sharedRecallChangeRequested = "change-requested"', 'sharedRecallChangeRequested = ""'),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "leave the change-request refusal unnamed, since only a log line reads "
+        "it -- the rule's empty answer means no refusal, so the task gets the "
+        "records",
+    ),
+    Mutation(
         "A3-project-record-no-source-passes",
         "a2a/gateway/project_recall.go",
         ("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone",
