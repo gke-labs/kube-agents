@@ -315,6 +315,47 @@ class GcloudConfinementTest(unittest.TestCase):
         # The insights read keeps exact equality.
         self.refused(["gcloud", "recommender", "insights", "list", "--insight-type=x", "--location=us-central1-a"])
 
+    FLEET_ROLLOUT_READS = (
+        ["gcloud", "container", "fleet", "rollouts", "list"],
+        ["gcloud", "container", "fleet", "rolloutsequences", "list"],
+        ["gcloud", "container", "fleet", "rolloutsequences", "describe", "seeded-train"],
+    )
+
+    def test_a_fleet_rollout_reads_location_refusal_names_global(self):
+        # #11180: these reads take --location=global, so their refusal says so; the message is what
+        # tells the model which value to retry with, so it is pinned whole.
+        for base in self.FLEET_ROLLOUT_READS:
+            with self.subTest(argv=base):
+                self.assertEqual(
+                    "--location must be this task's location, us-central1 or global",
+                    self.refused([*base, "--location=us-east1"]),
+                )
+                confine([*base, "--location=global"], None, TARGET)
+
+    def test_no_other_location_refusal_names_global(self):
+        # Neither --zone/--region on a fleet read nor --location on another read may name global,
+        # so neither refusal offers it.
+        for argv in (
+            [*self.FLEET_ROLLOUT_READS[0], "--zone=us-east1-b"],
+            [*self.FLEET_ROLLOUT_READS[0], "--region=us-east1"],
+            [*self.FLEET_ROLLOUT_READS[0], "--zone=global"],
+            ["gcloud", "container", "operations", "list", "--location=us-east1"],
+            ["gcloud", "container", "operations", "list", "--location=global"],
+            ["gcloud", "beta", "compute", "advice", "capacity-history", "--region=us-east1"],
+        ):
+            with self.subTest(argv=argv):
+                message = self.refused(argv)
+                self.assertIn("must be this task's location, us-central1", message)
+                self.assertNotIn("global", message)
+
+    def test_the_fleet_rollout_reads_take_no_containment_hint(self):
+        # The global hint is appended after _contained_hint; a fleet read in a containment set would
+        # give "..., its region, X or global" unseen, so the sets are held apart.
+        for command in task_confinement.GCLOUD_GLOBAL_LOCATION_COMMANDS:
+            with self.subTest(command=command):
+                self.assertNotIn(command, task_confinement.GCLOUD_REGION_OF_ZONE_COMMANDS)
+                self.assertNotIn(command, task_confinement.GCLOUD_ZONE_OF_REGION_COMMANDS)
+
     def test_containment_reaches_no_other_read(self):
         for argv in (
             ["gcloud", "compute", "instances", "list", "--zone=us-central1-a"],

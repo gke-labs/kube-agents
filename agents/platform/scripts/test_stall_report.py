@@ -1224,3 +1224,24 @@ class ClusterMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SkipSecretReferents(unittest.TestCase):
+    """--skip-secret-referents: a reader whose kubectl refuses every Secret read
+    (the credential broker) leaves Secret references unchecked and lists none."""
+
+    def tearDown(self):
+        stall_report._skip_secret_referents = False
+
+    def test_secret_is_left_unchecked_only_under_the_flag(self):
+        self.assertEqual(stall_report.referent_resource("Secret"), "secrets")
+        stall_report._skip_secret_referents = True
+        self.assertIsNone(stall_report.referent_resource("Secret"))
+        self.assertEqual(stall_report.referent_resource("ConfigMap"), "configmaps")
+
+    def test_the_flag_parses_and_sets_it(self):
+        with patch.object(stall_report, "report_cluster", return_value={}) as report, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(stall_report.main(["--namespaces", "a", "--json", stall_report.SKIP_SECRET_REFERENTS_FLAG]), 0)
+        report.assert_called_once()
+        self.assertTrue(stall_report._skip_secret_referents)

@@ -710,8 +710,8 @@ Fourteen KV buckets ride the same JetStream deployment:
   matches its report bucket's, 90 days (`--ttl=2160h`) and 14 days (`--ttl=336h`), and a
   change to one needs the same change to the other; a 256KiB value cap, and a 1GiB and a
   256MiB bucket cap. Provision and seed hold CREATE and INFO on them for the info-then-add
-  guard. The gateway writes a run's record at the run's end (#10231); the reader comes in a
-  follow-up.
+  guard. The gateway writes a run's record at the run's end, and the console's run op reads it
+  once `TASKS` has let the run go (#10231).
 - `user-memory` - per-user and shared conversational memory notes for the gateway's file-mode
   memory store (`a2a/usermemory`), keyed `u.<sanitized_user_id>` for private personal notes and
   `shared` for shared organizational notes. The gateway is its only reader and writer by grant,
@@ -1254,9 +1254,11 @@ Layout:
   (`spec-a2a-payloads.md`, "Session tools"). Core NATS, outside `a2a.*` and `_INBOX`. The callout
   grants each session pod in `APP` publish on `tools.session.ask.{pod}` and subscribe on
   `tools.session.reply.{pod}.*`; `APP` exports `tools.session.ask.*` to `TRUSTED`, where only
-  `gateway` subscribes; `TRUSTED` (where only `gateway` publishes) exports `tools.session.reply.>`
-  to `APP`, where each session pod subscribes only to its own `tools.session.reply.{pod}.*`. No
-  other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either subject.
+  `gateway` subscribes (`a2a/gateway/session_tools.go`, starting with the memory provider in
+  `a2a/gateway/usermemory_tools.go`); `TRUSTED` (where only `gateway` publishes) exports
+  `tools.session.reply.>` to `APP`, where each session pod subscribes only to its own
+  `tools.session.reply.{pod}.*`. No other principal in `TRUSTED`, `APP`, or `CONSOLE` holds either
+  subject.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for

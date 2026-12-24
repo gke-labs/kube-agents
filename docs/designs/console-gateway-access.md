@@ -1179,10 +1179,24 @@ What a reviewer should weigh, stated without softening:
    128KiB of their text, each cut to 4KiB; `more` and `next` say there are more, and the next
    ask sends `next` back as `before`: a step cursor, which the run ask alone takes, as a report cursor pages the two report asks alone. TASKS keeps a task's events for 72 hours at most, less
    on a busy install, while reports stay 14 days (events) and 90 days (schedules): a run TASKS
-   no longer holds answers `expired`, and its report is what remains. Keeping a run's steps as
-   long as its report is a separate change. A page cursor counts steps as TASKS holds them, so
-   if TASKS drops a run's oldest events between two pages the next page starts that many steps
-   later, or, past the run's end, is empty and the run ends.
+   no longer holds answers `expired`, and its report is what remains. A page cursor counts steps
+   as TASKS holds them, so if TASKS drops a run's oldest events between two pages the next page
+   starts that many steps later, or, past the run's end, is empty and the run ends.
+   **Amended 12/18 (#10231):** once TASKS no longer has the run, or has lost its first events,
+   the gateway reads the record it kept of the run's steps at its end, by the report's key, from
+   the run steps bucket of the ask's channel (`SCHEDULED_RUN_STEPS` for `scheduled`,
+   `EVENT_RUN_STEPS` for `alerts`), after the rule above. The answer is not `expired`: it has
+   the record's state and steps, each scrubbed again, paged as above by an index into the kept
+   steps, which don't change. A run that has lost its first events and has no record is read
+   from TASKS as before, with no gap marked. A kept run's cursor has its own prefix (`k1.`, a
+   TASKS one `s1.`), and a cursor of the other kind restarts the run at its first page, marked `restarted` so the console redraws it. Both
+   kinds page the run ask alone: the report and conversation asks refuse either as `malformed`, as the run ask refuses a report cursor. The
+   first page also carries `result`, the task's result as kept, and its bytes come out of that
+   page's 128KiB. When the record dropped steps from a long run's middle, `notKept` (`at`, an
+   index into the kept steps, and `count`) comes once, on the page whose steps cover `at`, or
+   the last page when `at` is the kept count. An answer from TASKS has neither field. No record,
+   no bucket, a failed read, or a record that isn't a valid one for the asked task answers
+   `expired` as before.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

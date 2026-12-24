@@ -4298,8 +4298,8 @@ def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
     passes a trigger that binds none); and a row for the stream in the table
     of streams that names the verb.
 
-    Nothing calls this yet. The broker has no write route to the findings queue;
-    the change that adds the write route asks this ahead of the table of streams.
+    findings_write_permitted asks this ahead of the allowlist and the table of
+    streams.
     """
     name = getattr(trigger, "name", None)
     bound = getattr(trigger, "stream", "")
@@ -5447,11 +5447,11 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # stockout audit, each keyed on its Hermes job's name (the operator's gate
 # row, hermesCronGates), which its built-in row will carry once a later
 # release adds it, a release before that audit's flip; the stockout audit
-# (stockout-prevention) has no built-in row yet. No canary is listed: not
-# compliance-audit-canary, not ai-security-audit-canary, not
-# obtainability-audit-canary, not the security-patch audit's canary
-# (security-patch-orchestrator-canary), and not the stockout audit's planned
-# canary (stockout-prevention-canary, not yet a row), so a canary run's report
+# (stockout-prevention) has only its canary row so far, not its live one. No
+# canary is listed: not compliance-audit-canary, not ai-security-audit-canary,
+# not obtainability-audit-canary, not the security-patch audit's canary
+# (security-patch-orchestrator-canary), and not the stockout audit's
+# (stockout-prevention-canary), so a canary run's report
 # credential keeps the audit-report routes alone.
 REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
     "compliance-audit": "fleet-audit",
@@ -6842,6 +6842,278 @@ def findings_read_target(path: str) -> str | None:
     return part + "?" + query
 
 
+# -- Who may write the findings queue -----------------------------------------
+#
+# docs/designs/platform-as-profile-state-homes.md, "Who may write", "What holds
+# a shadow run" and the row "The table of streams"; questions 3 and 5. Two of
+# the queue's six write verbs, the surfaced mark and the snooze expiry, relayed
+# to the findings listener for a built-in run whose stream has a row in the
+# table of streams that names the verb. They are a list of their own with a
+# permit function of their own, at the gate of a report credential
+# (_admit_task), beside the read list. The other four verbs (the register, the
+# update, a verification and a publisher's record) are on no list: the gate
+# refuses a report credential on them.
+
+FINDINGS_EXPIRE_SNOOZES_ROUTE = f"{FINDINGS_PREFIX}/expire-snoozes"
+FINDINGS_SURFACED_SEGMENT = "surfaced"
+# The verbs, by the names a row of the table of streams gives them, in the
+# order of FINDINGS_WRITE_ROUTES.
+FINDINGS_WRITE_VERB_SURFACED = "surfaced"
+FINDINGS_WRITE_VERB_EXPIRE_SNOOZES = "expire-snoozes"
+FINDINGS_WRITE_VERBS = (FINDINGS_WRITE_VERB_SURFACED, FINDINGS_WRITE_VERB_EXPIRE_SNOOZES)
+# A finding id, in the listener's segment form (findings_listener.SEGMENT_RE),
+# as a publisher name is: no "%", no "/", no capital.
+_FINDINGS_ID = _FINDINGS_PUBLISHER
+# Every (method, path) of a findings write, and nothing else. Matched whole
+# against the path part of a request: no trailing slash, no extra segment.
+FINDINGS_WRITE_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(f"{re.escape(FINDINGS_PREFIX)}/{_FINDINGS_ID}/{FINDINGS_SURFACED_SEGMENT}")),
+    ("POST", re.compile(re.escape(FINDINGS_EXPIRE_SNOOZES_ROUTE))),
+)
+# The fields of a surfaced mark that the broker passes on: those that
+# findings_nudge.py sends. The broker builds the body again from them, and a
+# mark with any other field is refused.
+FINDINGS_SURFACED_FIELDS = ("publisher", "added_class", "run")
+FINDINGS_SURFACED_PUBLISHER_FIELD = "publisher"
+# A write's body is at most this long. The nudge's bodies are a few dozen bytes.
+FINDINGS_WRITE_BODY_MAX_BYTES = 4096
+
+# Each condition of a write has a rule of its own for the case that it does
+# not hold, so a refusal says which one.
+RULE_FINDINGS_WRITE_ROUTE = "findings.write.route"
+RULE_FINDINGS_WRITE_ROLE = "findings.write.role"
+RULE_FINDINGS_WRITE_NO_TASK = "findings.write.no-task-credential"
+# A task with a target, or one that holds no report credential.
+RULE_FINDINGS_WRITE_TASK_TARGET = "findings.write.task-target"
+RULE_FINDINGS_WRITE_TRIGGER_ORIGIN = "findings.write.trigger-origin"
+# No stream, or a name that is not ``schedule/<stream>``.
+RULE_FINDINGS_WRITE_TRIGGER_STREAM = "findings.write.trigger-stream"
+# The suffix rule (findings_queue_write_canary_refusal), whatever the table says.
+RULE_FINDINGS_WRITE_CANARY = "findings.write.canary"
+# The pair of the profile and the stream is not on the read allowlist
+# (FINDINGS_READ_PAIRS_ENV).
+RULE_FINDINGS_WRITE_PAIR = "findings.write.pair"
+# The table of streams has no row for the stream, or the broker could not read it.
+RULE_FINDINGS_WRITE_NO_ROW = "findings.write.no-row"
+RULE_FINDINGS_WRITE_VERB = "findings.write.verb"
+# A surfaced mark for a row that names a source. The design holds a verb that
+# names a finding id to the row's source, by Session KV's ``source`` query
+# parameter, and the broker forwards none: so such a row gets no surfaced mark
+# until the broker does. Fails closed.
+RULE_FINDINGS_WRITE_SOURCE = "findings.write.source"
+# A surfaced mark that does not name the row's publisher.
+RULE_FINDINGS_WRITE_PUBLISHER = "findings.write.publisher"
+RULE_FINDINGS_WRITE_BODY = "findings.write.body"
+RULE_FINDINGS_WRITE_QUERY = "findings.write.query"
+
+# The table of streams: a versioned JSON object,
+# ``{"version":1,"rows":{"<stream>":{"verbs":[...],"publisher":"...","source":"...","checkFamily":"..."}}}``.
+# The operator renders it from its built-in schedule rows alone and reserves
+# the name. Unset, empty, of an unknown version, with an unknown key or column,
+# or in any other form: no table, and no queue write.
+FINDINGS_WRITE_STREAMS_ENV = "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS"
+FINDINGS_WRITE_STREAMS_VERSION = 1
+FINDINGS_WRITE_STREAMS_KEYS = frozenset({"version", "rows"})
+FINDINGS_WRITE_STREAMS_COLUMNS = frozenset({"verbs", "publisher", "source", "checkFamily"})
+
+
+@dataclass(frozen=True)
+class FindingsWriteRow:
+    """One row of the table of streams: the queue verbs of a stream, and the publisher it acts as."""
+
+    verbs: frozenset[str]
+    publisher: str
+    source: str
+    check_family: str
+
+
+class _DuplicateKey(ValueError):
+    """A JSON object that names one key two times."""
+
+
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise _DuplicateKey("a key two times")
+    return dict(pairs)
+
+
+def _strict_json(raw: bytes | str) -> Any:
+    """``raw`` parsed as JSON, refusing a key named two times in one object; ValueError for anything else."""
+    try:
+        return json.loads(raw, object_pairs_hook=_object_without_duplicates)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+def findings_write_streams_from_env() -> Mapping[str, FindingsWriteRow] | None:
+    """FINDINGS_WRITE_STREAMS_ENV's rows by stream, or None for no table.
+
+    None for the setting unset or empty, and, with a warning that names the
+    setting and not its value, for a setting of any form other than version 1
+    with exactly the two keys and the four columns of each row. A row that
+    cannot be read takes the whole table with it: an unknown column means no
+    queue write at all.
+    """
+    raw = os.environ.get(FINDINGS_WRITE_STREAMS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        document = _strict_json(raw)
+    except ValueError:
+        document = None
+    rows: dict[str, FindingsWriteRow] = {}
+    readable = (
+        isinstance(document, dict)
+        and set(document) == FINDINGS_WRITE_STREAMS_KEYS
+        and type(document["version"]) is int
+        and document["version"] == FINDINGS_WRITE_STREAMS_VERSION
+        and isinstance(document["rows"], dict)
+    )
+    if readable:
+        for stream, row in document["rows"].items():
+            if (
+                not re.fullmatch(_REPORT_AUDIT_ID, stream)
+                or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+                or not isinstance(row, dict)
+                or set(row) != FINDINGS_WRITE_STREAMS_COLUMNS
+                or not isinstance(row["verbs"], list)
+                or not all(isinstance(verb, str) for verb in row["verbs"])
+                or not all(isinstance(row[column], str) for column in ("publisher", "source", "checkFamily"))
+            ):
+                readable = False
+                break
+            rows[stream] = FindingsWriteRow(
+                verbs=frozenset(row["verbs"]), publisher=row["publisher"], source=row["source"],
+                check_family=row["checkFamily"],
+            )
+    if not readable:
+        LOGGER.warning(
+            "ignoring a table of streams that is not version %d of its form env=%s",
+            FINDINGS_WRITE_STREAMS_VERSION, FINDINGS_WRITE_STREAMS_ENV,
+        )
+        return None
+    return types.MappingProxyType(rows)
+
+
+def findings_write_permits(method: str, path: str) -> bool:
+    """Whether this request is one of FINDINGS_WRITE_ROUTES. The path part is matched whole; the query is not read."""
+    return findings_write_verb(method, path) is not None
+
+
+def findings_write_verb(method: str, path: str) -> str | None:
+    """The verb of FINDINGS_WRITE_VERBS whose route this request is, or None. The path part is matched whole."""
+    part = path.split("?", 1)[0]
+    for (allowed, pattern), verb in zip(FINDINGS_WRITE_ROUTES, FINDINGS_WRITE_VERBS):
+        if method == allowed and pattern.fullmatch(part):
+            return verb
+    return None
+
+
+def findings_write_permitted(
+    role: Any,
+    task: Any,
+    allowlist: frozenset[tuple[str, str]],
+    streams: Mapping[str, FindingsWriteRow] | None,
+    verb: str,
+) -> str | None:
+    """The rule a findings write by ``verb`` breaks, or None.
+
+    "Who may write", in order:
+
+    - the caller has the profile role;
+    - its task holds a report credential (``task`` is the claims of the
+      credential, None for a caller with no task), which names no target;
+    - the trigger has the origin builtin, a stream, and the name
+      ``schedule/<stream>``;
+    - the stream is no canary's (findings_queue_write_canary_refusal), asked
+      ahead of the allowlist and the table, whatever they say;
+    - the pair of the profile and the stream is in ``allowlist``
+      (FINDINGS_READ_PAIRS_ENV);
+    - ``streams`` (findings_write_streams_from_env; None is no table) has a
+      row for the stream, and the row names ``verb``, one of
+      FINDINGS_WRITE_VERBS;
+    - for the surfaced mark, the row names no source: the broker cannot hold
+      a mark to a source, so a row with one gets no mark.
+
+    The publisher, the body and the query are the handler's, after this. A
+    claim that cannot be read is refused, never defaulted. No I/O.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_FINDINGS_WRITE_ROLE
+    if task is None:
+        return RULE_FINDINGS_WRITE_NO_TASK
+    # Claims with no ``target`` field are not claims with no target.
+    if getattr(task, "report_only", False) is not True or getattr(task, "target", True) is not None:
+        return RULE_FINDINGS_WRITE_TASK_TARGET
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
+        return RULE_FINDINGS_WRITE_TRIGGER_ORIGIN
+    stream = getattr(trigger, "stream", None)
+    if (
+        not isinstance(stream, str)
+        or not stream
+        or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
+    ):
+        return RULE_FINDINGS_WRITE_TRIGGER_STREAM
+    if findings_queue_write_canary_refusal(trigger) is not None:
+        return RULE_FINDINGS_WRITE_CANARY
+    profile = getattr(task, "profile", None)
+    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:
+        return RULE_FINDINGS_WRITE_PAIR
+    row = streams.get(stream) if streams is not None else None
+    if row is None:
+        return RULE_FINDINGS_WRITE_NO_ROW
+    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:
+        return RULE_FINDINGS_WRITE_VERB
+    if verb == FINDINGS_WRITE_VERB_SURFACED and row.source:
+        return RULE_FINDINGS_WRITE_SOURCE
+    return None
+
+
+def findings_write_body(verb: str, raw: bytes, row: FindingsWriteRow) -> tuple[bytes | None, str | None]:
+    """The body to forward for a write by ``verb`` whose caller sent ``raw``, and the rule it breaks.
+
+    Returns (body, None) for a body that passes, where body None is no body,
+    and (None, rule) for one that does not. The snooze expiry takes an empty
+    body or the empty object and forwards none. A surfaced mark is a JSON
+    object of FINDINGS_SURFACED_FIELDS alone, each text, with no key two
+    times; its publisher must be the row's. The broker builds the forwarded
+    mark again from those fields. The size cap is the handler's, ahead of this.
+    """
+    if verb == FINDINGS_WRITE_VERB_EXPIRE_SNOOZES:
+        if not raw:
+            return None, None
+        try:
+            parsed = _strict_json(raw)
+        except ValueError:
+            return None, RULE_FINDINGS_WRITE_BODY
+        if parsed != {} or not isinstance(parsed, dict):
+            return None, RULE_FINDINGS_WRITE_BODY
+        return None, None
+    try:
+        parsed = _strict_json(raw)
+    except ValueError:
+        return None, RULE_FINDINGS_WRITE_BODY
+    if not isinstance(parsed, dict) or not set(parsed) <= set(FINDINGS_SURFACED_FIELDS):
+        return None, RULE_FINDINGS_WRITE_BODY
+    if any(not isinstance(parsed[name], str) for name in parsed if name != FINDINGS_SURFACED_PUBLISHER_FIELD):
+        return None, RULE_FINDINGS_WRITE_BODY
+    # A JSON escape can spell a lone surrogate, which has no UTF-8 form: the
+    # mark could not be built again, so it is a body of no form.
+    try:
+        for value in parsed.values():
+            if isinstance(value, str):
+                value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, RULE_FINDINGS_WRITE_BODY
+    publisher = parsed.get(FINDINGS_SURFACED_PUBLISHER_FIELD)
+    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:
+        return None, RULE_FINDINGS_WRITE_PUBLISHER
+    mark = {name: parsed[name] for name in FINDINGS_SURFACED_FIELDS if name in parsed}
+    return json.dumps(mark, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), None
+
+
 def report_write_permitted(
     role: Any,
     profile: Any,
@@ -7376,6 +7648,7 @@ FINDINGS_RELAY_STATUS_END = 600
 # What the broker answers for a findings read that is not relayed, or whose
 # relay failed. Nothing of the listener's answer is in them.
 FINDINGS_READ_REFUSED_MESSAGE = "This caller may not read the findings queue."
+FINDINGS_WRITE_REFUSED_MESSAGE = "This caller may not make this write to the findings queue."
 FINDINGS_QUERY_REFUSED_CODE = "FINDINGS_QUERY_REFUSED"
 FINDINGS_QUERY_REFUSED_MESSAGE = "a query parameter that this findings route does not take, or one twice"
 FINDINGS_LISTENER_UNCONFIGURED_CODE = "FINDINGS_LISTENER_UNCONFIGURED"
@@ -7387,6 +7660,7 @@ FINDINGS_LISTENER_FAILED_MESSAGE = "the findings listener failed"
 # The lines of a findings read: the outcome on the route's line, and the count
 # of redacted shapes. Never the token or a body.
 FINDINGS_READ_LOG = "findings-read %s path=%s principal=%s status=%d outcome=%s"
+FINDINGS_WRITE_LOG = "findings-write %s path=%s principal=%s status=%d outcome=%s"
 FINDINGS_READ_REDACTED_LOG = "findings read redacted shapes=%d"
 FINDINGS_READ_UNREADABLE_LOG = "findings answer unreadable type=%s"
 FINDINGS_RELAY_NOT_CONFIGURED_LOG = "the findings relay is not configured: %s"
@@ -7401,8 +7675,13 @@ FINDINGS_OUTCOME_TIMED_OUT = "listener-timed-out"
 FINDINGS_OUTCOME_FAILED = "listener-failed"
 FINDINGS_OUTCOME_UNREADABLE = "unreadable"
 FINDINGS_OUTCOME_RELAYED = "relayed"
-# The one request of the relay: its method, and the two headers that it sends.
+# The request of a read: its method, and the two headers that it sends.
 FINDINGS_RELAY_METHOD = "GET"
+# The request of a write (FINDINGS_WRITE_ROUTES): its method, and the type of
+# the body that the broker built, when it sends one.
+FINDINGS_RELAY_WRITE_METHOD = "POST"
+FINDINGS_RELAY_CONTENT_TYPE_HEADER = "Content-Type"
+FINDINGS_RELAY_CONTENT_TYPE = "application/json"
 FINDINGS_RELAY_AUTHORIZATION_HEADER = "Authorization"
 FINDINGS_RELAY_AUTHORIZATION_VALUE = "Bearer {token}"
 FINDINGS_RELAY_ACCEPT_HEADER = "Accept"
@@ -7506,7 +7785,27 @@ class FindingsRelay:
         """Send one GET on and return the listener's (status, body).
 
         The headers are built here, so nothing of the caller's request reaches
-        the listener but ``target`` (findings_read_target).
+        the listener but ``target`` (findings_read_target). The errors are
+        those of ``_exchange``.
+        """
+        return self._exchange(FINDINGS_RELAY_METHOD, target, None)
+
+    def write(self, target: str, body: bytes | None) -> int:
+        """Send one POST of a findings write and return the listener's status alone.
+
+        ``target`` is one of FINDINGS_WRITE_ROUTES, whole and with no query;
+        any other is a ValueError, and nothing is sent. ``body`` is the body
+        the broker built (findings_write_body), None for none. The token, the
+        address and the errors are those of a read; the listener's answer is
+        read to its end, within the read's cap, and dropped.
+        """
+        if "?" in target or not findings_write_permits(FINDINGS_RELAY_WRITE_METHOD, target):
+            raise ValueError("the relay writes on the two findings write routes alone")
+        status, _ = self._exchange(FINDINGS_RELAY_WRITE_METHOD, target, body)
+        return status
+
+    def _exchange(self, method: str, target: str, body: bytes | None) -> tuple[int, bytes]:
+        """Send one request of ``method`` on ``target`` with ``body`` and return the listener's (status, body).
 
         Raises FindingsRelayNotConfigured when the token is not one to send;
         FindingsRelayTimeout when a read times out or the whole exchange
@@ -7520,6 +7819,8 @@ class FindingsRelay:
             FINDINGS_RELAY_AUTHORIZATION_HEADER: FINDINGS_RELAY_AUTHORIZATION_VALUE.format(token=token),
             FINDINGS_RELAY_ACCEPT_HEADER: API_RELAY_ACCEPT,
         }
+        if body is not None:
+            headers[FINDINGS_RELAY_CONTENT_TYPE_HEADER] = FINDINGS_RELAY_CONTENT_TYPE
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(self.timeout, self.deadline))
         expired = threading.Event()
         # The socket of the request. For an answer that ends with the
@@ -7541,7 +7842,7 @@ class FindingsRelay:
         timer.start()
         payload = bytearray()
         try:
-            connection.request(FINDINGS_RELAY_METHOD, target, headers=headers)
+            connection.request(method, target, body=body, headers=headers)
             if connection.sock is not None:
                 sent_on.append(connection.sock)
             response = connection.getresponse()
@@ -23719,6 +24020,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # stream of a built-in schedule whose runs read the findings queue. Empty:
     # no profile task reads it.
     findings_read_pairs: frozenset[tuple[str, str]] = frozenset()
+    # FINDINGS_WRITE_STREAMS_ENV, set by serve(): the table of streams, the
+    # queue verbs of each stream. None (unset, unreadable, a test that has not
+    # set it): no profile task writes the queue.
+    findings_write_streams: Mapping[str, FindingsWriteRow] | None = None
     # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
     # `project_repos` repository. Empty: none does.
     planner_profile: str = ""
@@ -23813,9 +24118,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         sa-role-watch reads (report_sa_role_watch_permits), the
         upgrade-readiness watch's (report_upgrade_readiness_watch_permits),
         the listing-none watch's (report_listing_none_watch_permits), the
-        weekday recap's events read (report_eod_report_permits) and, for
-        a findings read, FINDINGS_READ_ROUTES: anything else is
-        answered 403 with ``caller.report-credential-route``.
+        weekday recap's events read (report_eod_report_permits), for a
+        findings read, FINDINGS_READ_ROUTES and, for a findings write,
+        FINDINGS_WRITE_ROUTES: anything else is answered 403 with
+        ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
         with ``caller.repo-read-credential-route``, an audit-report-read
         credential to AUDIT_REPORT_READ_CREDENTIAL_ROUTES, with
@@ -23860,7 +24166,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
@@ -23870,7 +24176,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # script its one (#5622), and of its weekday recap script the
             # events read (#10605). A report credential
             # also passes on a findings read route (FINDINGS_READ_ROUTES), where
-            # findings_read_permitted decides the read.
+            # findings_read_permitted decides the read, and on the two findings
+            # write routes (FINDINGS_WRITE_ROUTES), where findings_write_permitted
+            # decides the write.
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
@@ -23884,7 +24192,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch, upgrade-readiness-watch, listing-none-watch and weekday recap reads for a built-in run of that helper script on the helpers profile.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, the two findings write routes, and the sa-role-watch, upgrade-readiness-watch, listing-none-watch and weekday recap reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -25370,6 +25678,141 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._log_findings_read(status, FINDINGS_OUTCOME_RELAYED)
         self._write_audit_report_answer(status, payload)
 
+    def _log_findings_write(self, status: int, outcome: str, rule: str | None = None) -> None:
+        # The method, the path, the caller and the status: never the token or a body.
+        # The line is the route's tool-execution audit record, as a read's is.
+        verb = findings_write_verb(self.command, self.path)
+        LOGGER.info(
+            FINDINGS_WRITE_LOG,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(self.path),
+            _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            int(status),
+            outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), FINDINGS_AUDIT_TOOL,
+                verb if verb is not None else LABEL_OTHER, rule=rule,
+            ),
+        )
+
+    def _refuse_findings_write(self, status: HTTPStatus, rule: str, body_read: bool) -> None:
+        """Answer a findings write that is not relayed, with its rule; nothing reaches the listener."""
+        if not body_read:
+            # The body was not read, so the connection cannot carry another request.
+            self.close_connection = True
+        self._log_findings_write(status, rule, rule=rule)
+        self._json(
+            status,
+            {
+                "status": API_RELAY_REFUSED_STATUS,
+                "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                "rule": rule,
+                "message": FINDINGS_WRITE_REFUSED_MESSAGE,
+            },
+        )
+
+    def _read_findings_write_body(self) -> bytes | None:
+        """A findings write's body, whole and within FINDINGS_WRITE_BODY_MAX_BYTES, or None once answered.
+
+        No Content-Length is an empty body. A chunked body, two lengths or a
+        length that is no number is refused, as is a body that ends early.
+        """
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") or len(set(lengths)) > 1 or (
+            lengths and not re.fullmatch(r"[0-9]{1,10}", lengths[0].strip())
+        ):
+            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_BODY, body_read=False)
+            return None
+        length = int(lengths[0]) if lengths else 0
+        if length > FINDINGS_WRITE_BODY_MAX_BYTES:
+            self._refuse_findings_write(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, RULE_FINDINGS_WRITE_BODY, body_read=False)
+            return None
+        if not length:
+            return b""
+        try:
+            raw = self.rfile.read(length)
+        except OSError:
+            raw = b""
+        if len(raw) != length:
+            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_BODY, body_read=False)
+            return None
+        return raw
+
+    def _handle_findings_write(self) -> None:
+        """Decide one findings write and relay it to the listener.
+
+        After authentication, the role table, the gate of the task
+        credential, the drain and the exec pod. In order: the path part must
+        be one of FINDINGS_WRITE_ROUTES whole (else 404, as an unknown route);
+        the caller must pass findings_write_permitted (else 403 with the
+        rule); the request must have no query (else 400); the body must be
+        within the cap (else 413) and pass findings_write_body (else 400 for
+        its form, 403 for a publisher that is not the row's); the relay must
+        be configured (else 503). Only then is anything sent to the listener:
+        the body the broker built, or none. The answer is the listener's
+        status alone, with an empty body.
+        """
+        verb = findings_write_verb(self.command, self.path)
+        if verb is None:
+            self.close_connection = True
+            self._log_findings_write(HTTPStatus.NOT_FOUND, FINDINGS_OUTCOME_NO_ROUTE, rule=RULE_FINDINGS_WRITE_ROUTE)
+            self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
+            return
+        principal = self.principal
+        role = getattr(principal, "role", None)
+        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        streams = self.findings_write_streams
+        rule = findings_write_permitted(role, task, self.findings_read_pairs, streams, verb)
+        if rule is not None:
+            self._refuse_findings_write(HTTPStatus.FORBIDDEN, rule, body_read=False)
+            return
+        # findings_write_permitted found the row of the trigger's stream.
+        row = streams[task.trigger.stream]
+        target, separator, _ = self.path.partition("?")
+        if separator:
+            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_QUERY, body_read=False)
+            return
+        raw = self._read_findings_write_body()
+        if raw is None:
+            return
+        body, rule = findings_write_body(verb, raw, row)
+        if rule is not None:
+            status = HTTPStatus.FORBIDDEN if rule == RULE_FINDINGS_WRITE_PUBLISHER else HTTPStatus.BAD_REQUEST
+            self._refuse_findings_write(status, rule, body_read=True)
+            return
+        relay = self.findings_relay
+        try:
+            if relay is None:
+                raise FindingsRelayNotConfigured("no address of the listener")
+            status = relay.write(target, body)
+        except FindingsRelayNotConfigured as exc:
+            LOGGER.warning(FINDINGS_RELAY_NOT_CONFIGURED_LOG, exc)
+            self._log_findings_write(HTTPStatus.SERVICE_UNAVAILABLE, FINDINGS_OUTCOME_NOT_CONFIGURED)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": FINDINGS_LISTENER_UNCONFIGURED_MESSAGE, "code": FINDINGS_LISTENER_UNCONFIGURED_CODE},
+            )
+            return
+        except FindingsRelayTimeout as exc:
+            LOGGER.warning(FINDINGS_LISTENER_TIMED_OUT_LOG, exc)
+            self._log_findings_write(HTTPStatus.GATEWAY_TIMEOUT, FINDINGS_OUTCOME_TIMED_OUT)
+            self._json(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                {"error": FINDINGS_LISTENER_TIMEOUT_MESSAGE, "code": FINDINGS_LISTENER_TIMEOUT_CODE},
+            )
+            return
+        except FindingsRelayFault as exc:
+            LOGGER.warning(FINDINGS_LISTENER_FAILED_LOG, exc)
+            self._log_findings_write(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_FAILED)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        self._log_findings_write(status, FINDINGS_OUTCOME_RELAYED)
+        # The status alone, with no body: nothing of the listener's answer is passed on.
+        self._write_audit_report_answer(status, b"")
+
     def do_POST(self) -> None:  # noqa: N802
         principal = self._authenticated()
         if principal is None:
@@ -25387,6 +25830,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         if schedule_tool.is_route(self.path):
             self._handle_schedule_tool()
+            return
+        if is_findings_path(self.path):
+            self._handle_findings_write()
             return
         if self.path.startswith(mcp_policy.MCP_RELAY_PREFIX):
             self._handle_mcp_relay()
@@ -30526,6 +30972,7 @@ def serve(args: argparse.Namespace) -> None:
     # address of another form; an unset or empty allowlist admits no read.
     CredentialProxyHandler.findings_relay = findings_relay_from_env(role)
     CredentialProxyHandler.findings_read_pairs = findings_read_pairs_from_env()
+    CredentialProxyHandler.findings_write_streams = findings_write_streams_from_env()
     CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the

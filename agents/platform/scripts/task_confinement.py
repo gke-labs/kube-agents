@@ -939,6 +939,13 @@ def _global_admitted(command: tuple[str, ...], name: str, value: str | None) -> 
     return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION
 
 
+def _global_hint(command: tuple[str, ...], name: str) -> str:
+    """" or global" for the refusal of a fleet rollout read's ``--location`` (#11180), where
+    ``_global_admitted`` takes ``global``; nothing for any other read or flag, which may not name it.
+    Kept out of ``_contained_hint``, which the resource-path refusals and ``--zone``/``--region`` share."""
+    return f" or {_GLOBAL_LOCATION}" if command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG else ""
+
+
 def _location_contained(command: tuple[str, ...], value: str, target: "ClusterTarget") -> bool:
     """Whether a location flag's value other than the target's is admitted by containment."""
     if command in GCLOUD_REGION_OF_ZONE_COMMANDS:
@@ -1120,7 +1127,9 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
             and not _location_contained(command, value or "", target)
         ):
             raise ConfinementRefusal(
-                f"{name} must be this task's location, {target.location}{_contained_hint(command, target)}", flag=name
+                f"{name} must be this task's location, {target.location}"
+                f"{_contained_hint(command, target)}{_global_hint(command, name)}",
+                flag=name,
             )
         if name == GCLOUD_CLUSTER_FLAG and value != target.cluster:
             raise ConfinementRefusal(f"--cluster must be this task's cluster, {target.cluster}", flag=GCLOUD_CLUSTER_FLAG)
