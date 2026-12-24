@@ -208,3 +208,21 @@ d6cd3f9f9e0c61b80215950ed7cf848344285381 `spec.integration.repositories` takes 2
 23e7508ac50b420e510a4232c1909a452b3dd8c2 The PlatformAgent takes spec.harness.tuning.triage.watcherSubmit (off by default), and the auth callout's identity map schema moves to 11
 0230c1a15bbcbc59f49a1ce5e49b81e6407baf27 four runtime images (`a2a-worker`, `agent-sandbox`, `credential-proxy`, `replay-proxy`) move from Debian 13 to Ubuntu 26.04 LTS
 7659a79c02bcc0613237f4dc76554390fafa11d6 with `webConsole.gatewayTurns` on, the web console reads conversations and reports through the A2A gateway
+7238d843d8c4c5d972462c981c1f49cc82c6eedd session-kv's `POST /v1/incidents` refuses an `a2a-triage` write that sets `replace` or whose report offers no options
+862caeda92255aa9d2e8971895a6970c9c1a0c0e stockout diagnosis playbook in the cluster agent profile (opt-in for chat)
+c7cb6a6ed4a35d01da08af3b9cd6375ec930b860 the operator writes the credential proxy's ephemeral-storage request
+3dbf89dd15fcbe1c2e41941a966a17cdc1fbb2bf the helpers-cluster profile declares an optional start_namespace parameter
+903e38a4a8c5437991ecaeaf82fad6c6d5464368 the Hermes cron import keeps every job it can't make a running schedule from, as a never-run record with its original kept, rather than skipping it
+7b1b252d122fd6a105817d952a260371af91bb8a the obtainability-audit canary runs daily where the fleet-audit profile is enabled
+59d8fd3be65d2dd04a9f34f27a47ce84681a0cca the operator renders an onboarding-canary schedule, which doesn't run yet
+e575160d6acc05032d1405c4cfebe63398348dc8 the operator reads one pin document, `KUBE_AGENTS_PROFILE_PINS`, for the profiles gated built-in rows run on, replacing `HELPERS_PROFILE_IMAGE_REPOSITORIES`
+59d8fd3be65d2dd04a9f34f27a47ce84681a0cca the PlatformAgent CRD gains status.onboarding, for the first-boot onboarding run
+9bee1b1067410352c5ca1c07e80ec2d4cf9b75f2 the credential broker's location checks for region- and zone-level reads under a cluster target
+9dee1f0a98143e745434503abcd358868b6227f6 the fleet-wide cost analysis's scheduled run can read repositories on the fleet-audit profile
+aad3a8815f007807fbfc5b56db6a7f1bb7e7b222 the obtainability audit's scheduled run can read repositories on the fleet-audit profile
+27209a5e22b64f2e09427d576d528bae481bfa9a the stockout audit's scheduled run can read repositories on the fleet-audit profile
+da6e0bec6ef16dfd7cee610a0572452c343ef412 the schedule tool lists, pauses, resumes and deletes a person's own AgentSchedules from chat, and creates or changes one once the person confirms the exact schedule on a card; run refuses with nothing written until the operator fires user schedules
+8fcd14ec96620c9d489451248387b90cb11f5083 the security-patch audit's canary runs weekly where the fleet-audit profile is enabled
+87cab104f4da749ac73b017828c52c6bd7b9ab91 the task credential readers take an audit-report-read claim
+67ad2ee5e1c645e8186d83b5b16b2fe769ce70de The chart takes platformAgent.harness.tuning.triage.watcherSubmit, and with it on renders a triage AgentProfile; triage becomes a reserved profiles.custom name
+9021ab9b6c01101565a8d7065e43b1cd5297d774 the helpers profile lists the weekday recap script, which reads the event ledger through a gated broker route, and the operator gains its canary row, left out until the operator detects the findings listener

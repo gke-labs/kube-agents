@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hmac
 import importlib.util
+import bisect
+import functools
 import json
 import math
 import os
@@ -26,6 +28,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -44,6 +47,7 @@ import chat_notify
 import clean_merges
 import dial_state
 import findings_key
+import untrusted_text
 from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
 import findings_nudge_card
@@ -652,9 +656,9 @@ _INCIDENT_BRANCH_UNSAFE_RE = re.compile(r"[^a-z0-9-]+")
 # exact words, and no other report template uses them, so a report that keeps
 # them is read the same way by all three and one that drops them by none.
 TRIAGE_OPEN_PR_MARKER = "is being opened automatically"
-# What an event payload's missing fields read as. `_triage_task_body` and
-# `_build_agent_query` inline the same values; the pull-request card names
-# them so the three cards for one incident describe it the same way.
+# What an event payload's missing fields read as. `_event_prompt_fields` applies
+# them for every event prompt and card, so the three cards for one incident
+# describe it the same way.
 TRIAGE_DEFAULT_REASON = "Unknown"
 TRIAGE_DEFAULT_NAMESPACE = "default"
 TRIAGE_DEFAULT_KIND = "Pod"
@@ -3190,6 +3194,9 @@ def _remind_fix_pull_request(session_id: str, workload: str, reason: str, url: s
     platform, chat_id, thread_id = _lookup_session_routing(session_id)
     if not (platform and thread_id) or not _claim_fix_pull_request_reminder(session_id):
         return
+    # The workload and reason are the Event's own data, and the reminder can
+    # reach a model when a member quotes it in a reply, so both are defanged.
+    workload, reason = _defang_event_field(workload), _defang_event_field(reason)
     message = f"`{workload}` is still failing ({reason}). The fix is waiting for review: {url}"
     if _send_to_chat(platform, message, chat_id, thread_id, timeout=FIX_PR_REMINDER_SEND_TIMEOUT_S) is None:
         logger.warning(f"Could not remind session {session_id}'s thread that {url} is waiting for review")
@@ -4283,6 +4290,420 @@ def _create_gateway_session(api_url: str, session_id: str, headers: Dict[str, st
         return _gateway_failure(exc, turn_sent=False)
 
 
+# The event triage prompts' defang (#10644). An event's object path, reason
+# and message are written by whoever wrote the Event, so each reaches the
+# prompts below as one line of data: invisible and control characters
+# stripped (untrusted_text.strip_unsafe), the text NFKC-normalised, the
+# default-ignorables below removed, the shared prompt tokens blunted
+# (untrusted_text.LLM_PROMPT_DELIMITER_TOKENS), and a backtick, tab or line
+# break replaced with DRIFT_DEFANG_PLACEHOLDER, as _defang_drift_field does,
+# a run of three or more line characters shortened to two and the words
+# "task body" blunted, which blunts the common spellings of the copy-verbatim
+# markers (--- BEGIN/END ... TASK BODY ---) that bound the card body;
+# then the prompt tokens, the control tokens and those words replaced once
+# more wherever the token view (_blunt_through_view) shows them; then cut.
+# The field cap is room for a Kubernetes name (253 characters).
+EVENT_FIELD_MAX_CHARS = 256
+EVENT_MESSAGE_MAX_CHARS = 2048
+_EVENT_PROMPT_TOKENS = tuple(
+    (re.compile(pattern, re.IGNORECASE), replacement)
+    for pattern, replacement in untrusted_text.LLM_PROMPT_DELIMITER_TOKENS
+)
+_EVENT_UNSAFE_CHARS_RE = re.compile(r"[`\r\n\t]")
+# The marker guard. A run of three or more line characters, spaces allowed
+# between, is shortened to "--": the Unicode dashes (_EVENT_PD_DASHES), the
+# minus signs, the hyphen bullet, the low line, macrons and overlines, the
+# katakana prolonged sound mark, every box-drawing and block character
+# (U+2500-U+259F, vertical and shaded ones included), the horizontal line
+# extension and scan lines, and the combining horizontal marks NFKC leaves
+# behind a spaced overline or macron. Only runs change, so an ordinary value
+# keeps its own dash or underscore; a run of three or more drawing characters,
+# such as a progress bar, is shortened too, unless a letter or digit sits on
+# both sides of it (part of an identifier such as a Kubernetes name). The
+# marker's words are blunted in any case, with at least one separator between
+# them, with some lookalike letters (for example Cyrillic,
+# Greek, small capitals, Cherokee, Lisu, full-width) matched as their Latin
+# letter. Both lists are hand-kept, so they blunt the common spellings rather
+# than every possible one.
+# Every Unicode Pd character as of Unicode 16; a test fails when this Python's
+# Unicode tables hold one that is missing here.
+_EVENT_PD_DASHES = (
+    "\\-\u058a\u05be\u1400\u1806\u2010-\u2015\u2e17\u2e1a\u2e3a\u2e3b\u2e40\u2e5d"
+    "\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0d\U00010d6e\U00010ead"
+)
+_EVENT_LINE_CHARS = (
+    _EVENT_PD_DASHES
+    + "\u2212\u2796\u2043\u005f\u00af\u02c9\u02cd\u02d7\u203e\uffe3\u30fc"
+    # Every box-drawing and block character, not only the horizontal ones,
+    # so a line drawn from any of them is caught.
+    + "\u2500-\u259f\u23af\u23ba-\u23bd\u23e4"
+    + "\u0304\u0305\u0331-\u0333\u0335\u0336\u033f"
+)
+_EVENT_LINE_RUN = f"[{_EVENT_LINE_CHARS}](?:\\s*[{_EVENT_LINE_CHARS}]){{2,}}"
+# A run with a letter or digit right before it and right after it is part of
+# an identifier (a Kubernetes name may hold "---"), not a marker's line, and
+# is kept; the words rule still blunts a marker's words around it.
+_EVENT_MARKER_LINES_RE = re.compile(_EVENT_LINE_RUN)
+
+
+def _shorten_line_runs(text: str) -> str:
+    """Each maximal run shortened to "--", unless a letter or digit sits right
+    before it and right after it."""
+
+    def shorten(match: "re.Match[str]") -> str:
+        start, end = match.span()
+        before = text[start - 1] if start else ""
+        after = text[end] if end < len(text) else ""
+        if before.isalnum() and after.isalnum():
+            return match.group(0)
+        return "--"
+
+    return _EVENT_MARKER_LINES_RE.sub(shorten, text)
+# Default-ignorable characters untrusted_text.strip_unsafe leaves in, which
+# render as nothing and so could sit between a marker's characters: the
+# variation selectors, the Mongolian free variation selectors, the Khmer
+# inherent vowels, the Hangul fillers (NFKC maps the compatibility fillers to
+# U+1160), the unassigned U+FFF0-U+FFF8, and the shorthand and musical format
+# controls. strip_unsafe already removes the supplementary variation selectors
+# (with the tag block) and U+180E. A subset of what the gateway refuses in a confirm (confirm.go).
+_EVENT_IGNORABLE_RE = re.compile(
+    "[\ufe00-\ufe0f\u180b-\u180f\u17b4\u17b5\u115f\u1160\u3164\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a]"
+)
+_EVENT_MARKER_LETTERS = {
+    "t": "t\u0442\u03c4\u1d1b\u13a2\ua4d4\uff34\uff54",
+    "a": "a\u0430\u03b1\u1d00\u13aa\u0251\ua4ee\uff21\uff41",
+    "s": "s\u0455\ua731\u13da\ua4e2\uff33\uff53",
+    "k": "k\u043a\u03ba\u1d0b\u13e6\u0138\ua4d7\uff2b\uff4b",
+    "b": "b\u0432\u03b2\u0299\u13f4\u044c\u0185\ua4d0\uff22\uff42",
+    "o": "o0\u043e\u03bf\u1d0f\u2c9f\u03c3\u0585\u13be\ua4f3\uff2f\uff4f\uff10",
+    "d": "d\u0501\u13a0\u1d05\ua4d3\uff24\uff44",
+    "y": "y\u0443\u03b3\u04af\u028f\u03c5\u13a9\ua4ec\uff39\uff59",
+}
+
+
+def _event_marker_word(word: str) -> str:
+    return "".join(f"[{_EVENT_MARKER_LETTERS[ch]}]" for ch in word)
+
+
+_EVENT_MARKER_WORDS_RE = re.compile(
+    _event_marker_word("task") + r"[\W_]+" + _event_marker_word("body"), re.IGNORECASE
+)
+
+
+def _blunt_markers(text: str) -> str:
+    """`text` with the default-ignorables removed, line runs shortened and the
+    marker's words blunted (the comments above say what each rule covers)."""
+    text = _EVENT_IGNORABLE_RE.sub("", text)
+    text = _shorten_line_runs(text)
+    return _EVENT_MARKER_WORDS_RE.sub("task-body", text)
+
+
+# The token view: what the token and marker-word checks read. Each character
+# is decomposed (NFKD), its combining marks (Mn, Me, Mc), format characters
+# (Cf), control characters (Cc), default-ignorable, private-use (Co) and
+# unassigned (Cn) code points and the braille blank, from the literal table
+# below, are dropped, and the rest is composed again (NFKC), one character at
+# a time. So a compatibility form, a mark, a format character, a control, an
+# ignorable or a code point with no visible form placed in or after a token's
+# characters does not hide the token from the check. Only those are dropped;
+# a lookalike letter from another script is not mapped (the marker words'
+# own list covers some). A match in the view is replaced in the original
+# text, over exactly the characters it came from, so the rest of a value
+# keeps its own form.
+# The dropped set: every code point in Mn, Me, Mc, Cf, Cc, Co or Cn, or with
+# the Default_Ignorable_Code_Point property, and U+2800, as of Unicode 17.0.0,
+# as inclusive hex ranges, held as ranges and searched (never expanded). It
+# is a literal so every runtime drops the same set whatever Unicode version
+# its own tables are at, and any other copy in the tree is pinned to the
+# same SHA-256. Tests pin its count (954981 code points) and the SHA-256 of
+# its "XXXX-YYYY\n" lines
+# (5844e737a0eab556fe6d82ba1b001769e970e0f7ad2922a852e9d129ef67fad6), and
+# fail ("Unicode added a member: regenerate the table") when this runtime's
+# category tables hold a member it lacks, Cn aside (an older runtime's Cn
+# holds code points 17.0 assigned). Python has no Default_Ignorable table, so
+# the members this runtime assigns to none of those categories are pinned by
+# their own count and SHA-256, at every Unicode version, and fail ("Unicode
+# assigned a table member: regenerate the table") when that set changes. To
+# regenerate, run this Go program with a newer toolchain and replace the ranges:
+#     cats := []*unicode.RangeTable{unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Co, unicode.Other_Default_Ignorable_Code_Point}
+#     assigned := []*unicode.RangeTable{unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs}
+#     for r := rune(0); r <= unicode.MaxRune; r++ {
+#         if unicode.In(r, cats...) || r == 0x2800 || !unicode.In(r, assigned...) { /* merge into ranges */ }
+#     }
+#     // print each range as "%04X-%04X\n"; the SHA-256 is over those lines.
+_TOKEN_VIEW_DROPPED_RANGES = (
+    "0000-001F 007F-009F 00AD-00AD 0300-036F 0378-0379 0380-0383 038B-038B 038D-038D 03A2-03A2 "
+    "0483-0489 0530-0530 0557-0558 058B-058C 0590-05BD 05BF-05BF 05C1-05C2 05C4-05C5 05C7-05CF "
+    "05EB-05EE 05F5-0605 0610-061A 061C-061C 064B-065F 0670-0670 06D6-06DD 06DF-06E4 06E7-06E8 "
+    "06EA-06ED 070E-070F 0711-0711 0730-074C 07A6-07B0 07B2-07BF 07EB-07F3 07FB-07FD 0816-0819 "
+    "081B-0823 0825-0827 0829-082F 083F-083F 0859-085D 085F-085F 086B-086F 0890-089F 08CA-0903 "
+    "093A-093C 093E-094F 0951-0957 0962-0963 0981-0984 098D-098E 0991-0992 09A9-09A9 09B1-09B1 "
+    "09B3-09B5 09BA-09BC 09BE-09CD 09CF-09DB 09DE-09DE 09E2-09E5 09FE-0A04 0A0B-0A0E 0A11-0A12 "
+    "0A29-0A29 0A31-0A31 0A34-0A34 0A37-0A37 0A3A-0A58 0A5D-0A5D 0A5F-0A65 0A70-0A71 0A75-0A75 "
+    "0A77-0A84 0A8E-0A8E 0A92-0A92 0AA9-0AA9 0AB1-0AB1 0AB4-0AB4 0ABA-0ABC 0ABE-0ACF 0AD1-0ADF "
+    "0AE2-0AE5 0AF2-0AF8 0AFA-0B04 0B0D-0B0E 0B11-0B12 0B29-0B29 0B31-0B31 0B34-0B34 0B3A-0B3C "
+    "0B3E-0B5B 0B5E-0B5E 0B62-0B65 0B78-0B82 0B84-0B84 0B8B-0B8D 0B91-0B91 0B96-0B98 0B9B-0B9B "
+    "0B9D-0B9D 0BA0-0BA2 0BA5-0BA7 0BAB-0BAD 0BBA-0BCF 0BD1-0BE5 0BFB-0C04 0C0D-0C0D 0C11-0C11 "
+    "0C29-0C29 0C3A-0C3C 0C3E-0C57 0C5B-0C5B 0C5E-0C5F 0C62-0C65 0C70-0C76 0C81-0C83 0C8D-0C8D "
+    "0C91-0C91 0CA9-0CA9 0CB4-0CB4 0CBA-0CBC 0CBE-0CDB 0CDF-0CDF 0CE2-0CE5 0CF0-0CF0 0CF3-0D03 "
+    "0D0D-0D0D 0D11-0D11 0D3B-0D3C 0D3E-0D4D 0D50-0D53 0D57-0D57 0D62-0D65 0D80-0D84 0D97-0D99 "
+    "0DB2-0DB2 0DBC-0DBC 0DBE-0DBF 0DC7-0DE5 0DF0-0DF3 0DF5-0E00 0E31-0E31 0E34-0E3E 0E47-0E4E "
+    "0E5C-0E80 0E83-0E83 0E85-0E85 0E8B-0E8B 0EA4-0EA4 0EA6-0EA6 0EB1-0EB1 0EB4-0EBC 0EBE-0EBF "
+    "0EC5-0EC5 0EC7-0ECF 0EDA-0EDB 0EE0-0EFF 0F18-0F19 0F35-0F35 0F37-0F37 0F39-0F39 0F3E-0F3F "
+    "0F48-0F48 0F6D-0F84 0F86-0F87 0F8D-0FBD 0FC6-0FC6 0FCD-0FCD 0FDB-0FFF 102B-103E 1056-1059 "
+    "105E-1060 1062-1064 1067-106D 1071-1074 1082-108D 108F-108F 109A-109D 10C6-10C6 10C8-10CC "
+    "10CE-10CF 115F-1160 1249-1249 124E-124F 1257-1257 1259-1259 125E-125F 1289-1289 128E-128F "
+    "12B1-12B1 12B6-12B7 12BF-12BF 12C1-12C1 12C6-12C7 12D7-12D7 1311-1311 1316-1317 135B-135F "
+    "137D-137F 139A-139F 13F6-13F7 13FE-13FF 169D-169F 16F9-16FF 1712-171E 1732-1734 1737-173F "
+    "1752-175F 176D-176D 1771-177F 17B4-17D3 17DD-17DF 17EA-17EF 17FA-17FF 180B-180F 181A-181F "
+    "1879-187F 1885-1886 18A9-18A9 18AB-18AF 18F6-18FF 191F-193F 1941-1943 196E-196F 1975-197F "
+    "19AC-19AF 19CA-19CF 19DB-19DD 1A17-1A1D 1A55-1A7F 1A8A-1A8F 1A9A-1A9F 1AAE-1B04 1B34-1B44 "
+    "1B4D-1B4D 1B6B-1B73 1B80-1B82 1BA1-1BAD 1BE6-1BFB 1C24-1C3A 1C4A-1C4C 1C8B-1C8F 1CBB-1CBC "
+    "1CC8-1CD2 1CD4-1CE8 1CED-1CED 1CF4-1CF4 1CF7-1CF9 1CFB-1CFF 1DC0-1DFF 1F16-1F17 1F1E-1F1F "
+    "1F46-1F47 1F4E-1F4F 1F58-1F58 1F5A-1F5A 1F5C-1F5C 1F5E-1F5E 1F7E-1F7F 1FB5-1FB5 1FC5-1FC5 "
+    "1FD4-1FD5 1FDC-1FDC 1FF0-1FF1 1FF5-1FF5 1FFF-1FFF 200B-200F 202A-202E 2060-206F 2072-2073 "
+    "208F-208F 209D-209F 20C2-20FF 218C-218F 242A-243F 244B-245F 2800-2800 2B74-2B75 2CEF-2CF1 "
+    "2CF4-2CF8 2D26-2D26 2D28-2D2C 2D2E-2D2F 2D68-2D6E 2D71-2D7F 2D97-2D9F 2DA7-2DA7 2DAF-2DAF "
+    "2DB7-2DB7 2DBF-2DBF 2DC7-2DC7 2DCF-2DCF 2DD7-2DD7 2DDF-2DFF 2E5E-2E7F 2E9A-2E9A 2EF4-2EFF "
+    "2FD6-2FEF 302A-302F 3040-3040 3097-309A 3100-3104 3130-3130 3164-3164 318F-318F 31E6-31EE "
+    "321F-321F A48D-A48F A4C7-A4CF A62C-A63F A66F-A672 A674-A67D A69E-A69F A6F0-A6F1 A6F8-A6FF "
+    "A7DD-A7F0 A802-A802 A806-A806 A80B-A80B A823-A827 A82C-A82F A83A-A83F A878-A881 A8B4-A8CD "
+    "A8DA-A8F1 A8FF-A8FF A926-A92D A947-A95E A97D-A983 A9B3-A9C0 A9CE-A9CE A9DA-A9DD A9E5-A9E5 "
+    "A9FF-A9FF AA29-AA3F AA43-AA43 AA4C-AA4F AA5A-AA5B AA7B-AA7D AAB0-AAB0 AAB2-AAB4 AAB7-AAB8 "
+    "AABE-AABF AAC1-AAC1 AAC3-AADA AAEB-AAEF AAF5-AB00 AB07-AB08 AB0F-AB10 AB17-AB1F AB27-AB27 "
+    "AB2F-AB2F AB6C-AB6F ABE3-ABEA ABEC-ABEF ABFA-ABFF D7A4-D7AF D7C7-D7CA D7FC-D7FF E000-F8FF "
+    "FA6E-FA6F FADA-FAFF FB07-FB12 FB18-FB1C FB1E-FB1E FB37-FB37 FB3D-FB3D FB3F-FB3F FB42-FB42 "
+    "FB45-FB45 FDD0-FDEF FE00-FE0F FE1A-FE2F FE53-FE53 FE67-FE67 FE6C-FE6F FE75-FE75 FEFD-FF00 "
+    "FFA0-FFA0 FFBF-FFC1 FFC8-FFC9 FFD0-FFD1 FFD8-FFD9 FFDD-FFDF FFE7-FFE7 FFEF-FFFB FFFE-FFFF "
+    "1000C-1000C 10027-10027 1003B-1003B 1003E-1003E 1004E-1004F 1005E-1007F 100FB-100FF 10103-10106 10134-10136 "
+    "1018F-1018F 1019D-1019F 101A1-101CF 101FD-1027F 1029D-1029F 102D1-102E0 102FC-102FF 10324-1032C 1034B-1034F "
+    "10376-1037F 1039E-1039E 103C4-103C7 103D6-103FF 1049E-1049F 104AA-104AF 104D4-104D7 104FC-104FF 10528-1052F "
+    "10564-1056E 1057B-1057B 1058B-1058B 10593-10593 10596-10596 105A2-105A2 105B2-105B2 105BA-105BA 105BD-105BF "
+    "105F4-105FF 10737-1073F 10756-1075F 10768-1077F 10786-10786 107B1-107B1 107BB-107FF 10806-10807 10809-10809 "
+    "10836-10836 10839-1083B 1083D-1083E 10856-10856 1089F-108A6 108B0-108DF 108F3-108F3 108F6-108FA 1091C-1091E "
+    "1093A-1093E 1095A-1097F 109B8-109BB 109D0-109D1 10A01-10A0F 10A14-10A14 10A18-10A18 10A36-10A3F 10A49-10A4F "
+    "10A59-10A5F 10AA0-10ABF 10AE5-10AEA 10AF7-10AFF 10B36-10B38 10B56-10B57 10B73-10B77 10B92-10B98 10B9D-10BA8 "
+    "10BB0-10BFF 10C49-10C7F 10CB3-10CBF 10CF3-10CF9 10D24-10D2F 10D3A-10D3F 10D66-10D6D 10D86-10D8D 10D90-10E5F "
+    "10E7F-10E7F 10EAA-10EAC 10EAE-10EAF 10EB2-10EC1 10EC8-10ECF 10ED9-10EFF 10F28-10F2F 10F46-10F50 10F5A-10F6F "
+    "10F82-10F85 10F8A-10FAF 10FCC-10FDF 10FF7-11002 11038-11046 1104E-11051 11070-11070 11073-11074 11076-11082 "
+    "110B0-110BA 110BD-110BD 110C2-110CF 110E9-110EF 110FA-11102 11127-11135 11145-11146 11148-1114F 11173-11173 "
+    "11177-11182 111B3-111C0 111C9-111CC 111CE-111CF 111E0-111E0 111F5-111FF 11212-11212 1122C-11237 1123E-1123E "
+    "11241-1127F 11287-11287 11289-11289 1128E-1128E 1129E-1129E 112AA-112AF 112DF-112EF 112FA-11304 1130D-1130E "
+    "11311-11312 11329-11329 11331-11331 11334-11334 1133A-1133C 1133E-1134F 11351-1135C 11362-1137F 1138A-1138A "
+    "1138C-1138D 1138F-1138F 113B6-113B6 113B8-113D0 113D2-113D2 113D6-113D6 113D9-113FF 11435-11446 1145C-1145C "
+    "1145E-1145E 11462-1147F 114B0-114C3 114C8-114CF 114DA-1157F 115AF-115C0 115DC-115FF 11630-11640 11645-1164F "
+    "1165A-1165F 1166D-1167F 116AB-116B7 116BA-116BF 116CA-116CF 116E4-116FF 1171B-1172F 11747-117FF 1182C-1183A "
+    "1183C-1189F 118F3-118FE 11907-11908 1190A-1190B 11914-11914 11917-11917 11930-1193E 11940-11940 11942-11943 "
+    "11947-1194F 1195A-1199F 119A8-119A9 119D1-119E0 119E4-119FF 11A01-11A0A 11A33-11A39 11A3B-11A3E 11A47-11A4F "
+    "11A51-11A5B 11A8A-11A99 11AA3-11AAF 11AF9-11AFF 11B0A-11BBF 11BE2-11BEF 11BFA-11BFF 11C09-11C09 11C2F-11C3F "
+    "11C46-11C4F 11C6D-11C6F 11C90-11CFF 11D07-11D07 11D0A-11D0A 11D31-11D45 11D47-11D4F 11D5A-11D5F 11D66-11D66 "
+    "11D69-11D69 11D8A-11D97 11D99-11D9F 11DAA-11DAF 11DDC-11DDF 11DEA-11EDF 11EF3-11EF6 11EF9-11F01 11F03-11F03 "
+    "11F11-11F11 11F34-11F42 11F5A-11FAF 11FB1-11FBF 11FF2-11FFE 1239A-123FF 1246F-1246F 12475-1247F 12544-12F8F "
+    "12FF3-12FFF 13430-13440 13447-1345F 143FB-143FF 14647-160FF 1611E-1612F 1613A-167FF 16A39-16A3F 16A5F-16A5F "
+    "16A6A-16A6D 16ABF-16ABF 16ACA-16ACF 16AEE-16AF4 16AF6-16AFF 16B30-16B36 16B46-16B4F 16B5A-16B5A 16B62-16B62 "
+    "16B78-16B7C 16B90-16D3F 16D7A-16E3F 16E9B-16E9F 16EB9-16EBA 16ED4-16EFF 16F4B-16F4F 16F51-16F92 16FA0-16FDF "
+    "16FE4-16FF1 16FF7-16FFF 18CD6-18CFE 18D1F-18D7F 18DF3-1AFEF 1AFF4-1AFF4 1AFFC-1AFFC 1AFFF-1AFFF 1B123-1B131 "
+    "1B133-1B14F 1B153-1B154 1B156-1B163 1B168-1B16F 1B2FC-1BBFF 1BC6B-1BC6F 1BC7D-1BC7F 1BC89-1BC8F 1BC9A-1BC9B "
+    "1BC9D-1BC9E 1BCA0-1CBFF 1CCFD-1CCFF 1CEB4-1CEB9 1CED1-1CEDF 1CEF1-1CF4F 1CFC4-1CFFF 1D0F6-1D0FF 1D127-1D128 "
+    "1D165-1D169 1D16D-1D182 1D185-1D18B 1D1AA-1D1AD 1D1EB-1D1FF 1D242-1D244 1D246-1D2BF 1D2D4-1D2DF 1D2F4-1D2FF "
+    "1D357-1D35F 1D379-1D3FF 1D455-1D455 1D49D-1D49D 1D4A0-1D4A1 1D4A3-1D4A4 1D4A7-1D4A8 1D4AD-1D4AD 1D4BA-1D4BA "
+    "1D4BC-1D4BC 1D4C4-1D4C4 1D506-1D506 1D50B-1D50C 1D515-1D515 1D51D-1D51D 1D53A-1D53A 1D53F-1D53F 1D545-1D545 "
+    "1D547-1D549 1D551-1D551 1D6A6-1D6A7 1D7CC-1D7CD 1DA00-1DA36 1DA3B-1DA6C 1DA75-1DA75 1DA84-1DA84 1DA8C-1DEFF "
+    "1DF1F-1DF24 1DF2B-1E02F 1E06E-1E0FF 1E12D-1E136 1E13E-1E13F 1E14A-1E14D 1E150-1E28F 1E2AE-1E2BF 1E2EC-1E2EF "
+    "1E2FA-1E2FE 1E300-1E4CF 1E4EC-1E4EF 1E4FA-1E5CF 1E5EE-1E5EF 1E5FB-1E5FE 1E600-1E6BF 1E6DF-1E6DF 1E6E3-1E6E3 "
+    "1E6E6-1E6E6 1E6EE-1E6EF 1E6F5-1E6FD 1E700-1E7DF 1E7E7-1E7E7 1E7EC-1E7EC 1E7EF-1E7EF 1E7FF-1E7FF 1E8C5-1E8C6 "
+    "1E8D0-1E8FF 1E944-1E94A 1E94C-1E94F 1E95A-1E95D 1E960-1EC70 1ECB5-1ED00 1ED3E-1EDFF 1EE04-1EE04 1EE20-1EE20 "
+    "1EE23-1EE23 1EE25-1EE26 1EE28-1EE28 1EE33-1EE33 1EE38-1EE38 1EE3A-1EE3A 1EE3C-1EE41 1EE43-1EE46 1EE48-1EE48 "
+    "1EE4A-1EE4A 1EE4C-1EE4C 1EE50-1EE50 1EE53-1EE53 1EE55-1EE56 1EE58-1EE58 1EE5A-1EE5A 1EE5C-1EE5C 1EE5E-1EE5E "
+    "1EE60-1EE60 1EE63-1EE63 1EE65-1EE66 1EE6B-1EE6B 1EE73-1EE73 1EE78-1EE78 1EE7D-1EE7D 1EE7F-1EE7F 1EE8A-1EE8A "
+    "1EE9C-1EEA0 1EEA4-1EEA4 1EEAA-1EEAA 1EEBC-1EEEF 1EEF2-1EFFF 1F02C-1F02F 1F094-1F09F 1F0AF-1F0B0 1F0C0-1F0C0 "
+    "1F0D0-1F0D0 1F0F6-1F0FF 1F1AE-1F1E5 1F203-1F20F 1F23C-1F23F 1F249-1F24F 1F252-1F25F 1F266-1F2FF 1F6D9-1F6DB "
+    "1F6ED-1F6EF 1F6FD-1F6FF 1F7DA-1F7DF 1F7EC-1F7EF 1F7F1-1F7FF 1F80C-1F80F 1F848-1F84F 1F85A-1F85F 1F888-1F88F "
+    "1F8AE-1F8AF 1F8BC-1F8BF 1F8C2-1F8CF 1F8D9-1F8FF 1FA58-1FA5F 1FA6E-1FA6F 1FA7D-1FA7F 1FA8B-1FA8D 1FAC7-1FAC7 "
+    "1FAC9-1FACC 1FADD-1FADE 1FAEB-1FAEE 1FAF9-1FAFF 1FB93-1FB93 1FBFB-1FFFF 2A6E0-2A6FF 2B81E-2B81F 2CEAE-2CEAF "
+    "2EBE1-2EBEF 2EE5E-2F7FF 2FA1E-2FFFF 3134B-3134F 3347A-10FFFF"
+)
+_TOKEN_VIEW_DROPPED_BOUNDS = tuple(
+    (int(lo, 16), int(hi, 16)) for lo, hi in (r.split("-") for r in _TOKEN_VIEW_DROPPED_RANGES.split())
+)
+_TOKEN_VIEW_DROPPED_STARTS = tuple(lo for lo, _ in _TOKEN_VIEW_DROPPED_BOUNDS)
+
+
+def _token_view_dropped(ch: str) -> bool:
+    """Whether the token view drops `ch` (one code point)."""
+    cp = ord(ch)
+    i = bisect.bisect_right(_TOKEN_VIEW_DROPPED_STARTS, cp) - 1
+    return i >= 0 and cp <= _TOKEN_VIEW_DROPPED_BOUNDS[i][1]
+
+
+@functools.lru_cache(maxsize=4096)
+def _token_view_piece(ch: str) -> str:
+    """One character's part of the token view."""
+    kept = "".join(c for c in unicodedata.normalize("NFKD", ch) if not _token_view_dropped(c))
+    return unicodedata.normalize("NFKC", kept)
+
+
+def _token_view_char(ch: str) -> str:
+    """One character's part of the token view; printable ASCII is itself."""
+    return ch if " " <= ch <= "~" else _token_view_piece(ch)
+
+
+def _token_view_map(text: str) -> "tuple[str, list[int]]":
+    """`text`'s token view, and for each character of the view the index of
+    the character of `text` it came from."""
+    pieces: list[str] = []
+    owners: list[int] = []
+    for i, ch in enumerate(text):
+        piece = _token_view_char(ch)
+        pieces.append(piece)
+        owners.extend([i] * len(piece))
+    return "".join(pieces), owners
+
+
+def _blunt_through_view(text: str, patterns: Any) -> str:
+    """`text` with every match of `patterns` ((regex, replacement) pairs) found
+    in its token view replaced, over the original characters the match came
+    from and the dropped characters right after them. Text outside a match is
+    returned as it was, byte for byte. Where two matches overlap, the one
+    starting first (then the earlier pattern) wins."""
+    if text.isascii() and text.isprintable():
+        view, owners = text, None
+    else:
+        view, owners = _token_view_map(text)
+    found = []
+    for order, (pattern, replacement) in enumerate(patterns):
+        for m in pattern.finditer(view):
+            if m.end() > m.start():
+                found.append((m.start(), order, m.end(), replacement))
+    if not found:
+        return text
+    found.sort()
+    out: list[str] = []
+    last = 0
+    view_last = 0
+    for vstart, _, vend, replacement in found:
+        if vstart < view_last:
+            continue
+        view_last = vend
+        if owners is None:
+            start, end = vstart, vend
+        else:
+            start, end = owners[vstart], owners[vend - 1] + 1
+            # The dropped characters right after a match go with it, so no
+            # mark or format character is left on the replacement.
+            while end < len(text) and not _token_view_char(text[end]):
+                end += 1
+        start = max(start, last)
+        out.append(text[last:start])
+        out.append(replacement)
+        last = max(end, start)
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _event_view_patterns() -> "list[tuple[re.Pattern[str], str]]":
+    """The prompt tokens, the control tokens and the marker's words, as the
+    token view is checked for them."""
+    return [*_EVENT_PROMPT_TOKENS, (_CONTROL_TOKEN_RE, "[token]"), (_EVENT_MARKER_WORDS_RE, "task-body")]
+
+
+# The lines of a copy-verbatim query the guard leaves alone: the markers, and
+# a Markdown rule on a line of its own. A field cannot make a line of its own
+# (_defang_drift_field replaces its line breaks), so these come only from the
+# template.
+_COPY_TEMPLATE_LINES_RE = re.compile(
+    r"--- (?:BEGIN|END) (?:PULL REQUEST )?TASK BODY(?: \(copy verbatim\))? ---|---"
+)
+
+
+# The characters NFKC turns into a backtick (the full-width grave accent and
+# the Greek varia; a test checks there are no others). A field's own defang
+# replaces only the ASCII backtick, so these are replaced before the guard
+# normalises a line, or a guarded line could gain a backtick.
+_NFKC_BACKTICK_RE = re.compile("[\uff40\u1fef]")
+_COPY_LINE_CONTROLS_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _guard_copy_line(line: str) -> str:
+    """One non-template line of a drift or stall query, guarded. The guard reads
+    the line as _defang_event_field would leave it (invisible, control and
+    default-ignorable characters removed, NFKC-normalised); a line holding no
+    marker material that way is returned as it was, byte for byte. Otherwise
+    the guarded form is returned, with the token filters run again, since the
+    removals can rejoin a token the field's own filter saw split. A token or
+    the marker's words that the line's token view shows, a control or mark
+    between its characters included, is replaced over its own characters
+    first, and the rest of the line keeps its form."""
+    line = _blunt_through_view(line, _event_view_patterns())
+    # Control characters become the placeholder first, so strip_unsafe cannot
+    # remove a whole escape sequence, and the text inside it, from the view.
+    raw = _COPY_LINE_CONTROLS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, _NFKC_BACKTICK_RE.sub(DRIFT_DEFANG_PLACEHOLDER, line))
+    view = _EVENT_IGNORABLE_RE.sub("", unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(raw)))
+    guarded = _blunt_through_view(_blunt_markers(view), _event_view_patterns())
+    if guarded == view:
+        return line
+    guarded = _CONTROL_TOKEN_RE.sub("[token]", guarded)
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        guarded = pattern.sub(replacement, guarded)
+    return guarded
+
+
+def _guard_copy_query(query: str) -> str:
+    """The drift and stall queries' marker guard. Their fields go through
+    _defang_drift_field, whose output is also stored and matched on (ledger
+    rows, the stall fold), so the guard runs here instead, on the composed
+    query, line by line, leaving the template lines above as they are. A line
+    with no marker material is unchanged, so an ordinary query is too."""
+    return "\n".join(
+        line if _COPY_TEMPLATE_LINES_RE.fullmatch(line) else _guard_copy_line(line) for line in query.split("\n")
+    )
+
+
+def _defang_event_field(value: Any, max_chars: int = EVENT_FIELD_MAX_CHARS) -> str:
+    """One Event-supplied value made safe to put on a prompt line of its own."""
+    text = "" if value is None else str(value)
+    text = unicodedata.normalize("NFKC", untrusted_text.strip_unsafe(text))
+    # Before the token list, so a character that renders as nothing cannot
+    # split a token past it and rejoin it when removed later.
+    text = _EVENT_IGNORABLE_RE.sub("", text)
+    for pattern, replacement in _EVENT_PROMPT_TOKENS:
+        text = pattern.sub(replacement, text)
+    text = _EVENT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
+    text = _blunt_markers(text)
+    # Then through the token view, so a token or the marker's words hidden by
+    # a mark, a format or control character or a compatibility form is
+    # replaced too, and the rest of the value keeps its form.
+    text = _blunt_through_view(text, _event_view_patterns())
+    if len(text) > max_chars:
+        text = text[:max_chars] + "…"
+    return text
+
+
+class _EventPromptFields(NamedTuple):
+    """The Event's fields as the triage prompts quote them, each defanged."""
+
+    reason: str
+    namespace: str
+    kind: str
+    name: str
+    message: str
+
+    @property
+    def object_ref(self) -> str:
+        return f"{self.namespace}/{self.kind}/{self.name}"
+
+
+def _event_prompt_fields(payload: Dict[str, Any]) -> _EventPromptFields:
+    """The event payload's reason, object and message for a triage prompt."""
+    return _EventPromptFields(
+        reason=_defang_event_field(payload.get("reason") or TRIAGE_DEFAULT_REASON),
+        namespace=_defang_event_field(payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE),
+        kind=_defang_event_field(payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND),
+        name=_defang_event_field(payload.get("name") or ""),
+        message=_defang_event_field(payload.get("message") or "", EVENT_MESSAGE_MAX_CHARS),
+    )
+
+
 def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) -> str:
     """The kanban card body the front door files for the failing cluster's agent.
 
@@ -4389,11 +4810,10 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     expression's literals as the template, and a conditional inside it would put
     both arms into one exemplar.
     """
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
-    message = payload.get("message") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, message = event.reason, event.message
+    # The cluster and project are stamped by the watcher from its own
+    # configuration, not read off the Event, so they are left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
     # The watcher stamps the cluster's own project on the event; with a scope declared
     # (docs/designs/multi-project-scope.md) that is not always the project this pod runs
@@ -4403,7 +4823,7 @@ def _triage_task_body(payload: Dict[str, Any], open_pull_request: bool = False) 
     workloads_project_query = f"?project={gcp_project}" if gcp_project else ""
     logs_project_query = f";project={gcp_project}" if gcp_project else ""
     last_seen = _hhmm_utc(payload.get("last_seen")) or "a few minutes ago"
-    object_ref = f"{namespace}/{object_kind}/{object_name}"
+    object_ref = event.object_ref
     single_authorize, single_authorize_note, lettered_authorize = _triage_authorize_clauses(open_pull_request)
     who_acts = _triage_who_acts(open_pull_request)
 
@@ -4874,10 +5294,8 @@ def _triage_pr_task_body(payload: Dict[str, Any], session_id: str) -> str:
     whole of the deduplication: ``submit-suggestion prepare`` hands back the open
     pull request for a branch that already has one.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     branch = _incident_branch(session_id, payload)
 
@@ -4963,10 +5381,10 @@ def _build_agent_query(payload: Dict[str, Any], session_id: str = "", open_pull_
     if _incident_triage_opens_pull_request() if open_pull_request is None else open_pull_request:
         return _build_agent_query_with_pull_request(payload, session_id)
 
-    event_reason = payload.get("reason") or "Unknown"
-    namespace = payload.get("namespace") or "default"
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or "Pod"
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
+    # The cluster is the watcher's configured name, not Event data, so unlike
+    # the fields above it is left as sent.
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "platform-agent-host")
 
     return (
@@ -5010,10 +5428,8 @@ def _build_agent_query_with_pull_request(payload: Dict[str, Any], session_id: st
     alert's thread. The rules are the default's, with rules 2 and 3 rewritten
     for two cards: the second card is the only extra card this turn may file.
     """
-    event_reason = payload.get("reason") or TRIAGE_DEFAULT_REASON
-    namespace = payload.get("namespace") or TRIAGE_DEFAULT_NAMESPACE
-    object_kind = payload.get("kind_of_object") or payload.get("kindOfObject") or TRIAGE_DEFAULT_KIND
-    object_name = payload.get("name") or ""
+    event = _event_prompt_fields(payload)
+    event_reason, namespace, object_kind, object_name = event.reason, event.namespace, event.kind, event.name
     cluster_name = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", TRIAGE_FALLBACK_CLUSTER)
     incident = f"{namespace}/{object_kind}/{object_name} ({event_reason}) on {cluster_name}"
 
@@ -5137,14 +5553,16 @@ def _defang_drift_field(value: Any) -> str:
 
     So this strips the characters that let a value escape its span or open a
     line of its own, removes the chat-template control tokens `_CONTROL_TOKEN_RE`
-    matches, and truncates. It is deliberately narrower than quoting or
+    matches, and truncates. The copy markers' own guard runs later, on the
+    composed query (_guard_copy_query), because this output is also stored and
+    matched on. It is deliberately narrower than quoting or
     escaping the whole body: the card is read by a human as evidence about an
     incident, and a mangled field manager name is a worse report.
 
     This is the drift path's own defence and touches nothing the event path
     executes -- `inject_message` dispatches on `kind` before either renderer
-    runs. The event path has the same exposure with a different threat model
-    and is not changed here.
+    runs. The event prompts have their own, wider helper,
+    `_defang_event_field`.
 
     The blast radius if it is bypassed is bounded by what the two agents can
     do: the front door's only tool is `kanban_create` and the Cluster Agent is
@@ -5154,7 +5572,17 @@ def _defang_drift_field(value: Any) -> str:
     if value is None:
         return ""
     text = value if isinstance(value, str) else str(value)
+    # Cut to a bounded window first: only the first DRIFT_MAX_FIELD_CHARS
+    # characters are kept, and the view below is a per-character pass, so a
+    # huge value is not read at full length. The window leaves room for the
+    # replacements and dropped characters before the final cut.
+    text = text[: DRIFT_MAX_FIELD_CHARS * 8]
     text = _CONTROL_TOKEN_RE.sub("[token]", text)
+    # Through the token view too (see _blunt_through_view): a control token
+    # hidden by a mark, a format or control character or a compatibility
+    # form is replaced over its own characters, and the rest of the value,
+    # which is also stored and matched on, keeps its form.
+    text = _blunt_through_view(text, ((_CONTROL_TOKEN_RE, "[token]"),))
     text = _DRIFT_UNSAFE_CHARS_RE.sub(DRIFT_DEFANG_PLACEHOLDER, text)
     if len(text) > DRIFT_MAX_FIELD_CHARS:
         text = text[:DRIFT_MAX_FIELD_CHARS] + "…"
@@ -5492,7 +5920,7 @@ def _drift_agent_query(payload: Dict[str, Any]) -> str:
     cluster_name = _defang_drift_field(payload.get("cluster")) or _drift_fallback_cluster()
     principal = _defang_drift_field(payload.get("principal")) or DRIFT_UNKNOWN_FIELD
 
-    return (
+    return _guard_copy_query(
         f"An out-of-band change to a live object needs triage on GKE cluster '{cluster_name}'. "
         f"The alert is already posted in the user's chat thread; your job is to route the diagnosis and nothing else.\n\n"
         f"Make exactly one `kanban_create` call:\n\n"
@@ -5709,7 +6137,7 @@ def _stall_agent_query(payload: Dict[str, Any]) -> str:
             f"`[SPECIALIST AGENTS AVAILABLE NOW]` block, and call `list_agents` once to refresh if none is listed for "
             f"that cluster.\n"
         )
-    return (
+    return _guard_copy_query(
         f"Controllers on GKE cluster '{cluster}' have stopped making progress and need triage. "
         f"The alert is already posted in the user's chat thread; your job is to route the diagnosis and nothing else.\n\n"
         f"Make exactly one `kanban_create` call:\n\n"
@@ -10964,7 +11392,16 @@ def _event_alert_fields(
     label written `*Critical:*` therefore arrives italic, which is the opposite
     of the emphasis intended. `**Critical:**` is what becomes bold. (`_..._` is
     italic in both, so the second line needs no change.)
+
+    The Event's fields are defanged (`_defang_event_field`): the alert can reach
+    a model when a member quotes it in a reply. A line break in the message
+    becomes " / " first, so a multi-line kubelet message still reads as one line.
     """
+    clean_reason = _defang_event_field(clean_reason)
+    namespace = _defang_event_field(namespace)
+    clean_name = _defang_event_field(clean_name)
+    clean_msg = _defang_event_field(
+        " / ".join(line.strip() for line in clean_msg.splitlines() if line.strip()), EVENT_MESSAGE_MAX_CHARS)
     alert_msg = (
         f"{severity_emoji} **{severity_label}:** {clean_reason} `{namespace}/{clean_name}` — {clean_msg}\n"
         f"🌱 _Digging down to the root cause..._"
@@ -11074,10 +11511,16 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     silence is all the watcher knows. The object comes from the payload: the
     watcher binds it on the entry when the alert goes out, and sends a
     follow-up for no entry that lacks it."""
-    namespace = payload.get("namespace") or ""
-    name = payload.get("name") or ""
+    # The object and reason are the Event's own data, and the line can land as
+    # a comment on the alert's card, where the card's next worker reads it, so
+    # they are defanged as the triage prompts' are. The cluster is the
+    # watcher's configured name, not Event data, so it is left as sent.
+    namespace = _defang_event_field(payload.get("namespace") or "")
+    name = _defang_event_field(payload.get("name") or "")
     cluster = payload.get("cluster") or os.environ.get("GKE_CLUSTER_NAME", "")
-    reason = payload.get("reason") or "warning"
+    # Labelled before the defang, as the alert's reason is: the label spaces out
+    # CamelCase, which could otherwise spell a prompt token the defang let by.
+    reason = _defang_event_field(clean_reason_label(str(payload.get("reason") or "warning")))
     subject = f"`{namespace}/{name}`" if namespace and name else (f"`{name}`" if name else "the object")
     where = f" on `{cluster}`" if cluster else ""
     since = _hhmm_utc(payload.get("last_seen"))
@@ -11095,7 +11538,7 @@ def _followup_message(session_id: str, payload: Dict[str, Any], now: Optional[da
     first_text = f" (first at {first}{seen})" if first else ""
     head = f"{FOLLOWUP_EMOJI} **Quiet since {since}:**" if since else f"{FOLLOWUP_EMOJI} **Quiet:**"
     return (
-        f"{head} no new `{clean_reason_label(reason)}` events from {subject}{where}{quiet_for}{first_text}. "
+        f"{head} no new `{reason}` events from {subject}{where}{quiet_for}{first_text}. "
         "Read off events alone: the object was not re-read, so a recovered pod and a deleted one look the same. "
         "The triage above says what was true when it was written."
     )
