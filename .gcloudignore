@@ -30,6 +30,7 @@ node_modules/
 .venv/
 venv/
 k8s-operator/bin/
+hack/gosec/bin/
 
 # The test modules and testdata of the trees the images copy whole, matching
 # .dockerignore (anchored at the repository root so staged paths such as
