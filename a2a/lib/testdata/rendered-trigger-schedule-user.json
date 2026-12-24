@@ -4,6 +4,7 @@
   "metadata": {
     "name": "morning-check",
     "namespace": "kubeagents-system",
+    "generation": 2,
     "labels": {
       "kubeagents.x-k8s.io/origin": "user"
     },
@@ -37,6 +38,16 @@
       "suspended": 0,
       "gatewayUnavailable": 0,
       "rateLimited": 0
-    }
+    },
+    "conditions": [
+      {
+        "type": "Accepted",
+        "status": "True",
+        "observedGeneration": 2,
+        "lastTransitionTime": "2025-11-13T02:13:20Z",
+        "reason": "ScheduleValid",
+        "message": ""
+      }
+    ]
   }
 }

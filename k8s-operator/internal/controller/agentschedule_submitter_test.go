@@ -12,6 +12,7 @@ import (
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -104,6 +105,14 @@ func TestTheTriggerScheduleFixturesAreTheSubmissionsSchedules(t *testing.T) {
 	}
 	user := userSubmission().Schedule
 	user.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}
+	// A user schedule the operator submits is one it accepted at its current
+	// generation (accept writes the condition's observedGeneration from the
+	// schedule's), which the gateway's check reads (#11140).
+	user.Generation = 2
+	meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{
+		Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionTrue, Reason: agentScheduleReasonValid,
+		ObservedGeneration: user.Generation, LastTransitionTime: metav1.Unix(1763000000, 0),
+	})
 	for path, sched := range map[string]*agentv1alpha1.AgentSchedule{
 		triggerScheduleFixturePath:       builtin(submitterSubmission().Schedule),
 		triggerScheduleScriptFixturePath: builtin(scriptSubmission().Schedule),

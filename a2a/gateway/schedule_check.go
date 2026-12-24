@@ -120,6 +120,11 @@ type scheduleView struct {
 	// written by anyone allowed to, so the trust root stays the operator's
 	// bound submission (#9880).
 	Accepted bool
+	// AcceptedAtGeneration says that Accepted condition is True and was
+	// written for the schedule's current generation (its observedGeneration
+	// is the object's generation): a user schedule's run needs it (#11140),
+	// so a spec edit the operator hasn't judged yet runs nothing.
+	AcceptedAtGeneration bool
 	// RunNowTokens are the run-now tokens a run-now of this schedule may
 	// answer: the annotation's, and the pending slot's while one is in
 	// flight (the annotation may have moved on since it was claimed).
@@ -187,6 +192,18 @@ func scheduleCheck(src scheduleSource, s lib.TriggerSubmit, now time.Time) (reas
 	case lib.TriggerOriginUser:
 		if sched.Builtin {
 			return lag("AgentSchedule " + name + " is a built-in, not a user schedule")
+		}
+		// The operator submits only a user schedule it accepted, writing
+		// Accepted for the current generation before the submit; one the
+		// settled view doesn't read accepted at its generation runs nothing,
+		// under a reason of its own. A view that may lag the operator's
+		// status write is unavailable, which the operator retries.
+		if !sched.AcceptedAtGeneration {
+			detail := "AgentSchedule " + name + " isn't Accepted at its current generation"
+			if src.settled(name, s.IdempotencyKey, now) {
+				return lib.TriggerRefusedNotAccepted, detail
+			}
+			return lib.TriggerRefusedUnavailable, detail + " (the gateway's view of it may not be current yet)"
 		}
 	case lib.TriggerOriginMigrated:
 		if problem := migratedScheduleProblem(sched); problem != "" {
@@ -437,8 +454,9 @@ type agentScheduleObject struct {
 			RunNow string `json:"runNow"`
 		} `json:"pendingSlot"`
 		Conditions []struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
+			Type               string `json:"type"`
+			Status             string `json:"status"`
+			ObservedGeneration int64  `json:"observedGeneration"`
 		} `json:"conditions"`
 	} `json:"status"`
 }
@@ -472,6 +490,7 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 	for _, c := range o.Status.Conditions {
 		if c.Type == agentScheduleAcceptedCondition {
 			v.Accepted = c.Status == string(metav1.ConditionTrue)
+			v.AcceptedAtGeneration = v.Accepted && c.ObservedGeneration == u.GetGeneration()
 		}
 	}
 	if d := o.Spec.ActiveDeadlineSeconds; d != nil {
