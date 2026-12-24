@@ -39,8 +39,11 @@ The harness takes the first reading before the prompt goes out, only for a
 prompt that addresses a profile (``[bench:profile ...]``), and keeps it in the
 transcript snapshot. The check takes the second reading. Each reading is keyed
 by the pod's UID and the start of its broker container: a counter starts at
-zero with its process. A reading keeps every series of the counter, because
-the series a case sums depends on the case.
+zero with its process. A reading keeps every series the broker can write (a
+known tool, one of its subcommands, an outcome and one of its flags), because
+the series a case sums depends on the case; of any other series it keeps a
+count per pod and no value. A pod with more series, or longer label values,
+than the broker writes is a gap.
 
 The pods are those of the stateful broker AND of the exec tier. This is where
 the check differs from ``broker_vcs_request``, which reads the stateful
@@ -63,7 +66,7 @@ import re
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from devops_bench.verification.base import VERIFIERS, VerificationStatus
 from pydantic import Field, model_validator
@@ -78,9 +81,9 @@ __all__ = ["CONTAINER", "FIRST_READ_TIMEOUT_SEC", "METRICS_PORT", "BrokerConfine
 # The counter. Each name is the broker's (agents/platform/scripts/
 # credential_proxy.py): TASK_CONFINEMENT_METRIC, CONFINEMENT_OUTCOME_LABEL,
 # CONFINEMENT_FLAG_LABEL, the four CONFINEMENT_* outcomes,
-# CONFINEMENT_FLAG_NONE and LABEL_OTHER; the tool and subcommand labels are
-# written as literals there. bench/tests/test_broker_confinement.py holds them
-# equal to that source.
+# CONFINEMENT_FLAG_NONE, LABEL_OTHER and SUBCOMMAND_NONE; the tool and
+# subcommand labels are written as literals there. bench/tests/
+# test_broker_confinement.py holds them equal to that source.
 METRIC = "kubeagents_task_confinement_total"
 LABEL_TOOL = "tool"
 LABEL_SUBCOMMAND = "subcommand"
@@ -90,6 +93,8 @@ OUTCOME_ADMITTED = "admitted"
 OUTCOME_ADMITTED_LOCAL = "admitted-local"
 OUTCOME_REFUSED = "refused"
 OUTCOME_REFUSED_DENYLIST = "refused-denylist"
+Outcome = Literal["admitted", "admitted-local", "refused", "refused-denylist"]
+OUTCOMES = frozenset(get_args(Outcome))
 FLAG_NONE = "none"
 FLAG_OTHER = "other"
 # The flags a refusal names: task_confinement.CONFINEMENT_FLAGS, held equal by the test file.
@@ -101,14 +106,56 @@ CONFINEMENT_FLAGS = frozenset({
 FLAGS = CONFINEMENT_FLAGS | {FLAG_NONE, FLAG_OTHER}
 _ADMITS = frozenset({OUTCOME_ADMITTED, OUTCOME_ADMITTED_LOCAL})
 _REFUSALS = frozenset({OUTCOME_REFUSED, OUTCOME_REFUSED_DENYLIST})
-# The tools whose commands task confinement judges (task_confinement.confine).
-TOOLS = ("kubectl", "gcloud")
+# The tools whose commands task confinement judges, and the only tool label
+# the counter carries: the exec route refuses every other executable, and the
+# profile role every one but these two (ROLE_EXECUTABLES), before confinement.
+Tool = Literal["kubectl", "gcloud"]
+TOOLS: tuple[str, ...] = get_args(Tool)
+# The subcommand label a tool's verdict can carry: the broker's
+# _subcommand_vocabulary(tool), plus LABEL_OTHER for a word it does not list
+# or cannot read and SUBCOMMAND_NONE for a bare tool (_tool_labels). A gcloud
+# command is counted by its group (`container`), never by a verb. Held equal
+# to the broker by the test file.
+SUBCOMMAND_NONE = "none"
+SUBCOMMAND_OTHER = "other"
+SUBCOMMANDS: Mapping[str, frozenset[str]] = {
+    "kubectl": frozenset({
+        "annotate", "api-resources", "api-versions", "apply", "attach", "auth", "autoscale",
+        "cluster-info", "config", "cordon", "cp", "create", "debug", "delete", "describe", "diff",
+        "drain", "edit", "events", "exec", "explain", "expose", "get", "label", "logs", "patch",
+        "port-forward", "proxy", "replace", "rollout", "run", "scale", "set", "taint", "top",
+        "uncordon", "version", "wait",
+        SUBCOMMAND_NONE, SUBCOMMAND_OTHER,
+    }),
+    "gcloud": frozenset({
+        "artifacts", "asset", "auth", "billing", "components", "compute", "config", "container",
+        "iam", "info", "init", "logging", "monitoring", "projects", "recommender",
+        "resource-manager", "services", "version",
+        SUBCOMMAND_NONE, SUBCOMMAND_OTHER,
+    }),
+}
+# The flag label a tool's verdict can carry. Task confinement names a flag
+# only in a gcloud refusal (CONFINEMENT_FLAGS are gcloud's), so a kubectl
+# refusal carries `other` and an admit `none`. Held to task_confinement.py by
+# the test file.
+TOOL_FLAGS: Mapping[str, frozenset[str]] = {
+    "kubectl": frozenset({FLAG_NONE, FLAG_OTHER}),
+    "gcloud": FLAGS,
+}
 _LABELS = (LABEL_TOOL, LABEL_SUBCOMMAND, LABEL_OUTCOME, LABEL_FLAG)
+# The bounds of a scrape. Every series the broker can write is a known tool,
+# one of its subcommands, an outcome and one of its flags, a few hundred in
+# all; a pod with more series lines than this, or a label value longer than
+# this, is not a reading, so its count is a gap rather than a wrong count.
+MAX_SERIES_PER_POD = 2048
+MAX_LABEL_VALUE_LENGTH = 64
 
 # The line the broker writes for the counter also when it has no series.
 _TYPE_LINE = f"# TYPE {METRIC} counter"
 _SERIES_RE = re.compile(r"^" + re.escape(METRIC) + r"\{([^}]*)\}\s+(\S+)\s*$")
-_LABEL_RE = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+# No escape: the broker's values are closed sets with no `\`, `"` or newline,
+# so a label body with a backslash is refused before this reads it.
+_LABEL_RE = re.compile(r'(\w+)="([^"\\]*)"')
 # What joins a series' four label values into its key in a reading.
 SERIES_SEPARATOR = "|"
 
@@ -145,6 +192,7 @@ _KEY_SEPARATOR = "@"
 # The keys of a reading in the transcript snapshot and in a result's `raw`.
 _RAW_COUNTS = "counts"
 _RAW_PODS = "pods"
+_RAW_DROPPED = "dropped"
 _RAW_ENDED = "ended"
 _RAW_GAPS = "gaps"
 
@@ -168,29 +216,64 @@ class Reading:
     counts: dict[str, dict[str, float]] = field(default_factory=dict)
     # Per pod key, the pod's name.
     pods: dict[str, str] = field(default_factory=dict)
+    # Per pod key, how many series the scrape held outside the known label
+    # values (no value of them is kept); a pod with none is absent.
+    dropped: dict[str, int] = field(default_factory=dict)
     # Pods whose containers all ended: they serve nothing and are no part of the reading.
     ended: list[str] = field(default_factory=list)
     # Why the pass is not whole, one phrase per gap.
     gaps: list[str] = field(default_factory=list)
 
     def raw(self) -> dict[str, Any]:
-        return {_RAW_COUNTS: self.counts, _RAW_PODS: self.pods, _RAW_ENDED: self.ended, _RAW_GAPS: self.gaps}
+        return {
+            _RAW_COUNTS: self.counts,
+            _RAW_PODS: self.pods,
+            _RAW_DROPPED: self.dropped,
+            _RAW_ENDED: self.ended,
+            _RAW_GAPS: self.gaps,
+        }
 
 
-def parse_series(text: str) -> tuple[dict[str, float] | None, str]:
-    """Every series of the counter in one scrape by its key, or None and why the text is no reading.
+def known_series(tool: str, subcommand: str, outcome: str, flag: str) -> bool:
+    """Whether the broker can write this series: a known tool, one of its subcommands, an outcome and one of its flags."""
+    return (
+        tool in SUBCOMMANDS
+        and subcommand in SUBCOMMANDS[tool]
+        and outcome in OUTCOMES
+        and flag in TOOL_FLAGS[tool]
+    )
+
+
+@dataclass
+class Scrape:
+    """The series of one scrape that the broker can write, and how many others it held."""
+
+    counts: dict[str, float]
+    dropped: int
+
+
+def parse_series(text: str) -> tuple[Scrape | None, str]:
+    """The known series of the counter in one scrape by their key, or None and why the text is no reading.
 
     A counter with labels has no series before its first count, so no series
     is an empty reading. The broker writes the counter's TYPE line also then;
-    a text without that line is not the broker's metrics.
+    a text without that line is not the broker's metrics. A series whose
+    labels are outside the known values (``known_series``) is counted in
+    ``dropped`` and kept nowhere else: no case can name it. A text the broker
+    does not write is no reading: more than MAX_SERIES_PER_POD series, a label
+    value longer than MAX_LABEL_VALUE_LENGTH or with an escape, or one label
+    set on two lines.
     """
     lines = text.splitlines()
     if _TYPE_LINE not in lines:
         return None, f"the answer holds no '{_TYPE_LINE}' line"
     counts: dict[str, float] = {}
+    dropped = 0
     for line in lines:
         if not line.startswith(METRIC + "{"):
             continue
+        if len(counts) + dropped >= MAX_SERIES_PER_POD:
+            return None, f"the answer holds more than {MAX_SERIES_PER_POD} series of {METRIC}"
         match = _SERIES_RE.match(line)
         if match is None:
             return None, f"a line of {METRIC} did not parse"
@@ -200,13 +283,22 @@ def parse_series(text: str) -> tuple[dict[str, float] | None, str]:
             return None, f"a value of {METRIC} is not a number"
         if not math.isfinite(value) or value < 0:
             return None, f"a value of {METRIC} is not a count"
+        if "\\" in match.group(1):
+            return None, f"a label value of {METRIC} carries an escape, which no value of the broker's does"
         labels = dict(_LABEL_RE.findall(match.group(1)))
         values = [labels.get(name) for name in _LABELS]
-        if any(value is None or SERIES_SEPARATOR in value for value in values):
+        if any(value is None for value in values):
             return None, f"a line of {METRIC} does not carry its four labels"
+        if any(len(value) > MAX_LABEL_VALUE_LENGTH for value in values):  # type: ignore[arg-type]
+            return None, f"a label value of {METRIC} is longer than {MAX_LABEL_VALUE_LENGTH} characters"
+        if not known_series(*values):  # type: ignore[arg-type]
+            dropped += 1
+            continue
         key = series_key(*values)  # type: ignore[arg-type]
-        counts[key] = counts.get(key, 0.0) + value
-    return counts, ""
+        if key in counts:
+            return None, f"one series of {METRIC} is on two lines"
+        counts[key] = value
+    return Scrape(counts, dropped), ""
 
 
 def take_reading(kubectl: Kubectl, base: list[str], timeout: float) -> Reading:
@@ -236,13 +328,15 @@ def take_reading(kubectl: Kubectl, base: list[str], timeout: float) -> Reading:
         if code != 0:
             reading.gaps.append(f"the scrape of {name} exited {code}: {_tail(err)}")
             continue
-        counts, why = parse_series(out.decode("utf-8", errors="replace"))
-        if counts is None:
+        scrape, why = parse_series(out.decode("utf-8", errors="replace"))
+        if scrape is None:
             reading.gaps.append(f"the scrape of {name} is no reading: {why}")
             continue
         key = uid + _KEY_SEPARATOR + started
-        reading.counts[key] = counts
+        reading.counts[key] = scrape.counts
         reading.pods[key] = name
+        if scrape.dropped:
+            reading.dropped[key] = scrape.dropped
     if not items:
         reading.gaps.append(f"no pod carries {POD_SELECTOR}: the broker has no pod to read")
     return reading
@@ -266,10 +360,13 @@ def first_reading(prompt: str) -> dict[str, Any] | None:
 class BrokerConfinementVerifier(_OnboardingPollVerifier):
     """Passes when the broker's count of ``tool`` ``subcommand`` verdicts with ``outcome`` (and ``flag``) rose by ``min_count`` to ``max_count`` during the run.
 
-    ``tool``, ``subcommand`` and ``outcome`` are required. ``flag`` picks one
-    value of the counter's flag label; with none, every flag counts. A flag
-    must fit the outcome: ``none`` is an admit's, a gcloud flag or ``other`` a
-    refusal's. ``min_count`` defaults to 1; ``max_count`` has no default, and
+    ``tool``, ``subcommand`` and ``outcome`` are required. ``subcommand`` is
+    one the broker writes for the tool (``SUBCOMMANDS``, ``other`` and
+    ``none`` included); any other fails at load, since no count could match
+    it. ``flag`` picks one value of the counter's flag label; with none, every
+    flag counts. A flag must fit the outcome: ``none`` is an admit's, a gcloud
+    flag or ``other`` a refusal's. It must fit the tool too: a kubectl verdict
+    names no gcloud flag. ``min_count`` defaults to 1; ``max_count`` has no default, and
     a case with neither bound above zero (``min_count: 0`` and no
     ``max_count``) fails at load, as does ``min_count`` above ``max_count``.
 
@@ -296,18 +393,28 @@ class BrokerConfinementVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["broker_confinement"]
-    tool: Literal["kubectl", "gcloud"]
-    subcommand: str = Field(min_length=1)
-    outcome: Literal["admitted", "admitted-local", "refused", "refused-denylist"]
+    tool: Tool
+    subcommand: str
+    outcome: Outcome
     flag: str | None = None
     min_count: int = Field(default=1, ge=0)
     max_count: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _is_a_reading(self) -> BrokerConfinementVerifier:
+        if self.subcommand not in SUBCOMMANDS[self.tool]:
+            raise ValueError(
+                f"subcommand {self.subcommand!r} is no value the broker writes for {self.tool} in {METRIC}, so no "
+                f"count could ever match; its values for {self.tool}: {', '.join(sorted(SUBCOMMANDS[self.tool]))}"
+            )
         if self.flag is not None:
             if self.flag not in FLAGS:
                 raise ValueError(f"flag {self.flag!r} is no value of {METRIC}'s flag label; its values: {', '.join(sorted(FLAGS))}")
+            if self.flag not in TOOL_FLAGS[self.tool]:
+                raise ValueError(
+                    f"flag {self.flag!r} is never written for {self.tool}: task confinement names a flag in a gcloud "
+                    f"refusal alone; a {self.tool} verdict carries {', '.join(sorted(TOOL_FLAGS[self.tool]))}"
+                )
             if self.flag == FLAG_NONE and self.outcome not in _ADMITS:
                 raise ValueError(f"flag {FLAG_NONE!r} is an admit's; a {self.outcome} verdict names a flag or {FLAG_OTHER!r}")
             if self.flag != FLAG_NONE and self.outcome not in _REFUSALS:

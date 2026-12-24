@@ -24,14 +24,17 @@ the broker's, task confinement's and the operator's sources.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import re
 import subprocess
+import sys
 import tomllib
 import urllib.request
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from devops_bench.verification.base import VERIFIERS
@@ -264,7 +267,7 @@ def test_the_command_in_the_pod_is_one_fixed_argv_with_no_shell(monkeypatch):
     [
         {},
         {"flag": "--location", "min_count": 3, "max_count": 9},
-        {"subcommand": "a-word; echo words | sh"},
+        {"subcommand": "other"},
         {"name": "a-name-with; echo words | sh"},
     ],
 )
@@ -307,10 +310,10 @@ def test_the_program_prints_the_counters_lines_and_no_other_text(monkeypatch, ca
     printed = capsys.readouterr().out
     assert printed.splitlines()[0] == "# TYPE kubeagents_task_confinement_total counter"
     assert all(line.startswith("kubeagents_task_confinement_total{") for line in printed.splitlines()[1:])
-    counts, why = broker_confinement.parse_series(printed)
+    scrape, why = broker_confinement.parse_series(printed)
     assert why == ""
-    assert counts["gcloud|container|refused|--location"] == 3.0
-    assert len(counts) == 5
+    assert scrape.counts["gcloud|container|refused|--location"] == 3.0
+    assert len(scrape.counts) == 5 and scrape.dropped == 0
 
 
 def test_it_is_published_as_an_entry_point():
@@ -361,6 +364,7 @@ def test_each_word_of_the_intent_is_required(missing):
         ({"tool": "other"}, "tool"),
         ({"outcome": "blocked"}, "outcome"),
         ({"subcommand": ""}, "subcommand"),
+        ({"subcommand": "a-word; echo words | sh"}, "is no value the broker writes"),
         ({"flag": "--project=p"}, "no value of"),
         ({"flag": "--format"}, "no value of"),
         ({"flag": ""}, "no value of"),
@@ -383,7 +387,7 @@ def test_a_case_that_names_no_reading_fails_at_load(fields, match):
 
 
 def test_no_series_is_an_empty_reading():
-    assert broker_confinement.parse_series(metrics().decode()) == ({}, "")
+    assert broker_confinement.parse_series(metrics().decode()) == (broker_confinement.Scrape({}, 0), "")
 
 
 @pytest.mark.parametrize(
@@ -400,8 +404,8 @@ def test_no_series_is_an_empty_reading():
     ],
 )
 def test_a_text_that_is_no_reading_is_a_gap(text):
-    counts, why = broker_confinement.parse_series(text)
-    assert counts is None and why
+    scrape, why = broker_confinement.parse_series(text)
+    assert scrape is None and why
 
 
 # --- the two readings --------------------------------------------------------
@@ -451,7 +455,7 @@ def test_a_flag_picks_its_series(monkeypatch):
 
 def test_another_tool_subcommand_or_outcome_does_not_count(monkeypatch):
     after = metrics({
-        ("kubectl", "container", "refused", "--location"): 3,
+        ("kubectl", "get", "refused", "other"): 3,
         ("gcloud", "compute", "refused", "--location"): 3,
         ("gcloud", "container", "refused-denylist", "--location"): 3,
         ADMIT: 3,
@@ -600,6 +604,8 @@ def test_a_first_reading_that_raises_anything_is_kept_as_a_gap(monkeypatch):
     "scrape",
     [
         (1, b"", "error: unable to upgrade connection: container not found"),
+        # The exit wins over a text that would parse: a reading must come from a scrape that ended well.
+        (1, refused(3), "error: command terminated with exit code 1"),
         subprocess.TimeoutExpired(["kubectl", "exec"], 30.0),
         b"",
         metrics().replace(b"# TYPE kubeagents_task_confinement_total counter\n", b""),
@@ -687,3 +693,253 @@ def test_the_snapshot_keeps_the_first_reading(monkeypatch):
     assert transcript.get().broker_confinement_first == first
     transcript.set("the answer", [], prompt="no profile")
     assert transcript.get().broker_confinement_first is None
+
+
+# --- the closed vocabularies: subcommands and flags per tool -----------------
+
+SCRIPTS_DIR = REPO_ROOT / "agents/platform/scripts"
+# Run in a child interpreter, isolated (-I) with the broker's directory first
+# on its path, so the broker's modules never land in this process's
+# sys.modules. It prints what the broker computes at run time.
+_BROKER_VOCABULARY = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import credential_proxy as broker
+print(json.dumps({
+    "profile_tools": sorted(broker.ROLE_EXECUTABLES[broker.CALLER_ROLE_PROFILE]),
+    "exec_route_tools": sorted(broker.EXEC_ROUTE_EXECUTABLES),
+    "subcommands": {
+        tool: sorted(broker._subcommand_vocabulary(tool) | {broker.SUBCOMMAND_NONE, broker.LABEL_OTHER})
+        for tool in ("kubectl", "gcloud")
+    },
+    "bare": [list(broker._tool_labels([tool])) for tool in ("kubectl", "gcloud")],
+    "unlisted": [list(broker._tool_labels([tool, "no-such-word"])) for tool in ("kubectl", "gcloud")],
+}))
+"""
+
+
+@pytest.fixture(scope="module")
+def broker_vocabulary() -> dict:
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", _BROKER_VOCABULARY, str(SCRIPTS_DIR)],
+        capture_output=True, text=True, timeout=120, check=False, cwd=SCRIPTS_DIR,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout)
+
+
+def test_the_subcommands_of_each_tool_are_the_brokers(broker_vocabulary):
+    assert {tool: sorted(words) for tool, words in broker_confinement.SUBCOMMANDS.items()} == broker_vocabulary["subcommands"]
+    # The two words of no listed subcommand are the broker's: a bare tool, and one the vocabulary does not list.
+    assert broker_vocabulary["bare"] == [["kubectl", "none"], ["gcloud", "none"]]
+    assert broker_vocabulary["unlisted"] == [["kubectl", "other"], ["gcloud", "other"]]
+    broker = _module_constants(BROKER_PY)
+    assert broker["SUBCOMMAND_NONE"] == broker_confinement.SUBCOMMAND_NONE
+    assert broker["LABEL_OTHER"] == broker_confinement.SUBCOMMAND_OTHER
+
+
+def test_the_tools_are_the_only_ones_the_counter_carries(broker_vocabulary):
+    """The profile role runs these two alone, and the exec route refuses every other executable before confinement."""
+    assert sorted(broker_confinement.TOOLS) == broker_vocabulary["profile_tools"] == broker_vocabulary["exec_route_tools"]
+    assert broker_confinement.TOOLS == BrokerConfinementVerifier.model_fields["tool"].annotation.__args__
+    assert set(broker_confinement.SUBCOMMANDS) == set(broker_confinement.TOOL_FLAGS) == set(broker_confinement.TOOLS)
+    assert broker_confinement.OUTCOMES == frozenset(BrokerConfinementVerifier.model_fields["outcome"].annotation.__args__)
+
+
+def _refusal_functions_naming_a_flag(path: Path) -> set[str]:
+    """The top-level functions of ``path`` that raise a ConfinementRefusal with a ``flag``."""
+    found: set[str] = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for call in ast.walk(node):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id == "ConfinementRefusal"
+                and any(keyword.arg == "flag" for keyword in call.keywords)
+            ):
+                found.add(node.name)
+    return found
+
+
+def test_only_a_gcloud_refusal_names_a_flag():
+    """Task confinement names a flag in _confine_gcloud alone, so a kubectl verdict carries `none` or `other`."""
+    assert _refusal_functions_naming_a_flag(TASK_CONFINEMENT_PY) == {"_confine_gcloud"}
+    assert broker_confinement.TOOL_FLAGS["kubectl"] == {"none", "other"}
+    assert broker_confinement.TOOL_FLAGS["gcloud"] == broker_confinement.FLAGS
+
+
+@pytest.mark.parametrize(
+    ("tool", "subcommand"),
+    [(tool, word) for tool, words in sorted(broker_confinement.SUBCOMMANDS.items()) for word in sorted(words)],
+)
+def test_every_subcommand_the_broker_writes_loads(tool, subcommand):
+    flag = "other" if tool == "kubectl" else "--location"
+    assert isinstance(parse_node({"type": "broker_confinement", "tool": tool, "subcommand": subcommand, "outcome": "refused", "flag": flag}), BrokerConfinementVerifier)
+
+
+@pytest.mark.parametrize(
+    ("tool", "subcommand"),
+    [
+        ("gcloud", "clusters"),
+        ("gcloud", "container clusters"),
+        ("gcloud", "Container"),
+        ("gcloud", " container"),
+        ("gcloud", "get"),
+        ("kubectl", "container"),
+        ("kubectl", "gets"),
+        ("kubectl", "get pods"),
+    ],
+)
+def test_a_subcommand_the_broker_never_writes_fails_at_load(tool, subcommand):
+    entry = {"type": "broker_confinement", "tool": tool, "subcommand": subcommand, "outcome": "refused", "min_count": 0, "max_count": 0}
+    with pytest.raises(ValidationError, match=f"subcommand {re.escape(repr(subcommand))} is no value the broker writes for {tool}"):
+        BrokerConfinementVerifier(**entry)
+
+
+@pytest.mark.parametrize("flag", sorted(broker_confinement.CONFINEMENT_FLAGS))
+def test_a_kubectl_verdict_cannot_name_a_gcloud_flag(flag):
+    with pytest.raises(ValidationError, match=f"flag {re.escape(repr(flag))} is never written for kubectl"):
+        check(tool="kubectl", subcommand="get", flag=flag)
+    assert check(tool="gcloud", subcommand="container", flag=flag).flag == flag
+
+
+def test_a_kubectl_verdict_carries_none_or_other():
+    assert check(tool="kubectl", subcommand="get", flag="other").flag == "other"
+    assert check(tool="kubectl", subcommand="get", outcome="admitted", flag="none").flag == "none"
+
+
+@pytest.fixture(scope="module")
+def validator():
+    spec = importlib.util.spec_from_file_location(
+        "validate_bench_cases_for_broker_confinement_tests", REPO_ROOT / "scripts" / "validate_bench_cases.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _parser_problems(validator, tmp_path: Path, check_fields: dict) -> list[str]:
+    case = {"id": "made-up-case", "name": "A case", "domain": "security", "fixtures": ["rbac-overgrant"], "writes_alone": True}
+    path = tmp_path / "made-up-case" / "task.yaml"
+    path.parent.mkdir(exist_ok=True)
+    entry = {"name": "the-verdict", "role": "objective", "mode": "assert", "check": {"type": "broker_confinement", **check_fields}}
+    path.write_text(yaml.safe_dump({**case, "verification_spec": [entry]}), encoding="utf-8")
+    problems = validator.validate_paths([path])["made-up-case"]
+    return [problem for problem in problems if validator.UNLOADABLE_ENTRY in problem]
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"tool": "gcloud", "subcommand": "clusters", "outcome": "refused"}, "is no value the broker writes"),
+        ({"tool": "kubectl", "subcommand": "get", "outcome": "refused", "flag": "--location"}, "is never written for kubectl"),
+    ],
+)
+def test_the_case_validator_refuses_what_the_broker_never_writes(validator, tmp_path, fields, reason):
+    assert not isinstance(validator.spec_parser(), str)
+    (problem,) = _parser_problems(validator, tmp_path, fields)
+    assert problem.startswith("check 'the-verdict': ") and reason in problem
+    assert _parser_problems(validator, tmp_path, {**fields, "subcommand": "container" if fields["tool"] == "gcloud" else "get", "flag": "other"}) == []
+
+
+# --- the bounds of a scrape --------------------------------------------------
+
+
+def _line(tool: str, subcommand: str, outcome: str, flag: str, count: float = 1) -> str:
+    return f'kubeagents_task_confinement_total{{tool="{tool}",subcommand="{subcommand}",outcome="{outcome}",flag="{flag}"}} {count}\n'
+
+
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        ("git", "status", "refused", "other"),
+        ("other", "other", "refused", "other"),
+        ("gcloud", "clusters", "refused", "--location"),
+        ("gcloud", "container", "blocked", "--location"),
+        ("gcloud", "container", "refused", "--format"),
+        ("kubectl", "get", "refused", "--location"),
+        ("kubectl", "container", "refused", "other"),
+        # A `|` inside a value: no value of the broker's holds one, so it can never pass for another series' key.
+        ("gcloud", "container|refused", "refused", "--location"),
+        ("gcloud", "container", "refused", "--location|x"),
+    ],
+)
+def test_a_series_the_broker_never_writes_is_dropped_and_counted(monkeypatch, unknown):
+    scrape, why = broker_confinement.parse_series((refused(1) + _line(*unknown, count=7).encode()).decode())
+    assert why == ""
+    assert scrape.dropped == 1
+    assert broker_confinement.series_key(*unknown) not in scrape.counts
+    assert scrape.counts == broker_confinement.parse_series(refused(1).decode())[0].counts
+    # In a graded run: the count of the dropped series per pod, and none of its values.
+    after = refused(1) + _line(*unknown, count=7).encode()
+    result = grade(monkeypatch, one_broker(refused(1)), one_broker(after), check(min_count=0, max_count=0))
+    assert result.status == "pass", result.reason
+    assert result.raw["second"]["dropped"] == {f"uid-broker-0@{STARTED}": 1}
+    assert result.raw["first"]["dropped"] == {}
+    text = json.dumps(result.raw) + result.reason
+    baseline = grade(monkeypatch, one_broker(refused(1)), one_broker(refused(1)), check(min_count=0, max_count=0))
+    known_text = json.dumps(baseline.raw) + baseline.reason
+    assert [value for value in unknown if value in text and value not in known_text] == []
+    assert broker_confinement.series_key(*unknown) not in text
+
+
+def test_no_value_of_the_vocabularies_holds_the_separator_or_is_too_long():
+    values = set(broker_confinement.FLAGS) | set(broker_confinement.OUTCOMES) | set(broker_confinement.TOOLS)
+    for words in broker_confinement.SUBCOMMANDS.values():
+        values |= words
+    assert not any(broker_confinement.SERIES_SEPARATOR in value or "\\" in value or '"' in value for value in values)
+    assert max(map(len, values)) <= broker_confinement.MAX_LABEL_VALUE_LENGTH
+
+
+def test_the_series_cap_is_above_every_series_the_broker_can_write():
+    possible = sum(
+        len(broker_confinement.SUBCOMMANDS[tool])
+        * sum(len(broker_confinement.TOOL_FLAGS[tool] & ({"none"} if outcome.startswith("admitted") else broker_confinement.FLAGS - {"none"})) for outcome in broker_confinement.OUTCOMES)
+        for tool in broker_confinement.TOOLS
+    )
+    assert possible < broker_confinement.MAX_SERIES_PER_POD
+
+
+def _many(count: int) -> str:
+    # Dropped series: a cap that counted kept series alone would not bound them.
+    return metrics().decode() + "".join(_line("gcloud", f"surface-{index}", "refused", "other") for index in range(count))
+
+
+def test_a_scrape_over_the_series_cap_is_a_gap(monkeypatch):
+    cap = broker_confinement.MAX_SERIES_PER_POD
+    scrape, why = broker_confinement.parse_series(_many(cap))
+    assert why == "" and scrape.dropped == cap
+    scrape, why = broker_confinement.parse_series(_many(cap + 1))
+    assert scrape is None and f"more than {cap} series" in why
+    result = grade(monkeypatch, one_broker(refused(1)), one_broker((refused(2).decode() + _many(cap + 1)).encode()))
+    assert result.status == "error", result.reason
+    assert f"more than {cap} series" in result.reason
+
+
+def test_a_label_value_over_the_length_cap_is_a_gap():
+    longest = broker_confinement.MAX_LABEL_VALUE_LENGTH
+    scrape, why = broker_confinement.parse_series(metrics().decode() + _line("gcloud", "s" * longest, "refused", "other"))
+    assert why == "" and scrape.dropped == 1
+    for labels in (("gcloud", "s" * (longest + 1), "refused", "other"), ("g" * (longest + 1), "container", "refused", "other")):
+        scrape, why = broker_confinement.parse_series(metrics().decode() + _line(*labels))
+        assert scrape is None and f"longer than {longest} characters" in why
+        assert "s" * (longest + 1) not in why
+
+
+@pytest.mark.parametrize("subcommand", ['cont\\"ainer', "container\\\\", "cont\\nainer", "\\container"])
+def test_an_escaped_label_value_is_a_gap(subcommand):
+    scrape, why = broker_confinement.parse_series(refused(1).decode() + _line("gcloud", subcommand, "refused", "--location"))
+    assert scrape is None and "carries an escape" in why
+
+
+def test_one_series_on_two_lines_is_a_gap_not_a_sum(monkeypatch):
+    twice = refused(1).decode() + _line(*LOCATION, count=1)
+    scrape, why = broker_confinement.parse_series(twice)
+    assert scrape is None and "on two lines" in why
+    result = grade(monkeypatch, one_broker(refused(1)), one_broker(twice.encode()))
+    assert result.status == "error", result.reason
+    # A dropped series on two lines is still dropped, each line counted.
+    scrape, why = broker_confinement.parse_series(refused(1).decode() + _line("git", "x", "refused", "other") * 2)
+    assert why == "" and scrape.dropped == 2

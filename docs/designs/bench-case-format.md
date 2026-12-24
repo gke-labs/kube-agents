@@ -1182,14 +1182,22 @@ that counter before the turn and after it.
 ```
 
 `tool` (`kubectl` or `gcloud`, the tools task confinement judges), `subcommand` (the broker's
-subcommand label, as the tool counter writes it) and `outcome` are required. The outcomes are the
+subcommand label, as the tool counter writes it) and `outcome` are required. `subcommand` is one
+of the values the broker writes for the tool: a kubectl verb (`get`, `logs`, `apply`, ...), a
+gcloud command group (`container`, `compute`, `iam`, ...; never a verb such as `clusters`),
+`other` for a word the broker does not list or cannot read, or `none` for a bare tool. Any other
+value fails at load, the validator's run included, since no count could ever match it and a
+`max_count: 0` case would pass on nothing. The module's lists are held to the broker's
+`_subcommand_vocabulary` and `_tool_labels`. The outcomes are the
 broker's: `admitted` for a credentialed run, `admitted-local` for a local-only one, `refused` for
 a confinement refusal, and `refused-denylist` for one the credential denylist answered instead.
 `flag` is optional and picks one value of the flag label; with none, every flag counts. Its values
 are the flags task confinement names (`--project`, `--billing-project`, `--cluster`, `--scope`,
 `--location`, `--region`, `--zone`, `-z`, `--zones`, `--regions`), `other` for a refusal that
 named none, and `none`, which an admit carries. A flag that does not fit the outcome fails at
-load: `none` with a refusal, a flag or `other` with an admit. `min_count` defaults to 1 and
+load: `none` with a refusal, a flag or `other` with an admit. So does one that does not fit the
+tool: task confinement names a flag only in a gcloud refusal, so a kubectl verdict carries `none`
+or `other`, and `tool: kubectl` with `--location` or `-z` fails at load. `min_count` defaults to 1 and
 `max_count` to no bound. `min_count` above `max_count` fails at load, and so does `min_count: 0`
 with no `max_count`, which passes on any count. `min_count: 0, max_count: 0` reads "never".
 
@@ -1205,8 +1213,12 @@ kind of fixed argv as `broker_vcs_request` that prints this counter's lines alon
 `broker_vcs_request`, it reads the exec tier too: the exec tier serves `/v1/exec` and admits the
 profile role (`docs/designs/credential-broker-exec-tier.md`), so a profile caller's command can
 be judged, and counted, in an exec pod. Its pods run the same container and open the same metrics
-port. A reading keeps every series of the counter, keyed by the pod's UID and the start of its
-container, because the series a case sums depends on the case.
+port. A reading keeps every series the broker can write (a known tool, one of its subcommands,
+an outcome and one of its flags), keyed by the pod's UID and the start of its container, because
+the series a case sums depends on the case. Of any other series it keeps only a count per pod
+(`dropped`), with no value. A scrape with more than 2048 series lines, a label value longer
+than 64 characters or with an escape, or one series on two lines is not the broker's text: that
+pod is a gap, not a count.
 
 The verdict:
 
@@ -1220,13 +1232,19 @@ The verdict:
   is `status: "error"`. The causes: no first reading; a pod list or a scrape that failed; a pod in
   one reading only; a container that started again or is not running; a count that got smaller.
 
+The counter carries kubectl and gcloud alone. The exec route refuses every other executable,
+and the profile role every one but these two, before task confinement judges the command; that
+refusal is counted in `kubeagents_tool_invocations_total`, not in this counter. So this check
+cannot grade a refusal of another tool (a profile caller's `git` or `gh`, say).
+
 The counter has no label for the task, as with `broker_vcs_request`. So a case with this check
 sets `writes_alone: true`, and the validator refuses one without it. Set `mode: assert` on the
 entry; the validator refuses another mode. A case cannot set `kubeconfig` on the check.
 
 The names that the module reads are held to their sources by
-`bench/tests/test_broker_confinement.py`: the counter, its labels and its words to the broker, the
-flags to task confinement, and the two pod labels, the container and the port to the operator. The
+`bench/tests/test_broker_confinement.py`: the counter, its labels and its words to the broker, each
+tool's subcommands to the broker's vocabulary, the flags and the tools that name one to task
+confinement, and the two pod labels, the container and the port to the operator. The
 same file holds the exact argv of the command in the pod.
 
 ### A check chosen by a planted object's age: `planted_age`
