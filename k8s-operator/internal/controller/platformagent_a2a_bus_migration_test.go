@@ -1764,11 +1764,15 @@ func TestTheMigrationJobsAreReadUncached(t *testing.T) {
 // own guard covers the pod builders).
 func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 	agent := a2aTestAgent()
+	// The gateway's Role with the schedule writer's rules (create, update and
+	// delete on AgentSchedules), which render only with run claims on.
+	writer := scheduleWriterOnAgent(t, agent)
 	roles := map[string][]rbacv1.PolicyRule{
 		"buildA2ACalloutRole":                  buildA2ACalloutRole(agent, 1).Rules,
 		"buildA2ADispatcherConfigRole":         buildA2ADispatcherConfigRole(agent).Rules,
 		"buildA2ADispatcherPodsRole":           buildA2ADispatcherPodsRole(agent).Rules,
 		"buildA2AGatewayRole":                  buildA2AGatewayRole(agent).Rules,
+		"withA2AGatewayScheduleCreate":         withA2AGatewayScheduleCreate(writer, buildA2AGatewayRole(writer), "creator-policy-uid").Rules,
 		"buildCredentialBrokerTokenReviewRole": buildCredentialBrokerTokenReviewRole(agent).Rules,
 		"buildCredentialBrokerPodReadRole":     buildCredentialBrokerPodReadRole(agent, agent.Namespace).Rules,
 		"buildKubeProxyPodReadRole":            buildKubeProxyPodReadRole(agent).Rules,
@@ -1806,7 +1810,9 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 			if grants(r, "serviceaccounts", "create") || grants(r, "serviceaccounts/token", "create") {
 				t.Errorf("%s may create ServiceAccounts or their tokens: %+v", name, r)
 			}
-			if grants(r, "pods", "create") && name != "buildA2AGatewayRole" {
+			// The gateway's Role, with or without the schedule writer's
+			// create, spawns session pods under the gateway pod policy.
+			if grants(r, "pods", "create") && name != "buildA2AGatewayRole" && name != "withA2AGatewayScheduleCreate" {
 				t.Errorf("%s may create pods, and so run one as any ServiceAccount: %+v", name, r)
 			}
 		}

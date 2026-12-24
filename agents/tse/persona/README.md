@@ -19,12 +19,11 @@ profile worker checks the image's files against at start
 ([Content manifest](../../../a2a/lib/persona/README.md#content-manifest)).
 After changing any file here, run `make persona-manifests` (or `make docs-generate`, which runs it) from the repository root; `a2a/cmd/persona`'s tests fail until the manifest matches.
 
-The Hermes `tse` profile doesn't use it. The platform-agent image copies it to
-`/opt/tse-template/persona` with the rest of `agents/tse/`, but the optional
-profile sync in `deploy/shared/docker-entrypoint.sh` (`OPTIONAL_SYNC_ITEMS`
-and the `skills/` tree) leaves it out, so that profile still comes from
-`agents/tse/` (`SOUL.md`, `AGENTS.md`, `CAPABILITIES.md`, `config.yaml`,
-`skills/`). The image-baked Hermes copy goes when Hermes does.
+The Hermes `tse` profile doesn't use it: `deploy/docker/Dockerfile` copies only
+the Hermes template items (`SOUL.md`, `AGENTS.md`, `CAPABILITIES.md`,
+`config.yaml`, `skills/`) into `/opt/tse-template`, leaving this directory out
+of the `platform-agent` image. The image-baked Hermes copy goes when Hermes
+does.
 
 The contract with the dispatcher: the dispatcher states the parameters in the
 task, and the profile worker sets `PROFILE_TASK_PROJECT`,
@@ -57,8 +56,6 @@ What it holds:
   `a2a/lib/persona/coreagent/tse_persona_test.go` lists (the bundle's
   variables set from the task's target, and the serial-port read's
   regional-target note). The same test fails if they drift.
-  The platform-agent image's skill manifest does not hash its copy under
-  `/opt/tse-template/persona`, because nothing in that image loads it.
 
 `instructions.md` is a rewrite, not a copy, so it isn't compared with
 `SOUL.md` and `AGENTS.md` whole. `tse_profile_drift_test.go`, beside the

@@ -31,8 +31,8 @@ the script and leaves the durations file as it was.
 `compare` prints what that script's `compare` prints, for the durations file
 `<git-ref>` holds against `<durations-file>`: each shard's predicted wall
 seconds on `<workers>` workers under both, then `refresh=true` or
-`refresh=false`. That is the sweep alone: a shard job's step also joins and
-reports the coverage. A file with no entry on either side is an error, and
+`refresh=false`. That is the sweep alone: a shard job's step also combines its
+coverage data. A file with no entry on either side is an error, and
 so is a `<workers>` past the other script's MAX_WORKERS. The ref reaches git
 after `--end-of-options`: git refuses a ref that starts with `-`, and it
 never acts as an option.
