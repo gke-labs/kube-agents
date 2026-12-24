@@ -824,7 +824,7 @@ class ForgeQuotaHeadersTest(unittest.TestCase):
     def test_the_quota_scope_is_the_owner_on_github_and_the_host_elsewhere(self):
         self.assertEqual("acme", FORGES["github"].quota_scope("Acme/infra"))
         self.assertEqual("acme", FORGES["github"].quota_scope("acme/apps"))
-        for name in ("gitlab", "gitea", "bitbucket", "bitbucket-datacenter"):
+        for name in ("gitlab", "gitea", "bitbucket", "bitbucket-datacenter", "azure-devops"):
             with self.subTest(forge=name):
                 self.assertEqual("", FORGES[name].quota_scope("acme/infra"))
 
@@ -837,7 +837,7 @@ class ForgeQuotaHeadersTest(unittest.TestCase):
             "ratelimit-remaining": "1",
             "ratelimit-reset": "1767225600",
         }
-        for name in ("gitea", "bitbucket", "bitbucket-datacenter"):
+        for name in ("gitea", "bitbucket", "bitbucket-datacenter", "azure-devops"):
             with self.subTest(forge=name):
                 self.assertIsNone(FORGES[name].quota_from_headers(everything))
 

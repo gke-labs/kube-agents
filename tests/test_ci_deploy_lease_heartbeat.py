@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CI_DEPLOY = _REPO_ROOT / "hack" / "ci-deploy.sh"
 
@@ -68,7 +70,7 @@ class CiDeployLeaseHeartbeatTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeBoskos)
         cls.boskos_host = f"http://127.0.0.1:{cls.server.server_port}"
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     @classmethod
     def tearDownClass(cls):

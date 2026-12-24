@@ -26,6 +26,9 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"SOME_FUTURE_SECRET", "SOME_NEW_SETTING", "api_key", "apiKey",
 		// allowlisted prefixes, overridden by a credential word
 		"PROFILE_TASK_API_KEY", "PROFILE_TRIGGER_TOKEN",
+		// #9852's script-only delegate targets file (scriptdelegate.go): never a
+		// tool child's.
+		"KA_DELEGATE_TARGETS_FILE",
 	}
 	keep := []string{
 		"PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "KUBECONFIG",
@@ -33,6 +36,8 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 		"PROFILE_TASK_PROJECT", "PROFILE_TASK_DRY_RUN", "PROFILE_TRIGGER_STREAM", "PROFILE_TRIGGER_ORIGIN",
 		"KUBE_PROXY_URL", "KUBEAGENTS_SCOPE_DECLARED", "FLEET_AUDIT_REPORT_STORE", "KUBE_AGENTS_KUBECONFIG_DIR", "GKE_PROJECT_ID",
 		"GOOGLE_CLOUD_UNIVERSE_DOMAIN", "KUBE_AGENTS_VCS_ROOT", "KUBE_AGENTS_VCS_AUTHOR_EMAIL", "GIT_AUTHOR_NAME",
+		// a tool-children declared file (declaredfiles.go)
+		EnvScopeClusterSetFile,
 	}
 	var env []string
 	for _, n := range append(slices.Clone(never), keep...) {
@@ -47,6 +52,25 @@ func TestToolChildrenGetOnlyTheAllowlistMinusCredentials(t *testing.T) {
 	for _, n := range keep {
 		if !slices.Contains(got, n+"=v-"+n) {
 			t.Errorf("%s was withheld from a tool child, which needs it", n)
+		}
+	}
+}
+
+// TestDeclaredFileVariablesReachToolChildrenOnlyByScope: a declared file
+// whose scope takes in tool children reaches every tool child (the harness
+// hands one filtered environment to its shell, MCP stdio servers, hooks and
+// sciontool alike), and a script-only one, such as #9852's targets file,
+// reaches none, even when the pod's own environment carries it.
+func TestDeclaredFileVariablesReachToolChildrenOnlyByScope(t *testing.T) {
+	// A test-only script-only entry, shaped like #9852's targets file, which
+	// scriptdelegate.go writes itself rather than through declaredFiles.
+	scriptOnly := declaredFile{name: "delegate-targets.json", env: "KA_DELEGATE_TARGETS_FILE", scope: declaredScript,
+		build: func(*lib.Envelope) ([]byte, bool) { return nil, false }}
+	for _, e := range append(slices.Clone(declaredFiles), scriptOnly) {
+		got := toolChildEnv([]string{"PATH=/bin", e.env + "=/scratch/declared-x/" + e.name})
+		reaches := slices.Contains(got, e.env+"=/scratch/declared-x/"+e.name)
+		if want := e.scope&declaredToolChildren != 0; reaches != want {
+			t.Errorf("%s (scope %b) reaches tool children: %v, want %v", e.env, e.scope, reaches, want)
 		}
 	}
 }
@@ -241,7 +265,7 @@ var toolChildWithheldOnPurpose = map[string]string{
 	// own environment, never a tool child's.
 	"SESSION_KV_ENDPOINT":      "the findings nudge's queue endpoint on the platform agent; a profile pod is given no Session KV address",
 	"SESSION_KV_API_KEY":       "the findings nudge's queue key on the platform agent; a profile pod is given no Session KV key",
-	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge; a profile pod has none",
+	"SESSION_KV_DB_PATH":       "chat_notify.py's Session KV database on the platform agent, imported by the findings nudge, and eod_report_generator.py's database path there; a profile pod has none, and the recap's script mode reads the ledger through the broker",
 	"FINDINGS_NUDGE_HOME":      "the findings nudge's state-home override on the platform agent; a profile run keeps no state file there",
 	"A2A_NOTIFY_PLATFORM":      "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
 	"A2A_NOTIFY_CONVERSATIONS": "chat_notify.py's home-channel routing on the platform agent, imported by the findings nudge; a profile pod posts no home message",
@@ -250,6 +274,12 @@ var toolChildWithheldOnPurpose = map[string]string{
 	"A2A_BUS_USER":             "chat_notify.py's bus identity on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
 	"NATS_CA_FILE":             "chat_notify.py's bus CA on the platform agent, imported by the findings nudge; a tool child gets no bus credential",
 	"KAGE_SLACK_UX":            "the platform agent's Slack presentation switch, read by slack_presenter.py where the findings nudge imports it; unset means on",
+	// eod_report_generator.py ships in the image as the helpers profile's
+	// script entry too, on the same terms: script mode hands it its own
+	// environment, not a tool child's.
+	"EOD_EXCLUDE_NAMESPACES": "read by eod_report_generator.py from its own environment on the platform agent; script mode's (script.go's scriptHandoffEnv plus KA_PARAM_<NAME>) does not carry it, so a script run takes the default; the script is not run as a tool child",
+	"KA_PARAM_CLUSTER_NAME":  "a script-mode parameter (script.go's scriptParamPrefix), the row's cluster_name, which script mode hands eod_report_generator.py itself; the script is not run as a tool child",
+	"CLUSTER_NAME":           "read by eod_report_generator.py from its own environment on the platform agent for the recap's header; a script run reads it from its cluster_name row parameter instead; the script is not run as a tool child",
 }
 
 var (

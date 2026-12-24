@@ -164,6 +164,12 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	if mutate != nil {
 		mutate(sched)
 	}
+	// A migrated run must name a cluster (migratedClusterProblem), so a
+	// migrated schedule that names no target gets a profile pinned to one,
+	// as an install's cluster agent is.
+	if migratedLabelled(sched) && len(sched.Spec.Parameters) == 0 {
+		profile.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	}
 	objs := []client.Object{&profile, sched}
 	if withAgent {
 		objs = append(objs, scheduleAgent())
@@ -823,18 +829,35 @@ func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
 		name, mode string
 		mutate     func(*agentv1alpha1.AgentSchedule)
 		pinned     bool
+		script     bool
 		fires      bool
 	}{
 		{name: "a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, mutate: cluster, fires: true},
 		{name: "a Tier of the unattended mode, on a pinned profile", mode: tierModeUnattended, pinned: true, fires: true},
-		// The gateway refuses a run at a Tier resource that names no
-		// cluster, so the schedule isn't accepted to fire into that.
-		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended},
+		// A run naming no cluster gets its report credential at the tier's
+		// mode, so a Tier resource of the unattended mode takes it too.
+		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, fires: true},
+		// A script run's credential is re-verified by the worker with no tier
+		// table, so a script schedule there still needs a cluster.
+		{name: "a script at a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, script: true},
+		{name: "a script at a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, script: true, mutate: cluster, fires: true},
 		{name: "a Tier of the interactive mode", mode: tierModeInteractive, mutate: cluster},
 		{name: "no Tier", mode: "", mutate: cluster},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newScheduleFixture(t, tc.mutate, agentv1alpha1.AgentProfileTierRead, "nightly")
+			mutate := tc.mutate
+			if tc.script {
+				mutate = func(s *agentv1alpha1.AgentSchedule) {
+					s.Spec.Prompt, s.Spec.Script = "", "stall-watch"
+					if tc.mutate != nil {
+						tc.mutate(s)
+					}
+				}
+			}
+			f := newScheduleFixture(t, mutate, agentv1alpha1.AgentProfileTierRead, "nightly")
+			if tc.script {
+				f.listScripts(t, "stall-watch")
+			}
 			var p agentv1alpha1.AgentProfile
 			if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
 				t.Fatal(err)

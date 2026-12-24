@@ -240,7 +240,11 @@ Self-Review is the previous round's dispositions, and `review-preflight` §7 say
 not handed those — read it on a reviewer's or a bot's pass, withhold it on a re-run of your own.
 
 A section that hands a required artifact to another pull request has not answered, and no rule
-opens the route for either artifact it is usually tried on. "The PR that installs it carries the
+opens the route for either artifact it is usually tried on, save one: the eval case of Hermes
+removal work that ships only behind a canary row not yet replacing its Hermes job, with nothing
+it changes live on merge, may go to a named follow-up issue, which the pull request flipping that
+row closes
+(`.agents/rules/eval_driven_development.md`, the Hermes-removal deferral). "The PR that installs it carries the
 eval case" — `.agents/rules/eval_driven_development.md`, "What does not count", says the answer to
 a stack is merge order, so the sibling lands first and this pull request runs the loop against the
 `main` that includes it; where neither change is observable without the other, they are one change
@@ -254,6 +258,17 @@ Then check that the intent is actually tested: for each behaviour the change cla
 that would fail if that behaviour regressed. Where there is none, the candidate is the untested
 behaviour, not the absent test — say which regression would ship silently. Bug fixes without a
 regression test, and new error paths nothing exercises, are the usual cases.
+
+**Read a new or changed test for the ways it fails at random**, against
+`.agents/rules/test_flakes.md`. For every wait in it, name the event the test waits for and check
+that it is the effect the assertion reads: a sleep, a deadline of under a few seconds that the
+result depends on, one read straight after an asynchronous step, or one event taken as proof of
+another is a candidate. So is state left behind for the next test, a pipe into `grep -q` under
+`pipefail`, and an upper bound on elapsed time or a port freed and bound again in a test that is
+not serial with its `// Serial:` comment. The failure
+scenario is the loaded CI runner on which the window the test assumes is missed. A line "N of N
+passed under load" in **Testing** does not answer it: that many runs do not see a test that fails
+once in several hundred.
 
 **Do not treat green test suites as proof of correctness**: a passing suite proves only that the
 paths it exercises work on the fixtures it supplies. For every validation check, gate, and error
@@ -292,7 +307,7 @@ merge order then decides whether the fix survives. Where one change is a superse
 say so — reviewing the subset in isolation spends effort on a diff that may never merge. And where
 this body hands a required artifact to a sibling, open that sibling and see what it actually
 carries rather than reading the hand-off as a disposition. Neither artifact has a route, as Angle I
-says: for the eval case quote `.agents/rules/eval_driven_development.md`, "What does not count" —
+says, the Hermes-removal deferral aside: for the eval case quote `.agents/rules/eval_driven_development.md`, "What does not count" —
 and where the sibling has already merged, its case is on `main`, so this pull request owed a red
 against it; for live validation quote `.agents/rules/pre_pr_review.md`, whose only alternative to
 exercising the change is "Not live-tested" and the reason, which no sibling's body supplies. Two

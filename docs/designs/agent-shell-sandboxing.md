@@ -1134,9 +1134,11 @@ the shell container is the one place in this system where arbitrary code is expe
 
 The field is the sandbox's own rather than a reuse of
 `deployment.availability.runtimeClassName`, because the two pods do not want the same
-answer. The agent pod holds `session_kv.db`, WAL-mode SQLite, which gVisor corrupts on the
-gofer-backed mount ([#610](https://github.com/gke-labs/kube-agents/issues/610)); the sandbox
-pod holds no SQLite at all. One field would force the WAL hazard and the node protection to
+answer. The agent pod holds SQLite in WAL mode, which gVisor corrupts on the gofer-backed
+mount ([#610](https://github.com/gke-labs/kube-agents/issues/610)). A runtime class there
+pins most of those databases to DELETE, but not every one: the OpenTelemetry plugin's live
+span store sets WAL itself. The sandbox pod holds no SQLite at all. One field would force the
+WAL hazard and the node protection to
 be taken together or not at all, and the install that wants them is the one that wants the
 untrusted pod sandboxed and the trusted one left alone. Splitting them is what makes that
 expressible.
@@ -2565,7 +2567,7 @@ the script deleted. An operator back-fills a card with no subscription with the 
 `agents/platform/skills/fleet-audit/references/on-demand.md`. Both spell it
 `/opt/hermes/.venv/bin/hermes`, which is absent from the sandbox twice over. The other
 matches across `agents/` are either prose mentioning the binary or agent-side processes
-that stay put; `agentplugins/gke-stockout-investigator/scenarios/lib/common.sh:617`
+that stay put; `tests/e2e/stockout_scenarios/lib/common.sh:810`
 runs `hermes kanban ls --json` and has not been classified.
 
 Installing `hermes` in the sandbox image is ruled out. The command needs
@@ -3097,7 +3099,7 @@ agent's own content out and still shipped the whole Hermes image: Node, a browse
 compilers and about 150 Python distributions, none of which the proxy runs, all of
 them in reach of a process holding the install's tokens.
 
-It builds on the `python` base image instead, the one the inventory already pins for
+It builds on the `ubuntu` base image instead, the one the inventory pins for
 the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
 the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
 `gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy
@@ -3110,15 +3112,16 @@ Three things are kept because something outside the image depends on them. Uid 1
 keeps the name, group and home the Hermes image gave it, since the operator runs
 every container of this image as that uid. `/opt/hermes/.venv/bin/python3` stays as
 a symlink to the interpreter, for the tests and tools that `kubectl exec` that path
-in a running container. `procps` stays for `start-services`. `curl` does not stay: the
+in a running container, and for the scope publisher's Job, which the operator starts
+from this image with that path. `procps` stays for `start-services`. `curl` does not stay: the
 build downloads with it and then removes it.
 
 Three consequences. `/opt/defaults/scripts` is filled by two separate lists that have
 to agree rather than by one image being the other, which
 `scripts/test_check_prompt_assets.py` asserts. `platform`, not `credential-proxy`, is
 the deepest chain shipped, so `scripts/check_image_layers.py` measures that one. And
-the proxy's package set is declared rather than inherited: an import the broker gains
-needs a line in `credential-proxy-requirements.in`, and
+the proxy's package set is declared rather than inherited: an import the broker or
+the scope publisher gains needs a line in `credential-proxy-requirements.in`, and
 `tests/test_credential_proxy_requirements.py` fails until it has one. The two images
 share no base layer, so a node pulls the proxy's base and packages separately from the
 agent image's.
@@ -3252,7 +3255,8 @@ rather than give every caller one role. Federation does not fix this one.
 ## The Session KV store
 
 Part A of #737: the Session KV lives in a SQLite file at
-`/var/lib/kube-agents/session/session_kv.db`, in WAL mode, served over
+`/var/lib/kube-agents/session/session_kv.db`, in WAL mode (DELETE when the agent pod's
+runtime class pins it), served over
 `127.0.0.1:8699` with bearer authentication — **and** read and written directly as a
 file by several in-process clients. The direct-file access is what the incident used.
 
@@ -3293,7 +3297,7 @@ which argues for doing it early regardless of where it sits in the threat model.
 
 An earlier claim that `runtimeClassName: gvisor` is "nearly free" was wrong.
 [#610](https://github.com/gke-labs/kube-agents/issues/610) records gVisor corrupting
-WAL-mode SQLite on the gofer-backed mount, and `session_kv.db` is WAL-mode SQLite.
+WAL-mode SQLite on the gofer-backed mount, and `session_kv.db` was WAL-mode SQLite.
 
 That is a fact about the agent pod, which is where the session DB lives. The sandbox
 pod holds no SQLite, so it can run under the sentry while the agent pod does not —
@@ -3302,10 +3306,11 @@ for the runtime rather than for the design.
 
 Since then the agent pod's `runtimeClassName` has come to pin Hermes' own databases
 (`state.db`, `kanban.db` and the stores Hermes opens the same way) to the DELETE journal
-mode and convert existing ones once at start-up; the
+mode and convert existing ones once at start-up, and `session_kv.db` with them, since its
+server reads the same pin; the
 [CRD reference](../site/src/content/docs/operator/platformagent-crd.md) is canonical for
-what that covers. `session_kv.db` is not among them: it sets WAL itself, so it remains
-the database this split still protects. What it does still mean is that the
+what that covers. The OpenTelemetry plugin's live span store still sets WAL itself, so
+the split still protects it. What it does still mean is that the
 sandbox's storage has to be re-audited for SQLite whenever something new is written
 to `/opt/data`: the safety of the setting is a property of what the image puts there,
 not of the setting.

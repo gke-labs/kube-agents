@@ -49,7 +49,9 @@ import (
 //     server looks the param up before it evaluates the match condition that
 //     exempts the operator. The list itself, not an AgentSchedule, is always
 //     writable, so the operator writes it first; once it reconciles an agent
-//     there, schedules are admitted.
+//     there, schedules are admitted. That agent is newer than the first
+//     namespace's, so it is parked in the cluster: its list names no one, and
+//     its gateway may not run a schedule now.
 //   - Allow without a param (the shape rejected): the binding is a no-op for
 //     that request, and a writer forges a creator. This is why the shipped
 //     binding denies.
@@ -249,6 +251,20 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "another-policy-uid"
 	}), setRefusal, "the gateway moving a schedule's provenance by an update")
 
+	// The schedule tool's confirmed create and update, in the exact shape the
+	// gateway's commit writes (a2a/gateway/schedule_confirm.go): no origin
+	// label, the three creator keys from the record, the content fields; then
+	// an update of the content with every creator key kept.
+	hookShape := schedule(ns, "hook-created", stamped())
+	hookShape.Labels = nil
+	hookShape.Spec.Delivery = agentv1alpha1.AgentScheduleDelivery{Mode: "chat"}
+	hookShape.Spec.Parameters = map[string]string{"cluster": "prod"}
+	allowed(gateway.Create(ctx, hookShape), "the gateway's confirmed create, as the commit writes it")
+	allowed(update(gateway, ns, "hook-created", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt = "A confirmed new prompt."
+		s.Spec.Delivery.Mode = "local"
+	}), "the gateway's confirmed update, with the creator kept")
+
 	// The gateway can't adopt: adding a creator to a creatorless schedule on
 	// UPDATE is refused.
 	allowed(writer.Create(ctx, schedule(ns, "plain", nil)), "a writer's schedule with no creator")
@@ -336,7 +352,17 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		time.Sleep(250 * time.Millisecond)
 	}
 	allowed(operator.Create(ctx, schedule(fresh, "op-stamped", stamped())), "the operator's stamped schedule once the list is there")
-	allowed(update(as(fresh, gatewaySA), fresh, "op-stamped", runNow("f1")), "the fresh namespace's gateway running a stamped schedule now")
+	// The fresh namespace's agent is newer than the first namespace's, so it
+	// is parked in the cluster: its list is written but names no gateway, and
+	// its gateway may not run a schedule now.
+	var freshList agentv1alpha1.ScheduleRunners
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: fresh, Name: agentv1alpha1.ScheduleRunnersName}, &freshList); err != nil {
+		t.Fatal(err)
+	}
+	if len(freshList.Spec.Usernames) != 0 {
+		t.Fatalf("the list of a namespace whose agent is parked in the cluster names %v, want no one", freshList.Spec.Usernames)
+	}
+	refusedWith(update(as(fresh, gatewaySA), fresh, "op-stamped", runNow("f1")), runNowRefusal, "a cluster-parked namespace's gateway running a stamped schedule now")
 	refusedWith(freshWriter.Create(ctx, schedule(fresh, "forged", stamped())), setRefusal, "a writer forging a creator once the list is there")
 
 	// Allow without a param, the shape the binding must not take.

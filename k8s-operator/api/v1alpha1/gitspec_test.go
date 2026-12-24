@@ -547,7 +547,7 @@ func TestTheRegistryIsTheProvidersTheAgentServes(t *testing.T) {
 	// ForgeSpec.Provider grow together with the agent-side provider. If this
 	// fails, check that the CRD enum was widened to match.
 	names := GitProviderNames()
-	expected := []string{GitProviderBitbucket, GitProviderBitbucketDataCenter, GitProviderGitea, GitProviderGitHub, GitProviderGitLab}
+	expected := []string{GitProviderAzureDevOps, GitProviderBitbucket, GitProviderBitbucketDataCenter, GitProviderGitea, GitProviderGitHub, GitProviderGitLab}
 	if strings.Join(names, ",") != strings.Join(expected, ",") {
 		t.Errorf("GitProviderNames() = %v, expected %v", names, expected)
 	}

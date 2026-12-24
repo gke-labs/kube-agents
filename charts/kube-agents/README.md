@@ -215,7 +215,9 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
+the render.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -311,7 +313,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list set in values names the same versions as the chart's pins, so when a release moves a pin, move the list's entry to the new version. A list that leaves out or adds a version, or whose tag says another, isn't used: a step whose image the StatefulSet already names keeps it when the list or the operator's registry path names its repository, and any other step takes the operator's own hop. An `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -999,8 +1001,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `platformAgent.integration.repositories` the repositories on them (`forge`,
   `repository`, optional `namespace`, and `role`: `gitops` for the one the
   agent publishes to, `managed` for others it may change, `context` for
-  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud) or `bitbucket-datacenter`. If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
-  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket` and `bitbucket-datacenter`: a Secret holding the access
+  read-only reference). `provider` is `github`, `gitlab`, `gitea`, `bitbucket` (Bitbucket Cloud), `bitbucket-datacenter`, or `azure-devops` (Azure DevOps Services at `dev.azure.com`; the schema also accepts a self-hosted Server host, which cannot authenticate until PAT Basic auth is added). If you omit it, it is `github`. A forge at a host other than github.com must name it. `credentialsRef` is
+  ignored for `github` and required for `gitlab`, `gitea`, `bitbucket`, `bitbucket-datacenter`, and `azure-devops`: a Secret holding the access
   token under the key `token`, mounted into the credential broker only. A
   `gitlab` forge's `host` is gitlab.com by default or a self-managed instance,
   never a GitHub name, and one `gitlab` forge per host. A `github` forge's
@@ -1010,17 +1012,18 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   a second `github` forge at another host, or one host for two providers,
   fails the render. A self-managed
   instance whose certificate a private CA signed (`gitlab` at a self-managed
-  host, `github` at a GitHub Enterprise Server host, or `gitea` over `https`)
-  also sets `caBundleRef`
+  host, `github` at a GitHub Enterprise Server host, `https` `gitea`,
+  `bitbucket-datacenter`, or `azure-devops` at a custom host — though on-premises
+  Azure DevOps Server cannot authenticate until PAT Basic auth is added) also sets `caBundleRef`
   (`name`, and an optional `key` that defaults to `ca.crt`): a Secret that
   holds the CA, which the broker trusts for that host only. On a GitHub
   Enterprise Server forge, the token minter also gets the CA, and it trusts
   the CA for all of its outbound calls (see the token minter guide). A Secret, so
   changing the CA needs the same rights as changing the token. It is for a
-  forge at a self-managed host, GitLab, GitHub Enterprise Server, or `https`
-  Gitea, never gitlab.com or github.com. With a `gitlab`, `gitea` or Bitbucket forge
+  forge at a self-managed host, never gitlab.com, github.com, bitbucket.org, or
+  dev.azure.com. With a `gitlab`, `gitea`, Bitbucket or `azure-devops` forge
   declared beside GitHub, a bare `owner/name` still works for a GitHub
-  repository that the install registered by URL. Name a GitLab, Gitea or Bitbucket repository, or
+  repository that the install registered by URL. Name a GitLab, Gitea, Bitbucket or Azure DevOps repository, or
   a GitHub repository that the install did not register, by its URL. Apply `crds/` before upgrading
   to a release that adds a provider, since `helm upgrade` does not update CRDs. A GitHub forge's
   `host` is a spelling of github.com (`github.com`, `www.github.com`,
@@ -1035,9 +1038,15 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   `bitbucket` forge per install. A `bitbucket-datacenter` forge needs `host`
   (the instance, served at the root path on port 443, so no `port` and no
   `scheme: http`), may set `caBundleRef`, and its `namespace` is a project key.
-  `identity` is for these two providers only: the account the token acts as,
+  `identity` is for `bitbucket`, `bitbucket-datacenter`, and `azure-devops` only: the account the token acts as,
   1 to 255 letters, digits and `. _ @ + { } -`; on `bitbucket` it is the
   account UUID, which a workspace, project or repository access token needs.
+  An `azure-devops` forge targets Azure DevOps Services (`dev.azure.com` by
+  default; the schema accepts a custom Azure DevOps Server hostname and optional
+  `caBundleRef`, but on-premises Server does not accept Microsoft Entra bearer
+  tokens and is not usable until PAT Basic auth is added), its `namespace` is
+  `<org>` or `<org>/<project>`, and repositories use `<org>/<project>/<repo>`
+  (pasted `/_git/` URLs are normalized).
   A repository must name a declared forge.
   `platformAgent.integration.github.org` / `.gitRepo` remain as a deprecated
   alias for one GitHub forge and its gitops repository — set the lists or the
@@ -1110,7 +1119,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The one built-in row is the compliance-audit canary, which renders only where the fleet-audit profile is enabled (`profiles.fleetAudit.enabled`, off by default) and runs that audit daily in shadow. A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. One the Hermes cron import made fires once admitted and its job yields from Hermes cron (nothing runs the import yet). Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -1141,7 +1150,9 @@ off a real install, and a listed member's posts through any app in the workspace
 ### Delegation rounds (`operator.delegation.roundsMax`)
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
-the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
+the A2A gateway refuses one past it under its `delegation.rounds` rule. A scheduled script run is
+the exception: it gets the rounds its scope sweep needs, up to the gateway's
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX` (16 by default), whatever this value. `1`, the default, is the
 only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
@@ -1465,8 +1476,8 @@ These knobs need context beyond the chart:
   corrupts on the gofer mount and does not execute model-authored shell
   commands, so keeping it separate lets an install sandbox the untrusted
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
-  you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
-  databases to `DELETE` journal mode; the session KV store stays in WAL).
+  you also want to isolate `<agent>-gateway` (which pins most of its SQLite
+  databases to `DELETE` journal mode; the CRD reference lists which).
 - `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
   `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
   `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
@@ -1663,8 +1674,9 @@ only the operator's ServiceAccount create an `AgentSchedule` carrying the
 included, may add, remove or change either. On a schedule carrying them, anyone
 but the operator may change nothing in its spec but `spec.suspend`, and only the
 operator or an admin may add or change `run-now`. A schedule without them is
-held only to not gaining them or the `migrated-paused`, `migrated-timezone` and
-`migrated-deliver` annotations, which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
+held only to not gaining them or the import's annotations (`migrated-paused`,
+`migrated-timezone`, `migrated-deliver`, `migrated-store-only`, `migrated-original`
+and `migrated-original-sha256`), which only the operator's create may carry. The marks name the Hermes cron job a migrated schedule came from; the
 import that writes them hasn't shipped yet.
 
 Another, `kube-agents-operator-rbac`, is generated from
@@ -1763,14 +1775,15 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch` or `upgrade-readiness-watch` whose
-path isn't the one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
+`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch`,
+`listing-none-watch` or `eod-event-watcher-daily-report` whose path isn't the
+one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
 `spec.harness.image` or `spec.persona.image` outside the repository the chart
 renders for the profile (`profiles.helpers.harness.image.repository` and
 `profiles.helpers.persona.image.repository`, through `global.imageRegistry`).
 Any tag, digest, or both after the repository passes, so an upgrade or a
-rollback is admitted. The credential broker gives a run of that script reads no
+rollback is admitted. The credential broker gives a run of each such script reads no
 other task gets, so what runs under the name can't be changed. It checks the
 content, not who writes it, since Helm applies the chart's profiles. Other
 entries and other profiles pass, and so does a `helpers` profile in another
@@ -1863,7 +1876,10 @@ release's operator only: it refuses a change of `status.unattendedWrites` by the
 second release's operator, which then uses no entry of
 `spec.schedules.unattendedWrites`. The second release ships no
 `kube-agents-helpers-script-paths`, so its broker does not serve the
-sa-role-watch or upgrade-readiness watch routes.
+sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
+routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
+profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
+nor `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 
@@ -1888,8 +1904,8 @@ the operator's Autopilot requests, 2 CPU and 2Gi, with a CPU request the overrid
 held to at most one CPU per GiB of the memory request. A cpu or memory limit set alone below the default
 request lowers the counted request to that limit, as the operator does. An override setting only
 `limits.ephemeral-storage` is counted
-as a request of that size too, because the operator renders no ephemeral-storage request and
-the API server defaults it to the limit. A proxy override the operator refuses against the row
+as a request of that size too, because the operator renders the ephemeral-storage request
+equal to the limit where the override sets none. A proxy override the operator refuses against the row
 the preflight counts (a zero limit, a request above that row's limit) is counted at the row; under
 `auto` that is a request set alone between the small row's limit and the fleet row's, which the
 CR template admits and the small tier refuses. The shell sandbox is counted the same way with
@@ -2136,10 +2152,12 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
-`fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
-weekly, shadow runs that keep their reports in the report store (and the
-retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
+`compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`fleet-consistency-drift-canary`, `upgrade-retrospective-canary` and
+`security-patch-orchestrator-canary` built-ins weekly, shadow runs that keep their reports in the report store (and the
+retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,
+onboarding's shadow run, which doesn't run yet: its first-boot run-now ships off.
+Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children. With admission
 policies on (Kubernetes 1.30 or later), the `kube-agents-fleet-audit-shape`
 admission policy holds an `AgentProfile/fleet-audit` in the release's namespace
@@ -2157,14 +2175,37 @@ nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
 built-in, a shadow run of the decision-memory dream pass that records which
 managed repository a live run would dream for, and runs no curator command.
 `sa-role-watch` is at the path the worker image puts that script (the
-`kube-agents-helpers-script-paths` admission policy pins it); no schedule runs
-it yet. Its persona is the `persona-helpers`
+`kube-agents-helpers-script-paths` admission policy pins it), run by the
+`sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
+posts nothing. The operator renders that built-in only in the release
+namespace, and only while the live profile passes the policy's pins, checked on
+every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
+(one JSON document keyed by profile name, rendered from the same values as the
+policy; `operator.extraEnv` may not set it). Otherwise it removes it, and where the
+profile is installed says why on the PlatformAgent's `BuiltinSchedules`
+condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
+is false: the row isn't rendered, and the condition says `no-admission-policy`.
+Under an older chart, which sets no document, the operator renders no row, sets
+no condition, and logs that once.
+`eod-event-watcher-daily-report`, the weekday recap, which reads the event
+ledger through the broker, is at the path the worker image puts that script
+(the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
+built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
+keeps its recap and posts nothing. The operator renders it on the same terms
+as `sa-role-watch-canary`, and only where it sees the findings listener
+rendered, since the recap reads its events from it; this operator doesn't yet
+detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the
+Hermes job titles it with (`spec.harness.clusterName`, left out on kind) as
+`cluster_name`; a script run takes the script's default namespace exclusions
+(`kube-system`, `kube-public`, `kube-node-lease`), since
+`EOD_EXCLUDE_NAMESPACES` doesn't reach it. The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes`, leeway-watch's thresholds, and
-feedback-prompt's `installed_at`, `enabled` and `delay`, and memory-dream's
-`interval_hours`), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+feedback-prompt's `installed_at`, `enabled` and `delay`, memory-dream's
+`interval_hours`, and the weekday recap's `cluster_name`, the name it titles
+itself with and never a target), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
 prompt task on it (a chat turn, a model child, a schedule's prompt run).
@@ -2180,7 +2221,11 @@ the install's deterministic helper scripts that read one target cluster, as
 script-run tasks. It is meant for a helper that reads every cluster in scope, as
 one task per cluster, each confined to the cluster it names; nothing sends it
 those tasks yet. Its parameters are that
-target, `project`, `cluster` and `location`, all required. Its tiers are
+target, `project`, `cluster` and `location`, all required, and an optional
+`start_namespace`: the namespace a script's split read of the cluster starts
+from. The gateway bounds its value by the generic task-parameter grammar, and a
+script that takes it must check that it is a DNS-1123 label, which the grammar
+alone doesn't ensure. Its tiers are
 `read` and `unattended`, and `spec.scriptsOnly` is always set; none is a value.
 So the gateway refuses a prompt task sent to it, and no chat session sees it as
 a delegate target. `unattended` is what lets a scheduled run hand it a child,
@@ -2191,7 +2236,14 @@ the dispatcher runs only a script child, in Job mode, on a cluster target
 persona is the `persona-helpers-cluster` image, built from
 `agents/helpers-cluster/persona`, which grants no tools and has no skills.
 `profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
-control the rest of its spec. A tool image mounted on this profile alone assumes
+control the rest of its spec. Its memory limit defaults to `1Gi` over a `256Mi`
+request. The worker's kubectl admission (`deploy/sandbox/kubectl-admit.py`) refuses
+a cluster-wide read whose cost-table charge is over the memory guard's watermark
+less 256 MiB, and charges 256 MiB for a kind the table doesn't list, such as a CRD.
+At `512Mi` that refuses such a read (the cap is 128 MiB, less 3 MiB a process on
+gVisor). A limit much under `1Gi` brings the refusals back. On GKE Autopilot
+without Pod bursting, which clamps a container's limit to its request, the
+profile's Jobs don't get this limit either (#10823). A tool image mounted on this profile alone assumes
 every task on it is a helper script run.
 
 `profiles.projectPlanner.enabled` (default `false`) renders
@@ -2209,6 +2261,13 @@ planner can read no repository and says so, as it does on a task at any
 other tier. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
+
+`AgentProfile/triage` has no key under `profiles`. It renders while
+`platformAgent.harness.tuning.triage.watcherSubmit` is `true`, the value that
+also gives the event watcher and the drift detector their own bus principal.
+It runs the cluster profile's persona and images from `profiles.cluster`, lists
+the `unattended` tier alone, and takes runs only from those two watchers'
+triggers.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
@@ -2234,7 +2293,7 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
@@ -2371,7 +2430,10 @@ helm uninstall kube-agents -n kubeagents-system
   first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
-  (CI enforces this via `make chart-check`). `make chart-check` also renders
+  (CI enforces this via `make chart-check`; admission-policy copies strip YAML
+  `#` comments via `hack/strip_yaml_comments.py` to stay within Helm's 1 MiB
+  release Secret budget, while full policy comments remain in
+  `k8s-operator/config/admission/`). `make chart-check` also renders
   `templates/operator-webhooks.yaml`, which is hand-maintained, and fails when
   its webhooks or Service `targetPort` differ from `k8s-operator/config/webhook`
   (`hack/check_chart_webhooks.py`); fix that one by editing the template. It

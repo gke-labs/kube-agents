@@ -2,8 +2,8 @@ name: Core-agent Harness Isolation Canary
 
 # The core-agent harness isolation canary runs in its own workflow, not the
 # A2A Module Tests job: its guarded leg needs the test binary to be a
-# container's pid 1, and a2a-test.yml keeps the one job the self-hosted pool
-# copies (tests/test_go_tests_pool_copy.py).
+# container's pid 1, and that job runs on the self-hosted pool, which has no
+# Docker daemon.
 on:
   pull_request:
     branches: [main, "release/**"]

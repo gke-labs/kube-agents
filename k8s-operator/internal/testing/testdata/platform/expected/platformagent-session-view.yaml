@@ -988,6 +988,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
             - name: KUBE_DEFAULT_NAMESPACE
               value: kubeagents-system
+            - name: KUBE_PROXY_TIER_PERMISSIONS_FILE
+              value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: CREDENTIAL_PROXY_SESSION_AUDIENCE
               value: kubeagents-credential-proxy-session
             - name: CREDENTIAL_PROXY_SESSION_CALLERS
@@ -1056,6 +1058,9 @@ spec:
             - mountPath: /var/run/secrets/kubeagents/profile-identities
               name: profile-identities
               readOnly: true
+            - mountPath: /etc/a2a-tier-permissions
+              name: a2a-tier-permissions
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1102,6 +1107,10 @@ spec:
                 path: identities.json
             optional: true
             secretName: platformagent-profile-identities
+        - configMap:
+            name: platformagent-a2a-tier-permissions
+            optional: true
+          name: a2a-tier-permissions
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1753,6 +1762,10 @@ spec:
               value: /etc/kube-agents/scope/scope.json
             - name: CREDENTIAL_PROXY_HOLD_FILE
               value: /etc/kube-agents/hold/hold.json
+            - name: CREDENTIAL_PROXY_SCOPE_MANAGEMENT_PROJECT
+              value: example-project
+            - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE
+              value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: CREDENTIAL_PROXY_A2A_REPORTS_AUDIENCE
               value: kubeagents-credential-proxy-a2a-reports
             - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS
@@ -1819,6 +1832,7 @@ spec:
               memory: 2Gi
             requests:
               cpu: 500m
+              ephemeral-storage: 8Gi
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -1856,6 +1870,9 @@ spec:
               readOnly: true
             - mountPath: /var/run/secrets/kubeagents/profile-identities
               name: profile-identities
+              readOnly: true
+            - mountPath: /etc/a2a-tier-permissions
+              name: a2a-tier-permissions
               readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
@@ -1953,6 +1970,10 @@ spec:
                 path: identities.json
             optional: true
             secretName: platformagent-profile-identities
+        - configMap:
+            name: platformagent-a2a-tier-permissions
+            optional: true
+          name: a2a-tier-permissions
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256
@@ -3421,7 +3442,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "a090696fcae79e1d",
+      "version": "d54e0d69bcdc08e1",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3626,6 +3647,7 @@ data:
               "credential.session.turnend",
               "credential.session.turnreply.>",
               "credential.schedule.reply.>",
+              "tools.session.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3693,6 +3715,7 @@ data:
               "chat.incident.reply.gateway.>",
               "credential.session.turn.*",
               "credential.schedule.ask.*",
+              "tools.session.ask.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3746,7 +3769,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: a090696fcae79e1d
+    kubeagents.x-k8s.io/a2a-authmap-version: d54e0d69bcdc08e1
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3927,7 +3950,7 @@ spec:
   template:
     metadata:
       annotations:
-        a2a.kubeagents.x-k8s.io/identity-map-schema: "10"
+        a2a.kubeagents.x-k8s.io/identity-map-schema: "11"
       labels:
         app: platformagent-a2a-callout
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -4290,6 +4313,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
           { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+          { stream: "tools.session.reply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
           { stream: "chat.incident", accounts: [ APP ] }
@@ -4308,6 +4332,7 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
           { stream: { account: APP, subject: "credential.session.turn.*" } }
+          { stream: { account: APP, subject: "tools.session.ask.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -4372,6 +4397,7 @@ stringData:
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
                   "credential.schedule.reply.>",
+                  "tools.session.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4455,6 +4481,7 @@ stringData:
                   "chat.incident.reply.gateway.>",
                   "credential.session.turn.*",
                   "credential.schedule.ask.*",
+                  "tools.session.ask.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4635,6 +4662,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
           { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+          { stream: "tools.session.ask.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -4666,6 +4694,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
           { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+          { stream: { account: TRUSTED, subject: "tools.session.reply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
           { stream: { account: TRUSTED, subject: "chat.incident" } }
@@ -4925,7 +4954,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
+          image: nats:2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055
           lifecycle:
             preStop:
               exec:

@@ -22,11 +22,18 @@ import (
 // same rows.
 
 const (
-	githubCanonicalHost   = "github.com"
-	githubRepoType        = "github"
-	githubHostStateKey    = "github_host"
-	brokerMaxRepoLength   = 256
-	githubRepoPathSegment = 2
+	githubCanonicalHost         = "github.com"
+	githubRepoType              = "github"
+	azureDevOpsCanonicalHost    = "dev.azure.com"
+	azureDevOpsRepoType         = "azure-devops"
+	githubHostStateKey          = "github_host"
+	brokerMaxRepoLength         = 256
+	githubRepoPathSegment       = 2
+	azureDevOpsGitSegment       = "_git"
+	azureDevOpsGitPathDepth     = 4
+	azureDevOpsGitSegmentIndex  = 2
+	azureDevOpsDefaultRepoDepth = 3
+	azureDevOpsDefaultRepoIndex = 1
 )
 
 var (
@@ -34,7 +41,7 @@ var (
 	brokerHostnameRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
 	// brokerKnownHosts are the hosts repo_ref.parse lifts off a schemeless
 	// value's first segment (KNOWN_HOSTS).
-	brokerKnownHosts = map[string]bool{"github.com": true, "gitlab.com": true, "bitbucket.org": true}
+	brokerKnownHosts = map[string]bool{"github.com": true, "gitlab.com": true, "bitbucket.org": true, "dev.azure.com": true}
 	// githubHostSpellings are repo_ref.GITHUB_HOSTS: a github_host value naming
 	// one of them is github.com.
 	githubHostSpellings = map[string]bool{"github.com": true, "www.github.com": true, "ssh.github.com": true}
@@ -114,17 +121,40 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 	if strings.HasSuffix(strings.ToLower(path), ".git") {
 		return "", "", false
 	}
-	for _, s := range strings.Split(path, "/") {
+	segments := strings.Split(path, "/")
+	for _, s := range segments {
 		if !brokerSegmentRE.MatchString(s) || s == "." || s == ".." || s == ".git" || strings.HasPrefix(s, "-") {
 			return "", "", false
 		}
 	}
+	if host == azureDevOpsCanonicalHost {
+		path = normalizeAzureDevOpsGitPath(path)
+	}
 	return host, path, true
 }
 
+// normalizeAzureDevOpsGitPath collapses Azure DevOps `/_git/` URL paths
+// (<org>/<project>/_git/<repo> -> <org>/<project>/<repo> and
+// <org>/_git/<project> -> <org>/<project>/<project>), matching
+// repo_ref.normalize_azure_devops_git_path. Callers gate this on
+// host == dev.azure.com or repoType == "azure-devops".
+func normalizeAzureDevOpsGitPath(path string) string {
+	segments := strings.Split(path, "/")
+	switch {
+	case len(segments) == azureDevOpsGitPathDepth && segments[azureDevOpsGitSegmentIndex] == azureDevOpsGitSegment:
+		return segments[0] + "/" + segments[1] + "/" + segments[azureDevOpsGitPathDepth-1]
+	case len(segments) == azureDevOpsDefaultRepoDepth && segments[azureDevOpsDefaultRepoIndex] == azureDevOpsGitSegment:
+		project := segments[azureDevOpsDefaultRepoDepth-1]
+		return segments[0] + "/" + project + "/" + project
+	default:
+		return path
+	}
+}
+
 // brokerRepoKey is the key the broker's managed-repository gate gives one
-// list entry (gitops_workspace._repository_keys), lower-cased:
-// "<type>:<host>/<path>", or "" when the gateway doesn't count the entry.
+// list entry (gitops_workspace._repository_keys): "<type>:<host>/<path>",
+// with the host and path lower-cased and the type as written, or "" when the
+// gateway doesn't count the entry.
 //
 //   - A github entry on github.com is keyed "github:github.com/owner/name", only
 //     on an install whose GitHub host is github.com.
@@ -133,9 +163,10 @@ func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 //   - Any other type is keyed under the host its url states, less any port,
 //     with at least two path segments (a group alone is skipped).
 //
-// Two entries the broker keys are left out, since no forge ever asks for
-// their key, so the planner can't read them: a type that is github in
-// another case, and another forge's type on a spelling of github.com.
+// Entries the broker keys are left out when no forge ever asks for their
+// key, so the planner can't read them. They include a type that is github in
+// another case, another forge's type on a spelling of github.com, and a type
+// that holds a colon.
 //
 // The type must be written exactly, with no padding the broker would strip,
 // and is kept as written, as the broker keeps it. A spelling brokerRepoRef
@@ -165,7 +196,13 @@ func brokerRepoKey(repoType, rawURL, installHost string) string {
 		return githubRepoType + ":" + host + "/" + strings.ToLower(path)
 	}
 	host, path, ok := brokerRepoRef(rawURL, true)
-	if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {
+	if !ok || host == "" || githubHostSpellings[host] {
+		return ""
+	}
+	if repoType == azureDevOpsRepoType && host != azureDevOpsCanonicalHost {
+		path = normalizeAzureDevOpsGitPath(path)
+	}
+	if len(strings.Split(path, "/")) < githubRepoPathSegment {
 		return ""
 	}
 	return repoType + ":" + host + "/" + strings.ToLower(path)
