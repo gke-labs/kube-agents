@@ -1,7 +1,9 @@
 # Presubmits (`kube-agents-presubmits.yaml`)
 
-Notes extracted verbatim from `prow/prowjobs/gke-labs/kube-agents/kube-agents-presubmits.yaml`
-in `GoogleCloudPlatform/oss-test-infra` at commit `dfbce025`.
+Notes extracted from `prow/prowjobs/gke-labs/kube-agents/kube-agents-presubmits.yaml`
+in `GoogleCloudPlatform/oss-test-infra` at commit `dfbce025`;
+`pull-kube-agents-smoke-test`'s `skip_if_only_changed` section reflects the widened
+`SMOKE_SKIP_RE` pending the companion `oss-test-infra` update.
 Repeated blocks live once in [README.md](README.md#shared-notes).
 
 ## Jobs
@@ -46,13 +48,20 @@ It is a deny-list on purpose, so a new folder or file runs the eval until
 someone adds it. .md is root-anchored (plus the top of hack/ and
 scripts/) because agents/**/*.md is prompt content shipped in the image.
 Go tests (_test.go) are skipped anywhere: go build never compiles them.
+test_*.py, conftest.py, tests/, __tests__/, testdata/, and *.py.fixture
+files under agents/, plus the four named test-only helper modules
+(chat_cases.py, credential_proxy_test_support.py, no_live_google_auth.py,
+no_live_kubectl.py) under agents/platform/scripts/, are skipped too: root
+.dockerignore keeps them out of every root-context image build and
+.gcloudignore keeps them out of Cloud Build uploads, while shipped
+fixtures such as fixtures/ remain unskipped.
 Repository tooling under scripts/ and hack/ is named file by file,
 because scripts/ and hack/ also hold what the eval runs
 (scripts/verify_ci_pool_project.py, scripts/installer/gke_dns_endpoint.sh,
 the hack/ci-* steps). scripts/eval_dashboard/ is read only by the
 nightly's publish step, scripts/release/ only by the release lane.
 
-Never add agents/, a2a/, deploy/, charts/, k8s-operator/, k8s-api-proxy/,
+Never add whole agents/, a2a/, deploy/, charts/, k8s-operator/, k8s-api-proxy/,
 agentplugins/ or bench/ beyond bench/cuj, bench/dashboard and bench/tests:
 they reach the running agent or are the eval harness. The filter skips
 only when every changed file matches, so one runtime file anywhere in a

@@ -1,27 +1,40 @@
 #!/usr/bin/env python3
-"""The decision-memory dream pass as a helpers script row (#9951), shipped as a canary.
+"""The decision-memory dream pass as a helpers script row (#9951).
 
 A built-in schedule on the helpers profile (#5622) runs this as a script-run
 task, with no model turn. It replaces `github_scan_gate.py`'s `memory_dream`
-sweep on the Hermes `github-repo-watcher` job, which keeps running unchanged
-until the live row takes its place. This release ships only the canary,
-`memory-dream-canary`: a shadow run that decides which managed repository a
-live run would dream for and records that in its own stream. It never runs
-`curator dream`, never publishes to the curator, and never posts the dream
-diary, so the canary and the Hermes sweep never do the same work twice.
+sweep on the Hermes `github-repo-watcher` job: the live row `memory-dream`
+runs it live, and the operator renders that row only in the release whose
+roster no longer ships the watcher (there is no per-sweep stand-down). The canary,
+`memory-dream-canary`, runs it with `dry_run`: a shadow run that records which
+repositories a live run would dream for and posts nothing.
 
 The due rule is the Hermes sweep's (`sweep_memory_dream`): a repository never
 dreamed comes first, then the one whose last dream is oldest, once the
 interval has passed. The sweep takes one repository a 10-minute tick; this
-row runs hourly and takes up to six, the same throughput. Two divergences,
-both shadow-only: the canary records a decision as a dream (the sweep moves
-its cursor only after a dream succeeds), and it does not model the sweep's
-curator-on-the-bus gate or its no-responders backoff, since it calls no
-curator. It does honour the sweep's off switch (`enabled`).
+row runs hourly and takes up to six, the same throughput, with one tick of
+slack in the due check.
+
+A live run calls `curator dream --repo-id <repo> --nats-only` for each due
+repository, through the worker image's client with the bus settings the worker
+hands a helpers script whose entry opts in to the bus. It moves a repository's
+cursor only when its dream succeeds. A report with findings that differs from
+the last one printed (hash and revision) prints the sweep's diary
+(`dream_diary`, the module the sweep uses); the schedule posts the run's
+result in the home channel, and a quiet run prints exactly `[SILENT]`, which
+isn't posted. The diary's hash is committed when it is printed: a post that
+then fails shows on the schedule's status and isn't repeated until the report
+changes. No curator answering stops the run and backs off for an hour, as the
+sweep does. A run starts no dream it can't finish inside RUN_BUDGET_S, under
+the entry's 300-second limit: the repositories left stay due for the next
+run, and what the run did is saved. Without the bus settings or the client, a
+live run fails and says why, so a live row that can't reach the curator shows
+on the schedule's status rather than passing as quiet.
+A managed list that comes back empty while the state holds repositories (a
+pod started before the first gitops copy) leaves the state as it was.
 
 Its inputs are task parameters (`KA_PARAM_<NAME>`), set by the operator:
-- `dry_run`: a canary's run. A live run is refused here: it needs the curator
-  bus grant, which a later release adds with the live row.
+- `dry_run`: a canary's run (above).
 - `interval_hours`: hours between two dreams of one repository, clamped to
   [1, 168] as the Hermes sweep clamps it; unset or malformed is 24.
 - `enabled`: "false" (the agent's `DECISION_MEMORY_DREAM`) turns dreams off, as
@@ -31,8 +44,8 @@ Its state is one record a run in the audit-report store (#5619), under its own
 schedule's stream, through the broker's report routes, as
 `feedback_prompt_row.py` keeps its own. It never reads or writes the Hermes
 sweep's `memory/repo_scan_state.json`: the two states never meet, so neither
-can move the other's cursor. The state holds, per repository, when its last
-(shadow) dream was decided.
+can move the other's cursor. The state holds, per repository, its last dream,
+and the revision and hash of the last diary printed.
 """
 
 from __future__ import annotations
@@ -40,11 +53,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import dream_diary  # noqa: E402 - beside this script, here and in the worker image
 
 # report_status and audit_report, as the worker image ships them for the
 # fleet-audit profile (a2a/Dockerfile.worker).
@@ -78,6 +95,22 @@ HERMES_TICK_SECONDS = 600
 DUE_GRACE_SECONDS = HERMES_TICK_SECONDS
 
 SILENT = "[SILENT]"
+# The live run's curator call, as the Hermes sweep makes it (github_scan_gate:
+# CURATOR_DREAM_TIMEOUT_S, CURATOR_NO_RESPONDERS_EXIT_CODE,
+# DREAM_NO_RESPONDERS_BACKOFF_SECONDS), by the worker image's client at its
+# absolute path, with the bus settings the worker hands an opted-in helpers
+# script (#10538).
+CURATOR = "/usr/local/bin/curator"
+CURATOR_DREAM_TIMEOUT_S = 120
+CURATOR_NO_RESPONDERS_EXIT_CODE = 2
+NO_RESPONDERS_BACKOFF_SECONDS = 3600
+# A run's own budget, under the helpers entry's timeoutSeconds (300, which the
+# worker enforces): a run starts no dream that could outlast it, so a run that
+# meets slow dreams saves what it did instead of being killed before its save.
+RUN_BUDGET_S = 240
+STATE_NO_RESPONDERS_AT = "no_responders_at"
+STATE_LAST_REVISION = "last_revision"
+STATE_LAST_REPORT_HASH = "last_report_hash"
 LOG_PREFIX = "memory_dream_row"
 STATE_VERSION = 1
 STATE_REPOS = "repos"
@@ -140,6 +173,8 @@ def decide(previous: dict | None, repos: list[str], now: float, interval: int) -
 
 GITOPS_STATE_DIR = "/etc/gitops"
 UNAVAILABLE = "repo list unavailable"
+# A live run without the bus settings or the client: the entry has no bus opt-in.
+NO_BUS = "no curator bus settings for a live run"
 
 
 class ReposUnavailable(Exception):
@@ -279,17 +314,134 @@ def _log(text: str) -> None:
     sys.stderr.write(f"{LOG_PREFIX}: {text}\n")
 
 
+def due_repos(previous: dict | None, repos: list[str], now: float, interval: int) -> list[str]:
+    """The repositories a live run dreams for: decide's choice, without moving
+    any cursor (a live run moves one only when its dream succeeds)."""
+    chosen, _ = decide(previous, repos, now, interval)
+    return chosen
+
+
+def _entries(previous: dict | None, repos: list[str]) -> dict[str, dict]:
+    """The previous state's entries for the repositories still managed, each
+    with only the fields this row reads."""
+    before = (previous or {}).get(STATE_REPOS) if isinstance(previous, dict) else None
+    before = before if isinstance(before, dict) else {}
+    kept: dict[str, dict] = {}
+    for repo in repos:
+        entry = before.get(repo)
+        if not isinstance(entry, dict):
+            continue
+        last = entry.get(STATE_LAST_DREAM_AT)
+        if not (isinstance(last, (int, float)) and not isinstance(last, bool) and math.isfinite(last)):
+            continue
+        out = {STATE_LAST_DREAM_AT: int(last)}
+        for key in (STATE_LAST_REVISION, STATE_LAST_REPORT_HASH):
+            if isinstance(entry.get(key), str):
+                out[key] = entry[key]
+        kept[repo] = out
+    return kept
+
+
+class NoResponders(Exception):
+    """No curator answered on the bus: the run backs off, as the sweep does."""
+
+
+def run_dream(repo: str, runner=subprocess.run) -> dict | None:
+    """The curator's dream report for repo, or None when this repository's
+    dream failed (its cursor stays). NoResponders when no curator answered."""
+    try:
+        proc = runner([CURATOR, "dream", "--repo-id", repo, "--nats-only"], capture_output=True, text=True,
+                      timeout=CURATOR_DREAM_TIMEOUT_S, check=False, stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        _log(f"curator dream for {repo} did not complete: {type(exc).__name__}")
+        return None
+    if proc.returncode != 0:
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+        if proc.returncode == CURATOR_NO_RESPONDERS_EXIT_CODE or "no responders" in combined:
+            raise NoResponders(repo)
+        _log(f"curator dream for {repo} failed: exit {proc.returncode}")
+        return None
+    try:
+        report = json.loads((proc.stdout or "").strip())
+    except ValueError:
+        _log(f"curator dream for {repo} returned invalid JSON")
+        return None
+    if not isinstance(report, dict):
+        _log(f"curator dream for {repo} returned non-object JSON")
+        return None
+    return report
+
+
+def live_run(previous: dict | None, repos: list[str], now: float, interval: int, runner=subprocess.run,
+             monotonic: Callable[[], float] = time.monotonic) -> tuple[list[str], dict]:
+    """A live run: the diaries to print, and the state it leaves.
+
+    For each due repository, the curator's dream; a repository whose dream
+    failed keeps its cursor. A report with no findings, or the same as the
+    last one printed (hash and revision), prints nothing and moves the
+    cursor. A changed report with findings prints the sweep's diary and
+    commits its hash when printed: a post that then fails is recorded on the
+    schedule and not repeated until the report changes. No curator answering
+    stops the run and backs off for NO_RESPONDERS_BACKOFF_SECONDS. A managed
+    list that came back empty while the state held repositories keeps the
+    state as it was: an empty list before the first gitops copy is not the
+    install dropping every repository.
+    """
+    prev = previous if isinstance(previous, dict) else {}
+    prev_repos = prev.get(STATE_REPOS) if isinstance(prev.get(STATE_REPOS), dict) else {}
+    if not repos and prev_repos:
+        return [], prev
+    state = {"v": STATE_VERSION, STATE_REPOS: _entries(previous, repos), STATE_SELECTED: []}
+    backoff = prev.get(STATE_NO_RESPONDERS_AT)
+    if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and 0 <= now - backoff < NO_RESPONDERS_BACKOFF_SECONDS:
+        state[STATE_NO_RESPONDERS_AT] = int(backoff)
+        return [], state
+    diaries: list[str] = []
+    started = monotonic()
+    for repo in due_repos(previous, repos, now, interval):
+        if monotonic() - started + CURATOR_DREAM_TIMEOUT_S > RUN_BUDGET_S:
+            # Left due for the next run; what this one did is saved.
+            _log(f"run budget reached; {repo} and the rest wait for the next run")
+            break
+        try:
+            report = run_dream(repo, runner)
+        except NoResponders:
+            state[STATE_NO_RESPONDERS_AT] = int(now)
+            break
+        if report is None:
+            continue
+        state[STATE_SELECTED].append(repo)
+        entry = state[STATE_REPOS].setdefault(repo, {})
+        revision = str(report.get("revision") or "").strip()
+        entry[STATE_LAST_DREAM_AT] = int(now)
+        if not dream_diary._dream_report_has_findings(report):
+            entry[STATE_LAST_REVISION], entry[STATE_LAST_REPORT_HASH] = revision, ""
+            continue
+        report_hash = dream_diary._dream_report_hash(repo, report)
+        if report_hash == entry.get(STATE_LAST_REPORT_HASH) and revision == entry.get(STATE_LAST_REVISION):
+            continue
+        diary = dream_diary._format_dream_diary(repo, report)
+        entry[STATE_LAST_REVISION] = revision
+        entry[STATE_LAST_REPORT_HASH] = report_hash if diary else ""
+        if diary:
+            diaries.append(diary)
+    return diaries, state
+
+
 def main(store_factory: Callable[[], Store] = open_store, repos_source: Callable[[], list[str]] = managed_repos,
-         clock: Callable[[], datetime] | None = None, out=None) -> int:
+         clock: Callable[[], datetime] | None = None, out=None, runner=subprocess.run) -> int:
     out = out if out is not None else sys.stdout
-    if not dry_run():
-        # The live row, with the curator bus grant it needs, is a later release (#9951).
-        _log("a live run needs the curator bus grant, which this release does not carry; refusing.")
-        return 1
     if (param(ENABLED_PARAM) or "").strip().lower() in ENABLED_FALSE:
         out.write(SILENT + "\n")
         out.flush()
         return 0
+    if not dry_run() and not (os.environ.get("NATS_URL", "").strip() and os.path.exists(CURATOR)):
+        # Without the bus settings (the entry's bus opt-in) or the client, a
+        # live run is a no-op, as the sweep is with the curator off.
+        _log("no curator on the bus for this run; nothing dreamed")
+        out.write(NO_BUS + "\n")
+        out.flush()
+        return 1
     when = clock() if clock is not None else datetime.now(timezone.utc)
     try:
         repos = repos_source()
@@ -299,17 +451,24 @@ def main(store_factory: Callable[[], Store] = open_store, repos_source: Callable
         out.write(UNAVAILABLE + "\n")
         out.flush()
         return 1
+    interval = interval_seconds(param(INTERVAL_HOURS_PARAM))
     try:
         store = store_factory()
-        chosen, state = decide(store.current(), repos, when.timestamp(), interval_seconds(param(INTERVAL_HOURS_PARAM)))
+        previous = store.current()
+        if dry_run():
+            chosen, state = decide(previous, repos, when.timestamp(), interval)
+            diaries = []
+            if chosen:
+                _log(f"a live run would dream for {', '.join(chosen)}")
+        else:
+            diaries, state = live_run(previous, repos, when.timestamp(), interval, runner=runner)
         store.save(state, when)
     except StoreError as exc:
         _log(str(exc))
         return 1
-    if chosen:
-        _log(f"a live run would dream for {', '.join(chosen)}")
-    # A canary records its decision in its own stream and posts nothing.
-    out.write(SILENT + "\n")
+    # A canary records its decision in its own stream and posts nothing; a
+    # live run prints the diaries, which the schedule posts, or [SILENT].
+    out.write(("\n\n".join(diaries) if diaries else SILENT) + "\n")
     out.flush()
     return 0
 

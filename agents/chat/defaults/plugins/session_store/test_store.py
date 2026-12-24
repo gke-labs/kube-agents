@@ -282,5 +282,24 @@ class TestWriteThrough(SaltedTestCase):
         self.assertFalse(Path(os.environ["SESSION_KV_DB_PATH"]).exists())
 
 
+class TestJournalMode(unittest.TestCase):
+    """The plugin sets no journal mode on the Session KV database.
+
+    The Session KV server sets it at every start: WAL, unless the managed scope pins
+    DELETE, which the operator does whenever the agent pod has a runtime class, because
+    under gVisor the volume corrupts WAL. A WAL switch here would undo that pin.
+    """
+
+    def test_a_new_database_keeps_the_rollback_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "session_kv.db"
+            SessionMetadataStore._open_connection(str(db)).close()
+            probe = sqlite3.connect(db)
+            try:
+                self.assertEqual(probe.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            finally:
+                probe.close()
+
+
 if __name__ == "__main__":
     unittest.main()

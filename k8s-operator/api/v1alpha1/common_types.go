@@ -819,9 +819,9 @@ type ShellSandboxSpec struct {
 	// agent pod, because the two pods do not want the same answer. The agent pod
 	// holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed
 	// mount (#610). Setting the agent pod's field pins Hermes' own databases
-	// (state.db, kanban.db and the stores Hermes opens the same way) to the
-	// DELETE journal mode; the session KV store this repository runs beside
-	// Hermes stays in WAL and is not covered. The sandbox pod holds none.
+	// (state.db, kanban.db and the stores Hermes opens the same way) and the
+	// session KV store this repository runs beside Hermes to the DELETE
+	// journal mode. The sandbox pod holds none.
 	// Splitting the field is what lets an install sandbox the untrusted pod
 	// without sandboxing, or slowing, the trusted one.
 	//
@@ -1453,8 +1453,10 @@ type TriageTuning struct {
 	// drift-detector, in the gateway pod's agent-api-auth container, need to
 	// submit their triage runs to the A2A gateway's trigger ingress under a bus
 	// principal of their own, triage-watchers. The watchers in this release do
-	// not submit yet, so turning it on changes no triage behaviour. Off when
-	// unset or false, which renders the install as before.
+	// not submit yet, so turning it on changes no triage behaviour. Set
+	// through the chart, the same value also renders the triage AgentProfile
+	// those runs go to. Off when unset or false, which renders the install as
+	// before.
 	//
 	// On, the operator projects a ServiceAccount token for the bus audience
 	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
@@ -1467,6 +1469,13 @@ type TriageTuning struct {
 	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
 	// auth callout and the A2A bus (its nats.conf gains or loses the
 	// watchers' stream crossings).
+	//
+	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
+	// runs the cluster profile's persona at the unattended tier alone, and
+	// the gateway takes a run on it only from the event-watcher/k8s-event and
+	// drift-detector/gitops-drift triggers. The operator renders no
+	// AgentProfile, so the field set on the PlatformAgent outside the chart
+	// provisions the principal and no profile.
 	//
 	// The auth callout must be at the release that keys its identity map on
 	// audience before this is turned on: an older one refuses the map. Turn
@@ -2196,10 +2205,12 @@ type AvailabilitySpec struct {
 	// RuntimeClassName refers to a RuntimeClass object in the cluster. When set,
 	// the operator also pins `database.journal_mode: delete` in the agent pod's
 	// managed config and the entrypoint converts Hermes' existing databases
-	// (state.db, kanban.db and the stores Hermes opens the same way) out of WAL
-	// once, because a sandboxed runtime such as gVisor serves the data volume
-	// over a gofer mount that corrupts SQLite's WAL mode (#610). The session KV
-	// store this repository runs beside Hermes is not covered by the pin.
+	// (state.db, kanban.db and the stores Hermes opens the same way) and the
+	// session KV store this repository runs beside Hermes out of WAL once,
+	// because a sandboxed runtime such as gVisor serves the pod's volumes over a
+	// gofer mount that corrupts SQLite's WAL mode (#610). The session KV server
+	// reads the same pin. The OpenTelemetry plugin's live span store sets WAL
+	// itself and is not covered.
 	// +optional
 	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 
@@ -4178,6 +4189,28 @@ type AgentUsageStatus struct {
 	// while the served CRD predates it.
 	// +optional
 	SpendMicrosUSDTotal int64 `json:"spendMicrosUSDTotal,omitempty"`
+	// StockoutReportsPostedTotal is the cumulative count of ComputeClass
+	// stockout investigation reports the A2A gateway posted to a chat thread:
+	// kubeagents_a2a_gateway_event_reports_total under trigger
+	// event-watcher/ccc-stockout and status posted. Read every five minutes
+	// and kept monotonic across pod, process and operator restarts the same
+	// way as ToolExecutionsTotal; failed or unknown-outcome posts are not
+	// counted. Moves LastActiveTime; does not move LastHumanActiveTime. Absent
+	// while the served CRD predates it.
+	// +optional
+	StockoutReportsPostedTotal int64 `json:"stockoutReportsPostedTotal,omitempty"`
+	// StockoutReportsStoredNoHomeTotal is the cumulative count of ComputeClass
+	// stockout investigation reports the A2A gateway stored locally without
+	// posting to chat (headless installs, threadless alerts submitted in local
+	// mode, or thread deliveries whose platform had no home channel):
+	// kubeagents_a2a_gateway_event_reports_total under trigger
+	// event-watcher/ccc-stockout summed over status local and stored_no_home.
+	// Read every five minutes and kept monotonic across restarts the same way
+	// as ToolExecutionsTotal; failed or unknown-outcome posts are not counted.
+	// Moves LastActiveTime; does not move LastHumanActiveTime. Absent while
+	// the served CRD predates it.
+	// +optional
+	StockoutReportsStoredNoHomeTotal int64 `json:"stockoutReportsStoredNoHomeTotal,omitempty"`
 	// RemediationsClosedUnmergedTotal is the forge's count now of this
 	// install's proposals closed without a merge by a person or a bot:
 	// kubeagents_vcs_proposals_closed_by under actor human plus actor bot. A

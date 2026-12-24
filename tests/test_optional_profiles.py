@@ -767,12 +767,13 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["allowedTiers"], ["unattended"])
         # Its allowlist is each ported helper's entry, which a built-in
         # schedule runs, at the path a2a/Dockerfile.worker copies it to
-        # (tests/test_worker_helper_scripts.py holds sa-role-watch's copy and
-        # the admission policy's pin).
+        # (tests/test_worker_helper_scripts.py holds the copies of sa-role-watch
+        # and eod-event-watcher-daily-report and the admission policy's pins).
         self.assertEqual(spec["scripts"], [
             {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
             {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
+            {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:
@@ -784,6 +785,9 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": False} for p in persona["parameters"]])
         names = {p["name"] for p in spec["parameters"]}
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
+        # The weekday recap's canary passes cluster_name (platformagent_builtin_eod_report.go):
+        # undeclared, the gateway would refuse every run of it.
+        self.assertIn("cluster_name", names)
         # A helper that fans out asks for script children (leeway-watch, one
         # per cluster on helpers-cluster); scriptsOnly keeps them script
         # children only.
