@@ -1792,6 +1792,27 @@ VCS_REQUESTS_METRIC = "kubeagents_vcs_requests_total"
 VCS_VERB_LABEL = "verb"
 VCS_PROVIDER_LABEL = "provider"
 VCS_PROVIDER_NONE = "none"
+# Task confinement verdicts (#11217): one per profile caller's exec request, at
+# task_confinement.confine. admitted is a credentialed run, admitted-local a
+# local-only one (Confined.isolated); refused is a confinement refusal,
+# refused-denylist one the credential denylist answered instead
+# (ConfinementRefusal.policy_argv matched). The flag label is the flag a
+# refusal for another project, location, cluster or scope named
+# (task_confinement.CONFINEMENT_FLAGS), LABEL_OTHER for every other refusal,
+# and CONFINEMENT_FLAG_NONE on an admit. Closed sets, so no target value or
+# path reaches a series. Refusals after an admit (a project task's kubeconfig,
+# an excluded or held target) and the API relay's own check are not counted here.
+TASK_CONFINEMENT_METRIC = "kubeagents_task_confinement_total"
+CONFINEMENT_OUTCOME_LABEL = "outcome"
+CONFINEMENT_FLAG_LABEL = "flag"
+CONFINEMENT_ADMITTED = "admitted"
+CONFINEMENT_ADMITTED_LOCAL = "admitted-local"
+CONFINEMENT_REFUSED = "refused"
+CONFINEMENT_REFUSED_DENYLIST = "refused-denylist"
+CONFINEMENT_OUTCOMES = frozenset({
+    CONFINEMENT_ADMITTED, CONFINEMENT_ADMITTED_LOCAL, CONFINEMENT_REFUSED, CONFINEMENT_REFUSED_DENYLIST,
+})
+CONFINEMENT_FLAG_NONE = "none"
 # The forge-call budget's series (`forge_budget`): API calls the broker sent to
 # a forge, by the priority of the job that asked and the provider; calls the
 # broker held for budget, by priority; and each request quota a provider last
@@ -22433,6 +22454,7 @@ class ProxyMetrics:
         self._tool_invocations: dict[tuple[str, str, str], int] = {}
         self._requests: dict[tuple[str, str], int] = {}
         self._vcs: dict[tuple[str, str, str], int] = {}
+        self._confinement: dict[tuple[str, str, str, str], int] = {}
         # The forge-call budget whose counts `render` reports; None renders none.
         self.forge_budget: forge_budget.ForgeBudget | None = None
         # The shared proposal listing whose lag and age `render` reports; None renders none.
@@ -22571,6 +22593,18 @@ class ProxyMetrics:
         key = (verb, status, provider)
         with self._lock:
             self._vcs[key] = self._vcs.get(key, 0) + 1
+
+    def record_confinement(self, tool: str, subcommand: str, outcome: str, flag: str) -> None:
+        # A word outside the closed sets is the broker's own fault: an unknown
+        # outcome counts as a refusal and an unknown flag as LABEL_OTHER, so a
+        # value can never open a series of its own.
+        if outcome not in CONFINEMENT_OUTCOMES:
+            outcome = CONFINEMENT_REFUSED
+        if flag != CONFINEMENT_FLAG_NONE and flag not in task_confinement.CONFINEMENT_FLAGS:
+            flag = LABEL_OTHER
+        key = (tool, subcommand, outcome, flag)
+        with self._lock:
+            self._confinement[key] = self._confinement.get(key, 0) + 1
 
     def record_decision_memory_check(self, verdict: str) -> None:
         if verdict not in DECISION_MEMORY_VERDICTS:
@@ -22932,6 +22966,7 @@ class ProxyMetrics:
             invocations = sorted(self._tool_invocations.items())
             requests = sorted(self._requests.items())
             vcs = sorted(self._vcs.items())
+            confinement = sorted(self._confinement.items())
             decision_memory_checks = sorted(self._decision_memory_checks.items())
             outcomes = self._outcomes
             details = self._details
@@ -23059,6 +23094,17 @@ class ProxyMetrics:
                 f'{VCS_REQUESTS_METRIC}{{{VCS_VERB_LABEL}="{_escape_label_value(verb)}",'
                 f'{TOOL_STATUS_LABEL}="{_escape_label_value(status)}",'
                 f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
+            )
+        lines += [
+            f"# HELP {TASK_CONFINEMENT_METRIC} Profile callers' exec requests judged against their task's target, by tool, subcommand, outcome ({CONFINEMENT_ADMITTED}, {CONFINEMENT_ADMITTED_LOCAL}, {CONFINEMENT_REFUSED}, {CONFINEMENT_REFUSED_DENYLIST}) and the flag a refusal named ({CONFINEMENT_FLAG_NONE} on an admit, {LABEL_OTHER} for a refusal that named none).",
+            f"# TYPE {TASK_CONFINEMENT_METRIC} counter",
+        ]
+        for (tool, subcommand, outcome, flag), count in confinement:
+            lines.append(
+                f'{TASK_CONFINEMENT_METRIC}{{tool="{_escape_label_value(tool)}",'
+                f'subcommand="{_escape_label_value(subcommand)}",'
+                f'{CONFINEMENT_OUTCOME_LABEL}="{_escape_label_value(outcome)}",'
+                f'{CONFINEMENT_FLAG_LABEL}="{_escape_label_value(flag)}"}} {count}'
             )
         lines += self._forge_budget_lines()
         lines += self._proposal_listing_lines()
@@ -26175,6 +26221,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 argv = withhold_own_logs(argv, principal.workload, os.environ)
                 confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)
             except task_confinement.ConfinementRefusal as exc:
+                refusal_flag = exc.flag if exc.flag is not None else LABEL_OTHER
                 # A local-only-shaped command the read-only policy refused is
                 # asked of the credential denylist first, as every other
                 # command is asked before the read-only gate below, so
@@ -26182,6 +26229,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 # kubernetes.token-disclosure rather than kubernetes.read-only.
                 denied = self.policy.blocked_by(exc.policy_argv) if exc.policy_argv is not None else None
                 if denied is not None:
+                    self.metrics.record_confinement(
+                        tool_label, subcommand_label, CONFINEMENT_REFUSED_DENYLIST, refusal_flag
+                    )
                     LOGGER.warning(
                         "command blocked request_id=%s rule=%s", request_id, denied.rule_id,
                         extra=audit(AUDIT_STATUS_BLOCKED, rule=denied.rule_id),
@@ -26197,6 +26247,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         },
                     )
                     return
+                self.metrics.record_confinement(tool_label, subcommand_label, CONFINEMENT_REFUSED, refusal_flag)
                 LOGGER.warning(
                     "command outside the task's target request_id=%s principal=%s rule=%s reason=%s",
                     request_id,
@@ -26220,6 +26271,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     },
                 )
                 return
+            self.metrics.record_confinement(
+                tool_label,
+                subcommand_label,
+                CONFINEMENT_ADMITTED_LOCAL if confined.isolated else CONFINEMENT_ADMITTED,
+                CONFINEMENT_FLAG_NONE,
+            )
             argv, kubeconfig_context = confined.argv, confined.kubeconfig_context
             # A task whose target the install excludes is refused outright,
             # metadata reads included: the gateway should never have granted it.
