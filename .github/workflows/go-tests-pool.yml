@@ -84,6 +84,8 @@ jobs:
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"
               - "scripts/generate_docs.py"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - ".github/workflows/k8s-operator-test.yml"
               - ".github/workflows/go-tests-pool.yml"
 
@@ -152,11 +154,12 @@ jobs:
         if: steps.filter.outputs.operator == 'true'
         run: |
           set -o pipefail
+          go -C hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           link="$(mktemp -d /tmp/ko.XXXXXX)/m"
           trap 'rm -rf "$(dirname "$link")"' EXIT
           ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
           cd "$link"
-          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
+          "$RUNNER_TEMP/gosec" -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'

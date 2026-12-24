@@ -1210,6 +1210,19 @@ WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
 WATCHER_K8S_UNRELAYABLE_ERROR = "the upstream answer could not be relayed"
+WATCHER_UNREADABLE_SCOPE_RULES = frozenset(
+    {scope_exclude.RULE_EXCLUDE_UNREADABLE, scope_exclude.RULE_HOLD_UNREADABLE}
+)
+WATCHER_GCP_BLOCKED_LOG = "%s blocked request_id=%s rule=%s"
+WATCHER_GCP_SCOPE_REFUSAL_LOG = "%s scope refusal request_id=%s rule=%s"
+WATCHER_GCP_UPSTREAM_CODED_LOG = "%s upstream coded request_id=%s status=%d"
+WATCHER_GCP_MONITORING_UNPARSEABLE_LOG = "%s unparseable monitoring response request_id=%s"
+WATCHER_GCP_MONITORING_PARTIAL_CODE = "MONITORING_EXECUTION_ERRORS"
+WATCHER_GCP_MONITORING_PARTIAL_ERROR = (
+    "the upstream monitoring response reported execution errors and was not relayed"
+)
+WATCHER_GCP_MONITORING_PARTIAL_LOG = "%s partial monitoring response request_id=%s"
+WATCHER_GCP_CONTENT_TYPE_HEADER = "Content-Type"
 # The header the shim's get-credentials check sends on its one relay read
 # (credential_proxy_client.GET_CREDENTIALS_CHECK_HEADER, held equal by a test).
 # It only narrows: with it, a clusters-get for a cluster that
@@ -1249,6 +1262,13 @@ API_RELAY_QUERY_SHAPE = re.compile(
 # `timeSeries` filter with an aggregation and several groupBy fields is well
 # under 2 KiB.
 API_RELAY_MAX_QUERY_BYTES = 8 * 1024
+# Rebuilt watcher Monitoring queries can expand raw query characters (such as
+# `/`) into 3-byte `%XX` sequences; enforce the same 8 KiB request-URL ceiling
+# on the rebuilt query before forwarding upstream.
+WATCHER_GCP_REBUILT_QUERY_TOO_LONG = (
+    f"the rebuilt query is longer than {API_RELAY_MAX_QUERY_BYTES} bytes; "
+    f"use fewer clusters or a shorter pageToken"
+)
 # The `code` a 400 carries, per part of the request that was not in normal
 # form, so a caller can tell which of its own inputs to correct.
 API_RELAY_BAD_HOST = "API_RELAY_BAD_HOST"
@@ -4816,6 +4836,11 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # helpers profile alone (report_listing_none_watch_permits,
     # _handle_listing_none_watch).
     (credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The weekday recap helper's one read of the events ledger, relayed to the
+    # findings listener: the profile role's alone, and within it a report
+    # credential of that script on the helpers profile alone
+    # (report_eod_report_permits, _handle_eod_report).
+    (credential_proxy_client.EOD_REPORT_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The findings read routes, relayed to the findings listener on the
     # gateway pod. The profile role alone, and findings_read_permitted decides
     # each read. No trailing slash: the list route is the prefix itself. The
@@ -5135,8 +5160,9 @@ REPORT_STORE_KEY_SEGMENT = 4
 # Every (method, path) a report credential reaches, and nothing else, except the
 # version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
 # (report_sa_role_watch_permits), the upgrade-readiness watch's
-# (report_upgrade_readiness_watch_permits) and the listing-none watch's
-# (report_listing_none_watch_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
+# (report_upgrade_readiness_watch_permits), the listing-none watch's
+# (report_listing_none_watch_permits) and the weekday recap's events read
+# (report_eod_report_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
@@ -6223,6 +6249,103 @@ def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, rea
             locations[location] = cut if isinstance(cut, dict) and cut else {"error": SA_ROLE_WATCH_READ_FAILED}
         return {"project": project, "clusters": clusters, "locations": locations}
     raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+# The weekday recap helper's read (#10605): the helpers profile runs
+# eod_report_generator.py as a script, on a report credential, which names no
+# target and so can't use /v1/exec, and the script can't open Session KV's
+# database file. This one GET is its read of the events ledger, relayed to the
+# findings listener (the findings relay, FindingsRelay), which forwards it to
+# Session KV's GET /v1/events with the events key. Only ``since``,
+# ``since_id`` and ``limit`` go on, each at most once and each in its own form
+# (EOD_REPORT_QUERY_FORMS); the query is built again here, as the listener
+# builds it. Session KV bounds ``since`` to its last 72 hours and leaves the
+# drift and stall rows out. Admitted only by report_eod_report_permits; every
+# other credential, and a caller with none, is refused on it
+# (_handle_eod_report).
+EOD_REPORT_SCRIPT = "eod-event-watcher-daily-report"
+EOD_REPORT_PROFILE = "helpers"
+# The route's switch: it answers only while this is "1". The chart sets it on
+# the broker beside the sa-role-watch switch, under the same guard
+# (kube-agents.helpersScriptPinShips): where the
+# kube-agents-helpers-script-paths admission policy pins the helpers profile
+# the route trusts.
+EOD_REPORT_ROUTES_ENV = "CREDENTIAL_PROXY_EOD_REPORT_ROUTES"
+EOD_REPORT_ROUTES_ON = "1"
+EOD_REPORT_PREFIX = credential_proxy_client.EOD_REPORT_ROUTE_PREFIX
+EOD_REPORT_EVENTS_ROUTE = credential_proxy_client.EOD_REPORT_EVENTS_ROUTE
+# The listener's path for the read (findings_listener.EVENTS_PREFIX).
+EOD_REPORT_LISTENER_ROUTE = "/v1/events"
+# Each query parameter the read takes, and the whole form of its value: the
+# ledger's `created_at` form for ``since`` (session_kv_server.
+# FEED_EVENTS_SINCE_FORMAT), a row id for ``since_id``, and a page size for
+# ``limit`` (Session KV clamps it to EVENTS_READ_MAX_LIMIT).
+EOD_REPORT_SINCE_QUERY = credential_proxy_client.EOD_REPORT_SINCE_QUERY
+EOD_REPORT_QUERY_FORMS: Mapping[str, re.Pattern[str]] = types.MappingProxyType({
+    EOD_REPORT_SINCE_QUERY: re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}"),
+    credential_proxy_client.EOD_REPORT_SINCE_ID_QUERY: re.compile(r"[0-9]{1,19}"),
+    credential_proxy_client.EOD_REPORT_LIMIT_QUERY: re.compile(r"[0-9]{1,4}"),
+})
+# The listener's cap on a query (findings_listener.QUERY_MAX_BYTES).
+EOD_REPORT_QUERY_MAX_BYTES = 2048
+RULE_EOD_REPORT_ROUTE = "caller.eod-report-route"
+EOD_REPORT_REFUSED_MESSAGE = "This read is the weekday recap helper script's, on a report credential of the helpers profile."
+# The audit vocabulary of the read: closed words, never caller text.
+EOD_REPORT_AUDIT_TOOL = "eod-report"
+EOD_REPORT_AUDIT_SUBCOMMAND = "events"
+EOD_REPORT_READ_LOG = "eod-report-read %s path=%s principal=%s status=%d outcome=%s"
+
+
+def eod_report_target(path: str) -> str | None:
+    """The listener path and query for a raw request path of the recap's read, or None.
+
+    The route is matched whole, with no trailing slash or extra segment. The
+    query must name ``since``, may name ``since_id`` and ``limit``, names no
+    other parameter and none twice, and each value is in its whole form
+    (EOD_REPORT_QUERY_FORMS); it is then built again in a fixed order.
+    """
+    route, sep, query = path.partition("?")
+    if route != EOD_REPORT_EVENTS_ROUTE or not sep:
+        return None
+    if len(query) > EOD_REPORT_QUERY_MAX_BYTES or not query.isascii():
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    values = dict(pairs)
+    if len(values) != len(pairs) or EOD_REPORT_SINCE_QUERY not in values:
+        return None
+    for name, value in pairs:
+        form = EOD_REPORT_QUERY_FORMS.get(name)
+        if form is None or not form.fullmatch(value):
+            return None
+    rebuilt = urllib.parse.urlencode([(name, values[name]) for name in EOD_REPORT_QUERY_FORMS if name in values])
+    return EOD_REPORT_LISTENER_ROUTE + "?" + rebuilt
+
+
+def eod_report_routes_on() -> bool:
+    """Whether the recap's read is switched on (EOD_REPORT_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(EOD_REPORT_ROUTES_ENV, "") == EOD_REPORT_ROUTES_ON
+
+
+def report_eod_report_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make the recap's events read.
+
+    Its trigger must be of origin builtin and name the script
+    EOD_REPORT_SCRIPT (the script claim), its profile must be
+    EOD_REPORT_PROFILE, and the request a GET of the route with a query
+    eod_report_target takes. None is permitted while the route's switch
+    (EOD_REPORT_ROUTES_ENV) is not on.
+    """
+    if not eod_report_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", "") != REPORT_TRIGGER_ORIGIN:
+        return False
+    if getattr(trigger, "script", "") != EOD_REPORT_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != EOD_REPORT_PROFILE:
+        return False
+    return method == "GET" and eod_report_target(path) is not None
 
 
 # Each refusal's rule, one per condition, so a 403 says which one failed.
@@ -23643,7 +23766,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         except the version-control read verbs (report_vcs_read_permits), the
         sa-role-watch reads (report_sa_role_watch_permits), the
         upgrade-readiness watch's (report_upgrade_readiness_watch_permits),
-        the listing-none watch's (report_listing_none_watch_permits) and, for
+        the listing-none watch's (report_listing_none_watch_permits), the
+        weekday recap's events read (report_eod_report_permits) and, for
         a findings read, FINDINGS_READ_ROUTES: anything else is
         answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
@@ -23690,14 +23814,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
             # read verbs (I-145), and a built-in run of the helpers profile's
             # sa-role-watch script its three reads, and of its
             # upgrade-readiness-watch script its two, and of its listing-none-watch
-            # script its one (#5622). A report credential
+            # script its one (#5622), and of its weekday recap script the
+            # events read (#10605). A report credential
             # also passes on a findings read route (FINDINGS_READ_ROUTES), where
             # findings_read_permitted decides the read.
             LOGGER.warning(
@@ -23713,7 +23838,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch, upgrade-readiness-watch and listing-none-watch reads for a built-in run of that helper script on the helpers profile.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, and the sa-role-watch, upgrade-readiness-watch, listing-none-watch and weekday recap reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -24198,6 +24323,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path.startswith(LISTING_NONE_WATCH_PREFIX):
             self._handle_listing_none_watch()
             return
+        if self.path.startswith(EOD_REPORT_PREFIX):
+            self._handle_eod_report()
+            return
         if is_findings_path(self.path):
             self._handle_findings_read()
             return
@@ -24522,6 +24650,97 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self._json(HTTPStatus.BAD_GATEWAY, {"error": LISTING_NONE_WATCH_READ_FAILED})
             return
         self._json(HTTPStatus.OK, listing_none_watch_view(answer))
+
+    def _log_eod_report_read(self, status: int, outcome: str, rule: str | None = None) -> None:
+        # The method, the path, the caller and the status, never the token or a
+        # body, with the route's tool-execution audit record (`_task_audit`).
+        LOGGER.info(
+            EOD_REPORT_READ_LOG,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(self.path),
+            _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            int(status),
+            outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), EOD_REPORT_AUDIT_TOOL,
+                EOD_REPORT_AUDIT_SUBCOMMAND, rule=rule,
+            ),
+        )
+
+    def _handle_eod_report(self) -> None:
+        """Answer the weekday recap helper's events read (#10605), relayed to the findings listener.
+
+        After authentication, the role table (the profile role alone), the
+        task gate, the drain and the exec pod. The caller must hold a report
+        credential that report_eod_report_permits admits for this request;
+        anyone else, a profile task with a target or no credential included,
+        and any other method, path or query, is answered 403 and nothing is
+        relayed. The relay must be configured (else 503). The listener's
+        status and body come back, the body redacted as a findings read's is;
+        a listener that fails or times out is the broker's own 502 or 504,
+        with nothing of its answer.
+        """
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        target = eod_report_target(self.path)
+        if task is None or not getattr(task, "report_only", False) or not report_eod_report_permits(task, self.command, self.path) or target is None:
+            self._log_eod_report_read(HTTPStatus.FORBIDDEN, RULE_EOD_REPORT_ROUTE, rule=RULE_EOD_REPORT_ROUTE)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_EOD_REPORT_ROUTE,
+                    "message": EOD_REPORT_REFUSED_MESSAGE,
+                },
+            )
+            return
+        relay = getattr(self, "findings_relay", None)
+        try:
+            if relay is None:
+                raise FindingsRelayNotConfigured("no address of the listener")
+            status, payload = relay.read(target)
+        except FindingsRelayNotConfigured as exc:
+            LOGGER.warning(FINDINGS_RELAY_NOT_CONFIGURED_LOG, exc)
+            self._log_eod_report_read(HTTPStatus.SERVICE_UNAVAILABLE, FINDINGS_OUTCOME_NOT_CONFIGURED)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": FINDINGS_LISTENER_UNCONFIGURED_MESSAGE, "code": FINDINGS_LISTENER_UNCONFIGURED_CODE},
+            )
+            return
+        except FindingsRelayTimeout as exc:
+            LOGGER.warning(FINDINGS_LISTENER_TIMED_OUT_LOG, exc)
+            self._log_eod_report_read(HTTPStatus.GATEWAY_TIMEOUT, FINDINGS_OUTCOME_TIMED_OUT)
+            self._json(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                {"error": FINDINGS_LISTENER_TIMEOUT_MESSAGE, "code": FINDINGS_LISTENER_TIMEOUT_CODE},
+            )
+            return
+        except FindingsRelayFault as exc:
+            LOGGER.warning(FINDINGS_LISTENER_FAILED_LOG, exc)
+            self._log_eod_report_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_FAILED)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        try:
+            # A ledger row's message is text an event carried: the same
+            # redaction as a findings read.
+            payload, redacted = redact_reply_body(payload, principal.role, REDACTED_REPORT_READ_ROLES)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            # The type alone: the message can carry text of a row.
+            LOGGER.warning(FINDINGS_READ_UNREADABLE_LOG, type(exc).__name__)
+            self._log_eod_report_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_UNREADABLE)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        if redacted:
+            LOGGER.info(FINDINGS_READ_REDACTED_LOG, redacted)
+        self._log_eod_report_read(status, FINDINGS_OUTCOME_RELAYED)
+        self._write_audit_report_answer(status, payload)
 
     def _serve_audit_report_write(self) -> None:
         """PUT and DELETE: the audit-report store's writes, and nothing else (#5619).
@@ -27391,7 +27610,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.wfile.write(reply_body)
 
     def _handle_watcher_gcp(self) -> None:
-        """`/v1/watcher/gcp/<host>/<path>`: one GKE or Pub/Sub call for the watchers.
+        """`/v1/watcher/gcp/<host>/<path>`: one GKE, Pub/Sub or Cloud Monitoring call for the watchers.
 
         The k8s-event-watcher and the drift-detector used to make these calls on
         the gateway pod's own Workload Identity. `watcher_policy.evaluate_gcp`
@@ -27401,12 +27620,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._relay_google_call(
             "watcher gcp",
             watcher_policy.WATCHER_GCP_PREFIX,
-            lambda host, path, body: watcher_policy.evaluate_gcp(
+            lambda host, path, body, query: watcher_policy.evaluate_gcp(
                 self.command,
                 host,
                 path,
                 body,
                 self.watcher_subscription,
+                query=query,
                 universe_domain=self._active_universe_domain(),
             ),
         )
@@ -27423,7 +27643,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._relay_google_call(
             "platform pubsub",
             watcher_policy.PLATFORM_PUBSUB_PREFIX,
-            lambda host, path, body: watcher_policy.evaluate_pubsub(
+            lambda host, path, body, _query: watcher_policy.evaluate_pubsub(
                 self.command,
                 host,
                 path,
@@ -27434,11 +27654,59 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             family="platform Pub/Sub relay",
         )
 
+    def _refuse_watcher_monitoring_scope(
+        self,
+        label: str,
+        request_id: str,
+        monitoring_query: watcher_policy.MonitoringTimeSeriesQuery,
+    ) -> bool:
+        """Enforce project exclusions, `spec.hold.all`, Stage 2 cluster exclusions/holds,
+        and scope/hold file readability; returns True after answering 403 on refusal.
+        """
+        try:
+            self.exclusions.check_project(
+                monitoring_query.project,
+                os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+            )
+            if monitoring_query.stage == watcher_policy.MONITORING_STAGE_FAILED_PROVISIONING:
+                self.exclusions.check(
+                    monitoring_query.project,
+                    monitoring_query.location or "",
+                    monitoring_query.clusters[0],
+                    include_holds=True,
+                )
+        except scope_exclude.ExcludedCluster as exc:
+            LOGGER.warning(WATCHER_GCP_SCOPE_REFUSAL_LOG, label, request_id, exc.rule)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": AUDIT_STATUS_BLOCKED,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": exc.rule,
+                    "message": str(exc),
+                },
+            )
+            return True
+        return False
+
+    def _is_excluded_or_held_cluster(self, project: str, location: str, cluster: str) -> bool:
+        """Whether the install excludes or holds this cluster, for Monitoring response filtering.
+
+        Unreadable `scope.json` or `hold.json` errors propagate fail-closed.
+        """
+        try:
+            self.exclusions.check(project, location, cluster, include_holds=True)
+        except scope_exclude.ExcludedCluster as exc:
+            if exc.rule in WATCHER_UNREADABLE_SCOPE_RULES:
+                raise
+            return True
+        return False
+
     def _relay_google_call(
         self,
         label: str,
         prefix: str,
-        decide: Callable[[str, str, bytes], command_policy.Decision],
+        decide: Callable[[str, str, bytes, str], command_policy.Decision],
         family: str = "watcher relay",
     ) -> None:
         """Forward one `<prefix><host>/<path>` Google call that `decide` allows.
@@ -27482,11 +27750,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
                 return
         # The Cloud API relay's own checks on the query too: its shape and its
-        # length cap, before the key check below narrows it to two keys.
+        # length cap, before the key check below narrows non-Monitoring routes
+        # to alt and prettyPrint.
         problem = api_relay_target_problem(host, path, parts.query)
-        query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
-        if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
-            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
+        try:
+            is_watcher_monitoring = (
+                prefix == watcher_policy.WATCHER_GCP_PREFIX
+                and host == watcher_policy.monitoring_host(self._active_universe_domain())
+            )
+        except ValueError:
+            is_watcher_monitoring = False
+        if not is_watcher_monitoring:
+            query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+            if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
+                problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
         if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:
             problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")
         if problem is not None:
@@ -27494,19 +27771,43 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, code)
             self._json(HTTPStatus.BAD_REQUEST, {"error": reason, "code": code})
             return
-        decision = decide(host, path, body)
+        decision = decide(host, path, body, parts.query)
         if not decision.allowed:
-            LOGGER.warning("%s blocked request_id=%s rule=%s", label, request_id, decision.rule_id)
+            LOGGER.warning(WATCHER_GCP_BLOCKED_LOG, label, request_id, decision.rule_id)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
-                    "status": "blocked",
-                    "code": "SECURITY_POLICY_BLOCKED",
+                    "status": AUDIT_STATUS_BLOCKED,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
                     "rule": decision.rule_id,
                     "message": decision.message,
                 },
             )
             return
+        monitoring_query: watcher_policy.MonitoringTimeSeriesQuery | None = None
+        if decision.rule_id == watcher_policy.RULE_GCP_MONITORING_TIMESERIES:
+            monitoring_query = watcher_policy.parse_monitoring_timeseries_request(path, parts.query)
+            if monitoring_query is None:
+                LOGGER.warning(WATCHER_GCP_BLOCKED_LOG, label, request_id, watcher_policy.RULE_GCP_QUERY)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": AUDIT_STATUS_BLOCKED,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": watcher_policy.RULE_GCP_QUERY,
+                        "message": watcher_policy.MONITORING_QUERY_MESSAGE,
+                    },
+                )
+                return
+            if len(monitoring_query.rebuilt_query) > API_RELAY_MAX_QUERY_BYTES:
+                LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, API_RELAY_BAD_QUERY)
+                self._json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": WATCHER_GCP_REBUILT_QUERY_TOO_LONG, "code": API_RELAY_BAD_QUERY},
+                )
+                return
+            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
+                return
         if self.api_relay is None:
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -27519,10 +27820,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         query_str = parts.query
         if decision.rule_id == watcher_policy.RULE_GCP_CLUSTER_GET:
             query_str = with_enforced_fields_query(query_str, watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS)
+        elif monitoring_query is not None:
+            query_str = monitoring_query.rebuilt_query
         target = f"/{path}?{query_str}" if query_str else f"/{path}"
         extra: dict[str, Any] = {}
         if self.command == watcher_policy.METHOD_POST:
-            extra = {"body": body, "headers": (("Content-Type", WATCHER_GCP_CONTENT_TYPE),)}
+            extra = {"body": body, "headers": ((WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE),)}
         if host == watcher_policy.pubsub_host(self._active_universe_domain()):
             extra["max_bytes"] = PUBSUB_RELAY_MAX_RESPONSE_BYTES
         upstream = self._relay_fetch(label, request_id, host, target, authorization, **extra)
@@ -27538,7 +27841,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(
                 HTTPStatus.BAD_GATEWAY,
-                {"error": "the upstream answer could not be relayed", "code": "UPSTREAM_UNRELAYABLE"},
+                {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
+            )
+            return
+        if monitoring_query is not None and upstream.content_coding and upstream.body:
+            LOGGER.warning(WATCHER_GCP_UPSTREAM_CODED_LOG, label, request_id, upstream.status)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
             )
             return
         relayed = upstream.body
@@ -27549,10 +27859,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 LOGGER.warning("%s unparseable cluster request_id=%s", label, request_id)
                 self._json(
                     HTTPStatus.BAD_GATEWAY,
-                    {"error": "the upstream answer could not be relayed", "code": "UPSTREAM_UNRELAYABLE"},
+                    {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
                 )
                 return
             relayed = projected
+        elif (
+            monitoring_query is not None
+            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES
+        ):
+            # Unlike the profile relay (`monitoring_exclusion.py`), which anchors
+            # a single-cluster task's read to its one target, the event watcher
+            # polls batches of up to 50 clusters per project. Re-check scope and
+            # holds (including when `timeSeries` is absent or empty) and filter
+            # `timeSeries[]` series by series against `path_project`,
+            # `exclude.clusters`, and `spec.hold`.
+            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
+                return
+            try:
+                filtered = watcher_policy.filter_monitoring_timeseries(
+                    upstream.body,
+                    monitoring_query.project,
+                    self._is_excluded_or_held_cluster,
+                )
+            except scope_exclude.ExcludedCluster as exc:
+                LOGGER.warning(WATCHER_GCP_SCOPE_REFUSAL_LOG, label, request_id, exc.rule)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": AUDIT_STATUS_BLOCKED,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": exc.rule,
+                        "message": str(exc),
+                    },
+                )
+                return
+            except watcher_policy.MonitoringExecutionErrors:
+                LOGGER.warning(WATCHER_GCP_MONITORING_PARTIAL_LOG, label, request_id)
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "error": WATCHER_GCP_MONITORING_PARTIAL_ERROR,
+                        "code": WATCHER_GCP_MONITORING_PARTIAL_CODE,
+                    },
+                )
+                return
+            if filtered is None:
+                LOGGER.warning(WATCHER_GCP_MONITORING_UNPARSEABLE_LOG, label, request_id)
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
+                )
+                return
+            relayed = filtered
         LOGGER.info(
             "%s forwarded request_id=%s rule=%s status=%d bytes=%d",
             label,
@@ -27562,8 +27920,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             len(relayed),
         )
         self.send_response(upstream.status)
-        if upstream.content_type:
-            self.send_header("Content-Type", sanitize_header(upstream.content_type))
+        if (
+            monitoring_query is not None
+            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES
+        ):
+            self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE)
+        elif upstream.content_type:
+            self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, sanitize_header(upstream.content_type))
         self.send_header("Content-Length", str(len(relayed)))
         self._end_headers()
         self.wfile.write(relayed)
