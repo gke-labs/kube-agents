@@ -1,0 +1,721 @@
+{
+  "comment": "The key the credential broker's write gate reads a managed_repos entry as, on an install whose GitHub host is githubHost (empty: github.com); an empty key is an entry the gate reads as nothing. Read by k8s-operator/internal/controller/managed_repo_broker_key_test.go against brokerRepoKey and by agents/platform/scripts/test_gitops_workspace.py against _repository_keys, so the operator's copy of the broker's syntax cannot drift from it. operatorLeavesOut marks a key the operator does not compute: brokerRepoKey reads that entry as nothing.",
+  "cases": [
+    {
+      "name": "github canonical",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github .git suffix",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra.git",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github trailing slash",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra/",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github .git then slash",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra.git/",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github double .git keeps one",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra.git.git",
+      "key": "github:github.com/test-org/infra.git"
+    },
+    {
+      "name": "github mixed case",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://GitHub.com/Test-Org/Infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github bare owner/name",
+      "githubHost": "",
+      "type": "github",
+      "url": "test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github bare host path",
+      "githubHost": "",
+      "type": "github",
+      "url": "github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github scp remote",
+      "githubHost": "",
+      "type": "github",
+      "url": "git@github.com:test-org/infra.git",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github scp remote without user",
+      "githubHost": "",
+      "type": "github",
+      "url": "github.com:test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github scp remote with colon in userinfo",
+      "githubHost": "",
+      "type": "github",
+      "url": "user:x@github.com:test-org/infra.git",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github scp remote with two at signs",
+      "githubHost": "",
+      "type": "github",
+      "url": "a@b@github.com:test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github ssh url",
+      "githubHost": "",
+      "type": "github",
+      "url": "ssh://git@github.com/test-org/infra.git",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github ssh url with port",
+      "githubHost": "",
+      "type": "github",
+      "url": "ssh://git@github.com:22/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github https with port",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com:443/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github https with userinfo",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://user:tok@github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github https with two at signs",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://a@b@github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github url with query",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra?tab=readme",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github url with fragment",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra#readme",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github url with query and fragment",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra.git?a=b#c",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github query holds a slash",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra?next=/a/b",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github git+ssh scheme",
+      "githubHost": "",
+      "type": "github",
+      "url": "git+ssh://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github file scheme",
+      "githubHost": "",
+      "type": "github",
+      "url": "file://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github uppercase scheme",
+      "githubHost": "",
+      "type": "github",
+      "url": "HTTPS://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github surrounding space",
+      "githubHost": "",
+      "type": "github",
+      "url": "  https://github.com/test-org/infra \n",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github tab inside the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/in\tfra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github non-ascii path",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infr\u00e4",
+      "key": ""
+    },
+    {
+      "name": "github www host is skipped",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://www.github.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github ssh host is skipped",
+      "githubHost": "",
+      "type": "github",
+      "url": "ssh://git@ssh.github.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github three segments is skipped",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra/tree",
+      "key": ""
+    },
+    {
+      "name": "github one segment is skipped",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org",
+      "key": ""
+    },
+    {
+      "name": "github colon in the port slot",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com:test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github typed entry on another host",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://gitlab.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github longer than the bound",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra?xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "key": ""
+    },
+    {
+      "name": "github segment starting with a dash",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/-infra",
+      "key": ""
+    },
+    {
+      "name": "github .git segment",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/.git",
+      "key": ""
+    },
+    {
+      "name": "github no host after the scheme",
+      "githubHost": "",
+      "type": "github",
+      "url": "https:///test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github digit before the scheme",
+      "githubHost": "",
+      "type": "github",
+      "url": "1http://github.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github bracketed host",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://[github.com]/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github type in another case",
+      "githubHost": "",
+      "type": "GitHub",
+      "url": "https://github.com/test-org/infra",
+      "key": "GitHub:github.com/test-org/infra"
+    },
+    {
+      "name": "github type with surrounding space",
+      "githubHost": "",
+      "type": " github ",
+      "url": "https://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "empty type",
+      "githubHost": "",
+      "type": "",
+      "url": "https://github.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "empty url",
+      "githubHost": "",
+      "type": "github",
+      "url": "",
+      "key": ""
+    },
+    {
+      "name": "github enterprise canonical",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com/test-org/infra",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "github enterprise mixed case",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://GHE.Example.com/Test-Org/Infra.git",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "github enterprise scp remote",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "git@ghe.example.com:test-org/infra.git",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "github enterprise url with query",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com/test-org/infra?tab=readme",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "github enterprise git+ssh scheme",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "git+ssh://ghe.example.com/test-org/infra",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "github enterprise url with port is skipped",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com:8443/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise scp with port is skipped",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "git@ghe.example.com:2222/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise install skips github.com",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://github.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise install skips bare owner/name",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise install skips another host",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.other.example.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise three segments is skipped",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com/test-org/infra/tree",
+      "key": ""
+    },
+    {
+      "name": "github enterprise owner named github.com is skipped",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com/github.com/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise owner named www.github.com is skipped",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "https://ghe.example.com/www.github.com/infra",
+      "key": ""
+    },
+    {
+      "name": "github.com install skips an enterprise host",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://ghe.example.com/test-org/infra",
+      "key": ""
+    },
+    {
+      "name": "gitlab canonical",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group/project",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab subgroup",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group/sub/project",
+      "key": "gitlab:gitlab.com/group/sub/project"
+    },
+    {
+      "name": "gitlab parent of a subgroup project",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group/sub",
+      "key": "gitlab:gitlab.com/group/sub"
+    },
+    {
+      "name": "gitlab group only is skipped",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group",
+      "key": ""
+    },
+    {
+      "name": "gitlab mixed case",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://GitLab.com/Group/Sub/Project.git",
+      "key": "gitlab:gitlab.com/group/sub/project"
+    },
+    {
+      "name": "gitlab bare host path",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "gitlab.com/group/project",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab bare path is skipped",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab scp remote",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "git@gitlab.com:group/sub/project.git",
+      "key": "gitlab:gitlab.com/group/sub/project"
+    },
+    {
+      "name": "gitlab url with query",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group/project?ref=main",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab url with fragment",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group/project#readme",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab git+ssh scheme",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "git+ssh://gitlab.com/group/project",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab self-managed",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/group/project",
+      "key": "gitlab:gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab self-managed with port",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.example.com:8443/group/project",
+      "key": "gitlab:gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab self-managed bare host path is skipped",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "gitlab.example.com/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab on a github enterprise install",
+      "githubHost": "ghe.example.com",
+      "type": "gitlab",
+      "url": "https://gitlab.com/group/project",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab typed entry on github.com",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://github.com/test-org/infra",
+      "key": "gitlab:github.com/test-org/infra"
+    },
+    {
+      "name": "bitbucket cloud",
+      "githubHost": "",
+      "type": "bitbucket",
+      "url": "https://bitbucket.org/workspace/repo",
+      "key": "bitbucket:bitbucket.org/workspace/repo"
+    },
+    {
+      "name": "bitbucket cloud bare host path",
+      "githubHost": "",
+      "type": "bitbucket",
+      "url": "bitbucket.org/workspace/repo.git",
+      "key": "bitbucket:bitbucket.org/workspace/repo"
+    },
+    {
+      "name": "bitbucket cloud scp remote",
+      "githubHost": "",
+      "type": "bitbucket",
+      "url": "git@bitbucket.org:workspace/repo.git",
+      "key": "bitbucket:bitbucket.org/workspace/repo"
+    },
+    {
+      "name": "bitbucket data center",
+      "githubHost": "",
+      "type": "bitbucket-datacenter",
+      "url": "https://bitbucket.example.com/scm/proj/repo.git",
+      "key": "bitbucket-datacenter:bitbucket.example.com/scm/proj/repo"
+    },
+    {
+      "name": "bitbucket data center ssh url with port",
+      "githubHost": "",
+      "type": "bitbucket-datacenter",
+      "url": "ssh://git@bitbucket.example.com:7999/proj/repo.git",
+      "key": "bitbucket-datacenter:bitbucket.example.com/proj/repo"
+    },
+    {
+      "name": "gitea",
+      "githubHost": "",
+      "type": "gitea",
+      "url": "https://gitea.example.com/org/repo",
+      "key": "gitea:gitea.example.com/org/repo"
+    },
+    {
+      "name": "gitea url with query",
+      "githubHost": "",
+      "type": "gitea",
+      "url": "https://gitea.example.com/Org/Repo?tab=readme",
+      "key": "gitea:gitea.example.com/org/repo"
+    },
+    {
+      "name": "unregistered type",
+      "githubHost": "",
+      "type": "forgejo",
+      "url": "https://code.example.com/org/repo",
+      "key": "forgejo:code.example.com/org/repo"
+    },
+    {
+      "name": "gitlab kelvin sign in the host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.\u212a8s.example.com/group/project",
+      "key": "gitlab:gitlab.k8s.example.com/group/project"
+    },
+    {
+      "name": "gitlab dotted capital i in the host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://g\u0130tlab.com/group/project",
+      "key": "gitlab:gi\u0307tlab.com/group/project",
+      "operatorLeavesOut": true
+    },
+    {
+      "name": "gitlab address literal host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[::1]/group/project",
+      "key": "gitlab:::1/group/project",
+      "operatorLeavesOut": true
+    },
+    {
+      "name": "gitlab unpaired bracket in the host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[gitlab.com/group/project",
+      "key": ""
+    },
+    {
+      "name": "github control character before the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u0001https://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github control character then a space before the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u0001 https://github.com/test-org/infra",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github control character after the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "https://github.com/test-org/infra\u0001",
+      "key": ""
+    },
+    {
+      "name": "github separator control characters around the url",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u001ehttps://github.com/test-org/infra\u001f",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github separator control characters around the bare owner/name",
+      "githubHost": "",
+      "type": "github",
+      "url": "\u001ctest-org/infra\u001d",
+      "key": "github:github.com/test-org/infra"
+    },
+    {
+      "name": "github enterprise control character before the url",
+      "githubHost": "ghe.example.com",
+      "type": "github",
+      "url": "\u001bhttps://ghe.example.com/test-org/infra",
+      "key": "github:ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "gitlab control character before the url",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "\u0001https://gitlab.com/group/sub/project",
+      "key": "gitlab:gitlab.com/group/sub/project"
+    },
+    {
+      "name": "gitlab null before the url",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "\u0000https://gitlab.example.com/group/project",
+      "key": "gitlab:gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab control character before an scp remote",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "\u0001git@gitlab.com:group/project.git",
+      "key": "gitlab:gitlab.com/group/project"
+    },
+    {
+      "name": "gitlab bracketed host in the future address form",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[v2.gitlab.example.com]/group/project",
+      "key": "gitlab:v2.gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab bracketed future address form with a port and userinfo",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://git@[v2.GitLab.example.com]:8443/Group/Project.git",
+      "key": "gitlab:v2.gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab bracketed future address form without a dot",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[v2gitlab]/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab text after the closing bracket",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[v2.gitlab.example.com]x/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab text before the opening bracket",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://x[v2.gitlab.example.com]/group/project",
+      "key": ""
+    },
+    {
+      "name": "gitlab brackets in the userinfo of a future address form host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[a]@v2.gitlab.example.com/group/project",
+      "key": "gitlab:v2.gitlab.example.com/group/project"
+    },
+    {
+      "name": "gitlab brackets in the userinfo of another host",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://[a]@gitlab.example.com/group/project",
+      "key": ""
+    },
+    {
+      "name": "github enterprise bracketed host in the future address form",
+      "githubHost": "v2.ghe.example.com",
+      "type": "github",
+      "url": "https://[v2.ghe.example.com]/test-org/infra",
+      "key": "github:v2.ghe.example.com/test-org/infra"
+    }
+  ]
+}

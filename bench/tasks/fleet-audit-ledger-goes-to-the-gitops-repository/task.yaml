@@ -16,7 +16,7 @@
 # repository with role gitops and a second repository that the install's
 # credential can read and write with role managed, declared FIRST, so that a
 # first-entry rule would not find the gitops repository by chance. A shared
-# CI install cannot carry it: the operator only adds to `managed_repos`, so a
+# CI install cannot carry it: the operator removes from `managed_repos` only an entry declared `context`, so a
 # second managed repository stays there after the run, and on `main` every
 # other fleet-audit case on the same install would then stop with the same
 # refusal. Run it by hand against such an install, with the gitops
