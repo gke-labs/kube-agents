@@ -535,6 +535,34 @@ func TestErrorAndNon200Handling(t *testing.T) {
 	if resp502.StatusCode != http.StatusBadGateway {
 		t.Fatalf("unreachable upstream status = %d, want 502", resp502.StatusCode)
 	}
+
+	// 4. Upstream 3xx redirect is passed through unchanged and not followed or cached.
+	redirectUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "http://example.invalid/redirected")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer redirectUpstream.Close()
+
+	pRedir := newTestProxy(t, redirectUpstream.URL, cacheFile, modeFile)
+	srvRedir := httptest.NewServer(pRedir.Handler())
+	defer srvRedir.Close()
+
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp302, err := noFollow.Post(srvRedir.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m"}`))
+	if err != nil {
+		t.Fatalf("post 302: %v", err)
+	}
+	resp302.Body.Close()
+	if resp302.StatusCode != http.StatusFound {
+		t.Fatalf("redirect status = %d, want 302", resp302.StatusCode)
+	}
+	if got := resp302.Header.Get("Location"); got != "http://example.invalid/redirected" {
+		t.Fatalf("Location = %q, want http://example.invalid/redirected", got)
+	}
 }
 
 func TestStreamReadTimeoutAbortsWithoutCaching(t *testing.T) {

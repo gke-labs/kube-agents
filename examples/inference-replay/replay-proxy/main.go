@@ -231,10 +231,15 @@ func newReplayProxy(cfg config, logger *log.Logger) *replayProxy {
 		pollInterval: pollInterval,
 		streamDelay:  cfg.streamDelay,
 		timeout:      timeout,
-		client:       &http.Client{Transport: transport},
-		logger:       logger,
-		mode:         defaultMode,
-		cache:        make(map[string]cacheEntry),
+		client: &http.Client{
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		logger: logger,
+		mode:   defaultMode,
+		cache:  make(map[string]cacheEntry),
 	}
 	p.loadCache()
 	p.loadMode()
@@ -755,7 +760,11 @@ func (p *replayProxy) forwardStream(w http.ResponseWriter, r *http.Request, rawB
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		readTimer := time.AfterFunc(p.timeout, func() {
+			_ = resp.Body.Close()
+		})
 		content, readErr := io.ReadAll(resp.Body)
+		readTimer.Stop()
 		if readErr != nil {
 			writeJSONError(w, http.StatusBadGateway, errMsgUpstreamPrefix+readErr.Error())
 			return
