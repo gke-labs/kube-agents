@@ -11764,6 +11764,22 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
 
     _SHARED = "a2a/gateway/shared_recall.go"
 
+    @staticmethod
+    def _go_sources_outside(package: str) -> list[Path]:
+        """Every non-test Go file of the repository outside one package.
+
+        Raises rather than returning [] for the reason h.site_pages() does: an
+        assertion that no file names something is true of no files.
+        """
+        files = sorted(
+            path for top in h.REPO_ROOT.iterdir() if top.is_dir() and not top.name.startswith(".")
+            for path in top.rglob("*.go")
+            if not path.name.endswith("_test.go")
+            and not path.relative_to(h.REPO_ROOT).as_posix().startswith(package + "/"))
+        if not files:
+            raise AssertionError(f"no Go file under {h.REPO_ROOT} outside {package}; the Go sources moved")
+        return files
+
     def test_A3_only_the_named_profile_gets_the_shared_decision_records(self) -> None:
         # The shared decision records go only to a task the gateway dispatched
         # to the named profile with a grant it minted: never to a child below
@@ -11912,6 +11928,15 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
                       '\tsharedRecallChangeRequested = "change-requested"\n'
                       '\tsharedRecallWriteSchedule   = "unattended-write-schedule"\n'
                       ")\n", shared)
+        # A tripwire, not a control. The gateway reads the schedules that may
+        # write unattended from a variable, since no code outside the task
+        # credential's own package names the unattended write permit today. A
+        # change that mints the permit must look at the shared recall in the
+        # same change, so a run that carries the permit gets no recalled
+        # text; it then edits this line.
+        permit_users = [path.relative_to(h.REPO_ROOT).as_posix() for path in self._go_sources_outside("a2a/taskcred")
+                        if re.search(r"\bPermitVCSUnattendedWrite\b", path.read_text(encoding="utf-8"))]
+        self.assertEqual(permit_users, [])
 
     def test_A3_a_plan_is_a_project_record_alone(self) -> None:
         # A plan (knowledge/plan/PLN-*.md) is valid only as a project record,

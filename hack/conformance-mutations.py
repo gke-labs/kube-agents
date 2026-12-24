@@ -3654,6 +3654,20 @@ MUTATIONS: list[Mutation] = [
         "records",
     ),
     Mutation(
+        "A3-shared-recall-write-permit-minted-elsewhere",
+        "a2a/dispatch/dispatcher.go",
+        ("\t\t// So does the child script: admission puts a script child on a Job.\n",
+         "\t\tif h.claims.scheduledRun != nil && h.onJob {\n"
+         "\t\t\tproxy.Permits = []taskcred.Permit{taskcred.PermitVCSUnattendedWrite}\n"
+         "\t\t}\n"
+         "\t\t// So does the child script: admission puts a script child on a Job.\n"),
+        "test_A3_only_the_named_profile_gets_the_shared_decision_records",
+        "mint the unattended write permit in the dispatcher, for a scheduled "
+        "run on a Job's pod -- the gateway still knows the schedules that may "
+        "write unattended only from its variable, so a run that carries the "
+        "permit can start with recalled text",
+    ),
+    Mutation(
         "A3-project-record-no-source-passes",
         "a2a/gateway/project_recall.go",
         ("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone",
