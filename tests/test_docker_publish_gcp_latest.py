@@ -2,7 +2,7 @@
 
 Main's publish runs go one at a time, the newest waiting run winning, and no
 running one is cancelled. The `latest` job runs after the builds, one at a time,
-in a concurrency group with `queue: max`, and points `:latest` of the three
+in a concurrency group with `queue: max`, and points `:latest` of the two
 images that the builds push by commit SHA alone at the head of `main`. These
 tests hold that shape, keep those `:latest` moves out of the build job, check
 the job's list against the images the build job tags by SHA alone, and run the
@@ -116,7 +116,7 @@ class WorkflowShapeTest(unittest.TestCase):
         loop = _LOOP_RE.search(_latest_script())
         self.assertIsNotNone(loop)
         sha_only = _sha_only_images()
-        self.assertEqual(sha_only, {"replay-proxy", "pubsub-platform", "gke-stockout-investigator"})
+        self.assertEqual(sha_only, {"pubsub-platform", "gke-stockout-investigator"})
         self.assertEqual(set(loop.group(1).split()), sha_only)
 
 
@@ -161,17 +161,17 @@ class LatestStepTest(unittest.TestCase):
         self.assertNotIn(_RUN_SHA, "\n".join(moves))
 
     def test_an_image_the_head_does_not_have_yet_is_left_to_the_heads_own_run(self):
-        # A run that ends after a newer merge whose own run has published only replay-proxy so far.
-        completed, moves = self.run_step(_HEAD, [f"replay-proxy:{_HEAD}", f"pubsub-platform:{_RUN_SHA}"])
+        # A run that ends after a newer merge whose own run has published only gke-stockout-investigator so far.
+        completed, moves = self.run_step(_HEAD, [f"gke-stockout-investigator:{_HEAD}", f"pubsub-platform:{_RUN_SHA}"])
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/replay-proxy:{_HEAD} {_REGISTRY}/replay-proxy:latest"])
+        self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/gke-stockout-investigator:{_HEAD} {_REGISTRY}/gke-stockout-investigator:latest"])
         self.assertIn(f"pubsub-platform: no image for {_HEAD} yet, so its own run moves latest.", completed.stdout)
 
     def test_the_api_word_for_a_missing_image_is_read_as_absent_too(self):
         completed, moves = self.run_step(_HEAD, [], FAKE_DESCRIBE_ERROR="ERROR: NOT_FOUND: Requested entity was not found.")
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(moves, [])
-        self.assertEqual(completed.stdout.count("its own run moves latest"), 3)
+        self.assertEqual(completed.stdout.count("its own run moves latest"), 2)
 
     def test_a_lookup_error_other_than_not_found_fails_the_step_and_is_not_read_as_absent(self):
         completed, moves = self.run_step(_HEAD, [], FAKE_DESCRIBE_ERROR="ERROR: PERMISSION_DENIED: the caller does not have permission")
@@ -182,13 +182,13 @@ class LatestStepTest(unittest.TestCase):
 
     def test_a_head_that_cannot_be_read_moves_nothing_and_warns(self):
         for extra in ({"FAKE_GIT_FAILS": "1"}, {}):
-            completed, moves = self.run_step("", [f"replay-proxy:{_HEAD}"], **extra)
+            completed, moves = self.run_step("", [f"pubsub-platform:{_HEAD}"], **extra)
             self.assertEqual(completed.returncode, 0, (extra, completed.stderr))
             self.assertEqual(moves, [])
             self.assertIn("::warning title=latest tags::The head of main could not be read", completed.stdout)
 
     def test_a_tag_move_that_fails_fails_the_step(self):
-        completed, _ = self.run_step(_HEAD, [f"replay-proxy:{_HEAD}"], FAKE_TAGS_FAIL="1")
+        completed, _ = self.run_step(_HEAD, [f"pubsub-platform:{_HEAD}"], FAKE_TAGS_FAIL="1")
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("ALREADY_EXISTS", completed.stderr)
 

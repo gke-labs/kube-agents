@@ -206,16 +206,6 @@ jobs:
             HERMES_AGENT_TAG=${{ env.HERMES_AGENT_TAG }}
             KUBE_AGENTS_VERSION=${{ github.sha }}
 
-      - name: Build and Push Replay Proxy
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: build-replay-proxy
-        with:
-          context: examples/inference-replay/replay-proxy
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/replay-proxy:${{ github.sha }}
-
       - name: Build and Push Credential Sidecar
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-credential-proxy
@@ -545,7 +535,6 @@ jobs:
       - name: Sign Agent Images
         env:
           PLATFORM_DIGEST: ${{ steps.build-platform.outputs.digest }}
-          REPLAY_PROXY_DIGEST: ${{ steps.build-replay-proxy.outputs.digest }}
           CREDENTIAL_PROXY_DIGEST: ${{ steps.build-credential-proxy.outputs.digest }}
           KUBE_PROXY_DIGEST: ${{ steps.build-kube-proxy.outputs.digest }}
           K8S_API_PROXY_DIGEST: ${{ steps.build-k8s-api-proxy.outputs.digest }}
@@ -571,7 +560,6 @@ jobs:
           WEB_CONSOLE_DIGEST: ${{ steps.build-web-console.outputs.digest }}
         run: |
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/platform-agent@$PLATFORM_DIGEST"
-          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/replay-proxy@$REPLAY_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/kube-proxy@$KUBE_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/k8s-api-proxy@$K8S_API_PROXY_DIGEST"

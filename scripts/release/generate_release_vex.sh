@@ -86,11 +86,15 @@ if [ "${#release_image_args[@]}" -eq 0 ]; then
   exit 1
 fi
 
-# A statement may name any image this checkout or the release itself lists: an
-# older line ships fewer images than main, and a statement for a newer image
-# is left out of that line's document, not refused. Any other name is a
-# mistake, and fails here instead of being skipped.
-for img in "${REQUIRED_RELEASE_IMAGES[@]}"; do known_image_args+=("--known-image" "${img}"); done
+# A statement may name any image this checkout, the release itself, or
+# RETIRED_RELEASE_IMAGES lists: an older line ships a different image set than
+# main (or a retired image such as replay-proxy on pre-0.65.0 lines), and a
+# statement for an image not in the release is left out of that line's document,
+# not refused. Any other name is a mistake, and fails here instead of being
+# skipped.
+for img in "${REQUIRED_RELEASE_IMAGES[@]}" ${RETIRED_RELEASE_IMAGES[@]+"${RETIRED_RELEASE_IMAGES[@]}"}; do
+  known_image_args+=("--known-image" "${img}")
+done
 release_vex validate --statements "${VEX_STATEMENTS_FILE}" "${known_image_args[@]}"
 
 # The images the statements name are the only ones whose digests are needed.

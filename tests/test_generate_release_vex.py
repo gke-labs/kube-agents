@@ -346,6 +346,20 @@ class GenerateReleaseVexTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(docker_log.exists())
 
+    def test_statement_for_a_retired_release_image_is_accepted_and_left_out(self):
+        # A historical statement naming a retired release image (in
+        # RETIRED_RELEASE_IMAGES, absent from both main's and this release's
+        # REQUIRED_RELEASE_IMAGES) still validates, skips registry lookup, and
+        # writes no document for the release that does not ship it.
+        commit_required_release_images(self.repo_dir, self.git, MOCK_CANDIDATE_RELEASE_IMAGES)
+        self._write(dict(STATEMENT, images=["replay-proxy"], applies_from="0.1.0", applies_before="0.2.0"))
+        docker_log = self._docker({})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

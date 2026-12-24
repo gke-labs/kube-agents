@@ -344,9 +344,10 @@ To uninstall/remove the GitHub integration:
 make undeploy-github
 ```
 
-`make deploy-inference-replay` / `make undeploy-inference-replay` do the same for the inference
-replay proxy. These kustomize copies are the development path for the components the Helm chart
-renders in a stock install.
+`make deploy-inference-replay` / `make undeploy-inference-replay` deploy and remove the inference
+replay proxy using a locally built image exported via `REPLAY_IMAGE` (see
+`examples/inference-replay/README.md`). These kustomize copies are the development path for the
+components the Helm chart renders in a stock install.
 
 ---
 
