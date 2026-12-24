@@ -305,11 +305,12 @@ const (
 
 // gceComputeFleetAuditCanaryPrompt names the audit, its collector and its scope flags, which is
 // all the fleet-audit-project persona takes from the request: it runs start, the collector, the
-// evaluation and finish itself, with --store-only in a shadow run.
+// evaluation and finish itself. Its finish ends with the shadow finish, as every canary's does.
 var gceComputeFleetAuditCanaryPrompt = "Run the gce-compute-fleet-audit audit (audit id gce-compute-fleet-audit) for your project.\n\n" +
 	"Its collector: `python3 " + gceComputeFleetAuditCollector + " --project-id <your project> --scope-projects <your project> --output " + gceComputeFleetAuditCanaryManifest + "`, " +
 	"after the skill's `start`; the manifest it writes is the collector manifest. " +
-	"Evaluate the checks the manifest lists for your project, from the manifest alone, and finish with the skill's `audit_report.py`, passing that manifest."
+	"Evaluate the checks the manifest lists for your project, from the manifest alone, and finish with the skill's " +
+	"`audit_report.py finish --audit gce-compute-fleet-audit --findings-file <your findings document> --manifest-file " + gceComputeFleetAuditCanaryManifest + " " + string(fleetAuditFinishShadow) + "`."
 
 var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
 	collectorChildRecordSteps("ai-security-audit", false)

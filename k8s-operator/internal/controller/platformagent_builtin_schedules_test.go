@@ -1596,14 +1596,14 @@ func TestEveryFleetAuditCanaryGivesEachClusterTasksText(t *testing.T) {
 }
 
 // The GCE compute canary's prompt names its audit id, the collector the worker image carries,
-// one project by --project-id with the matching --scope-projects, and the manifest it hands
-// finish: everything the fleet-audit-project persona takes from the request.
+// one project by --project-id with the matching --scope-projects, and the finish it ends with,
+// on that manifest: everything the fleet-audit-project persona takes from the request.
 func TestTheGCEComputeCanaryNamesItsCollectorForOneProject(t *testing.T) {
 	for _, part := range []string{
 		"(audit id gce-compute-fleet-audit)",
 		"python3 /opt/kube-agents/scripts/fleet-audit/compute_fleet_audit.py --project-id <your project> --scope-projects <your project>",
 		"--output /tmp/manifest-gce-compute-fleet-audit.json",
-		"passing that manifest",
+		"`audit_report.py finish --audit gce-compute-fleet-audit --findings-file <your findings document> --manifest-file /tmp/manifest-gce-compute-fleet-audit.json --store-only`",
 	} {
 		if !strings.Contains(gceComputeFleetAuditCanaryPrompt, part) {
 			t.Errorf("the GCE compute canary's prompt doesn't name %q", part)
