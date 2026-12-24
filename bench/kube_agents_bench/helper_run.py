@@ -577,8 +577,10 @@ class EodRecapRunVerifier(_HelperRunVerifier):
 
     The stack's ``absent`` mark fails: the recap's row is not on the install.
     A state file with no fired task and a store the read could not reach are
-    ``status="error"``, as is a list cut at its limit without a planted
-    workload: noisier groups on the install filled it, and the case cannot
+    ``status="error"``. A list cut at its limit without a planted workload
+    fails when its smallest group has fewer events than
+    ``planted_occurrences`` (the plant should have ranked), and is an error
+    otherwise: noisier groups on the install filled it, and the case cannot
     grade this run.
     """
 

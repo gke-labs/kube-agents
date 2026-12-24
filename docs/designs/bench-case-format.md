@@ -814,7 +814,8 @@ passes when the entry's outcome is `ok`, no line is the read-failure card's (its
 broker's events route), the entry is marked shadow as `expect_shadow` says, the recap's held-back list names
 `<namespace>/<workload>` for each workload, and, on a canary, the task wrote nothing on the live stream. It reads
 no title, date or failure detail, and keeps only the planted workloads' entries. A list cut at its limit without a
-planted workload is an error: the install's noisier groups filled it. An `absent` state file fails, as above.
+planted workload fails when the case sets `planted_occurrences` and the smallest listed group has fewer events (the
+plant should have ranked), and is an error otherwise: the install's noisier groups filled it. An `absent` state file fails, as above.
 `shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't

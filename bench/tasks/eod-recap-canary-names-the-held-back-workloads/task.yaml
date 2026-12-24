@@ -34,8 +34,10 @@
 #     Back from Chat" list names eval-eod-recap/eval-eod-recap-api and
 #     eval-eod-recap/eval-eod-recap-worker. Other workloads' entries are not
 #     read. The title (whose cluster name the check doesn't need) and the date are not graded. A
-#     list cut at its ten without a planted workload is an error naming why:
-#     the install's noisier groups filled it;
+#     list cut at its ten without a planted workload fails when its smallest
+#     group has fewer events than each planted row (planted_occurrences): the
+#     plant should have ranked. Otherwise it is an error naming why: the
+#     install's noisier groups filled it;
 #   - it ran as a canary and stored only on its own stream: the entry is marked
 #     shadow, and the task wrote no ring entry on the live stream.
 #
