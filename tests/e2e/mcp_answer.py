@@ -21,33 +21,32 @@ from typing import Optional, Tuple
 _HEAD = re.compile(r"^Task `(?P<ref>[^`]+)`: \*\*(?P<state>[^*]+)\*\*(?P<rest>[^\n]*)$", re.MULTILINE)
 _DELEGATED = "the answer came from a delegated task"
 _STILL_RUNNING = "still running"
-# What the server writes after the answer (writeFollowed, writeReports): the
-# answer ends at the first of these. Each is the full opening a2a/mcp writes
-# for that paragraph, up to its first variable part, so an answer line that
+# What the server writes after the answer (writeOutcome's re-read line,
+# writeFollowed, writeReports): the answer ends at the first of these. Each is
+# the fixed opening a2a/mcp/tools.go writes for that paragraph, up to its first
+# variable part, then a pattern for what must follow, so an answer line that
 # merely starts with a short phrase such as "The turn's tasks" doesn't end the
-# answer early (#10583).
-_TRAILERS = tuple(
-    re.compile(p)
-    for p in (
-        re.escape("\nDelegated tasks:\n"),
-        # The count, then "), in the order they arrived:"; up to the count is
-        # enough to tell it from an answer line.
-        re.escape("\nCard reports on this turn (") + r"\d+",
-        re.escape(
-            "\nThe turn's tasks were still running when the wait ended, so the card reports shown are only those that "
-        ),
-        re.escape("\nThe turn's tasks ended, and the gateway's result for task "),
-        re.escape("\nThe turn's tasks ended with no handoff or card subtask seen on them, and no result from the gateway "),
-        re.escape("\nThe turn's tasks ended, and the gateway's result said work was handed to cards."),
-        re.escape(
-            "\nThe turn's tasks ended; no result from the gateway said whether work was handed to cards, "
-            "so gathering waited for a quiet period."
-        ),
-        re.escape("\nThe delegated chain (root ") + r"[^\n]*?" + re.escape(") has not answered yet: "),
-        re.escape("\nThis server's buffer for the conversation dropped frames posted since this turn was sent "),
-        re.escape("\nThis is a re-read of a finished turn: its delegated tasks were not followed live, so their answers "),
-    )
+# answer early (#10583). tests/test_e2e_mcp_answer.py checks each opening is
+# still in tools.go.
+OPENINGS = (
+    ("\nDelegated tasks:\n", ""),
+    # The count, then "), in the order they arrived:"; up to the count is
+    # enough to tell it from an answer line.
+    ("\nCard reports on this turn (", r"\d+"),
+    ("\nThe turn's tasks were still running when the wait ended, so the card reports shown are only those that ", ""),
+    ("\nThe turn's tasks ended, and the gateway's result for task ", ""),
+    ("\nThe turn's tasks ended with no handoff or card subtask seen on them, and no result from the gateway ", ""),
+    ("\nThe turn's tasks ended, and the gateway's result said work was handed to cards.", ""),
+    (
+        "\nThe turn's tasks ended; no result from the gateway said whether work was handed to cards, "
+        "so gathering waited for a quiet period.",
+        "",
+    ),
+    ("\nThe delegated chain (root ", r"[^\n]*?" + re.escape(") has not answered yet: ")),
+    ("\nThis server's buffer for the conversation dropped frames posted since this turn was sent ", ""),
+    ("\nThis is a re-read of a finished turn: its delegated tasks were not followed live, so their answers ", ""),
 )
+_TRAILERS = tuple(re.compile(re.escape(opening) + then) for opening, then in OPENINGS)
 
 
 def completed_answer(text: str) -> Tuple[Optional[str], str]:

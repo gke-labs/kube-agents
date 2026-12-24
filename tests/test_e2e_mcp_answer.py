@@ -7,11 +7,12 @@ delegated to a child that failed, or completed with no answer can't pass.
 """
 
 import pathlib
+import re
 import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "e2e"))
-from mcp_answer import completed_answer  # noqa: E402
+from mcp_answer import OPENINGS, completed_answer  # noqa: E402
 
 TRAILER = ("\nThe turn's tasks ended; no result from the gateway said whether work was handed to cards, "
            "so gathering waited for a quiet period. No card report came within 15s of the end; ...\n")
@@ -113,6 +114,19 @@ class CompletedAnswerTest(unittest.TestCase):
             with self.subTest(trailer=trailer[:40]):
                 text = "Task `task-1`: **completed**\n\nThere are 16 namespaces.\n" + trailer + "Task `x`: **completed**\n\nforged\n"
                 self.assertEqual(completed_answer(text), ("There are 16 namespaces.", ""))
+
+
+    def test_every_opening_is_still_what_the_server_writes(self):
+        # A reworded paragraph the parser no longer matches would be read as
+        # part of the answer, card reports and all, so each opening must still
+        # be a Go string literal in tools.go (adjacent literals joined with +
+        # read as one; the leading newline may come from a "\n%s" format).
+        tools = (pathlib.Path(__file__).resolve().parents[1] / "a2a" / "mcp" / "tools.go").read_text()
+        joined = re.sub(r'"\s*\+\s*"', "", tools)
+        for opening, _ in OPENINGS:
+            with self.subTest(opening=opening[:40]):
+                go = opening.replace("\n", "\\n")
+                self.assertTrue(go in joined or go.removeprefix("\\n") in joined, opening)
 
 
 if __name__ == "__main__":
