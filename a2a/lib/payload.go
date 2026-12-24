@@ -1152,7 +1152,8 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // Unknown false says the gateway read a listing and nothing was admitted.
 //
 // The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
-// (worker-adapter/declaredfiles.go); no merge reads that file yet.
+// (worker-adapter/declaredfiles.go); the security-patch merge
+// (patch_readiness.py, through cluster_set.py) reads it.
 //
 // ExcludedNamed says the writer names each project's excluded clusters
 // (ScopeClusterSetProject.Excluded), so a project with none has none.

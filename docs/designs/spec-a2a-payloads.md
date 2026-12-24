@@ -1278,14 +1278,15 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
 - `complete` is true only when all of these hold: the publisher's entry says `complete: true` with
   no `missingLocations` (#10388), its `at` is within the resolved scope's freshness bound and not
   ahead of the gateway's clock past the skew allowed, and the parent's scope holds the whole project
-  with no cluster dropped except by `exclude.clusters`. Otherwise it is false, and the clusters are
+  with no cluster dropped except by `exclude.clusters`, each such cluster one the set can name in
+  `excluded`. Otherwise it is false, and the clusters are
   still listed. An entry from a publisher that writes no `complete` reads as not complete, as does
   a malformed one. A project the scope admits but no listing carries, one the page names in
   `unlistedProjects`, is an entry with no `at`, no clusters and `complete: false`. A complete
   listing of no clusters is complete.
 - `notCarried` names projects left out whole because they didn't fit the caps: at most 1,024
-  clusters in all (`ScopeClusterSetMaxClusters`), and at most 256 KiB encoded
-  (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
+  clusters in all (`ScopeClusterSetMaxClusters`), at most 1,024 excluded pairs in all
+  (`ScopeClusterSetMaxExcluded`), and at most 256 KiB encoded (`ScopeClusterSetMaxBytes`). Projects are carried in order, each one whole or not at all. A project
   that doesn't fit goes to `notCarried`, and a later one that fits is still carried. A project in
   `notCarried`, or absent from the set, is not complete.
 - `unknown` is set as the page's is: the gateway has no listing to build from (the set then names
@@ -1299,8 +1300,7 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
 - Names are DNS-1123 labels, projects are unique, a project lists a cluster at most once, and
   `complete` or a non-empty `clusters` needs an `at`. The same holds for `excluded`: DNS-1123
   pairs, each at most once, none also in the project's `clusters`, a non-empty list needs an
-  `at`, and at most 1,024 pairs in all (`ScopeClusterSetMaxExcluded`); a project that would pass
-  that cap goes to `notCarried`. A reader refuses a value past 256 KiB before decoding it, and
+  `at`, and at most 1,024 pairs in all (the `notCarried` cap above). A reader refuses a value past 256 KiB before decoding it, and
   refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`). Older readers
   select their parts by key, so they skip it. A Go reader built before `excluded` decodes a set
   carrying it and ignores the field, as `encoding/json` ignores any key a struct doesn't name;
