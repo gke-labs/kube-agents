@@ -98,6 +98,9 @@ class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
             "yaml_flow_mapping_cli": "```yaml\n{run: kubectl delete pod foo}\n```",
             "yaml_command_block_seq_kubectl": "```yaml\ncommand:\n  - kubectl\n  - delete\n```",
             "inline_redir_in": "Run `</dev/null kubectl delete pod foo`.",
+            "inline_redir_append_space": "Run `>> /tmp/x kubectl delete pod foo`.",
+            "inline_escaped_gt_amp": "Run `foo \\>& kubectl delete pod foo`.",
+            "inline_placeholder_amp": "Run `true <pod>& kubectl delete pod foo`.",
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):

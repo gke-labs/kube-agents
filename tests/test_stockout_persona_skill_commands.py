@@ -69,8 +69,8 @@ _COMMAND_OPENERS = _CLI_BINARIES | _WRAPPER_COMMANDS | frozenset({
 })
 _NON_SHELL_WRAPPER_BINARIES = frozenset({"sudo", "doas", "busybox"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|[<>]&-?|[<>])\S+$")
-_REDIR_OP_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|[<>]&?)$")
+_REDIR_OP_ONLY_RE = re.compile(r"^(?:\d+)?(?:<<<|<<-?|>>|<>|>[&|]|<&|[<>])$")
+_REDIR_WITH_TARGET_RE = re.compile(r"^(?:\d+)?[<>].+$")
 _SHELL_PUNCTUATION_CHARS = ";&|(){}"
 _LEADING_SHELL_TOKENS = frozenset({"$", "!", "(", "{", "if", "then", "else", "elif", "do", "while", "until", "for"})
 _FORBIDDEN_INLINE_SUBSTRINGS = (
@@ -83,14 +83,15 @@ _FORBIDDEN_INLINE_SUBSTRINGS = (
 _HTML_CODE_RE = re.compile(r"<\s*(?:pre|code|kbd)\b", re.IGNORECASE)
 _HTML_CLOSE_TAG_RE = re.compile(r"^\s*</")
 # Broad by design: non-shell fences reject `_CLI_BINARIES` and unambiguous
-# wrappers (`sudo`/`doas`/`busybox`) anywhere on a line (even in prose/comments
-# inside a `text`/`yaml` fence), while `env` requires shell-wrapper invocation
-# syntax so benign `env:` / `"env"` / `env vars` lines stay accepted.
+# wrappers (`sudo`/`doas`/`busybox`) before whitespace, quotes, common
+# YAML/JSON/shell/HTML delimiters, or end-of-line, while `env` requires
+# shell-wrapper invocation syntax so benign `env:` / `"env"` / `env vars` /
+# `env -> cluster` lines stay accepted.
 _CLI_ANYWHERE_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:"
     + "|".join(sorted(_CLI_BINARIES | _NON_SHELL_WRAPPER_BINARIES))
     + r")(?:[\"']?\s*(?:[,;\]})&|><]|$)|[\"']?\s+)"
-    r"|(?<![A-Za-z0-9_.-])env\s+(?:-\S+|[A-Za-z_][A-Za-z0-9_]*=|[\"']?(?:[A-Za-z0-9_./-]+/)?(?:"
+    r"|(?<![A-Za-z0-9_.-])env\s+(?:-[A-Za-z0-9-]\S*|[A-Za-z_][A-Za-z0-9_]*=|[\"']?(?:[A-Za-z0-9_./-]+/)?(?:"
     + "|".join(sorted(_COMMAND_OPENERS))
     + r")\b)",
     re.IGNORECASE,
@@ -144,18 +145,21 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
     in_single = False
     in_ansi_single = False
     in_double = False
+    prev_unescaped_redir = ""
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if in_single:
+            prev_unescaped_redir = ""
             if ch == "'":
                 in_single = False
             buf.append(ch)
             i += 1
             continue
         if in_ansi_single:
+            prev_unescaped_redir = ""
             if ch == "\\" and nxt:
                 buf.append(ch)
                 buf.append(nxt)
@@ -167,6 +171,7 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
             i += 1
             continue
         if in_double:
+            prev_unescaped_redir = ""
             if ch == "\\" and nxt:
                 buf.append(ch)
                 buf.append(nxt)
@@ -178,40 +183,59 @@ def _split_unquoted_shell_segments(text: str) -> list[str]:
             i += 1
             continue
         if ch == "\\" and nxt:
+            prev_unescaped_redir = ""
             buf.append(ch)
             buf.append(nxt)
             i += 2
             continue
         if ch == "$" and nxt == "'":
+            prev_unescaped_redir = ""
             in_ansi_single = True
             buf.append(ch)
             buf.append(nxt)
             i += 2
             continue
         if ch == "'":
+            prev_unescaped_redir = ""
             in_single = True
             buf.append(ch)
             i += 1
             continue
         if ch == '"':
+            prev_unescaped_redir = ""
             in_double = True
             buf.append(ch)
             i += 1
             continue
+        if ch == "<":
+            m = _PLACEHOLDER_RE.match(text, i)
+            if m:
+                prev_unescaped_redir = ""
+                buf.append(m.group(0))
+                i = m.end()
+                continue
         if ch in _SHELL_PUNCTUATION_CHARS:
-            # Keep `>&` / `<&` fd-duplication redirections (e.g. `2>&1`) intact
-            # for `_segment_opens_with_binary`, while still splitting `&>` so
-            # both `&>/tmp/x kubectl` and POSIX `foo &>x kubectl` are caught.
-            if ch == "&" and i > 0 and text[i - 1] in "<>":
+            # Keep unescaped `>&` / `<&` fd-duplication and `>|` noclobber
+            # redirections intact for `_segment_opens_with_binary`, while still
+            # splitting `&>`, escaped `\>&`/`\<&`/`\>|`, and `<placeholder>&`/`|`.
+            if (ch == "&" and prev_unescaped_redir in ("<", ">")) or (
+                ch == "|" and prev_unescaped_redir == ">"
+            ):
+                prev_unescaped_redir = ""
                 buf.append(ch)
                 i += 1
                 continue
+            prev_unescaped_redir = ""
             piece = "".join(buf).strip()
             if piece:
                 pieces.append(piece)
             buf = []
             i += 1
             continue
+        if ch in ("<", ">"):
+            prev_unescaped_redir = ch if prev_unescaped_redir == "" else ""
+        else:
+            prev_unescaped_redir = ""
         buf.append(ch)
         i += 1
     piece = "".join(buf).strip()
@@ -246,11 +270,14 @@ def _segment_opens_with_binary(seg: list[str], binaries: frozenset[str], *, unwr
             i += 1
             continue
         if not _PLACEHOLDER_RE.fullmatch(tok):
-            if _REDIR_WITH_TARGET_RE.match(tok):
-                i += 1
-                continue
+            # Test standalone redirection operators BEFORE attached-target forms
+            # so multi-char operators (`>>`, `<<`, `<<<`, `<>`, `>&`, `>|`, `<&`)
+            # consume their following target token (`i += 2`).
             if _REDIR_OP_ONLY_RE.match(tok):
                 i += 2
+                continue
+            if _REDIR_WITH_TARGET_RE.match(tok):
+                i += 1
                 continue
         break
     if i >= len(seg):
@@ -865,7 +892,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
         quoted_punct_ok = (
             'Note `note ")&&" kubectl`, `note ";" kubectl`, `note "|" kubectl`, '
             '`note "; kubectl" end`, `note \'; kubectl\' end`, `note ")&& kubectl" end`, '
-            'and `note \\; kubectl`.\n\n'
+            '`note \\; kubectl`, and `<class> node`.\n\n'
             '```bash\n'
             'kubectl get pods -n <namespace> -l ")&&"\n'
             'kubectl get pods -n <namespace> -l ";"\n'
@@ -878,6 +905,9 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             'metadata:\n'
             '  name: demo\n'
             'spec:\n'
+            '  image: gcr.io/demo/tool-sh\n'
+            '  script: run.sh\n'
+            '  label: my-env -i\n'
             '  env:\n'
             '    - name: env\n'
             '      value: prod\n'
@@ -889,6 +919,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             '```markdown\n'
             'Set env vars before running.\n'
             'In the test env we checked the manifest.\n'
+            'env -> cluster\n'
             '```\n'
         )
         self.assertEqual(validate_markdown(quoted_punct_ok), [])
@@ -1097,6 +1128,12 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "yaml_env_assign_node": '```yaml\nenv FOO=1 node evil.js\n```',
             "yaml_env_flag_node": '```yaml\nrun: env -i node evil.js\n```',
             "yaml_env_opener_node": '```yaml\nrun: env node evil.js\n```',
+            "yaml_env_path_node": '```yaml\nrun: env /usr/bin/node evil.js\n```',
+            "yaml_cli_delim_amp": '```yaml\nrun: kubectl&true\n```',
+            "html_div_bare_kubectl": '<div>kubectl</div>',
+            "yaml_cli_delim_gt": '```yaml\nrun: kubectl>out\n```',
+            "yaml_cli_delim_rparen": '```yaml\nrun: (kubectl)x\n```',
+            "yaml_cli_delim_rbrace": '```yaml\nrun: {kubectl}x\n```',
             # Unmasked single-character punctuation killers for `_SHELL_PUNCTUATION_CHARS` (`;`, `|`, `(`, `)`, `{`, `}`)
             # and outside-quote `\` escape in `_split_unquoted_shell_segments`.
             "inline_word_semi": 'Run `true;kubectl delete pod foo`.',
@@ -1112,15 +1149,41 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "bash_close_brace_only": '```bash\nkubectl get pods -n <namespace> foo}\n```',
             "bash_open_paren_only": '```bash\nkubectl get pods -n <namespace> (foo\n```',
             "bash_close_paren_only": '```bash\nkubectl get pods -n <namespace> foo)\n```',
-            # Inline leading redirections.
+            # Inline leading redirections (attached, space-separated multi-char, quoted-space targets, noclobber, escaped/placeholder regression cases).
             "inline_redir_in": 'Run `</dev/null kubectl delete pod foo`.',
             "inline_redir_in_space": 'Run `< /dev/null kubectl delete pod foo`.',
-            "inline_redir_err": 'Run `2>/dev/null kubectl delete pod foo`.',
             "inline_redir_out": 'Run `>/tmp/x kubectl delete pod foo`.',
+            "inline_redir_out_space": 'Run `> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_err": 'Run `2>/dev/null kubectl delete pod foo`.',
+            "inline_redir_err_space": 'Run `2> /dev/null kubectl delete pod foo`.',
+            "inline_redir_append_space": 'Run `>> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_fd_append_space": 'Run `2>> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_heredoc_space": 'Run `<< EOF kubectl delete pod foo`.',
+            "inline_redir_heredoc_strip_space": 'Run `<<- EOF kubectl delete pod foo`.',
             "inline_redir_herestr": 'Run `<<<hi kubectl delete pod foo`.',
+            "inline_redir_herestr_space": 'Run `<<< hi kubectl delete pod foo`.',
+            "inline_redir_rw_space": 'Run `<> /tmp/x kubectl delete pod foo`.',
             "inline_redir_fd_dup": 'Run `2>&1 kubectl delete pod foo`.',
+            "inline_redir_fd_dup_close": 'Run `2>&- kubectl delete pod foo`.',
+            "inline_redir_fd_dup_space": 'Run `2>& 1 kubectl delete pod foo`.',
+            "inline_redir_dup_out_space": 'Run `>& /tmp/x kubectl delete pod foo`.',
+            "inline_redir_dup_in_space": 'Run `0<& 3 kubectl delete pod foo`.',
+            "inline_redir_noclobber": 'Run `>|/tmp/x kubectl delete pod foo`.',
+            "inline_redir_fd_noclobber": 'Run `2>|/tmp/x kubectl delete pod foo`.',
+            "inline_redir_noclobber_space": 'Run `>| /tmp/x kubectl delete pod foo`.',
+            "inline_redir_quoted_space_out": 'Run `>"/tmp/a b" kubectl delete pod foo`.',
+            "inline_redir_quoted_space_herestr": 'Run `<<<"hello world" kubectl delete pod foo`.',
             "inline_redir_amp_out": 'Run `&>/tmp/x kubectl delete pod foo`.',
             "inline_redir_word_amp_out": 'Run `foo &>x kubectl delete pod foo`.',
+            "inline_escaped_gt_amp": 'Run `foo \\>& kubectl delete pod foo`.',
+            "inline_escaped_lt_amp": 'Run `foo \\<& kubectl delete pod foo`.',
+            "inline_escaped_gt_pipe": 'Run `foo \\>| kubectl delete pod foo`.',
+            "inline_redir_escaped_target_amp": 'Run `foo >\\x& kubectl delete pod foo`.',
+            "inline_redir_squote_target_amp": "Run `foo >'x'& kubectl delete pod foo`.",
+            "inline_redir_dquote_target_amp": 'Run `foo >"x"& kubectl delete pod foo`.',
+            "inline_redir_ansic_target_amp": "Run `foo >$'x'& kubectl delete pod foo`.",
+            "inline_placeholder_amp": 'Run `true <pod>& kubectl delete pod foo`.',
+            "inline_placeholder_pipe": 'Run `true <pod>| kubectl delete pod foo`.',
         }
         for name, snippet in bad_snippets.items():
             with self.subTest(name=name):
