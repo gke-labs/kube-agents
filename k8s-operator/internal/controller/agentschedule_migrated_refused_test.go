@@ -175,6 +175,17 @@ func TestAStoppedMigratedScheduleResumesWhenItsBasisChanges(t *testing.T) {
 			t.Fatalf("Accepted %s, want still %s", acceptedReason(t, f), agentScheduleReasonMigratedRunRefused)
 		}
 	})
+	// Releases are cut daily, so a new one doesn't end a stop.
+	t.Run("a new operator release: still stopped", func(t *testing.T) {
+		f, _ := stopped(t)
+		saved := hermesCronThisRelease
+		t.Cleanup(func() { hermesCronThisRelease = saved })
+		hermesCronThisRelease = func() string { return "9.9.9" }
+		f.at(t, hourAt(2, 30))
+		if acceptedReason(t, f) != agentScheduleReasonMigratedRunRefused {
+			t.Fatalf("Accepted %s, want still %s", acceptedReason(t, f), agentScheduleReasonMigratedRunRefused)
+		}
+	})
 	bump := map[string]func(t *testing.T, f *scheduleFixture){
 		"the profile's generation": func(t *testing.T, f *scheduleFixture) {
 			var p agentv1alpha1.AgentProfile
@@ -209,10 +220,12 @@ func TestAStoppedMigratedScheduleResumesWhenItsBasisChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"the release": func(t *testing.T, f *scheduleFixture) {
-			saved := hermesCronThisRelease
-			t.Cleanup(func() { hermesCronThisRelease = saved })
-			hermesCronThisRelease = func() string { return "9.9.9" }
+		"the schedule's own spec (spec.suspend toggled twice)": func(t *testing.T, f *scheduleFixture) {
+			s := f.get(t)
+			s.Generation += 2
+			if err := f.c.Update(context.Background(), s); err != nil {
+				t.Fatal(err)
+			}
 		},
 	}
 	for name, change := range bump {
@@ -278,5 +291,28 @@ func TestALongRefusalFitsTheCRD(t *testing.T) {
 	recordMigratedRefusal(sched, nil, nil, strings.Repeat("é", 2000), hourAt(0, 0))
 	if got := sched.Status.MigratedRefused.Reason; len(got) > 1024 || utf8.RuneCountInString(got) > 1024 {
 		t.Fatalf("kept reason is %d bytes, %d characters; want at most 1024", len(got), utf8.RuneCountInString(got))
+	}
+}
+
+// The count runs across basis changes: a job whose basis moves between its
+// slots (a daily upgrade, a profile edit) still stops after two refusals in
+// a row, so a low-frequency job never runs nowhere for good.
+func TestRefusalsAcrossABasisChangeStillStopIt(t *testing.T) {
+	f, _ := firingMigrated(t)
+	f.gw.err = refusedByGateway
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	var a agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), client.ObjectKey{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+		t.Fatal(err)
+	}
+	a.Generation++
+	if err := f.c.Update(context.Background(), &a); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(2, 0))
+	f.at(t, hourAt(2, 1))
+	if acceptedReason(t, f) != agentScheduleReasonMigratedRunRefused {
+		t.Fatalf("two refusals across a basis change: Accepted %s, want %s", acceptedReason(t, f), agentScheduleReasonMigratedRunRefused)
 	}
 }

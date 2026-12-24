@@ -453,28 +453,25 @@ spec:
                       format: int64
                       type: integer
                     count:
-                      description:
-                        Count is the refusals in a row, reset by a run the
-                        gateway takes.
+                      description: |-
+                        Count is the refusals in a row, reset only by a run the gateway takes
+                        (or by its stop clearing).
                       format: int32
                       minimum: 0
                       type: integer
                     profileGeneration:
+                      description:
+                        ProfileGeneration is the profile's generation when
+                        refused.
                       format: int64
                       type: integer
                     profileUID:
-                      description:
-                        ProfileUID and ProfileGeneration are the profile's
-                        when refused.
+                      description: ProfileUID is the profile's uid when refused.
                       maxLength: 128
                       type: string
                     reason:
                       description: Reason is the gateway's last refusal.
                       maxLength: 1024
-                      type: string
-                    release:
-                      description: Release is the operator's release when refused.
-                      maxLength: 128
                       type: string
                     since:
                       description: Since is when the first refusal in the row came.

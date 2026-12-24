@@ -530,7 +530,8 @@ type AgentScheduleStatus struct {
 // AgentScheduleMigratedRefused is a migrated schedule's run refusals and
 // what they were refused under: the stop lasts while the basis is unchanged.
 type AgentScheduleMigratedRefused struct {
-	// Count is the refusals in a row, reset by a run the gateway takes.
+	// Count is the refusals in a row, reset only by a run the gateway takes
+	// (or by its stop clearing).
 	// +kubebuilder:validation:Minimum=0
 	Count int32 `json:"count"`
 	// Reason is the gateway's last refusal.
@@ -540,19 +541,16 @@ type AgentScheduleMigratedRefused struct {
 	// Since is when the first refusal in the row came.
 	// +optional
 	Since *metav1.Time `json:"since,omitempty"`
-	// ProfileUID and ProfileGeneration are the profile's when refused.
+	// ProfileUID is the profile's uid when refused.
 	// +kubebuilder:validation:MaxLength=128
 	// +optional
 	ProfileUID string `json:"profileUID,omitempty"`
+	// ProfileGeneration is the profile's generation when refused.
 	// +optional
 	ProfileGeneration int64 `json:"profileGeneration,omitempty"`
 	// AgentGeneration is the PlatformAgent's generation when refused.
 	// +optional
 	AgentGeneration int64 `json:"agentGeneration,omitempty"`
-	// Release is the operator's release when refused.
-	// +kubebuilder:validation:MaxLength=128
-	// +optional
-	Release string `json:"release,omitempty"`
 }
 
 // +kubebuilder:object:root=true

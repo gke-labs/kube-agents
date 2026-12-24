@@ -769,11 +769,15 @@ func (r *AgentScheduleReconciler) acceptMigrated(ctx context.Context, sched *age
 	pass.origin = scheduleTriggerOriginMigrated
 	if prior := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); prior != nil && prior.Reason == agentScheduleReasonMigratedRunRefused {
 		// Its refusals' basis changed (the profile, the install or the
-		// release): admitted again, with the count started afresh.
+		// schedule): admitted again, with the count started afresh.
 		sched.Status.MigratedRefused = nil
 		if r.Recorder != nil {
-			r.Recorder.Eventf(sched, corev1.EventTypeNormal, agentScheduleEventMigratedRunResumed,
-				"migrated job %q fires again: the profile, the PlatformAgent or the operator release changed since its runs were refused", sched.Annotations[MigratedJobIDAnnotation])
+			job := sched.Annotations[MigratedJobIDAnnotation]
+			// Sent once the status that clears the stop is written.
+			pass.events = append(pass.events, func() {
+				r.Recorder.Eventf(sched, corev1.EventTypeNormal, agentScheduleEventMigratedRunResumed,
+					"migrated job %q fires again: the profile, the PlatformAgent or the schedule changed since its runs were refused", job)
+			})
 		}
 	}
 	cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
@@ -1438,7 +1442,9 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		// The gateway refused the submission itself (invalid,
 		// profile_unknown, tier_not_allowed): sending it again won't help, so
 		// the slot is dropped at once and the refusal is shown. The next slot
-		// tries again, since a profile still being published can clear.
+		// tries again, since a profile still being published can clear; a
+		// migrated schedule refused twice in a row stops firing instead
+		// (recordMigratedRefusal).
 		logf.FromContext(ctx).Error(err, "the gateway refused a scheduled run", "schedule", sched.Name, "key", p.IdempotencyKey)
 		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
 			Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
@@ -1446,7 +1452,7 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		})
 		pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipRefused))
 		if pass.origin == scheduleTriggerOriginMigrated {
-			if err := r.recordMigratedRefusal(ctx, sched, agent, agentScheduleRefusalMessage(err), now); err != nil {
+			if err := r.recordMigratedRefusal(ctx, sched, agent, agentScheduleRefusalMessage(err), now, pass); err != nil {
 				return false, err
 			}
 		}
@@ -1788,7 +1794,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	case migrated && migratedRefusedStopped(sched, &profile, agent):
 		// The gateway refused its runs twice in a row under this basis, for
 		// a reason admission doesn't mirror: it stops firing, so its Hermes
-		// copy runs again, until the profile, the install or the release
+		// copy runs again, until the profile, the install or the schedule
 		// changes.
 		return agentScheduleReasonMigratedRunRefused, migratedRefusedMessage(sched), nil
 	case migrated && migratedClusterProblem(&profile, sched.Spec.Parameters) != "":

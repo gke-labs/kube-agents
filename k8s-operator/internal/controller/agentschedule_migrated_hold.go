@@ -207,10 +207,13 @@ const migratedRefusedStop = 2
 
 // migratedRefusedBasis is what a migrated schedule's refusals were made
 // under. A change to any part can have fixed the cause (the profile edited or
-// recreated, the install's config, an upgrade that rolls the gateway, or the
-// schedule itself), so it ends a stop.
+// recreated, or the install's config), so it ends a stop, as the schedule's
+// own spec change does (migratedRefusedStopped). The operator release isn't
+// part of it: releases are cut daily, so it would end every stop within a day
+// and refuse a low-frequency job's every slot. A fix on the gateway alone is
+// retried by toggling spec.suspend twice, which changes the generation.
 func migratedRefusedBasis(profile *agentv1alpha1.AgentProfile, agent *agentv1alpha1.PlatformAgent) agentv1alpha1.AgentScheduleMigratedRefused {
-	b := agentv1alpha1.AgentScheduleMigratedRefused{Release: hermesCronThisRelease()}
+	var b agentv1alpha1.AgentScheduleMigratedRefused
 	if profile != nil {
 		b.ProfileUID, b.ProfileGeneration = string(profile.UID), profile.Generation
 	}
@@ -221,8 +224,7 @@ func migratedRefusedBasis(profile *agentv1alpha1.AgentProfile, agent *agentv1alp
 }
 
 func sameMigratedRefusedBasis(a, b agentv1alpha1.AgentScheduleMigratedRefused) bool {
-	return a.ProfileUID == b.ProfileUID && a.ProfileGeneration == b.ProfileGeneration &&
-		a.AgentGeneration == b.AgentGeneration && a.Release == b.Release
+	return a.ProfileUID == b.ProfileUID && a.ProfileGeneration == b.ProfileGeneration && a.AgentGeneration == b.AgentGeneration
 }
 
 // migratedRefusedStopped is whether sched's refusals stop it under the basis
@@ -239,16 +241,18 @@ func migratedRefusedStopped(sched *agentv1alpha1.AgentSchedule, profile *agentv1
 	return sameMigratedRefusedBasis(*r, migratedRefusedBasis(profile, agent))
 }
 
-// recordMigratedRefusal counts a refused migrated run under the current
-// basis, starting the count again when the basis changed since the last.
+// recordMigratedRefusal counts a refused migrated run, recording the basis
+// it was refused under. The count runs across basis changes: only a run the
+// gateway takes resets it (or the stop clearing, in acceptMigrated), so a
+// job whose basis moves between slots still stops.
 func recordMigratedRefusal(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile, agent *agentv1alpha1.PlatformAgent, reason string, now time.Time) {
 	basis := migratedRefusedBasis(profile, agent)
 	r := sched.Status.MigratedRefused
-	if r == nil || !sameMigratedRefusedBasis(*r, basis) {
+	if r == nil {
 		since := metav1.NewTime(now)
-		r = &basis
-		r.Since = &since
+		r = &agentv1alpha1.AgentScheduleMigratedRefused{Since: &since}
 	}
+	r.ProfileUID, r.ProfileGeneration, r.AgentGeneration = basis.ProfileUID, basis.ProfileGeneration, basis.AgentGeneration
 	r.Count++
 	r.Reason = truncateForCondition(reason, migratedRefusedReasonMax)
 	sched.Status.MigratedRefused = r
@@ -264,14 +268,20 @@ const migratedRefusedReasonMax = 1024 - len("…")
 // counted under its profile's and the PlatformAgent's current basis, and at
 // the count that stops it a Warning naming the job and the refusal, the only
 // signal once Hermes cron is removed and nothing runs the job.
-func (r *AgentScheduleReconciler) recordMigratedRefusal(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, reason string, now time.Time) error {
+func (r *AgentScheduleReconciler) recordMigratedRefusal(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, reason string, now time.Time, pass *schedulePass) error {
 	var profile agentv1alpha1.AgentProfile
 	if err := r.Get(ctx, client.ObjectKey{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	recordMigratedRefusal(sched, &profile, agent, reason, now)
 	if sched.Status.MigratedRefused.Count == migratedRefusedStop && r.Recorder != nil {
-		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventMigratedRunRefused, "%s", migratedRefusedMessage(sched))
+		// Sent once the status recording the stop is written, as the
+		// reconciler's other Warnings are, so a conflict retried doesn't
+		// repeat it.
+		msg := migratedRefusedMessage(sched)
+		pass.events = append(pass.events, func() {
+			r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventMigratedRunRefused, "%s", msg)
+		})
 	}
 	return nil
 }
@@ -287,6 +297,6 @@ func migratedRefusedMessage(sched *agentv1alpha1.AgentSchedule) string {
 	if hermesCronRemovalReleased() {
 		where = "Hermes cron is removed, so its job runs nowhere until the cause is fixed"
 	}
-	return fmt.Sprintf("the gateway refused %d runs in a row of migrated job %q (profile %q): %s; it stopped firing and %s. It fires again once the profile, the PlatformAgent or the operator release changes",
+	return fmt.Sprintf("the gateway refused %d runs in a row of migrated job %q (profile %q): %s; it stopped firing and %s. It fires again once the profile or the PlatformAgent changes, or after spec.suspend is toggled",
 		migratedRefusedStop, sched.Annotations[MigratedJobIDAnnotation], sched.Spec.ProfileRef.Name, reason, where)
 }
