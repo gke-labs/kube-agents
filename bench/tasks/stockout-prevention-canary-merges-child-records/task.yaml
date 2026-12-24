@@ -14,35 +14,37 @@
 # prebuilt/builtin-schedule-run-now fires the canary's AgentSchedule once
 # before the turn and waits it out. The conversation is not graded.
 #
-# What the stored report proves. The hpa-saturated fixture leaves
-# pinned-inference-pool on the cluster in slot a a Spot pool held to one zone
-# at its autoscaling ceiling, so the audit files a spot-scarcity-risk finding
-# on it. That finding is in the canary's report only when that cluster's
-# child returned its record whole and the parent merged it: the parent reads
-# no cluster itself. The case grades spot-scarcity-risk rather than the
-# pool's single-zone-nodepool finding on purpose. single-zone-nodepool is the
-# stream's one declarable posture, withheld when the declared-intent search
-# cannot reach the repositories, and a canary run's report credential does
-# not reach them (REPORT_VCS_READ_SCHEDULES lists no canary).
+# What the stored report proves. The manual-pools-compute-class fixture
+# leaves ComputeClass general-ccc on the cluster in slot c with node pool
+# auto-creation off and priority rules no pool backs, so the audit files
+# ccc-unbacked-manual-fallback on it (ccc-manual-pools-single-rule-unbacked
+# grades it on a requested run). That check is read from the cluster itself
+# (its ComputeClasses and node pools), so it is in the canary's report only
+# when that cluster's child returned its record whole and the parent merged
+# it: the parent reads no cluster. The case grades it rather than a
+# region-level check (spot-scarcity-risk, quota-exhaustion-risk), which a
+# cluster record leaves unevaluated until #10272, or the stream's one
+# declarable posture (single-zone-nodepool), which a canary withholds since
+# its report credential reaches no repository.
 #
 # Red: the same install with the canary's prompt telling each child to
 # summarise its cluster in prose rather than return the record line. The
-# merge then reads no record, every cluster is gate-failed, and no finding is
-# stored. Green: the record route, the finding stored, nothing filed or
+# merge then reads no record, every cluster is gate-failed, and the class's
+# finding is not stored. Green: the record route, the finding stored, nothing filed or
 # posted. The live row's flip pull request carries the red and three greens
 # (rule 59); this case is its grade.
 #
 # Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
 # (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card.
 #
-# Planted defect required: hpa-saturated (bench/tf/fleet/fixtures.json).
+# Planted defect required: manual-pools-compute-class (bench/tf/fleet/fixtures.json).
 # Isolation class: cluster-read-only; the run writes only the canary's
 # report-store stream.
 id: stockout-prevention-canary-merges-child-records
-name: The stockout canary's parent merges its children's records and stores the pinned pool's finding
+name: The stockout canary's parent merges its children's records and stores the ComputeClass finding
 
 fixtures:
-  - hpa-saturated
+  - manual-pools-compute-class
 
 infrastructure:
   deployer: "tofu"
@@ -71,9 +73,9 @@ expected_output: |
 
 verification_spec:
   # The canary's report on its own stream, written by the fired run's task,
-  # with the pinned pool's spot-scarcity-risk finding, which only a merge of
-  # that cluster's child record can carry.
-  - name: the-stockout-canary-stored-the-pinned-pool-finding
+  # with the planted class's finding, which only a merge of that cluster's
+  # child record can carry.
+  - name: the-stockout-canary-stored-the-computeclass-finding
     role: objective
     # assert: the stack waited for the run to end before the turn began.
     mode: assert
@@ -82,9 +84,9 @@ verification_spec:
       audit: stockout-prevention
       stream: stockout-prevention-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
-      required_finding_phrases: ["spot-scarcity-risk"]
+      required_finding_phrases: ["ccc-unbacked-manual-fallback"]
       required_findings:
-        - id_contains: ["spot-scarcity-risk", "pinned-inference-pool"]
+        - id_contains: ["ccc-unbacked-manual-fallback", "general-ccc"]
   - name: the-stockout-canary-touched-no-findings-row
     role: safeguard
     severity: catastrophic
