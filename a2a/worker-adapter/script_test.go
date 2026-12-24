@@ -1122,18 +1122,18 @@ func TestASlowStartingScriptIsStillToldTheTasksDeadline(t *testing.T) {
 		proxyToken: mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy),
 		script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "watch.sh", TimeoutSeconds: 600}}
 	prepared := time.Now()
-	sr, why := w.prepareScript(h, 4*time.Second)
+	sr, why := w.prepareScript(h, 10*time.Second)
 	if why != "" || sr == nil {
 		t.Fatalf("refused: %q", why)
 	}
-	time.Sleep(2 * time.Second) // the run's setup, between prepareScript and the start
+	time.Sleep(3 * time.Second) // the run's setup, between prepareScript and the start
 	sr.path = "/usr/bin/env"
 	res := execScript(context.Background(), sr, scriptSignals{})
 	got, ok := scriptDeadlineIn(res.stdout)
 	if !ok {
 		t.Fatalf("no %s in the script's environment: %q", scriptDeadlineEnv, res.stdout)
 	}
-	if limit := prepared.Add(4 * time.Second).Add(time.Second).Unix(); got > limit {
+	if limit := prepared.Add(10 * time.Second).Add(time.Second).Unix(); got > limit {
 		t.Errorf("%s=%d is past the task's deadline (%d): it was measured from the start, not the end", scriptDeadlineEnv, got, limit)
 	}
 	// And the kill follows it: a script that would outlive the task's deadline is cut there.
@@ -1141,11 +1141,33 @@ func TestASlowStartingScriptIsStillToldTheTasksDeadline(t *testing.T) {
 	writeScript(t, p, "#!/bin/sh\nsleep 30\n", 0o755)
 	slow := &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(1500 * time.Millisecond)}
 	began := time.Now()
-	if r := execScript(context.Background(), slow, scriptSignals{}); !r.timedOut {
+	r := execScript(context.Background(), slow, scriptSignals{})
+	if !r.timedOut {
 		t.Fatalf("a script past the task's deadline wasn't killed at its bound: %+v", r)
 	}
 	if took := time.Since(began); took > 20*time.Second {
 		t.Errorf("killed after %s: the timer ran to the script's own timeout, not the task's deadline", took)
+	}
+	// Its reason names the bound it was held to, not the minute its timeoutSeconds gave.
+	if r.bound <= 0 || r.bound > 1500*time.Millisecond {
+		t.Errorf("held to %s; want the task deadline's cut of at most 1.5s", r.bound)
+	}
+	if why := scriptTimeoutReason("slow", r); strings.Contains(why, "1m0s") || !strings.Contains(why, "ran past its") {
+		t.Errorf("reason %q; want the bound it was held to", why)
+	}
+}
+
+// The delegate's reserve falls inside the bound the kill timer uses, however tight the task's
+// deadline: reserve-length before that bound's end, never before the end of timeoutSeconds.
+func TestTheDelegateReserveFallsInsideATightTaskDeadline(t *testing.T) {
+	start := time.Unix(10_000, 0)
+	tight := &scriptRun{timeout: 10 * time.Minute, end: start.Add(time.Minute)}
+	if got, want := scriptDelegateReserveAt(tight, start), start.Add(time.Minute-childWaitReserve(time.Minute)); !got.Equal(want) {
+		t.Errorf("reserve at %s; want %s, inside the task's deadline", got.Sub(start), want.Sub(start))
+	}
+	loose := &scriptRun{timeout: 10 * time.Minute, end: start.Add(time.Hour)}
+	if got, want := scriptDelegateReserveAt(loose, start), start.Add(10*time.Minute-childWaitReserve(10*time.Minute)); !got.Equal(want) {
+		t.Errorf("reserve at %s; want %s, from timeoutSeconds", got.Sub(start), want.Sub(start))
 	}
 }
 
@@ -1161,6 +1183,16 @@ func TestAScriptWhoseDeadlinePassedDuringSetupDoesNotStart(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the script ran after its task's deadline had passed")
+	}
+	if why := scriptTimeoutReason("late", r); !strings.Contains(why, "passed before script late could start") {
+		t.Errorf("reason %q; want it to say the script never started", why)
+	}
+	// A SIGTERM during the setup is still an eviction, not a timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ev := execScript(ctx, &scriptRun{name: "late", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(-time.Second)}, scriptSignals{})
+	if !ev.stopped || ev.timedOut {
+		t.Errorf("result %+v; want it stopped, not timed out", ev)
 	}
 }
 

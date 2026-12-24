@@ -100,6 +100,18 @@ var scriptHandoffEnv = []string{"PATH", "HOME", "CREDENTIAL_PROXY_URL", "CREDENT
 // task parameter can't name it, as those all carry scriptParamPrefix.
 const scriptDeadlineEnv = "KA_SCRIPT_DEADLINE"
 
+// scriptTimeoutReason is a timed-out run's terminal reason. It names the bound
+// the run was actually held to, which the task's deadline may have cut below
+// timeoutSeconds, and says so when the deadline passed before the script
+// could start, so the reason never points at a timeoutSeconds that changing
+// wouldn't help.
+func scriptTimeoutReason(name string, res scriptResult) string {
+	if res.notStarted {
+		return fmt.Sprintf("reason: script-timeout - the task's deadline passed before script %s could start", name)
+	}
+	return fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", name, res.bound)
+}
+
 // withScriptDeadline is env with scriptDeadlineEnv added for a script that
 // starts at now and is killed after timeout. It never writes into env's
 // backing array, which the caller's scriptRun still holds.
@@ -402,14 +414,19 @@ func (b *cappedBuffer) text() string {
 
 // scriptResult is how a script run ended.
 type scriptResult struct {
-	stdout    string
-	stderr    string
-	exitCode  int
-	startErr  error
-	timedOut  bool
-	stopped   bool // the worker's context ended (SIGTERM)
-	abandoned bool
-	canceled  bool
+	stdout   string
+	stderr   string
+	exitCode int
+	startErr error
+	timedOut bool
+	// bound is the bound the run was held to (scriptRun.boundFrom at its
+	// start), and notStarted says the task's deadline passed before it could
+	// start, for the terminal's reason.
+	bound      time.Duration
+	notStarted bool
+	stopped    bool // the worker's context ended (SIGTERM)
+	abandoned  bool
+	canceled   bool
 }
 
 // scriptSignals are what can end a running script early besides its bound
@@ -538,10 +555,18 @@ func execScript(ctx context.Context, sr *scriptRun, sig scriptSignals) scriptRes
 	now := time.Now()
 	bound := sr.boundFrom(now)
 	if bound <= 0 {
+		res.exitCode = -1
+		if ctx.Err() != nil {
+			// A SIGTERM that came during the setup is an eviction, whatever
+			// the clock says.
+			res.stopped = true
+			return res
+		}
 		// The task's deadline ran out while the run was being set up.
-		res.exitCode, res.timedOut = -1, true
+		res.timedOut, res.notStarted = true, true
 		return res
 	}
+	res.bound = bound
 	cmd.Env = withScriptDeadline(sr.env, now, bound)
 	if err := cmd.Start(); err != nil {
 		res.exitCode = -1
@@ -740,7 +765,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s could not start: %v", sr.name, res.startErr), ""))
 	case res.timedOut:
 		state := lib.StateFailed
-		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-timeout - script %s ran past its %s bound", sr.name, sr.timeout), ""))
+		return done(Result{State: state}, a.finalize(state, scriptTimeoutReason(sr.name, res), ""))
 	case res.exitCode != 0:
 		state := lib.StateFailed
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s exited %d", sr.name, res.exitCode), ""))
