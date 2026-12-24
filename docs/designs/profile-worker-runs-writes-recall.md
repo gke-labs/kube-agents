@@ -157,7 +157,7 @@ Three things that row 6 left open, with the answer of the security approver to e
 2026-12-18). The project recall has a rule for the first two (`a2a/gateway/project_recall.go`).
 
 - **The filter.** The project recall keeps a record only when the asker could already see each
-  of its sources, and it drops a record with no source (`project_recall.go:118-134`). The
+  of its sources, and it drops a record with no source (`project_recall.go:174-190`). The
   `scope:shared` entries come from chat and have no typed sources, so that check would drop each
   of them. The platform agent reads them today by the tag `scope:shared` alone, and it gets the
   decision records by the shared query of the curator. The answer for the bank
@@ -169,7 +169,7 @@ Three things that row 6 left open, with the answer of the security approver to e
   shared query of the curator with no new filter: "yes."
 - **The tasks.** The project recall runs only for a task that the gateway itself sent to the
   named profile, with the grant that the gateway minted, and never for a child below a schedule
-  (`project_recall.go:70-91`); a child of the turn of a person gets the records. The memory
+  (`project_recall.go:118-142`); a child of the turn of a person gets the records. The memory
   states of the session route have another rule for the bank `kube-agents-memory`: a scheduled
   run with no person gets "Shared memory only", and "a task delegated to a profile" gets "No
   conversational memory at all" (`a2a/usermemory/scope.go:80-87`; no code calls that package
