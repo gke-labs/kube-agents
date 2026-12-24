@@ -14701,6 +14701,51 @@ class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
                 self._exclusions(directory, [], {"all": True}).check_project("proj-a", self.MANAGEMENT)
 
 
+class A3AUserSchedulesRunNeedsItAcceptedAtItsGeneration(unittest.TestCase):
+    """A user schedule's run goes at its creator's tier, so the gateway takes
+    one only for a schedule the operator accepted for its current spec
+    (#11140): Accepted=True with the object's generation as its
+    observedGeneration, read from the gateway's own watch. The operator
+    writes that generation on every Accepted condition it sets, so a schedule
+    it judged reads as judged, and a spec edit it hasn't judged yet runs
+    nothing.
+    """
+
+    _CHECK = "a2a/gateway/schedule_check.go"
+    _CONTROLLER = "k8s-operator/internal/controller/agentschedule_controller.go"
+    _RC = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn
+
+    def test_A3_the_gateway_takes_a_user_run_only_for_a_schedule_accepted_at_its_generation(self) -> None:
+        source = (h.REPO_ROOT / self._CHECK).read_text(encoding="utf-8")
+        check = self._RC._code(source, "scheduleCheck")
+        user = check[check.index("case lib.TriggerOriginUser:"):check.index("case lib.TriggerOriginMigrated:")]
+        self.assertIn("if !sched.AcceptedAtGeneration {", user, "a user run no longer needs its schedule accepted at its generation")
+        self.assertIn("return lib.TriggerRefusedNotAccepted, detail", user, "a user run of an unaccepted schedule is no longer refused under its own reason")
+        view = self._RC._code(source, "scheduleViewOf")
+        self.assertIn(
+            "v.AcceptedAtGeneration = v.Accepted && c.ObservedGeneration == u.GetGeneration()", view,
+            "the view's accepted-at-generation no longer compares the condition's observedGeneration with the object's generation",
+        )
+
+    def test_A3_every_accepted_condition_the_operator_writes_names_the_schedules_generation(self) -> None:
+        code = self._RC._without_comments((h.REPO_ROOT / self._CONTROLLER).read_text(encoding="utf-8"))
+        starts = [m.start() for m in re.finditer(r"metav1\.Condition\{", code)]
+        accepted = []
+        for start in starts:
+            depth, end = 0, start
+            for i in range(start, len(code)):
+                depth += {"{": 1, "}": -1}.get(code[i], 0)
+                if depth == 0 and code[i] == "}":
+                    end = i + 1
+                    break
+            literal = " ".join(code[start:end].split())
+            if "AgentScheduleConditionAccepted" in literal:
+                accepted.append(literal)
+        self.assertGreaterEqual(len(accepted), 2, "the operator builds fewer Accepted conditions than this row expects to read")
+        for literal in accepted:
+            self.assertIn("ObservedGeneration: sched.Generation", literal, f"an Accepted condition names no generation: {literal}")
+
+
 class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
     """The web console server's bus principal (#9208) asks and nothing else.
 
