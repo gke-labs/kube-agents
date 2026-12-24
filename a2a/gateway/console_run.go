@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -29,6 +30,16 @@ import (
 // publishing, as it scrubbed the report text; this is a second pass the report
 // path doesn't take, on purpose: the steps carry the model's prose and its
 // commands, more than the report does.
+//
+// A run TASKS no longer holds is read from the record the gateway kept of it
+// at its end (run_steps.go, #10231), under the report's key, in the run steps
+// bucket of the report's channel. The record's steps are scrubbed again on
+// the way out as TASKS' are, its cursors index its kept steps, which don't
+// change, and its result comes on the first page. A record that isn't there
+// (a run from before the release, a write that failed, a bucket an older
+// operator never made), that can't be read, or that isn't a valid record for
+// the asked task answers expired as before: the record never fails the op.
+// The report's visibility rule is applied first, the same for every answer.
 
 // consoleRunSource is what the run op reads a run's events through, so a test
 // can stand in for TASKS.
@@ -48,27 +59,35 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 	// One answer for a run that isn't there and one the asker may not read,
 	// so the op tells no one which runs exist.
 	notFound := lib.ConsoleReadAnswer{Code: lib.ConsoleReadNotFound, Message: "no such run you may read"}
-	var bucket string
+	var bucket, kept string
 	var visible func(*ScheduledReport, TaskRequester, string) bool
 	switch ask.Channel {
+	// kept is the bucket runStepsBucket writes the channel's runs to:
+	// #scheduled lists only a schedule's own runs (scheduledReportVisible),
+	// whose conversation is a schedule's, and #alerts lists EVENT_REPORTS,
+	// written only for an event trigger's conversation (recordsEventRun,
+	// alertChatRun). A channel never reads the other's bucket.
 	case lib.ConsoleReadScheduled:
 		bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible
+		kept = lib.ScheduledRunStepsBucket
 	case lib.ConsoleReadAlerts:
 		bucket, visible = lib.EventReportsBucket, eventReportVisible
+		kept = lib.EventRunStepsBucket
 	default:
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "the ask names no report channel"}
 	}
 	if !consoleKeyToken(ask.JobKey) || !consoleKeyToken(ask.TaskID) {
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "the ask names no run"}
 	}
-	start, ok := parseConsoleRunCursor(ask.Before)
+	start, keptCursor, ok := parseConsoleRunCursor(ask.Before)
 	if !ok {
 		// A cursor the gateway didn't write is refused, never read as the
 		// first page: the console would show the run's start again as if it
 		// were the rest.
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: "the ask's page cursor is not one this gateway wrote"}
 	}
-	rec, err := src.Report(ctx, bucket, scheduledReportKey(ask.JobKey, ask.TaskID))
+	key := scheduledReportKey(ask.JobKey, ask.TaskID)
+	rec, err := src.Report(ctx, bucket, key)
 	if err != nil {
 		return unavailable
 	}
@@ -76,18 +95,61 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 		return notFound
 	}
 	run := &lib.ConsoleRun{TaskID: rec.TaskID, State: string(rec.State)}
-	if rec.Profile == "" {
-		// A record that names no addressee can't be read back from TASKS.
+	// fromKept answers from the run's kept record, when there is a valid
+	// one.
+	fromKept := func() (lib.ConsoleReadAnswer, bool) {
+		stored, ok := keptRunRecord(ctx, src, kept, key, rec.TaskID)
+		if !ok {
+			return lib.ConsoleReadAnswer{}, false
+		}
+		// A TASKS cursor (the run was let go between two pages) counts
+		// other steps: the kept run starts over, from its first page, so
+		// its result and its gap are sent.
+		from := start
+		if !keptCursor && ask.Before != "" {
+			from = 0
+			// The console appends pages: it must redraw this run from here.
+			run.Restarted = true
+		}
+		return keptRunAnswer(run, stored, from, from == 0), true
+	}
+	// gone answers a run TASKS has nothing for: from its kept record, else
+	// expired.
+	gone := func() lib.ConsoleReadAnswer {
+		if ans, ok := fromKept(); ok {
+			return ans
+		}
 		run.Expired = true
 		return lib.ConsoleReadAnswer{Run: run}
+	}
+	if rec.Profile == "" {
+		// A record that names no addressee can't be read back from TASKS.
+		return gone()
 	}
 	task, events, err := runs.RunEvents(ctx, rec.Profile, rec.TaskID)
 	if isTaskNotFound(err) {
-		run.Expired = true
-		return lib.ConsoleReadAnswer{Run: run}
+		return gone()
 	}
 	if err != nil {
 		return unavailable
+	}
+	if task != nil && task.SubmittedMissing {
+		// TASKS has lost the run's first events (its per-subject limit
+		// drops the oldest): the kept record, whose cut says where steps
+		// are missing, is the better answer when there is one. With none
+		// (the run still going, or its write failed) TASKS' partial run
+		// is the answer, as before, with no gap marked.
+		if ans, ok := fromKept(); ok {
+			return ans
+		}
+	}
+	if keptCursor {
+		// A kept run's cursor counts its kept steps, not TASKS' (a record
+		// written, and TASKS still holding the run on another replica's
+		// read, say): the run starts over from its first page, and the
+		// console, which appends pages, is told to redraw it.
+		start = 0
+		run.Restarted = true
 	}
 	if task != nil && consoleRunState(task.State) {
 		// Only a state the protocol names: the fold copies an executor's
@@ -108,6 +170,102 @@ func consoleRun(ctx context.Context, src consoleReportSource, runs consoleRunSou
 		ans.More, ans.Next = true, consoleRunCursor(next)
 	}
 	return ans
+}
+
+// keptRunRecord is the run's kept record from bucket, when there is one and
+// it is valid for taskID; ok is false for every other case, a failed read
+// included (the source logs it), so the caller answers expired.
+func keptRunRecord(ctx context.Context, src consoleReportSource, bucket, key, taskID string) (lib.ConsoleRunRecord, bool) {
+	stored, err := src.RunSteps(ctx, bucket, key)
+	if err != nil || stored == nil || !validRunRecord(stored, taskID) {
+		return lib.ConsoleRunRecord{}, false
+	}
+	return *stored, true
+}
+
+// validRunRecord reports whether r is a record this build reads, of taskID:
+// its version, its task, a result no longer than the writer keeps, steps of
+// the kinds the run op sends, and a gap inside the kept steps. Cut > 0 is
+// what says there is a gap; CutAt is 0 when omitted, and is not read
+// without Cut.
+func validRunRecord(r *lib.ConsoleRunRecord, taskID string) bool {
+	if r.V != lib.ConsoleRunRecordVersion || r.TaskID != taskID || len(r.Result) > runStepsResultMax {
+		return false
+	}
+	if r.Cut < 0 || r.CutAt < 0 || r.CutAt > len(r.Steps) {
+		return false
+	}
+	for _, s := range r.Steps {
+		if s.Kind != lib.ConsoleStepProgress && s.Kind != lib.ConsoleStepTool {
+			return false
+		}
+	}
+	return true
+}
+
+// keptRunAnswer is the page from start of a run read from its kept record r.
+// Each step is scrubbed again, as consoleStepOf scrubs one from TASKS, and
+// the result too. The first page carries the result and leaves its bytes
+// out of the page's bound, so it still fits one bus message; NotKept rides
+// on the one page that covers the gap (keptRunGapOn).
+func keptRunAnswer(run *lib.ConsoleRun, r lib.ConsoleRunRecord, start int, first bool) lib.ConsoleReadAnswer {
+	if consoleRunState(lib.TaskState(r.State)) {
+		run.State = r.State
+	}
+	steps := make([]lib.ConsoleStep, len(r.Steps))
+	for i, s := range r.Steps {
+		step := lib.ConsoleStep{Kind: s.Kind, At: s.At}
+		step.Tool, _ = consoleStepText(s.Tool)
+		step.Text, step.Truncated = consoleStepText(s.Text)
+		step.Truncated = step.Truncated || s.Truncated
+		steps[i] = step
+	}
+	budget := lib.ConsoleReadRunPageBytes
+	if first && r.Result != "" {
+		run.Result = keptRunResult(scrubRunResult(r.Result).text)
+		budget -= len(run.Result)
+	}
+	// The kept steps don't change, so a cursor past their end is one this
+	// gateway didn't write for this run; it reads as the end, as for TASKS.
+	start = min(start, len(steps))
+	page, next := consoleRunPageWithin(steps, start, budget)
+	run.Steps = page
+	if r.Cut > 0 && keptRunGapOn(r.CutAt, start, len(page), len(steps)) {
+		run.NotKept = &lib.ConsoleRunGap{At: r.CutAt, Count: r.Cut}
+	}
+	ans := lib.ConsoleReadAnswer{Run: run}
+	if next > 0 {
+		ans.More, ans.Next = true, keptRunCursor(next)
+	}
+	return ans
+}
+
+// keptRunCutNote matches the note cutRunResult ends a cut result with.
+var keptRunCutNote = regexp.MustCompile(`\n\n\[result cut: \d+ bytes not kept\]$`)
+
+// keptRunResult is a kept result as scrubbed again, at most
+// runStepsResultMax: a scrub that grew it past the bound cuts it there with
+// no second note, keeping the writer's note when the stored result has one.
+func keptRunResult(result string) string {
+	if len(result) <= runStepsResultMax {
+		return result
+	}
+	note := keptRunCutNote.FindString(result)
+	body := result[:len(result)-len(note)]
+	return body[:runeStart(body, runStepsResultMax-len(note))] + note
+}
+
+// keptRunGapOn reports whether the page of n steps from start, of a run
+// with total kept steps, is the one the gap at at belongs to: half-open, so
+// a gap on a page boundary belongs to the page starting there, and a gap
+// after the last kept step to the last page (the only one when there are
+// no kept steps). An empty page past the first, a cursor past the end, is
+// none's: the gap was sent on the last page that had steps.
+func keptRunGapOn(at, start, n, total int) bool {
+	if at == total {
+		return start+n == total && (n > 0 || start == 0)
+	}
+	return start <= at && at < start+n
 }
 
 // consoleRunSteps is a run's steps in the order its executor published them,
@@ -143,10 +301,17 @@ func consoleRunSteps(events []*lib.Envelope) []lib.ConsoleStep {
 // consoleRunPage is the steps from start that fit one page, and the index of
 // the first step left out (0 when none is).
 func consoleRunPage(steps []lib.ConsoleStep, start int) ([]lib.ConsoleStep, int) {
+	return consoleRunPageWithin(steps, start, lib.ConsoleReadRunPageBytes)
+}
+
+// consoleRunPageWithin is consoleRunPage with budget bytes of step text in
+// place of the page's whole bound, for a page that carries other text. A
+// page always holds its first step.
+func consoleRunPageWithin(steps []lib.ConsoleStep, start, budget int) ([]lib.ConsoleStep, int) {
 	bytes := 0
 	for i := start; i < len(steps); i++ {
 		size := len(steps[i].Text) + len(steps[i].Tool)
-		if i-start == lib.ConsoleReadRunStepMax || (i > start && bytes+size > lib.ConsoleReadRunPageBytes) {
+		if i-start == lib.ConsoleReadRunStepMax || (i > start && bytes+size > budget) {
 			return steps[start:i], i
 		}
 		bytes += size
@@ -164,27 +329,35 @@ func consoleRunState(s lib.TaskState) bool {
 	return false
 }
 
-// consoleRunCursor is the page cursor for step index n.
+// consoleRunCursor is the page cursor for step index n of a run read from
+// TASKS, and keptRunCursor of one read from its kept record.
 func consoleRunCursor(n int) string { return lib.ConsoleRunCursorPrefix + strconv.Itoa(n) }
+func keptRunCursor(n int) string    { return lib.ConsoleRunKeptCursorPrefix + strconv.Itoa(n) }
 
-// parseConsoleRunCursor reads a cursor consoleRunCursor wrote; "" is the
-// first page. A leading zero, a sign, zero, or anything that isn't a
-// decimal index is not one it wrote.
-func parseConsoleRunCursor(before string) (int, bool) {
+// parseConsoleRunCursor reads a cursor consoleRunCursor or keptRunCursor
+// wrote, and says which (kept); "" is the first page. A leading zero, a
+// sign, zero, or anything that isn't a decimal index is not one it wrote.
+func parseConsoleRunCursor(before string) (n int, kept bool, ok bool) {
 	if before == "" {
-		return 0, true
+		return 0, false, true
 	}
 	digits, ok := strings.CutPrefix(before, lib.ConsoleRunCursorPrefix)
-	if !ok || digits == "" || digits[0] == '0' || len(digits) > 9 {
-		return 0, false
+	if !ok {
+		if digits, ok = strings.CutPrefix(before, lib.ConsoleRunKeptCursorPrefix); !ok {
+			return 0, false, false
+		}
+		kept = true
+	}
+	if digits == "" || digits[0] == '0' || len(digits) > 9 {
+		return 0, false, false
 	}
 	for _, c := range digits {
 		if c < '0' || c > '9' {
-			return 0, false
+			return 0, false, false
 		}
 	}
 	n, err := strconv.Atoi(digits)
-	return n, err == nil && n > 0
+	return n, kept, err == nil && n > 0
 }
 
 // consoleKeyToken reports whether s can be one token of a report record's

@@ -215,9 +215,12 @@ Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream diges
 carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
-therefore wins, except `KUBE_AGENTS_PROFILE_PINS` and the
-`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced: an entry of either name fails
-the render.
+therefore wins, except `KUBE_AGENTS_PROFILE_PINS`, the
+`HELPERS_PROFILE_IMAGE_REPOSITORIES` it replaced, and
+`CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`: an entry of any of these names fails
+the render. The last is the credential broker's table of streams for findings
+writes, which the operator renders on the broker from its built-in schedules;
+an entry of that name in `platformAgent.deployment.env` fails the render too.
 
 `global.imagePullSecrets` is the pull identity for a mirror the nodes' own
 credentials cannot read — Harbor or Artifactory with token auth, rather than an
@@ -1119,7 +1122,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. One the Hermes cron import made fires once admitted and its job yields from Hermes cron (nothing runs the import yet). Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
@@ -2152,7 +2155,8 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`compliance-audit-canary`, `obtainability-audit-canary`, `ai-security-audit-canary` and
+`stockout-prevention-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary`, `upgrade-retrospective-canary` and
 `security-patch-orchestrator-canary` built-ins weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,

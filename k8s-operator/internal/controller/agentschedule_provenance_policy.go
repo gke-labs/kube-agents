@@ -55,6 +55,15 @@ const MigratedNonUTCReason = "its Hermes time zone isn't UTC; adopt it to run it
 // migratedPausedReason is the same for a job paused in Hermes.
 const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
 
+// scheduleTriggerOriginMigrated is the trigger origin an admitted migrated
+// schedule is submitted under: a2a/lib.TriggerOriginMigrated, added by the
+// gateway's half of #9880 (a separate change), which mints it as a trigger at
+// the profile's unattended tier with no run claims, report stream or script,
+// and admits it only for a schedule that carries both marks, names no
+// creator, reads Accepted=True, and whose PlatformAgent reads
+// ProvenancePolicy=True. A gateway without that origin refuses each run.
+const scheduleTriggerOriginMigrated = "migrated"
+
 // MigratedStoreOnlyUncarriedDelivery is the store-only code of a job whose
 // delivery target a schedule can't post to yet (#10780): it runs, keeping
 // each run's report, and a later release carries the target over.
@@ -213,6 +222,13 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 	return !hasUserScheduleCreator(sched) &&
 		sched.Labels[MigratedFromLabel] == MigratedFromHermesCron &&
 		sched.Annotations[MigratedJobIDAnnotation] != ""
+}
+
+// MigratedWaitsForAdoption is migratedWaitsForAdoption, for the import to
+// check a record it means never to run against the reconciler it ships with
+// (cronmigrate's apply guard, #9880 PR 2).
+func MigratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
+	return migratedWaitsForAdoption(sched)
 }
 
 // migratedWaitsForAdoption is why migrated schedule sched runs only once a
