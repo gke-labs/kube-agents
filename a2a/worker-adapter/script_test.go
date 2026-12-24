@@ -1050,13 +1050,15 @@ func TestAScriptIsToldTheDeadlineItsBoundSets(t *testing.T) {
 		"the script's timeout, inside the task's deadline": {120, time.Hour, 120 * time.Second},
 		"the task's deadline, inside the script's timeout": {3600, 300 * time.Second, 300 * time.Second},
 	} {
+		// Taken before prepareScript: where the task's deadline is the tighter
+		// limit, the stamped deadline is prepareScript's time plus it.
+		before := time.Now()
 		sr, why := w.prepareScript(heldFor(tc.timeoutSeconds), tc.taskDeadline)
 		if why != "" || sr == nil {
 			t.Fatalf("%s: refused: %q", name, why)
 		}
 		// env itself prints what the script was given.
 		sr.path = "/usr/bin/env"
-		before := time.Now()
 		res := execScript(context.Background(), sr, scriptSignals{})
 		after := time.Now()
 		if res.exitCode != 0 || res.startErr != nil {
