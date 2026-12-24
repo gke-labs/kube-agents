@@ -230,7 +230,7 @@ func keptRunAnswer(run *lib.ConsoleRun, r lib.ConsoleRunRecord, start int, first
 	start = min(start, len(steps))
 	page, next := consoleRunPageWithin(steps, start, budget)
 	run.Steps = page
-	if r.Cut > 0 && keptRunGapOn(r.CutAt, start, len(page), len(steps)) {
+	if r.Cut > 0 && keptRunGapOn(r.CutAt, start, len(page), len(steps), first) {
 		run.NotKept = &lib.ConsoleRunGap{At: r.CutAt, Count: r.Cut}
 	}
 	ans := lib.ConsoleReadAnswer{Run: run}
@@ -259,11 +259,14 @@ func keptRunResult(result string) string {
 // with total kept steps, is the one the gap at at belongs to: half-open, so
 // a gap on a page boundary belongs to the page starting there, and a gap
 // after the last kept step to the last page (the only one when there are
-// no kept steps). An empty page past the first, a cursor past the end, is
-// none's: the gap was sent on the last page that had steps.
-func keptRunGapOn(at, start, n, total int) bool {
+// no kept steps). first says the page was asked for as the first, not
+// reached by a cursor: an empty page reached by a cursor past the end is
+// none's, even when start was clamped to 0 because there are no kept steps,
+// since the gap was sent on the first page or the last one that had steps
+// (#11189).
+func keptRunGapOn(at, start, n, total int, first bool) bool {
 	if at == total {
-		return start+n == total && (n > 0 || start == 0)
+		return start+n == total && (n > 0 || first)
 	}
 	return start <= at && at < start+n
 }
