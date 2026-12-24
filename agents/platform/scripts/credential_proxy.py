@@ -2089,9 +2089,9 @@ AUDIT_STATUS_BUSY = "busy"
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
 # audit-report store, the schedule tool's route, the findings read routes, the
-# sa-role-watch reads, the upgrade-readiness watch's reads and the listing-none
-# watch's read write them, and so does the refusal line of a task credential's
-# route list.
+# sa-role-watch reads, the upgrade-readiness watch's reads, the listing-none
+# watch's read and the weekday recap helper's events read write them, and so
+# does the refusal line of a task credential's route list.
 # A caller with no task gets none: one with no credential, and one whose
 # credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
