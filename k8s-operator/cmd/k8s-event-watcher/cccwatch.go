@@ -354,14 +354,18 @@ func (w *cccWatcher) isDryRunEpisodeCounted(key cccEpisodeKey, _ time.Time) bool
 }
 
 // deferCountedClears moves any cleared key that was counted as detected_dry_run
-// in this watcher process out of dryRunCounted into dryRunPendingClears. Calling
-// this before returning on a Persist() error ensures the failed poll emits zero
-// alert metrics while preserving the pending cleared_dry_run count so
-// pruneDryRunCounted cannot drop it as stale and a new episode on the same key
-// is not confused with the old FirstUnhealthyAt. Bounded naturally by
-// maxCCCEpisodes because only keys already in dryRunCounted can enter and no
-// new detected_dry_run entries are recorded while Persist() fails.
-func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey) {
+// in this watcher process out of dryRunCounted into dryRunPendingClears, unless
+// the key matches an active alert-exclude rule on this poll (hot-reloading an
+// exclude rule mid-stockout strips the class's points before Evaluate, which
+// must drop the open episode without synthesizing a false cleared_dry_run).
+// Calling this before returning on a Persist() error ensures the failed poll
+// emits zero alert metrics while preserving pending cleared_dry_run counts for
+// non-excluded clears so pruneDryRunCounted cannot drop them as stale and a new
+// episode on the same key is not confused with the old FirstUnhealthyAt.
+// Bounded naturally by maxCCCEpisodes because only keys already in
+// dryRunCounted can enter and no new detected_dry_run entries are recorded
+// while Persist() fails.
+func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey, excludeRules []alertExcludeRule) {
 	if len(cleared) == 0 {
 		return
 	}
@@ -369,7 +373,9 @@ func (w *cccWatcher) deferCountedClears(cleared []cccEpisodeKey) {
 	for _, key := range cleared {
 		if _, wasCounted := w.dryRunCounted[key]; wasCounted {
 			delete(w.dryRunCounted, key)
-			w.dryRunPendingClears[key]++
+			if !isCCCExcluded(excludeRules, key) {
+				w.dryRunPendingClears[key]++
+			}
 		}
 	}
 	w.dryRunMu.Unlock()
@@ -669,7 +675,7 @@ func (w *cccWatcher) poll(ctx context.Context) {
 
 	detector := w.ensureDetector()
 	decision, err := detector.Evaluate(evalBatches)
-	w.deferCountedClears(decision.Cleared)
+	w.deferCountedClears(decision.Cleared, excludeRules)
 	w.pruneDryRunCounted(detector)
 	if err != nil {
 		w.m.cccPolls.WithLabelValues("", cccPollOutcomeError).Inc()

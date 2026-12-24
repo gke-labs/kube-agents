@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2990,14 +2991,19 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 		}
 
 		// All clusters disappear from watch set while persist STILL fails ->
-		// must NOT flush cleared_dry_run yet (both normal empty-clusters and hold.All empty-clusters).
+		// must NOT flush cleared_dry_run yet (both normal empty-clusters and hold.All empty-clusters)
+		// and MUST record the empty-cluster persist failure in cccPolls error counter.
 		clustersMu.Lock()
 		clusters = nil
 		clustersMu.Unlock()
+		errBeforeEmpty := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError))
 		cur = cur.Add(5 * time.Minute)
 		w.poll(context.Background())
 		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
 			t.Fatalf("empty clusters while persist broken flushed cleared_dry_run = %v, want 0", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError)); got != errBeforeEmpty+1 {
+			t.Fatalf("empty clusters while persist broken cccPolls error = %v, want %v", got, errBeforeEmpty+1)
 		}
 		savedHold := w.holdFile
 		w.holdFile = writeTempJSON(t, dir, "hold-all-empty.json", `{"all":true}`+"\n")
@@ -3268,4 +3274,591 @@ func TestCCCWatchClearedDryRunAndPerPollSuppressed(t *testing.T) {
 			t.Fatalf("poll 5 cleared_dry_run = %v, want unchanged 1", got)
 		}
 	})
+
+	// 13. Hot-reloading alert-exclude mid-stockout strips the excluded class's
+	// points before Evaluate: subsequent excluded polls MUST emit
+	// suppressed_excluded with ZERO cleared_dry_run, stay silent while still
+	// excluded, and re-detect cleanly once the exclude rule is removed while
+	// still stuck.
+	t.Run("hot-reload-alert-exclude-mid-stockout-suppresses-false-clear", func(t *testing.T) {
+		captureLog(t)
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+
+		var seriesMu sync.Mutex
+		var currentSeries []monitoringTimeSeries
+		setSeries := func(s []monitoringTimeSeries) {
+			seriesMu.Lock()
+			currentSeries = s
+			seriesMu.Unlock()
+		}
+
+		var rulesMu sync.Mutex
+		var rules []alertExcludeRule
+		setRules := func(r []alertExcludeRule) {
+			rulesMu.Lock()
+			rules = r
+			rulesMu.Unlock()
+		}
+
+		w, _, _ := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			seriesMu.Lock()
+			s := append([]monitoringTimeSeries(nil), currentSeries...)
+			seriesMu.Unlock()
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: s})
+		}), clusters, "")
+		w.now = func() time.Time { return cur }
+		w.alertExclude = func() []alertExcludeRule {
+			rulesMu.Lock()
+			defer rulesMu.Unlock()
+			return append([]alertExcludeRule(nil), rules...)
+		}
+
+		// Poll 1: cls-a is sustained and un-excluded -> detected_dry_run = 1.
+		setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 3)})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 1", got)
+		}
+
+		// (i) Hot-reload alert-exclude mid-stockout: Polls 2 & 3 keep cls-a
+		// sustained; Evaluate sees cls-a absent for 2 ticks and closes the
+		// episode, but MUST emit suppressed_excluded (2) and ZERO cleared_dry_run.
+		setRules([]alertExcludeRule{{Kind: "ComputeClass", Name: "cls-a", Reason: "ComputeClassStockout"}})
+		for i := 1; i <= 2; i++ {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 3)})
+			w.poll(context.Background())
+			if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeSuppressedExcluded)); got != float64(i) {
+				t.Fatalf("excluded poll %d suppressed_excluded = %v, want %d", i+1, got, i)
+			}
+			if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+				t.Fatalf("excluded poll %d cleared_dry_run = %v, want 0 (must not synthesize clear on alert-exclude)", i+1, got)
+			}
+		}
+		keyA := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-a"}
+		if _, exists := w.getDetector().Episode(keyA); exists {
+			t.Fatalf("expected cls-a episode to be dropped from detector after 2 excluded polls")
+		}
+		w.dryRunMu.Lock()
+		_, stillCounted := w.dryRunCounted[keyA]
+		pendingLen := len(w.dryRunPendingClears)
+		w.dryRunMu.Unlock()
+		if stillCounted || pendingLen != 0 {
+			t.Fatalf("post-exclude dryRun state: stillCounted=%v pendingLen=%d, want false and 0", stillCounted, pendingLen)
+		}
+
+		// (ii) Subsequent polls while still excluded keep counting
+		// suppressed_excluded with zero cleared_dry_run and zero new detected_dry_run.
+		for i := 3; i <= 4; i++ {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 3)})
+			w.poll(context.Background())
+			if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeSuppressedExcluded)); got != float64(i) {
+				t.Fatalf("continued excluded poll %d suppressed_excluded = %v, want %d", i+1, got, i)
+			}
+			if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+				t.Fatalf("continued excluded poll %d cleared_dry_run = %v, want 0", i+1, got)
+			}
+			if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+				t.Fatalf("continued excluded poll %d detected_dry_run = %v, want 1", i+1, got)
+			}
+		}
+
+		// (iii) Removing the exclude rule while cls-a is still stuck re-detects
+		// cleanly (detected_dry_run -> 2), and genuine recovery afterwards
+		// emits cleared_dry_run -> 1.
+		setRules(nil)
+		cur = cur.Add(5 * time.Minute)
+		setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 3)})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 2 {
+			t.Fatalf("post-unexclude stuck poll detected_dry_run = %v, want 2", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("post-unexclude stuck poll cleared_dry_run = %v, want 0", got)
+		}
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-a", cur)})
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 1 {
+			t.Fatalf("genuine recovery after unexclude cleared_dry_run = %v, want 1", got)
+		}
+	})
+
+	// 14. Removing an alert-exclude rule after the excluded class has recovered
+	// emits neither a spurious cleared_dry_run nor a spurious detected_dry_run.
+	t.Run("remove-alert-exclude-after-recovery-no-spurious-counts", func(t *testing.T) {
+		captureLog(t)
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+
+		var seriesMu sync.Mutex
+		var currentSeries []monitoringTimeSeries
+		setSeries := func(s []monitoringTimeSeries) {
+			seriesMu.Lock()
+			currentSeries = s
+			seriesMu.Unlock()
+		}
+
+		var rulesMu sync.Mutex
+		var rules []alertExcludeRule
+		setRules := func(r []alertExcludeRule) {
+			rulesMu.Lock()
+			rules = r
+			rulesMu.Unlock()
+		}
+
+		w, _, _ := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			seriesMu.Lock()
+			s := append([]monitoringTimeSeries(nil), currentSeries...)
+			seriesMu.Unlock()
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: s})
+		}), clusters, "")
+		w.now = func() time.Time { return cur }
+		w.alertExclude = func() []alertExcludeRule {
+			rulesMu.Lock()
+			defer rulesMu.Unlock()
+			return append([]alertExcludeRule(nil), rules...)
+		}
+
+		// Poll 1: detect cls-a.
+		setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2)})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 1", got)
+		}
+
+		// Exclude cls-a for 2 stuck polls, then let it recover while still excluded.
+		setRules([]alertExcludeRule{{Kind: "ComputeClass", Name: "cls-a"}})
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2)})
+			w.poll(context.Background())
+		}
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-a", cur)})
+			w.poll(context.Background())
+		}
+
+		// Remove exclude rule after recovery: 2 healthy polls emit zero new
+		// cleared_dry_run and zero new detected_dry_run.
+		setRules(nil)
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-a", cur)})
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("after unexclude post-recovery cleared_dry_run = %v, want 0", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 1 {
+			t.Fatalf("after unexclude post-recovery detected_dry_run = %v, want still 1", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeSuppressedExcluded)); got != 2 {
+			t.Fatalf("suppressed_excluded = %v, want 2 (only the 2 stuck excluded polls)", got)
+		}
+	})
+
+	// 15. Persist() failure during mid-stockout alert-exclude suppresses the
+	// excluded class's clear permanently (never queueing into
+	// dryRunPendingClears), while preserving a simultaneous non-excluded
+	// class's deferred clear until Persist() recovers.
+	t.Run("persist-failure-during-mid-stockout-alert-exclude", func(t *testing.T) {
+		captureLog(t)
+		clusters := []targetCluster{{Name: "c1", ProjectID: "p1", Location: "us-central1"}}
+		cur := now
+
+		var seriesMu sync.Mutex
+		var currentSeries []monitoringTimeSeries
+		setSeries := func(s []monitoringTimeSeries) {
+			seriesMu.Lock()
+			currentSeries = s
+			seriesMu.Unlock()
+		}
+
+		var rulesMu sync.Mutex
+		var rules []alertExcludeRule
+		setRules := func(r []alertExcludeRule) {
+			rulesMu.Lock()
+			rules = r
+			rulesMu.Unlock()
+		}
+
+		w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			seriesMu.Lock()
+			s := append([]monitoringTimeSeries(nil), currentSeries...)
+			seriesMu.Unlock()
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: s})
+		}), clusters, "")
+		w.now = func() time.Time { return cur }
+		w.alertExclude = func() []alertExcludeRule {
+			rulesMu.Lock()
+			defer rulesMu.Unlock()
+			return append([]alertExcludeRule(nil), rules...)
+		}
+
+		stateDir := filepath.Join(dir, "state-excl-persist")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		w.persistPath = filepath.Join(stateDir, cccEpisodesFilename)
+
+		// Poll 1 (persist OK): cls-a and cls-b both detected (detected_dry_run = 2).
+		setSeries([]monitoringTimeSeries{
+			sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2),
+			sustainedSeries("p1", "us-central1", "c1", "cls-b", cur, 2),
+		})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 2 {
+			t.Fatalf("poll 1 detected_dry_run = %v, want 2", got)
+		}
+
+		// Break persistence and hot-reload alert-exclude for cls-a only.
+		if err := os.RemoveAll(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setRules([]alertExcludeRule{{Kind: "ComputeClass", Name: "cls-a"}})
+
+		// Polls 2 & 3 (persist FAIL): cls-a stays stuck (excluded) and cls-b
+		// genuinely recovers (un-excluded). Both clear in detector on Poll 3,
+		// emitting 0 alert outcomes on failing polls, queueing ONLY cls-b in
+		// dryRunPendingClears, and dropping both from dryRunCounted.
+		for range 2 {
+			cur = cur.Add(5 * time.Minute)
+			setSeries([]monitoringTimeSeries{
+				sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2),
+				healthySeries("p1", "us-central1", "c1", "cls-b", cur),
+			})
+			w.poll(context.Background())
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 0 {
+			t.Fatalf("failed-persist polls cleared_dry_run = %v, want 0", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeSuppressedExcluded)); got != 0 {
+			t.Fatalf("failed-persist polls suppressed_excluded = %v, want 0", got)
+		}
+		keyA := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-a"}
+		keyB := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: "c1", EntityName: "cls-b"}
+		w.dryRunMu.Lock()
+		countedLen := len(w.dryRunCounted)
+		pendingA := w.dryRunPendingClears[keyA]
+		pendingB := w.dryRunPendingClears[keyB]
+		w.dryRunMu.Unlock()
+		if countedLen != 0 || pendingA != 0 || pendingB != 1 {
+			t.Fatalf("post-failed-persist dryRun state: countedLen=%d pendingA=%d pendingB=%d, want 0, 0, 1",
+				countedLen, pendingA, pendingB)
+		}
+
+		// Restore persistence; Poll 4 (cls-a still excluded & stuck, cls-b
+		// healthy) flushes ONLY cls-b's clear (cleared_dry_run == 1) and counts
+		// cls-a's suppressed_excluded == 1.
+		if err := os.Remove(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cur = cur.Add(5 * time.Minute)
+		setSeries([]monitoringTimeSeries{
+			sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2),
+			healthySeries("p1", "us-central1", "c1", "cls-b", cur),
+		})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 1 {
+			t.Fatalf("recovery poll cleared_dry_run = %v, want 1 (cls-b only, cls-a excluded)", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeSuppressedExcluded)); got != 1 {
+			t.Fatalf("recovery poll suppressed_excluded = %v, want 1", got)
+		}
+
+		// Remove exclude rule while cls-a is healthy -> no spurious clear or detect.
+		setRules(nil)
+		cur = cur.Add(5 * time.Minute)
+		setSeries([]monitoringTimeSeries{healthySeries("p1", "us-central1", "c1", "cls-a", cur)})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeClearedDryRun)); got != 1 {
+			t.Fatalf("unexclude healthy poll cleared_dry_run = %v, want unchanged 1", got)
+		}
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 2 {
+			t.Fatalf("unexclude healthy poll detected_dry_run = %v, want unchanged 2", got)
+		}
+
+		// cls-a becomes stuck again un-excluded -> cleanly re-detects (detected_dry_run == 3).
+		cur = cur.Add(5 * time.Minute)
+		setSeries([]monitoringTimeSeries{sustainedSeries("p1", "us-central1", "c1", "cls-a", cur, 2)})
+		w.poll(context.Background())
+		if got := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues("c1", "p1", "us-central1", cccAlertOutcomeDetectedDryRun)); got != 3 {
+			t.Fatalf("re-stuck poll detected_dry_run = %v, want 3", got)
+		}
+	})
+}
+
+// TestCCCWatchDryRunStateMachineInvariants runs deterministic randomized poll
+// sequences mixing sustained/healthy/absent series, hot-reloaded alert-exclude
+// rules mid-stockout, Persist() failures, episode-cap evictions, hold.All,
+// malformed hold.json, capacityMetricsEnabled toggles, and empty cluster sets,
+// verifying every dry-run accounting and exclusion invariant after every poll.
+func TestCCCWatchDryRunStateMachineInvariants(t *testing.T) {
+	captureLog(t)
+	const (
+		numSeeds    = 60
+		pollsPerRun = 60
+		maxEpisodes = 2
+	)
+	type clusterClass struct {
+		cluster string
+		class   string
+	}
+	// Three clusters in one project keep each poll to a single HTTP batch while
+	// giving each class its own Prometheus cluster label so per-key
+	// cleared<=detected and excluded-clear invariants are checked individually.
+	targets := []clusterClass{
+		{cluster: "c1", class: "cls-a"},
+		{cluster: "c2", class: "cls-b"},
+		{cluster: "c3", class: "cls-c"},
+	}
+	allClusters := []targetCluster{
+		{Name: "c1", ProjectID: "p1", Location: "us-central1"},
+		{Name: "c2", ProjectID: "p1", Location: "us-central1"},
+		{Name: "c3", ProjectID: "p1", Location: "us-central1"},
+	}
+
+	for seed := uint64(1); seed <= numSeeds; seed++ {
+		rng := rand.New(rand.NewPCG(seed, seed*31+7))
+		cur := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+		var stateMu sync.Mutex
+		var currentSeries []monitoringTimeSeries
+		currentClusters := append([]targetCluster(nil), allClusters...)
+		var currentRules []alertExcludeRule
+
+		w, _, dir := newTestCCCWatcherWithBroker(t, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			stateMu.Lock()
+			s := append([]monitoringTimeSeries(nil), currentSeries...)
+			stateMu.Unlock()
+			_ = json.NewEncoder(rw).Encode(monitoringTimeSeriesResponse{TimeSeries: s})
+		}), nil, "")
+		w.now = func() time.Time { return cur }
+		w.clusters = func() []targetCluster {
+			stateMu.Lock()
+			defer stateMu.Unlock()
+			return append([]targetCluster(nil), currentClusters...)
+		}
+		w.alertExclude = func() []alertExcludeRule {
+			stateMu.Lock()
+			defer stateMu.Unlock()
+			return append([]alertExcludeRule(nil), currentRules...)
+		}
+
+		cfgOn := w.configFile
+		cfgOff := writeTempJSON(t, dir, "ccc-off.json", `{"capacityMetricsEnabled":false}`+"\n")
+		holdNone := w.holdFile
+		holdAll := writeTempJSON(t, dir, "hold-all.json", `{"all":true}`+"\n")
+		holdBad := writeTempJSON(t, dir, "hold-bad.json", "{malformed\n")
+
+		stateDir := filepath.Join(dir, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("seed %d mkdir: %v", seed, err)
+		}
+		persistPath := filepath.Join(stateDir, cccEpisodesFilename)
+		w.persistPath = persistPath
+		w.detectorMu.Lock()
+		w.detector = newCCCDetector(cccDetectorConfig{
+			MaxEpisodes: maxEpisodes,
+			PersistPath: persistPath,
+			Now:         w.clock,
+			IsBackedOff: w.isDryRunEpisodeCounted,
+		})
+		w.detectorMu.Unlock()
+
+		persistBroken := false
+		setPersistBroken := func(broken bool) {
+			if broken == persistBroken {
+				return
+			}
+			if broken {
+				if err := os.RemoveAll(stateDir); err != nil {
+					t.Fatalf("seed %d remove stateDir: %v", seed, err)
+				}
+				if err := os.WriteFile(stateDir, []byte("not-a-dir"), 0o600); err != nil {
+					t.Fatalf("seed %d write blocker: %v", seed, err)
+				}
+			} else {
+				if err := os.Remove(stateDir); err != nil {
+					t.Fatalf("seed %d remove blocker: %v", seed, err)
+				}
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatalf("seed %d recreate stateDir: %v", seed, err)
+				}
+			}
+			persistBroken = broken
+		}
+
+		prevDetected := make([]float64, len(targets))
+		prevCleared := make([]float64, len(targets))
+		prevExcl := make([]float64, len(targets))
+		var prevPollErr float64
+		for step := range pollsPerRun {
+			cur = cur.Add(5 * time.Minute)
+
+			// Randomly toggle persist failure, feature switch, hold mode,
+			// empty clusters, and per-class alert-exclude rules.
+			wantBroken := rng.IntN(4) == 0
+			setPersistBroken(wantBroken)
+
+			featureOn := rng.IntN(10) != 0
+			if featureOn {
+				w.configFile = cfgOn
+			} else {
+				w.configFile = cfgOff
+			}
+
+			holdMode := rng.IntN(10)
+			switch holdMode {
+			case 0:
+				w.holdFile = holdAll
+			case 1:
+				w.holdFile = holdBad
+			default:
+				w.holdFile = holdNone
+			}
+
+			emptyClusters := rng.IntN(12) == 0
+			var rules []alertExcludeRule
+			excludedSet := make(map[string]bool)
+			for _, tgt := range targets {
+				if rng.IntN(4) == 0 {
+					excludedSet[tgt.class] = true
+					rules = append(rules, alertExcludeRule{Kind: "ComputeClass", Name: tgt.class})
+				}
+			}
+
+			var series []monitoringTimeSeries
+			for _, tgt := range targets {
+				switch rng.IntN(3) {
+				case 0:
+					series = append(series, sustainedSeries("p1", "us-central1", tgt.cluster, tgt.class, cur, 2))
+				case 1:
+					series = append(series, healthySeries("p1", "us-central1", tgt.cluster, tgt.class, cur))
+				}
+			}
+
+			stateMu.Lock()
+			if emptyClusters {
+				currentClusters = nil
+			} else {
+				currentClusters = append([]targetCluster(nil), allClusters...)
+			}
+			currentRules = rules
+			currentSeries = series
+			stateMu.Unlock()
+
+			// Snapshot pre-poll pending clears per key to detect any illegal
+			// excluded-key clear addition or emission during this poll.
+			w.dryRunMu.Lock()
+			prePending := make(map[cccEpisodeKey]int, len(w.dryRunPendingClears))
+			for k, v := range w.dryRunPendingClears {
+				prePending[k] = v
+			}
+			w.dryRunMu.Unlock()
+
+			w.poll(context.Background())
+
+			pollErr := testutil.ToFloat64(w.m.cccPolls.WithLabelValues("", cccPollOutcomeError))
+			dPollErr := pollErr - prevPollErr
+			prevPollErr = pollErr
+
+			for i, tgt := range targets {
+				detected := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues(tgt.cluster, "p1", "us-central1", cccAlertOutcomeDetectedDryRun))
+				cleared := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues(tgt.cluster, "p1", "us-central1", cccAlertOutcomeClearedDryRun))
+				excl := testutil.ToFloat64(w.m.cccAlerts.WithLabelValues(tgt.cluster, "p1", "us-central1", cccAlertOutcomeSuppressedExcluded))
+
+				dDetected := detected - prevDetected[i]
+				dCleared := cleared - prevCleared[i]
+				dExcl := excl - prevExcl[i]
+
+				// Invariant 1: monotonic non-decreasing and cleared <= detected per key.
+				if dDetected < 0 || dCleared < 0 || dExcl < 0 {
+					t.Fatalf("seed=%d step=%d %s negative counter delta: det=%v clr=%v excl=%v",
+						seed, step, tgt.class, dDetected, dCleared, dExcl)
+				}
+				if cleared > detected {
+					t.Fatalf("seed=%d step=%d %s cleared_dry_run (%v) > detected_dry_run (%v)",
+						seed, step, tgt.class, cleared, detected)
+				}
+
+				// Invariant 2: feature-off emits zero alert outcomes; when persist
+				// is broken, detected and cleared never increment, and whenever
+				// Persist() actually fails (dPollErr > 0), suppressed_excluded also
+				// stays 0.
+				if !featureOn && (dDetected != 0 || dCleared != 0 || dExcl != 0) {
+					t.Fatalf("seed=%d step=%d %s featureOn=false emitted alert deltas det=%v clr=%v excl=%v",
+						seed, step, tgt.class, dDetected, dCleared, dExcl)
+				}
+				if wantBroken && (dDetected != 0 || dCleared != 0 || (dPollErr > 0 && dExcl != 0)) {
+					t.Fatalf("seed=%d step=%d %s persistBroken=true dPollErr=%v emitted alert deltas det=%v clr=%v excl=%v",
+						seed, step, tgt.class, dPollErr, dDetected, dCleared, dExcl)
+				}
+
+				// Invariant 3: an excluded class never synthesizes cleared_dry_run
+				// on this poll (any cleared delta must come strictly from a
+				// pre-existing non-excluded pending clear queued on an earlier poll).
+				key := cccEpisodeKey{Project: "p1", Location: "us-central1", Cluster: tgt.cluster, EntityName: tgt.class}
+				if excludedSet[tgt.class] && int(dCleared) > prePending[key] {
+					t.Fatalf("seed=%d step=%d excluded %s emitted dCleared=%v exceeding prePending=%d (dExcl=%v)",
+						seed, step, tgt.class, dCleared, prePending[key], dExcl)
+				}
+
+				prevDetected[i], prevCleared[i], prevExcl[i] = detected, cleared, excl
+			}
+
+			// Invariant 4: dryRunCounted and dryRunPendingClears stay bounded,
+			// dryRunPendingClears never gains an excluded key on this poll,
+			// dryRunCounted matches active detector episodes, and recovery
+			// flushes dryRunPendingClears to empty.
+			d := w.getDetector()
+			w.dryRunMu.Lock()
+			countedSnap := make(map[cccEpisodeKey]time.Time, len(w.dryRunCounted))
+			for k, v := range w.dryRunCounted {
+				countedSnap[k] = v
+			}
+			pendingSnap := make(map[cccEpisodeKey]int, len(w.dryRunPendingClears))
+			for k, v := range w.dryRunPendingClears {
+				pendingSnap[k] = v
+			}
+			w.dryRunMu.Unlock()
+
+			if len(countedSnap) > maxEpisodes || len(pendingSnap) > maxEpisodes {
+				t.Fatalf("seed=%d step=%d unbounded dryRun maps: counted=%d pending=%d max=%d",
+					seed, step, len(countedSnap), len(pendingSnap), maxEpisodes)
+			}
+			for key, count := range pendingSnap {
+				if count > prePending[key] && excludedSet[key.EntityName] {
+					t.Fatalf("seed=%d step=%d excluded key %q was queued into dryRunPendingClears (%d -> %d)",
+						seed, step, key.EntityName, prePending[key], count)
+				}
+				if count > 1 {
+					t.Fatalf("seed=%d step=%d key %q pending clear count = %d, want <= 1", seed, step, key.EntityName, count)
+				}
+			}
+			for key, countedAt := range countedSnap {
+				ep, ok := d.Episode(key)
+				if !ok || !ep.active() || !ep.FirstUnhealthyAt.Equal(countedAt) {
+					t.Fatalf("seed=%d step=%d stale dryRunCounted[%q]=%v (episode ok=%v active=%v first=%v)",
+						seed, step, key.EntityName, countedAt, ok, ep.active(), ep.FirstUnhealthyAt)
+				}
+			}
+			if featureOn && !wantBroken && len(pendingSnap) != 0 {
+				t.Fatalf("seed=%d step=%d persist succeeded while featureOn=true, but dryRunPendingClears still has %d entries",
+					seed, step, len(pendingSnap))
+			}
+		}
+	}
 }
