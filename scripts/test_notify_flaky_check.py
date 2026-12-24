@@ -338,6 +338,94 @@ class FingerprintTest(unittest.TestCase):
         ]
         self.assertEqual(reporter.keys(jobs), {"Run Python Unit Tests / step 1": []})
 
+    def test_a_join_drops_out_beside_a_failed_bench_job_with_test_ids(self):
+        """A flaky bench test fails `Run Bench Harness Tests` and the gate step
+        on `Run Python Unit Tests`; only the bench test container files."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"]},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_without_test_ids(self):
+        """A bench job that died before running pytest files under its step; the join drops out."""
+        bench_steps = [{"name": "Install bench and its test runner", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Install bench and its test runner": []},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_past_the_container_cap(self):
+        """Past MAX_CONTAINERS_PER_ATTEMPT the bench job files by job/step and the join still drops out."""
+        many = [f"bench/tests/test_f{i:03}.py::test_x" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Run the bench harness tests": many},
+        )
+
+    def test_a_join_that_names_its_own_test_ids_still_files_beside_a_failed_bench_job(self):
+        """Only a test-less join is suppressed as an upstream consequence."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {
+                "name": "Run Python Unit Tests",
+                "steps": join_steps,
+                "test_ids": ["test_j (m.J.test_j)"],
+            },
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {
+                "bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"],
+                "m.J": ["test_j (m.J.test_j)"],
+            },
+        )
+
+    def test_a_join_still_files_beside_an_unrelated_failed_job(self):
+        """An unrelated failed job is not in JOIN_INPUTS and must not suppress the join."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [
+            {"name": "lint", "steps": failed, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": failed, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Python Unit Tests / step 1": [], "lint / step 1": []},
+        )
+
+    def test_a_join_cannot_suppress_itself_via_join_inputs(self):
+        """A solo join failure still files even if JOIN_INPUTS listed its own name."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [{"name": "Foo", "steps": failed, "test_ids": []}]
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Foo": frozenset({"Foo"})}):
+            self.assertEqual(reporter.keys(jobs), {"Foo / step 1": []})
+
     def test_a_job_of_another_name_that_names_no_test_still_files(self):
         shard_steps = job("x", "failure", ("failure",))["steps"]
         jobs = [
@@ -1909,6 +1997,185 @@ class FailedJobsTest(unittest.TestCase):
         self.assertEqual([j["name"] for j in jobs], ["hung"])
         self.assertEqual(reporter.signature(jobs), ["hung / step 2"])
 
+    def test_a_timed_out_bench_job_is_recovered_beside_the_failing_join(self):
+        """A bench job hitting timeout-minutes reads `cancelled` while the
+        `if: always()` join concludes `failure`. Recovering the cancelled
+        upstream job lets `keys()` file the bench timeout and drop the join."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Bench Harness Tests",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Checkout code", "conclusion": "success"},
+                            {"name": "Run the bench harness tests", "conclusion": "cancelled"},
+                        ],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(set(api.read), {2, 3})
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Bench Harness Tests / Run the bench harness tests"],
+        )
+
+    def test_a_timed_out_shard_is_recovered_beside_the_failing_join(self):
+        """A shard hitting timeout-minutes reads `cancelled` while the join
+        concludes `failure`; the shard is recovered and the join drops out."""
+
+        class API:
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Python Unit Tests (shard 2/5)",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Run Python unit tests under coverage", "conclusion": "cancelled"},
+                        ],
+                    },
+                    job("Run Bench Harness Tests", "success", job_id=3),
+                    {
+                        "id": 4,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        jobs = reporter.failed_jobs_with_ids(API(), 1, 1)
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Python Unit Tests / Run Python unit tests under coverage"],
+        )
+
+    def test_a_fail_fast_cancelled_shard_is_not_recovered_when_another_shard_failed(self):
+        """When another leg of the same matrix already concluded `failure`, a
+        `cancelled` sibling is a fail-fast victim and its log is not read."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "failure", ("failure",), job_id=1),
+                    job("Run Python Unit Tests (shard 2/5)", "cancelled", ("cancelled",), job_id=2),
+                    job("Run Python Unit Tests", "failure", ("failure",), job_id=3),
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(api.read, [1, 3])
+        self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1"])
+
+    def test_a_fail_fast_cancelled_join_input_matrix_leg_is_not_recovered(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        already has a failing leg, a `cancelled` sibling is a fail-fast victim
+        and is not pulled in."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    {
+                        "id": 1,
+                        "name": "Matrix Upstream (leg 1)",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Run tests", "conclusion": "failure"}],
+                    },
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run cancelled step", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(api.read, [1, 3])
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run tests"])
+
+    def test_a_timed_out_join_input_matrix_leg_is_recovered_when_no_sibling_failed(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        has no failing leg, a `cancelled` (timed-out) leg is recovered."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Matrix Upstream (leg 1)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run slow tests", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(set(api.read), {2, 3})
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run slow tests"])
+
 
 class MainTest(unittest.TestCase):
     """The entry point's own decisions, with the API replaced wholesale."""
@@ -2681,6 +2948,129 @@ class WatchListTest(unittest.TestCase):
             names.add(document.get("name"))
         missing = sorted(set(reporter.WATCHED_WORKFLOWS) - names)
         self.assertEqual([], missing, "no workflow is named: " + ", ".join(missing))
+
+    def _expected_join_inputs(self, documents):
+        expected = {}
+        for source, document in documents:
+            jobs = document.get("jobs") or {}
+            for job_id, job_def in jobs.items():
+                if not isinstance(job_def, dict):
+                    continue
+                condition = str(job_def.get("if") or "")
+                needs = job_def.get("needs")
+                if "always()" not in condition or not needs:
+                    continue
+                if isinstance(needs, str):
+                    needs = [needs]
+                join_name = job_def.get("name") or job_id
+                if reporter.MATRIX_SUFFIX.search(join_name):
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} matches MATRIX_SUFFIX; "
+                        "keys() and _timed_out_join_inputs() skip names ending in `(...)`"
+                    )
+                if "${{" in join_name:
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} contains an expression; "
+                        "JOIN_INPUTS cannot match an unexpanded `${{ ... }}` join name at runtime"
+                    )
+                for upstream_id in needs:
+                    upstream_def = jobs[upstream_id]
+                    upstream_raw = upstream_def.get("name") or upstream_id
+                    upstream_base = reporter.MATRIX_SUFFIX.sub("", upstream_raw)
+                    has_matrix = bool((upstream_def.get("strategy") or {}).get("matrix"))
+                    # GitHub Actions appends ` (<matrix values>)` automatically when a matrix
+                    # job's `name:` has no `${{ ... }}` expression; when it does include one,
+                    # `MATRIX_SUFFIX` matches only if the static name ends in `(...)`.
+                    matrix_matched = (
+                        has_matrix
+                        and (bool(reporter.MATRIX_SUFFIX.search(upstream_raw)) or "${{" not in upstream_raw)
+                        and upstream_base == join_name
+                    )
+                    if not matrix_matched:
+                        if "${{" in upstream_base:
+                            self.fail(
+                                f"{source}: upstream {upstream_raw!r} of join {join_name!r} leaves "
+                                "an unexpanded `${{ ... }}` expression in its base name; "
+                                "JOIN_INPUTS cannot match it at runtime"
+                            )
+                        expected.setdefault(join_name, set()).add(upstream_base)
+        return {join_name: frozenset(upstreams) for join_name, upstreams in expected.items()}
+
+    def test_join_inputs_matches_always_join_jobs_in_watched_workflows(self):
+        """Every `if: always()` job with `needs:` in `WATCHED_WORKFLOWS` must have
+        each upstream job covered by matrix-name matching or `JOIN_INPUTS`, with
+        no stale entries left behind in `JOIN_INPUTS`."""
+        watched = set(reporter.WATCHED_WORKFLOWS)
+        documents = []
+        for path in sorted((_HERE.parent / ".github" / "workflows").glob("*.yml")):
+            document = yaml.safe_load(path.read_text()) or {}
+            if document.get("name") in watched:
+                documents.append((path.name, document))
+        self.assertEqual(reporter.JOIN_INPUTS, self._expected_join_inputs(documents))
+
+    def test_join_inputs_contract_rejects_unmatchable_names(self):
+        """Names that `keys()` and `_timed_out_join_inputs()` can never match at
+        runtime fail the contract check instead of demanding dead `JOIN_INPUTS`
+        entries."""
+        unmatchable = [
+            (
+                "parenthesized join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks (required)", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "MATRIX_SUFFIX",
+            ),
+            (
+                "expression in join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks ${{ inputs.env }}", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "matrix upstream expression outside parens",
+                {
+                    "jobs": {
+                        "suite": {"name": "Run Suite ${{ matrix.os }}", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                        "join": {"name": "Run Suite", "if": "always()", "needs": ["suite"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "non-matrix upstream expression",
+                {
+                    "jobs": {
+                        "build": {"name": "Build ${{ inputs.x }}"},
+                        "join": {"name": "Run Checks", "if": "always()", "needs": ["build"]},
+                    }
+                },
+                "unexpanded",
+            ),
+        ]
+        for label, document, message in unmatchable:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self._expected_join_inputs([("synthetic.yml", document)])
+
+        # A matrix upstream whose expression sits inside trailing `(...)` strips to a
+        # matchable static base name at runtime.
+        matchable = {
+            "jobs": {
+                "suite": {"name": "Run Suite (${{ matrix.os }})", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                "join": {"name": "Run Checks", "if": "always()", "needs": ["suite"]},
+            }
+        }
+        self.assertEqual(
+            self._expected_join_inputs([("synthetic.yml", matchable)]),
+            {"Run Checks": frozenset({"Run Suite"})},
+        )
 
 
 if __name__ == "__main__":

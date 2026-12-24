@@ -1134,7 +1134,7 @@ func TestThePatchCanaryOrdersDelegatesAndMergesTheRecords(t *testing.T) {
 		"the worker returns the record that command prints",
 		"each child's report has a line `Saved verbatim to <path>`",
 		"Never copy a child's quoted text",
-		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ...",
+		"--merge-records <project>/<location>/<cluster>=<that child's saved path> ... --cluster-set \"$KA_SCOPE_CLUSTER_SET_FILE\" > ",
 		"--scope-projects <every in-scope cluster's project, comma-separated>",
 		"name an empty file, `/dev/null`, for it",
 		"Run that merge once.",
@@ -1149,6 +1149,11 @@ func TestThePatchCanaryOrdersDelegatesAndMergesTheRecords(t *testing.T) {
 		t.Error("the security-patch canary's prompt doesn't run start, the order, the children and the merge in that order")
 	}
 	assertTheRecordRoute(t, "security-patch", securityPatchCanaryPrompt, "security-patch-orchestrator", "--manifest-file <the merge's manifest path>", "--manifest-file <the merge's manifest path>")
+	// The merge reads the cluster set the worker wrote, so it can judge 3.3 and name the fleet's
+	// topic; the child's verbatim command takes none.
+	if strings.Count(securityPatchCanaryPrompt, "--cluster-set") != 1 || strings.Contains(patchReadinessChildCommand, "--cluster-set") {
+		t.Error("the security-patch canary's prompt doesn't give --cluster-set to the merge alone")
+	}
 	if m, a := strings.Index(securityPatchCanaryPrompt, "--merge-records"), strings.Index(securityPatchCanaryPrompt, "`assemble "); m < 0 || a < m {
 		t.Error("the security-patch canary's prompt doesn't put assemble after the merge")
 	}
@@ -1273,6 +1278,34 @@ func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 			}
 		}
 		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", collectorRecordWaiver)
+	}
+}
+
+// With its checkout on, a record-route parent clones the GitOps repository before `assemble` and
+// passes the checkout to it (#10462), so its manual fixes carry where they belong. No canary turns
+// it on yet: the broker's scheduled reads table lists no canary's schedule, and a refused
+// clone is a blocked request on every run (complianceAuditCanaryClones).
+func TestARecordRouteParentWithItsCheckoutAssemblesWithIt(t *testing.T) {
+	prompt := collectorChildRecordSteps("compliance-audit", true)
+	for _, part := range []string{
+		"run the skill's `audit_report.py workspace --audit compliance-audit` once, as its own command",
+		"If it prints a path, that is the checkout path",
+		"if it prints a `no candidate will carry a declaration` line, or anything else, leave `--workspace` out of `assemble`",
+		"A `no candidate will carry a declaration` line from `assemble` itself only means some findings get no location note: never run `assemble` again for it",
+	} {
+		if !strings.Contains(prompt, part) {
+			t.Errorf("the record route with a checkout doesn't say %q", part)
+		}
+	}
+	assertTheRecordRoute(t, "compliance-audit with a checkout", prompt, "compliance-audit",
+		"--record-file <project>/<location>/<cluster>=<that child's saved path> ... --workspace <the checkout path>", collectorRecordWaiver)
+	if w, a := strings.Index(prompt, "audit_report.py workspace"), strings.Index(prompt, "`assemble --audit"); w < 0 || a < w {
+		t.Error("the record route with a checkout doesn't run workspace before assemble")
+	}
+	for name, canary := range map[string]string{"compliance": complianceAuditCanaryPrompt, "obtainability": obtainabilityAuditCanaryPrompt, "AI security": aiSecurityAuditCanaryPrompt} {
+		if strings.Contains(canary, "workspace") {
+			t.Errorf("the %s canary's prompt asks for a checkout, but the scheduled reads table doesn't list its schedule", name)
+		}
 	}
 }
 
