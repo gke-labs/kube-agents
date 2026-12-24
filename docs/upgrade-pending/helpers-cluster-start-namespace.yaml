@@ -1,2 +1,0 @@
-change: "the helpers-cluster profile declares an optional start_namespace parameter"
-meets: "Installs that enable `profiles.helpersCluster`. Its AgentProfile now declares `start_namespace`, not required, after the cluster target. The gateway refuses a task parameter that the profile's card doesn't declare, so this lets a helper script that splits its read of one cluster be told the namespace it starts from. No shipped script takes it yet, and nothing sends `helpers-cluster` tasks yet. A rollback removes the declaration."

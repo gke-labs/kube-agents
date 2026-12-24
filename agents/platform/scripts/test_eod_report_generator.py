@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2411,10 +2412,19 @@ class TestScriptMode(unittest.TestCase):
                 self.assertEqual(1, len(problems))
 
     def test_no_broker_is_the_read_failure_card(self):
+        # A refused connection, raised by the opener rather than by connecting
+        # to a port this test freed: another listener could take a freed port
+        # first (.agents/rules/test_flakes.md).
         broker = self.broker()
         url = broker.url
-        broker.close()
-        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()):
+
+        def refused(request):
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+        import credential_proxy_client
+
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(credential_proxy_client, "open_broker_request", refused):
             problems = []
             self.assertEqual([], eod_report_generator.load_events_through_broker(url, window_hours=24, problems=problems))
         self.assertIn("the broker could not be read", problems[0])

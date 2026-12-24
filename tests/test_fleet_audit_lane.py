@@ -364,12 +364,12 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
         # once the operator detects the findings listener (#10067): that pull request adds
         # its suspend override here. memory-dream-canary becomes the live `memory-dream`
         # row once the repo watcher leaves the image's cron roster (#11068): that pull
-        # request switches override [9] to `memory-dream`.
+        # request switches override [10] to `memory-dream`.
         self.assertIn("var findingsListenerRenderedStub = func() bool { return false }",
                       (controller / "platformagent_builtin_eod_report.go").read_text(),
                       "the recap's canary now renders: suspend eod-event-watcher-daily-report-canary on the fleet-audit lane")
         self.assertIn('\t"github-repo-watcher",\n', (controller / "platformagent_image_cron.go").read_text(),
-                      "the repo watcher left the cron roster: memory-dream renders live, so the lane's override [9] must name memory-dream")
+                      "the repo watcher left the cron roster: memory-dream renders live, so the lane's override [10] must name memory-dream")
         indices = [int(m.group(1)) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=", "\n".join(helm_sets))]
         self.assertEqual(sorted(indices), list(range(len(indices))))
 

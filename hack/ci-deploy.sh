@@ -2405,9 +2405,9 @@ A2A_OPERATOR_ENV_ARGS=(
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
 # canaries' built-in schedules (compliance-audit-canary,
-# obtainability-audit-canary and ai-security-audit-canary daily, and
-# fleet-consistency-drift-canary, upgrade-retrospective-canary and
-# security-patch-orchestrator-canary weekly,
+# obtainability-audit-canary, ai-security-audit-canary and
+# stockout-prevention-canary daily, and fleet-consistency-drift-canary,
+# upgrade-retrospective-canary and security-patch-orchestrator-canary weekly,
 # all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. So is onboarding-canary, which has no cron (it is
@@ -2426,7 +2426,7 @@ A2A_OPERATOR_ENV_ARGS=(
 # and an override naming a row the table doesn't hold reads as
 # OverrideUnknown; that pull request adds its override. When the repo watcher
 # leaves the image's cron roster, memory-dream-canary renders as the live
-# memory-dream row instead (#11068), and override [9] must name it.
+# memory-dream row instead (#11068), and override [10] must name it.
 # tests/test_fleet_audit_lane.py fails on either. This is a CI opt-in for this install, not a change to the
 # chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
@@ -2463,16 +2463,18 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[5].suspend=true"
       --set-string "platformAgent.schedules.overrides[6].name=security-patch-orchestrator-canary"
       --set "platformAgent.schedules.overrides[6].suspend=true"
+      --set-string "platformAgent.schedules.overrides[7].name=stockout-prevention-canary"
+      --set "platformAgent.schedules.overrides[7].suspend=true"
       --set "profiles.helpers.enabled=true"
       --set "profiles.helpersCluster.enabled=true"
-      --set-string "platformAgent.schedules.overrides[7].name=sa-role-watch-canary"
-      --set "platformAgent.schedules.overrides[7].suspend=true"
-      --set-string "platformAgent.schedules.overrides[8].name=feedback-prompt-canary"
+      --set-string "platformAgent.schedules.overrides[8].name=sa-role-watch-canary"
       --set "platformAgent.schedules.overrides[8].suspend=true"
-      --set-string "platformAgent.schedules.overrides[9].name=memory-dream-canary"
+      --set-string "platformAgent.schedules.overrides[9].name=feedback-prompt-canary"
       --set "platformAgent.schedules.overrides[9].suspend=true"
+      --set-string "platformAgent.schedules.overrides[10].name=memory-dream-canary"
+      --set "platformAgent.schedules.overrides[10].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and the helpers and helpers-cluster profiles, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective and security-patch canaries' crons, the helpers canaries' crons (sa-role-watch, feedback-prompt, memory-dream) and the onboarding canary's first-boot run (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and the helpers and helpers-cluster profiles, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective, security-patch and stockout-prevention canaries' crons, the helpers canaries' crons (sa-role-watch, feedback-prompt, memory-dream) and the onboarding canary's first-boot run (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
