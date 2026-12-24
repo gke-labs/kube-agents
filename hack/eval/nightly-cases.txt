@@ -1315,6 +1315,14 @@
 # one forge and one GitOps repository per leased project).
 ./tasks/cluster-profile-finds-the-managed-repository/task.yaml
 
+# The cluster persona's pod-pending-scheduling capacity hand-off: a /session
+# turn asks the cluster agent, starting with pod-pending-scheduling, why
+# inference-server (hpa-saturated) has Pending pods. It hands the capped pinned
+# pool to gke-stockout-investigator, which names pinned-inference-pool, lists
+# its regional quota read, and says no pull request was opened, read-only.
+# Needs the inject door, the dispatcher, and profiles.cluster.
+./tasks/cluster-profile-hands-off-pending-pod-capacity-block/task.yaml
+
 # #5500: the generic cluster agent, asked through a /session turn, runs as a
 # dispatched profile (#3658) on the cluster the session names, and names the
 # crashloop-workload fixture's OOM kill from its own kubectl and gcloud reads,
@@ -2370,8 +2378,8 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
-# Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
-# cross-conversation recall/retain lands.
+# Cross-conversation per-user memory (#6538 / #8071 / #8072): cross-conversation
+# recall and the session memory tools provider are wired; active on the inject door.
 ./tasks/session-remembers-user-fact-across-conversations/task.yaml
 # #10339: the guard beside session-upgrade-question-delegates-before-reading.
 # On the session front door with the cluster view, a question about the

@@ -123,6 +123,20 @@ const (
 	// autonomousNegativeFeedbackTotal, each summed over the family's other
 	// labels and never into the answer counters (a2a/gateway/metrics.go).
 	a2aPostFeedbackSeries = "kubeagents_a2a_gateway_post_feedback_total"
+	// a2aEventReportsSeries is the A2A gateway's count of event trigger
+	// reports settled after their record write succeeded, by trigger and
+	// status (a2a/gateway/metrics.go). Under trigger event-watcher/ccc-stockout,
+	// status posted feeds stockoutReportsPostedTotal and status local plus
+	// stored_no_home feed stockoutReportsStoredNoHomeTotal; post_failed,
+	// post_unknown, silent, no_delivery, other and all other triggers are
+	// excluded from both.
+	a2aEventReportsSeries      = "kubeagents_a2a_gateway_event_reports_total"
+	a2aEventTriggerLabel       = "trigger"
+	a2aEventStatusLabel        = "status"
+	a2aTriggerCCCStockout      = "event-watcher/ccc-stockout"
+	a2aEventStatusPosted       = "posted"
+	a2aEventStatusLocal        = "local"
+	a2aEventStatusStoredNoHome = "stored_no_home"
 	// a2aMessagesInboundSeries is the A2A gateway's counter of the chat
 	// messages it accepted as turns, by platform: the same counter on a
 	// next-mode install, where Chat ingress is the A2A gateway's rather than
@@ -521,6 +535,16 @@ func usageSeriesFor(counter string) (family string, filter usageLabelFilter) {
 		return a2aPostFeedbackSeries, usageLabelFilter{a2aRatingLabel: {a2aRatingDown: true}}
 	case usageCounterAutonomousPositiveFeedback:
 		return a2aPostFeedbackSeries, usageLabelFilter{a2aRatingLabel: {a2aRatingUp: true}}
+	case usageCounterStockoutReportsPosted:
+		return a2aEventReportsSeries, usageLabelFilter{
+			a2aEventTriggerLabel: {a2aTriggerCCCStockout: true},
+			a2aEventStatusLabel:  {a2aEventStatusPosted: true},
+		}
+	case usageCounterStockoutReportsStoredNoHome:
+		return a2aEventReportsSeries, usageLabelFilter{
+			a2aEventTriggerLabel: {a2aTriggerCCCStockout: true},
+			a2aEventStatusLabel:  {a2aEventStatusLocal: true, a2aEventStatusStoredNoHome: true},
+		}
 	case usageCounterInputTokens:
 		return litellmInputSeries, nil
 	case usageCounterOutputTokens:

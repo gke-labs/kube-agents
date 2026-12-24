@@ -1122,7 +1122,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. The built-in rows are shadow canaries, each rendered only where its profile is enabled: the fleet audits' under `profiles.fleetAudit.enabled`, the helper scripts' under `profiles.helpers.enabled` (both off by default). A user-created schedule is admitted but doesn't fire yet. One the Hermes cron import made fires once admitted and its job yields from Hermes cron (nothing runs the import yet). Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the

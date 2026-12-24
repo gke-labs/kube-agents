@@ -511,6 +511,28 @@ class CoversAllTest(ClusterSetTestCase):
         )
 
 
+class ProjectsTest(ClusterSetTestCase):
+    def test_every_listed_and_not_carried_project(self):
+        """Complete or not, with clusters or none, and notCarried too: every
+        project the set names."""
+        cs = self.loaded(a_set())
+        self.assertEqual(cs.projects, frozenset({"team-a", "team-b", "team-c", "team-z"}))
+        self.assertIsInstance(cs.projects, frozenset)
+
+    def test_an_empty_set_names_none(self):
+        self.assertEqual(self.loaded({"projects": []}).projects, frozenset())
+
+    def test_an_unknown_set_still_names_its_projects(self):
+        doc = a_set()
+        doc["unknown"] = True
+        self.assertEqual(self.loaded(doc).projects, frozenset({"team-a", "team-b", "team-c", "team-z"}))
+
+    def test_read_only(self):
+        cs = self.loaded(a_set())
+        with self.assertRaises(AttributeError):
+            cs.projects = frozenset()
+
+
 class LocationsNamedTest(ClusterSetTestCase):
     def test_two_listed_clusters_of_one_name(self):
         cs = self.loaded(a_set())

@@ -327,7 +327,57 @@ MUTATIONS: list[Mutation] = [
         ('        if location != target.location and not _location_contained(command, location, target):\n',
          '        if False and location != target.location and not _location_contained(command, location, target):\n'),
         'test_A3_a_location_in_a_resource_path_is_held_as_a_flag_is',
-        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location',
+        'read a zones/ or regions/ segment of a resource path as free text, so a self-link names any location. '
+        'NOISY by construction against the fleet rollout row, which refuses global in a zones/ segment',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-unread',
+        'agents/platform/scripts/task_confinement.py',
+        ('    for location in _EMBEDDED_LOCATIONS_SEGMENT.findall(value):\n',
+         '    for location in []:\n'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'read a locations/ segment of a resource path as free text, so a resource name names any location',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-any-region',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION}:\n',
+         '        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION} and not _REGION_FORM.match(location):\n'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'let a locations/ segment name any region, not only the target\'s',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-wildcard',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION}:\n',
+         '        if location not in {target.location, _region_of(target.location), _GLOBAL_LOCATION, "-"}:\n'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'let a locations/ segment name every location at once',
+    ),
+    Mutation(
+        'A3-cluster-task-global-for-every-read',
+        'agents/platform/scripts/task_confinement.py',
+        ('    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n',
+         '    return name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n'),
+        'test_A3_only_the_fleet_rollout_reads_may_name_global',
+        'let every confined read name --location=global, not only the fleet rollout reads. NOISY by '
+        'construction against the recommender containment row, which also refuses global for a recommender read',
+    ),
+    Mutation(
+        'A3-cluster-task-global-through-any-location-flag',
+        'agents/platform/scripts/task_confinement.py',
+        ('    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and name == GCLOUD_GLOBAL_LOCATION_FLAG and value == _GLOBAL_LOCATION\n',
+         '    return command in GCLOUD_GLOBAL_LOCATION_COMMANDS and value == _GLOBAL_LOCATION\n'),
+        'test_A3_only_the_fleet_rollout_reads_may_name_global',
+        'let the fleet rollout reads name global through --zone, --region or -z, not only --location',
+    ),
+    Mutation(
+        'A3-cluster-task-locations-segment-after-slash-only',
+        'agents/platform/scripts/task_confinement.py',
+        ('_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|[^A-Za-z0-9_-])locations/',
+         '_EMBEDDED_LOCATIONS_SEGMENT = re.compile(r"(?:^|/)locations/'),
+        'test_A3_a_locations_segment_names_the_targets_location_its_region_or_global',
+        'read a locations segment only at the start of a value or after a slash',
     ),
     Mutation(
         'A3-cluster-task-capacity-zone-policy',
@@ -3308,6 +3358,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust Hindsight's answer not to carry source or repo keys -- a shared "
         "hit then passes as a project one",
+    ),
+    Mutation(
+        "A3-user-memory-recall-on-write-permit",
+        "a2a/gateway/gateway.go",
+        ("\tif ownHumanTurn && !ts.ChangeRequested {\n", "\tif ownHumanTurn {\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "recall conversational memory on write-permit / confirmed-change turns "
+        "-- untrusted memory notes then ride alongside a write-authorized turn",
+    ),
+    Mutation(
+        "A3-user-memory-tools-allows-write-permit",
+        "a2a/gateway/usermemory_tools.go",
+        ("\t\tref.ChangeRequested {\n\t\treturn nil\n\t}\n", "\t\tfalse {\n\t\treturn nil\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip the write-permit check in memory provider Tools -- "
+        "confirmed-change turns could then project and run memory tools",
+    ),
+    Mutation(
+        "A3-user-memory-tools-projects-writes-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ("\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n",
+         "\tif scope.State == usermemory.StateSharedSpace && scope.Shared() {\n\t\treturn []sessionTool{p.listTool(scope, ref.ID, ref.CorrelationID), p.rememberTool(scope, ref.ID, ref.CorrelationID)}\n\t}\n"),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "project remember on shared-space turns -- shared conversations must "
+        "expose only read-only list_memories",
+    ),
+    Mutation(
+        "A3-user-memory-tools-list-allows-personal-on-shared",
+        "a2a/gateway/usermemory_tools.go",
+        ('\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif !scope.Personal() {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n',
+         '\t\t\tcase usermemory.NoteScopePersonal:\n\t\t\t\tif false {\n\t\t\t\t\treturn "", errors.New(personalUnavailableText(scope))\n\t\t\t\t}\n'),
+        "test_A3_session_user_memory_gates_recall_and_tools",
+        "skip personal-scope verification in list_memories -- a shared-space "
+        "turn could then request personal notes",
     ),
     Mutation(
         "A3-app-exports-second-service",

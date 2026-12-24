@@ -164,6 +164,12 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	if mutate != nil {
 		mutate(sched)
 	}
+	// A migrated run must name a cluster (migratedClusterProblem), so a
+	// migrated schedule that names no target gets a profile pinned to one,
+	// as an install's cluster agent is.
+	if migratedLabelled(sched) && len(sched.Spec.Parameters) == 0 {
+		profile.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	}
 	objs := []client.Object{&profile, sched}
 	if withAgent {
 		objs = append(objs, scheduleAgent())
