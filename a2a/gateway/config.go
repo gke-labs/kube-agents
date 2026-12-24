@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/gke-labs/kube-agents/a2a/auditexport"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
@@ -247,6 +248,25 @@ const (
 	// thread is taken from (Config.TriggerThreadSources).
 	envTriggerThreadSources = "A2A_TRIGGER_THREAD_SOURCES"
 	imagePullRefSep         = ","
+
+	// EnvAuditExport enables the opt-in TASKS audit stdout exporter goroutine
+	// inside the active gateway leader (a2a/auditexport); off by default.
+	// Note: k8s-operator's a2aTasksFixedDurableDenyPublish() currently locks
+	// only gateway-relay and bridge-platform, not the audit durable (and
+	// applies to gatewayIdentity too). Locking audit there must be paired with
+	// pre-creating the audit durable, adding a bind-only Precreated mode to
+	// auditexport, and granting $JS.API.CONSUMER.INFO.TASKS.audit to gateway
+	// (or moving the exporter onto a standalone read-only audit principal)
+	// before enabling EnvAuditExport on installs exposing untrusted web,
+	// console-mcp, or bridge principals (see docs/designs/spec-nats-deployment.md).
+	EnvAuditExport = "A2A_AUDIT_EXPORT"
+	// EnvAuditDurable overrides the JetStream durable consumer name on TASKS
+	// used by the audit exporter (defaults to auditexport.DefaultDurable).
+	EnvAuditDurable = "A2A_AUDIT_DURABLE"
+	// bridgePlatformDurable is the fixed TASKS durable owned by hermes-bridge
+	// (mirrored by k8s-operator's a2aTasksFixedDurables and a2a/mcp's
+	// consumerBridgePlatform). Rejected by FromEnv alongside relayDurable.
+	bridgePlatformDurable = "bridge-platform"
 )
 
 // defaultInjectPrincipalMapPath is where the operator mounts the inject
@@ -323,6 +343,18 @@ const defaultCardStopTimeout = 75 * time.Second
 // wait shorter than the bridge's own turn wait gives up on every stop that
 // has to wait for the turn it just cancelled.
 const cardStopTimeoutFloor = 30 * time.Second
+
+// Conversational memory configuration (usermemory_recall.go, usermemory_tools.go).
+// The operator renders A2A_MEMORY_MODE from spec.harness.memory.provider
+// ("off", "file", or "hindsight") and HINDSIGHT_API_URL on Hindsight installs.
+// Unset defaults to "off".
+const (
+	envMemoryMode       = "A2A_MEMORY_MODE"
+	envHindsightAPIURL  = "HINDSIGHT_API_URL"
+	MemoryModeOff       = "off"
+	MemoryModeFile      = "file"
+	MemoryModeHindsight = "hindsight"
+)
 
 // Config is the gateway's runtime configuration. The env contract matches
 // what the W6 operator renders onto the a2a-gateway Deployment; everything
@@ -477,6 +509,14 @@ type Config struct {
 	// principal the create on that name. Off, as in tests and a hand-run
 	// gateway, the relay creates its own durable as before.
 	RelayPrecreated bool
+
+	// AuditExport runs the opt-in TASKS audit stdout exporter inside the active
+	// gateway leader (EnvAuditExport=true). Operational logs stay on stderr;
+	// structured JSONL audit records are written to stdout.
+	AuditExport bool
+	// AuditDurable is the durable consumer name on TASKS used when AuditExport
+	// is enabled (EnvAuditDurable, default auditexport.DefaultDurable).
+	AuditDurable string
 
 	// TargetAllowedUsers is the per-target, per-backend trusted-human
 	// allowlist a session's delegation is checked against: target ->
@@ -1114,6 +1154,16 @@ type Config struct {
 	// Empty serves none.
 	ProjectPlannerProfile string
 
+	// MemoryMode selects the gateway's conversational memory store
+	// (A2A_MEMORY_MODE): MemoryModeOff (default when unset), MemoryModeFile
+	// (the gateway-only NATS KV bucket lib.UserMemoryBucket), or
+	// MemoryModeHindsight (Hindsight REST API at HindsightAPIURL).
+	MemoryMode string
+	// HindsightAPIURL is the Hindsight REST endpoint (HINDSIGHT_API_URL),
+	// rendered by the operator on Hindsight-backed installs and used by
+	// MemoryModeHindsight for pre-turn recall and session memory tools.
+	HindsightAPIURL string
+
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
 	// ingress holds each schedule submission to the AgentSchedule it names,
@@ -1319,6 +1369,17 @@ func FromEnv() (*Config, error) {
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
+	memoryMode := strings.ToLower(strings.TrimSpace(os.Getenv(envMemoryMode)))
+	if memoryMode == "" {
+		memoryMode = MemoryModeOff
+	}
+	switch memoryMode {
+	case MemoryModeOff, MemoryModeFile, MemoryModeHindsight:
+		cfg.MemoryMode = memoryMode
+	default:
+		return nil, fmt.Errorf("%s %q: want %q, %q, or %q", envMemoryMode, memoryMode, MemoryModeOff, MemoryModeFile, MemoryModeHindsight)
+	}
+	cfg.HindsightAPIURL = strings.TrimSpace(os.Getenv(envHindsightAPIURL))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {
@@ -1408,6 +1469,21 @@ func FromEnv() (*Config, error) {
 	cfg.SlackAllowAllUsers = os.Getenv("A2A_SLACK_ALLOW_ALL_USERS") == "true"
 	cfg.SlackTestUsers = splitList(os.Getenv(EnvSlackTestUsers))
 	cfg.RelayPrecreated = os.Getenv("A2A_GATEWAY_RELAY_PRECREATED") == "true"
+	cfg.AuditExport = strings.TrimSpace(os.Getenv(EnvAuditExport)) == envTrue
+	rawAuditDurable := strings.TrimSpace(os.Getenv(EnvAuditDurable))
+	if rawAuditDurable != "" {
+		cfg.AuditDurable = rawAuditDurable
+	} else {
+		cfg.AuditDurable = auditexport.DefaultDurable
+	}
+	if cfg.AuditExport || rawAuditDurable != "" {
+		if !lib.ValidSubjectToken(cfg.AuditDurable) {
+			return nil, fmt.Errorf("%s %q is not a dot-free DNS-1123 label", EnvAuditDurable, cfg.AuditDurable)
+		}
+		if cfg.AuditDurable == relayDurable || cfg.AuditDurable == bridgePlatformDurable {
+			return nil, fmt.Errorf("%s %q collides with fixed TASKS durable %q", EnvAuditDurable, cfg.AuditDurable, cfg.AuditDurable)
+		}
+	}
 	cfg.InjectListen = strings.TrimSpace(os.Getenv("A2A_INJECT_LISTEN"))
 	cfg.InjectToken = strings.TrimSpace(os.Getenv("A2A_INJECT_TOKEN"))
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
