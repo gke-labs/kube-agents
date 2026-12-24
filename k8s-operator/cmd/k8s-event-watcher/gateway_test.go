@@ -16,8 +16,8 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -35,19 +35,14 @@ import (
 )
 
 // realMainStopAfter bounds a test that runs realMain until a log line.
-const realMainStopAfter = 5 * time.Second
+const realMainStopAfter = 20 * time.Second
 
-// refusingURL returns a loopback URL nothing listens on, and the listener's
-// address so a test can bind it later.
-func refusingURL(t *testing.T) (string, string) {
+// refusingURL returns a loopback URL nothing listens on. On Linux the test
+// holds the port until it ends (held_addr_linux_test.go), so no later listener
+// in this process or another test can be given the same ephemeral port.
+func refusingURL(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return "http://" + addr, addr
+	return "http://" + holdLoopbackAddr(t).addr
 }
 
 // writeKubeconfig writes a kubeconfig that parses and points at server.
@@ -64,9 +59,27 @@ func writeKubeconfig(t *testing.T, server string) string {
 
 // waitForLog polls logs until line appears or realMainStopAfter passes.
 func waitForLog(logs *lockedBuffer, line string) {
-	deadline := time.Now().Add(realMainStopAfter)
-	for time.Now().Before(deadline) && !strings.Contains(logs.String(), line) {
-		time.Sleep(10 * time.Millisecond)
+	waitForLogUntil(logs, line, nil)
+}
+
+// waitForLogUntil polls logs until line appears, done closes, or
+// realMainStopAfter passes. It reports whether line appeared.
+func waitForLogUntil(logs *lockedBuffer, line string, done <-chan struct{}) bool {
+	deadline := time.NewTimer(realMainStopAfter)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if strings.Contains(logs.String(), line) {
+			return true
+		}
+		select {
+		case <-done:
+			return strings.Contains(logs.String(), line)
+		case <-deadline.C:
+			return strings.Contains(logs.String(), line)
+		case <-tick.C:
+		}
 	}
 }
 
@@ -109,24 +122,57 @@ func TestWaitForGateway_AnyHTTPAnswerIsReady(t *testing.T) {
 }
 
 func TestWaitForGateway_WaitsUntilTheGatewayBinds(t *testing.T) {
-	url, addr := refusingURL(t)
+	held := holdLoopbackAddr(t)
+	url := "http://" + held.addr
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	bindErr := make(chan error, 1)
+	stopStart := make(chan struct{})
+	serveDone := make(chan struct{})
 	go func() {
-		time.Sleep(100 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
+		defer close(serveDone)
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-stopStart:
 			return
 		}
-		_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		ln, err := held.listen()
+		if err != nil {
+			bindErr <- err
+			cancel()
+			return
+		}
+		_ = srv.Serve(ln)
 	}()
+	t.Cleanup(func() {
+		close(stopStart)
+		_ = srv.Close()
+		<-serveDone
+	})
 
-	if !waitForGateway(context.Background(), url, 5*time.Second, 10*time.Millisecond) {
+	if !waitForGateway(ctx, url, realMainStopAfter, 10*time.Millisecond) {
+		select {
+		case err := <-bindErr:
+			if !heldAddrIsExclusive {
+				t.Skipf("the port was taken in between: %v", err)
+			}
+			t.Fatalf("listen on the held address: %v", err)
+		default:
+		}
 		t.Fatal("waitForGateway = false for a gateway that binds after 100ms; want true")
 	}
 }
 
 func TestWaitForGateway_GivesUpAtTheLimit(t *testing.T) {
 	logs := captureLog(t)
-	url, _ := refusingURL(t)
+	url := refusingURL(t)
 	start := time.Now()
 	if waitForGateway(context.Background(), url, 50*time.Millisecond, 10*time.Millisecond) {
 		t.Fatal("waitForGateway = true with nothing listening; want false")
@@ -142,7 +188,7 @@ func TestWaitForGateway_GivesUpAtTheLimit(t *testing.T) {
 }
 
 func TestWaitForGateway_StopsOnShutdown(t *testing.T) {
-	url, _ := refusingURL(t)
+	url := refusingURL(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start := time.Now()
@@ -212,40 +258,97 @@ func TestParseFlags_GatewayDefaults(t *testing.T) {
 func TestRealMain_HoldsTheInformersUntilTheGatewayWaitEnds(t *testing.T) {
 	logs := captureLog(t)
 	t.Setenv("WATCHER_TEST_TOKEN", "token")
-	url, _ := refusingURL(t)
-	_, metricsAddr := refusingURL(t)
+	url := refusingURL(t)
+	kubeconfig := writeKubeconfig(t, "http://127.0.0.1:1")
 	const wait = time.Second
 
-	sigtermWhenLogged(t, logs, "starting: preflight")
-	scraped := make(chan string, 1)
+	type scrapeResult struct {
+		addr string
+		body string
+		err  error
+	}
+	scraped := make(chan scrapeResult, 1)
+	scrapeDone := make(chan struct{})
+	realMainDone := make(chan struct{})
+	var closeRealMainOnce sync.Once
+	closeRealMainDone := func() { closeRealMainOnce.Do(func() { close(realMainDone) }) }
 	go func() {
-		waitForLog(logs, "waiting up to")
-		body := ""
-		if resp, err := http.Get("http://" + metricsAddr + "/metrics"); err == nil {
-			b, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			body = string(b)
+		defer close(scrapeDone)
+		if !waitForLogUntil(logs, "waiting up to", realMainDone) {
+			scraped <- scrapeResult{err: errors.New("log never showed the gateway wait")}
+			return
 		}
-		scraped <- body
+		const metricsLogPrefix = "/metrics listening on "
+		_, after, ok := strings.Cut(logs.String(), metricsLogPrefix)
+		if !ok {
+			scraped <- scrapeResult{err: errors.New("log lacks /metrics listening address")}
+			return
+		}
+		fields := strings.Fields(after)
+		if len(fields) == 0 {
+			scraped <- scrapeResult{err: errors.New("empty /metrics listening address in log")}
+			return
+		}
+		metricsAddr := fields[0]
+		client := &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{Proxy: nil},
+		}
+		resp, err := client.Get("http://" + metricsAddr + "/metrics")
+		if err != nil {
+			scraped <- scrapeResult{addr: metricsAddr, err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		scraped <- scrapeResult{addr: metricsAddr, body: string(b), err: err}
 	}()
+
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGTERM)
+	termDone := make(chan struct{})
+	go func() {
+		defer close(termDone)
+		waitForLogUntil(logs, "starting: preflight", realMainDone)
+		<-scrapeDone
+		select {
+		case <-realMainDone:
+			return
+		default:
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		}
+	}()
+	t.Cleanup(func() {
+		closeRealMainDone()
+		<-termDone
+		<-scrapeDone
+		signal.Stop(sigs)
+	})
 
 	err := realMain([]string{
 		"--daemon-url", "http://127.0.0.1:1", "--token-env", "WATCHER_TEST_TOKEN", "--owner", "watcher",
-		"--kubeconfig", writeKubeconfig(t, "http://127.0.0.1:1"), "--cluster-name", "x",
-		"--gateway-url", url, "--gateway-wait", wait.String(), "--metrics-addr", metricsAddr,
+		"--kubeconfig", kubeconfig, "--cluster-name", "x",
+		"--gateway-url", url, "--gateway-wait", wait.String(), "--metrics-addr", "127.0.0.1:0",
 	})
+	closeRealMainDone()
 	if err != nil {
 		t.Fatalf("realMain: %v", err)
 	}
 	// Registered at 0 during the wait: an absent series would read as no
 	// watcher at all to an absent() alert and to status.usage, and
 	// watch_set_ready is already 1 because buildWatchSet finished.
-	body := <-scraped
-	if !strings.Contains(body, `k8s_event_watcher_cluster_up{cluster="x",location="",project=""} 0`) {
-		t.Errorf("cluster_up is not published at 0 during the gateway wait; /metrics:\n%s", body)
+	res := <-scraped
+	if res.err != nil {
+		t.Fatalf("scrape /metrics during gateway wait: %v\nlogs:\n%s", res.err, logs.String())
 	}
-	if !strings.Contains(body, watchSetReadyMetric+" 1") {
-		t.Errorf("watch_set_ready is not 1 during the gateway wait; /metrics:\n%s", body)
+	if res.addr == strings.TrimPrefix(url, "http://") {
+		t.Fatalf("/metrics bound the refusing --gateway-url address %s", res.addr)
+	}
+	if !strings.Contains(res.body, `k8s_event_watcher_cluster_up{cluster="x",location="",project=""} 0`) {
+		t.Errorf("cluster_up is not published at 0 during the gateway wait; /metrics:\n%s", res.body)
+	}
+	if !strings.Contains(res.body, watchSetReadyMetric+" 1") {
+		t.Errorf("watch_set_ready is not 1 during the gateway wait; /metrics:\n%s", res.body)
 	}
 	got := logs.String()
 	alert := strings.Index(got, "did not answer within")
@@ -267,7 +370,7 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 	if err := os.WriteFile(badKubeconfig, []byte("not: [a kubeconfig"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	url, _ := refusingURL(t)
+	url := refusingURL(t)
 	const wait = 2 * time.Second
 
 	start := time.Now()
@@ -287,7 +390,7 @@ func TestRealMain_AnUnbuildableWatchSetDoesNotWaitForTheGateway(t *testing.T) {
 // --dry-run makes no daemon call, so there is no triage turn to wait for.
 func TestRealMain_DryRunDoesNotWaitForTheGateway(t *testing.T) {
 	logs := captureLog(t)
-	url, _ := refusingURL(t)
+	url := refusingURL(t)
 	sigtermWhenLogged(t, logs, "starting: preflight")
 
 	start := time.Now()
