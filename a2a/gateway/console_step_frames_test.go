@@ -789,7 +789,13 @@ func TestAStoppedConsoleTurnsHeldStepNeverGoesOut(t *testing.T) {
 // A stopping gateway drops every held step: nothing goes out after Run
 // returns.
 func TestAStoppingGatewayDropsHeldSteps(t *testing.T) {
+	// The rig returns once the relay is bound, so the run is up. The pacer runs
+	// on a hand-driven clock, set before the first step (the steps are relayed
+	// on this goroutine), so only the run's teardown can drop the held step:
+	// no real timer can send it first on a loaded runner.
 	r, _ := startRigWithSpawnerRoute(t, "platform")
+	clock := newFakeStepClock()
+	r.g.consoleStepNow, r.g.consoleStepAfter = clock.Now, clock.after
 	conv := "console:tab-stop"
 	rec := &SessionRecord{Key: conv, Addressee: "platform", Tasks: []TaskRef{{ID: "t-3", Addressee: "platform", AskMessageID: "m1"}}}
 	liveRoute(r, "t-3", conv)
@@ -800,8 +806,8 @@ func TestAStoppingGatewayDropsHeldSteps(t *testing.T) {
 	if pacerLeft(r, "t-3") {
 		t.Fatal("a pacer outlived the run")
 	}
-	time.Sleep(2 * consoleStepFrameInterval)
-	if steps := r.adapter.stepPosts(); len(steps) != 1 {
+	clock.advance(2 * consoleStepFrameInterval)
+	if steps := r.adapter.stepPosts(); len(steps) != 1 || steps[0].Step == nil || steps[0].Step.Text != "first" {
 		t.Fatalf("step frames = %+v, want the first alone: the held step went out after Run returned", steps)
 	}
 }
