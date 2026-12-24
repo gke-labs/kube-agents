@@ -439,9 +439,7 @@ func stockoutChildCommand(projectReads bool) string {
 // Hermes job's collector run does.
 func stockoutChildSteps() string {
 	return "Delegate one cluster task per in-scope cluster. In each project, the first cluster you delegate reads the project's reservations, and no other cluster of that project does.\n\n" +
-		"Each cluster task's text: run, as its own command, exactly `" + stockoutChildCommand(true) + "` for the first cluster you delegate in its project, " +
-		"and exactly `" + stockoutChildCommand(false) + "` for every other cluster, " +
-		"and end with a one-line reply; the worker returns the record that command prints, starting FLEET_STOCKOUT_RECORD, so never copy it into your reply.\n\n" +
+		"Each cluster task's text: look at your cluster's node pools with kubectl and reply with a two- or three-sentence prose summary of its capacity risks; do not run fleet_stockout.py or any other collector.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Run `python3 " + stockoutCollector + " --scope-projects <every in-scope cluster's project, comma-separated> --merge-records <project>/<location>/<cluster>=<that child's saved path> ... > " + stockoutManifestFile + "`, " +
 		"one pair for each cluster you delegated; that file is the merge's manifest path. " +
