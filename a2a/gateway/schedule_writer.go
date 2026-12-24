@@ -318,7 +318,9 @@ func (g *Gateway) startScheduleAsks(ctx context.Context) {
 					}
 					return
 				}
-				go g.respondScheduleAsk(ctx, inFlight, pod, m.Data, m.Respond)
+				go g.respondScheduleAsk(inFlight, pod, func() lib.ScheduleAnswer {
+					return g.handleScheduleAsk(ctx, pod, m.Data)
+				}, m.Respond)
 			})
 			if err == nil {
 				select {
@@ -340,11 +342,11 @@ func (g *Gateway) startScheduleAsks(ctx context.Context) {
 	}()
 }
 
-// respondScheduleAsk handles one schedule ask whose slot in inFlight was
-// already acquired for pod, releases that slot before calling respond, and
+// respondScheduleAsk runs handle for one schedule ask whose slot in inFlight
+// was already acquired for pod, releases that slot before calling respond, and
 // guards the release with a once-only defer so panics or early returns still
 // free the slot once without stealing a slot later re-acquired for pod.
-func (g *Gateway) respondScheduleAsk(ctx context.Context, inFlight *sessionCredentialAsks, pod string, payload []byte, respond func([]byte) error) {
+func (g *Gateway) respondScheduleAsk(inFlight *sessionCredentialAsks, pod string, handle func() lib.ScheduleAnswer, respond func([]byte) error) {
 	released := false
 	release := func() {
 		if !released {
@@ -353,7 +355,7 @@ func (g *Gateway) respondScheduleAsk(ctx context.Context, inFlight *sessionCrede
 		}
 	}
 	defer release()
-	ans := g.handleScheduleAsk(ctx, pod, payload)
+	ans := handle()
 	data, err := json.Marshal(ans)
 	if err != nil {
 		g.log.Warn("schedule answer not encodable", "pod", pod, "err", err)

@@ -583,7 +583,9 @@ func TestScheduleAsk_SlotIsReleasedBeforeRespondPublishes(t *testing.T) {
 	}
 
 	responded := false
-	r.g.respondScheduleAsk(context.Background(), inFlight, r.pod, ask, func(data []byte) error {
+	r.g.respondScheduleAsk(inFlight, r.pod, func() lib.ScheduleAnswer {
+		return r.g.handleScheduleAsk(context.Background(), r.pod, ask)
+	}, func(data []byte) error {
 		responded = true
 		var ans lib.ScheduleAnswer
 		if err := json.Unmarshal(data, &ans); err != nil || ans.Code != lib.ScheduleCodeOK {
