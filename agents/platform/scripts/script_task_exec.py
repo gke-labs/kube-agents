@@ -1,9 +1,10 @@
 """Run a command from a helper script task on a profile worker, through the credential broker.
 
-A script-run task on a profile worker has no shell sandbox. Its environment is
-the worker's script hand-off (a2a/worker-adapter/script.go scriptHandoffEnv):
-PATH with the credential-proxy shims first, HOME, the CREDENTIAL_PROXY_*
-variables, and its KA_PARAM_* values. So `kubectl` and `gcloud` here are the
+A script-run task on a profile worker has no shell sandbox. The worker's own
+variables in its environment are its script hand-off (a2a/worker-adapter/
+script.go scriptHandoffEnv): PATH with the credential-proxy shims first, HOME
+and the CREDENTIAL_PROXY_* variables. It also gets its KA_PARAM_* values and
+its delegate and settings files, none of which a command needs. So `kubectl` and `gcloud` here are the
 shims, sent to the broker's /v1/exec under the task's own credential, and a
 cluster task's credential holds every kubectl read to its target cluster
 (task_confinement injects the target's --context). No KUBECONFIG is passed:
@@ -22,7 +23,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 
 #: The variables a script task's command keeps: the worker's script hand-off
-#: (scriptHandoffEnv), which is all a script process is given.
+#: (scriptHandoffEnv), the worker's own variables a script is given.
 HANDOFF_ENV = (
     "PATH",
     "HOME",
