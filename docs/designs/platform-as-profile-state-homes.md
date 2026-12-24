@@ -640,6 +640,18 @@ For the owner of the dial and post-merge code:
     approver. No recommendation for the updates of the check job, for where that job runs and for
     who labels a candidate. What is missing is the owner's plan for that job after the scheduler
     moves.
+    On 2026-12-17, option (a) became the working answer for this question, and the question stays
+    with the owner of the dial and post-merge code
+    ([the comment](https://github.com/gke-labs/kube-agents/issues/6673#issuecomment-7818192139)).
+    On 2026-12-18 the security approver decided one route of that working answer, the insert of the
+    record through the listener
+    ([the answer](https://github.com/gke-labs/kube-agents/issues/6673#issuecomment-7848150228)):
+    "yes, with conditions. It's a new listener route and broker-to-listener call, approved as: exactly one insert-only route, with no update or delete; the key is accepted on that route alone; conformance rows and mutations updated; the listener off by default; the broker sets the kind only for kinds it knows. A failed insert means no record and no earned auto-merge."
+    On 2026-12-22 the security approver confirmed three readings of the answer of 2026-12-18
+    ([the record](https://github.com/gke-labs/kube-agents/issues/6673#issuecomment-8003205032)):
+    "The broker sets the kind only for fix-recipe kinds and writes no placeholder row. A failed insert means that merge doesn't count toward the offer. And the broker writes the record only for a profile's proposals at first, with the hook staying the writer for the platform's."
+    The answer of 2026-12-18 is for the record insert alone: it names no route for the count of
+    opened proposals and none for the updates of the check job.
 
     Reason: the broker serves each `proposal-create` of each caller, so the write no longer
     depends on a plugin in the worker. A record still needs the finding id, the cluster, the
