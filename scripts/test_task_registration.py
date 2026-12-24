@@ -1262,6 +1262,27 @@ class TestTheRulesReject(unittest.TestCase):
         problems = self._validate(watcher_submit=True, writes_alone=True)
         self.assertTrue(any("a writing case cannot turn the switch on" in p for p in problems), problems)
 
+    def test_a_case_whose_checks_request_a_pull_request_cannot_turn_the_switch_on(self):
+        # No requested_pull_requests key: the runner counts the case's own requesting checks.
+        for check_type in sorted(validator.REQUESTING_CHECK_TYPES):
+            with self.subTest(check_type=check_type):
+                spec = self._entry(check={"type": check_type})
+                self.assertNotIn("requested_pull_requests", self.VALID)
+                problems = self._validate(watcher_submit=True, verification_spec=spec)
+                self.assertTrue(any("whose checks request a pull request" in p for p in problems), problems)
+        nested = self._entry(check={"checks": [{"type": "report_contains", "required_phrases": ["x"]}, {"type": "pull_request_opened"}]})
+        problems = self._validate(watcher_submit=True, verification_spec=nested)
+        self.assertTrue(any("whose checks request a pull request" in p for p in problems), problems)
+
+    def test_a_stopped_ask_cannot_turn_the_switch_on(self):
+        # The directives as stop_hook spells them (scripts/test_eval_rosters.py holds eval_rosters' copy to it).
+        rosters = validator.eval_rosters
+        for directive in (rosters.STOP_DIRECTIVE, rosters.MID_TURN_DIRECTIVE, rosters.CARD_WAIT_DIRECTIVE):
+            with self.subTest(directive=directive):
+                prompt = f"{directive}\nCheck the cluster."
+                problems = self._validate(watcher_submit=True, prompt=prompt)
+                self.assertTrue(any("on a stopped ask" in p for p in problems), problems)
+
     def test_an_unreadable_platform_roster_is_a_case_error_naming_it(self):
         # A CaseError, which the lint's per-case loop reports, not a traceback that hides every case.
         for text in ("{trailing,}", "null", '{"jobs": {"compliance-audit": {}}}'):

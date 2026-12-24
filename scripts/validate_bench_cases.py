@@ -2867,10 +2867,22 @@ def validate_case(
             if other in spec:
                 problems.append(f"'watcher_submit:' and '{other}:' in one case: the runner runs each in a phase of its own; declare one")
         # A writer's repetitions each start from a reset repository, which only
-        # the writers' phase gives them; the switch's phase runs none.
+        # the writers' phase gives them; the switch's phase runs none. The
+        # writers are the runner's phase-one set (unit_phase in
+        # hack/ci-eval-pr.sh): a case whose own checks or key request a pull
+        # request (INJECT_LANE_REQUESTING, from lane.py), a stopped ask
+        # (STOPPED_ASK_CASES, from the prompt's first line as stop_hook reads
+        # it) and a writes_alone case.
         for other in ("writes_alone", "requested_pull_requests"):
             if spec.get(other):
                 problems.append(f"'watcher_submit:' and '{other}:' in one case: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
+        if _requesting_leaves(spec.get("verification_spec")) > 0:
+            problems.append("'watcher_submit:' on a case whose checks request a pull request: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
+        asked_prompt = asked.get("prompt")
+        if isinstance(asked_prompt, str) and asked_prompt.strip().partition("\n")[0].startswith(
+            (eval_rosters.STOP_DIRECTIVE, eval_rosters.MID_TURN_DIRECTIVE, eval_rosters.CARD_WAIT_DIRECTIVE)
+        ):
+            problems.append("'watcher_submit:' on a stopped ask: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
 
     # The expected-fail marker. bench-gate inverts a marked case's verdict,
     # and its loader (bench/kube_agents_bench/cases.py, _coerce_bool) refuses
