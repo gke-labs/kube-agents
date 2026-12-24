@@ -19,7 +19,7 @@ the step leaving a module's workflow, a gate or `continue-on-error` of its own
 a Go module `make gosec` does not reach, an operator `-exclude=` list that
 differs between the Makefile and the workflow that scans the operator, and a
 gosec step in any other workflow, which is the shape that misled the reader of
-#5228's checks. A pool copy of a module check is the one exception.
+#5228's checks.
 """
 
 import re
@@ -32,12 +32,6 @@ from tests.test_workflow_pins_and_fork_guards import REPO_ROOT, WORKFLOWS_DIR, _
 
 #: The scanner, as a `run:` command or as the action upstream documents.
 _GOSEC_MARKERS = ("github.com/securego/gosec", "securego/gosec@")
-#: Workflows that copy a module check's job onto the self-hosted runner pool as a
-#: check that is not required. A copy runs its hosted job's steps, the scan
-#: among them, with no condition or `continue-on-error` of its own on the job
-#: or the step (tests/test_go_tests_pool_copy.py holds that), so a red scan
-#: there is red in the module check too, which is the one that blocks.
-_POOL_COPY_WORKFLOWS = frozenset({"go-tests-pool.yml"})
 #: The one tool-only module that pins gosec; every scan builds from it (`go -C <here>`).
 _PIN_MODULE = "hack/gosec"
 #: The operator module, which needs the short-symlink workaround and `-exclude=` list.
@@ -183,7 +177,7 @@ class GosecInModuleChecksTest(unittest.TestCase):
     def test_gosec_runs_in_no_other_workflow(self) -> None:
         module_workflows = {name for name, _step, _key in _MODULE_CHECKS.values()}
         for path in _workflow_files(WORKFLOWS_DIR):
-            if path.name in module_workflows or path.name in _POOL_COPY_WORKFLOWS:
+            if path.name in module_workflows:
                 continue
             with self.subTest(workflow=path.name):
                 _text, doc = _load(path)

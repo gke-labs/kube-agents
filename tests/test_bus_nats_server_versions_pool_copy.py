@@ -17,12 +17,12 @@ that cannot run on the pool as the hosted job writes them:
 Each of those differences is held to its exact form, so the hosted job
 dropping `sudo` or its cache fails here until the copy drops the difference.
 It also holds the triggers, so the copies stay out of the merge queue and off
-main. The helpers are `tests/test_go_tests_pool_copy.py`'s.
+main. The helpers are in `tests/_pool_copy.py`.
 """
 
 import unittest
 
-from tests import test_go_tests_pool_copy as go_copy
+from tests import _pool_copy as pool_copy
 
 _HOSTED_FILE = "bus-nats-server-versions.yml"
 _COPY_FILE = "bus-nats-server-versions-pool.yml"
@@ -72,8 +72,8 @@ def _as_the_copy_runs_it(step: dict) -> dict:
 
 class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.copy = go_copy._doc(go_copy._WORKFLOWS / _COPY_FILE)
-        self.hosted = go_copy._doc(go_copy._WORKFLOWS / _HOSTED_FILE)
+        self.copy = pool_copy._doc(pool_copy._WORKFLOWS / _COPY_FILE)
+        self.hosted = pool_copy._doc(pool_copy._WORKFLOWS / _HOSTED_FILE)
 
     def _pairs(self):
         for job in _JOBS:
@@ -83,8 +83,8 @@ class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
         for job, copy, hosted in self._pairs():
             with self.subTest(job=job):
                 self.assertEqual(
-                    [go_copy._comparable(step) for step in copy["steps"]],
-                    [go_copy._comparable(_as_the_copy_runs_it(step)) for step in hosted["steps"]],
+                    [pool_copy._comparable(step) for step in copy["steps"]],
+                    [pool_copy._comparable(_as_the_copy_runs_it(step)) for step in hosted["steps"]],
                 )
 
     def test_the_hosted_job_still_has_each_step_the_copy_rewrites(self) -> None:
@@ -94,11 +94,11 @@ class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
         (crane,) = [step for step in steps if step.get("name") == _CRANE_STEP]
         self.assertEqual(crane["run"].count(_HOSTED_CRANE_INSTALL), 1)
         self.assertEqual(len([step for step in steps if str(step.get("uses")).startswith(_CACHE_ACTION)]), 1)
-        self.assertEqual(len([step for step in steps if go_copy._saves_a_cache(step)]), 1)
+        self.assertEqual(len([step for step in steps if pool_copy._saves_a_cache(step)]), 1)
 
     def test_the_copy_filters_on_the_hosted_paths_and_on_the_copy(self) -> None:
-        hosted_filter = go_copy._filter(self.hosted["jobs"][_FILTER_JOB])
-        copy_filter = go_copy._filter(self.copy["jobs"][_FILTER_JOB])
+        hosted_filter = pool_copy._filter(self.hosted["jobs"][_FILTER_JOB])
+        copy_filter = pool_copy._filter(self.copy["jobs"][_FILTER_JOB])
         self.assertEqual(list(copy_filter), list(hosted_filter))
         for key, hosted_paths in hosted_filter.items():
             self.assertNotIn(_COPY_FILTER_PATH, hosted_paths)
@@ -111,17 +111,17 @@ class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
         for job, copy, hosted in self._pairs():
             with self.subTest(job=job):
                 self.assertEqual(
-                    go_copy._without(copy, _JOB_KEYS_THE_COPY_SETS),
-                    go_copy._without(hosted, _JOB_KEYS_THE_COPY_SETS),
+                    pool_copy._without(copy, _JOB_KEYS_THE_COPY_SETS),
+                    pool_copy._without(hosted, _JOB_KEYS_THE_COPY_SETS),
                 )
-                self.assertEqual(copy["runs-on"], go_copy._POOL_LABEL)
-                self.assertIn(hosted["runs-on"], go_copy._HOSTED_LABELS)
+                self.assertEqual(copy["runs-on"], pool_copy._POOL_LABEL)
+                self.assertIn(hosted["runs-on"], pool_copy._HOSTED_LABELS)
                 self.assertEqual(copy["name"], hosted["name"] + _NAME_SUFFIX)
                 self.assertEqual(copy["if"], _REPOSITORY_GUARD)
                 self.assertNotIn("if", hosted)
         self.assertEqual(
-            go_copy._without(self.copy, _WORKFLOW_KEYS_THE_COPY_SETS),
-            go_copy._without(self.hosted, _WORKFLOW_KEYS_THE_COPY_SETS),
+            pool_copy._without(self.copy, _WORKFLOW_KEYS_THE_COPY_SETS),
+            pool_copy._without(self.hosted, _WORKFLOW_KEYS_THE_COPY_SETS),
         )
         self.assertNotEqual(self.copy["name"], self.hosted["name"])
 
@@ -131,10 +131,10 @@ class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
                 with self.subTest(job=job, step=step.get("name")):
                     self.assertFalse(str(step.get("uses")).startswith(_CACHE_ACTION))
                     self.assertNotIn(_ROOT_COMMAND, step.get("run", ""))
-                    if go_copy._saves_a_cache(step):
+                    if pool_copy._saves_a_cache(step):
                         self.assertIs(step["with"].get("cache"), False)
                         self.assertNotIn("cache-dependency-path", step["with"])
-        self.assertTrue([step for step in self.copy["jobs"][_TEST_JOB]["steps"] if go_copy._saves_a_cache(step)])
+        self.assertTrue([step for step in self.copy["jobs"][_TEST_JOB]["steps"] if pool_copy._saves_a_cache(step)])
 
     def test_the_copies_are_the_only_jobs_and_the_hosted_jobs_all_have_one(self) -> None:
         self.assertEqual(sorted(self.copy["jobs"]), sorted(_JOBS))
@@ -142,7 +142,7 @@ class BusNatsServerVersionsPoolCopyTest(unittest.TestCase):
 
     def test_the_copies_run_for_pull_requests_to_main_and_nothing_else(self) -> None:
         # PyYAML reads an unquoted `on:` key as the boolean True (YAML 1.1).
-        self.assertEqual(self.copy.get("on", self.copy.get(True)), go_copy._COPY_TRIGGERS)
+        self.assertEqual(self.copy.get("on", self.copy.get(True)), pool_copy._COPY_TRIGGERS)
 
 
 if __name__ == "__main__":

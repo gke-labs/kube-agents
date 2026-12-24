@@ -363,7 +363,6 @@ WATCHED_WORKFLOWS = (
     "Documentation Checks",
     "Documentation Freshness Check",
     "GHES Proxy Tests",
-    "Go Tests on the self-hosted pool",
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
     "License Check",

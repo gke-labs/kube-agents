@@ -41,6 +41,7 @@ _HOSTED_LABEL = "ubuntu-24.04"
 _POOL_IN_UPSTREAM_ONLY = f"${{{{ github.repository == '{_UPSTREAM}' && '{_POOL_LABEL}' || '{_HOSTED_LABEL}' }}}}"
 _REQUIRED_JOBS_ON_THE_POOL = {
     ("a2a-test.yml", "test"): _POOL_IN_UPSTREAM_ONLY,
+    ("k8s-operator-test.yml", "test"): _POOL_IN_UPSTREAM_ONLY,
     ("k8sapiproxy-test.yml", "test"): _POOL_IN_UPSTREAM_ONLY,
     ("python-tests.yml", "test-shard"): _POOL_IN_UPSTREAM_ONLY,
 }
