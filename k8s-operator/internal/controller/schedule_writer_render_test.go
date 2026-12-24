@@ -126,6 +126,11 @@ func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
 	if _, n := envValueCount(credentialProxySessionRevocationsEnv(on), a2aMintRunClaimsEnvVar); n != 1 {
 		t.Fatal("with schedules on the broker has no schedule switch; the check below would prove nothing")
 	}
+	keyed := buildA2AGatewayDeployment(on)
+	withA2AGatewayTaskSigningKeys(on, keyed, "PUBKEY")
+	if _, n := envValueCount(gatewayContainer(t, keyed).Env, a2aCalloutTaskSigningKeysEnvVar); n != 1 {
+		t.Fatal("with schedules on the gateway has no task-signing key; the check below would prove nothing")
+	}
 	t.Setenv(AgentSchedulesEnvVar, "false")
 	if verbs := gatewayScheduleWriteVerbs(on); len(verbs) != 0 {
 		t.Errorf("with AgentSchedules off the gateway still writes them: %v", verbs)

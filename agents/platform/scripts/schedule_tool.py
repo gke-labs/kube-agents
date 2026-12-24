@@ -23,8 +23,9 @@ route fails closed.
 The broker offers the tool only while SCHEDULE_TOOL_ENV is "true" in the
 broker's own environment, read the way the gateway reads its copy
 (gateway.EnvMintRunClaims): the requester and interactive claims the tool
-rests on exist only while the gateway mints them. The operator renders it on
-the broker and the gateway together, where run claims are on. With it off,
+rests on exist only while the gateway mints them. The operator renders the
+broker's copy only where the gateway's is on, AgentSchedules is on and the
+session cluster view is on (scheduleToolServed). With it off,
 the route answers with the relay's refusal for a server it doesn't know.
 
 Standard library only, like `mcp_policy`, whose reply shapes this reuses.

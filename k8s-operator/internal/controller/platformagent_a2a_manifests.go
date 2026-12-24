@@ -11252,8 +11252,9 @@ func withA2AGatewayCreatorPolicyUID(agent *agentv1alpha1.PlatformAgent, dep *app
 }
 
 // withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
-// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
-// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
+// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while the schedule
+// writer is rendered (scheduleWriterRendered: AgentSchedules on, run claims
+// minted and the session cluster view on): the schedule tool's writer verifies a dispatcher's
 // claims-only credential with it (a2a/gateway/schedule_writer.go). The public
 // half only, as the callout and the broker get it. Off, or with no key, the
 // gateway gets nothing, renders the Deployment it had, and verifies session
