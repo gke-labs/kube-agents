@@ -297,7 +297,7 @@ func TestARecordThatCannotBeWrittenRecordsWhy(t *testing.T) {
 			t.Fatal(err)
 		}
 		// A try that can't go back: the give-up.
-		if r.g.scheduledRecordFailed(r.g.scheduledStore(ctx), key, terminalTry{}, storeErr, nil, scheduledPosting) {
+		if r.g.scheduledRecordFailed(r.g.scheduledStore(ctx), key, terminalTry{}, storeErr, nil, scheduledPosting, false) {
 			t.Fatalf("%s: handed back", tc.taskID)
 		}
 		rep := readScheduledReport(t, r, "compliance-audit", tc.taskID)

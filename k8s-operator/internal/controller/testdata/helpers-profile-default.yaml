@@ -50,6 +50,8 @@ spec:
       required: false
     - name: interval_hours
       required: false
+    - name: cluster_name
+      required: false
   scripts:
     - name: feedback-prompt
       path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
@@ -60,6 +62,9 @@ spec:
     - name: sa-role-watch
       path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
       timeoutSeconds: 600
+    - name: eod-event-watcher-daily-report
+      path: /opt/kube-agents/scripts/helpers/eod_report_generator.py
+      timeoutSeconds: 300
   lifecycle:
     activeDeadlineSeconds: 3000
     ttlSecondsAfterFinished: 600

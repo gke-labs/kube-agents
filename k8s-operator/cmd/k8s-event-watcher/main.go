@@ -125,7 +125,7 @@ const (
 	// in a few minutes; the gate costs the queued clusters time, not events.
 	defaultInitialListConcurrency = 4
 	// defaultProfilesRescan is how often the profiles directory is read again
-	// after boot (see runProfileReload): a minute is well inside the two in
+	// after boot (see runWatchSetReload): a minute is well inside the two in
 	// which a newly onboarded cluster is expected to be watched, and far above
 	// the cost of a directory read plus a describe per new profile.
 	defaultProfilesRescan = time.Minute
@@ -203,9 +203,23 @@ type flags struct {
 	inCluster   bool
 	kubeconfig  string
 	profilesDir string
-	// profilesRescan is how often --profiles-dir is read again after boot, to
-	// start watchers for profiles written since and stop those for profiles
-	// removed; 0 reads it once, as before the reload existed.
+	// Scope ConfigMap discovery flags (all three set together, or all empty).
+	// Empty by default so today's installs remain byte-identical.
+	scopeFile         string
+	resolvedScopeFile string
+	scopeClustersFile string
+	// managementProject and clusterLocation identify the install's management
+	// project (for scope.json evaluation) and, together with --cluster-name,
+	// give the direct --in-cluster/--kubeconfig watch an exact identity triple.
+	managementProject string
+	clusterLocation   string
+	// scopeReader supplies validated scope snapshots when scope discovery is
+	// enabled. Populated once at startup via NewFileScopeReader in realMain()
+	// when the three scope file flags are set, or injected directly in tests.
+	scopeReader clusterprofiles.ScopeReader
+	// profilesRescan is how often --profiles-dir (and the scope ConfigMap
+	// files, when set) are read again after boot, to start watchers for
+	// clusters added since and stop those removed or excluded; 0 reads once.
 	profilesRescan time.Duration
 	// initialListConcurrency is the slot count of the process-wide listGate;
 	// 0 is ungated.
@@ -262,9 +276,14 @@ func parseFlags(args []string) (*flags, error) {
 	fs.BoolVar(&f.inCluster, "in-cluster", false, "Use in-cluster service account credentials. Auto-detected inside a pod.")
 	fs.StringVar(&f.kubeconfig, "kubeconfig", "", "Explicit kubeconfig path (single cluster). Used outside a pod.")
 	fs.StringVar(&f.profilesDir, "profiles-dir", "", "Hermes profiles directory (normally /opt/data/profiles). Enables multi-cluster fan-in: every Cluster Agent profile found becomes a watched cluster, addressed by asking the GKE API about that profile's cluster_identity. Combines with --in-cluster / --kubeconfig, which add one directly-reachable cluster on top; that combination also requires --cluster-name to name it.")
-	fs.DurationVar(&f.profilesRescan, "profiles-rescan", defaultProfilesRescan, "How often --profiles-dir is read again after startup. A Cluster Agent profile written since the last read starts a watcher, one skipped on an earlier read (a GKE lookup refused with 429 or 5xx) is tried again, and one removed stops its watcher and snapshots its dedup cache. --alert-exclude-file is read again on the same interval. 0 = read the directory once, at startup.")
+	fs.StringVar(&f.scopeFile, "scope-file", "", "Path to the operator-rendered scope.json ConfigMap file (e.g. /etc/kube-agents/scope.json). Must be set together with --resolved-scope-file and --scope-clusters-file to enable scope ConfigMap cluster discovery.")
+	fs.StringVar(&f.resolvedScopeFile, "resolved-scope-file", "", "Path to the scope publisher's resolved-scope.json ConfigMap file (e.g. /etc/kube-agents-resolved/resolved-scope.json). Must be set together with --scope-file and --scope-clusters-file.")
+	fs.StringVar(&f.scopeClustersFile, "scope-clusters-file", "", "Path to the scope publisher's gzipped scope-clusters.json.gz ConfigMap file (e.g. /etc/kube-agents-scope-clusters/scope-clusters.json.gz). Must be set together with --scope-file and --resolved-scope-file.")
+	fs.StringVar(&f.managementProject, "management-project", "", "Optional management project ID for scope evaluation (always in scope and exempt from exclude.projects) and, with --cluster-location and --cluster-name, exact direct-cluster identity matching.")
+	fs.StringVar(&f.clusterLocation, "cluster-location", "", "Optional GKE location (region or zone) of the directly-watched cluster. Requires --management-project and --cluster-name.")
+	fs.DurationVar(&f.profilesRescan, "profiles-rescan", defaultProfilesRescan, "How often --profiles-dir and the scope ConfigMap files are read again after startup. A cluster added since the last read starts a watcher, one skipped on an earlier read (a GKE lookup refused with 429 or 5xx) is tried again, and one removed or excluded stops its watcher and snapshots its dedup cache. --alert-exclude-file is read again on the same interval. 0 = read once, at startup.")
 	fs.IntVar(&f.initialListConcurrency, "initial-list-concurrency", defaultInitialListConcurrency, "How many clusters may receive their initial Event state at once: the reflector's first list (every page of it, on a control plane without watch-list), or the initial events of its watch-list stream, and the relist after a 410 or a hold. Bounds the startup burst a fleet of large clusters makes on this container's memory; the rest wait their turn. 0 = no bound.")
-	fs.StringVar(&f.clusterName, "cluster-name", "", "Human-readable cluster name included in every inject payload (single-cluster mode only; with --profiles-dir the name comes from each profile's cluster_identity).")
+	fs.StringVar(&f.clusterName, "cluster-name", "", "Human-readable cluster name included in every inject payload (required in single-cluster mode and when combining --in-cluster or --kubeconfig with --profiles-dir or scope ConfigMap discovery).")
 
 	// Operational.
 	fs.StringVar(&f.logLevel, "log-level", "info", "One of: debug, info, warn, error.")
@@ -401,27 +420,106 @@ func (f *flags) validate() error {
 			return fmt.Errorf("--gateway-url must be an http:// or https:// URL with a host (got %q)", f.gatewayURL)
 		}
 	}
-	// Cluster sources are additive, not exclusive: --profiles-dir contributes
-	// every Cluster Agent profile, and --in-cluster / --kubeconfig contributes
-	// one directly-reachable cluster on top. The operator passes both, because
-	// the management cluster deliberately never gets a Cluster Agent profile
-	// (cluster_agent_reconcile.py excludes it) yet still has to be watched — it
-	// is where the platform agent itself runs.
+	// Scope ConfigMap discovery flags must be supplied as a complete triple or
+	// all left empty, so a partial mount never silently degrades to no scope.
+	scopeSet := 0
+	for _, v := range []string{f.scopeFile, f.resolvedScopeFile, f.scopeClustersFile} {
+		if v != "" {
+			scopeSet++
+		}
+	}
+	if scopeSet > 0 && scopeSet < 3 {
+		return errors.New("--scope-file, --resolved-scope-file, and --scope-clusters-file must all be set together")
+	}
+	if f.clusterLocation != "" {
+		if f.managementProject == "" {
+			return errors.New("--cluster-location requires --management-project")
+		}
+		if f.clusterName == "" {
+			return errors.New("--cluster-location requires --cluster-name")
+		}
+	}
+
+	// Cluster sources are additive, not exclusive: --profiles-dir and/or the
+	// scope ConfigMaps contribute remote clusters, and --in-cluster /
+	// --kubeconfig contributes one directly-reachable cluster on top.
 	//
 	// The one thing the combination needs is a name for that direct cluster:
-	// profile clusters are named by their cluster_identity, so an unnamed peer
+	// discovered clusters are named by their identity, so an unnamed peer
 	// alongside them would report an empty cluster label on every payload and
 	// metric.
 	if f.profilesDir != "" && (f.inCluster || f.kubeconfig != "") && f.clusterName == "" {
 		return errors.New("--cluster-name is required when combining --profiles-dir with --in-cluster or --kubeconfig (it names the directly-watched cluster; profile clusters are named by their cluster_identity)")
 	}
-	// With no profiles at all there is no cluster_identity to fall back on, so
-	// the name is the only source of cluster identity the watcher has.
-	// In-cluster deploys always pass one; a hand-run or dry-run may not.
-	if f.profilesDir == "" && f.clusterName == "" {
+	if f.scopeEnabled() && (f.inCluster || f.kubeconfig != "") && f.clusterName == "" {
+		return errors.New("--cluster-name is required when combining --scope-file with --in-cluster or --kubeconfig (it names the directly-watched cluster)")
+	}
+	// With neither profiles nor scope ConfigMaps there is no discovered
+	// identity to fall back on, so the name is the only source of cluster
+	// identity the watcher has.
+	if !f.multiClusterEnabled() && f.clusterName == "" {
 		return errors.New("--cluster-name is required (it labels every inject payload and metric series)")
 	}
 	return nil
+}
+
+func (f *flags) scopeEnabled() bool {
+	return f.scopeReader != nil || (f.scopeFile != "" && f.resolvedScopeFile != "" && f.scopeClustersFile != "")
+}
+
+func (f *flags) resolvedScopeReader() clusterprofiles.ScopeReader {
+	if f == nil {
+		return nil
+	}
+	if f.scopeReader != nil {
+		return f.scopeReader
+	}
+	if f.scopeFile != "" && f.resolvedScopeFile != "" && f.scopeClustersFile != "" {
+		return clusterprofiles.NewFileScopeReader(f.scopeFiles(scopeClock))
+	}
+	return nil
+}
+
+func (f *flags) multiClusterEnabled() bool {
+	return f.profilesDir != "" || f.scopeEnabled()
+}
+
+func (f *flags) hasExplicitDirectIdentity() bool {
+	return f.managementProject != "" && !isAllDigits(f.managementProject) && f.clusterLocation != "" && f.clusterName != ""
+}
+
+// isAllDigits reports whether s is a numeric project number (all ASCII digits).
+// spec.harness.projectId accepts project numbers, whereas cluster_identity and
+// scope-clusters.json.gz carry project IDs, so a project number must not be
+// stamped as ProjectID or used for exact-triple direct matching.
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *flags) directTriple() clusterprofiles.Identity {
+	return clusterprofiles.Identity{
+		Project:  f.managementProject,
+		Location: f.clusterLocation,
+		Cluster:  f.clusterName,
+	}
+}
+
+func (f *flags) scopeFiles(now func() time.Time) clusterprofiles.ScopeFiles {
+	return clusterprofiles.ScopeFiles{
+		ScopeFile:         f.scopeFile,
+		ResolvedScopeFile: f.resolvedScopeFile,
+		ScopeClustersFile: f.scopeClustersFile,
+		ManagementProject: f.managementProject,
+		Now:               now,
+	}
 }
 
 // splitCSV parses a comma-separated string slice, trimming whitespace and ignoring empty items.
@@ -745,14 +843,17 @@ type targetCluster struct {
 	// derives it from the whole triple — so it doubles as the per-cluster
 	// filename for dedup snapshots, where the bare name would collide.
 	Profile string
-	// Source is the profile the direct entry was absorbed from, set by
-	// buildWatchSet at boot and by clusterSet.restartDirect on a rescan, and
-	// empty on every other entry. clusterSet records it as the owner of the
-	// direct cluster's identity, so a later copy of that profile is reported
-	// against the one that was absorbed rather than the first in directory
-	// order, which boot need not have chosen (a refused describe skips it).
-	Source string
-	Client clusterClient
+	// Source is the profile or scope key the direct entry was absorbed from,
+	// set by buildWatchSet at boot and by clusterSet.restartDirect on a rescan,
+	// and empty on every other entry. clusterSet records it as the owner of
+	// the direct cluster's identity, so a later copy of that profile is
+	// reported against the one that was absorbed rather than the first in
+	// directory order, which boot need not have chosen (a refused describe
+	// skips it). SourceFromScope records whether Source came from scope
+	// ConfigMap discovery rather than --profiles-dir.
+	Source          string
+	SourceFromScope bool
+	Client          clusterClient
 	// WatchClient is the client the Events watch is opened with: Client's
 	// twin with no pooled connections where Client shares the process's
 	// default transport (see watchConfig), else Client itself. Nil means
@@ -776,6 +877,17 @@ type targetCluster struct {
 	// would then not apply; that combination is not a deployed path, since the
 	// entrypoint passes --in-cluster with --profiles-dir.
 	Autopilot bool
+	// FromScope records explicitly that this entry was discovered from the
+	// scope ConfigMaps (discoverScopeClustersWanting) rather than from
+	// --profiles-dir. Watch lifecycle rules, dedup snapshot pairing, and
+	// duplicate-owner checks read this provenance directly instead of
+	// inferring it from Profile's string prefix.
+	FromScope bool
+	// ScopeBacked records that the scope ConfigMaps positively listed this
+	// cluster at boot (or that it was discovered from scope ConfigMaps), so
+	// dual-source rescans distinguish scope-backed clusters from profile-only
+	// clusters when a profile directory is deleted.
+	ScopeBacked bool
 }
 
 // identity names this cluster in logs and in the startup line, in the form
@@ -802,6 +914,78 @@ func (tc targetCluster) identity() string {
 // its Describe and TokenSource fields so the scan needs neither.
 var discovery clusterprofiles.Discoverer
 
+// scopeClock is the clock buildWatchSet uses when validating scope ConfigMaps;
+// nil uses time.Now. Replaced only in tests.
+var scopeClock func() time.Time
+
+// isReservedProfileName reports whether name is reserved by the watcher itself
+// (directProfile always, and the ScopeProfilePrefix namespace when scope
+// discovery is enabled) and therefore cannot be admitted from --profiles-dir.
+func isReservedProfileName(name string, reserveScopePrefix bool) bool {
+	return name == directProfile || (reserveScopePrefix && strings.HasPrefix(name, clusterprofiles.ScopeProfilePrefix))
+}
+
+// validateProfileName returns a Discoverer.ValidateProfile check that rejects
+// reserved profile directory names before Want, duplicate tracking, or GKE
+// describe runs.
+func validateProfileName(reserveScopePrefix bool) func(string) error {
+	return func(profile string) error {
+		if profile == directProfile {
+			return fmt.Errorf("the profile directory name %q is reserved for the directly reached cluster; rename the profile", directProfile)
+		}
+		if reserveScopePrefix && strings.HasPrefix(profile, clusterprofiles.ScopeProfilePrefix) {
+			return fmt.Errorf("the profile directory name %q uses the reserved %q prefix for scope-discovered clusters; rename the profile", profile, clusterprofiles.ScopeProfilePrefix)
+		}
+		return nil
+	}
+}
+
+func buildTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
+	// Defense-in-depth alongside Discoverer.ValidateProfile: the running set
+	// is keyed by profile and the direct entry's key is directProfile, so a
+	// profile directory of that name would share the key, and the snapshot
+	// file, with the direct cluster.
+	if err := validateProfileName(false)(c.Profile); err != nil {
+		return targetCluster{}, err
+	}
+	client, watchClient, err := newClusterClients(c.Config)
+	if err != nil {
+		return targetCluster{}, err
+	}
+	return targetCluster{
+		Name:        c.Identity.Cluster,
+		ProjectID:   c.Identity.Project,
+		Location:    c.Identity.Location,
+		Profile:     c.Profile,
+		Client:      client,
+		WatchClient: watchClient,
+		Autopilot:   c.Autopilot,
+	}, nil
+}
+
+func buildProfileTargetCluster(reserveScopePrefix bool) func(clusterprofiles.Cluster) (targetCluster, error) {
+	validate := validateProfileName(reserveScopePrefix)
+	return func(c clusterprofiles.Cluster) (targetCluster, error) {
+		// Defense-in-depth alongside Discoverer.ValidateProfile: when scope
+		// discovery is enabled, synthetic scope- keys share the running set
+		// and dedup snapshot namespace with --profiles-dir.
+		if err := validate(c.Profile); err != nil {
+			return targetCluster{}, err
+		}
+		return buildTargetCluster(c)
+	}
+}
+
+func buildScopeTargetCluster(c clusterprofiles.Cluster) (targetCluster, error) {
+	tc, err := buildTargetCluster(c)
+	if err != nil {
+		return targetCluster{}, err
+	}
+	tc.FromScope = true
+	tc.ScopeBacked = true
+	return tc, nil
+}
+
 // discoverClusterProfiles scans a Hermes profiles directory (normally
 // /opt/data/profiles) and returns one targetCluster per Cluster Agent profile
 // found. clusterprofiles.DiscoverAndBuild does the scanning, the addressing and
@@ -820,16 +1004,20 @@ var discovery clusterprofiles.Discoverer
 // "this cluster is not being watched" stays visible and alertable without
 // being fatal.
 func discoverClusterProfiles(ctx context.Context, dir string, m *metrics) ([]targetCluster, error) {
-	return discoverClusterProfilesWanting(ctx, dir, m, nil)
+	return discoverClusterProfilesWanting(ctx, dir, m, false, nil)
 }
 
 // discoverClusterProfilesWanting is discoverClusterProfiles with a Want: the
-// rescan (reconcileProfiles) passes one that excludes every cluster already
-// watched, so a profile it has already turned into a watcher costs no describe
-// on the next read and is never started twice. nil wants every cluster, which
-// is the boot scan.
-func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
+// rescan (reconcileProfiles / reconcileWatchSet) passes one that excludes every
+// cluster already watched, so a profile it has already turned into a watcher
+// costs no describe on the next read and is never started twice. nil wants
+// every cluster, which is the boot scan. When reserveScopePrefix is true
+// (scope discovery enabled), profile directories starting with
+// ScopeProfilePrefix are skipped like directProfile so they cannot collide
+// with synthetic scope keys or snapshot filenames.
+func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics, reserveScopePrefix bool, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
 	d := discovery
+	d.ValidateProfile = validateProfileName(reserveScopePrefix)
 	d.Want = want
 	scan, err := clusterprofiles.DiscoverAndBuild(ctx, d, dir, clusterprofiles.ScanOptions{
 		Component:   componentName,
@@ -837,30 +1025,27 @@ func discoverClusterProfilesWanting(ctx context.Context, dir string, m *metrics,
 		OnSkip: func(profile string, _ error) {
 			m.clusterDiscoveryErrors.WithLabelValues(profile).Inc()
 		},
-	}, func(c clusterprofiles.Cluster) (targetCluster, error) {
-		// The running set is keyed by profile and the direct entry's key is
-		// directProfile, so a profile directory of that name would share the
-		// key, and the snapshot file, with the direct cluster: on a rescan it
-		// would read as the direct entry's identity changing and stop the
-		// host's watcher. Discover admits any directory carrying a complete
-		// cluster_identity, so the name is refused here, as a skip.
-		if c.Profile == directProfile {
-			return targetCluster{}, fmt.Errorf("the profile directory name %q is reserved for the directly reached cluster; rename the profile", directProfile)
-		}
-		client, watchClient, err := newClusterClients(c.Config)
-		if err != nil {
-			return targetCluster{}, err
-		}
-		return targetCluster{
-			Name:        c.Identity.Cluster,
-			ProjectID:   c.Identity.Project,
-			Location:    c.Identity.Location,
-			Profile:     c.Profile,
-			Client:      client,
-			WatchClient: watchClient,
-			Autopilot:   c.Autopilot,
-		}, nil
-	})
+	}, buildProfileTargetCluster(reserveScopePrefix))
+	if err != nil {
+		return nil, err
+	}
+	return scan.Built, nil
+}
+
+// discoverScopeClustersWanting turns validated scope ConfigMap cluster
+// identities into targetCluster entries through the exact same GKE describe,
+// broker, and client-build pipeline as discoverClusterProfilesWanting, tagging
+// every built entry with FromScope=true and ScopeBacked=true.
+func discoverScopeClustersWanting(ctx context.Context, candidates []clusterprofiles.ProfileIdentity, m *metrics, want func(clusterprofiles.Identity) bool) ([]targetCluster, error) {
+	d := discovery
+	d.Want = want
+	scan, err := clusterprofiles.DiscoverIdentitiesAndBuild(ctx, d, candidates, clusterprofiles.ScanOptions{
+		Component:   componentName,
+		Consequence: skipConsequence,
+		OnSkip: func(profile string, _ error) {
+			m.clusterDiscoveryErrors.WithLabelValues(profile).Inc()
+		},
+	}, buildScopeTargetCluster)
 	if err != nil {
 		return nil, err
 	}
@@ -1618,6 +1803,10 @@ func realMain(argv []string) error {
 		startAlertExcludeFile(ctx, f.alertExcludeFile, f.profilesRescan, filter, m)
 	}
 
+	if f.scopeEnabled() && f.scopeReader == nil {
+		f.scopeReader = clusterprofiles.NewFileScopeReader(f.scopeFiles(scopeClock))
+	}
+
 	clusters, err := buildWatchSet(ctx, f, m)
 	if err != nil {
 		return err
@@ -1680,13 +1869,20 @@ func realMain(argv []string) error {
 		return fmt.Errorf("no clusters could be started: all %d failed to build a dedup cache", len(clusters))
 	}
 
-	// The directory was read once above; from here it is read again every
-	// --profiles-rescan, so a cluster onboarded after boot, or one whose GKE
-	// lookup was refused at boot, is watched without a restart, and one torn
-	// down stops being watched (see reconcileProfiles).
-	if f.profilesDir != "" && f.profilesRescan > 0 {
-		log.Printf("k8s-event-watcher: re-reading %s every %s for profiles added, retried or removed (--profiles-rescan)", f.profilesDir, f.profilesRescan)
-		go runProfileReload(ctx, set, f.profilesDir, f.profilesRescan)
+	// The cluster sources were read once above; from here they are read again
+	// every --profiles-rescan, so a cluster added after boot, or one whose GKE
+	// lookup was refused at boot, is watched without a restart, and one removed
+	// or excluded stops being watched (see reconcileWatchSet / reconcileProfiles).
+	if f.multiClusterEnabled() && f.profilesRescan > 0 {
+		switch {
+		case f.profilesDir != "" && f.scopeEnabled():
+			log.Printf("k8s-event-watcher: re-reading %s and scope ConfigMaps every %s for clusters added, retried, removed or excluded (--profiles-rescan)", f.profilesDir, f.profilesRescan)
+		case f.scopeEnabled():
+			log.Printf("k8s-event-watcher: re-reading scope ConfigMaps every %s for clusters added, retried, removed or excluded (--profiles-rescan)", f.profilesRescan)
+		default:
+			log.Printf("k8s-event-watcher: re-reading %s every %s for profiles added, retried or removed (--profiles-rescan)", f.profilesDir, f.profilesRescan)
+		}
+		go runWatchSetReload(ctx, set, f.profilesRescan)
 	}
 
 	// The fleet's shape, measured now and every --fleet-shape-interval over
@@ -1742,105 +1938,199 @@ func realMain(argv []string) error {
 // additive rather than exclusive:
 //
 //   - --profiles-dir contributes one entry per Cluster Agent profile.
+//   - The scope ConfigMap triple (--scope-file, --resolved-scope-file,
+//     --scope-clusters-file, or an injected ScopeReader) contributes one entry
+//     per admitted cluster in the validated scope snapshot, deduplicated by
+//     (project, location, cluster) against --profiles-dir; when enabled, an
+//     absent --profiles-dir does not fail startup and profile directories using
+//     the reserved scope- prefix are skipped like direct.
 //   - --in-cluster / --kubeconfig contributes one directly-reachable cluster.
-//     Absent --profiles-dir this is the only source, which is the original
-//     single-cluster behavior.
+//     Absent --profiles-dir and scope discovery this is the only source, which
+//     is the original single-cluster behavior.
 //
-// The operator passes both, and the management cluster is reached through both:
-// it runs the platform agent, so --in-cluster covers it from the first second of
-// a fresh install, and cluster_agent_reconcile.py now also gives it a Cluster
-// Agent profile like every other cluster in the project.
+// The operator passes --in-cluster alongside --profiles-dir (and/or scope
+// ConfigMaps), so the management cluster is covered by the direct source from
+// the first second of a fresh install and also appears in discovery once
+// reconciled or published.
 //
-// Which means the two sources overlap, and the overlap has to be resolved here.
-// Each watched cluster gets its OWN dedup cache (see the loop in run), and
-// EventKey is (UID, reason) with no cluster in it, so two entries for one
-// cluster are not deduplicated anywhere downstream: the same pod crash would
-// raise two alerts, open two sessions, and burn two slots of the daily ceiling.
+// Which means the direct and discovered sources overlap, and the overlap has
+// to be resolved here. Each watched cluster gets its OWN dedup cache (see
+// clusterSet.start), and EventKey is (UID, reason) with no cluster in it, so
+// two entries for one cluster are not deduplicated anywhere downstream: the
+// same pod crash would raise two alerts, open two sessions, and burn two slots
+// of the daily ceiling.
 //
 // The two entries are not interchangeable, so which one survives matters. The
-// profile carries the project/location/cluster identity that stamps the payload
-// and labels every metric; the direct entry knows only a name. But the profile
-// also carries a credential that can be refused: it authenticates as a GSA
-// (the broker's, through the credential proxy, or the pod's without one), so a
-// permission set without roles/container.viewer, or master authorized networks
-// that exclude that identity's egress, denies it. The direct entry uses the
-// pod's own service account against kubernetes.default.svc and never leaves the
-// cluster.
+// discovered entry carries the project/location/cluster identity (and
+// Autopilot bit) that stamps the payload and labels every metric; the direct
+// entry knows only a name unless --management-project and --cluster-location
+// are given. But the discovered entry also carries a credential that can be
+// refused: it authenticates as a GSA (the broker's, through the credential
+// proxy, or the pod's without one), so a permission set without
+// roles/container.viewer, or master authorized networks that exclude that
+// identity's egress, denies it. The direct entry uses the pod's own service
+// account against kubernetes.default.svc and never leaves the cluster.
 //
-// Nothing here would notice the difference. discoverClusterProfiles contacts
-// the GKE API for the control plane's address, but nothing exercises that
-// address until the informer's initial list — so a profile still displaces on
-// the strength of an answer that says where the cluster is rather than one that
+// Nothing here would notice the difference. Discovery contacts the GKE API for
+// the control plane's address, but nothing exercises that address until the
+// informer's initial list — so a discovered entry still displaces on the
+// strength of an answer that says where the cluster is rather than one that
 // says the cluster will talk to us, and by the time it will not, the entry it
-// displaced is gone. On a single-cluster install that leaves a watch set of one,
-// and a watch set of one that never syncs trips the initialSyncGrace check in
-// run: the process exits and the pod crashloops watching nothing. On a fleet it
-// is quieter and worse — the peers sync, nothing restarts, and the one cluster
-// whose failure breaks everything else is silently unmonitored.
+// displaced is gone. On a single-cluster install that leaves a watch set of
+// one, and a watch set of one that never syncs trips the initialSyncGrace
+// check in realMain: the process exits and the pod crashloops watching
+// nothing. On a fleet it is quieter and worse — the peers sync, nothing
+// restarts, and the one cluster whose failure breaks everything else is
+// silently unmonitored.
 //
-// So the direct entry wins and takes the profile's identity triple with it.
-// Reachability is the half that cannot be reconstructed; project and location are
-// the half that can. The profile is untouched — it is still the agent that
-// answers the triage, it is just not how the events are read.
+// So the direct entry wins and takes the discovered entry's identity triple
+// and Autopilot bit with it. Reachability is the half that cannot be
+// reconstructed; project and location are the half that can.
 //
-// Unless the name is ambiguous. The direct entry can only match on the bare
-// name, and two profiles can share one, so a collision makes the match a guess:
-// the watch set then keeps every profile and drops the direct entry instead.
+// When both --management-project (non-numeric) and --cluster-location are set
+// (explicit direct identity), buildWatchSet stamps the full triple onto the
+// direct entry at boot and matches/absorbs only that exact triple, avoiding
+// bare-name collisions across projects or locations. Otherwise matching falls
+// back to the bare --cluster-name (narrowed to --management-project when a
+// non-numeric project ID is given), and if two candidates or an excluded
+// same-name cluster make the match ambiguous, the watch set keeps the
+// discovered entries and drops the direct entry instead.
 func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, error) {
 	var clusters []targetCluster
-	// Cluster name -> every profile with that name. A slice because the name is
-	// not unique: GKE names are unique per (project, location), so one project
-	// with two regions is enough to collide.
+	// Cluster name -> every discovered cluster with that name. A slice because
+	// the name is not unique: GKE names are unique per (project, location), so
+	// one project with two regions is enough to collide.
 	profilesNamed := make(map[string][]targetCluster)
+	seenIdentities := make(map[string]bool)
 
+	scopeReader := f.resolvedScopeReader()
+	var scopeSnap clusterprofiles.ScopeSnapshot
+	if scopeReader != nil {
+		scopeSnap = scopeReader.Read(ctx)
+		if len(scopeSnap.MalformedExcludeGlobs) > 0 {
+			log.Printf("k8s-event-watcher: scope.json contains malformed exclude.projects glob(s) %q (%v); skipping invalid patterns when checking exclusions and failing closed on new non-management admissions", scopeSnap.MalformedExcludeGlobs, scopeSnap.MalformedExcludeGlobErr)
+		}
+		if !scopeSnap.Usable {
+			log.Printf("k8s-event-watcher: scope ConfigMaps not usable at boot (%s); watching no scope-discovered clusters yet", scopeSnap.DegradedReason)
+		}
+	}
+
+	var excludedProfilesNamed []clusterprofiles.Identity
+	refusedByGlob := make(map[string]bool)
 	if f.profilesDir != "" {
-		discovered, err := discoverClusterProfiles(ctx, f.profilesDir, m)
-		if err != nil {
-			return nil, err
+		skipProfiles := false
+		if scopeReader != nil {
+			if _, statErr := os.Stat(f.profilesDir); errors.Is(statErr, os.ErrNotExist) {
+				// When scope ConfigMaps are configured, an absent profiles
+				// directory (for example after Hermes removal) is expected and
+				// must not crashloop the watcher.
+				log.Printf("k8s-event-watcher: profiles dir %s does not exist; continuing with scope ConfigMap discovery", f.profilesDir)
+				skipProfiles = true
+			}
 		}
-		if len(discovered) == 0 {
-			// Normal before the first reconcile tick of a fresh install, and
-			// the reason --in-cluster is still passed at all.
-			log.Printf("k8s-event-watcher: no Cluster Agent profiles in %s (nothing to fan out to yet)", f.profilesDir)
+		if !skipProfiles {
+			var want func(clusterprofiles.Identity) bool
+			if scopeReader != nil {
+				var profByID map[string]string
+				if scopeSnap.MalformedExcludeGlobErr != nil {
+					if ids, err := clusterprofiles.ReadIdentities(f.profilesDir, nil); err == nil {
+						profByID = make(map[string]string, len(ids))
+						for _, pi := range ids {
+							if isReservedProfileName(pi.Profile, true) {
+								continue
+							}
+							if _, exists := profByID[pi.Identity.String()]; !exists {
+								profByID[pi.Identity.String()] = pi.Profile
+							}
+						}
+					}
+				}
+				want = func(id clusterprofiles.Identity) bool {
+					if ok, reason := scopeSnap.ProfileAdmissible(id); !ok {
+						log.Printf("k8s-event-watcher: skipping profile cluster %s: %s", id, reason)
+						if excluded, _ := scopeSnap.IsExcluded(id); excluded {
+							if id.Cluster == f.clusterName {
+								excludedProfilesNamed = append(excludedProfilesNamed, id)
+							}
+						} else if scopeSnap.MalformedExcludeGlobErr != nil {
+							prof := profByID[id.String()]
+							if prof == "" {
+								prof = clusterprofiles.ScopeProfileName(id)
+							}
+							m.clusterDiscoveryErrors.WithLabelValues(prof).Inc()
+							refusedByGlob[id.String()] = true
+						}
+						return false
+					}
+					return true
+				}
+			}
+			discovered, err := discoverClusterProfilesWanting(ctx, f.profilesDir, m, scopeReader != nil, want)
+			if err != nil {
+				return nil, err
+			}
+			if len(discovered) == 0 {
+				// Normal before the first reconcile tick of a fresh install, and
+				// the reason --in-cluster is still passed at all.
+				log.Printf("k8s-event-watcher: no Cluster Agent profiles in %s (nothing to fan out to yet)", f.profilesDir)
+			}
+			for i := range discovered {
+				id := clusterprofiles.Identity{Project: discovered[i].ProjectID, Location: discovered[i].Location, Cluster: discovered[i].Name}
+				if scopeReader != nil && scopeSnap.Lists(id) {
+					discovered[i].ScopeBacked = true
+				}
+				profilesNamed[discovered[i].Name] = append(profilesNamed[discovered[i].Name], discovered[i])
+				seenIdentities[id.String()] = true
+			}
+			clusters = append(clusters, discovered...)
 		}
-		for _, tc := range discovered {
-			profilesNamed[tc.Name] = append(profilesNamed[tc.Name], tc)
+	}
+
+	if scopeReader != nil && scopeSnap.Usable {
+		for _, pi := range scopeSnap.MalformedGlobRefused {
+			if !seenIdentities[pi.Identity.String()] && !refusedByGlob[pi.Identity.String()] {
+				m.clusterDiscoveryErrors.WithLabelValues(pi.Profile).Inc()
+			}
 		}
-		clusters = append(clusters, discovered...)
+		if len(scopeSnap.Clusters) == 0 {
+			log.Printf("k8s-event-watcher: scope ConfigMaps list no clusters (nothing to fan out to yet)")
+		} else {
+			discovered, err := discoverScopeClustersWanting(ctx, scopeSnap.Clusters, m, func(id clusterprofiles.Identity) bool {
+				return !seenIdentities[id.String()]
+			})
+			if err != nil {
+				return nil, err
+			}
+			for i := range discovered {
+				discovered[i].ScopeBacked = true
+				profilesNamed[discovered[i].Name] = append(profilesNamed[discovered[i].Name], discovered[i])
+				seenIdentities[clusterprofiles.Identity{Project: discovered[i].ProjectID, Location: discovered[i].Location, Cluster: discovered[i].Name}.String()] = true
+			}
+			clusters = append(clusters, discovered...)
+		}
 	}
 
 	// Add the directly-reachable cluster when asked for explicitly, or when
-	// --profiles-dir was not given at all (the single-cluster default).
-	if f.profilesDir == "" || f.inCluster || f.kubeconfig != "" {
-		// Matched on the bare name: --in-cluster reads no cluster_identity, so
-		// there is no triple to compare.
-		candidates := profilesNamed[f.clusterName]
-		if len(candidates) > 1 {
-			// Ambiguous, so absorb nothing and add no direct entry. Picking one
-			// would unwatch the other cluster and stamp this one with its
-			// location, and the duplicate would survive through the profile not
-			// picked. Safe only here: two or more profiles means the watch set
-			// cannot be the single never-syncing entry initialSyncGrace guards.
-			log.Printf("k8s-event-watcher: %d profiles are named %q (%s) and the in-cluster client cannot say which one it is; watching them through their profiles and adding no direct entry",
-				len(candidates), f.clusterName, identities(candidates))
-		} else {
-			// Profile stays "direct" whether or not a profile was absorbed: it is
-			// the per-cluster filename for dedup snapshots, and every install
-			// already on disk has this cluster's cache under that name. Renaming
-			// it would silently resume from an empty cache after an upgrade.
-			direct := targetCluster{Name: f.clusterName, Profile: directProfile}
-			if len(candidates) == 1 {
-				covered := candidates[0]
-				clusters = removeProfile(clusters, covered.Profile)
-				// Autopilot travels with the identity: the absorbed profile's
-				// describe call already answered it, and dropping it here
-				// would leave the one cluster the watcher knows most about
-				// reading as Standard.
-				direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
-				direct.Autopilot = covered.Autopilot
-				direct.Source = covered.Profile
-				log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
-					f.clusterName, covered.Profile, direct.identity())
+	// neither --profiles-dir nor scope discovery was given (single-cluster default).
+	if !f.multiClusterEnabled() || f.inCluster || f.kubeconfig != "" {
+		if f.hasExplicitDirectIdentity() {
+			wantTriple := f.directTriple()
+			direct := targetCluster{
+				Name:      f.clusterName,
+				ProjectID: f.managementProject,
+				Location:  f.clusterLocation,
+				Profile:   directProfile,
+			}
+			for _, tc := range profilesNamed[f.clusterName] {
+				if tc.ProjectID == wantTriple.Project && tc.Location == wantTriple.Location && tc.Name == wantTriple.Cluster {
+					clusters = removeProfile(clusters, tc.Profile)
+					direct.Autopilot = tc.Autopilot
+					direct.Source = tc.Profile
+					direct.SourceFromScope = tc.FromScope
+					log.Printf("k8s-event-watcher: %s is covered by %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
+						f.clusterName, tc.Profile, direct.identity())
+					break
+				}
 			}
 			client, err := buildKubeClient(f)
 			if err != nil {
@@ -1848,11 +2138,88 @@ func buildWatchSet(ctx context.Context, f *flags, m *metrics) ([]targetCluster, 
 			}
 			direct.Client = client
 			clusters = append(clusters, direct)
+		} else {
+			// Matched on the bare name (narrowed to --management-project when
+			// a non-numeric management project ID is known, so the host watch
+			// can never take over a same-named peer in another project).
+			candidates := profilesNamed[f.clusterName]
+			if f.managementProject != "" && !isAllDigits(f.managementProject) {
+				filtered := make([]targetCluster, 0, len(candidates))
+				for _, tc := range candidates {
+					if tc.ProjectID == f.managementProject {
+						filtered = append(filtered, tc)
+					}
+				}
+				candidates = filtered
+			}
+			excludedConflict := scopeReader != nil && scopeSnap.HasExcludedClusterNamed(f.clusterName)
+			if !excludedConflict {
+				filterProject := ""
+				if f.managementProject != "" && !isAllDigits(f.managementProject) {
+					filterProject = f.managementProject
+				}
+				for _, exID := range excludedProfilesNamed {
+					if filterProject != "" && exID.Project != "" && exID.Project != filterProject {
+						continue
+					}
+					excludedConflict = true
+					break
+				}
+			}
+			if len(candidates) > 1 || (len(candidates) == 1 && excludedConflict) {
+				// Ambiguous, so absorb nothing and add no direct entry. Picking one
+				// would unwatch the other cluster and stamp this one with its
+				// location, and keeping an unlabelled direct entry beside a
+				// same-named candidate would watch the host twice (raising two
+				// alerts per event). Safe only here: at least one discovered
+				// candidate stays in clusters, or for len>1 multiple entries do.
+				if len(candidates) > 1 {
+					log.Printf("k8s-event-watcher: %d discovered clusters are named %q (%s) and the in-cluster client cannot say which one it is; watching them through their discovered clients and adding no direct entry",
+						len(candidates), f.clusterName, identities(candidates))
+				} else {
+					log.Printf("k8s-event-watcher: %q matches both %s and an excluded cluster and the in-cluster client cannot say which one it is; watching %s through %s and adding no direct entry",
+						f.clusterName, candidates[0].identity(), candidates[0].identity(), candidates[0].Profile)
+				}
+			} else {
+				// Profile stays "direct" whether or not a discovered entry was
+				// absorbed: it is the per-cluster filename for dedup snapshots,
+				// and every install already on disk has this cluster's cache
+				// under that name. Renaming it would silently resume from an
+				// empty cache after an upgrade.
+				direct := targetCluster{Name: f.clusterName, Profile: directProfile}
+				if len(candidates) == 1 {
+					covered := candidates[0]
+					clusters = removeProfile(clusters, covered.Profile)
+					// Autopilot travels with the identity: the absorbed entry's
+					// describe call already answered it, and dropping it here
+					// would leave the one cluster the watcher knows most about
+					// reading as Standard.
+					direct.ProjectID, direct.Location = covered.ProjectID, covered.Location
+					direct.Autopilot = covered.Autopilot
+					direct.Source = covered.Profile
+					direct.SourceFromScope = covered.FromScope
+					log.Printf("k8s-event-watcher: %s is covered by profile %s and by the direct client; watching it once, directly, as %s (the pod's own credential cannot be denied by IAM or by master authorized networks)",
+						f.clusterName, covered.Profile, direct.identity())
+				}
+				client, err := buildKubeClient(f)
+				if err != nil {
+					return nil, err
+				}
+				direct.Client = client
+				clusters = append(clusters, direct)
+			}
 		}
 	}
 
 	if len(clusters) == 0 {
-		return nil, fmt.Errorf("no clusters to watch: %s contained no Cluster Agent profiles and neither --in-cluster nor --kubeconfig was given", f.profilesDir)
+		switch {
+		case f.profilesDir != "" && f.scopeEnabled():
+			return nil, fmt.Errorf("no clusters to watch: neither %s nor the scope ConfigMaps yielded any clusters and neither --in-cluster nor --kubeconfig was given", f.profilesDir)
+		case f.scopeEnabled():
+			return nil, errors.New("no clusters to watch: the scope ConfigMaps yielded no clusters and neither --in-cluster nor --kubeconfig was given")
+		default:
+			return nil, fmt.Errorf("no clusters to watch: %s contained no Cluster Agent profiles and neither --in-cluster nor --kubeconfig was given", f.profilesDir)
+		}
 	}
 	return clusters, nil
 }
