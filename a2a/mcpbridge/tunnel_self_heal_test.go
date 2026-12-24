@@ -14,6 +14,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/mcp"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -380,18 +383,62 @@ func TestStalledStreamedContinueFormatAndMissingBridgeConsumerDiagnostic(t *test
 	stalledSubmittedThreshold = 15 * time.Millisecond
 	t.Cleanup(func() { stalledSubmittedThreshold = origThreshold })
 
-	// Exact streamed response format produced by a2a/mcp/format_steps.go when no steps have arrived yet.
-	streamedWaiting := "STREAMING_STEP_CONTINUE: Task `platform/task-stream-1` is actively running (`working`, elapsed 15s).\n\n- **Status**: Waiting for next step from @platform\n\nNEXT ACTION REQUIRED: call task_control(action: \"get\", task_id: \"platform/task-stream-1\", toolSummary: \"Waiting for @platform response\")."
+	// Build real streamed responses from a2a/mcp/format_steps.go rather than hand-written strings.
+	_, _, streamedWaiting := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-stream-1"},
+		},
+		Elapsed:       15 * time.Second,
+		StillRunning:  true,
+		WaitStepTitle: "Waiting for @platform response (elapsed 15s)",
+	})
 	if !isTaskSubmittedWithNoSteps(streamedWaiting) {
-		t.Fatalf("isTaskSubmittedWithNoSteps(real STREAMING_STEP_CONTINUE waiting) = false, want true")
+		t.Fatalf("isTaskSubmittedWithNoSteps(real STREAMING_STEP_CONTINUE waiting) = false, want true:\n%s", streamedWaiting)
 	}
-	streamedActive := "STREAMING_STEP_CONTINUE: Task `platform/task-stream-1` is actively running (`working`, elapsed 15s).\n\n- **Tool activity**: running kubectl get pods"
+	_, _, streamedWaitingFallback := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-stream-1"},
+		},
+		Elapsed:      15 * time.Second,
+		StillRunning: true,
+	})
+	if !isTaskSubmittedWithNoSteps(streamedWaitingFallback) {
+		t.Fatalf("isTaskSubmittedWithNoSteps(real STREAMING_STEP_CONTINUE waiting without WaitStepTitle) = false, want true:\n%s", streamedWaitingFallback)
+	}
+
+	activeStep := mcp.StepDetail{
+		StepKey: "step-1",
+		Agent:   "platform",
+		Thought: "Checking cluster pods",
+		Activities: []mcp.ActivityItem{{
+			Tool:  "bash",
+			Title: "kubectl get pods",
+		}},
+	}
+	_, _, streamedActive := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-stream-1"},
+			Task: &lib.Task{State: lib.StateWorking},
+		},
+		StepDetails:       []mcp.StepDetail{activeStep},
+		NewStepDetails:    []mcp.StepDetail{activeStep},
+		PrevReportedSteps: 0,
+		LastReportedSteps: 1,
+		Elapsed:           15 * time.Second,
+		StillRunning:      true,
+	})
 	if isTaskSubmittedWithNoSteps(streamedActive) {
 		t.Fatalf("isTaskSubmittedWithNoSteps(active tool step) = true, want false")
 	}
 
 	// Missing bridge-platform durable consumer under ### Problems must be detected as offline.
-	missingConsumerStatus := "## kube-agents A2A bus status\n\n### Problems\n\n- consumer TASKS/bridge-platform: nats: consumer not found\n"
+	missingConsumerStatus := mcp.FormatBusStatusMarkdown(mcp.BusStatus{
+		Deployment: mcp.Deployment{Namespace: "kubeagents-system", Agent: "platform"},
+		URL:        "nats://nats:4222",
+		User:       "console",
+		Connected:  true,
+		Problems:   []string{"consumer TASKS/bridge-platform: nats: consumer not found"},
+	})
 	if !platformAppearsOffline(missingConsumerStatus, nil) {
 		t.Fatalf("platformAppearsOffline(missing bridge-platform durable) = false, want true")
 	}
@@ -446,5 +493,303 @@ func TestStalledStreamedContinueFormatAndMissingBridgeConsumerDiagnostic(t *test
 	}
 	if !strings.Contains(res2.Content[0].Text, "Platform health warning") {
 		t.Fatalf("expected platform health warning on real STREAMING_STEP_CONTINUE + missing consumer, got:\n%s", res2.Content[0].Text)
+	}
+}
+
+func TestHealthyWorkingQuietPollNotClassifiedAsSubmitted(t *testing.T) {
+	origThreshold := stalledSubmittedThreshold
+	stalledSubmittedThreshold = 15 * time.Millisecond
+	t.Cleanup(func() { stalledSubmittedThreshold = origThreshold })
+
+	priorStep := mcp.StepDetail{
+		StepKey: "step-1",
+		Agent:   "platform",
+		Thought: "Checking cluster nodes",
+		Activities: []mcp.ActivityItem{{
+			Tool:  "bash",
+			Title: "kubectl get nodes",
+		}},
+	}
+	_, _, stepOne := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-working-1"},
+			Task: &lib.Task{State: lib.StateWorking},
+		},
+		StepDetails:       []mcp.StepDetail{priorStep},
+		NewStepDetails:    []mcp.StepDetail{priorStep},
+		PrevReportedSteps: 0,
+		LastReportedSteps: 1,
+		Elapsed:           5 * time.Second,
+		StillRunning:      true,
+	})
+	_, _, workingQuietPollWithTitle := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-working-1"},
+			Task: &lib.Task{State: lib.StateWorking},
+		},
+		StepDetails:       []mcp.StepDetail{priorStep},
+		NewStepDetails:    []mcp.StepDetail{},
+		PrevReportedSteps: 1,
+		LastReportedSteps: 1,
+		Elapsed:           45 * time.Second,
+		StillRunning:      true,
+		WaitStepTitle:     "Checking cluster nodes (elapsed 45s)",
+	})
+	if isTaskSubmittedWithNoSteps(workingQuietPollWithTitle) {
+		t.Fatalf("isTaskSubmittedWithNoSteps(working quiet poll with WaitStepTitle) = true, want false:\n%s", workingQuietPollWithTitle)
+	}
+	_, _, workingQuietPollFallbackTitle := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-working-1"},
+			Task: &lib.Task{State: lib.StateWorking},
+		},
+		StepDetails:       []mcp.StepDetail{priorStep},
+		NewStepDetails:    []mcp.StepDetail{},
+		PrevReportedSteps: 1,
+		LastReportedSteps: 1,
+		Elapsed:           45 * time.Second,
+		StillRunning:      true,
+	})
+	if isTaskSubmittedWithNoSteps(workingQuietPollFallbackTitle) {
+		t.Fatalf("isTaskSubmittedWithNoSteps(working quiet poll) = true, want false:\n%s", workingQuietPollFallbackTitle)
+	}
+	_, _, workingProgress := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-working-1"},
+			Task: &lib.Task{
+				State: lib.StateWorking,
+				Artifacts: []lib.Artifact{{
+					Name:  lib.ArtifactProgress,
+					Parts: []lib.Part{{Kind: "text", Text: "Scanning pods across namespaces"}},
+				}},
+			},
+		},
+		Elapsed:      45 * time.Second,
+		StillRunning: true,
+	})
+	if isTaskSubmittedWithNoSteps(workingProgress) {
+		t.Fatalf("isTaskSubmittedWithNoSteps(working progress response) = true, want false:\n%s", workingProgress)
+	}
+
+	var statusProbes atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &req)
+		var text string
+		switch req.Params.Name {
+		case ToolSendMessage:
+			text = stepOne
+		case ToolTaskControl:
+			text = workingQuietPollWithTitle
+		case ToolConnectionStatus:
+			statusProbes.Add(1)
+			text = mcp.FormatBusStatusMarkdown(mcp.BusStatus{
+				Connected: true,
+				Consumers: []mcp.ConsumerHealth{{Stream: "TASKS", Name: "bridge-platform", Bound: false}},
+			})
+		}
+		w.Header().Set("Content-Type", contentTypeNDJSON)
+		_, _ = fmt.Fprintf(w, "%s\n", marshalRPCResult(req.ID, CallToolResult{
+			Content: []TextContent{{Type: contentTypeText, Text: text}},
+		}))
+	}))
+	t.Cleanup(gw.Close)
+
+	store, err := NewConfigStore(filepath.Join(t.TempDir(), "mcp-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDeployments([]DeploymentProfile{{
+		Name: "c1", DirectMCPURL: gw.URL, Namespace: "kubeagents-system", PlatformAgentName: "platform", Ready: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerOptions{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+
+	res1 := srv.CallTool(context.Background(), ToolSendMessage, json.RawMessage(`{"message":"check nodes"}`))
+	if res1.IsError {
+		t.Fatalf("send_message error: %+v", res1)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	res2 := srv.CallTool(context.Background(), ToolTaskControl, json.RawMessage(`{"action":"get","task_id":"platform/task-working-1"}`))
+	if res2.IsError {
+		t.Fatalf("task_control get error: %+v", res2)
+	}
+	if strings.Contains(res2.Content[0].Text, "Platform health warning") {
+		t.Fatalf("healthy working quiet-poll must not emit Platform health warning:\n%s", res2.Content[0].Text)
+	}
+	if got := statusProbes.Load(); got != 0 {
+		t.Fatalf("connection_status probes = %d, want 0 for healthy working task", got)
+	}
+}
+
+func TestStalledProbeErrorDoesNotEmitFalseOfflineWarning(t *testing.T) {
+	origThreshold := stalledSubmittedThreshold
+	stalledSubmittedThreshold = 15 * time.Millisecond
+	t.Cleanup(func() { stalledSubmittedThreshold = origThreshold })
+
+	if platformAppearsOffline("", context.DeadlineExceeded) {
+		t.Fatal("platformAppearsOffline with statusErr != nil = true, want false")
+	}
+	if platformAppearsOffline("disconnected", errors.New("probe failed")) {
+		t.Fatal("platformAppearsOffline with non-nil error = true, want false")
+	}
+
+	_, _, streamedWaiting := mcp.FormatTurnCustomToolEnvelope(mcp.TurnStepOutcome{
+		Outcome: mcp.TurnOutcome{
+			Root: mcp.TaskRef{Addressee: "platform", TaskID: "task-probe-err-1"},
+		},
+		Elapsed:       15 * time.Second,
+		StillRunning:  true,
+		WaitStepTitle: "Waiting for @platform response (elapsed 15s)",
+	})
+
+	var statusProbes atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &req)
+		w.Header().Set("Content-Type", contentTypeNDJSON)
+		switch req.Params.Name {
+		case ToolSendMessage, ToolTaskControl:
+			_, _ = fmt.Fprintf(w, "%s\n", marshalRPCResult(req.ID, CallToolResult{
+				Content: []TextContent{{Type: contentTypeText, Text: streamedWaiting}},
+			}))
+		case ToolConnectionStatus:
+			statusProbes.Add(1)
+			http.Error(w, "transient upstream timeout", http.StatusGatewayTimeout)
+		}
+	}))
+	t.Cleanup(gw.Close)
+
+	store, err := NewConfigStore(filepath.Join(t.TempDir(), "mcp-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertDeployments([]DeploymentProfile{{
+		Name: "c1", DirectMCPURL: gw.URL, Namespace: "kubeagents-system", PlatformAgentName: "platform", Ready: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerOptions{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+
+	res1 := srv.CallTool(context.Background(), ToolSendMessage, json.RawMessage(`{"message":"check cluster"}`))
+	if res1.IsError {
+		t.Fatalf("send_message error: %+v", res1)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	res2 := srv.CallTool(context.Background(), ToolTaskControl, json.RawMessage(`{"action":"get","task_id":"platform/task-probe-err-1"}`))
+	if res2.IsError {
+		t.Fatalf("task_control get error: %+v", res2)
+	}
+	if statusProbes.Load() == 0 {
+		t.Fatal("expected connection_status probe to be attempted after threshold")
+	}
+	if strings.Contains(res2.Content[0].Text, "Platform health warning") {
+		t.Fatalf("transient probe error must not emit false Platform health warning:\n%s", res2.Content[0].Text)
+	}
+}
+
+func TestPlatformAppearsOfflinePositiveSignals(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    mcp.BusStatus
+		statusErr error
+		want      bool
+	}{
+		{
+			name: "unbound bridge-platform consumer",
+			status: mcp.BusStatus{
+				Deployment: mcp.Deployment{Namespace: "kubeagents-system", Agent: "platform"},
+				URL:        "nats://nats:4222",
+				User:       "console",
+				Connected:  true,
+				Consumers:  []mcp.ConsumerHealth{{Stream: "TASKS", Name: "bridge-platform", NumPending: 2, Bound: false}},
+			},
+			want: true,
+		},
+		{
+			name: "missing bridge-platform consumer problem",
+			status: mcp.BusStatus{
+				Deployment: mcp.Deployment{Namespace: "kubeagents-system", Agent: "platform"},
+				URL:        "nats://nats:4222",
+				User:       "console",
+				Connected:  true,
+				Problems:   []string{"consumer TASKS/bridge-platform: nats: consumer not found"},
+			},
+			want: true,
+		},
+		{
+			name: "disconnected bus",
+			status: mcp.BusStatus{
+				Deployment: mcp.Deployment{Namespace: "kubeagents-system", Agent: "platform"},
+				URL:        "nats://nats:4222",
+				User:       "console",
+				Connected:  false,
+			},
+			want: true,
+		},
+		{
+			name: "healthy bound bridge-platform consumer",
+			status: mcp.BusStatus{
+				Deployment: mcp.Deployment{Namespace: "kubeagents-system", Agent: "platform"},
+				URL:        "nats://nats:4222",
+				User:       "console",
+				Connected:  true,
+				Consumers:  []mcp.ConsumerHealth{{Stream: "TASKS", Name: "bridge-platform", Bound: true}},
+			},
+			want: false,
+		},
+		{
+			name: "unrelated consumer unbound while bridge-platform bound",
+			status: mcp.BusStatus{
+				Deployment: mcp.Deployment{Namespace: "kubeagents-system", Agent: "platform"},
+				URL:        "nats://nats:4222",
+				User:       "console",
+				Connected:  true,
+				Consumers: []mcp.ConsumerHealth{
+					{Stream: "TASKS", Name: "bridge-helper", Bound: false},
+					{Stream: "TASKS", Name: "bridge-platform", Bound: true},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "transient status probe error",
+			status: mcp.BusStatus{
+				Connected: false,
+			},
+			statusErr: context.DeadlineExceeded,
+			want:      false,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			statusText := mcp.FormatBusStatusMarkdown(tc.status)
+			if got := platformAppearsOffline(statusText, tc.statusErr); got != tc.want {
+				t.Fatalf("platformAppearsOffline(..., %v) = %v, want %v\nstatus:\n%s", tc.statusErr, got, tc.want, statusText)
+			}
+		})
 	}
 }

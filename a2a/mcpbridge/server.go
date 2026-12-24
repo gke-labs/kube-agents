@@ -114,6 +114,8 @@ const (
 	disconnectedStatusMarker     = ", disconnected"
 	toolActivityHeadingMarker    = "**tool activity**"
 	thoughtHeadingMarker         = "**thought**"
+	progressHeadingMarker        = "**progress**"
+	cardStatusHeadingMarker      = "**card status**"
 	inlineToolMarker             = "tool:"
 	problemsSectionHeading       = "### problems"
 	sandboxErrorMarker           = "sandbox"
@@ -929,6 +931,7 @@ type activeStreamingTask struct {
 	StartedAt       time.Time
 	UpdatedAt       time.Time
 	SubmittedSince  time.Time
+	StepsObserved   bool
 }
 
 type callMetaContextKey struct{}
@@ -2192,14 +2195,22 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 		knownTaskID = entry.TaskID
 	}
 	var prevSubmittedSince time.Time
-	if entry != nil && !entry.SubmittedSince.IsZero() {
-		prevSubmittedSince = entry.SubmittedSince
+	var prevStepsObserved bool
+	if entry != nil {
+		if !entry.SubmittedSince.IsZero() {
+			prevSubmittedSince = entry.SubmittedSince
+		}
+		prevStepsObserved = entry.StepsObserved
 	}
-	if prevSubmittedSince.IsZero() && knownTaskID != "" {
+	if (prevSubmittedSince.IsZero() || !prevStepsObserved) && knownTaskID != "" {
 		for _, st := range s.activeStreamingTasks {
-			if st != nil && sameTaskRef(st.TaskID, knownTaskID) && !st.SubmittedSince.IsZero() {
-				prevSubmittedSince = st.SubmittedSince
-				break
+			if st != nil && sameTaskRef(st.TaskID, knownTaskID) {
+				if prevSubmittedSince.IsZero() && !st.SubmittedSince.IsZero() {
+					prevSubmittedSince = st.SubmittedSince
+				}
+				if st.StepsObserved {
+					prevStepsObserved = true
+				}
 			}
 		}
 	}
@@ -2242,8 +2253,9 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 
 	if isContinue && callErr == nil && knownTaskID != "" {
 		now := time.Now()
+		stepsObserved := prevStepsObserved || !isTaskSubmittedWithNoSteps(responseText)
 		submittedSince := time.Time{}
-		if isTaskSubmittedWithNoSteps(responseText) {
+		if !stepsObserved {
 			if !prevSubmittedSince.IsZero() {
 				submittedSince = prevSubmittedSince
 			} else {
@@ -2259,6 +2271,7 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 			StartedAt:      now,
 			UpdatedAt:      now,
 			SubmittedSince: submittedSince,
+			StepsObserved:  stepsObserved,
 		}
 	}
 	s.mu.Unlock()
@@ -2313,8 +2326,9 @@ func (s *Server) taskOwnerConversation(taskID string) string {
 // "Task `<addressee>/<id>` carries the turn, but reading it failed: ...".
 // Both regexes are matched against serverTaskLine only, never the whole text.
 var (
-	runningTaskRefRegex       = regexp.MustCompile("^(?:Task `([^`\\s]+)`: \\*\\*[^*\\n]+\\*\\* \\(still running|" + StreamingStepContinuePrefix + "Task `([^`\\s]+)` is actively running|Task `([^`\\s]+)` carries the turn, but reading it failed)")
-	taskSessionWorkerRefRegex = regexp.MustCompile("^(?:" + StreamingStepContinuePrefix + ")?Task `(((?:chat|s)-[A-Za-z0-9_-]+)/task-[A-Za-z0-9_-]+)`")
+	runningTaskRefRegex             = regexp.MustCompile("^(?:Task `([^`\\s]+)`: \\*\\*[^*\\n]+\\*\\* \\(still running|" + StreamingStepContinuePrefix + "Task `([^`\\s]+)` is actively running|Task `([^`\\s]+)` carries the turn, but reading it failed)")
+	taskSessionWorkerRefRegex       = regexp.MustCompile("^(?:" + StreamingStepContinuePrefix + ")?Task `(((?:chat|s)-[A-Za-z0-9_-]+)/task-[A-Za-z0-9_-]+)`")
+	waitingForAgentToolSummaryRegex = regexp.MustCompile(`toolsummary: "waiting for @[^"]+ response(?: \(elapsed [^"]+\))?"`)
 )
 
 // serverTaskLine is the in-cluster server's own task line in a tool response: the line a
@@ -2687,8 +2701,11 @@ func isTaskSubmittedWithNoSteps(text string) bool {
 	if strings.HasPrefix(text, StreamingStepContinuePrefix) {
 		lower := strings.ToLower(text)
 		if strings.Contains(lower, stalledWaitingNextStepMarker) &&
+			waitingForAgentToolSummaryRegex.MatchString(lower) &&
 			!strings.Contains(lower, toolActivityHeadingMarker) &&
 			!strings.Contains(lower, thoughtHeadingMarker) &&
+			!strings.Contains(lower, progressHeadingMarker) &&
+			!strings.Contains(lower, cardStatusHeadingMarker) &&
 			!strings.Contains(lower, inlineToolMarker) {
 			return true
 		}
@@ -2744,7 +2761,7 @@ func (s *Server) maybeAppendStalledPlatformDiagnostic(ctx context.Context, sess 
 
 func platformAppearsOffline(statusText string, statusErr error) bool {
 	if statusErr != nil {
-		return true
+		return false
 	}
 	lower := strings.ToLower(statusText)
 	if strings.Contains(lower, disconnectedStatusMarker) {
