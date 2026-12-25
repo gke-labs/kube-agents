@@ -22,6 +22,7 @@ other test in this file.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import io
 import json
 import os
@@ -43,6 +44,12 @@ sys.path.insert(
 
 import vcs  # noqa: E402
 import vcs_client  # noqa: E402
+
+#: The copies of `vcs.py` the profile personas ship, each the same bytes as the one imported above.
+PERSONA_COPIES = tuple(
+    Path(__file__).resolve().parents[5] / "agents" / persona / "persona/skills/version-control/scripts/vcs.py"
+    for persona in ("cluster", "project-planner")
+)
 
 #: The real `call`, which the setUp replaces with the stub broker; the record tests put it back.
 REAL_CALL = vcs_client.call
@@ -407,6 +414,139 @@ class CloneTest(VcsTestCase):
 # ---------------------------------------------------------------------------
 # reading history, locally
 # ---------------------------------------------------------------------------
+
+
+class CloneOfAManagedRepositoryThatCannotBeReadTest(VcsTestCase):
+    """A clone the broker fails for a managed repository names it and says to stop.
+
+    Without that, a worker read `{"error": "vcs clone failed"}` for the
+    repository a change belonged to, and opened the change on the install's
+    other managed repository.
+    """
+
+    MANAGED = [
+        {"type": "github", "url": "https://github.com/acme/target"},
+        {"type": "gitlab", "url": "https://gitlab.com/acme/infra"},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        import gitops_workspace
+
+        patch = mock.patch.object(gitops_workspace, "mounted_repo_entries", self.entries)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.managed = self.MANAGED
+
+    def entries(self, key):
+        return self.managed if key == "managed_repos" else []
+
+    def failing_clone(self, repository: str, code: str | None = "GIT_FAILED", message: str = "vcs clone failed"):
+        def call(verb, payload):
+            raise vcs.VcsError(message, code=code)
+
+        with mock.patch.object(vcs_client, "call", call):
+            return self.run_vcs("clone", repository)
+
+    def test_the_answer_names_the_repository_and_says_stop(self):
+        for spelling in ("github.com/acme/target", "acme/target", "https://github.com/acme/target.git"):
+            with self.subTest(spelling=spelling):
+                code, answer = self.failing_clone(spelling)
+                self.assertEqual(1, code)
+                error = answer["error"]
+                # By the managed list's own name, whatever the spelling of the argument.
+                self.assertTrue(error.startswith("REPO_UNREACHABLE: acme/target: "), error)
+                self.assertIn("the broker could not read it (GIT_FAILED: vcs clone failed)", error)
+                self.assertIn("do not open it on another repository", error)
+                self.assertTrue(error.endswith(vcs_client.STOP), error)
+                self.assertEqual(1, error.count("Stop now:"))
+
+    def test_off_a_profile_worker_the_stop_names_the_block_call(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+            _, answer = self.failing_clone("acme/target")
+        self.assertTrue(answer["error"].endswith(vcs_client.STOP), answer)
+        self.assertIn('kanban_block(kind="needs_input")', answer["error"])
+
+    def test_on_a_profile_worker_the_stop_names_no_tool(self):
+        """A profile persona has no kanban_block: every copy of the script says to report in the answer."""
+        for path in (Path(vcs.__file__), *PERSONA_COPIES):
+            with self.subTest(str(path)):
+                spec = importlib.util.spec_from_file_location("vcs_copy_under_test", path)
+                copy = importlib.util.module_from_spec(spec)
+                # No bytecode beside a persona copy: its directory is the persona content.
+                with mock.patch.object(sys, "dont_write_bytecode", True):
+                    spec.loader.exec_module(copy)
+
+                def call(verb, payload):
+                    raise vcs.VcsError("vcs clone failed", code="GIT_FAILED")
+
+                buffer = io.StringIO()
+                with mock.patch.dict(os.environ, {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/var/run/task/token"}), \
+                        mock.patch.object(vcs_client, "call", call), redirect_stdout(buffer):
+                    code = copy.main(["clone", "acme/target"])
+                error = json.loads(buffer.getvalue())["error"]
+                self.assertEqual(1, code)
+                self.assertTrue(error.startswith("REPO_UNREACHABLE: acme/target: "), error)
+                self.assertIn("do not open it on another repository", error)
+                self.assertNotIn("kanban", error)
+                self.assertEqual(1, error.count("Stop now: run no further commands."))
+                self.assertTrue(error.endswith(vcs_client.PROFILE_STOP), error)
+
+    def test_a_user_and_a_token_in_the_clone_url_are_printed_nowhere(self):
+        for spelling in (
+            "https://deploy:ghp_s3cr3tT0ken@github.com/acme/target.git",
+            "https://ghp_s3cr3tT0ken@www.github.com/acme/target?token=ghp_s3cr3tT0ken",
+            "ssh://deploy:ghp_s3cr3tT0ken@ssh.github.com:443/acme/target.git",
+        ):
+            with self.subTest(spelling=spelling):
+                code, answer = self.failing_clone(spelling)
+                self.assertEqual(1, code)
+                self.assertTrue(answer["error"].startswith("REPO_UNREACHABLE: acme/target: "), answer)
+                self.assertNotIn("ghp_s3cr3tT0ken", json.dumps(answer))
+                self.assertNotIn("deploy", json.dumps(answer))
+
+    def test_the_code_stays_the_brokers(self):
+        _, answer = self.failing_clone("acme/target")
+        self.assertEqual("GIT_FAILED", answer["code"])
+        self.assertEqual({"error", "code"}, set(answer))
+
+    def test_the_forges_refusals_of_the_repository_say_it_too(self):
+        for code in ("FORGE_NOT_FOUND", "FORGE_FORBIDDEN", "FORGE_UNAUTHENTICATED"):
+            with self.subTest(code=code):
+                _, answer = self.failing_clone("gitlab.com/acme/infra", code=code, message="HTTP 404")
+                self.assertTrue(answer["error"].startswith("REPO_UNREACHABLE: gitlab.com/acme/infra: "), answer)
+                self.assertEqual(code, answer["code"])
+
+    def test_a_repository_that_is_not_managed_fails_as_it_did(self):
+        for spelling in ("acme/elsewhere", "github.com/kubernetes-sigs/kustomize", "gitlab.com/acme/target"):
+            with self.subTest(spelling=spelling):
+                code, answer = self.failing_clone(spelling)
+                self.assertEqual((1, {"error": "vcs clone failed", "code": "GIT_FAILED"}), (code, answer))
+
+    def test_no_managed_list_fails_as_it_did(self):
+        self.managed = []
+        code, answer = self.failing_clone("acme/target")
+        self.assertEqual((1, {"error": "vcs clone failed", "code": "GIT_FAILED"}), (code, answer))
+
+    def test_a_refusal_that_is_not_about_reaching_the_repository_is_unchanged(self):
+        for code, message in (
+            ("FORGE_RATE_LIMITED", "wait"),
+            ("REPOSITORY_NOT_MANAGED", "not managed"),
+            (None, "the broker at x could not be reached: refused"),
+        ):
+            with self.subTest(code=code):
+                _, answer = self.failing_clone("acme/target", code=code, message=message)
+                self.assertEqual(message, answer["error"])
+
+    def test_a_copy_holding_work_still_names_force(self):
+        self.managed = [{"type": "gitlab", "url": "https://local.test/acme/infra"}]
+        first = self.clone()
+        (Path(first["path"]) / "stale.txt").write_text("x")
+        code, answer = self.run_vcs("clone", "local.test/acme/infra")
+        self.assertEqual(1, code)
+        self.assertIn("--force", answer["error"])
+        self.assertNotIn("Stop now", answer["error"])
 
 
 class HistoryTest(VcsTestCase):

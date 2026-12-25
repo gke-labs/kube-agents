@@ -132,6 +132,24 @@ SAFE_BARE_REPOSITORY = "safe.bareRepository=explicit"
 # does not answer with a screenful and bury the instruction under it.
 UNTRACKED_FILES_NAMED = 10
 
+# The refusals that say the broker could not read a repository: its own git
+# failed on it, or the forge answered that it is missing or that the
+# credential cannot see it (gitops_preflight.REPOSITORY_CODES).
+UNREACHABLE_CODES = frozenset({"GIT_FAILED", "FORGE_UNAUTHENTICATED", "FORGE_FORBIDDEN", "FORGE_NOT_FOUND"})
+# The worker's instruction, the words of gitops_preflight.STOP: this file ships
+# to images that do not carry that script. Last in the text, as it is there.
+STOP = (
+    "Stop now: run no further commands. Your next call is "
+    'kanban_block(kind="needs_input") with this line; change nothing, and do not '
+    "look for another route or check again another way."
+)
+# The same instruction for a profile worker, whose persona has no tool to block
+# a card with: its answer is where the line goes.
+PROFILE_STOP = (
+    "Stop now: run no further commands. Report this line in your answer; change "
+    "nothing, and do not look for another route or check again another way."
+)
+
 DECISION_MEMORY_DIRS = (
     "knowledge/decision",
     "knowledge/lesson",
@@ -192,6 +210,43 @@ class VcsError(RuntimeError):
         if self.revision:
             answer["revision"] = self.revision
         return answer
+
+
+def unreachable_managed_repository(repository: str, refusal: VcsError, stop: str = STOP) -> VcsError:
+    """`refusal`, or the stop that names `repository` when it is a managed one the broker could not read.
+
+    A worker that read `vcs clone failed` for the repository a change belonged
+    to opened the change on the install's other managed repository. So the
+    refusal of a managed repository says what gitops_preflight's
+    REPO_UNREACHABLE line says, and that the change goes nowhere else. The
+    code, the detail and the revision stay the refusal's. A repository that is
+    not on the managed list, a list that is not mounted, and any other
+    refusal are answered with `refusal` itself. `stop` is the instruction the
+    line ends with: a caller on a profile worker passes PROFILE_STOP.
+    """
+    if refusal.code not in UNREACHABLE_CODES:
+        return refusal
+    import gitops_workspace
+
+    try:
+        entries = gitops_workspace.mounted_repo_entries(gitops_workspace.MANAGED_REPOS_KEY)
+        managed = gitops_workspace.managed_repo_key(repository, entries)
+        # The list's own name, never the argument as typed: a clone URL may
+        # carry a user and a token, and this line goes to the card.
+        name = gitops_workspace.managed_repo_display_name(repository, entries)
+    except Exception:  # noqa: BLE001 - the refusal is the news; a failed lookup must not replace it
+        return refusal
+    if managed is None:
+        return refusal
+    return VcsError(
+        f"REPO_UNREACHABLE: {name}: the broker could not read it ({refusal.code}: {refusal}). "
+        "It is a managed repository of this install, and a change that belongs in it has no "
+        "other place: do not open it on another repository. Check the repository exists and "
+        f"the install's forge credential can read it. {stop}",
+        code=refusal.code,
+        detail=refusal.detail,
+        revision=refusal.revision,
+    )
 
 
 class DecisionMemoryBlockedError(VcsError, PermissionError):

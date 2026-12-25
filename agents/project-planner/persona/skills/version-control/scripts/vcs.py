@@ -96,7 +96,16 @@ def verb_capabilities(arguments) -> dict:
 
 
 def verb_clone(arguments) -> dict:
-    return client.clone(arguments.repository, arguments.branch, force=arguments.force)
+    try:
+        return client.clone(arguments.repository, arguments.branch, force=arguments.force)
+    except VcsError as refusal:
+        # A profile worker's persona has no tool to block a card with, so its
+        # line says to report in the answer.
+        words = client.PROFILE_STOP if credential_proxy_client.task_mode() else client.STOP
+        stop = client.unreachable_managed_repository(arguments.repository, refusal, words)
+        if stop is refusal:
+            raise
+        raise stop from refusal
 
 
 def verb_branch(arguments) -> dict:
