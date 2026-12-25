@@ -103,7 +103,20 @@ WORKDIR /app
 # python3 is installed, with python3-yaml beside it: the shim parses the
 # kubeconfig `gcloud container clusters get-credentials` returns, and any
 # kubeconfig a `kubectl --kubeconfig=` or KUBECONFIG names, and without PyYAML
-# those crash after the broker has already run the command. jq is installed
+# those crash after the broker has already run the command. python3-requests is
+# installed for the client's Cloud API relay session
+# (credential_proxy_client.ApiSession), which imports `requests` when it gets no
+# session of its own; a RUN below makes one and fails the build if it cannot.
+# With the package, the get-credentials check of the shim
+# (answer_get_credentials_locally) sends its one relay read from a session pod
+# too, where KUBE_PROXY_URL is set and the command names its cluster in full.
+# The broker's relay does not admit the session role, so it refuses that read
+# and writes one WARNING line for it (_role_permits),
+# and the command goes to the broker as it does without the check. On a profile
+# worker, the fleet-audit collectors below (collect.py, upgrade_retrospective.py,
+# fleet_waste.py) make their Cloud Monitoring session with the package
+# (default_monitoring_session), so their Monitoring reads go to the relay with
+# the task credential, and the broker's profile check decides each. jq is installed
 # too, because the cluster agent's persona requires it (requires.commands in
 # agents/cluster/persona/persona.yaml): its skills filter gcloud and kubectl
 # JSON with it. It holds no credential. git is installed for the persona's
@@ -164,7 +177,7 @@ RUN ! dpkg -S /usr/bin/pebble >/dev/null 2>&1 \
     && ! grep -Eq '^Components:.*\b(restricted|multiverse)\b' /etc/apt/sources.list.d/ubuntu.sources \
     && DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml python3-requests jq git \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -c 'import yaml' \
     && jq --version \
@@ -224,8 +237,12 @@ COPY --chmod=0644 agents/platform/scripts/credential_proxy_client.py /opt/creden
 # record (credential_proxy_client.record_kubectl_write_attempt). Standard
 # library only; the import below fails the build if that stops being true.
 COPY --chmod=0644 agents/platform/scripts/command_policy.py /opt/credential-proxy/libexec/command_policy.py
+# The step after that import makes the client's relay session as the worker's
+# user, with an endpoint and no session of its own, so the build fails if
+# `requests` is not importable there. It sends no request.
 RUN python3 -m compileall -q --invalidation-mode unchecked-hash /opt/credential-proxy/libexec/credential_proxy_client.py /opt/credential-proxy/libexec/command_policy.py \
     && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path.insert(0, '/opt/credential-proxy/libexec'); import command_policy" \
+    && su node -s /bin/sh -c 'python3 -I -B -c "import sys; sys.path.insert(0, \"/opt/credential-proxy/libexec\"); import credential_proxy_client; credential_proxy_client.ApiSession(\"http://credential-proxy.invalid\")"' \
     && python3 -v /opt/credential-proxy/libexec/credential-proxy-exec --help 2>&1 \
        | grep "code object from '/opt/credential-proxy/libexec/__pycache__/credential_proxy_client\.cpython-[0-9]*\.pyc'" >/dev/null
 # The command policy knows each global flag of the kubectl installed above

@@ -8415,6 +8415,91 @@ class ClusterReviewMergeTest(unittest.TestCase):
         self.assertIsNone(parsed)
         self.assertIn("over the", reason)
 
+    def test_a_review_over_the_cap_for_its_log_volume_rows_keeps_the_review(self):
+        # A cluster with many logging containers: the gate's log-volume table
+        # alone puts the record over the cap. The child cuts the table to its
+        # breach rows and the first CLUSTER_REVIEW_OTHER_ROWS_MAX others, and
+        # the parent has the cluster's review. Without the cut the record
+        # carries only the error and the parent holds the cluster.
+        flags = ur.run_flags(args())
+
+        def child(pairs, now, target=SEEDED):
+            ledger, guards = self.state()
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, flags))
+            return ur.cluster_review(target, text, run=FakeFleet(), now=now, session_factory=lambda: FakeSession(extra_after=pairs))
+
+        def made_up(count, byte_count):
+            # Names that do not repeat a prefix, so the rows compress as real names do.
+            return {(f"ns-{i * 2654435761 % 2**32:08x}", f"ctr-{i * 40503 % 2**32:08x}"): byte_count + i for i in range(count)}
+
+        def merged(line, now):
+            other = ur.seal_review(child({}, now, target=GEMMA))
+            result = self.merged_with([(SEEDED, line), (GEMMA, other)], now=now)
+            self.assertEqual(result["refused_reviews"], {})
+            return result
+
+        def assert_cut(whole, gate, breaches):
+            # `whole` is the gate with the table the child read; `gate` is what the parent has.
+            rows, kept = whole["log_volume"]["rows"], gate["log_volume"]["rows"]
+            self.assertEqual(sum(1 for r in rows if r["breach"]), breaches, "the table must have these breach rows for this to mean anything")
+            # Each breach row, wherever it is in the table, then the first others in the table's order.
+            self.assertEqual([r for r in kept if r["breach"]], [r for r in rows if r["breach"]])
+            self.assertEqual([r for r in kept if not r["breach"]], [r for r in rows if not r["breach"]][: ur.CLUSTER_REVIEW_OTHER_ROWS_MAX])
+            self.assertEqual(gate["log_volume"][ur.LOG_VOLUME_ROWS_NOT_KEPT_KEY], len(rows) - len(kept))
+            # What the gate and the Markdown report read is what the whole table gave.
+            self.assertEqual((gate["verdict"], gate["reasons"]), (whole["verdict"], whole["reasons"]))
+            self.assertEqual(ur._gate_lines(gate), ur._gate_lines(whole))
+
+        def over_the_cap(body):
+            self.assertGreater(len(ur._sealed_line(body).encode()), ur.CLUSTER_REVIEW_MAX_BYTES, "the whole record must be over the cap for this to mean anything")
+            line = ur.seal_review(body)
+            self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+            return line
+
+        quiet = made_up(3000, 1000)
+        # Each of these containers is new and has 2 GiB in the complete week after: a breach row.
+        loud = {(f"loud-{i}", "c"): (2 << 30) + i for i in range(40)}
+        week_later = NOW + timedelta(days=7)
+        with self.subTest("a reviewed cluster, no breach row"):
+            body = child(quiet, NOW)
+            review = next(r for r in merged(over_the_cap(body), NOW)["reviews"] if r["cluster"] == SEEDED)
+            assert_cut(body["calls"]["review"]["gate"], review["gate"], 0)
+        with self.subTest("a reviewed cluster, breach rows first in the table"):
+            body = child({**quiet, **loud}, week_later)
+            review = next(r for r in merged(over_the_cap(body), week_later)["reviews"] if r["cluster"] == SEEDED)
+            assert_cut(body["calls"]["review"]["gate"], review["gate"], len(loud))
+        with self.subTest("a reviewed cluster, breach rows behind every other row"):
+            # A container that logs much more, with a ratio under the threshold, has a larger
+            # rise than a breach row and no breach: a breach row can be anywhere in the table.
+            body = child({**quiet, **loud}, week_later)
+            table = body["calls"]["review"]["gate"]["log_volume"]
+            table["rows"] = [r for r in table["rows"] if not r["breach"]] + [r for r in table["rows"] if r["breach"]]
+            self.assertFalse(any(r["breach"] for r in table["rows"][: ur.CLUSTER_REVIEW_OTHER_ROWS_MAX + 1]))
+            review = next(r for r in merged(over_the_cap(body), week_later)["reviews"] if r["cluster"] == SEEDED)
+            assert_cut(body["calls"]["review"]["gate"], review["gate"], len(loud))
+        with self.subTest("a record under the cap is not changed"):
+            body = child(made_up(300, 1000), NOW)
+            line = ur.seal_review(body)
+            self.assertEqual(line, ur._sealed_line(body))
+            review = next(r for r in merged(line, NOW)["reviews"] if r["cluster"] == SEEDED)
+            self.assertNotIn(ur.LOG_VOLUME_ROWS_NOT_KEPT_KEY, review["gate"]["log_volume"])
+        with self.subTest("an unchanged cluster, the table of its re-read gate"):
+            # The cluster was reviewed in the week of its upgrade, and its ledger gate is
+            # pending: the next full run reads the log volume again, and that table is the
+            # one over the cap.
+            ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+            ledger_path = self.home / ur.LEDGER_FILENAME
+            ledger = ur.load_json(ledger_path, {})
+            ledger["clusters"][SEEDED][ur.LEDGER_GATE_KEY].update(verdict=ur.GATE_PENDING, reasons=[ur.GATE_REASON_AFTER_WEEK.format(at="x")], after_complete=False)
+            ur.write_json_atomically(ledger_path, ledger)
+            body = child({**quiet, **loud}, LATER)
+            self.assertNotIn("review", body["calls"])
+            result = merged(over_the_cap(body), LATER)
+            unchanged = next(u for u in result["unchanged"] if u["cluster"] == SEEDED)
+            assert_cut(body["calls"]["reread_gate"]["gate"], unchanged["gate"], len(loud))
+            warnings = [w for w in result["sections"]["warnings"] if w["kind"] == ur.INCIDENT_LOG_VOLUME and w["cluster"] == SEEDED]
+            self.assertEqual(len(warnings), len(loud))
+
     def test_a_slice_for_another_cluster_or_with_another_clusters_state_is_refused(self):
         ledger, guards = ur.empty_ledger(), ur.empty_guards()
         flags = ur.run_flags(args())

@@ -7779,6 +7779,9 @@ def reset_ledger(store: Path, now: datetime, ledger_path: Path | None = None, gu
 # parent runs the collector again over the whole state, its reads answered
 # from the records (`--merge-reviews`), so selection, the guards merge, the
 # report and the state save are this collector's own, as on a run that reads.
+# One part of a record can differ from what its run read: a record over the
+# cap loses rows of its log-volume tables that no reader uses
+# (`_with_cut_log_volume`), so the parent's JSON holds fewer of those rows.
 #
 # A record counts only bound to the cluster its child was delegated, whole by
 # its digest, and over the slice the parent itself computes for that cluster
@@ -7798,8 +7801,18 @@ CLUSTER_REVIEW_PREFIX = "UPGRADE_RETROSPECTIVE_REVIEW "
 STATE_SLICE_KIND = "upgrade-retrospective-state-slice"
 STATE_SLICE_PREFIX = "UPGRADE_RETROSPECTIVE_SLICE "
 # A child's result is cut at lib.ChildResultTextCap (64 KiB); a record that
-# would not fit is refused whole by its child, and the cluster is a gap.
+# would not fit first loses rows of its log-volume tables
+# (`_with_cut_log_volume`), and one that still would not fit is refused whole
+# by its child, and the cluster is a gap.
 CLUSTER_REVIEW_MAX_BYTES = 60 * 1024
+# The most log-volume rows with no breach that a record over the cap keeps,
+# the largest rises first. The gate, the incidents and the Markdown report
+# read the breach rows, or with none the first LOG_VOLUME_TOP_ROWS rows, so
+# the cut changes none of them. The JSON of the parent's run holds the rows
+# that the record kept.
+CLUSTER_REVIEW_OTHER_ROWS_MAX = 200
+# On a log-volume table that lost rows to that cut: how many it lost.
+LOG_VOLUME_ROWS_NOT_KEPT_KEY = "rows_not_kept"
 # The most a record's reads may decompress to: the parent's own state record
 # cap (report_status.STATE_MAX_BYTES, held at or under it by a test), well past what a
 # cluster's reads come to. Past it the record is refused, never truncated.
@@ -8071,7 +8084,7 @@ def _encode_calls(calls: dict) -> str:
     """The reads as one string: their canonical JSON, zlib-compressed and
     base64-encoded. A cluster's listing and review repeat their keys, so
     this is several times smaller than the JSON, and the parent replays
-    exactly what the child read."""
+    exactly what the record holds."""
     return base64.b64encode(zlib.compress(_canonical(calls).encode(), 9)).decode("ascii")
 
 
@@ -8119,12 +8132,41 @@ def _sealed_line(body: dict) -> str:
     return CLUSTER_REVIEW_PREFIX + _canonical({**body, "calls": _encode_calls(body["calls"]), "digest": digest})
 
 
+def _with_cut_log_volume(body: dict) -> dict:
+    """`body` with each log-volume table of its reads (the review's gate and
+    the re-read gate) cut to its breach rows and the first
+    CLUSTER_REVIEW_OTHER_ROWS_MAX other rows, in their order, and with the
+    number of rows it lost on each table that lost any. `body` is not changed."""
+    calls = json.loads(_canonical(body["calls"]))
+    for read in (calls.get("review"), calls.get("reread_gate")):
+        gate = read.get("gate") if isinstance(read, dict) else None
+        volume = gate.get("log_volume") if isinstance(gate, dict) else None
+        rows = volume.get("rows") if isinstance(volume, dict) else None
+        if not isinstance(rows, list):
+            continue
+        kept, others = [], 0
+        for row in rows:
+            if row.get("breach"):
+                kept.append(row)
+            elif others < CLUSTER_REVIEW_OTHER_ROWS_MAX:
+                kept.append(row)
+                others += 1
+        if len(kept) < len(rows):
+            volume["rows"], volume[LOG_VOLUME_ROWS_NOT_KEPT_KEY] = kept, len(rows) - len(kept)
+    return {**body, "calls": calls}
+
+
 def seal_review(body: dict) -> str:
-    """The record as one line (`_sealed_line`); a record over the cap is
-    replaced by one that says so, so the parent names the gap."""
+    """The record as one line (`_sealed_line`). A record over the cap first
+    loses rows of its log-volume tables (`_with_cut_log_volume`): a cluster
+    with many logging containers keeps its review. A record that is still
+    over the cap is replaced by one that says so, so the parent names the gap."""
     line = _sealed_line(body)
     if len(line.encode()) <= CLUSTER_REVIEW_MAX_BYTES:
         return line
+    cut = _sealed_line(_with_cut_log_volume(body))
+    if len(cut.encode()) <= CLUSTER_REVIEW_MAX_BYTES:
+        return cut
     return _sealed_line({**body, "calls": {}, "error": f"the review is {len(line.encode())} bytes, over the {CLUSTER_REVIEW_MAX_BYTES}-byte cap a child's result carries"})
 
 
@@ -8407,7 +8449,9 @@ def _replay_session(*_a, **_k):
 def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, now: datetime | None = None, discovery: tuple[list[str], list[str], str | None] | None = None) -> dict:
     """The parent's run: this collector over the store's state, every read
     answered from the children's records. It reads no cluster and runs no
-    command; what it writes is what a run that read would."""
+    command; what it writes is what a run that read would, but for the
+    log-volume rows that a record over the cap left out
+    (`_with_cut_log_volume`)."""
     refused_out: dict[str, str] = {}
     refuse_all = ""
     writing: list[bool] = []
