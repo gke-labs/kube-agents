@@ -19,6 +19,9 @@ spec:
 
 | Field                          | Purpose              | Default / Note       |
 | ------------------------------ | -------------------- | -------------------- |
+| `description`                  | Arbitrary guidelines | Optional string      |
+:                                : on when to use this  : (GKE 1.33+).         :
+:                                : ComputeClass.        :                      :
 | `nodePoolAutoCreation.enabled` | Enable node pool     | `false`              |
 :                                : auto-creation for    :                      :
 :                                : this ComputeClass.   :                      :
@@ -133,9 +136,8 @@ priorities:
 
 -   **Case Sensitivity**: `imageType` must be lowercase (e.g.,
     `cos_containerd`).
--   **Field Hallucinations**: NEVER use `spec.description`,
-    `transparentHugepageEnabled`, or `shutdownGracePeriodSeconds`. They do not
-    exist in the CRD.
+-   **Field Hallucinations**: NEVER use `transparentHugepageEnabled` or
+    `shutdownGracePeriodSeconds`. They do not exist in the CRD.
 -   **YAML Formatting**: ALWAYS use literal integers for fields like
     `bootDiskSize`, `minCores`, and `somaxconn`. **DO NOT wrap them in quotes.**
     -   **Correct**: `bootDiskSize: 50`
