@@ -611,6 +611,19 @@ def _as_pull_request(agent_forge: Any, proposal: Mapping[str, Any]) -> Any:
     )
 
 
+def _revision_of_ref(listing: str, ref: str) -> str:
+    """The revision of the line of an `ls-remote` answer whose name is exactly `ref`, or "".
+
+    `ls-remote` matches a pattern against the tail of each ref name, so the
+    answer can hold more than one line.
+    """
+    for line in (listing or "").split("\n"):
+        revision, _, name = line.partition("\t")
+        if name.strip() == ref:
+            return revision.strip()
+    return ""
+
+
 def _short_ref(branch: str) -> str:
     """`refs/heads/x` and `heads/x` name the branch `x`; compare them as `x`."""
     short = branch.strip()
@@ -2730,7 +2743,8 @@ class VcsBroker:
                 check=False,
             )
             if existing.returncode == 0:
-                existing_head = (existing.stdout or "").split("\t", 1)[0].strip()
+                existing_head = _revision_of_ref(existing.stdout, f"refs/heads/{branch}")
+            if existing_head:
                 git(
                     root, "fetch", "--quiet", "--no-tags", "origin",
                     f"refs/heads/{branch}",
@@ -2869,8 +2883,10 @@ class VcsBroker:
             # track-record banner) BEFORE pushing so a synchronize pipeline or
             # reviewer never sees judgements from the previous diff on the new
             # head commit.
+            # For each branch read that answered, with or without the line of
+            # the branch itself.
             open_numbers = (
-                self._drop_practice_label(bound, branch) if (existing_head or advance) else []
+                self._drop_practice_label(bound, branch) if (existing.returncode == 0 or advance) else []
             )
             if self._track_record_reader is not None and open_numbers:
                 self._drop_track_record_banner(bound, open_numbers)
@@ -3631,14 +3647,7 @@ class VcsBroker:
                 status=502,
                 code="FORGE_CALL_FAILED",
             )
-        # `ls-remote` matches a pattern against the tail of each ref name, so
-        # `refs/heads/foo/refs/heads/<branch>` answers too, and sorts first.
-        wanted = f"refs/heads/{branch}"
-        for line in (listed.stdout or "").splitlines():
-            revision, _, name = line.partition("\t")
-            if name.strip() == wanted:
-                return revision.strip()
-        return ""
+        return _revision_of_ref(listed.stdout, f"refs/heads/{branch}")
 
     def _refuse_a_carrier_not_ours(
         self,
