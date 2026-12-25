@@ -10196,6 +10196,41 @@ Mutation(
         "-- it then reads any stream, KV_session-state included, past the tier",
     ),
     Mutation(
+        "A3-project-profile-may-take-a-namespace-target",
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("        !has(object.spec.clusterRef) && !has(object.spec.targetShape) &&\n",
+         "        !has(object.spec.clusterRef) &&\n"),
+        "test_A3_the_project_profiles_policy_pins_each_widening_field",
+        "let a hand-edit give the project-shaped profile a namespace target shape "
+        "-- its card then routes a task somewhere its project credential was never meant for",
+    ),
+    Mutation(
+        "A3-project-profile-may-yield-to-pinned",
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("        (!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)\n      message: \"the fleet-audit-project AgentProfile must not be pinned",
+         "        true\n      message: \"the fleet-audit-project AgentProfile must not be pinned"),
+        "test_A3_the_project_profiles_policy_pins_each_widening_field",
+        "let a hand-edit set yieldToPinned on the project-shaped profile",
+    ),
+    Mutation(
+        "A3-project-profile-may-delegate",
+        "charts/kube-agents/templates/fleet-audit-project-admission-policy.yaml",
+        ("        (!has(object.spec.delegates) || object.spec.delegates == false) &&\n", ""),
+        "test_A3_the_project_profiles_policy_pins_each_widening_field",
+        "let a hand-edit turn on delegation for the project-shaped profile, "
+        "since the dispatcher refuses a project task's child -- its card then "
+        "offers delegation the design never gives it",
+    ),
+    Mutation(
+        "A3-profile-instance-template-read-unconfined",
+        "agents/platform/scripts/task_confinement.py",
+        ('        ("instance-templates", "list"),\n', ''),
+        "test_A3_a_profile_instance_template_read_names_only_its_tasks_project",
+        "drop the template read from the confined table, so a profile "
+        "worker's networking audit is refused the read its SOP names -- "
+        "the audit then reports a clean check it never ran",
+    ),
+    Mutation(
         "A3-mint-project-target-any-trigger",
         "a2a/taskcred/taskcred.go",
         ('\t\tif c.Trigger == nil || c.Trigger.Origin != TriggerOriginBuiltin || !strings.HasPrefix(c.Trigger.Name, lib.TriggerSourceSchedule+"/") {\n',

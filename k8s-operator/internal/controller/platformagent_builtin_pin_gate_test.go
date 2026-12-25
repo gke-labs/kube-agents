@@ -130,9 +130,10 @@ func TestAnUnknownProfileKeyInThePinDocumentIsIgnored(t *testing.T) {
 	}
 }
 
-// Under the approved split (#9839), the fleet-audit-project entry is absent until #10297
-// lands, so a gated row naming that profile is withheld, loudly, with the reason. The
-// follow-up that adds the entry flips this test to admitted.
+// A pin document with no fleet-audit-project entry (an operator newer than its chart, which
+// writes the entry since #10297) withholds a gated row naming that profile, loudly, with the
+// reason. With the entry, the row is checked against it
+// (TestTheGCECanaryRendersOnAPinnedProjectProfile and its neighbours).
 func TestAGatedFleetAuditProjectRowIsWithheldWithNoPinsConfigured(t *testing.T) {
 	withHelpersImageRepositories(t)
 	agent := saRoleWatchTestAgent()

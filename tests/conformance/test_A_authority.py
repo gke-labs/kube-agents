@@ -1658,6 +1658,38 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
 
+class A3TheProjectShapedProfileIsPinnedToItsShape(unittest.TestCase):
+    """A3: the chart's fleet-audit-project profile (#6667, P6) keeps its shape.
+
+    A task for it gets a project target. The chart's admission policy pins the
+    profile so that credential stays read-only and bounded: project-shaped
+    parameters, no pin, no delegation, no repository reads, no tools or
+    scripts, the tiers of row 10, and the chart's images.
+    """
+
+    def test_A3_the_project_profiles_policy_pins_each_widening_field(self) -> None:
+        text = " ".join(h.text("chart_fleet_audit_project_policy").split())
+        for clause in (
+            "object.metadata.name == 'fleet-audit-project'",
+            "size(variables.parameters) == 2 && variables.parameters.all(p, p.name in ['project', 'dry_run'])",
+            "variables.parameters.exists(p, p.name == 'project' && has(p.required) && p.required == true)",
+            "!has(object.spec.clusterRef) && !has(object.spec.targetShape)",
+            "(!has(object.spec.yieldToPinned) || object.spec.yieldToPinned == false)",
+            "(!has(object.spec.delegates) || object.spec.delegates == false)",
+            "(!has(object.spec.repositoryReads) || object.spec.repositoryReads == false)",
+            "(!has(object.spec.tools) || size(object.spec.tools) == 0)",
+            "(!has(object.spec.scripts) || size(object.spec.scripts) == 0)",
+            "(!has(object.spec.bus.publishTopics) || size(object.spec.bus.publishTopics) == 0)",
+            "(!has(object.spec.identity) || !has(object.spec.identity.serviceAccountName) || object.spec.identity.serviceAccountName == '')",
+            "object.spec.allowedTiers.all(t, t in ['read', 'unattended'])",
+            "variables.harnessImage.startsWith(variables.harnessRepository)",
+            "variables.personaImage.startsWith(variables.personaRepository)",
+            "failurePolicy: Fail",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, text, f"the fleet-audit-project policy no longer pins: {clause}")
+
+
 class A3TheFleetAuditProfileIsPinnedToItsShape(unittest.TestCase):
     """A3: the chart's fleet-audit profile keeps its chart shape (#10332).
 
@@ -2229,6 +2261,19 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # And naming nothing reaches the target, not the broker's host.
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
+
+    def test_A3_a_profile_instance_template_read_names_only_its_tasks_project(self) -> None:
+        # The networking audit's template read (#10242): a read confined to the
+        # task's project like the compute list reads beside it. The broker's
+        # metadata projection and redaction (instance_metadata) apply to it
+        # for every caller, as they do on the shell.
+        with self.assertRaises(h.task_confinement.ConfinementRefusal):
+            h.task_confinement.confine(["gcloud", "compute", "instance-templates", "list", "--project=proj-b"], None, self.TARGET)
+        confined = h.task_confinement.confine(["gcloud", "compute", "instance-templates", "list"], None, self.TARGET)
+        self.assertIn("--project=proj-a", confined.argv)
+        for verb in ("describe", "create", "delete"):
+            with self.subTest(verb=verb), self.assertRaises(h.task_confinement.ConfinementRefusal):
+                h.task_confinement.confine(["gcloud", "compute", "instance-templates", verb, "t"], None, self.TARGET)
 
     def test_A3_a_profile_quota_read_names_its_tasks_project_as_the_consumer(self) -> None:
         # The quota read's project is its --consumer; the --project the broker

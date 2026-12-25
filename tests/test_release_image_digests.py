@@ -123,7 +123,7 @@ class ReleaseImageDigestsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         recorded = self.git("show", f"{MOCK_TARGET_RELEASE_TAG}:{_DIGESTS_FILE}").stdout
         self.assertIn(f'appVersion: "{MOCK_TARGET_RELEASE_TAG}"', recorded)
-        self.assertEqual(7, len(_STAMPED_IMAGES))
+        self.assertEqual(8, len(_STAMPED_IMAGES))
         for img in _STAMPED_IMAGES:
             self.assertIn(f"  {img}: {_expected_digest(img)}\n", recorded, img)
         # main keeps no digest file: a checkout of main renders by tag.

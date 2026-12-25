@@ -1832,6 +1832,25 @@ place. The helpers policy has the same limit (#10606). Tested recovery:
   `kubectl -n <namespace> patch agentprofile fleet-audit --type merge -p '{"spec":{"harness":{"image":"<the target revision's harness image>"}}}'`
   (and `spec.persona.image` too, if it changed).
 
+Another, `kube-agents-fleet-audit-project-shape`, is also written in the chart
+(`templates/fleet-audit-project-admission-policy.yaml`), with no copy under
+`k8s-operator/config`. On a create or update of an `AgentProfile` named
+`fleet-audit-project` in the release's namespace, it refuses `spec.parameters`
+other than `project` (required) and `dry_run` (not required), a
+`spec.clusterRef` or `spec.targetShape`, `spec.yieldToPinned`, `spec.delegates`,
+`spec.repositoryReads` or `spec.scriptsOnly` set true, any `spec.tools` or
+`spec.scripts` entry, a bus topic, a `spec.identity.serviceAccountName`, a tier
+other than `read` or `unattended`, and a `spec.harness.image` or
+`spec.persona.image` outside the repository the chart renders for the profile
+(`profiles.fleetAuditProject.harness.image.repository` and
+`profiles.fleetAuditProject.persona.image.repository`, through
+`global.imageRegistry`), followed by anything but a tag, a digest, or both. It
+renders whether or not `profiles.fleetAuditProject.enabled`, and the profile
+never renders without it: enabling the profile with admission policies off, or
+on Kubernetes before 1.30, fails the render. It checks writes only, and a change
+of the profile's image registry or repository meets the same first-upgrade and
+rollback limit as the fleet-audit policy, with the same recovery.
+
 Another, `kube-agents-unattended-writes`, is generated from
 `k8s-operator/config/admission/unattended-writes-policy.yaml`. It refuses a
 create or update of a `PlatformAgent` that adds or changes an entry of
@@ -1883,6 +1902,9 @@ sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
 routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
 profile's `admissionPolicy` false, so it renders neither `sa-role-watch-canary`
 nor `eod-event-watcher-daily-report-canary`.
+Nor does it ship `kube-agents-fleet-audit-project-shape`, so the same document marks
+the `fleet-audit-project` entry's `admissionPolicy` false and it renders no row on
+the `fleet-audit-project` profile.
 
 ### Quota preflight
 
@@ -2298,8 +2320,35 @@ as `{repository, tag}`, and follows the mirror and the chart's tag.
 `parameters` repeats the list the persona image declares, in its order.
 Nothing compares the profile's list with the persona's, so keep them the same.
 
+`profiles.fleetAuditProject.enabled` (default `false`) renders
+`AgentProfile/fleet-audit-project`, a built-in schedule's run of one Google Cloud
+project's audit (the GCE compute and networking fabric audits). Its parameters are
+`project` (required) and `dry_run`, and neither `location` nor `cluster`, so a task
+for it takes a project target: a credential that reaches that one project,
+read-only. Only a built-in schedule's own run is given one; every other source is
+refused. Its persona is the `persona-fleet-audit-project` image, built from
+`agents/fleet-audit-project/persona`, and its report scripts and the two audits' collectors are in
+the `a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. Its tiers are
+`read` and `unattended`. It never delegates and reads no repository: neither is a
+value. `profiles.fleetAuditProject.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+control its spec. With admission policies on (Kubernetes 1.30 or later), the chart's
+`kube-agents-fleet-audit-project-shape` policy pins an `AgentProfile/fleet-audit-project`
+in the release's namespace to that shape and to the chart's persona and worker image
+repositories, whether or not the profile is enabled, so a hand edit can't widen it.
+The profile never renders unpinned: enabling it with admission policies off, or on
+Kubernetes before 1.30, fails the render. With it enabled and the operator's schedules on, the
+operator runs the `gce-compute-fleet-audit-canary` built-in on it daily, for the install's
+management project: a shadow run that keeps its report in the report store and posts nothing.
+The operator renders that built-in only in the release namespace, and only while the live
+profile passes the policy's pins, checked on every pass against the `fleet-audit-project`
+entry of the operator's `KUBE_AGENTS_PROFILE_PINS` (the policy's image repositories, and
+whether the policy and the profile ship), so a profile made by hand before the policy, or on an
+install without it, gets no built-in run and no project credential. Otherwise it removes the
+built-in, and where the profile is installed says why on the PlatformAgent's `BuiltinSchedules`
+condition.
+
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `fleet-audit-project`, `helpers`, `helpers-cluster`, `project-planner`, `triage`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied

@@ -373,6 +373,9 @@ KNOWN_UNREGISTERED = {
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    "gce-compute-canary-shadow-run-stores-only": (
+        "#10241: needs profiles.fleetAuditProject and A2A_AGENT_SCHEDULES, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
     # The obtainability-audit canary's case (#5620), on the same terms.
     "obtainability-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"

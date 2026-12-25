@@ -241,6 +241,7 @@ func personaFiles(t *testing.T) []string {
 var toolChildWithheldOnPurpose = map[string]string{
 	"A2A_DELEGATE_SOCKET":      "read by scripts/lib/delegate_client.py, which a helper script runs: the worker sets it in that one script run's environment (startScriptDelegate), and a model's tool child must not reach a script's delegate socket",
 	"KA_DELEGATE_TARGETS_FILE": "read by scripts/lib/delegate_client.py, which a helper script runs: the worker sets it beside A2A_DELEGATE_SOCKET in that one script run's environment (startScriptDelegate), never a tool child's",
+	"MONITORED_PROJECT_IDS":    "read by compute_fleet_audit.py and networking_audit.py as a scope fallback when no --project-id or --scope-projects is given; the fleet-audit-project persona always passes both for its task's one project, and a tool child must not widen that scope from the pod's environment",
 	"NODE_NAME":                "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
 	"NODE_ZONE":                "a value the model fills in from its evidence (support-escalation-bundle's SKILL.md), not one the pod provides",
 	"CUDA_VERSION":             "names a variable inside cluster workloads' container images, which upgrade_shape_tables.py reads from pod specs, not its own environment",

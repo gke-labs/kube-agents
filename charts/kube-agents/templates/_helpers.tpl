@@ -79,6 +79,16 @@ imagePullSecrets:
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled -}}true{{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentsfleetauditprojectpolicyships */}}
+{{- define "kube-agents.fleetAuditProjectPolicyShips" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentsfleetauditprojectprofileships */}}
+{{- define "kube-agents.fleetAuditProjectProfileShips" -}}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.fleetAuditProject .Values.profiles.fleetAuditProject.enabled -}}true{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsprofilepins */}}
 {{- define "kube-agents.profilePins" -}}
 {{- $pins := dict -}}
@@ -89,6 +99,10 @@ imagePullSecrets:
   "scriptsOnly" true
   "tools" "none"
   "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
+{{- $_ := set $pins "fleet-audit-project" (dict
+  "admissionPolicy" (eq (include "kube-agents.fleetAuditProjectPolicyShips" .) "true")
+  "profileShips" (eq (include "kube-agents.fleetAuditProjectProfileShips" .) "true")
+  "images" (include "kube-agents.fleetAuditProjectProfileImageRepositories" . | fromJson)) -}}
 {{- $pins | toJson -}}
 {{- end }}
 

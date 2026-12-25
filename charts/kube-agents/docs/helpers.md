@@ -170,6 +170,28 @@ both read it: the operator's pins carry its value as the helpers entry's
 profileShips, true exactly where the chart ships the profile.
 ```
 
+## kube-agents.fleetAuditProjectPolicyShips
+
+_before the define, above:_ `{{- define "kube-agents.fleetAuditProjectPolicyShips" -}}`
+
+```text
+"true" where fleet-audit-project-admission-policy.yaml renders the
+kube-agents-fleet-audit-project-shape policy (admissionPolicy.enabled and
+Kubernetes 1.30 or later), else "". kube-agents.profilePins sets the
+fleet-audit-project entry's admissionPolicy from it.
+```
+
+## kube-agents.fleetAuditProjectProfileShips
+
+_before the define, above:_ `{{- define "kube-agents.fleetAuditProjectProfileShips" -}}`
+
+```text
+"true" when profiles.yaml renders the fleet-audit-project AgentProfile
+(platformAgent.enabled and profiles.fleetAuditProject.enabled), else "".
+kube-agents.profilePins carries it as the fleet-audit-project entry's
+profileShips.
+```
+
 ## kube-agents.profilePins
 
 _before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
@@ -178,8 +200,9 @@ _before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
 The pins of the profiles gated built-in rows run on, as one compact JSON object
 keyed by profile name: operator-deployment.yaml sets it, always, as the
 operator's KUBE_AGENTS_PROFILE_PINS (it replaced HELPERS_PROFILE_IMAGE_REPOSITORIES).
-Today only "helpers", present always: the admission policy can pin a hand-made
-helpers profile even where the chart ships none. The helpers entry:
+Two entries, each present always: "helpers" (the admission policy can pin a
+hand-made helpers profile even where the chart ships none) and
+"fleet-audit-project". The helpers entry:
   admissionPolicy  true where kube-agents.helpersScriptPinShips holds, else false
   profileShips     true where kube-agents.helpersProfileShips holds, else false
   images           {harness, persona}: kube-agents.helpersProfileImageRepositories,
@@ -187,6 +210,14 @@ helpers profile even where the chart ships none. The helpers entry:
   scriptsOnly      true
   tools            "none"
   scriptPaths      kube-agents.helpersScriptPaths
+The fleet-audit-project entry:
+  admissionPolicy  true where kube-agents.fleetAuditProjectPolicyShips holds, else false
+  profileShips     true where kube-agents.fleetAuditProjectProfileShips holds, else false
+  images           {harness, persona}: kube-agents.fleetAuditProjectProfileImageRepositories,
+                   the repositories the kube-agents-fleet-audit-project-shape policy pins
+Its shape pins (parameters, no delegation, no repository reads, scripts, tools,
+bus topics or ServiceAccount, tiers read and unattended) are the policy's own
+rules and take no value from the chart, so the operator holds them.
 The operator withholds a gated row whose profile has no entry, or whose entry's
 admissionPolicy or profileShips is false, or whose live profile doesn't match the
 entry.

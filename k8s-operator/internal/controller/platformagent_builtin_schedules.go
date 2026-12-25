@@ -285,6 +285,33 @@ const (
 )
 
 // aiSecurityAuditCanaryPrompt: the compliance canary's record route, on its own collector stream.
+// The gce-compute-fleet-audit canary (#10241): the GCE compute and MIG audit in shadow, the
+// first row on the fleet-audit-project profile. Its targets are projects, not clusters, so it
+// runs as one project task, with no children: the profile's card takes project (required) and a
+// built-in schedule's own run gets a credential that reaches that one project, read-only
+// (#10275). Its project is the install's management project, the one project a scheduled run's
+// project target is always admitted for; a declared scope's other projects aren't swept yet. It
+// runs at the Hermes job's time (agents/platform/cron/jobs.json: gce-compute-fleet-audit,
+// "45 7 * * *") so the two runs see the same project. It sets PinGate: the profile's pins are
+// the fleet-audit-project entry of the chart's pin document (fleetAuditProjectPinFailures).
+const (
+	fleetAuditProjectProfileName       = "fleet-audit-project"
+	gceComputeFleetAuditCanaryName     = "gce-compute-fleet-audit" + builtinCanarySuffix
+	gceComputeFleetAuditCanarySchedule = "45 7 * * *"
+	gceComputeFleetAuditCollector      = "/opt/kube-agents/scripts/fleet-audit/compute_fleet_audit.py"
+	builtinProjectParameter            = "project"
+	gceComputeFleetAuditCanaryManifest = "/tmp/manifest-gce-compute-fleet-audit.json"
+)
+
+// gceComputeFleetAuditCanaryPrompt names the audit, its collector and its scope flags, which is
+// all the fleet-audit-project persona takes from the request: it runs start, the collector, the
+// evaluation and finish itself. Its finish ends with the shadow finish, as every canary's does.
+var gceComputeFleetAuditCanaryPrompt = "Run the gce-compute-fleet-audit audit (audit id gce-compute-fleet-audit) for your project.\n\n" +
+	"Its collector: `python3 " + gceComputeFleetAuditCollector + " --project-id <your project> --scope-projects <your project> --output " + gceComputeFleetAuditCanaryManifest + "`, " +
+	"after the skill's `start`; the manifest it writes is the collector manifest. " +
+	"Evaluate the checks the manifest lists for your project, from the manifest alone, and finish with the skill's " +
+	"`audit_report.py finish --audit gce-compute-fleet-audit --findings-file <your findings document> --manifest-file " + gceComputeFleetAuditCanaryManifest + " " + string(fleetAuditFinishShadow) + "`."
+
 var aiSecurityAuditCanaryPrompt = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope.\n\n" +
 	collectorChildRecordSteps("ai-security-audit", false)
 
@@ -505,6 +532,18 @@ func builtinSchedules(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              stockoutCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                stockoutCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         gceComputeFleetAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		PinGate:      true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              gceComputeFleetAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProjectProfileName},
+			Prompt:                gceComputeFleetAuditCanaryPrompt,
+			Parameters:            map[string]string{builtinProjectParameter: scopeManagementProject(agent)},
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, feedbackPromptRow(agent), memoryDreamRow(agent), saRoleWatchRow(agent), onboardingRow()}, eodReportRows(agent)...)

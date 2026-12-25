@@ -81,6 +81,9 @@ k8s-operator/internal/controller/testdata/helpers-script-paths-policy-*.yaml
 # tests/test_chart_fleet_audit_policy.py compares with the render.
 k8s-operator/internal/controller/testdata/fleet-audit-policy-*.yaml
 k8s-operator/internal/controller/testdata/fleet-audit-profile-*.yaml
+# And the fleet-audit-project policy's copies, which tests/test_chart_fleet_audit_project_policy.py
+# compares with the render.
+k8s-operator/internal/controller/testdata/fleet-audit-project-policy-*.yaml
 
 # The operator writes this fixture (TestTheTiersFileIsUnchangedByPermissions, -update) and
 # compares it byte for byte with its render, so it keeps Go's json.MarshalIndent layout.
