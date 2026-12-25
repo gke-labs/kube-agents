@@ -2831,8 +2831,11 @@ webConsole:
   # ingress login (webConsole.gateway.identityToken); without it the page
   # says history needs the login, and turns still work. Conversations older
   # than 72 hours expire, and threads started before this was turned on
-  # show no history while it is on. Chat sessions aren't listed, report posts show no
-  # step transcript and take no reply, and only the newest reports show
+  # show no history while it is on. A report post shows its run's steps under
+  # the report while the bus still keeps them (72 hours at most); with a
+  # gateway older than this console, the post says the gateway didn't answer
+  # for them, with a retry. Chat sessions aren't
+  # listed, report posts take no reply, and only the newest reports show
   # (#10221, #10222, #10223). Replies into the agent's own sessions (event
   # triage, scheduled checks) stay on the agent API door.
   gatewayTurns: false
