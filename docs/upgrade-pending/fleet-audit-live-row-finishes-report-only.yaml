@@ -1,2 +1,0 @@
-change: "a live fleet-audit built-in row would finish report-only and quiet when clean"
-meets: "Nothing yet. Where profiles.fleetAudit is enabled, the fleet-audit AgentProfile declares a second optional parameter, report_only, which the fleet-audit shape policy already admits. The operator sets it, with delivery.silentWhenClean, only on a live fleet-audit row, and none ships until an audit's flip; canaries never carry it. Rolling back is safe: helm drops the parameter, and no schedule relies on it."
