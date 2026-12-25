@@ -105,7 +105,7 @@ _CLI_ANYWHERE_RE = re.compile(
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
-_PLACEHOLDER_WORD_END_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_./:-]*>(?!\S)")
+_STANDALONE_PLACEHOLDER_RE = re.compile(r"(?<![^\s>])<[A-Za-z][A-Za-z0-9_./:-]*>(?!\S)")
 _ANY_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z0-9_{@*?!#$-]")
 _SAMPLE_PROJECT = "demo-proj"
@@ -418,10 +418,11 @@ def _segment_opens_with_binary(seg: list[tuple[str, str]]) -> bool:
 def _inline_looks_like_command(span: str) -> bool:
     """Return True if any command segment in span opens with a known CLI binary."""
     # `<name>` or `<owner/repo>` is a doc placeholder (e.g. `<pod> on node`,
-    # `KUBECONFIG=<path/to/config>`), whereas `<in>out` / `<in>&1` / `</dev/null> /tmp/x`
-    # can also be shell redirections: check with all `<[^<>\s]+>` placeholders
-    # neutralized first, then with only narrow word-ending placeholders neutralized.
-    for pattern in (_ANY_PLACEHOLDER_RE, _PLACEHOLDER_WORD_END_RE):
+    # `KUBECONFIG=<path/to/config>`), whereas `<in>out`, `<in>&1`, `</dev/null> /tmp/x`,
+    # `<<<hi> /tmp/x`, `kubectl<in> /tmp/x`, and `2<in> /tmp/x` are shell redirections:
+    # check with all `<[^<>\s]+>` placeholders neutralized first, then with only
+    # standalone whitespace-delimited placeholders neutralized.
+    for pattern in (_ANY_PLACEHOLDER_RE, _STANDALONE_PLACEHOLDER_RE):
         for seg in _tokenize_shell_segments(pattern.sub("placeholder", span)):
             if _segment_opens_with_binary(seg):
                 return True
@@ -1017,7 +1018,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             'Note `note ")&&" kubectl`, `note ";" kubectl`, `note "|" kubectl`, '
             '`note "; kubectl" end`, `note \'; kubectl\' end`, `note ")&& kubectl" end`, '
             '`note \\; kubectl`, `<class> node`, `<cluster>`, `<pod> -> <node>`, '
-            '`<pod> on node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
+            '`<pod> on node`, `note; <pod> on node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
             '`<cluster> uses helm`, `<class> has timeout`, `<pod> without kubectl`, '
             '`<region> at time`, `<pod> to cat`, `<namespace>/<pod>`, '
             '`<owner/repo> on node`, `<Kind/namespace/name> in env`, `<ns/workload> uses helm`, '
@@ -1383,6 +1384,11 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_glued_placeholder_in_out": 'Run `<in><out> kubectl delete pod foo`.',
             "inline_redir_glued_in_fd_dup": 'Run `<in>&1 kubectl delete pod foo`.',
             "inline_redir_glued_in_noclobber": 'Run `<in>|out kubectl delete pod foo`.',
+            "inline_redir_glued_herestr_out_space": 'Run `<<<hi> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_heredoc_out_space": 'Run `<<hi> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_cmd_in_out_space": 'Run `kubectl<in> /tmp/x delete pod foo`.',
+            "inline_redir_glued_fd_in_out_space": 'Run `2<in> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_env_in_out_space": 'Run `FOO=1<in> /tmp/x kubectl delete pod foo`.',
             "inline_env_placeholder_kubeconfig": 'Run `KUBECONFIG=<path> kubectl delete pod foo`.',
             "inline_env_placeholder_path_slash": 'Run `KUBECONFIG=<path/to/config> kubectl delete pod foo`.',
             "inline_env_placeholder_colon": 'Run `FOO=<project:id> kubectl delete pod foo`.',
