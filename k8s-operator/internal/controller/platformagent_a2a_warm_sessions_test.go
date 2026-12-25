@@ -187,7 +187,7 @@ func TestTheFitFundsWarmPodsFromSpareConsumersInTheOperatorAndTheScript(t *testi
 		{151, 10, 1, 151},
 	} {
 		t.Run(fmt.Sprintf("width %d", tc.width), func(t *testing.T) {
-			r, cl, _, agent := sessionCapRig(t, nil, tasksAt(tc.width))
+			r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(tc.width))
 			r.resolveA2ASessionCap(ctx, agent, nil)
 			if got := resolveA2AEffectiveSessions(agent); got != tc.wantCap {
 				t.Fatalf("effective cap = %d, want %d", got, tc.wantCap)
@@ -237,6 +237,7 @@ func TestTheFitFundsWarmPodsFromSpareConsumersInTheOperatorAndTheScript(t *testi
 // not write the count again until the reprobe, which writes it once more.
 func TestAPrunedWarmCountRendersNoWarmPodAndIsNotRewritten(t *testing.T) {
 	agent := sessionRouteTestAgent()
+	onTheSessionRoute(agent) // already on the session route, so the narrow TASKS fits its cap
 	patches := 0
 	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
@@ -379,6 +380,9 @@ func TestNoStoredWarmCountRendersNoneOnABusThatExists(t *testing.T) {
 	}
 	existing := warmAgent(nil)
 	setBusProvisionedCondition(existing, true, "provision-job", metav1.Now())
+	// On the session route with a cap stored before the warm pool, so the
+	// gateway renders the session route and its warm count.
+	existing.Status.EffectiveSessionCap = ptr.To(resolveA2AMaxSessions(existing))
 	if !a2aBusExisted(existing) {
 		t.Fatal("precondition: the bus does not read as provisioned")
 	}

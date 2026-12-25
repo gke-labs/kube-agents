@@ -834,8 +834,10 @@ where the operator reads the live `TASKS` stream's `max_consumers` off the bus's
 and fits the session cap to it, since a stream cannot be widened once it exists:
 `status.effectiveSessionCap` is `maxSessions` or the sessions the stream has room for, whichever is
 fewer, the gateway's cap, the session quota and the provision Job's check follow it, and a stream
-with no room for one session sends plain conversations to `platform`. On an existing install, until
-the width has been read once, the provision Job waits. The operator's `A2A_SESSION_CLUSTER_VIEW`
+with no room for one session sends plain conversations to `platform`. The switch itself waits for a
+`TASKS` wide enough for `maxSessions` (#8095): an install not on the session route yet stays on
+`platform` while the stream is narrower or its width can't be read, and an install already on it keeps
+its fitted cap. On an existing install, until the width has been read once, the provision Job waits. The operator's `A2A_SESSION_CLUSTER_VIEW`
 doesn't change the route: with the session pods' cluster view on, plain turns still go to session
 pods (#6538, 2026-11-20). On `platform` none of this runs. On the session route the `cluster`
 AgentProfile is where a session's `delegate` tool sends a task for one cluster, so a fleet fan-out

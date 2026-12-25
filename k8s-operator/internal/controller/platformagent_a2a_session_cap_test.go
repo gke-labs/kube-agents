@@ -90,6 +90,13 @@ func sessionCapRig(t *testing.T, mutate func(*agentv1alpha1.PlatformAgent), stre
 	return r, cl, rec, stored
 }
 
+// onTheSessionRoute seeds an install already on the session route: a cap of
+// maxSessions stored from an earlier reading. A narrow reading fits its cap;
+// an install with no stored cap is refused the switch instead (#8095).
+func onTheSessionRoute(a *agentv1alpha1.PlatformAgent) {
+	a.Status.EffectiveSessionCap = ptr.To(resolveA2AMaxSessions(a))
+}
+
 func storedCapAgent(t *testing.T, cl client.Client, agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.PlatformAgent {
 	t.Helper()
 	got := &agentv1alpha1.PlatformAgent{}
@@ -267,8 +274,8 @@ func TestTheSessionCapFollowsTheLiveTasksWidth(t *testing.T) {
 		}
 	})
 
-	t.Run("TASKS present is fitted", func(t *testing.T) {
-		r, cl, rec, agent := sessionCapRig(t, nil, tasksAt(110))
+	t.Run("TASKS present is fitted on an install already on the session route", func(t *testing.T) {
+		r, cl, rec, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
 		r.resolveA2ASessionCap(ctx, agent, nil)
 		got := storedCapAgent(t, cl, agent)
 		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != 4 {
@@ -330,7 +337,7 @@ func TestTheSessionCapFollowsTheLiveTasksWidth(t *testing.T) {
 		}
 	})
 
-	t.Run("unreadable on a provisioned bus with no stored cap waits, on the session route at maxSessions", func(t *testing.T) {
+	t.Run("unreadable on a provisioned bus with no stored cap waits, on the platform route", func(t *testing.T) {
 		r, cl, rec, agent := sessionCapRig(t, func(a *agentv1alpha1.PlatformAgent) {
 			setBusProvisionedCondition(a, true, "provision-job", metav1.Now())
 		}, unreadableBus)
@@ -346,8 +353,9 @@ func TestTheSessionCapFollowsTheLiveTasksWidth(t *testing.T) {
 		if !a2aSessionCapWaiting(agent) {
 			t.Error("the render copy does not read as waiting, so the provision Job would not be held")
 		}
-		if resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRouteSession || gatewayEnv(t, agent, "A2A_MAX_SESSIONS") != "10" {
-			t.Errorf("route %q, A2A_MAX_SESSIONS %q; want the opted-in session route at 10", resolveA2ADefaultRoute(agent), gatewayEnv(t, agent, "A2A_MAX_SESSIONS"))
+		// The switch fails closed while the width can't be read (#8095).
+		if resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRoutePlatform || gatewayEnv(t, agent, "A2A_MAX_SESSIONS") != "10" {
+			t.Errorf("route %q, A2A_MAX_SESSIONS %q; want platform at 10 until the width is read", resolveA2ADefaultRoute(agent), gatewayEnv(t, agent, "A2A_MAX_SESSIONS"))
 		}
 		if events := drainEvents(rec); len(events) != 0 {
 			t.Errorf("events %q on a wait, want none", events)
@@ -362,7 +370,7 @@ func TestTheSessionCapFollowsTheLiveTasksWidth(t *testing.T) {
 	})
 
 	t.Run("unreadable with a stored cap keeps it", func(t *testing.T) {
-		r, cl, _, agent := sessionCapRig(t, nil, tasksAt(110))
+		r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
 		r.resolveA2ASessionCap(ctx, agent, nil)
 		before := storedCapAgent(t, cl, agent)
 		for _, streams := range []func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error){
@@ -404,7 +412,7 @@ func TestTheSessionCapFollowsTheLiveTasksWidth(t *testing.T) {
 	})
 
 	t.Run("the platform route fits nothing and clears what an opt-in stored, in one write", func(t *testing.T) {
-		r, cl, _, agent := sessionCapRig(t, nil, tasksAt(110))
+		r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
 		r.resolveA2ASessionCap(ctx, agent, nil)
 		agent = storedCapAgent(t, cl, agent)
 		if agent.Status.EffectiveSessionCap == nil || meta.FindStatusCondition(agent.Status.Conditions, sessionCapFittedConditionType) == nil {
@@ -482,7 +490,7 @@ func TestTheEffectiveCapRendersEverywhereButTheCreateWidth(t *testing.T) {
 // to platform, on both containers, never at an unlimited or negative cap.
 func TestNoRoomForASessionFallsBackToPlatform(t *testing.T) {
 	for _, width := range []int{86, 50} { // (86-80)/7 = 0; (50-80)/7 < 0
-		r, cl, rec, agent := sessionCapRig(t, nil, tasksAt(width))
+		r, cl, rec, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(width))
 		r.resolveA2ASessionCap(context.Background(), agent, nil)
 		got := storedCapAgent(t, cl, agent)
 		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != 0 {
@@ -503,10 +511,14 @@ func TestNoRoomForASessionFallsBackToPlatform(t *testing.T) {
 			t.Errorf("width %d: events %q, want one Warning saying not one session fits", width, events)
 		}
 		// The fallback cannot feed back: the next pass fits at the session
-		// route's 7, not the platform route's 3, and stays at 0.
+		// route's 7, not the platform route's 3, and finds no room. The
+		// install is off the session route now, so that is a refused switch
+		// (#8095), still on platform.
 		r.resolveA2ASessionCap(context.Background(), got, nil)
-		if *got.Status.EffectiveSessionCap != 0 {
-			t.Errorf("width %d: the pass after the fallback fits %d", width, *got.Status.EffectiveSessionCap)
+		if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap != nil ||
+			c == nil || c.Reason != sessionCapRefusedReason || resolveA2ADefaultRoute(got) != agentv1alpha1.DefaultRoutePlatform {
+			t.Errorf("width %d: the pass after the fallback stores cap %v, condition %+v, route %q; want none, %s, platform",
+				width, got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(got), sessionCapRefusedReason)
 		}
 	}
 }
@@ -515,7 +527,7 @@ func TestNoRoomForASessionFallsBackToPlatform(t *testing.T) {
 // every pass; an unfitted cap is no event, and recovery clears the condition.
 func TestTheSessionCapSignalIsGatedOnChange(t *testing.T) {
 	ctx := context.Background()
-	r, cl, rec, agent := sessionCapRig(t, nil, tasksAt(110))
+	r, cl, rec, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
 	r.resolveA2ASessionCap(ctx, agent, nil)
 	if n := len(drainEvents(rec)); n != 1 {
 		t.Fatalf("%d events on the first fitted pass, want 1", n)
@@ -571,15 +583,17 @@ func TestTheSessionCapSignalIsGatedOnChange(t *testing.T) {
 
 // A provisioned bus that answers without TASKS (deleted for recreation, as
 // the provision Job's refusal tells an admin to do) and no stored cap: the
-// provision Job is the one thing that creates TASKS, so it is not held. The
-// cap is maxSessions, and the Job runs; on platform it runs as on main.
+// provision Job is the one thing that creates TASKS, so it is not held, and
+// it runs as on main. No cap is stored, since the stream may be there and
+// narrower, so an install switching to the session route stays on platform
+// until a reading of the stream (#8095).
 func TestAProvisionedBusWithoutTasksRunsTheProvisionJob(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		route *string
 		want  string
 	}{
-		{"session route", ptr.To(agentv1alpha1.DefaultRouteSession), agentv1alpha1.DefaultRouteSession},
+		{"session route", ptr.To(agentv1alpha1.DefaultRouteSession), agentv1alpha1.DefaultRoutePlatform},
 		{"platform route", nil, agentv1alpha1.DefaultRoutePlatform},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -622,10 +636,12 @@ func TestAProvisionedBusWithoutTasksRunsTheProvisionJob(t *testing.T) {
 }
 
 // Through Reconcile, on an existing (provisioned) install that opts into the
-// session route: with the bus's width unreadable and no stored cap, the
-// provision Job is not created and the gateway routes to session at
-// maxSessions; once the width reads, the Job is created at the fitted cap
-// and the gateway's cap follows it.
+// session route (#8095). With the bus's width unreadable and no stored cap,
+// the provision Job is not created and the gateway stays on platform at
+// maxSessions. Once the width reads narrower than maxSessions needs, the
+// switch is refused: no cap is stored, the gateway stays on platform, and the
+// Job is created at the platform route's budget. Once TASKS is widened, the
+// next reading engages the session route at maxSessions.
 func TestTheProvisionJobWaitsForTheBusWidth(t *testing.T) {
 	agent := sessionRouteTestAgent()
 	// An existing install, provisioned before it opted in.
@@ -650,16 +666,21 @@ func TestTheProvisionJobWaitsForTheBusWidth(t *testing.T) {
 	if c := meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapWaitingReason {
 		t.Fatalf("SessionCapFitted = %+v, want %s", c, sessionCapWaitingReason)
 	}
-	gw := &appsv1.Deployment{}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gw); err != nil {
-		t.Fatalf("precondition: the gateway is not rendered: %v", err)
+	route := func(step, wantRoute, wantCap string) {
+		t.Helper()
+		gw := &appsv1.Deployment{}
+		if err := cl.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gw); err != nil {
+			t.Fatalf("%s: the gateway is not rendered: %v", step, err)
+		}
+		env := gw.Spec.Template.Spec.Containers[0].Env
+		if v, _ := envValueCount(env, a2aDefaultAddresseeEnvVar); v != wantRoute {
+			t.Errorf("%s: the gateway routes to %q, want %q", step, v, wantRoute)
+		}
+		if v, _ := envValueCount(env, "A2A_MAX_SESSIONS"); v != wantCap {
+			t.Errorf("%s: the gateway's A2A_MAX_SESSIONS = %q, want %s", step, v, wantCap)
+		}
 	}
-	if v, _ := envValueCount(gw.Spec.Template.Spec.Containers[0].Env, a2aDefaultAddresseeEnvVar); v != agentv1alpha1.DefaultRouteSession {
-		t.Errorf("the waiting gateway routes to %q, want the session route it opted into", v)
-	}
-	if v, _ := envValueCount(gw.Spec.Template.Spec.Containers[0].Env, "A2A_MAX_SESSIONS"); v != "10" {
-		t.Errorf("the waiting gateway's A2A_MAX_SESSIONS = %q, want maxSessions", v)
-	}
+	route("while the width can't be read", agentv1alpha1.DefaultRoutePlatform, "10")
 
 	r.busStreamState = tasksAt(110)
 	if _, err := r.Reconcile(ctx, req); err != nil {
@@ -669,25 +690,36 @@ func TestTheProvisionJobWaitsForTheBusWidth(t *testing.T) {
 	if !busProvisioned(stored) {
 		t.Fatal("precondition: the install lost its provisioned record")
 	}
-	if stored.Status.EffectiveSessionCap == nil || *stored.Status.EffectiveSessionCap != 4 {
-		t.Fatalf("effectiveSessionCap = %v once the width reads, want 4", stored.Status.EffectiveSessionCap)
+	if stored.Status.EffectiveSessionCap != nil {
+		t.Fatalf("effectiveSessionCap = %d on a narrow TASKS, want none: the switch is refused", *stored.Status.EffectiveSessionCap)
+	}
+	if c := meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapRefusedReason {
+		t.Fatalf("SessionCapFitted = %+v on a narrow TASKS, want %s", c, sessionCapRefusedReason)
 	}
 	if err := cl.List(ctx, jobs, client.InNamespace(agent.Namespace)); err != nil {
 		t.Fatal(err)
 	}
 	if len(jobs.Items) != 1 || jobs.Items[0].Name != buildA2AProvisionJob(stored).Name {
-		t.Fatalf("provision Jobs %d once the width reads, want the one rendered at the fitted cap", len(jobs.Items))
+		t.Fatalf("provision Jobs %d once the width reads, want the one rendered on platform", len(jobs.Items))
 	}
-	if err := cl.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gw); err != nil {
+	if want := "required_consumers=" + strconv.Itoa(a2aTasksConsumerBudget(stored)) + "\n"; a2aTasksConsumersPerSession(stored) != a2aSessionConsumersPerSession ||
+		!strings.Contains(a2aProvisionScript(stored), want) {
+		t.Errorf("the refused install's Job does not check the platform route's budget (%s)", strings.TrimSpace(want))
+	}
+	route("refused", agentv1alpha1.DefaultRoutePlatform, "10")
+
+	r.busStreamState = tasksAt(151) // widened
+	r.sessionCapReadings.Clear()
+	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	env := gw.Spec.Template.Spec.Containers[0].Env
-	if v, _ := envValueCount(env, a2aDefaultAddresseeEnvVar); v != agentv1alpha1.DefaultRouteSession {
-		t.Errorf("the gateway routes to %q once the width reads, want session", v)
+	stored = storedCapAgent(t, cl, agent)
+	if stored.Status.EffectiveSessionCap == nil || *stored.Status.EffectiveSessionCap != 10 ||
+		meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType) != nil {
+		t.Fatalf("once widened: cap %v, condition %+v; want 10 and none", stored.Status.EffectiveSessionCap,
+			meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType))
 	}
-	if v, _ := envValueCount(env, "A2A_MAX_SESSIONS"); v != "4" {
-		t.Errorf("the gateway's A2A_MAX_SESSIONS = %q, want the fitted 4", v)
-	}
+	route("once widened", agentv1alpha1.DefaultRouteSession, "10")
 }
 
 // routesRendered is A2A_DEFAULT_ADDRESSEE and A2A_MAX_SESSIONS on the A2A
@@ -759,12 +791,14 @@ func TestAFreshInstallRendersTheSessionRouteOnce(t *testing.T) {
 	}
 }
 
-// An existing install upgraded onto a readable bus: the first pass fits the
-// cap and renders it, so the gateway and the platform agent each change
-// once, and the Job checks the fitted budget.
+// An existing install already on the session route, upgraded onto a readable
+// bus that has narrowed: the first pass fits the cap and renders it, so the
+// gateway and the platform agent each change once, and the Job checks the
+// fitted budget.
 func TestAnUpgradeOnAReadableBusRollsOnce(t *testing.T) {
 	agent := sessionRouteTestAgent()
 	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+	onTheSessionRoute(agent)
 	r, cl, req := a2aGateTestReconciler(t, agent)
 	r.busStreamState = tasksAt(110)
 	ctx := context.Background()
@@ -836,7 +870,7 @@ func TestAPrunedSessionCapHoldsThePlatformRoute(t *testing.T) {
 			}
 			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 		}}).Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tasksAt(110)}
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tasksAt(150)}
 	ctx := context.Background()
 	key := client.ObjectKeyFromObject(agent)
 	held := func(step string, a *agentv1alpha1.PlatformAgent) {
@@ -906,7 +940,7 @@ func TestAPrunedSessionCapHoldsThePlatformRoute(t *testing.T) {
 	}
 
 	// Past the reprobe, readable, the CRD still pruning.
-	r.busStreamState = tasksAt(110)
+	r.busStreamState = tasksAt(150)
 	age()
 	pass = storedCapAgent(t, cl, agent)
 	r.resolveA2ASessionCap(ctx, pass, nil)
@@ -917,7 +951,7 @@ func TestAPrunedSessionCapHoldsThePlatformRoute(t *testing.T) {
 	pass = storedCapAgent(t, cl, agent)
 	restarted.resolveA2ASessionCap(ctx, pass, nil)
 	held("an unreadable first pass after a restart", pass)
-	restarted.busStreamState = tasksAt(110)
+	restarted.busStreamState = tasksAt(150)
 	age()
 	restarted.sessionCapPruned.Store(key, time.Now().Add(-sessionCapPrunedReprobe-time.Second))
 	pass = storedCapAgent(t, cl, agent)
@@ -932,9 +966,9 @@ func TestAPrunedSessionCapHoldsThePlatformRoute(t *testing.T) {
 	stored := storedCapAgent(t, cl, agent)
 	for name, a := range map[string]*agentv1alpha1.PlatformAgent{"the render copy": pass, "the store": stored} {
 		c := meta.FindStatusCondition(a.Status.Conditions, sessionCapFittedConditionType)
-		if resolveA2ADefaultRoute(a) != agentv1alpha1.DefaultRouteSession || resolveA2AEffectiveSessions(a) != 4 || c == nil || c.Reason != sessionCapNarrowReason {
-			t.Errorf("%s after the CRD keeps the cap: route %q at %d, condition %v; want session at the fitted 4, %s", name,
-				resolveA2ADefaultRoute(a), resolveA2AEffectiveSessions(a), c, sessionCapNarrowReason)
+		if resolveA2ADefaultRoute(a) != agentv1alpha1.DefaultRouteSession || resolveA2AEffectiveSessions(a) != 10 || c != nil {
+			t.Errorf("%s after the CRD keeps the cap: route %q at %d, condition %v; want session at maxSessions, no condition", name,
+				resolveA2ADefaultRoute(a), resolveA2AEffectiveSessions(a), c)
 		}
 	}
 	if _, ok := r.sessionCapPruned.Load(key); ok {
@@ -942,8 +976,9 @@ func TestAPrunedSessionCapHoldsThePlatformRoute(t *testing.T) {
 	}
 }
 
-// A stored cap's reading is reused for a poll period; with nothing stored,
-// every pass reads the bus.
+// A stored cap's reading is reused for a poll period, as is a refused
+// switch's (#8095); with nothing stored and no refusal, every pass reads the
+// bus.
 func TestTheBusWidthReadingIsCachedOnlyBehindAStoredCap(t *testing.T) {
 	reads := 0
 	counting := func(ctx context.Context, a *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
@@ -951,7 +986,7 @@ func TestTheBusWidthReadingIsCachedOnlyBehindAStoredCap(t *testing.T) {
 		return tasksAt(110)(ctx, a)
 	}
 	ctx := context.Background()
-	r, cl, _, agent := sessionCapRig(t, nil, counting)
+	r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, counting)
 	r.resolveA2ASessionCap(ctx, agent, nil)
 	for i := 0; i < 3; i++ {
 		r.resolveA2ASessionCap(ctx, storedCapAgent(t, cl, agent), nil)
@@ -1025,6 +1060,7 @@ func TestTheClusterViewDoesNotHoldTheSessionRouteOff(t *testing.T) {
 			t.Setenv(a2aSessionClusterViewEnvVar, "true")
 			r, cl, _, agent := sessionCapRig(t, func(a *agentv1alpha1.PlatformAgent) {
 				a.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: route}}
+				onTheSessionRoute(a)
 			}, tasksAt(110))
 			r.resolveA2ASessionCap(ctx, agent, nil)
 			gateway, platformAgent := renderedDefaultRoutes(t, agent, nil)
@@ -1058,13 +1094,16 @@ func TestTheClusterViewDoesNotHoldTheSessionRouteOff(t *testing.T) {
 // returns reads the bus again rather than refitting to the old reading.
 func TestAClearedCapReadsTheBusAgain(t *testing.T) {
 	ctx := context.Background()
-	r, cl, _, agent := sessionCapRig(t, nil, tasksAt(110))
+	r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
 	r.resolveA2ASessionCap(ctx, agent, nil)
 	optOut := storedCapAgent(t, cl, agent)
 	optOut.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: ptr.To(agentv1alpha1.DefaultRoutePlatform)}}
 	r.resolveA2ASessionCap(ctx, optOut, nil)
 	r.busStreamState = tasksAt(150) // widened meanwhile
 	back := storedCapAgent(t, cl, agent)
+	// The cap the platform pass would clear, left as it was (a clear that
+	// didn't land), so the return is engaged and would reuse a kept reading.
+	back.Status.EffectiveSessionCap = ptr.To(4)
 	r.resolveA2ASessionCap(ctx, back, nil)
 	if back.Status.EffectiveSessionCap == nil || *back.Status.EffectiveSessionCap != 10 {
 		t.Errorf("effectiveSessionCap = %v back on the session route, want 10 from a fresh reading of the widened stream", back.Status.EffectiveSessionCap)
@@ -1252,4 +1291,198 @@ func TestAPrunedWarmCountSchedulesTheReprobe(t *testing.T) {
 	if got := r.usageStatusRequeue(agent); got != usageStatusReprobeInterval {
 		t.Errorf("requeue with a pruned warm count = %s, want the reprobe interval %s", got, usageStatusReprobeInterval)
 	}
+}
+
+// The switch to the session route waits for a TASKS wide enough for
+// maxSessions (gke-labs/kube-agents#8095). An install not on the session
+// route yet (no stored cap) is refused it while TASKS is narrow: no cap, the
+// platform route, the condition naming both remedies without figures, and one
+// Warning carrying them. A wide TASKS engages it at maxSessions.
+func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
+	ctx := context.Background()
+	refused := func(t *testing.T, width int, wantFits string) {
+		t.Helper()
+		reads := 0
+		r, cl, rec, agent := sessionCapRig(t, func(a *agentv1alpha1.PlatformAgent) {
+			setBusProvisionedCondition(a, true, "provision-job", metav1.Now())
+		}, func(ctx context.Context, a *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+			reads++
+			return tasksAt(width)(ctx, a)
+		})
+		r.resolveA2ASessionCap(ctx, agent, nil)
+		got := storedCapAgent(t, cl, agent)
+		if got.Status.EffectiveSessionCap != nil || got.Status.EffectiveWarmSessions != nil {
+			t.Fatalf("width %d: stored cap %v, warm %v; want neither: the switch is refused", width, got.Status.EffectiveSessionCap, got.Status.EffectiveWarmSessions)
+		}
+		c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType)
+		if c == nil || c.Status != metav1.ConditionTrue || c.Reason != sessionCapRefusedReason {
+			t.Fatalf("width %d: SessionCapFitted = %+v, want True/%s", width, c, sessionCapRefusedReason)
+		}
+		for _, remedy := range []string{"spec.harness.tuning.busReplicas to 3", a2aBusReshapeAnnotation, "stay with platform"} {
+			if !strings.Contains(c.Message, remedy) {
+				t.Errorf("width %d: the condition does not say %q: %s", width, remedy, c.Message)
+			}
+		}
+		if strings.Contains(c.Message, "the cap stays fitted") {
+			t.Errorf("width %d: the condition speaks of a fitted cap on a refused switch: %s", width, c.Message)
+		}
+		for _, figure := range []string{strconv.Itoa(width), "150"} {
+			if regexp.MustCompile(`\b` + figure + `\b`).MatchString(c.Message) {
+				t.Errorf("width %d: the condition's message carries the figure %s; figures go in the event", width, figure)
+			}
+		}
+		events := drainEvents(rec)
+		if len(events) != 1 || !strings.Contains(events[0], corev1.EventTypeWarning) ||
+			!strings.Contains(events[0], fmt.Sprintf("max_consumers=%d", width)) || !strings.Contains(events[0], "needs 150") ||
+			!strings.Contains(events[0], "it fits "+wantFits) || !strings.Contains(events[0], "is refused") ||
+			!strings.Contains(events[0], "stay with platform; the switch waits") ||
+			!strings.Contains(events[0], "busReplicas to 3") || !strings.Contains(events[0], a2aBusReshapeAnnotation) {
+			t.Errorf("width %d: events %q, want one Warning with the figures, the refusal and both remedies", width, events)
+		}
+		gateway, platformAgent := renderedDefaultRoutes(t, agent, nil)
+		if gateway != agentv1alpha1.DefaultRoutePlatform || platformAgent != agentv1alpha1.DefaultRoutePlatform ||
+			gatewayEnv(t, agent, "A2A_MAX_SESSIONS") != "10" || a2aTasksConsumersPerSession(agent) != a2aSessionConsumersPerSession {
+			t.Errorf("width %d: gateway %q, platform agent %q at %q, %d a session; want platform at 10, the platform route's share",
+				width, gateway, platformAgent, gatewayEnv(t, agent, "A2A_MAX_SESSIONS"), a2aTasksConsumersPerSession(agent))
+		}
+		// The next passes, same width and an unreadable bus, change nothing
+		// and reuse the reading.
+		before := got.ResourceVersion
+		r.resolveA2ASessionCap(ctx, storedCapAgent(t, cl, agent), nil)
+		r.busStreamState = unreadableBus
+		r.sessionCapReadings.Clear()
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		if after := storedCapAgent(t, cl, agent); after.ResourceVersion != before || len(drainEvents(rec)) != 0 {
+			t.Errorf("width %d: a later pass rewrote status or warned again", width)
+		}
+		if c := meta.FindStatusCondition(pass.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapRefusedReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRoutePlatform {
+			t.Errorf("width %d: an unreadable pass after the refusal: condition %+v, route %q; want still refused on platform", width, c, resolveA2ADefaultRoute(pass))
+		}
+		if reads != 1 {
+			t.Errorf("width %d: %d bus reads over two readable passes, want 1: a refusal's reading is reused", width, reads)
+		}
+	}
+	t.Run("narrow", func(t *testing.T) { refused(t, 110, "4") })
+	t.Run("no room", func(t *testing.T) { refused(t, 86, "0") })
+
+	t.Run("wide engages at maxSessions", func(t *testing.T) {
+		r, cl, rec, agent := sessionCapRig(t, func(a *agentv1alpha1.PlatformAgent) {
+			setBusProvisionedCondition(a, true, "provision-job", metav1.Now())
+		}, tasksAt(151))
+		r.resolveA2ASessionCap(ctx, agent, nil)
+		got := storedCapAgent(t, cl, agent)
+		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != 10 ||
+			meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType) != nil || len(drainEvents(rec)) != 0 {
+			t.Fatalf("stored cap %v, condition %+v; want 10, no condition, no Warning", got.Status.EffectiveSessionCap,
+				meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType))
+		}
+		if resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRouteSession || gatewayEnv(t, agent, "A2A_MAX_SESSIONS") != "10" {
+			t.Errorf("route %q at %q, want session at 10", resolveA2ADefaultRoute(agent), gatewayEnv(t, agent, "A2A_MAX_SESSIONS"))
+		}
+	})
+
+	t.Run("refused, then widened, engages", func(t *testing.T) {
+		r, cl, _, agent := sessionCapRig(t, nil, tasksAt(110))
+		r.resolveA2ASessionCap(ctx, agent, nil)
+		r.busStreamState = tasksAt(151)
+		r.sessionCapReadings.Clear()
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		got := storedCapAgent(t, cl, agent)
+		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != 10 ||
+			meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType) != nil ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("after widening: cap %v, condition %+v, route %q; want 10, none, session", got.Status.EffectiveSessionCap,
+				meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType), resolveA2ADefaultRoute(pass))
+		}
+	})
+
+	t.Run("an install already on the session route is not refused", func(t *testing.T) {
+		r, cl, _, agent := sessionCapRig(t, onTheSessionRoute, tasksAt(110))
+		r.resolveA2ASessionCap(ctx, agent, nil)
+		got := storedCapAgent(t, cl, agent)
+		if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap == nil ||
+			*got.Status.EffectiveSessionCap != 4 || c == nil || c.Reason != sessionCapNarrowReason ||
+			resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("cap %v, condition %+v, route %q; want the fitted 4 on the session route", got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(agent))
+		}
+	})
+
+	t.Run("a bus answering without TASKS, then recovering it narrow, never engages", func(t *testing.T) {
+		// A restarted server answers before it has recovered TASKS.
+		r, cl, _, agent := sessionCapRig(t, func(a *agentv1alpha1.PlatformAgent) {
+			setBusProvisionedCondition(a, true, "provision-job", metav1.Now())
+		}, noTasks)
+		for _, streams := range []func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error){noTasks, tasksAt(110)} {
+			r.busStreamState = streams
+			r.sessionCapReadings.Clear()
+			pass := storedCapAgent(t, cl, agent)
+			r.resolveA2ASessionCap(ctx, pass, nil)
+			if pass.Status.EffectiveSessionCap != nil || resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRoutePlatform || a2aSessionCapWaiting(pass) {
+				t.Errorf("cap %v, route %q, waiting %v; want no cap, platform, the provision Job not held",
+					pass.Status.EffectiveSessionCap, resolveA2ADefaultRoute(pass), a2aSessionCapWaiting(pass))
+			}
+		}
+		if c := meta.FindStatusCondition(storedCapAgent(t, cl, agent).Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapRefusedReason {
+			t.Errorf("SessionCapFitted = %+v once TASKS is back narrow, want %s", c, sessionCapRefusedReason)
+		}
+		// And a refusal stands through a later pass that finds no TASKS.
+		r.busStreamState = noTasks
+		r.sessionCapReadings.Clear()
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		if c := meta.FindStatusCondition(pass.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapRefusedReason || pass.Status.EffectiveSessionCap != nil {
+			t.Errorf("a pass without TASKS after a refusal: cap %v, condition %+v; want none, still %s", pass.Status.EffectiveSessionCap, c, sessionCapRefusedReason)
+		}
+	})
+
+	t.Run("a probe whose follow-up write fails leaves a cap that does not engage", func(t *testing.T) {
+		agent := sessionRouteTestAgent()
+		setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapPrunedReason, sessionCapPrunedMessage))
+		patches := 0
+		cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				patches++
+				if patches > 1 {
+					return goerrors.New("conflict")
+				}
+				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tasksAt(110)}
+		r.resolveA2ASessionCap(ctx, storedCapAgent(t, cl, agent), nil)
+		left := storedCapAgent(t, cl, agent)
+		if left.Status.EffectiveSessionCap == nil || *left.Status.EffectiveSessionCap != 0 {
+			t.Fatalf("the probe left cap %v, want 0", left.Status.EffectiveSessionCap)
+		}
+		// The next pass, writes working again, is still a refused switch.
+		r.Client = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(left.DeepCopy()).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
+		r.sessionCapPruned.Clear()
+		r.sessionCapReadings.Clear()
+		stored := storedCapAgent(t, r.Client, left)
+		r.resolveA2ASessionCap(ctx, stored, nil)
+		if c := meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType); resolveA2ADefaultRoute(stored) != agentv1alpha1.DefaultRoutePlatform ||
+			c == nil || c.Reason != sessionCapRefusedReason {
+			t.Errorf("the pass after a stray probe: route %q, condition %+v; want platform, %s", resolveA2ADefaultRoute(stored), c, sessionCapRefusedReason)
+		}
+	})
+
+	t.Run("a refusal under a CRD that pruned the cap probes without engaging", func(t *testing.T) {
+		agent := sessionRouteTestAgent()
+		setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapPrunedReason, sessionCapPrunedMessage))
+		cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tasksAt(110)}
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		got := storedCapAgent(t, cl, agent)
+		c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType)
+		if got.Status.EffectiveSessionCap != nil || c == nil || c.Reason != sessionCapRefusedReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRoutePlatform {
+			t.Errorf("after the probe on an updated CRD: cap %v, condition %+v, route %q; want no cap, %s, platform",
+				got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass), sessionCapRefusedReason)
+		}
+	})
 }
