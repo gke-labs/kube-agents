@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -13,7 +14,7 @@ const shippedMigratedSince = "0.67.0"
 func TestTheShippedMigratedAndTimeZoneSincesAreThatRelease(t *testing.T) {
 	for name, got := range map[string]string{"hermesCronMigratedSince": hermesCronMigratedSince, "hermesCronTimeZoneSince": hermesCronTimeZoneSince} {
 		if got != shippedMigratedSince {
-			t.Errorf("%s is %q; the release whose operator first fires a migrated schedule is %s", name, got, shippedMigratedSince)
+			t.Errorf("%s is %q; the release whose operator first fires a migrated schedule is %s (change shippedMigratedSince with it if that's deliberate)", name, got, shippedMigratedSince)
 		}
 		if _, _, ok := hermesCronRowRelease(got); !ok {
 			t.Errorf("%s %q names no release (X.Y.0)", name, got)
@@ -61,6 +62,17 @@ func TestTheShippedMigratedSincesTurnNothingOnWithoutTheProfilesMap(t *testing.T
 			if len(ids) != 0 {
 				t.Errorf("release %s marks %v on %s", this, ids, p)
 			}
+		}
+		cm, err := hermesCronYieldConfigMap(hermesCronAgent(hermesCronOff, 3), []string{"compliance-audit"}, map[string][]string{"alice": {"j1"}}, map[string]map[string]bool{"alice": {"j1": true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(cm.Data[hermesCronYieldKey]), &doc); err != nil {
+			t.Fatalf("release %s: the yield list doesn't parse: %v", this, err)
+		}
+		if _, has := doc["profiles"]; has || doc["version"] != float64(1) {
+			t.Errorf("release %s renders version %v with profiles %v; want version 1 with no profiles map", this, doc["version"], doc["profiles"])
 		}
 	}
 }
