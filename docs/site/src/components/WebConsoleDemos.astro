@@ -3,6 +3,22 @@ const BASE = import.meta.env.BASE_URL.replace(/\/$/, '');
 
 const demos = [
   {
+    id: 'prod-readiness',
+    label: 'Launch readiness',
+    headline: 'Harden checkout-api for production from Slack',
+    summary:
+      'Starts in a clean Slack channel, checks live cluster state and GitOps manifests, opens one PR adding HTTP probes and a PodDisruptionBudget, and after human merge and Argo CD sync, verifies 2/2 pods Running (1/1 ready each) live.',
+    video: `${BASE}/slack-demo-prod-readiness.mp4`,
+  },
+  {
+    id: 'fleet-patching',
+    label: 'Fleet patching',
+    headline: 'Patch three apps to nginx:1.27.4 without downtime',
+    summary:
+      'Audits edge-proxy, billing-api, and catalog-worker from Slack, opens one five-file PR updating nginx tags, rollout strategy, a readiness probe, and PDBs, and after human merge and Argo CD sync, verifies 6/6 pods live.',
+    video: `${BASE}/slack-demo-fleet-patching.mp4`,
+  },
+  {
     id: 'reliability',
     label: 'Reliability',
     headline: 'Triage stalled workloads & PDB drain blockers',
@@ -54,7 +70,7 @@ const demos = [
 ---
 
 <div class="ka-demos not-content" data-ka-demos>
-  <div class="ka-demos-tabs" role="tablist" aria-label="Web Console domain demos">
+  <div class="ka-demos-tabs" role="tablist" aria-label="Slack and Web Console demos">
     {
       demos.map((demo, i) => (
         <button
