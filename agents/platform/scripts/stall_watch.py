@@ -1891,9 +1891,11 @@ class Sweep:
         if self.cursor.get("namespace"):
             resume += f" at namespace `{self.cursor['namespace']}`"
         failed = f"; {len(self.failed_clusters)} could not be read" if self.failed_clusters else ""
-        # On a helpers run the tick's reach is the delegate round's width,
-        # not a time budget, so the line says that.
-        reach = "one delegate round" if _record_mode else f"sweep budget of {TICK_BUDGET_SECONDS}s"
+        # On a helpers run the tick's reach is its delegate rounds (their
+        # width, how many the gateway allows and the gate let start), not a
+        # time budget, so the line says that.
+        used = _record_coverage.get("rounds_used", 1)
+        reach = ("one delegate round" if used == 1 else f"{used or 'no'} delegate rounds") if _record_mode else f"sweep budget of {TICK_BUDGET_SECONDS}s"
         return (
             f"{reach} exhausted: read {self.clusters} of "
             f"{len(self.sweepable_clusters)} clusters ({self.namespaces} namespaces){failed}; "
@@ -3486,6 +3488,12 @@ DELEGATE_BATCH_MAX = 16
 RUN_RECORD_COVERAGE_KEY = "coverage"
 #: The child's state the delegate client reports for a child that finished.
 CHILD_COMPLETED = "completed"
+#: The child ends that read nothing (a2a/lib/scriptdelegate.go): a round the
+#: gateway refused (its rounds used up, or busy) answers every entry
+#: refused, and a round the worker's deadline reserve cut answers the
+#: entries with no end unreported. Their clusters are unstarted, not failed:
+#: the cursor resumes at the first of them.
+CHILD_UNSTARTED = frozenset({"refused", "unreported"})
 #: The child's printed part: its schema version and its keys.
 CHILD_PART_VERSION = 1
 CHILD_PART_VERSION_KEY = "v"
@@ -3731,12 +3739,35 @@ def record_listing(management_project: str) -> tuple[Sweep, list]:
     return sweep, sweepable
 
 
+#: The most rounds a run asks for, whatever the gateway advertises: its sweep
+#: window (at most 1024 clusters) over the widest round (16).
+ROUNDS_MAX_LIMIT = 64
+#: The script entry's timeoutSeconds on the helpers profile, which the
+#: worker's deadline reserve counts from: the round gate plans within it. The
+#: live row's spec.scripts entry sets this value (the Hermes job's own sweep
+#: budget), under the 30-minute interval so a run ends before the next slot.
+RECORD_SCRIPT_TIMEOUT_SECONDS = TICK_BUDGET_SECONDS
+#: When this process started, on time.monotonic(): the worker's deadline
+#: counts from the script's spawn, so the round gate does too.
+_PROCESS_STARTED = time.monotonic()
+
+
+def rounds_max(targets: object) -> int:
+    """How many delegate rounds this run may ask for: the gateway's
+    advertised roundsMax, which it sets only when the sweep window needs more
+    than one round. Absent or not a count from 1 to ROUNDS_MAX_LIMIT is one
+    round, as before the gateway advertised any."""
+    rounds = _delegate_targets_part(targets).get("roundsMax")
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and 1 <= rounds <= ROUNDS_MAX_LIMIT:
+        return rounds
+    return 1
+
+
 def round_width(targets: object) -> int:
     """How many children one round may ask for: the gateway's advertised
-    widthMax, else the fallback. This run asks one round, so this is also how
-    many clusters one tick reads; the cursor carries the rest to the next. The
-    gateway would give a script parent more rounds (roundsMax, #11056); asking
-    for them is a later change."""
+    widthMax, else the fallback. A run asks up to rounds_max rounds of it, so
+    a tick reads at most width x rounds clusters; the cursor carries the rest
+    to the next."""
     width = _delegate_targets_part(targets).get("widthMax")
     if isinstance(width, int) and not isinstance(width, bool) and 0 < width <= DELEGATE_BATCH_MAX:
         return width
@@ -3888,6 +3919,18 @@ def fit_child_part(part: ClusterPart, limit: int = CHILD_PART_MAX_BYTES) -> str:
     return part_to_child_text(failed_part(part.cid, "its part was over the child output cap"))
 
 
+def pair_results(batch: list[str], results: object) -> dict[str, dict]:
+    """A round's results by cluster. Results pair with the tasks by entry,
+    the task's 1-based place in its round; the target is the child profile's
+    name, the same for every one."""
+    by_cluster: dict[str, dict] = {}
+    for result in results if isinstance(results, list) else []:
+        entry = result.get("entry") if isinstance(result, dict) else None
+        if isinstance(entry, int) and not isinstance(entry, bool) and 1 <= entry <= len(batch):
+            by_cluster.setdefault(batch[entry - 1], result)
+    return by_cluster
+
+
 def failed_part(cid: str, reason: str) -> ClusterPart:
     """A cluster whose child brought back no part: read and failed, so its
     rows are held, not cleared."""
@@ -3899,13 +3942,13 @@ def failed_part(cid: str, reason: str) -> ClusterPart:
 
 
 def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
-    """Every cluster's part from a script child: one delegate round for the
-    first round_width clusters in cursor order, then a wait for all of them.
-    A child that failed, was cut, or printed something that is not a part
-    fails its cluster; a cluster the round never reached (past the round's
-    width, or the budget ran out before it was asked) is left unstarted, so
-    the cursor resumes there."""
-    _record_coverage.update({"read": 0, "sweepable": len(order)})
+    """Every cluster's part from a script child, in delegate rounds of up to
+    round_width clusters in cursor order: as many as the gateway's roundsMax
+    allows and the round gate says still fit before the script's deadline.
+    The first round always starts. A child that failed, was cut, or printed
+    something that is not a part fails its cluster; a cluster no round
+    reached is left unstarted, so the cursor resumes at the first of them."""
+    _record_coverage.update({"read": 0, "sweepable": len(order), "rounds_used": 0, "rounds_max": 1})
     if ctx.sweep.out_of_budget(ctx.started):
         return [ClusterPart(cid) for cid in order]
     try:
@@ -3915,25 +3958,52 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
         if not script_children_advertised(targets):
             raise DelegateUnavailable(f"the gateway does not advertise {CHILD_SCRIPT} children on {CHILD_PROFILE}")
         width = round_width(targets)
-        # After all-failed rounds the saved cursor has not moved: step one
-        # round past it for each, so the next clusters get their read.
+        rounds = rounds_max(targets)
+        # After all-failed runs the saved cursor has not moved: step one
+        # round past it for each, so the next clusters get their read. One
+        # round, not every round the run asked: a step never passes a cluster
+        # no run has asked.
         step = (_record_skip_rounds * width) % len(order)
         order = order[step:] + order[:step]
-        asked = order[:width]
-        delegate_client.delegate([child_task(cid) for cid in asked])
+        first = order[:width]
+        begun = time.monotonic()
+        delegate_client.delegate([child_task(cid) for cid in first])
         results = delegate_client.wait()
     except DelegateUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - no socket, an older worker, a refused round: the tick's failure, not a cluster's
         raise DelegateUnavailable(f"{type(exc).__name__}: {exc}") from exc
-    _record_coverage["read"] = len(asked)
-    # Results pair with the tasks by entry, the task's 1-based place in the
-    # round; the target is the child profile's name, the same for every one.
-    by_cluster: dict[str, dict] = {}
-    for result in results if isinstance(results, list) else []:
-        entry = result.get("entry") if isinstance(result, dict) else None
-        if isinstance(entry, int) and not isinstance(entry, bool) and 1 <= entry <= len(asked):
-            by_cluster.setdefault(asked[entry - 1], result)
+    # A first round the gateway refused, or the reserve cut before any child
+    # ended, starts no cluster: the tick's failure, below.
+    by_cluster = pair_results(first, results)
+    asked = list(first)
+    rounds_used = 1
+    if rounds > 1:
+        # The gate counts elapsed time from the script's spawn, as the
+        # worker's deadline does; the first round, started unconditionally,
+        # is its first timing.
+        gate = delegate_client.RoundGate(RECORD_SCRIPT_TIMEOUT_SECONDS, started=_PROCESS_STARTED)
+        gate.round_done(time.monotonic() - begun)
+        while rounds_used < rounds and len(asked) < len(order) and gate.may_start() and not round_cut(asked, by_cluster):
+            batch = order[len(asked) : len(asked) + width]
+            begun = time.monotonic()
+            try:
+                delegate_client.delegate([child_task(cid) for cid in batch])
+                results = delegate_client.wait()
+            except Exception as exc:  # noqa: BLE001 - the worker refused a later round: the rounds before it stand
+                sys.stderr.write(f"stall_watch: round {rounds_used + 1} was not taken: {redacted_detail(f'{type(exc).__name__}: {exc}')}\n")
+                break
+            gate.round_done(time.monotonic() - begun)
+            paired = pair_results(batch, results)
+            if all(paired.get(cid, {}).get("state") == "refused" for cid in batch):
+                # The gateway refused it (rounds used up, or busy): its
+                # clusters were never asked, and the cursor resumes at them.
+                sys.stderr.write(f"stall_watch: round {rounds_used + 1} was refused by the gateway\n")
+                break
+            by_cluster.update(paired)
+            asked += batch
+            rounds_used += 1
+    _record_coverage.update({"read": len(asked), "rounds_used": rounds_used, "rounds_max": rounds})
     parts: list[ClusterPart] = []
     for cid in asked:
         result = by_cluster.get(cid)
@@ -3941,6 +4011,9 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
             parts.append(failed_part(cid, "its read child brought back no result"))
             continue
         state = result.get("state")
+        if state in CHILD_UNSTARTED:
+            parts.append(ClusterPart(cid))
+            continue
         if state != CHILD_COMPLETED:
             parts.append(failed_part(cid, f"its read child ended {state if isinstance(state, str) else 'unknown'}"))
             continue
@@ -3948,20 +4021,32 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
             parts.append(part_from_child(cid, result.get("text")))
         except (ValueError, TypeError):
             parts.append(failed_part(cid, "its read child printed no readable part"))
-    # The clusters past the round's width are left unstarted, so the cursor
+    # The clusters no round reached are left unstarted, so the cursor
     # resumes at the first of them on the next tick.
     parts.extend(ClusterPart(cid) for cid in order[len(asked):])
     # A child keeps no discovery record between ticks, so each one that
     # reads a wildcard kind discovers again: counted, so the cost is a number.
     _record_coverage["discovery_reads"] = sum(1 for p in parts if p.discovery is not None)
-    # Asked and failed: counted, so a round that read little says so. A round
-    # whose every cluster failed read nothing, which is the tick's failure.
-    failed = sum(1 for p in parts[: len(asked)] if p.failed)
+    # Asked and failed: counted, so a run that read little says so. A run
+    # whose every cluster asked, in every round, failed read nothing, which is
+    # the tick's failure.
+    started = [p for p in parts[: len(asked)] if p.started]
+    failed = sum(1 for p in started if p.failed)
     _record_coverage["failed"] = failed
-    if asked and failed == len(asked):
-        reasons = sorted({reason for p in parts[: len(asked)] for reason in p.unreadable.values()})
-        raise NoClusterRead(f"every one of the {len(asked)} clusters asked failed its read: {'; '.join(reasons)[:RUN_RECORD_FAILURE_DETAIL_MAX]}")
+    if not started:
+        # The gateway refused the first round, or the worker's reserve cut it
+        # before any child ended.
+        raise DelegateUnavailable("no read child of the first round started and ended")
+    if failed == len(started):
+        reasons = sorted({reason for p in started for reason in p.unreadable.values()})
+        raise NoClusterRead(f"every one of the {len(started)} clusters asked failed its read: {'; '.join(reasons)[:RUN_RECORD_FAILURE_DETAIL_MAX]}")
     return parts
+
+
+def round_cut(asked: list[str], by_cluster: dict[str, dict]) -> bool:
+    """Whether the last round ended with a child unreported: the worker's
+    deadline reserve fired, so no later round would be taken."""
+    return any(by_cluster.get(cid, {}).get("state") == "unreported" for cid in asked)
 
 
 def trim_state(state: dict) -> tuple[dict, list[str]]:
