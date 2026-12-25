@@ -2,7 +2,7 @@
 
 The triage agent written in the [persona format](../../../a2a/lib/persona/README.md): the triage of one alert on one GKE cluster, read-only on that cluster, which each task names through the `project`, `cluster` and `location` parameters. Its alerts will be the ones the install's watchers submit to the A2A gateway, once they submit them there: an event warning (the event watcher), an out-of-band change to a live object (the drift detector), or controllers that stopped making progress (the stall watch). It returns one report, as its final answer, in the format an `apply` reply acts on, and never opens a pull request.
 
-It ships as its own image, `persona-triage` (`a2a/Dockerfile.persona-triage`, with this directory under `/files`). No AgentProfile in the chart runs it yet: a triage AgentProfile (not yet in the chart) will run it.
+It ships as its own image, `persona-triage` (`a2a/Dockerfile.persona-triage`, with this directory under `/files`). No AgentProfile in the chart runs it yet. The chart's `triage` AgentProfile, rendered behind `platformAgent.harness.tuning.triage.watcherSubmit`, runs `persona-cluster`.
 
 What differs from the [cluster persona](../../cluster/persona/README.md):
 
