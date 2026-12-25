@@ -74,6 +74,26 @@ imagePullSecrets:
 {"eod-event-watcher-daily-report":"/opt/kube-agents/scripts/helpers/eod_report_generator.py","listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py","sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptbus */}}
+{{- define "kube-agents.helpersScriptBus" -}}
+[]
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptbusallowed */}}
+{{- define "kube-agents.helpersScriptBusAllowed" -}}
+[]
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptbusrequiredallowed */}}
+{{- define "kube-agents.helpersScriptBusRequiredAllowed" -}}
+{{- $allowed := include "kube-agents.helpersScriptBusAllowed" . | fromJsonArray -}}
+{{- range $name := include "kube-agents.helpersScriptBus" . | fromJsonArray -}}
+{{- if not (has $name $allowed) -}}
+{{- fail (printf "kube-agents.helpersScriptBus requires %s, which kube-agents.helpersScriptBusAllowed doesn't allow: a name may be required in release R only if release R-1's policy already admits bus on it, so allow it one release before requiring it" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentshelpersprofileships */}}
 {{- define "kube-agents.helpersProfileShips" -}}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled -}}true{{- end -}}
@@ -81,6 +101,7 @@ imagePullSecrets:
 
 {{/* doc: docs/helpers.md#kube-agentsprofilepins */}}
 {{- define "kube-agents.profilePins" -}}
+{{- include "kube-agents.helpersScriptBusRequiredAllowed" . -}}
 {{- $pins := dict -}}
 {{- $_ := set $pins "helpers" (dict
   "admissionPolicy" (eq (include "kube-agents.helpersScriptPinShips" .) "true")
@@ -88,7 +109,9 @@ imagePullSecrets:
   "images" (include "kube-agents.helpersProfileImageRepositories" . | fromJson)
   "scriptsOnly" true
   "tools" "none"
-  "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)) -}}
+  "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)
+  "scriptBus" (include "kube-agents.helpersScriptBus" . | fromJsonArray)
+  "scriptBusAllowed" (include "kube-agents.helpersScriptBusAllowed" . | fromJsonArray)) -}}
 {{- $pins | toJson -}}
 {{- end }}
 
@@ -2375,6 +2398,22 @@ true
 {{- end -}}
 {{- if not (hasKey $props .field) -}}
 {{- fail (printf "%s renders spec.%s, but the installed AgentProfile CRD predates it and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the field silently" .value .field) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{- /* doc: docs/helpers.md#kube-agentsagentprofilescriptfieldguard */ -}}
+{{- define "kube-agents.agentProfileScriptFieldGuard" -}}
+{{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io" -}}
+{{- if $crd -}}
+{{- $props := dict -}}
+{{- range $crd.spec.versions -}}
+{{- if .storage -}}
+{{- $props = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "scripts" "items" "properties" (dict) . -}}
+{{- end -}}
+{{- end -}}
+{{- if not (hasKey $props .field) -}}
+{{- fail (printf "%s renders spec.scripts[].%s, but the installed AgentProfile CRD predates it and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the field silently" .value .field) -}}
 {{- end -}}
 {{- end -}}
 {{- end }}

@@ -380,6 +380,20 @@ spec:
     maxTurns: {{ $p.harness.maxTurns }}
   identity: {}
 {{- end }}
+{{- /* One helpers spec.scripts entry's bus: `bus: true` where
+kube-agents.helpersScriptBus (the required list) names the entry, and no key
+otherwise. The operator's pin document requires the same list, and the
+kube-agents-helpers-script-paths policy allows kube-agents.helpersScriptBusAllowed,
+a superset, so every entry renders it from there rather than by hand.
+A listed name first checks the installed AgentProfile CRD has the field
+(kube-agents.agentProfileScriptFieldGuard); an empty list looks nothing up.
+Takes (dict "root" $ "name" <the entry's name>). */}}
+{{- define "kube-agents.helpersScriptBusField" }}
+{{- if has .name (include "kube-agents.helpersScriptBus" .root | fromJsonArray) }}
+{{- include "kube-agents.agentProfileScriptFieldGuard" (dict "value" (printf "kube-agents.helpersScriptBus (%s)" .name) "field" "bus") }}
+      bus: true
+{{- end }}
+{{- end }}
 {{- define "kube-agents.helpersProfileTail" }}
   lifecycle:
     activeDeadlineSeconds: {{ .lifecycle.activeDeadlineSeconds }}
@@ -389,6 +403,7 @@ spec:
     {{- toYaml .resources | nindent 4 }}
 {{- end }}
 {{- if include "kube-agents.helpersProfileShips" . }}
+{{- include "kube-agents.helpersScriptBusRequiredAllowed" . }}
 {{- /* values.yaml's profiles.helpers block, under what the install sets: a
 `helm upgrade --reuse-values` from a release before this key carries only the
 keys someone set (enabled, say), never the chart's defaults.
@@ -443,22 +458,28 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   own, as it does upgrade-readiness-watch and listing-none-watch, which aren't
   listed here yet. The kube-agents-helpers-script-paths admission policy pins
   all four paths (kube-agents.helpersScriptPaths) and refuses any such entry at
-  any other path, scriptsOnly other than true, any spec.tools, and an image
-  outside the repositories rendered here. */}}
+  any other path, scriptsOnly other than true, any spec.tools, an image outside
+  the repositories rendered here, or bus true on a script not in
+  kube-agents.helpersScriptBusAllowed (each entry renders its bus, true for a
+  kube-agents.helpersScriptBus name, through kube-agents.helpersScriptBusField). */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
   scripts:
     - name: feedback-prompt
       path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
       timeoutSeconds: 300
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "feedback-prompt") }}
     - name: memory-dream
       path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
       timeoutSeconds: 300
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "memory-dream") }}
     - name: sa-role-watch
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "sa-role-watch" }}
       timeoutSeconds: 600
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "sa-role-watch") }}
     - name: eod-event-watcher-daily-report
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "eod-event-watcher-daily-report" }}
       timeoutSeconds: 300
+      {{- include "kube-agents.helpersScriptBusField" (dict "root" . "name" "eod-event-watcher-daily-report") }}
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}

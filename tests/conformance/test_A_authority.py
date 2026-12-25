@@ -5002,6 +5002,137 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
                     self.assertIn("'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py'", pinned)
 
+    def test_A3_the_helpers_profiles_bus_pin_holds_in_the_policy_the_profile_and_the_operator(self) -> None:
+        # The per-script bus pin (#10862's follow-up), two lists:
+        # kube-agents.helpersScriptBusAllowed, the scripts whose entry may set
+        # bus, and kube-agents.helpersScriptBus, those whose entry must, a name
+        # moving into allowed one release before required. A convenience, not a
+        # boundary (AgentProfileScript.Bus), so what this holds is that the
+        # readers agree: the chart's profile renders bus: true for each required
+        # name, the kube-agents-helpers-script-paths policy refuses bus on any
+        # name not allowed, and the operator's pin gate refuses bus where not
+        # allowed and its absence where required, on every live entry,
+        # withholding silently on an older chart's document with neither list.
+        # The chart's lists start empty, which can't tell a rendered bus from a
+        # hard-coded absence, so chart copies that list names render it too.
+        policy_name = "kube-agents-helpers-script-paths"
+        clause = "object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed)"
+
+        def define(name: str) -> re.Pattern:
+            return re.compile(r'(\{\{- define "' + re.escape(name) + r'" -\}\}\n)(.*)(\n\{\{- end \}\})')
+
+        required_define, allowed_define = define("kube-agents.helpersScriptBus"), define("kube-agents.helpersScriptBusAllowed")
+        tpl = h.text("chart_helpers_tpl")
+        chart_lists = []
+        for d in (allowed_define, required_define):
+            found = d.search(tpl)
+            self.assertIsNotNone(found, "no bus list define")
+            chart_lists.append(json.loads(found.group(2)))
+
+        def with_lists(text: str, allowed: list[str], required: list[str]) -> str:
+            for d, names in ((allowed_define, allowed), (required_define, required)):
+                text, count = d.subn(lambda m: m.group(1) + json.dumps(names) + m.group(3), text)
+                self.assertEqual(1, count)
+            return text
+
+        def check(docs: tuple[dict, ...], allowed: list[str], required: list[str]) -> None:
+            policy = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == policy_name]
+            self.assertEqual(1, len(policy))
+            variables = {v["name"]: v["expression"] for v in policy[0]["spec"]["variables"]}
+            self.assertEqual("[" + ", ".join(f"'{n}'" for n in allowed) + "]", variables.get("busAllowed"))
+            expressions = [" ".join(v["expression"].split()) for v in policy[0]["spec"]["validations"]]
+            self.assertIn("!has(object.spec.scripts) || " + clause, expressions, "the policy no longer refuses bus on a script not allowed")
+            profile = [d for d in docs if d.get("kind") == "AgentProfile" and d["metadata"]["name"] == "helpers"]
+            self.assertEqual(1, len(profile))
+            bus = {s["name"]: s.get("bus", False) is True for s in profile[0]["spec"]["scripts"]}
+            self.assertEqual({n: n in required for n in bus}, bus, "the chart's helpers entries' bus isn't the required list")
+            self.assertEqual(set(required), {n for n, on in bus.items() if on})
+            env = [
+                e for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("controller-manager")
+                for c in d["spec"]["template"]["spec"]["containers"] for e in c.get("env") or []
+                if e["name"] == "KUBE_AGENTS_PROFILE_PINS"
+            ]
+            self.assertEqual(1, len(env))
+            helpers = json.loads(env[0]["value"])["helpers"]
+            self.assertEqual((required, allowed), (helpers["scriptBus"], helpers["scriptBusAllowed"]))
+
+        check(h.helm_rendered("profiles.helpers.enabled=true"), *chart_lists)
+        every = ["eod-event-watcher-daily-report", "feedback-prompt", "memory-dream", "sa-role-watch"]
+        for allowed, required in ((["feedback-prompt", "memory-dream"], ["memory-dream"]), (every, every)):
+            # A fresh copy, at a fresh path, each time: helm_rendered caches by its arguments.
+            with self.subTest(allowed=allowed, required=required), tempfile.TemporaryDirectory() as tmp:
+                copy = Path(tmp) / "kube-agents"
+                shutil.copytree(h.REPO_ROOT / h.HELM_CHART_DIR, copy)
+                (copy / "templates" / "_helpers.tpl").write_text(with_lists(tpl, allowed, required), encoding="utf-8")
+                check(h.helm_rendered("profiles.helpers.enabled=true", chart=copy), allowed, required)
+
+        # A release that requires a name it doesn't allow can't render
+        # (helpersScriptBusRequiredAllowed): its policy would refuse the chart's
+        # own profile.
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "kube-agents"
+            shutil.copytree(h.REPO_ROOT / h.HELM_CHART_DIR, copy)
+            (copy / "templates" / "_helpers.tpl").write_text(with_lists(tpl, [], ["memory-dream"]), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, re.escape("kube-agents.helpersScriptBus requires memory-dream, which kube-agents.helpersScriptBusAllowed doesn't allow")):
+                h.helm_rendered("profiles.helpers.enabled=true", chart=copy)
+
+        # A required script on an install whose AgentProfile CRD predates
+        # spec.scripts[].bus: the render fails (agentProfileScriptFieldGuard)
+        # rather than the API server pruning bus silently. lookup is empty
+        # under helm template, so the copy stands a CRD without bus in for it.
+        lookup = 'lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"'
+        guard = re.compile(r'\{\{- define "kube-agents\.agentProfileScriptFieldGuard" -\}\}\n.*?\n\{\{- end \}\}', re.S)
+        old_crd = (
+            '(dict "spec" (dict "versions" (list (dict "storage" true "schema" (dict "openAPIV3Schema" (dict "properties" '
+            '(dict "spec" (dict "properties" (dict "scripts" (dict "items" (dict "properties" (dict "name" (dict) "path" (dict)))))))))))))'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "kube-agents"
+            shutil.copytree(h.REPO_ROOT / h.HELM_CHART_DIR, copy)
+            text = with_lists(tpl, ["memory-dream"], ["memory-dream"])
+            body = guard.search(text)
+            self.assertIsNotNone(body, "no kube-agents.agentProfileScriptFieldGuard define")
+            self.assertEqual(1, body.group(0).count(lookup))
+            text = text[: body.start()] + body.group(0).replace(lookup, old_crd) + text[body.end():]
+            (copy / "templates" / "_helpers.tpl").write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, re.escape("renders spec.scripts[].bus, but the installed AgentProfile CRD predates it")):
+                h.helm_rendered("profiles.helpers.enabled=true", chart=copy)
+
+        def lines(name: str) -> list[str]:
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("operator_pin_gate"), name))
+            return ["".join(line.split()) for line in body.splitlines() if line.strip()]
+
+        pin_failures = lines("helpersPinFailures")
+        for line in (
+            "iflen(pins.ScriptBus)==0||len(pins.ScriptBusAllowed)==0{",
+            "returnnil,errOlderPinDocument",
+            "failed=append(failed,helpersScriptBusFailures(profile.Spec.Scripts,allowed,required)...)",
+        ):
+            self.assertIn(line, pin_failures, "helpersPinFailures no longer checks every entry's bus, or reads an absent list as empty")
+        self.assertEqual(
+            [
+                "funchelpersScriptBusFailures(scripts[]agentv1alpha1.AgentProfileScript,allowed,required[]string)[]string{",
+                "varfailed[]string",
+                "for_,s:=rangescripts{",
+                "ifs.Bus&&!slices.Contains(allowed,s.Name){",
+                "failed=append(failed,fmt.Sprintf(scriptBusNotAllowedFmt,s.Name))",
+                "}",
+                "if!s.Bus&&slices.Contains(required,s.Name){",
+                "failed=append(failed,fmt.Sprintf(scriptBusRequiredFmt,s.Name))",
+                "}",
+                "}",
+                "returnfailed",
+                "}",
+            ],
+            lines("helpersScriptBusFailures"),
+        )
+        self.assertIn("iferrors.Is(err,errOlderPinDocument){", lines("pinVerdict"))
+        self.assertIn("returnfalse,nil,errOlderPinDocument", lines("pinVerdict"))
+        # A null list is malformed (loud), never read as empty or as an older chart's.
+        name_list = lines("scriptNameList")
+        null_at = name_list.index('ifstring(raw)=="null"{')
+        self.assertEqual("returnnil,fmt.Errorf(scriptListNullFmt,key)", name_list[null_at + 1])
+
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose

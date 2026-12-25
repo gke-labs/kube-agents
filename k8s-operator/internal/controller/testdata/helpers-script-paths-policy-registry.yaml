@@ -30,6 +30,8 @@ spec:
          'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py',
          'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
          'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}
+    - name: busAllowed
+      expression: "[]"
     - name: harnessRepository
       expression: "\"registry.example.com:5000/mirror/a2a-worker\""
     - name: personaRepository
@@ -65,6 +67,15 @@ spec:
         variables.personaImage.startsWith(variables.personaRepository) &&
         variables.personaImage.substring(size(variables.personaRepository)).matches(variables.imageSuffix)
       message: "the helpers AgentProfile's persona image must be in the persona image repository the chart renders for it"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.scripts) ||
+        object.spec.scripts.all(s, !(has(s.bus) && s.bus) || s.name in variables.busAllowed)
+      # Names each entry refused, as scripts.<name>.bus; message is the fallback.
+      messageExpression: >-
+        object.spec.scripts.filter(s, (has(s.bus) && s.bus) && !(s.name in variables.busAllowed)).map(s, 'scripts.' + s.name + '.bus').join(', ') +
+        ': the helpers AgentProfile may set bus true only on the scripts the chart allows it on'
+      message: "scripts[].bus: the helpers AgentProfile may set bus true only on the scripts the chart allows it on"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
