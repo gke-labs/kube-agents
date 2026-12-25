@@ -122,9 +122,29 @@ func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
 	if verbs := gatewayScheduleWriteVerbs(runClaimsTestAgent(ptr.To(true))); len(verbs) == 0 {
 		t.Fatal("with schedules on and the cluster view on the gateway writes no schedules; the check below would prove nothing")
 	}
+	on := runClaimsTestAgent(ptr.To(true))
+	if _, n := envValueCount(credentialProxySessionRevocationsEnv(on), a2aMintRunClaimsEnvVar); n != 1 {
+		t.Fatal("with schedules on the broker has no schedule switch; the check below would prove nothing")
+	}
+	keyed := buildA2AGatewayDeployment(on)
+	withA2AGatewayTaskSigningKeys(on, keyed, "PUBKEY")
+	if _, n := envValueCount(gatewayContainer(t, keyed).Env, a2aCalloutTaskSigningKeysEnvVar); n != 1 {
+		t.Fatal("with schedules on the gateway has no task-signing key; the check below would prove nothing")
+	}
 	t.Setenv(AgentSchedulesEnvVar, "false")
-	if verbs := gatewayScheduleWriteVerbs(runClaimsTestAgent(ptr.To(true))); len(verbs) != 0 {
+	if verbs := gatewayScheduleWriteVerbs(on); len(verbs) != 0 {
 		t.Errorf("with AgentSchedules off the gateway still writes them: %v", verbs)
+	}
+	// Nor does the broker offer the tool, or the gateway get the key it
+	// verifies the tool's calls with: the gateway would answer every call
+	// not_available (#10950).
+	if v, n := envValueCount(credentialProxySessionRevocationsEnv(on), a2aMintRunClaimsEnvVar); n != 0 {
+		t.Errorf("with AgentSchedules off the broker still renders %s %q", a2aMintRunClaimsEnvVar, v)
+	}
+	dep := buildA2AGatewayDeployment(on)
+	withA2AGatewayTaskSigningKeys(on, dep, "PUBKEY")
+	if v, n := envValueCount(gatewayContainer(t, dep).Env, a2aCalloutTaskSigningKeysEnvVar); n != 0 {
+		t.Errorf("with AgentSchedules off the gateway still gets %s %q", a2aCalloutTaskSigningKeysEnvVar, v)
 	}
 }
 
