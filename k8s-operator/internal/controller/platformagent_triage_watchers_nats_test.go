@@ -154,11 +154,12 @@ func TestEveryTriggerGrantReachesTheGateway(t *testing.T) {
 	}
 }
 
-// The switch adds to the rendered nats.conf exactly the watchers' four
-// crossings, each an export and its import: their two submit subjects from
-// APP to TRUSTED and their two answer namespaces back. Nothing wider, and no
-// other trigger subject. Off, nothing crosses under a2a.trigger, and the
-// render is the one an agent without the field gets.
+// The switch adds to the rendered nats.conf exactly the principal's six
+// crossings, each an export and its import: the submit subjects of its three
+// sources (the two watchers' and alert-webhook) from APP to TRUSTED and their
+// three answer namespaces back. Nothing wider, and no other trigger subject.
+// Off, nothing crosses under a2a.trigger, and the render is the one an agent
+// without the field gets.
 func TestTheSwitchAddsExactlyTheWatchersCrossings(t *testing.T) {
 	keys := a2aTestCalloutKeys(t)
 	render := func(on *bool) string {
@@ -192,8 +193,10 @@ func TestTheSwitchAddsExactlyTheWatchersCrossings(t *testing.T) {
 	want := map[a2aConfCrossing]bool{
 		{kind: "stream", subject: "a2a.trigger.event-watcher.submit", from: "APP", to: "TRUSTED"}:   true,
 		{kind: "stream", subject: "a2a.trigger.drift-detector.submit", from: "APP", to: "TRUSTED"}:  true,
+		{kind: "stream", subject: "a2a.trigger.alert-webhook.submit", from: "APP", to: "TRUSTED"}:   true,
 		{kind: "stream", subject: "a2a.trigger.reply.event-watcher.>", from: "TRUSTED", to: "APP"}:  true,
 		{kind: "stream", subject: "a2a.trigger.reply.drift-detector.>", from: "TRUSTED", to: "APP"}: true,
+		{kind: "stream", subject: "a2a.trigger.reply.alert-webhook.>", from: "TRUSTED", to: "APP"}:  true,
 	}
 	for name, sets := range map[string][2]map[a2aConfCrossing]bool{"export": {offE, onE}, "import": {offI, onI}} {
 		for c := range sets[0] {
@@ -221,9 +224,10 @@ func TestTheSwitchAddsExactlyTheWatchersCrossings(t *testing.T) {
 }
 
 // On the nats-server the bus ships (or A2A_BUS_NATS_SERVER_BIN), with the
-// switch on: a client in APP holding the watchers' rendered grants submits on
-// each source, the rendered gateway user in TRUSTED receives the submission
-// with its reply subject intact and answers it, and the answer comes back.
+// switch on: a client in APP holding the principal's rendered grants submits
+// on each of its sources (the two watchers' and alert-webhook), the rendered
+// gateway user in TRUSTED receives the submission with its reply subject
+// intact and answers it, and the answer comes back.
 // A prober in APP that may publish and read all of a2a.trigger reaches no
 // other trigger subject in TRUSTED and hears no other source's answer, so it
 // is the render's exports, not the grants, that hold the line. A client with
@@ -318,9 +322,9 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 	}
 	flush(prober)
 
-	// The watchers' submissions cross and are answered.
+	// The principal's submissions cross and are answered, on each source.
 	w := connect("watcher-stand-in", "t")
-	for i, src := range triageWatcherSources {
+	for i, src := range triageWatchersPrincipalSources {
 		reply := "a2a.trigger.reply." + src + ".id" + strconv.Itoa(i)
 		answers, err := w.SubscribeSync(reply)
 		if err != nil {
@@ -355,8 +359,8 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 			t.Fatalf("the gateway received %q, want %q among it", got, want)
 		}
 	}
-	// The prober heard the two watcher answers, which cross by design.
-	for range triageWatcherSources {
+	// The prober heard the answer on each source, which cross by design.
+	for range triageWatchersPrincipalSources {
 		select {
 		case <-proberSeen:
 		case <-time.After(5 * time.Second):
@@ -364,7 +368,7 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 		}
 	}
 
-	// web's grants heard none of it: the watchers' submissions and answers,
+	// web's grants heard none of it: the principal's submissions and answers,
 	// published in APP, are in its deny.
 	flush(browser)
 	select {
@@ -389,6 +393,7 @@ func TestTheWatchersSubmitAcrossAccountsOnTheShippedServer(t *testing.T) {
 		"a2a.trigger.schedule.submit", "a2a.trigger.other.submit",
 		"a2a.trigger.event-watcher.status", "a2a.trigger.event-watcher.stop",
 		"a2a.trigger.drift-detector.status", "a2a.trigger.drift-detector.stop",
+		"a2a.trigger.alert-webhook.status", "a2a.trigger.alert-webhook.stop",
 	}
 	for _, subj := range others {
 		if err := prober.PublishMsg(&nats.Msg{Subject: subj, Reply: "a2a.trigger.reply.schedule.p", Data: []byte("{}")}); err != nil {

@@ -1634,12 +1634,13 @@ the containers of one pod, which the paragraph above says a bus-audience token c
 and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
 container, in the same two layers as `a2a-bus`. The operator projects it into
 `agent-api-auth`, sets it as the callout's extra audience and maps it to `triage-watchers`
-(the event watcher's and the drift detector's triage submissions, and nothing else) only
-with `spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
+(submissions on three trigger sources, `event-watcher`, `drift-detector` and
+`alert-webhook`, and nothing else) only with
+`spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
 gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
-import for each of its two submit subjects from APP to TRUSTED and each of its two reply
+import for each of its three submit subjects from APP to TRUSTED and each of its three reply
 namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies
-all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
+all six to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
 crosses accounts.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to

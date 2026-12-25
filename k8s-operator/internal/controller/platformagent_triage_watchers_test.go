@@ -129,9 +129,10 @@ func TestTheTriageWatcherSubmitSwitchOffRendersNothing(t *testing.T) {
 
 // With the switch on, the map holds one entry for the agent-api-auth audience:
 // triage-watchers, on the gateway pod's ServiceAccount, in APP, publishing on
-// the two watchers' submit subjects and reading their reply namespaces, and
-// nothing else (no .status or .stop, no chat.notify, no KV, no inbox). The
-// gateway pod's bus-audience entry, the agent, is still there and unchanged.
+// the submit subjects of its three sources (the two watchers' and
+// alert-webhook) and reading their reply namespaces, and nothing else (no
+// .status or .stop, no chat.notify, no KV, no inbox). The gateway pod's
+// bus-audience entry, the agent, is still there and unchanged.
 func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	entries, all, _ := triageMapEntries(t, agent)
@@ -145,8 +146,8 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 		User:           "triage-watchers",
 		Account:        a2aAccountApp,
 		Grants: a2aAuthMapGrants{
-			Publish:   []string{"a2a.trigger.event-watcher.submit", "a2a.trigger.drift-detector.submit"},
-			Subscribe: []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>"},
+			Publish:   []string{"a2a.trigger.event-watcher.submit", "a2a.trigger.drift-detector.submit", "a2a.trigger.alert-webhook.submit"},
+			Subscribe: []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>", "a2a.trigger.reply.alert-webhook.>"},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -174,7 +175,7 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 }
 
 // The callout accepts the audience, and the gateway admits the three event
-// kinds and thread delivery from both sources, each env once.
+// kinds and thread delivery from the two watchers' sources, each env once.
 func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
@@ -191,6 +192,95 @@ func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testin
 	} {
 		if v, n := triageEnv(gw.Env, env); n != 1 || v != want {
 			t.Errorf("gateway %s = %q (%d entries), want %q once", env, v, n, want)
+		}
+	}
+}
+
+// alertWebhookRenders is every render the switch reaches, as text: the
+// identity map, nats.conf (the account lines and the static users, web's deny
+// among them), each principal's grants and denies, and the three workloads.
+func alertWebhookRenders(t *testing.T, agent *agentv1alpha1.PlatformAgent) map[string]string {
+	t.Helper()
+	_, _, identityMap := triageMapEntries(t, agent)
+	var grants []string
+	for _, id := range a2aIdentities(agent) {
+		for _, list := range [][]string{id.publish, id.subscribe, id.denyPublish, id.denySubscribe} {
+			grants = append(grants, list...)
+		}
+	}
+	asJSON := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("encoding a render: %v", err)
+		}
+		return string(raw)
+	}
+	return map[string]string{
+		"the identity map":           identityMap,
+		"nats.conf":                  renderA2ANATSConf(agent, func(string) string { return "pw" }, a2aTestCalloutKeys(t), nil),
+		"the principals' grant sets": strings.Join(grants, "\n"),
+		"the callout":                asJSON(buildA2ACalloutDeployment(agent, "", 1)),
+		"the A2A gateway":            asJSON(buildA2AGatewayDeployment(agent)),
+		"the gateway pod":            asJSON(renderGatewayPod(agent)),
+	}
+}
+
+// The alert-webhook source renders only with the switch on. Off, or unset, no
+// render the switch reaches names the source: no grant, no account line, no
+// deny on web, no env. On, the identity map, nats.conf and the grant sets name
+// it, so the search above reads the text the source is spelled in.
+func TestTheAlertWebhookSourceRendersOnlyWithTheSwitchOn(t *testing.T) {
+	unset := a2aTestAgent()
+	unset.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{}}
+	off := a2aTestAgent()
+	withTriageWatcherSubmit(off, false)
+	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{"unset": unset, "false": off} {
+		for render, text := range alertWebhookRenders(t, agent) {
+			if strings.Contains(text, "alert-webhook") {
+				t.Errorf("%s: %s names alert-webhook with the switch off", name, render)
+			}
+		}
+	}
+	on := alertWebhookRenders(t, triageWatchersTestAgent())
+	for _, render := range []string{"the identity map", "nats.conf", "the principals' grant sets"} {
+		for _, subject := range []string{"a2a.trigger.alert-webhook.submit", "a2a.trigger.reply.alert-webhook.>"} {
+			if !strings.Contains(on[render], subject) {
+				t.Errorf("on: %s lacks %s", render, subject)
+			}
+		}
+	}
+}
+
+// The gateway's two trigger lists stay the two watchers'. The principal holds
+// the alert-webhook source, and the gateway admits no event kind of it and
+// takes no thread delivery from it: every admitted kind is a watcher source's,
+// the thread sources are the two watcher sources, and no env of the gateway
+// container names alert-webhook.
+func TestTheGatewayListsDoNotNameTheAlertWebhookSource(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	id := triageWatchersIdentity(agent, agent.Namespace)
+	if !slices.Contains(id.publish, "a2a.trigger.alert-webhook.submit") {
+		t.Fatalf("%s holds no alert-webhook submit grant; this test compares nothing", a2aTriageWatchersUser)
+	}
+	watcherSources := []string{"event-watcher", "drift-detector"}
+	gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
+	kinds, n := triageEnv(gw.Env, "A2A_TRIGGER_EVENT_KINDS")
+	if n != 1 {
+		t.Fatalf("the gateway carries A2A_TRIGGER_EVENT_KINDS %d times, want once", n)
+	}
+	for _, kind := range strings.Split(kinds, ",") {
+		if source, _, _ := strings.Cut(kind, "/"); !slices.Contains(watcherSources, source) {
+			t.Errorf("the gateway admits the event kind %q, whose source is not a watcher's", kind)
+		}
+	}
+	threads, n := triageEnv(gw.Env, "A2A_TRIGGER_THREAD_SOURCES")
+	if n != 1 || !slices.Equal(strings.Split(threads, ","), watcherSources) {
+		t.Errorf("gateway A2A_TRIGGER_THREAD_SOURCES = %q (%d entries), want the two watcher sources once", threads, n)
+	}
+	for _, env := range gw.Env {
+		if strings.Contains(env.Name, "alert-webhook") || strings.Contains(env.Value, "alert-webhook") {
+			t.Errorf("the gateway's %s names alert-webhook: %q", env.Name, env.Value)
 		}
 	}
 }

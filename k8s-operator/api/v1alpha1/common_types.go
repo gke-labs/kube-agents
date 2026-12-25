@@ -1455,20 +1455,21 @@ type TriageTuning struct {
 	// principal of their own, triage-watchers. The watchers in this release do
 	// not submit yet, so turning it on changes no triage behaviour. Set
 	// through the chart, the same value also renders the triage AgentProfile
-	// those runs go to. Off when unset or false, which renders the install as
-	// before.
+	// those runs go to. The principal also holds the trigger source
+	// alert-webhook, and the gateway admits no event kind of that source. Off
+	// when unset or false, which renders the install as before.
 	//
 	// On, the operator projects a ServiceAccount token for the bus audience
 	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
-	// it in the auth callout to triage-watchers (publish on the two watchers'
-	// trigger submit subjects, subscribe on their reply subjects, nothing
-	// else), has the callout accept that audience, admits the event kinds
-	// event-watcher/k8s-event, event-watcher/ccc-stockout and
-	// drift-detector/gitops-drift and thread
-	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
-	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
-	// auth callout and the A2A bus (its nats.conf gains or loses the
-	// watchers' stream crossings).
+	// it in the auth callout to triage-watchers (publish on the trigger submit
+	// subjects of three sources, the two watchers' and alert-webhook,
+	// subscribe on their reply subjects, nothing else), has the callout accept
+	// that audience, admits the event kinds event-watcher/k8s-event,
+	// event-watcher/ccc-stockout and drift-detector/gitops-drift and thread
+	// delivery from the two watchers' sources on the gateway, and sets
+	// TRIAGE_SUBMIT on agent-api-auth. A change rolls the gateway pod, the A2A
+	// gateway, the auth callout and the A2A bus (its nats.conf gains or loses
+	// the principal's stream crossings).
 	//
 	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
 	// runs the cluster profile's persona at the unattended tier alone, and

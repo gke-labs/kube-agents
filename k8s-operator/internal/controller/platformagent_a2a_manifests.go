@@ -1850,7 +1850,7 @@ func a2aMemoryProjectImportLines() string {
 // answer the gateway publishes in TRUSTED is TRUSTED's stream export to
 // APP, imported by APP (a2a.cap.reply.>). Streams, not services: the
 // submission names its reply subject in the trigger reply namespace and the
-// watcher subscribes there before it publishes, so the reply is a plain
+// submitter subscribes there before it publishes, so the reply is a plain
 // publish in TRUSTED, which a stream export carries back; a service import
 // would mint an _R_ reply the gateway would drop (ValidTriggerReplySubject).
 // Each subject by name, no wildcard: no other source's submit or answers

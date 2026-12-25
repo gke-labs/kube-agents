@@ -3421,7 +3421,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "2a76dc8dacb09c1b",
+      "version": "92258049eada0445",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3573,11 +3573,13 @@ data:
           "grants": {
             "publish": [
               "a2a.trigger.event-watcher.submit",
-              "a2a.trigger.drift-detector.submit"
+              "a2a.trigger.drift-detector.submit",
+              "a2a.trigger.alert-webhook.submit"
             ],
             "subscribe": [
               "a2a.trigger.reply.event-watcher.>",
-              "a2a.trigger.reply.drift-detector.>"
+              "a2a.trigger.reply.drift-detector.>",
+              "a2a.trigger.reply.alert-webhook.>"
             ]
           }
         },
@@ -3764,7 +3766,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 2a76dc8dacb09c1b
+    kubeagents.x-k8s.io/a2a-authmap-version: 92258049eada0445
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4322,6 +4324,7 @@ stringData:
           { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
           { stream: "a2a.trigger.reply.event-watcher.>", accounts: [ APP ] }
           { stream: "a2a.trigger.reply.drift-detector.>", accounts: [ APP ] }
+          { stream: "a2a.trigger.reply.alert-webhook.>", accounts: [ APP ] }
         ]
         imports [
           { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
@@ -4340,6 +4343,7 @@ stringData:
           { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
           { stream: { account: APP, subject: "a2a.trigger.event-watcher.submit" } }
           { stream: { account: APP, subject: "a2a.trigger.drift-detector.submit" } }
+          { stream: { account: APP, subject: "a2a.trigger.alert-webhook.submit" } }
         ]
         users [
           # task requester, chat-session supervisor, session-registry owner.
@@ -4672,6 +4676,7 @@ stringData:
           { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
           { stream: "a2a.trigger.event-watcher.submit", accounts: [ TRUSTED ] }
           { stream: "a2a.trigger.drift-detector.submit", accounts: [ TRUSTED ] }
+          { stream: "a2a.trigger.alert-webhook.submit", accounts: [ TRUSTED ] }
         ]
         imports [
           { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4705,6 +4710,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
           { stream: { account: TRUSTED, subject: "a2a.trigger.reply.event-watcher.>" } }
           { stream: { account: TRUSTED, subject: "a2a.trigger.reply.drift-detector.>" } }
+          { stream: { account: TRUSTED, subject: "a2a.trigger.reply.alert-webhook.>" } }
         ]
         users [
           # the Hermes bridge sidecar: executor for the `platform` addressee only.
@@ -4822,8 +4828,10 @@ stringData:
                   "a2a.console.>",
                   "a2a.trigger.event-watcher.submit",
                   "a2a.trigger.drift-detector.submit",
+                  "a2a.trigger.alert-webhook.submit",
                   "a2a.trigger.reply.event-watcher.>",
-                  "a2a.trigger.reply.drift-detector.>"
+                  "a2a.trigger.reply.drift-detector.>",
+                  "a2a.trigger.reply.alert-webhook.>"
                 ]
               }
             }
