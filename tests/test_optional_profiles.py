@@ -613,11 +613,11 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_its_parameters_are_the_personas(self):
         # Nothing compares the CR's parameters with the persona's at run time,
-        # so this test holds the chart's list to the persona's own (dry_run
-        # alone).
+        # so this test holds the chart's list to the persona's own (dry_run,
+        # and report_only, #11071).
         persona = yaml.safe_load(_FLEET_AUDIT_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
-        self.assertEqual(want, [("dry_run", False)])
+        self.assertEqual(want, [("dry_run", False), ("report_only", False)])
         spec = self._profile(self._render("--set", "profiles.fleetAudit.enabled=true").stdout)["spec"]
         got = [(p["name"], bool(p.get("required", False))) for p in spec["parameters"]]
         self.assertEqual(got, want)

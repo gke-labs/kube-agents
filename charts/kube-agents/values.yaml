@@ -3094,8 +3094,8 @@ profiles:
       maxTurns: 120
     # A scheduled audit runs at unattended. No read tier until the persona
     # can do an on-demand run: a read tier on the card makes the profile a
-    # delegate target of every chat session, and today a run without dry_run
-    # only says it can't and stops.
+    # delegate target of every chat session, and today a run with neither
+    # dry_run nor a built-in schedule's report_only only says it can't and stops.
     allowedTiers:
       - unattended
     # The profile's tasks delegate each cluster's checks to the cluster
@@ -3125,7 +3125,8 @@ profiles:
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
   # nothing), and eod-event-watcher-daily-report, run by the
   # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
-  # shadow run that keeps its recap and posts nothing, rendered only once the
+  # shadow run that records its recap on its own report-store stream and
+  # posts nothing, rendered only once the
   # operator detects the findings listener, #10067), and upgrade-readiness-watch,
   # run by the upgrade-readiness-watch-canary built-in (10:40 UTC daily, a
   # shadow run that reads the fleet's versions only, doesn't grade readiness,
