@@ -2109,8 +2109,8 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store, the schedule tool's route and the findings read routes
-# write them, and so does the refusal line of a task credential's route list.
+# audit-report store, the schedule tool's route and the findings read and
+# write routes write them, and so does the refusal line of a task credential's route list.
 # A caller with no task gets none: one with no credential, and one whose
 # credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
@@ -5189,9 +5189,9 @@ REPORT_STORE_KEY_SEGMENT = 4
 # refused on every route not listed here, by ``report_credential_permits``,
 # before any route runs; a route added to the broker later is refused to it
 # until it is added here by name. Matched whole against the raw request path:
-# no query string, no trailing slash, no extra segment. The findings read
-# routes are the one other list at the same gate (FINDINGS_READ_ROUTES, with
-# their own permit function).
+# no query string, no trailing slash, no extra segment. The findings read and
+# write routes are two more lists at the same gate (FINDINGS_READ_ROUTES and
+# FINDINGS_WRITE_ROUTES, each with its own permit function).
 REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The streams the store holds, for report_status and report_query.
     ("GET", re.compile(AUDIT_REPORTS_PREFIX)),
@@ -11080,8 +11080,9 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
-# A report credential on a route outside REPORT_CREDENTIAL_ROUTES and
-# FINDINGS_READ_ROUTES.
+# A report credential on a route outside every list `_admit_task` holds it to:
+# REPORT_CREDENTIAL_ROUTES, FINDINGS_READ_ROUTES, FINDINGS_WRITE_ROUTES and the
+# reads of a listed schedule or of a built-in helper script.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
@@ -11161,8 +11162,9 @@ class ProfileTaskGate:
         GKE context could name. A project target (#6667) is admitted with a
         ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
-        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES and,
-        for a findings read, to FINDINGS_READ_ROUTES. A
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES,
+        for a findings read, to FINDINGS_READ_ROUTES and, for a findings
+        write, to FINDINGS_WRITE_ROUTES (`_admit_task` lists the rest). A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
         REPO_READ_CREDENTIAL_ROUTES. An audit-report-read credential (no

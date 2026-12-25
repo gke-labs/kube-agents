@@ -2495,9 +2495,11 @@ class ProfileRouteTableTest(unittest.TestCase):
         # upgrade-readiness watch's reads to its own
         # (report_upgrade_readiness_watch_permits), the listing-none watch's
         # read to its own (report_listing_none_watch_permits), the weekday
-        # recap's events read likewise (report_eod_report_permits), and the
+        # recap's events read likewise (report_eod_report_permits), the
         # findings read routes to the findings read rule
-        # (findings_read_permitted); every other route stays closed to the role.
+        # (findings_read_permitted) and the two findings write routes to the
+        # findings write rule (findings_write_permitted); every other route
+        # stays closed to the role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,

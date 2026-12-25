@@ -2165,7 +2165,7 @@ def _findings_write_listener(test: unittest.TestCase):
 
 def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = None, *, role: str | None = None,
                     gate=None, credential: bool = True, pairs=_FINDINGS_WRITE_PAIRS, table=_FINDINGS_WRITE_TABLE,
-                    broker_role: str | None = None, relay: bool = True):
+                    broker_role: str | None = None):
     """One POST through the handler, as the broker serves it: authentication, the role table, the gate, then the route.
 
     The gate default admits the nudge's built-in run. ``body`` None is the
@@ -2188,7 +2188,7 @@ def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = Non
     handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal, authenticates=True)
     handler.profile_gate = _FindingsGate(task=_findings_write_claims(), task_target=None) if gate is None else gate
     handler.session_gate = None
-    handler.findings_relay = listener_relay if relay else None
+    handler.findings_relay = listener_relay
     handler.findings_read_pairs = pairs
     handler.findings_write_streams = _findings_write_streams(table)
     handler.report_profiles = frozenset()
@@ -2379,8 +2379,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # (#5622) each answer only a report credential their own gate admits
         # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
         # and the weekday recap's events read likewise (the eod_report row).
-        # The findings read routes hold it to the findings read rule (the
-        # findings rows below).
+        # The findings read routes hold it to the findings read rule, and the
+        # two findings write routes to the findings write rule (the findings
+        # rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
@@ -7019,7 +7020,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIsNone(
             cp.findings_write_permitted(cp.CALLER_ROLE_PROFILE, _findings_write_claims(), _FINDINGS_WRITE_PAIRS, streams, "surfaced")
         )
-        for body in (b'{"publisher": "nudge"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'):
+        # Each body the nudge may send, and the bytes the broker forwards: the
+        # mark built again from the allowed fields, compact and in their
+        # order, never the caller's bytes passed through.
+        for body, forwarded in (
+            (b'{"publisher": "nudge"}', b'{"publisher":"nudge"}'),
+            (b'{"publisher":"nudge","added_class":"new","run":"run-1"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+            (b'{ "run": "run-1", "added_class": "new", "publisher": "nudge" }', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+        ):
             with self.subTest(body=body):
                 replies, seen = _findings_write(self, _FINDINGS_SURFACED, body)
                 self.assertEqual([200], [status for status, _ in replies])
@@ -7027,6 +7035,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(b"", replies[0][1], "the answer of a write is the status alone")
                 self.assertEqual([("POST", _FINDINGS_SURFACED)], [(method, path) for method, path, _ in seen])
                 self.assertEqual(json.loads(body), json.loads(seen[0][2]))
+                self.assertEqual(forwarded, seen[0][2], "the broker did not build the mark again")
 
     def test_A3_the_nudges_builtin_run_expires_snoozes_and_sends_no_body(self) -> None:
         # "The snooze expiry has no argument and changes rows of each source.
