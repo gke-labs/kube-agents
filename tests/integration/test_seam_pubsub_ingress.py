@@ -40,6 +40,8 @@ ADAPTER = REPO_ROOT / "agentplugins" / "pubsub-platform" / "files" / "platforms"
 PROJECT = "seam-project"
 ALERTS = f"projects/{PROJECT}/subscriptions/gke-stockout-alerts-sub"
 ROUTE = "gke_stockout_alerts"
+# The route of each test names a sender: the adapter starts no route of an install without one.
+SENDER = "seam-sender"
 GATEWAY = "system:serviceaccount:kubeagents-system:platform-agent-gateway-agent"
 # What the cluster's TokenReview says about each token the test can mount.
 TOKEN_ROLES = {"gateway-chat-token": "chat", "watcher-token": "watcher"}
@@ -195,7 +197,7 @@ class PubsubIngressSeamTest(unittest.TestCase):
 
     def _adapter(self, route_config):
         adapter = self.module.PubSubAdapter.__new__(self.module.PubSubAdapter)
-        adapter._subscriptions_config = {ROUTE: route_config}
+        adapter._subscriptions_config = {ROUTE: {**route_config, "sender": SENDER}}
         adapter._relay = None
         adapter._pull_threads = []
         adapter._stop_pulling = threading.Event()
