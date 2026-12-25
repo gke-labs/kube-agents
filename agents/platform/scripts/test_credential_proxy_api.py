@@ -1375,8 +1375,9 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertEqual(1, unreadable_res["discovery_errors"])
 
     def test_parse_event_watcher_metrics_counts_scope_discovery_errors(self):
-        # Synthetic scope-* labels (ending in sha256(project\0location\0cluster)[:8]):
-        # failing counts 1 and recovered counts 0, with or without an on-disk profile.
+        # Synthetic scope-* labels from clusterprofiles.ScopeProfileName (ending in
+        # sha256(project\0location\0cluster)[:8]): failing counts 1 and recovered counts 0,
+        # with or without an on-disk profile.
         scope_label = "scope-p1-broken-us-central1-71ed2bf6"
         prof_ident = [
             {"profile": "cluster-p1-broken", "project": "p1", "cluster": "broken", "location": "us-central1", "ready": True},
