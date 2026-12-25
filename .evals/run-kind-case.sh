@@ -6,6 +6,11 @@ OUT_DIR="${EVAL_OUT_DIR:-/out}"
 CLUSTER="kube-agents-eval"
 CTX="kind-${CLUSTER}"
 NS="kubeagents-system"
+readonly MOCK_GITHUB_HOST="mock-github.eval.test"
+readonly MOCK_GITHUB_FORGE="github"
+readonly MOCK_GITHUB_TOKEN="mock-eval-install-value"
+readonly MOCK_GITHUB_REPO="eval-org/eval-infra"
+readonly SERVICE_PORTAL_CA_CERT="${EVAL_SERVICE_PORTAL_CA_CERT:-/etc/service-portal/ca/tls.crt}"
 mkdir -p "${OUT_DIR}/logs"
 
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -29,6 +34,15 @@ export JUDGE_PROVIDER="${JUDGE_PROVIDER:-gemini}"
 export JUDGE_MODEL="${JUDGE_MODEL_OVERRIDE:-${JUDGE_MODEL:-gemini-3.8-flash}}"
 export AGENT_API_KEY="${GEMINI_API_KEY}"
 export BENCH_TF_ROOT="./tf" PROJECT_ID="${GOOGLE_CLOUD_PROJECT:-kind}" CLUSTER_NAME="${CLUSTER}"
+
+if [ "${EVAL_MOCK_GITHUB:-0}" = "1" ]; then
+  export BENCH_FORGE="${MOCK_GITHUB_FORGE}"
+  export BENCH_GITHUB_HOST="${MOCK_GITHUB_HOST}"
+  export BENCH_GITHUB_API_ROOT="https://${MOCK_GITHUB_HOST}/api/v3"
+  export BENCH_FORGE_CA_FILE="${SERVICE_PORTAL_CA_CERT}"
+  export BENCH_GITHUB_TOKEN="${MOCK_GITHUB_TOKEN}"
+  export BENCH_GITOPS_REPO="${MOCK_GITHUB_REPO}"
+fi
 
 rm -rf bench/results
 BENCH_RC=0

@@ -12,7 +12,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EVALS_DIR = REPO_ROOT / ".evals"
 EVALS_LIST = EVALS_DIR / "list"
 SETUP_KIND = EVALS_DIR / "setup-kind.sh"
+RESET_KIND = EVALS_DIR / "reset-kind.sh"
 RUN_KIND_CASE = EVALS_DIR / "run-kind-case.sh"
+MOCK_GITHUB_MANIFEST = EVALS_DIR / "mocks" / "github" / "k8s" / "manifest.yaml"
 EXPECTED_SCRIPTS = (
     "list",
     "build-images.sh",
@@ -25,6 +27,10 @@ SEEDED_CLUSTER_TASKS = (
     "cluster-agent-kcc-audit-collector",
     "cluster-agent-security-audit-script",
     "cluster-agent-storage-audit-collector",
+)
+MOCK_GITHUB_TASKS = (
+    "vcs-review-feedback-read-back",
+    "vcs-spent-branch-reuse",
 )
 
 
@@ -42,14 +48,39 @@ class EvalsKindTest(unittest.TestCase):
 
         prebuild = manifest["prebuilds"]["kube-agents-images"]
         self.assertIn(".evals/build-images.sh", prebuild["paths"])
+        self.assertNotIn(".evals/mocks/github/**", prebuild["paths"])
 
         eval_sets = {es["name"]: es for es in manifest["evalSets"]}
         self.assertEqual(
             set(eval_sets),
-            {"kind-kube-agents", "kind-kube-agents-session", "kind-kube-agents-cap2", "kind-kube-agents-api"},
+            {
+                "kind-kube-agents",
+                "kind-kube-agents-session",
+                "kind-kube-agents-cap2",
+                "kind-kube-agents-api",
+                "kind-kube-agents-github",
+            },
         )
         self.assertGreater(len(eval_sets["kind-kube-agents"]["evals"]), 0)
         self.assertGreater(len(eval_sets["kind-kube-agents-session"]["evals"]), 0)
+        gh_set = eval_sets["kind-kube-agents-github"]
+        self.assertEqual(gh_set["setupCommand"][:2], ["env", "EVAL_MOCK_GITHUB=1"])
+        self.assertEqual(gh_set["resetCommand"][:2], ["env", "EVAL_MOCK_GITHUB=1"])
+        mocks = gh_set.get("mocks") or []
+        self.assertEqual(len(mocks), 1)
+        mock = mocks[0]
+        self.assertEqual(mock["name"], "mock-github")
+        self.assertEqual(mock["imageBuild"], {"context": ".evals/mocks/github"})
+        self.assertEqual(mock["readiness"], {"path": "/version", "port": 18080})
+        self.assertEqual(mock["reset"], {"path": "/_admin/reset", "port": 18080})
+        self.assertIn("mock-github.eval.test", mock["routes"][0]["hostnames"])
+        self.assertIn("169.254.169.254", mock["routes"][1]["hostnames"])
+        self.assertEqual(
+            [e["id"] for e in gh_set["evals"]],
+            [f"kube-agents-github/{t}" for t in MOCK_GITHUB_TASKS],
+        )
+        for entry in gh_set["evals"]:
+            self.assertEqual(entry["command"][:2], ["env", "EVAL_MOCK_GITHUB=1"])
 
         seen_ids = set()
         for eval_set in eval_sets.values():
@@ -73,12 +104,26 @@ class EvalsKindTest(unittest.TestCase):
             self.assertTrue(os.access(path, os.X_OK), f"{path} is not executable")
 
         setup_text = SETUP_KIND.read_text(encoding="utf-8")
+        reset_text = RESET_KIND.read_text(encoding="utf-8")
         run_text = RUN_KIND_CASE.read_text(encoding="utf-8")
+        manifest_text = MOCK_GITHUB_MANIFEST.read_text(encoding="utf-8")
         self.assertIn('CLUSTER="kube-agents-eval"', setup_text)
         self.assertIn('CLUSTER="kube-agents-eval"', run_text)
         self.assertIn('CLUSTER_NAME="${CLUSTER}"', run_text)
         self.assertNotIn('CLUSTER_NAME="kind"', run_text)
         self.assertIn("existing_key()", setup_text)
+        self.assertIn("EVAL_MOCK_GITHUB", setup_text)
+        self.assertIn("mock-github.eval.test", setup_text)
+        self.assertTrue(MOCK_GITHUB_MANIFEST.is_file(), f"missing {MOCK_GITHUB_MANIFEST}")
+        self.assertIn(".evals/mocks/github/k8s/manifest.yaml", setup_text)
+        self.assertIn("github-token-minter", manifest_text)
+        self.assertNotIn("hostNetwork", manifest_text)
+        self.assertIn("EVAL_MOCK_GITHUB", reset_text)
+        self.assertIn("EVAL_MOCK_GITHUB", run_text)
+        self.assertIn("mock-github.eval.test", run_text)
+        self.assertIn("BENCH_GITHUB_API_ROOT", run_text)
+        self.assertIn("BENCH_FORGE_CA_FILE", run_text)
+        self.assertIn("EVAL_SERVICE_PORTAL_CA_CERT", run_text)
 
         sandbox_df = (REPO_ROOT / "deploy/sandbox/Dockerfile").read_text(encoding="utf-8")
         platform_df = (REPO_ROOT / "deploy/docker/Dockerfile").read_text(encoding="utf-8")
