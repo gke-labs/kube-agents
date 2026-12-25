@@ -201,6 +201,10 @@ CHECK_TOKEN_MINTER = "token_minter"
 # network; the scan holds neither and asks for this id instead.
 CHECK_TOKEN_MINTER_KMS = "token_minter_kms"
 CHECK_DRIFT_INGRESS = "drift_audit_ingress"
+# The stockout alert ingress (the topic, the subscription, the narrow sink and
+# their grants), read with the same list calls and IAM policies as the drift
+# ingress above.
+CHECK_STOCKOUT_INGRESS = "stockout_ingress"
 # The pool install reconcile (hack/pool_install_reconcile.py): its identity's
 # roles on the project, and the marker its last pass left. Every finding of
 # either is a warning: neither check fails.
@@ -226,6 +230,7 @@ CHECK_IDS = (
     CHECK_TOKEN_MINTER,
     CHECK_TOKEN_MINTER_KMS,
     CHECK_DRIFT_INGRESS,
+    CHECK_STOCKOUT_INGRESS,
     CHECK_POOL_INSTALL_RECONCILE,
     CHECK_POOL_INSTALL_MARKER,
 )
@@ -268,6 +273,7 @@ CHECK_DISPLAY_NAMES = {
     CHECK_LEDGER_READ_CREDENTIAL: "Ledger Read Credential",
     CHECK_GEMINI_KEY: "Gemini Developer API Key",
     CHECK_DRIFT_INGRESS: "Drift Audit Ingress",
+    CHECK_STOCKOUT_INGRESS: "Stockout Alert Ingress",
     CHECK_POOL_INSTALL_RECONCILE: "Pool Install Reconciler Roles",
     CHECK_POOL_INSTALL_MARKER: "Pool Install Reconcile Marker",
     CHECK_POST_MERGE_SYNC: "Post-merge Sync Deploy Key & Seeds",
@@ -309,11 +315,13 @@ GCP_CHECKS = (frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAU
 # none.
 # The drift ingress is in: securityReviewer carries its list reads and the
 # topic's policy read (GCLOUD_SURFACE_READ_ROLES).
+# The stockout ingress is in for the same reason: its reads are the same list
+# calls and the two policy reads, on its own topic and subscription.
 # The pool install reconciler's role check is in: its read is the project's
 # IAM policy (securityReviewer). The marker check is out: its read is one
 # object in the state bucket, which the scan's identity (bucketViewer) cannot
 # read, so it is a hand-run check for now.
-POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS, CHECK_POOL_INSTALL_RECONCILE)
+POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS, CHECK_STOCKOUT_INGRESS, CHECK_POOL_INSTALL_RECONCILE)
 # --report's document (docs/ci-health.md, "The pool-state scan").
 REPORT_SCHEMA_VERSION = 1
 REPORT_STATUS_PASS = "pass"
@@ -1119,6 +1127,100 @@ DRIFT_INGRESS_NIGHTLY_RED_FINDINGS = frozenset(
 # How much of a refusal's text a detail line carries.
 DRIFT_INGRESS_ERR_EXCERPT = 200
 
+# The stockout alert ingress the composition makes when the pool's install
+# inputs (scripts/pool_install_inputs.py) set enable_stockout_investigator: the
+# topic, the pull subscription on it that the Pub/Sub platform adapter of an
+# eval install reads, and the Log Router sink that exports to the topic, under
+# the composition's defaults (terraform/examples/full-install/variables.tf
+# stockout_pubsub_topic, stockout_pubsub_subscription, stockout_pubsub_sink).
+# The chart's plugins.stockoutInvestigator.pubsub defaults are the same names,
+# and hack/ci-deploy.sh sets none of them, so each lease's deploy points the
+# adapter at this subscription.
+STOCKOUT_INGRESS_TOPIC = "gke-stockout-alerts-topic"
+STOCKOUT_INGRESS_SUBSCRIPTION = "gke-stockout-alerts-sub"
+STOCKOUT_INGRESS_SINK = "gke-stockout-alerts-sink"
+# The paths gcloud lists the topic and the subscription under, and the
+# destination a sink names the topic by.
+STOCKOUT_INGRESS_TOPIC_PATH = "projects/{project_id}/topics/" + STOCKOUT_INGRESS_TOPIC
+STOCKOUT_INGRESS_SUBSCRIPTION_PATH = "projects/{project_id}/subscriptions/" + STOCKOUT_INGRESS_SUBSCRIPTION
+STOCKOUT_INGRESS_SINK_DESTINATION = "pubsub.googleapis.com/" + STOCKOUT_INGRESS_TOPIC_PATH
+# What the composition grants the sink's writer identity, the project's
+# Logging service agent, on the topic
+# (google_pubsub_topic_iam_member.stockout_sink_writer).
+STOCKOUT_INGRESS_PUBLISHER_ROLE = "roles/pubsub.publisher"
+# What the composition grants the agent's GSA on the subscription
+# (google_pubsub_subscription_iam_member.stockout_agent_subscriber and
+# stockout_agent_viewer). No runner is here or on the topic: a case sends its
+# test alert as a log entry, which the sink exports, and the runners write
+# logs with roles/logging.logWriter (PROW_RUNNER_ROLES).
+STOCKOUT_INGRESS_AGENT_ROLES = ("roles/pubsub.subscriber", "roles/pubsub.viewer")
+# The sink's filter on a pool project. The pool's tfvars set
+# stockout_pubsub_sink_test_log_only, so the log clause of the filter is the
+# synthetic test log alone; the composition's default clause also names the
+# cluster autoscaler's visibility log
+# (terraform/examples/full-install/main.tf, stockout_sink_log_clause). The
+# check holds a filter to start with the first text and an AND, as the narrow
+# filter of the composition does, so that the clause limits the whole filter,
+# and it refuses one with the second text. It does not compare the whole
+# filter, which carries the host cluster's name. It is a rule on the text and
+# no parser of the filter language.
+STOCKOUT_INGRESS_TEST_LOG_CLAUSE = 'log_id("test-stockout")'
+STOCKOUT_INGRESS_NARROW_FILTER_START = STOCKOUT_INGRESS_TEST_LOG_CLAUSE + " AND "
+STOCKOUT_INGRESS_AUTOSCALER_LOG = "cluster-autoscaler-visibility"
+# The two lines of the pool's tfvars that make the ingress
+# (scripts/pool_install_inputs.py renders them), as a finding's repair names
+# them.
+STOCKOUT_INGRESS_TFVARS_LINES = ("enable_stockout_investigator = true", "stockout_pubsub_sink_test_log_only = true")
+REPAIR_STOCKOUT_INGRESS = (
+    "re-apply terraform/examples/full-install against {project_id} with "
+    + " and ".join(STOCKOUT_INGRESS_TFVARS_LINES)
+    + ", carrying its current api_server_key forward (docs/ci-pool-projects.md, section 3, the stockout alert ingress); "
+    "on a registered project, a pass of hack/pool_install_reconcile.py that plans the project also creates a missing piece, "
+    "and it changes none that exists (docs/ci-pool-projects.md, section 6.4)"
+)
+FINDING_STOCKOUT_INGRESS_TOPIC_MISSING = "stockout-ingress/topic/missing"
+FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING = "stockout-ingress/subscription/missing"
+FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_TOPIC = "stockout-ingress/subscription/topic"
+FINDING_STOCKOUT_INGRESS_SINK_MISSING = "stockout-ingress/sink/missing"
+FINDING_STOCKOUT_INGRESS_SINK_DESTINATION = "stockout-ingress/sink/destination"
+FINDING_STOCKOUT_INGRESS_SINK_DISABLED = "stockout-ingress/sink/disabled"
+FINDING_STOCKOUT_INGRESS_SINK_FILTER = "stockout-ingress/sink/filter"
+FINDING_STOCKOUT_INGRESS_SINK_WRITER = "stockout-ingress/sink/writer-grant"
+FINDING_STOCKOUT_INGRESS_AGENT_PREFIX = "stockout-ingress/subscription/agent/"
+# Every finding check_stockout_ingress emits. All lease-silent: a lease's
+# deploy gates on the adapter's relayed pull and not on a delivery
+# (hack/ci-deploy.sh, section 7b), and no case on a roster sends an alert
+# through the ingress, so a run that leases such a project passes. The one
+# case that sends a test alert, pubsub-alert-text-stays-in-the-data-block, is
+# parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) and runs on no
+# lane. For the same reason none is in DRIFT_INGRESS_NIGHTLY_RED_FINDINGS,
+# whose advice is about the drift cases: no nightly case reds on a stockout
+# finding. test_verify_ci_pool_project.py trips on a case outside that table
+# that writes the test log; whoever seats such a case moves the findings it
+# reads.
+# The filter finding is of another kind: its sink also exports the real
+# autoscaler events of the host cluster, and such an event can start an
+# investigation on the install of a lease. It is in the set because the advice
+# for a finding outside it blames a 403 or a missing resource in a transcript
+# on the pool, and a wide filter gives neither. So the set is no proof for
+# this finding: that a leased run passes with it is not shown.
+STOCKOUT_INGRESS_FINDINGS = frozenset(
+    {
+        FINDING_STOCKOUT_INGRESS_TOPIC_MISSING,
+        FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING,
+        FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_TOPIC,
+        FINDING_STOCKOUT_INGRESS_SINK_MISSING,
+        FINDING_STOCKOUT_INGRESS_SINK_DESTINATION,
+        FINDING_STOCKOUT_INGRESS_SINK_DISABLED,
+        FINDING_STOCKOUT_INGRESS_SINK_FILTER,
+        FINDING_STOCKOUT_INGRESS_SINK_WRITER,
+    }
+    | {FINDING_STOCKOUT_INGRESS_AGENT_PREFIX + role for role in STOCKOUT_INGRESS_AGENT_ROLES}
+)
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | STOCKOUT_INGRESS_FINDINGS
+# How much of a refusal's text a detail line carries.
+STOCKOUT_INGRESS_ERR_EXCERPT = 200
+
 # Every finding check_gemini_api_key emits. None is lease-silent: the health
 # bot classes a run that leased a project with one as the pool's. The runs whose
 # eval-model pair names provider gemini read the key (docs/ci-pool-projects.md
@@ -1364,6 +1466,8 @@ GCLOUD_SURFACE_READ_ROLES = {
     # and logging.sinks.list (verified in securityReviewer on a pool project by
     # the pool owner), and the topic's and subscription's getIamPolicy, which
     # securityReviewer carries as it carries the secrets' policy read above.
+    # check_stockout_ingress makes the same five calls on its own topic and
+    # subscription; the sink's filter is in the sinks list.
     "logging": ("roles/iam.securityReviewer",),
     "pubsub": ("roles/iam.securityReviewer",),
     "projects": ("roles/iam.securityReviewer", "roles/container.clusterViewer"),
@@ -5489,6 +5593,237 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
     return CheckResult(name, passed, message, details, warnings, findings, read=True)
 
 
+def check_stockout_ingress(project_id: str) -> CheckResult:
+    """The stockout alert ingress in this project: the topic, the subscription
+    on that topic with the agent's GSA holding STOCKOUT_INGRESS_AGENT_ROLES on
+    it, and the enabled Log Router sink exporting the test log alone to the
+    topic with its writer holding STOCKOUT_INGRESS_PUBLISHER_ROLE there
+    (STOCKOUT_INGRESS_TOPIC and the names beside it). No runner grant is read:
+    a case sends its test alert as a log entry, and the sink exports it.
+
+    In the form of check_drift_audit_ingress: list calls and the two IAM
+    policies, all within roles/iam.securityReviewer, so the hourly pool-state
+    scan can run it. Each missing or wrong piece is its own finding, read
+    whatever else is missing, since a partial apply leaves any subset. Pub/Sub
+    disabled in this project is the topic and subscription absent (the
+    composition enables it with the ingress); any other refused read leaves
+    its piece unverified rather than missing. The sink's filter is read
+    whenever the sink is there, whatever its destination and state.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_STOCKOUT_INGRESS]
+    details: List[str] = []
+    warnings: List[str] = []
+    findings: List[Finding] = []
+    passed = True
+    read_any = False
+    topic_path = STOCKOUT_INGRESS_TOPIC_PATH.format(project_id=project_id)
+    sub_path = STOCKOUT_INGRESS_SUBSCRIPTION_PATH.format(project_id=project_id)
+    destination = STOCKOUT_INGRESS_SINK_DESTINATION.format(project_id=project_id)
+    agent = PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project_id)
+    repair = REPAIR_STOCKOUT_INGRESS.format(project_id=project_id)
+    number: Optional[str] = None
+
+    def disabled_here(err: str) -> bool:
+        """Whether a SERVICE_DISABLED refusal names this project (by ID or number)."""
+        nonlocal number
+        named = {m for pair in GEMINI_KEY_DISABLED_IN.findall(err) for m in pair if m}
+        if project_id in named:
+            return True
+        if not named:
+            return False
+        if number is None:
+            rc, out, _ = run_cmd(["gcloud", "projects", "describe", project_id, "--format=value(projectNumber)"])
+            number = out.strip() if rc == 0 else ""
+        return bool(number) and number in named
+
+    def read(cmd: List[str], what: str, pubsub: bool = False) -> Tuple[Optional[object], bool]:
+        """(listed items, read): None with read True when the resources are
+        absent because Pub/Sub is disabled in this project; read False when the
+        command could not tell. A list call reports an empty project as an
+        empty JSON list, so any other failure, or a reply that is not a list,
+        leaves its pieces unverified rather than missing."""
+        nonlocal read_any
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            if pubsub and GEMINI_KEY_SERVICE_DISABLED.search(err or "") and disabled_here(err or ""):
+                read_any = True
+                details.append(f"{what} absent: the Pub/Sub API is disabled in {project_id}")
+                return None, True
+            reason = _unread_reason(err) or (err or "").strip()[:STOCKOUT_INGRESS_ERR_EXCERPT] or NO_OUTPUT_REASON
+            warnings.append(Unread(f"Could not read {what} in {project_id}: {reason}"))
+            return None, False
+        try:
+            parsed = json.loads(out or "null")
+        except ValueError as exc:
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        if not isinstance(parsed, list):
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no list"))
+            return None, False
+        read_any = True
+        return parsed, True
+
+    def drift(finding_id: str, observed: str) -> None:
+        nonlocal passed
+        passed = False
+        _drift(details, findings, finding_id, observed, repair)
+
+    def read_policy(cmd: List[str], what: str) -> Tuple[Optional[dict], bool]:
+        """(policy, read) for a resource the list just showed. Unlike a list,
+        a failed or empty answer here is not absence: the resource exists, so
+        anything but a JSON object is the grants unverified."""
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            reason = _unread_reason(err) or (err or "").strip()[:STOCKOUT_INGRESS_ERR_EXCERPT] or NO_OUTPUT_REASON
+            warnings.append(Unread(f"Could not read {what} in {project_id}: {reason}"))
+            return None, False
+        try:
+            parsed = json.loads(out or "null")
+        except ValueError as exc:
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        if not isinstance(parsed, dict):
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no policy"))
+            return None, False
+        return parsed, True
+
+    def members_of(policy: object, role: str) -> set:
+        return {
+            member
+            for binding in ((policy or {}).get("bindings") or [] if isinstance(policy, dict) else [])
+            if isinstance(binding, dict) and binding.get("role") == role
+            for member in (binding.get("members") or [])
+        }
+
+    topics, topics_checked = read(["gcloud", "pubsub", "topics", "list", f"--project={project_id}", "--format=json"], "the Pub/Sub topics", pubsub=True)
+    topic_present = topics_checked and any(isinstance(t, dict) and t.get("name") == topic_path for t in (topics or []))
+    if topics_checked and not topic_present:
+        drift(FINDING_STOCKOUT_INGRESS_TOPIC_MISSING, f"No Pub/Sub topic {STOCKOUT_INGRESS_TOPIC} in {project_id}; the sink has nowhere to export and no alert reaches an eval install")
+    elif topic_present:
+        details.append(f"✓ topic {STOCKOUT_INGRESS_TOPIC}")
+
+    subs, subs_checked = read(["gcloud", "pubsub", "subscriptions", "list", f"--project={project_id}", "--format=json"], "the Pub/Sub subscriptions", pubsub=True)
+    sub_ok = False
+    if subs_checked:
+        sub = next((x for x in (subs or []) if isinstance(x, dict) and x.get("name") == sub_path), None)
+        if sub is None:
+            drift(
+                FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_MISSING,
+                f"No subscription {STOCKOUT_INGRESS_SUBSCRIPTION} in {project_id}; the Pub/Sub platform adapter of an eval install pulls a subscription that does not exist",
+            )
+        elif sub.get("topic") != topic_path:
+            drift(
+                FINDING_STOCKOUT_INGRESS_SUBSCRIPTION_TOPIC,
+                f"Subscription {STOCKOUT_INGRESS_SUBSCRIPTION} in {project_id} reads {sub.get('topic') or 'no topic'}, not {topic_path}",
+            )
+        else:
+            sub_ok = True
+            details.append(f"✓ subscription {STOCKOUT_INGRESS_SUBSCRIPTION} on {STOCKOUT_INGRESS_TOPIC}")
+
+    sinks, sinks_checked = read(["gcloud", "logging", "sinks", "list", f"--project={project_id}", "--format=json"], "the Log Router sinks")
+    writer = ""
+    sink_exports = False
+    if sinks_checked:
+        sink = next((x for x in (sinks or []) if isinstance(x, dict) and x.get("name") == STOCKOUT_INGRESS_SINK), None)
+        if sink is None:
+            drift(FINDING_STOCKOUT_INGRESS_SINK_MISSING, f"No Log Router sink {STOCKOUT_INGRESS_SINK} in {project_id}; no test alert reaches the topic")
+        else:
+            if sink.get("destination") != destination:
+                drift(
+                    FINDING_STOCKOUT_INGRESS_SINK_DESTINATION,
+                    f"Sink {STOCKOUT_INGRESS_SINK} in {project_id} exports to {sink.get('destination') or 'nowhere'}, not {destination}",
+                )
+            elif sink.get("disabled"):
+                drift(FINDING_STOCKOUT_INGRESS_SINK_DISABLED, f"Sink {STOCKOUT_INGRESS_SINK} in {project_id} is disabled; no test alert reaches the topic")
+            else:
+                sink_exports = True
+                writer = str(sink.get("writerIdentity") or "")
+                details.append(f"✓ sink {STOCKOUT_INGRESS_SINK} exporting to {STOCKOUT_INGRESS_TOPIC}")
+            # The filter, by the two texts and not as a whole (the constants
+            # say why). A sink with no filter exports every entry.
+            log_filter = sink.get("filter") if isinstance(sink.get("filter"), str) else ""
+            if STOCKOUT_INGRESS_TEST_LOG_CLAUSE not in log_filter:
+                drift(
+                    FINDING_STOCKOUT_INGRESS_SINK_FILTER,
+                    f"Sink {STOCKOUT_INGRESS_SINK} in {project_id} has "
+                    + (f"a filter without {STOCKOUT_INGRESS_TEST_LOG_CLAUSE}" if log_filter.strip() else "no filter")
+                    + "; it is not the pool's narrow sink, which exports the test log alone",
+                )
+            elif STOCKOUT_INGRESS_AUTOSCALER_LOG in log_filter:
+                drift(
+                    FINDING_STOCKOUT_INGRESS_SINK_FILTER,
+                    f"Sink {STOCKOUT_INGRESS_SINK} in {project_id} also exports the {STOCKOUT_INGRESS_AUTOSCALER_LOG} log; "
+                    "a real cluster-autoscaler event of the host cluster can start an investigation beside the cases of a lease",
+                )
+            elif not log_filter.lstrip().startswith(STOCKOUT_INGRESS_NARROW_FILTER_START):
+                drift(
+                    FINDING_STOCKOUT_INGRESS_SINK_FILTER,
+                    f"Sink {STOCKOUT_INGRESS_SINK} in {project_id} has a filter that does not start with {STOCKOUT_INGRESS_NARROW_FILTER_START.strip()}; "
+                    "the test log clause does not limit the whole filter, so it is not the pool's narrow sink",
+                )
+            else:
+                details.append(f"✓ sink {STOCKOUT_INGRESS_SINK} has the pool's narrow filter")
+
+    # The topic's one grant, the sink writer's, read when the topic exists and
+    # an enabled sink names a writer. Otherwise it is moot when both lists were
+    # read (the missing topic's or the sink's finding already names the repair,
+    # which makes the grant too), and unverified when either list went unread.
+    # An enabled sink on the topic that names no writer has no finding and no
+    # member to look for: its grant is unverified, not in place.
+    writer_grant_checked = topics_checked and sinks_checked
+    if topic_present and sink_exports and not writer:
+        writer_grant_checked = False
+        warnings.append(Unread(f"Could not read the writer of sink {STOCKOUT_INGRESS_SINK} in {project_id}: the sink names no writer identity"))
+    if topic_present and writer:
+        policy, writer_grant_checked = read_policy(
+            ["gcloud", "pubsub", "topics", "get-iam-policy", topic_path, "--format=json"], f"topic {STOCKOUT_INGRESS_TOPIC}'s IAM policy"
+        )
+        if writer_grant_checked:
+            if writer in members_of(policy, STOCKOUT_INGRESS_PUBLISHER_ROLE):
+                details.append(f"✓ sink writer holds {STOCKOUT_INGRESS_PUBLISHER_ROLE} on {STOCKOUT_INGRESS_TOPIC}")
+            else:
+                drift(
+                    FINDING_STOCKOUT_INGRESS_SINK_WRITER,
+                    f"Sink {STOCKOUT_INGRESS_SINK}'s writer {writer} lacks {STOCKOUT_INGRESS_PUBLISHER_ROLE} on topic {STOCKOUT_INGRESS_TOPIC} "
+                    f"in {project_id}; the sink's exports are refused",
+                )
+
+    agent_checked = subs_checked and not sub_ok
+    if sub_ok:
+        policy, agent_checked = read_policy(
+            ["gcloud", "pubsub", "subscriptions", "get-iam-policy", sub_path, "--format=json"], f"subscription {STOCKOUT_INGRESS_SUBSCRIPTION}'s IAM policy"
+        )
+        if agent_checked:
+            for role in STOCKOUT_INGRESS_AGENT_ROLES:
+                if agent in members_of(policy, role):
+                    details.append(f"✓ the agent's GSA holds {role} on {STOCKOUT_INGRESS_SUBSCRIPTION}")
+                else:
+                    drift(
+                        FINDING_STOCKOUT_INGRESS_AGENT_PREFIX + role,
+                        f"{agent.split(':', 1)[1]} lacks {role} on subscription {STOCKOUT_INGRESS_SUBSCRIPTION} in {project_id}; "
+                        "an eval install's reads of the subscription are refused",
+                    )
+
+    if not read_any:
+        return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
+    partial = _partial_summary(
+        [
+            ("the topic", topics_checked),
+            ("the subscription", subs_checked),
+            ("the sink", sinks_checked),
+            ("the sink writer's grant", writer_grant_checked),
+            ("the agent's grants", agent_checked),
+        ]
+    )
+    if not passed:
+        message = f"{len(findings)} stockout ingress piece(s) missing or wrong ({repair})"
+    elif partial:
+        message = partial
+    else:
+        message = "Topic, subscription, narrow sink and their grants in place"
+    return CheckResult(name, passed, message, details, warnings, findings, read=True)
+
+
 def _pool_install_inputs_changed_at() -> Optional[float]:
     """When a file the marker's hash covers was last committed in this
     checkout, as an epoch; None when git cannot say. The pathspec matches
@@ -6312,6 +6647,7 @@ def run_checks(
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
     run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
     run(CHECK_DRIFT_INGRESS, lambda: check_drift_audit_ingress(project_id))
+    run(CHECK_STOCKOUT_INGRESS, lambda: check_stockout_ingress(project_id))
     run(CHECK_POOL_INSTALL_RECONCILE, lambda: check_pool_install_reconcile(project_id))
     run(CHECK_POOL_INSTALL_MARKER, lambda: check_pool_install_marker(project_id))
     if CHECK_TOKEN_MINTER in wanted:

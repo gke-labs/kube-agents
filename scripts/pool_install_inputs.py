@@ -84,6 +84,37 @@ class TreeError(OSError):
 def inputs(project_id, cluster_name=HOST_CLUSTER_NAME, location=DEFAULT_LOCATION):
     """The install's variables for one pool project, without api_server_key.
     A feature flag a change adds for the pool goes here."""
+    # enable_stockout_investigator provisions the stockout alert ingress: the
+    # gke-stockout-alerts-topic topic, the gke-stockout-alerts-sub pull
+    # subscription, the gke-stockout-alerts-sink Log Router sink with publisher
+    # on the topic for the project's Logging service agent, and subscriber and
+    # viewer on that subscription for kubeagents-platform-gsa. It is on for the
+    # pool because the eval installs have no other path to it, for the reason
+    # the comment on enable_drift_pubsub in scripts/provision_ci_pool_project.sh
+    # gives for the drift ingress. A case sends its test alert as a
+    # test-stockout log entry, which the sink exports to the topic: the runners
+    # hold roles/logging.logWriter on the project already, so a case needs no
+    # new grant and the runners get none on the topic. Unlike
+    # enable_drift_pubsub, this value is the consumer's switch too: the
+    # provisioner's apply also turns the Pub/Sub platform plugin and the
+    # stockout investigator on in its Helm release, and each lease's deploy
+    # sets those values again.
+    #
+    # stockout_pubsub_sink_test_log_only is the pool's departure from what an
+    # install provisions here. The sink of an install also exports the real
+    # cluster-autoscaler events of the install's cluster; on a pool project
+    # such an event would start an investigation beside the cases of a lease,
+    # and the subscription keeps its messages between leases. With the switch
+    # the sink reads the test-stockout log alone. Both values go in together:
+    # with the first alone the sink exports the real autoscaler events until a
+    # second apply narrows it, and that apply changes a sink that exists. The
+    # values turn the ingress on for a project the provisioner onboards.
+    # hack/pool_install_reconcile.py plans a registered project with the same
+    # two values and applies the resources of the ingress that its targets
+    # file lists; the provisioner repairs no project already registered,
+    # because section 8 of docs/ci-pool-projects.md forbids re-running it on
+    # one. scripts/verify_ci_pool_project.py's stockout_ingress check, in the
+    # hourly pool-state scan, is what reports a project with a missing piece.
     return {
         "project_id": project_id,
         "cluster_name": cluster_name,
@@ -92,6 +123,8 @@ def inputs(project_id, cluster_name=HOST_CLUSTER_NAME, location=DEFAULT_LOCATION
         "enable_drift_pubsub": True,
         "drift_pubsub_topic_publishers": list(DRIFT_TOPIC_PUBLISHERS),
         "enable_calendar_mode_advice": True,
+        "enable_stockout_investigator": True,
+        "stockout_pubsub_sink_test_log_only": True,
     }
 
 

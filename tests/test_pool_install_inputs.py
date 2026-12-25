@@ -3,7 +3,8 @@
 `scripts/pool_install_inputs.py` feeds both `scripts/provision_ci_pool_project.sh`
 (step 2.1's terraform.tfvars) and `hack/pool_install_reconcile.py` (its targeted
 plan). These tests pin the values to the block the provisioner carried before
-the move, run the provisioner's own lines to see the file they write, and hold
+the move plus the two stockout inputs the module got after it, run the
+provisioner's own lines to see the file they write, and hold
 the module's constants equal to the provisioner's and the verifier's.
 """
 
@@ -29,7 +30,8 @@ PROJECT = "kube-agents-evals-7"
 PROW_RUNNER = "serviceAccount:prowjob-default-sa@kube-agents-prow.iam.gserviceaccount.com"
 NIGHTLY_RUNNER = "serviceAccount:eval-baseline-recorder@kube-agents-prow.iam.gserviceaccount.com"
 # The provisioner's tfvars block as it stood before the values moved here,
-# less api_server_key.
+# less api_server_key, and the two stockout inputs the module got after the
+# move.
 BEFORE_THE_MOVE = {
     "project_id": PROJECT,
     "cluster_name": "platform-agent-host",
@@ -38,6 +40,8 @@ BEFORE_THE_MOVE = {
     "enable_drift_pubsub": True,
     "drift_pubsub_topic_publishers": [PROW_RUNNER, NIGHTLY_RUNNER],
     "enable_calendar_mode_advice": True,
+    "enable_stockout_investigator": True,
+    "stockout_pubsub_sink_test_log_only": True,
 }
 # The provisioner's lines that write the file: the module call through the
 # api_server_key line.
