@@ -1,0 +1,5 @@
+{
+  "variables": {
+    "stall_namespace": "eval-controller-stall"
+  }
+}
