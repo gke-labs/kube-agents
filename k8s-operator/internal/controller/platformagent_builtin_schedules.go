@@ -696,7 +696,7 @@ func (t builtinTriageTerms) problem() string {
 		return "source is not a source token"
 	case len(validation.IsDNS1123Label(t.Profile)) > 0:
 		return "profile is not a profile name"
-	case t.Tier != "read" && t.Tier != "unattended":
+	case t.Tier != agentv1alpha1.AgentProfileTierRead && t.Tier != agentv1alpha1.AgentProfileTierUnattended:
 		return "tier is neither read nor unattended"
 	case t.RunCap < 1 || t.RunCap > builtinTriageRunCapMax:
 		return fmt.Sprintf("runCap %d, want 1 to %d", t.RunCap, builtinTriageRunCapMax)
