@@ -54,6 +54,10 @@ const (
 // stored by another source: a writer replaces only its own rows.
 var errReportForeign = errors.New("the report row at this address belongs to another source")
 
+// errReportAddress is a row write naming an address the registry refuses
+// (lib.ReportAddress.Valid).
+var errReportAddress = errors.New("the report address carries a NUL")
+
 // reportLabel names a row in an error.
 func reportLabel(key string) string {
 	return "report " + key
@@ -61,7 +65,23 @@ func reportLabel(key string) string {
 
 // GetReport reads the row at addr: nil when there is none, or when the row
 // there names another address (a hash collision, read as none).
+// It is also nil when addr is not lib.ReportAddress.Valid. Its apply report
+// and apply record are dropped unless live as of now
+// (lib.ReportRecord.KeepLiveApply), so no reader sees expired apply state.
 func (r *Registry) GetReport(ctx context.Context, addr lib.ReportAddress) (*lib.ReportRecord, error) {
+	rec, err := r.getReportRow(ctx, addr)
+	if err != nil || rec == nil {
+		return rec, err
+	}
+	rec.KeepLiveApply(time.Now().Add(-reportRetention))
+	return rec, nil
+}
+
+// getReportRow is GetReport with the row's apply fields as stored.
+func (r *Registry) getReportRow(ctx context.Context, addr lib.ReportAddress) (*lib.ReportRecord, error) {
+	if !addr.Valid() {
+		return nil, nil
+	}
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return nil, err
@@ -90,24 +110,70 @@ func (r *Registry) GetReport(ctx context.Context, addr lib.ReportAddress) (*lib.
 // no newer than rec (a newer one stays, and PutReport returns nil), on the
 // revision it read, so a write landing in between is re-read and checked
 // again, fencedWriteAttempts times at most. A stored row that does not
-// parse names no source and is replaced, as Put replaces such a record.
+// parse names no source and is replaced, as Put replaces such a record,
+// and the thread is closed for apply, as over a row without the stamp.
+//
+// The row it writes is stamped lib.ReportApplyVersion and carries the
+// thread's apply state (lib.ReportRecord.WithApply): closed for apply when
+// the stored row lacks that stamp or is closed; else the stored row's apply
+// report and record while they are within reportRetention of rec's
+// posting, first write wins; else rec's own report when the row is a
+// thread address and its source is on lib.IncidentApplySources. The check rides
+// the same revision, so of two writers racing on one thread exactly one
+// apply report stands. rec's own ApplyReport and ApplyRecord are ignored.
+// A report the row does not take (an older one) is not kept there, and so
+// is never the apply report. A stored row naming another address is read
+// as no row, and an address that is not lib.ReportAddress.Valid is refused
+// (errReportAddress), so no thread's apply state reaches another's.
 //
 // Fenced as Put is: above term 0 the term counter and the stored row's
 // epoch are checked first (fencedKey), and a newer term's refusal is
 // ErrFenced, after the step-down hook (SetOnFenced) has run.
 func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
+	addr := lib.ReportAddress{ChatID: rec.ChatID, ThreadID: rec.ThreadID}
+	key := addr.Key()
+	if !addr.Valid() {
+		return fmt.Errorf("%s: %w", reportLabel(key), errReportAddress)
+	}
+	horizon := rec.PostedAt.Add(-reportRetention)
+	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord, unreadable bool) (*lib.ReportRecord, error) {
+		if unreadable {
+			// No source to check and no time to compare; the row's apply
+			// state is unknown, so the thread stays closed for apply.
+			next := rec.WithApply(&lib.ReportRecord{ApplyV: lib.ReportApplyVersion, ApplyClosed: true}, horizon)
+			return &next, nil
+		}
+		if stored != nil && (stored.ChatID != rec.ChatID || stored.ThreadID != rec.ThreadID) {
+			// Another address's row at this key: none of it is this
+			// thread's, its apply state least of all.
+			stored = nil
+		}
+		if stored != nil {
+			if stored.Source != rec.Source {
+				return nil, fmt.Errorf("%s holds a %q row, not %q: %w", reportLabel(key), stored.Source, rec.Source, errReportForeign)
+			}
+			if stored.PostedAt.After(rec.PostedAt) {
+				return nil, nil
+			}
+		}
+		next := rec.WithApply(stored, horizon)
+		return &next, nil
+	})
+}
+
+// updateReportRow writes the row at key as next makes it from the stored
+// row (nil when there is none, or when it does not parse, which unreadable
+// then reports), stamped with this
+// gateway's term, on the revision it read: a write landing in between is
+// re-read and next asked again, fencedWriteAttempts times at most. next
+// returning nil leaves the row as it is; its error is returned as it is.
+// Fenced as Put is, above term 0 (PutReport).
+func (r *Registry) updateReportRow(ctx context.Context, key string, next func(stored *lib.ReportRecord, unreadable bool) (*lib.ReportRecord, error)) error {
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return err
 	}
-	key := lib.ReportKey(rec.ChatID, rec.ThreadID)
 	mine := r.epoch.Load()
-	stamped := *rec
-	stamped.Epoch = mine
-	data, err := json.Marshal(&stamped)
-	if err != nil {
-		return err
-	}
 	for attempt := 0; ; attempt++ {
 		var entry jetstream.KeyValueEntry
 		var rev uint64
@@ -127,16 +193,36 @@ func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
 				rev = entry.Revision()
 			}
 		}
+		var stored *lib.ReportRecord
+		unreadable := false
 		if entry != nil {
-			var stored lib.ReportRecord
-			if json.Unmarshal(entry.Value(), &stored) == nil {
-				if stored.Source != rec.Source {
-					return fmt.Errorf("%s holds a %q row, not %q: %w", reportLabel(key), stored.Source, rec.Source, errReportForeign)
-				}
-				if stored.PostedAt.After(rec.PostedAt) {
-					return nil
-				}
+			var parsed lib.ReportRecord
+			if json.Unmarshal(entry.Value(), &parsed) == nil {
+				stored = &parsed
+			} else {
+				unreadable = true
 			}
+		}
+		want, err := next(stored, unreadable)
+		if err != nil || want == nil {
+			return err
+		}
+		stamped := *want
+		stamped.Epoch = mine
+		// At its largest a row holds two texts of lib.PushedReportTextCap
+		// (64 KiB: the newest report's and, when the apply report is an
+		// earlier report, the apply report's; an apply report that is the
+		// row's own report is stored without its text, lib.ApplyReport.Text),
+		// which JSON escaping grows at most sixfold, so 768 KiB, plus the
+		// short address, id and time fields: under the 1 MiB that one bus
+		// message may carry.
+		// That is the NATS server's default max_payload, which the install's
+		// nats.conf render leaves unset
+		// (k8s-operator/internal/controller/platformagent_a2a_manifests.go),
+		// and the session-state bucket sets no smaller --max-value-size.
+		data, err := json.Marshal(&stamped)
+		if err != nil {
+			return err
 		}
 		if r.afterCheck != nil {
 			r.afterCheck()
@@ -153,6 +239,89 @@ func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
 			return fmt.Errorf("%s: %w", reportLabel(key), err)
 		}
 	}
+}
+
+// errNoApplyReport is an apply record refused because the thread's row
+// holds no apply report within reportRetention: none was kept there, the
+// row is gone, or the thread is closed for apply (lib.ReportRecord.
+// ApplyReport). An apply is refused with it: no report, nothing to apply.
+var errNoApplyReport = errors.New("the thread holds no apply report")
+
+// errApplyReportChanged is an apply record refused because the apply
+// report it names (ReportMessageID, ReportPostedAt) is not the thread's
+// live one: the apply was made against a mark that has since expired and
+// been replaced.
+var errApplyReportChanged = errors.New("the apply names a report that is not the thread's apply report")
+
+// errApplyAt is an apply record refused because its At is zero.
+var errApplyAt = errors.New("the apply record has no time")
+
+// errApplyRecorded is an apply record refused because one is already
+// recorded against the thread's apply report: the first stands.
+var errApplyRecorded = errors.New("an apply is already recorded against the thread's apply report")
+
+// ApplyReport is the apply report of the thread at addr
+// (lib.ReportRecord.ApplyReport) as of now: nil when its row holds none,
+// when the one it holds was posted more than reportRetention before now,
+// or when there is no row.
+func (r *Registry) ApplyReport(ctx context.Context, addr lib.ReportAddress, now time.Time) (*lib.ApplyReport, error) {
+	rec, err := r.getReportRow(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	report, _ := rec.LiveApply(now.Add(-reportRetention))
+	return report, nil
+}
+
+// GetApplyRecord is the apply recorded in the thread at addr as of now
+// (lib.ReportRecord.ApplyRecord): nil when none is, or when the apply
+// report it was recorded against is past reportRetention.
+func (r *Registry) GetApplyRecord(ctx context.Context, addr lib.ReportAddress, now time.Time) (*lib.ApplyRecord, error) {
+	rec, err := r.getReportRow(ctx, addr)
+	if err != nil {
+		return nil, err
+	}
+	_, applied := rec.LiveApply(now.Add(-reportRetention))
+	return applied, nil
+}
+
+// PutApplyRecord records apply against the apply report of the thread at
+// addr, on the row's revision as PutReport writes. apply names the apply
+// report it was made against (ReportMessageID, ReportPostedAt). It is
+// refused with errApplyAt when apply.At is zero; errNoApplyReport when the
+// row holds no apply report live as of apply.At (fails closed);
+// errApplyReportChanged when the live one is not the one apply names;
+// errApplyRecorded when one is already recorded against it. The row's
+// report and its posting time stay as they were, and the record lives
+// exactly as long as its apply report (lib.ReportRecord.LiveApply).
+func (r *Registry) PutApplyRecord(ctx context.Context, addr lib.ReportAddress, apply lib.ApplyRecord) error {
+	key := addr.Key()
+	if !addr.Valid() {
+		return fmt.Errorf("%s: %w", reportLabel(key), errReportAddress)
+	}
+	if apply.At.IsZero() {
+		return fmt.Errorf("%s: %w", reportLabel(key), errApplyAt)
+	}
+	horizon := apply.At.Add(-reportRetention)
+	return r.updateReportRow(ctx, key, func(stored *lib.ReportRecord, _ bool) (*lib.ReportRecord, error) {
+		if stored == nil || stored.ChatID != addr.ChatID || stored.ThreadID != addr.ThreadID {
+			return nil, fmt.Errorf("%s: %w", reportLabel(key), errNoApplyReport)
+		}
+		report, recorded := stored.LiveApply(horizon)
+		if report == nil {
+			return nil, fmt.Errorf("%s: %w", reportLabel(key), errNoApplyReport)
+		}
+		if !report.Names(&apply) {
+			return nil, fmt.Errorf("%s: %w", reportLabel(key), errApplyReportChanged)
+		}
+		if recorded != nil {
+			return nil, fmt.Errorf("%s: %w", reportLabel(key), errApplyRecorded)
+		}
+		next := *stored
+		applied := apply
+		next.ApplyRecord = &applied
+		return &next, nil
+	})
 }
 
 // deleteReport deletes the row at key if it is still at revision rev, and
