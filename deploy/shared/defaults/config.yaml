@@ -50,8 +50,8 @@ providers:
 # (agents/chat/config.yaml, and renderConfigYAML in the operator): a
 # synchronous cross-agent call blocks up to 300s with no visible progress.
 # Delegation here is kanban-only. agent_common_server.py stays on disk —
-# platform_mcp_server.py and session_kv_server.py import helpers from it — so
-# only the tool surface is gone.
+# platform_mcp_server.py imports a helper from it — so only the tool surface
+# is gone.
 #
 # `lazy: true` on every server, because this file is merged into the PLATFORM
 # profile and most of that profile's turns run in a throwaway kanban worker

@@ -8,7 +8,7 @@ send it at all is the ``features`` list on the event path's ``injected``
 answer. The watchdog is the same thread's line for an alert whose card never
 came.
 
-Imports the sibling module's harness (temp database, API key, the mcp stub) so
+Imports the sibling module's harness (temp database, API key) so
 this file needs none of its own.
 """
 
@@ -22,7 +22,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-import test_session_kv_server as harness  # noqa: F401  (database path, mcp stub)
+import test_session_kv_server as harness  # noqa: F401  (database path)
 
 import session_kv_server
 from test_session_kv_server import API_KEY, AUTH_HEADERS
@@ -292,17 +292,13 @@ class TriageWatchdogTest(unittest.TestCase):
     def test_a_non_integer_watchdog_knob_falls_back_instead_of_failing_the_import(self):
         # The module is imported afresh in a child with the bad value set: the
         # constant is read at import, so only an import shows whether a bad
-        # value fails it. A child that cannot import the module for another
-        # reason (no mcp distribution) is this environment's limit, not a
-        # verdict.
+        # value fails it.
         env = dict(os.environ, TRIAGE_WATCHDOG_SECONDS="1h", SESSION_KV_DB_PATH=session_kv_server.SESSION_KV_DB_PATH,
                    PYTHONPATH=os.path.dirname(session_kv_server.__file__))
         probe = subprocess.run(
             [sys.executable, "-c", "import session_kv_server as s; print(s.TRIAGE_WATCHDOG_SECONDS)"],
             env=env, capture_output=True, text=True, timeout=120,
         )
-        if probe.returncode != 0 and "mcp" in probe.stderr:
-            self.skipTest("the child could not import the mcp distribution")
         self.assertEqual(probe.returncode, 0, probe.stderr[-800:])
         self.assertEqual(probe.stdout.strip(), str(session_kv_server.DEFAULT_TRIAGE_WATCHDOG_SECONDS))
         self.assertIn("is not an integer; falling back to", probe.stderr)

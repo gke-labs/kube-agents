@@ -193,9 +193,9 @@ class AgentCommonIsNotMountedTest(unittest.TestCase):
         )
 
     def test_the_module_itself_is_still_importable(self):
-        # Only the tool surface was withdrawn. platform_mcp_server and
-        # session_kv_server both import helpers from this module, so deleting
-        # the file would break two live servers.
+        # Only the tool surface was withdrawn. platform_mcp_server imports a
+        # helper from this module, so deleting the file would break a live
+        # server.
         self.assertTrue((SCRIPTS_DIR / "agent_common_server.py").is_file())
 
 

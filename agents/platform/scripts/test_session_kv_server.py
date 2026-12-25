@@ -28,46 +28,6 @@ os.environ["SESSION_KV_DB_PATH"] = temp_db_path
 # Add the directory containing session_kv_server.py to sys.path so it can be imported
 sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
-# session_kv_server imports agent_common_server, which imports mcp.server.
-# When that import fails this whole module fails to import -- so every test in it
-# silently does not run. That is how three denial tests for the /inject
-# authentication came to be passing-by-not-existing.
-#
-# ABSENT is not BROKEN: stub only when no mcp distribution is installed -- see
-# test_mcp_package_contract.py.
-try:  # pragma: no cover - depends on the installed mcp version
-    from mcp.server import MCPServer  # noqa: F401
-except Exception:  # pragma: no cover
-    import importlib.metadata
-    import types
-
-    # importlib.metadata, not find_spec -- see test_mcp_package_contract.py.
-    try:
-        importlib.metadata.distribution("mcp")
-    except importlib.metadata.PackageNotFoundError:
-        pass  # absent: a bare checkout, which is what the stub is for
-    else:
-        raise  # installed and incompatible: the ImportError is the finding
-
-    _stub = types.ModuleType("mcp.server")
-    _stub.__path__ = []
-
-    class _MCPServer:  # minimal stand-in; nothing under test touches it
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def tool(self, *args, **kwargs):
-            def decorate(fn):
-                return fn
-
-            return decorate
-
-        def run(self, *args, **kwargs):
-            pass
-
-    _stub.MCPServer = _MCPServer
-    sys.modules["mcp.server"] = _stub
-
 import chat_notify
 import no_live_kubectl
 import session_kv_server
