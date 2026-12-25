@@ -227,7 +227,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 policy = named(docs, "ValidatingAdmissionPolicy", POLICY)[0]
                 found = variables(policy)
                 pins = self.operator_pins(docs)
-                self.assertEqual(["helpers"], list(pins))
+                self.assertEqual(["fleet-audit", "helpers"], sorted(pins))
                 helpers = pins["helpers"]
                 self.assertEqual({"admissionPolicy", "profileShips", "images", "scriptsOnly", "tools", "scriptPaths"}, set(helpers))
                 self.assertIs(True, helpers["profileShips"])
@@ -270,7 +270,7 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                 pins = self.operator_pins(docs)
                 self.assertEqual(1 if ships else 0, len(named(docs, "ValidatingAdmissionPolicy", POLICY)))
                 self.assertEqual(1 if entry else 0, len(named(docs, "AgentProfile", "helpers")))
-                self.assertEqual(["helpers"], list(pins))
+                self.assertEqual(["fleet-audit", "helpers"], sorted(pins))
                 self.assertIs(ships, pins["helpers"]["admissionPolicy"])
                 self.assertIs(entry, pins["helpers"]["profileShips"])
 

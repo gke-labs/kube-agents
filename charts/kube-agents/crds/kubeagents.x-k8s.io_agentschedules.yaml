@@ -405,6 +405,12 @@ spec:
                       description: SlotTime is the slot being run (now, for a run-now).
                       format: date-time
                       type: string
+                    submitOutcomeUnknown:
+                      description:
+                        "SubmitOutcomeUnknown is set once a submission of
+                        this slot reached the bus and its answer did not arrive: the
+                        gateway may have started the run."
+                      type: boolean
                   required:
                     - claimedAt
                     - idempotencyKey

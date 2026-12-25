@@ -272,10 +272,34 @@ func TestAScheduleRunsSubmissionCarriesItsTriggerAndDefaults(t *testing.T) {
 	}
 }
 
+// submitterNoAnswer, returned by a submitterRig's answer, has the stub
+// gateway take the request and send nothing back.
+type submitterNoAnswer struct{}
+
 // submitterRig is the operator's submitter on an embedded server, its
 // connection seeded so no bus TLS is needed, and a stub gateway answering
 // on the trigger subjects with answer.
-func submitterRig(t *testing.T, answer func(subject string, data []byte) any) (*natsScheduleSubmitter, *[]string) {
+// submitterReplies is the reply subjects the rig's gateway saw. The gateway's
+// handler appends on its connection's goroutine and the test reads on its own,
+// so both hold the lock.
+type submitterReplies struct {
+	mu       sync.Mutex
+	subjects []string
+}
+
+func (r *submitterReplies) add(subject string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.subjects = append(r.subjects, subject)
+}
+
+func (r *submitterReplies) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.subjects)
+}
+
+func submitterRig(t *testing.T, answer func(subject string, data []byte) any) (*natsScheduleSubmitter, *submitterReplies) {
 	t.Helper()
 	s, err := natsserver.NewServer(&natsserver.Options{Port: -1})
 	if err != nil {
@@ -296,11 +320,15 @@ func submitterRig(t *testing.T, answer func(subject string, data []byte) any) (*
 		t.Fatal(err)
 	}
 	t.Cleanup(gateway.Close)
-	var replies []string
+	replies := &submitterReplies{}
 	for _, subject := range []string{triggerSubmitSubject, triggerStatusSubject} {
 		if _, err := gateway.Subscribe(subject, func(m *nats.Msg) {
-			replies = append(replies, m.Reply)
-			data, _ := json.Marshal(answer(m.Subject, m.Data))
+			replies.add(m.Reply)
+			a := answer(m.Subject, m.Data)
+			if _, ok := a.(submitterNoAnswer); ok {
+				return
+			}
+			data, _ := json.Marshal(a)
 			_ = m.Respond(data)
 		}); err != nil {
 			t.Fatal(err)
@@ -315,7 +343,7 @@ func submitterRig(t *testing.T, answer func(subject string, data []byte) any) (*
 	bus.conns["kubeagents-system/platform-agent"] = operator
 	sub := newNATSScheduleSubmitter(bus, reader)
 	sub.now = func() time.Time { return time.Unix(1763100500, 0) }
-	return sub, &replies
+	return sub, replies
 }
 
 func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
@@ -342,10 +370,49 @@ func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
 			if task != tc.task {
 				t.Errorf("task = %q, want %q", task, tc.task)
 			}
-			if len(*replies) != 1 || !strings.HasPrefix((*replies)[0], "a2a.trigger.reply.schedule.") {
-				t.Errorf("reply subjects = %v, want one in the source's reply namespace", *replies)
+			if got := replies.list(); len(got) != 1 || !strings.HasPrefix(got[0], "a2a.trigger.reply.schedule.") {
+				t.Errorf("reply subjects = %v, want one in the source's reply namespace", got)
 			}
 		})
+	}
+}
+
+// A submission the gateway takes and doesn't answer, or answers with what
+// doesn't decode, is one whose outcome is unknown, retried as unavailable;
+// one that never reached the bus is unavailable alone.
+//
+// The deadline only ends a hang. "no answer" ends the wait once the gateway has
+// the submission, so the result never depends on how fast the bus delivers.
+func TestTheSubmitterSaysWhenASubmissionsOutcomeIsUnknown(t *testing.T) {
+	for name, silent := range map[string]bool{"no answer": true, "an undecodable one": false} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			sub, replies := submitterRig(t, func(string, []byte) any {
+				if silent {
+					cancel()
+					return submitterNoAnswer{}
+				}
+				return "not an object"
+			})
+			_, err := sub.Submit(ctx, submitterSubmission())
+			if !errors.Is(err, ErrScheduleSubmitOutcomeUnknown) || !errors.Is(err, ErrScheduleGatewayUnavailable) {
+				t.Fatalf("err = %v, want both %v and %v", err, ErrScheduleSubmitOutcomeUnknown, ErrScheduleGatewayUnavailable)
+			}
+			// The branch that answered: a silent gateway's wait ends with no
+			// answer, an undecodable answer fails to decode.
+			if want := map[bool]string{true: "no answer on", false: "doesn't decode"}[silent]; !strings.Contains(err.Error(), want) {
+				t.Errorf("err = %v, want it to say %q", err, want)
+			}
+			if got := replies.list(); len(got) != 1 {
+				t.Errorf("the gateway took %d submissions, want 1", len(got))
+			}
+		})
+	}
+	reader := fake.NewClientBuilder().WithScheme(setupScheme()).Build()
+	_, err := newNATSScheduleSubmitter(newNATSCardPublisher(reader), reader).Submit(context.Background(), submitterSubmission())
+	if !errors.Is(err, ErrScheduleGatewayUnavailable) || errors.Is(err, ErrScheduleSubmitOutcomeUnknown) {
+		t.Fatalf("never sent: err = %v, want %v alone", err, ErrScheduleGatewayUnavailable)
 	}
 }
 

@@ -95,6 +95,13 @@ type builtinSchedule struct {
 	// entry to it (platformagent_unattended_writes.go). Empty, as on every row
 	// shipped so far, gives none.
 	WriteCeiling []agentv1alpha1.AgentScheduleWriteFamily
+	// PinNotInForce marks a row whose profile's admission policy is expected
+	// and not in force at this pass (rowsWithProfilePins): it renders
+	// suspended, whatever an override, spec.schedules.suspendAll or the row's
+	// default says; the AgentSchedule reconciler refuses its runs, run-now
+	// included, at fire time (scheduleProfilePinRefusal). Set by the pass,
+	// never in the table.
+	PinNotInForce bool
 	// PinGate marks a row that renders only while the live AgentProfile it names passes that
 	// profile's pins, from the chart's pin document, checked on every pass (pinGateVerdict:
 	// the release namespace, an installed profile, every pin, and the row's own
@@ -547,6 +554,7 @@ var builtinSchedulesConditionReasons = []string{
 	builtinSchedulesReasonOverrideRefused,
 	builtinSchedulesReasonOverrideUnknown,
 	builtinSchedulesReasonDestinationNotHonoured,
+	builtinSchedulesReasonProfilePinNotInForce,
 	builtinSchedulesReasonUnattendedWriteNotHonoured,
 }
 
@@ -690,6 +698,15 @@ func desiredBuiltinSpec(agent *agentv1alpha1.PlatformAgent, row builtinSchedule,
 	}
 	o, overridden := overrideFor(agent, row.Name)
 	switch {
+	case row.PinNotInForce:
+		// Ahead of an override: only a suspend is taken while the pin is not
+		// in force.
+		spec.Suspend = true
+		if existing != nil && existing.Spec.Suspend && directlySetSuspend(existing) {
+			// A suspend someone set directly stands, and still stands once
+			// the pin is in force again.
+			return spec, nil
+		}
 	case row.RunNowOnly:
 		spec.Suspend = true
 	case overridden:
@@ -775,7 +792,9 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
 // spec shows, an override naming nothing, a destination not honoured, an unattended write
 // entry not honoured and a repository of one that does not resolve. Each row's spec.writes is what spec.schedules.unattendedWrites gives it at
-// this pass (unattendedWritesOfThisPass). It returns the BuiltinSchedules condition to write (nil: none),
+// this pass (unattendedWritesOfThisPass). Each row on a profile whose admission policy is
+// expected and not in force renders suspended (rowsWithProfilePins), and the condition says so,
+// as it does when the broker step read the helpers profile's policy not in force. It returns the BuiltinSchedules condition to write (nil: none),
 // and how soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
 	shippedRows := r.shippedBuiltinRows(agent)
@@ -789,8 +808,11 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
+	// The broker step's reading of the helpers pin, while spec.deployment.env
+	// names a helper route switch.
+	pins := profilePinProblems{}.helpersRoutes(agent, helpersPinReadFrom(ctx))
 	if r.schedulesUnreadable {
-		return unattended.onto(agent, builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations)), requeue, nil
+		return unattended.onto(agent, pins.onto(agent, builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations))), minPositive(requeue, pins.requeue()), nil
 	}
 	log := logf.FromContext(ctx)
 	var replaced, forbidden []string
@@ -827,6 +849,12 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		return nil, 0, err
 	}
 	rows = rowsWithUnattendedWrites(rows, writes)
+	// Each row on a profile whose pin is expected and not in force renders
+	// suspended.
+	rows, schedulePins := r.rowsWithProfilePins(ctx, agent, rows)
+	pins.recheck = schedulePins.recheck
+	pins.parts = append(pins.parts, schedulePins.parts...)
+	requeue = minPositive(requeue, pins.requeue())
 	want := map[string]builtinSchedule{}
 	for _, row := range rows {
 		want[row.Name] = row
@@ -901,7 +929,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return unattended.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld)), requeue, nil
+	return unattended.onto(agent, pins.onto(agent, builtinSchedulesConditionWithheld(agent, rows, replaced, forbidden, shipped, destinations, withheld))), requeue, nil
 }
 
 // deleteWithheldPinGateRows deletes the operator's own schedule for each PinGate

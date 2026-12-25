@@ -5109,7 +5109,9 @@ func buildAgentAPIAuthEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	// API-audience token, which the listener reads the JWKS with, are here.
 	envVars = append(envVars, auditReportStoreSidecarEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		// The helper route switches are the broker's alone: this container
+		// serves no helper route, so it never gets them.
+		envVars = mergeCredentialProxyEnv(envVars, withoutHelperRoutes(agent.Spec.Deployment.Env))
 	}
 	return envVars
 }
@@ -5548,6 +5550,13 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		custom := agent.Spec.Deployment.Env
 		if proxyConfigured(agent) {
 			custom = withoutProxyEnv(custom)
+		}
+		// The helper route switches, only while the admission policy that
+		// pins the helpers profile is in force (platformagent_profile_pins.go):
+		// never where the chart's pin document says that policy doesn't
+		// ship, since the chart sets the switches only where it does.
+		if !profiles.HelpersPin.inForce() {
+			custom = withoutHelperRoutes(custom)
 		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}

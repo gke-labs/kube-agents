@@ -339,6 +339,11 @@ type AgentSchedulePendingSlot struct {
 	// ClaimedAt is when the slot was claimed; the starting deadline is
 	// counted from it for a run-now.
 	ClaimedAt metav1.Time `json:"claimedAt"`
+	// SubmitOutcomeUnknown is set once a submission of this slot reached
+	// the bus and its answer did not arrive: the gateway may have started
+	// the run. It stays set until the slot is taken or dropped.
+	// +optional
+	SubmitOutcomeUnknown bool `json:"submitOutcomeUnknown,omitempty"`
 }
 
 // AgentScheduleSkipCounts counts slots that did not run, by reason.

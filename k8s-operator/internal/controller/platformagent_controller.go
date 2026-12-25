@@ -1841,6 +1841,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			brokerProfiles.config.SessionSigningPublic = key.Public
 		}
 	}
+	// The admission policy that pins the helpers profile, for the broker's
+	// helper route switches, read after kube-proxy for the same reason; carried
+	// on the context to the BuiltinSchedules condition. A read that fails is
+	// not in force: the routes stay off and the pass looks again
+	// (helpersPinRecheck).
+	brokerProfiles.config.HelpersPin = r.helpersPinForBroker(ctx, renderAgent)
+	ctx = withHelpersPinRead(ctx, brokerProfiles.config.HelpersPin)
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
 	// the workload that connects to them. Neither client blocks on the proxy — the
@@ -1887,6 +1894,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
 		d = minPositive(d, proxyProfileMap.requeue)
+		// The helpers pin, while the helper routes are requested: nothing
+		// watches its policy or binding.
+		d = minPositive(d, helpersPinRecheck(renderAgent))
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2325,6 +2335,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A proxy replica not yet on the map: its reload moves nothing watched.
 	if proxyProfileMap.requeue > 0 {
 		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
+	}
+	// The helpers pin, while the helper routes are requested: nothing
+	// watches its policy or binding, so the pass looks again in
+	// profilePinRetry, in force or not.
+	if d := helpersPinRecheck(renderAgent); d > 0 {
+		requeueAfter = min(requeueAfter, d)
 	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
@@ -6137,6 +6153,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
 			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			fleetAuditNotGatedConditionCurrent(a, a2a.fleetAuditNotGatedCondition) &&
 			r.onboardingStatusCurrent(a, a2a.onboarding) &&
 			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
 	}
@@ -6177,6 +6194,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6750,6 +6768,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		fleetAuditNotGatedConditionCurrent(agent, a2a.fleetAuditNotGatedCondition) &&
 		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6955,6 +6974,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)

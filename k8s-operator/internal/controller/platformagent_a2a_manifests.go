@@ -8840,6 +8840,9 @@ type a2aProvisionState struct {
 	// for no need.
 	builtinSchedulesCondition *metav1.Condition
 	builtinSchedulesRequeue   time.Duration
+	// fleetAuditNotGatedCondition is the FleetAuditNotGated condition
+	// (fleetAuditNotGatedCondition), nil for none.
+	fleetAuditNotGatedCondition *metav1.Condition
 	// onboarding is the status.onboarding the pass writes
 	// (onboardingStatusFor), nil to leave it as it is.
 	onboarding *agentv1alpha1.PlatformAgentOnboardingStatus
@@ -9462,6 +9465,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.builtinSchedulesCondition = builtinCondition
 	state.builtinSchedulesRequeue = builtinRequeue
+	state.fleetAuditNotGatedCondition = r.fleetAuditNotGatedCondition(ctx, agent)
 	onboarding, err := r.onboardingStatus(ctx, agent)
 	if err != nil {
 		return state, err

@@ -28,7 +28,9 @@ import (
 // variable in the PlatformAgent's spec.deployment.env, beside the sa-role-watch
 // switch and under the same guard (charts/kube-agents/templates/
 // platform-agent-cr.yaml, kube-agents.helpersScriptPinShips). The operator
-// passes each to the broker container once, with an outbound proxy set or not.
+// passes each to the broker container once, with an outbound proxy set or not,
+// while the admission policy that pins the helpers profile is in force
+// (platformagent_profile_pins.go).
 const eodReportRoutesEnv = "CREDENTIAL_PROXY_EOD_REPORT_ROUTES"
 
 func TestTheEodReportSwitchReachesTheBrokerFromDeploymentEnv(t *testing.T) {
@@ -37,15 +39,16 @@ func TestTheEodReportSwitchReachesTheBrokerFromDeploymentEnv(t *testing.T) {
 		{Name: saRoleWatchRoutesEnv, Value: "1"},
 		{Name: eodReportRoutesEnv, Value: "1"},
 	}}
+	pinned := credentialProxyProfileConfig{HelpersPin: profilePinRead{checked: true}}
 	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{"no proxy": plain, "a proxy": withProxy(plain)} {
 		for _, env := range []string{saRoleWatchRoutesEnv, eodReportRoutesEnv} {
-			if value, count := envValueCount(buildCredentialProxyContainer(agent).Env, env); count != 1 || value != "1" {
+			if value, count := envValueCount(buildCredentialProxyContainerForPlugins(agent, nil, allBrokerCallersOwned, pinned, false).Env, env); count != 1 || value != "1" {
 				t.Errorf("%s: the broker container has %s %d times (value %q), want once with 1", name, env, count, value)
 			}
 		}
 	}
 	off := reportStoreAgent("")
-	if _, count := envValueCount(buildCredentialProxyContainer(off).Env, eodReportRoutesEnv); count != 0 {
+	if _, count := envValueCount(buildCredentialProxyContainerForPlugins(off, nil, allBrokerCallersOwned, pinned, false).Env, eodReportRoutesEnv); count != 0 {
 		t.Errorf("the broker container has %s with no spec.deployment.env entry", eodReportRoutesEnv)
 	}
 }
