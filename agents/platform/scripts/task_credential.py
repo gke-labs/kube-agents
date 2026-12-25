@@ -200,8 +200,9 @@ PERMIT_VCS_PROPOSAL_CREATE = "vcs:proposal-create"
 # taskcred.PermitVCSUnattendedWrite: the write permit of a run that a built-in
 # schedule started (docs/designs/unattended-write-permit.md, rows 1 and 2).
 # Accepted only beside a trigger _unattended_write_trigger accepts, and never
-# beside PERMIT_VCS_PROPOSAL_CREATE. Nothing mints it yet, and the broker's
-# gate does not read it.
+# beside PERMIT_VCS_PROPOSAL_CREATE. Nothing mints it yet. The broker admits
+# no write with it, and only holds a credential carrying it to a live pod
+# (credential_proxy's PodAddressBinding.check_live).
 PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"
 
 # Every permit taskcred mints and verifies. Closed: a credential naming any
