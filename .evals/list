@@ -77,6 +77,7 @@ def is_kind_task(path):
         or task.get("expected_fail")
         or task.get("scope_exclude")
         or task.get("scope_hold")
+        or task.get("watcher_submit")
         or task.get("audit_streams")
         or task.get("requires_route")
     ):

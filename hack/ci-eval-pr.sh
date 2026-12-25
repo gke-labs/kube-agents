@@ -543,6 +543,13 @@ readonly EVAL_SCOPE_READ_ATTEMPTS=3
 # kube_agents_bench.scope_hold apply (EXIT_UNSUPPORTED there) for an install
 # whose PlatformAgent API has no spec.hold, which patched nothing.
 readonly EVAL_SCOPE_HOLD_EXIT_UNSUPPORTED=3
+# watcher_submit_apply (the per-case triage watchers' submit switch): the exit of
+# kube_agents_bench.watcher_submit apply (EXIT_UNSUPPORTED there) for an install
+# whose CRD or chart cannot express the switch, which upgraded nothing.
+readonly EVAL_WATCHER_SUBMIT_EXIT_UNSUPPORTED=3
+# The release hack/ci-deploy.sh installs (its HELM_RELEASE_NAME), which the
+# switch upgrades.
+readonly EVAL_HELM_RELEASE_NAME="kube-agents"
 # What a unit's lock deadline allows past its delegation timeout, for the
 # stack, the verifier and the state writes around the run: 600 s, plus the
 # GitHub rate-limit waits the unit may spend while it holds the lock (#6105),
@@ -1144,6 +1151,8 @@ profile_and_dump_on_exit() {
   # Without the wait: the next lease's preflight waits for it instead.
   declare -F scope_exclude_restore >/dev/null && scope_exclude_restore "exit"
   declare -F scope_hold_restore >/dev/null && scope_hold_restore "exit"
+  # One that fails here is the next lease's to repeat (watcher_submit_restore).
+  declare -F watcher_submit_restore >/dev/null && watcher_submit_restore "exit"
   profile_report "${exit_code}"
   (exit "${exit_code}")
   dump_prow_artifacts_on_failure
@@ -2010,7 +2019,8 @@ stack_writes_gitops() { # <task.yaml, relative to BENCH_DIR>
 # reconcile until the one after the stack's destroy that cluster is on the
 # front door's roster, and a case recorded meanwhile records a different
 # first message from the one the replay lane sends (#8448). unit_phase runs
-# such a case last, after every other phase. Read from the stack's own files, as
+# such a case after the scope phases; only a watcher_submit case (phase 4)
+# runs after it. Read from the stack's own files, as
 # stack_writes_gitops is.
 stack_creates_cluster() { # <stack, relative to bench/tf; empty for none> <"true" when the run reuses a seeded cluster>
   [ -n "$1" ] || return 1
@@ -3579,6 +3589,68 @@ scope_hold_restore() { # <label> [wait]
   fi
 }
 
+# The triage watchers' submit switch (#10594). A case that declares
+# `watcher_submit: true` grades an install with
+# spec.harness.tuning.triage.watcherSubmit on. The switch is install-wide, so the
+# fan-out runs such a case's repetitions alone, after every other unit
+# (unit_phase 4). bench/kube_agents_bench/watcher_submit.py does the work: one
+# `helm upgrade --reuse-values --set <value>=true` on the release ci-deploy.sh
+# installed, its output discarded, then every rolling workload's new template and
+# rollout (the gateway, the A2A gateway, the auth callout, the bus); the
+# restore is the same with false, run only when the install shows the switch on,
+# then every read-back (the CR field, the chart's triage AgentProfile, the
+# watchers' bus identity, the gateway container) must come back clear. Both refuse
+# a release mid-upgrade or made from another chart (the digest ci-deploy.sh
+# stamps, chart_digest in ci-env.sh) or unstamped, and both fail when a workload
+# changed beyond what the switch is documented to roll (the helper's
+# ROLLING_WORKLOADS) and the triage profile's own pools. The helper exits EVAL_WATCHER_SUBMIT_EXIT_UNSUPPORTED,
+# having upgraded nothing, on an install whose CRD has no such field or whose
+# chart reads no such value; the case then runs on the install as it is and is
+# graded, as a hold's case is. Pinned to AGENT_CLUSTER_CONTEXT as the scope
+# exclusion is.
+
+# A bare python3, as scope_hold_helper. ensure_helm puts the job's helm on PATH
+# (ci-deploy.sh's cached download); a failure is left to the helper, which needs
+# helm only once the install shows the switch on.
+watcher_submit_helper() { # <apply|restore>
+  local chart="${SCRIPT_DIR}/../charts/kube-agents" digest
+  ensure_helm >&2 || true
+  # Empty when the checkout cannot give one: the helper then refuses any
+  # upgrade, and a restore that finds the switch off needs none.
+  digest="$(chart_digest "${chart}")" || digest=""
+  PYTHONPATH="${SCRIPT_DIR}/../bench" python3 -m kube_agents_bench.watcher_submit "$1" \
+    --context "${AGENT_CLUSTER_CONTEXT}" --namespace "${TARGET_NAMESPACE}" --name "${AGENT_SERVICE_NAME}" \
+    --release "${EVAL_HELM_RELEASE_NAME}" --chart "${chart}" --chart-digest "${digest}"
+}
+
+# Turn the switch on and wait until it is in effect. Non-zero means the case
+# must not run.
+watcher_submit_apply() { # <case>
+  local name="$1" rc=0
+  scope_exclude_target "${name}" || return 1
+  watcher_submit_helper apply || rc=$?
+  case "${rc}" in
+    0) return 0 ;;
+    "${EVAL_WATCHER_SUBMIT_EXIT_UNSUPPORTED}")
+      echo "Watcher submit (${name}): the install cannot express spec.harness.tuning.triage.watcherSubmit; the case runs on the install as it is and is graded"
+      return 0 ;;
+  esac
+  echo "WARNING: Watcher submit (${name}): the switch did not take effect on platformagent/${AGENT_SERVICE_NAME}" >&2
+  return 1
+}
+
+# Turn the switch off when the install shows it on, and read it back clear.
+# Non-zero means it may still be on: every caller but the EXIT trap stops the
+# run, since every case after it would grade an install with the switch on.
+watcher_submit_restore() { # <label>
+  local label="$1"
+  scope_exclude_target "${label}" 2>/dev/null || return 0
+  if ! watcher_submit_helper restore; then
+    echo "ERROR: Watcher submit (${label}): the switch could not be turned off and read back clear on platformagent/${AGENT_SERVICE_NAME}" >&2
+    return 1
+  fi
+}
+
 if [ "${EVAL_FORGE_KIND}" = "gitlab" ]; then
   EVAL_LEDGER_REPO="$(eval_gitlab_project "${PROJECT_ID:-}" 2>/dev/null)" || EVAL_LEDGER_REPO=""
 else
@@ -3611,6 +3683,12 @@ scope_exclude_restore "lease" repair || {
 # out first: under it every case that reads the held cluster would be refused.
 scope_hold_restore "lease" wait || {
   echo "ERROR: Scope hold (lease): an earlier run's hold could not be lifted; stopping the run (infrastructure, not a case result)" >&2
+  exit 1
+}
+# A submit switch a killed run left on (watcher_submit_restore, above), turned
+# off and read back before anything is graded: it is install-wide.
+watcher_submit_restore "lease" || {
+  echo "ERROR: Watcher submit (lease): an earlier run's submit switch could not be turned off; stopping the run (infrastructure, not a case result)" >&2
   exit 1
 }
 scheduled_audits pause "lease"
@@ -6311,6 +6389,14 @@ if ! SCOPE_HOLD_CASES="$(cd "${BENCH_DIR}" && uv run python -I "${SCRIPT_DIR}/..
 fi
 SCOPE_HOLD_NAMES="$(printf '%s\n' "${SCOPE_HOLD_CASES}" | awk 'NF { printf "%s%s", sep, $1; sep = "," }')"
 [ -z "${SCOPE_HOLD_NAMES}" ] || echo "cases that hold a cluster, run alone after the first two phases: ${SCOPE_HOLD_NAMES}"
+# The cases that turn the triage watchers' submit switch on (watcher_submit_apply),
+# one name a line, run alone after every other phase. Read as the holds are.
+if ! WATCHER_SUBMIT_CASES="$(cd "${BENCH_DIR}" && uv run python -I "${SCRIPT_DIR}/../bench/kube_agents_bench/watcher_submit.py" cases "${TASKS[@]}")"; then
+  echo "ERROR: could not read the matrix's watcher_submit (kube_agents_bench.watcher_submit, above); the fan-out cannot tell which cases turn the submit switch on, so the run does not start." >&2
+  exit 1
+fi
+WATCHER_SUBMIT_NAMES="$(printf '%s\n' "${WATCHER_SUBMIT_CASES}" | awk 'NF { printf "%s%s", sep, $1; sep = "," }')"
+[ -z "${WATCHER_SUBMIT_NAMES}" ] || echo "cases that turn the triage watchers' submit switch on, run alone after every other phase: ${WATCHER_SUBMIT_NAMES}"
 for TASK in "${TASKS[@]}"; do
   TASK_NAME="$(basename "$(dirname "${TASK}")")"
   TASK_NAMES+=("${TASK_NAME}")
@@ -6339,7 +6425,7 @@ for i in "${!TASK_NAMES[@]}"; do
     CLUSTER_STACK_NAMES="${CLUSTER_STACK_NAMES:+${CLUSTER_STACK_NAMES},}${TASK_NAMES[i]}"
   fi
 done
-[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run last, after every other phase: ${CLUSTER_STACK_NAMES}"
+[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run after the scope phases and before any watcher_submit case: ${CLUSTER_STACK_NAMES}"
 
 # How long a stack-bearing unit waits for lock-infra before giving up, in
 # holds. The lock is held for a unit's whole invocation, and launch_units
@@ -7386,14 +7472,22 @@ start_chain_audits_watch
 # that holds a cluster (SCOPE_HOLD_NAMES) is phase 2 the same way, between its
 # hold and the restore (scope_hold_apply), after the scope-excluding cases.
 #
+# A case that turns the triage watchers' submit switch on (WATCHER_SUBMIT_NAMES)
+# is phase 4, after every other phase, alone between the switch and its restore
+# (watcher_submit_apply): the switch is install-wide. It takes 4 whatever else
+# it declares.
+#
 # A case whose stack creates a GKE cluster (CLUSTER_STACK_NAMES) is phase 3, run
-# last, after the cluster-holding cases (#8448): its cluster's Cluster Agent is
+# after the cluster-holding cases (#8448): its cluster's Cluster Agent is
 # on the front door's roster from the reconcile after the apply until the one
 # after the destroy, and every first-phase case recorded in that window
 # records a roster the replay lane never sends. Its units keep the first
 # phase's parallelism and order; they serialize on lock-infra as before. A
 # case that is also phase 1 or 2 keeps that phase.
-unit_phase() { # <task-name> -> 2 for a scope-excluding or cluster-holding case, 1 for a case that requests a pull request, a stopped ask or a writes_alone case, 3 for a case whose stack creates a cluster, 0 otherwise
+unit_phase() { # <task-name> -> 4 for a case that turns the submit switch on, 2 for a scope-excluding or cluster-holding case, 1 for a case that requests a pull request, a stopped ask or a writes_alone case, 3 for a case whose stack creates a cluster, 0 otherwise
+  case ",${WATCHER_SUBMIT_NAMES:-}," in
+    *",$1,"*) echo 4; return ;;
+  esac
   case ",${SCOPE_EXCLUDE_NAMES:-},${SCOPE_HOLD_NAMES:-}," in
     *",$1,"*) echo 2; return ;;
   esac
@@ -7409,7 +7503,7 @@ unit_phase() { # <task-name> -> 2 for a scope-excluding or cluster-holding case,
 # before the cache is seeded, so it must be a first-phase case.
 for i in "${!TASK_NAMES[@]}"; do
   if [ "$(first_queued_rep "${TASK_NAMES[i]}")" != "1" ] && [ "$(unit_phase "${TASK_NAMES[i]}")" != "0" ]; then
-    echo "ERROR: ${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}: ${TASK_NAMES[i]} runs after the first phase (it writes, stops, excludes scope or creates a cluster), so its live arm cannot run before the cache is seeded; take it off the list." >&2
+    echo "ERROR: ${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}: ${TASK_NAMES[i]} runs after the first phase (it writes, stops, excludes scope, creates a cluster or turns the submit switch on), so its live arm cannot run before the cache is seeded; take it off the list." >&2
     exit 1
   fi
 done
@@ -7616,6 +7710,16 @@ while IFS= read -r SCOPE_LINE; do
   [ -z "${SCOPE_LINE}" ] || SCOPE_HOLD_LINES+=("${SCOPE_LINE}")
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
+# Phase 4's cases, the same way.
+WATCHER_SUBMIT_LINES=()
+while IFS= read -r WATCHER_LINE; do
+  [ -z "${WATCHER_LINE}" ] || WATCHER_SUBMIT_LINES+=("${WATCHER_LINE}")
+done <<<"${WATCHER_SUBMIT_CASES:-}"
+# Counted per case (case_repetitions), as it launches, not EVAL_REPETITIONS (#9676).
+WATCHER_TOTAL=0
+for WATCHER_LINE in ${WATCHER_SUBMIT_LINES[@]+"${WATCHER_SUBMIT_LINES[@]}"}; do
+  WATCHER_TOTAL=$(( WATCHER_TOTAL + $(case_repetitions "${WATCHER_LINE}") ))
+done
 
 # write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
 # its first unit: the time, the cases in the matrix and the repetitions each. With no
@@ -7636,7 +7740,7 @@ write_grading_started() {
     || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit "${EVAL_GRADING_STARTED_WRITE_FAILED_EXIT}"; }
 }
 
-profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
+profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + WATCHER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
 write_grading_started
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
@@ -7644,7 +7748,7 @@ write_grading_started
 EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"
 run_replay_lane_live_arm
 # The deferred units number themselves past every unit the main shell launches (run_deferred_units).
-DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL))
+DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + WATCHER_TOTAL))
 start_deferred_launcher
 launch_units "${UNIT_QUEUE}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
 wait
@@ -7662,6 +7766,8 @@ join_deferred_launcher
 [ "${#SCOPE_EXCLUDE_LINES[@]}" -eq 0 ] || collect_gateway_log
 for SCOPE_LINE in ${SCOPE_EXCLUDE_LINES[@]+"${SCOPE_EXCLUDE_LINES[@]}"}; do
   read -r SCOPE_CASE SCOPE_SLOTS <<<"${SCOPE_LINE}"
+  # A case that also turns the submit switch on runs in phase 4 alone (the validator refuses both).
+  [[ ",${WATCHER_SUBMIT_NAMES:-}," == *",${SCOPE_CASE},"* ]] && continue
   SCOPE_IDX=""
   for i in "${!TASK_NAMES[@]}"; do
     [ "${TASK_NAMES[i]}" = "${SCOPE_CASE}" ] && SCOPE_IDX="${i}" && break
@@ -7697,6 +7803,7 @@ done
 # trap's as usual.
 for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
   read -r SCOPE_CASE SCOPE_HOLD <<<"${SCOPE_LINE}"
+  [[ ",${WATCHER_SUBMIT_NAMES:-}," == *",${SCOPE_CASE},"* ]] && continue
   SCOPE_IDX=""
   for i in "${!TASK_NAMES[@]}"; do
     [ "${TASK_NAMES[i]}" = "${SCOPE_CASE}" ] && SCOPE_IDX="${i}" && break
@@ -7716,16 +7823,17 @@ for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
         "scope-hold: the hold ${SCOPE_HOLD} could not be put on the install"
     done
   fi
-  # With a cluster phase still to come, the restore waits for the lifted hold
-  # to reach the pods, so no phase-3 unit starts under it. A restore that fails
-  # leaves phase 3 to run on the install as the hold left it: its repetitions
-  # are graded as they ran, and this warning is the record of why.
+  # With a cluster phase or a switch phase (phase 4) still to come, the
+  # restore waits for the lifted hold to reach the pods, so no later unit
+  # starts under it. A restore that fails leaves those phases to run on the
+  # install as the hold left it: their repetitions are graded as they ran, and
+  # this warning is the record of why.
   SCOPE_RESTORE_WAIT=""
-  [ "${CLUSTER_TOTAL}" -eq 0 ] || SCOPE_RESTORE_WAIT="wait"
+  { [ "${CLUSTER_TOTAL}" -eq 0 ] && [ "${#WATCHER_SUBMIT_LINES[@]}" -eq 0 ]; } || SCOPE_RESTORE_WAIT="wait"
   scope_hold_restore "${SCOPE_CASE}" ${SCOPE_RESTORE_WAIT:+"${SCOPE_RESTORE_WAIT}"} \
     || echo "WARNING: Scope hold (${SCOPE_CASE}): the restore failed; the next lease's preflight repeats it" >&2
 done
-# Phase 3, last: the cases whose stack creates a GKE cluster (unit_phase).
+# Phase 3, before phase 4: the cases whose stack creates a GKE cluster (unit_phase).
 if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
   echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${CLUSTER_TOTAL} unit(s) of the cases whose stack creates a GKE cluster (${CLUSTER_STACK_NAMES})"
   # Read by the EXIT trap, so a run killed mid-phase still keeps the log;
@@ -7736,6 +7844,47 @@ if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
   collect_cluster_phase_gateway_log
   CLUSTER_PHASE_STARTED=""
 fi
+# Phase 4, after every other unit: the cases that turn the triage watchers'
+# submit switch on, each alone between the switch and its restore. A switch
+# that does not take effect records the repetitions as infrastructure; one the
+# install cannot express runs them on the install as it is
+# (watcher_submit_apply). The switch rolls the gateway, so the log of the pod
+# that served the earlier phases is taken first, unless an earlier phase took
+# it, and each case's own after its repetitions. A restore that does not read
+# back clear stops the run: the switch is install-wide, and nothing after it
+# may grade an install with it on.
+if [ "${#WATCHER_SUBMIT_LINES[@]}" -gt 0 ] && [ -z "${GATEWAY_LOG_COLLECTED:-}" ]; then
+  collect_gateway_log
+fi
+for WATCHER_CASE in ${WATCHER_SUBMIT_LINES[@]+"${WATCHER_SUBMIT_LINES[@]}"}; do
+  WATCHER_IDX=""
+  for i in "${!TASK_NAMES[@]}"; do
+    [ "${TASK_NAMES[i]}" = "${WATCHER_CASE}" ] && WATCHER_IDX="${i}" && break
+  done
+  [ -n "${WATCHER_IDX}" ] || continue
+  WATCHER_PAUSE="${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
+  case ",${INJECT_LANE_REQUESTING:-},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
+    *",${WATCHER_CASE},"*) WATCHER_PAUSE="${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" ;;
+  esac
+  WATCHER_REPS="$(case_repetitions "${WATCHER_CASE}")"
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${WATCHER_REPS} repetition(s) of ${WATCHER_CASE} alone, with the triage watchers' submit switch on"
+  if watcher_submit_apply "${WATCHER_CASE}"; then
+    launch_units "$(for REP in $(seq 1 "${WATCHER_REPS}"); do printf '%s 0 %s\n' "${REP}" "${WATCHER_IDX}"; done)" 1 "${WATCHER_PAUSE}"
+    wait
+    kubectl --context "${AGENT_CLUSTER_CONTEXT}" -n "${TARGET_NAMESPACE}" logs "deployment/${AGENT_SERVICE_NAME}-gateway" \
+      --tail="${GATEWAY_LOG_TAIL_LINES}" 2>&1 \
+      | last_bytes "${GATEWAY_LOG_MAX_BYTES}" "${ARTIFACT_DIR}/platform-agent-gateway-${WATCHER_CASE}.log" || true
+  else
+    for REP in $(seq 1 "${WATCHER_REPS}"); do
+      skip_unit "${TASKS[WATCHER_IDX]}" "${WATCHER_CASE}" "${REP}" "" "" "not run: the triage watchers' submit switch did not take effect" \
+        "watcher-submit: the switch could not be turned on"
+    done
+  fi
+  watcher_submit_restore "${WATCHER_CASE}" || {
+    echo "ERROR: Watcher submit (${WATCHER_CASE}): the restore did not read back clear; stopping the run (infrastructure, not a case result)" >&2
+    exit 1
+  }
+done
 stop_chain_audits_watch
 
 # ─── What the run left on GitHub (#2079) ─────────────────────────────────────

@@ -276,6 +276,13 @@ PlatformAgent's `spec.hold` for its repetitions alone; for a local run, apply an
 with `python -m kube_agents_bench.scope_hold`; see
 [bench-case-format.md](../docs/designs/bench-case-format.md).
 
+A task whose precondition is an install with the triage watchers' submit switch on declares
+`watcher_submit: true`, and the runner turns
+`platformAgent.harness.tuning.triage.watcherSubmit` on through the chart for its repetitions
+alone, after every other unit, then turns it off and reads the install back; for a local run, use
+`python -m kube_agents_bench.watcher_submit`; see
+[bench-case-format.md](../docs/designs/bench-case-format.md).
+
 A task that grades delegation from a profile task (`spec.delegates`, #6789) declares
 `delegating_profile: true` and opens its prompt with
 `[bench:profile name={{BENCH_DELEGATING_PROFILE}} ...]`. For each run, the harness copies the
@@ -945,8 +952,9 @@ attempts is recorded as infrastructure and not run. The lane marks the windows o
 write in one is charged whether the repetition names it or not, since nothing else was writing;
 each is allowed the pull requests its own reply names. A case that declares `scope_exclude:`
 or `scope_hold:` runs after them, in a phase of its own; running there does not mark it `exclusive_window`. A first-phase case whose
-stack creates a GKE cluster in the leased project runs last of all instead, so the Cluster Agent the install gives that cluster is
-not on the front door's roster while cases outside this phase run. A pull request that was only
+stack creates a GKE cluster in the leased project runs after those instead, so the Cluster Agent the install gives that cluster is
+not on the front door's roster while cases outside this phase run. A case that declares `watcher_submit:` runs last of all, alone,
+since the switch it turns on is install-wide. A pull request that was only
 commented on, labelled or closed in the window is not a write: an `updated_at` moved without a
 push is read against the head commit and noted, not counted. And the branch listing wants
 `contents: read`, which the grading mint carries since #5519; a listing GitHub refuses is a note
