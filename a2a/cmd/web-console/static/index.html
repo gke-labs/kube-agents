@@ -834,6 +834,11 @@
         color: var(--text-primary);
         flex-shrink: 0;
       }
+      .step-row.step-note .step-title {
+        font-weight: 400;
+        font-style: italic;
+        color: var(--text-secondary);
+      }
       .step-detail {
         color: var(--text-secondary);
         font-family: var(--font-mono);
@@ -4860,7 +4865,7 @@
         if (!inflight[id]) return;
         inflight[id].status = text;
         inflight[id].lastEventAt = nowSeconds();
-        // The console door sends no steps: its progress lines are the log.
+        // The console door's progress lines are the log, under its steps.
         if (gatewayDoor())
           (inflight[id].log = inflight[id].log || []).push(text);
         statusChanged(id);
@@ -4886,6 +4891,7 @@
             detail: step.detail || "",
             state: step.state || "running",
             skill: step.skill || "",
+            door: step.door === true,
           });
           if (step.skill) {
             noteSkills(id, [step.skill], `step:${turn.startedAt}:${step.id}`);
@@ -5327,10 +5333,15 @@
         return html;
       }
 
+      // A "note" row is not a step: the console door's count of steps it did
+      // not show. It goes last, without a state mark.
       function renderStepsHtml(steps) {
         if (!Array.isArray(steps) || steps.length === 0) return "";
-        return steps
+        const isNote = (s) => s.kind === "note";
+        return [...steps.filter((s) => !isNote(s)), ...steps.filter(isNote)]
           .map((s) => {
+            if (isNote(s))
+              return `<div class="step-row step-note"><span class="step-title">${escapeHtml(s.title || s.id)}</span></div>`;
             const state = s.state || "running";
             const icon =
               state === "done"
@@ -5350,7 +5361,8 @@
       function renderStepsSummaryHtml(meta) {
         if (!meta || !Array.isArray(meta.steps) || meta.steps.length === 0)
           return "";
-        const n = meta.steps.length;
+        const n = meta.steps.filter((s) => s.kind !== "note").length;
+        if (n === 0) return "";
         const secs = Math.max(1, Math.round(meta.elapsed || 1));
         return `<details class="turn-steps-summary"><summary>Worked for ${secs} s &middot; ${n} ${n === 1 ? "step" : "steps"}</summary>${renderStepsHtml(meta.steps)}</details>`;
       }
@@ -5640,11 +5652,16 @@
             void p.line.offsetWidth;
             p.line.classList.add("status-in");
           }
-          const steps = turn.steps || [];
+          // Under the console door only the door's own rows show: a turn on
+          // an agent session runs on the agent API door, whose steps the
+          // progress log replaces.
+          const steps = (turn.steps || []).filter(
+            (s) => !gatewayDoor() || s.door,
+          );
           const sig = JSON.stringify(steps);
           if (sig !== p.lastStepsSig) {
             p.lastStepsSig = sig;
-            p.stepsEl.hidden = steps.length === 0 || gatewayDoor();
+            p.stepsEl.hidden = steps.length === 0;
             p.stepsEl.innerHTML = renderStepsHtml(steps);
           }
           // The console door's progress lines, as the turn's log.

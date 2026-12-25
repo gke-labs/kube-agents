@@ -62,6 +62,9 @@ const (
 
 	stepKindTool     = "tool"
 	stepKindThinking = "thinking"
+	// stepKindNote is a row that is not a step: the console door's count of
+	// the steps it did not show.
+	stepKindNote     = "note"
 	stepStateRunning = "running"
 	stepStateDone    = "done"
 	stepStateFailed  = "failed"
@@ -142,6 +145,9 @@ type stepEvent struct {
 	State  string `json:"state"`
 	Tool   string `json:"tool,omitempty"`
 	Skill  string `json:"skill,omitempty"`
+	// Door marks a row the console door built from a gateway step frame;
+	// under the door the page shows only these.
+	Door bool `json:"door,omitempty"`
 }
 
 type deltaEvent struct {
