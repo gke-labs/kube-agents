@@ -52,7 +52,11 @@ func TestChangeRequested_OnlyAConfirmIntentSetsIt(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := startProfileRig(t)
-			r.adapter.inbox <- tc.turn
+			turn := tc.turn
+			if turn.Intent == IntentConfirm {
+				turn = armOffer(t, r, turn)
+			}
+			r.adapter.inbox <- turn
 			env := submissionOn(t, r, "prod-east")
 			found, got := submittedChange(t, env)
 			if !found || got != tc.want {
@@ -78,7 +82,7 @@ func TestChangeRequested_ThePartIsAttachedWhenOnlyTheFlagIsSet(t *testing.T) {
 
 	r2 := startProfileRig(t)
 	r2.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
-	r2.adapter.inbox <- confirmTurn("discord:cr/5", "chat", nil)
+	r2.adapter.inbox <- armOffer(t, r2, confirmTurn("discord:cr/5", "chat", nil))
 	params, found, err := lib.TaskParametersOf(messageParts(t, submissionOn(t, r2, "chat")))
 	if err != nil || !found || !params.ChangeRequested || len(params.Parameters) != 0 {
 		t.Fatalf("part = %+v, found %v, err %v; want an empty set with changeRequested", params, found, err)
@@ -150,6 +154,7 @@ func TestChangeRequested_AChildInheritsItsParentsAndCannotRaiseIt(t *testing.T) 
 			turn := profileTurn(conv, "chat", nil)
 			if tc.confirm {
 				turn.Intent = IntentConfirm
+				turn = armOffer(t, r, turn)
 			}
 			r.adapter.inbox <- turn
 			origin := submissionOn(t, r, "chat")
@@ -228,7 +233,7 @@ func TestChangeRequested_AConfirmWhileATaskRunsIsRefusedNotSteered(t *testing.T)
 func TestChangeRequested_AConfirmReadingStopIsNotAStop(t *testing.T) {
 	r := startProfileRig(t)
 	conv := "discord:cr/7"
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-cr7", Text: "stop", Intent: IntentConfirm}
+	r.adapter.inbox <- armOffer(t, r, InboundMessage{Conversation: conv, Kind: "dm", AuthorID: "1001", MessageID: "m-cr7", Text: "stop", Intent: IntentConfirm})
 	origin := r.awaitTask(t, "platform")
 	waitForRecord(t, r, conv, "the confirmed entry", func(rec *SessionRecord) bool {
 		ref, ok := rec.TaskRefFor(origin.TaskID)
@@ -324,7 +329,8 @@ func TestInjectConfirmEnvNeedsTheDoor(t *testing.T) {
 	}
 }
 
-// The inject door, armed for it, takes intent "confirm" and refuses any other.
+// The inject door, armed for it, takes intent "confirm" with the offer it
+// names, and refuses any other intent.
 func TestInjectConfirmIntent(t *testing.T) {
 	r := startInjectRigWith(t, func(c *Config) { c.InjectConfirm = true })
 	resp, err := r.do(t, http.MethodPost, r.base+injectPath,
@@ -341,7 +347,13 @@ func TestInjectConfirmIntent(t *testing.T) {
 		conv, intent string
 		want         bool
 	}{{"c-typed", "", false}, {"c-confirm", IntentConfirm, true}} {
-		body, _ := json.Marshal(injectRequest{Conversation: tc.conv, Author: injectTestAuthor, Text: "open the PR", Intent: tc.intent})
+		// A confirm names the conversation's live offer.
+		offer := ""
+		if tc.intent == IntentConfirm {
+			key, _ := injectConversationKey(tc.conv)
+			offer = armOfferOn(t, r.g, key, injectConversationKind, injectBackend, injectTestAuthor)
+		}
+		body, _ := json.Marshal(injectRequest{Conversation: tc.conv, Author: injectTestAuthor, Text: "open the PR", Intent: tc.intent, OfferID: offer})
 		resp, err := r.do(t, http.MethodPost, r.base+injectPath, body, injectTestToken)
 		if err != nil {
 			t.Fatal(err)
@@ -423,7 +435,11 @@ func TestTheIngressLineRecordsChangeRequested(t *testing.T) {
 			r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Parameters: clusterParams, YieldToPinned: true})
 			r.g.profiles.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams, Delegates: true,
 				ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
-			r.adapter.inbox <- tc.turn
+			turn := tc.turn
+			if turn.Intent == IntentConfirm {
+				turn = armOffer(t, r, turn)
+			}
+			r.adapter.inbox <- turn
 			_ = submissionOn(t, r, "prod-east")
 			waitFor(t, "the ingress line", func() bool {
 				for _, line := range strings.Split(logs.String(), "\n") {

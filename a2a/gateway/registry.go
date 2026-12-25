@@ -255,6 +255,12 @@ type SessionRecord struct {
 	// (triggerKeyTTL), after the run has left TriggerRuns, so a late repeat
 	// never starts a second task (#5617).
 	TriggerKeys map[string]TriggerKeyRecord `json:"triggerKeys,omitempty"`
+	// Offer is the change the agent last offered on this conversation,
+	// waiting for a requester's confirm (confirm_offer.go): one per
+	// conversation, a newer offer replacing the older. Nil when no reply has
+	// offered one. A record written before the field decodes with none, and
+	// an older gateway ignores it.
+	Offer *ConfirmOffer `json:"offer,omitempty"`
 }
 
 // TriggerPendingRun is a submission's mint attempt before its run is

@@ -364,6 +364,8 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 	switch click.Function {
 	case gchatStopFunction:
 		return a.classifyStop(ev)
+	case gchatConfirmFunction:
+		return a.classifyConfirm(ev)
 	case gchatFeedbackFunction:
 		// A rating tap is never a turn (gchat_feedback.go).
 		return InboundMessage{}, a.feedbackClick(ev)

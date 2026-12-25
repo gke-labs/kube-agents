@@ -29,6 +29,7 @@ var (
 	_ TerminalPoster        = (*sideDoorAdapter)(nil)
 	_ StatusShower          = (*sideDoorAdapter)(nil)
 	_ PrivatePoster         = (*sideDoorAdapter)(nil)
+	_ ConfirmPoster         = (*sideDoorAdapter)(nil)
 	_ LineAnswerer          = (*sideDoorAdapter)(nil)
 	_ WholeLineAnswerer     = (*sideDoorAdapter)(nil)
 	_ PieceSizer            = (*sideDoorAdapter)(nil)

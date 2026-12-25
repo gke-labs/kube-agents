@@ -1498,6 +1498,22 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	var heldChat chatmsg.Reading
 	switch s.Status.State {
 	case lib.StateCompleted:
+		var answerChat chatmsg.Reading
+		if result != "" && !isConsoleConversation(rec.Key) {
+			answerChat = g.resultChat(rec, taskID, rs, replayedResult)
+		}
+		// A top-level task's reply that offers a change leaves the offer on
+		// the record and posts without its marker line (takeOffer), to the
+		// room and to a program alike.
+		// The offer this reply made, if any, has its Confirm control
+		// posted under the reply once the reply itself is posted
+		// (postOfferControl).
+		offerBefore := rec.Offer
+		if result != "" && !muted {
+			result = g.takeOffer(rec, ref, taskID, result)
+		}
+		offered := rec.Offer != nil && rec.Offer != offerBefore
+		answerPosted := false
 		// Whole, to the adapter whose caller is a program, before the chunked
 		// posts below (DeliverableObserver). A non-text result hands over
 		// nothing: the notice that replaces it is not the deliverable.
@@ -1507,11 +1523,9 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// A chat message needs its text fallback, so a non-text result
 		// posts the notice alone.
 		answer := OutMessage{Text: result}
-		var answerChat chatmsg.Reading
 		if result == "" {
 			answer.Text = completedNonTextResult
 		} else if !isConsoleConversation(rec.Key) {
-			answerChat = g.resultChat(rec, taskID, rs, replayedResult)
 			answer.Chat = layoutOf(answerChat)
 			// The chain's final answer, and only that, can be rated: not a
 			// turn that handed the ask to cards, whose result is the hand-off
@@ -1584,9 +1598,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// report, which do. The stand-in for a non-text result is
 				// a notice, not an answer, and posts.
 				lineAnswered = g.answerOnLine(rec.Key, doneLine, answer, taskID, ref.CorrelationID)
+				answerPosted = true
 			} else {
 				g.postMessage(rec.Key, answer)
+				answerPosted = true
 			}
+		}
+		if offered && answerPosted {
+			g.postOfferControl(rec)
 		}
 		g.markFrom(rec, taskID, answerChat)
 	case lib.StateFailed, lib.StateCanceled:
