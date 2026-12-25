@@ -1,0 +1,2 @@
+change: "the credential broker refuses a publish whose list of new commits is not complete"
+meets: "An install whose agent publishes a very long list of new commits in one publish. The broker refuses that publish with `FORBIDDEN_COMMIT_IDENTITY` and the sentence `could not verify commit identities before pushing: the list of commits is not complete`. Ask the agent to publish the work in parts, with fewer new commits in each publish. A publish with a usual count of new commits meets no change. There is nothing to set."
