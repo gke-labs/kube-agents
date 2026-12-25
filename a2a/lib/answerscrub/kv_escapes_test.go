@@ -32,14 +32,14 @@ func TestScrubInlineSecretsReadsPairsBetweenBackslashEscapes(t *testing.T) {
 		{"colon pairs in a JSON string", `{"out": "host: db\npassword: x\ntoken: quietpasture"}`, `{"out": "host: db\npassword: [redacted]\ntoken: [redacted]"}`},
 		// A quoted value ends at its closing quote: a line inside it is not
 		// read as a pair of its own, so the closing quote stays.
-		{"a later line inside a quoted value", `echo -e "token: $T\npassword: $P" > creds.txt`, `echo -e "token: [redacted]" > creds.txt`},
+		{"a later line inside a quoted value", `echo -e "token: $T\npassword: $P" > creds.txt`, `echo -e "token: [redacted]\n[redacted]: [redacted]" > creds.txt`},
 		// What the two reads find is joined where it overlaps.
-		{"the two reads overlap in part", `{"out": "user: bob\npassword: quiet region=us token=quietpasture\nxyz"}`, `{"out": "user: bob\npassword: [redacted]"}`},
+		{"the two reads overlap in part", `{"out": "user: bob\npassword: quiet region=us token=quietpasture\nxyz"}`, `{"out": "user: bob\npassword: [redacted]\n[redacted]"}`},
 		// A run of pairs joined by escapes. The later key stands in the
 		// first value up to the quote, so the first value's marker covers it.
 		{"single quotes", `DB_PASSWORD=x\nAPI_TOKEN='quietpasture'`, `DB_PASSWORD=[redacted]'[redacted]'`},
 		{"double quotes", `DB_PASSWORD=x\nAPI_TOKEN="quietpasture"`, `DB_PASSWORD=[redacted]"[redacted]"`},
-		{"escaped quotes, in a JSON string", `{"stdout": "DB_HOST=db\nDB_PASSWORD=x\nAPI_TOKEN=\"quietpasture\""}`, `{"stdout": "DB_HOST=db\nDB_PASSWORD=[redacted]\"[redacted]\""}`},
+		{"escaped quotes, in a JSON string", `{"stdout": "DB_HOST=db\nDB_PASSWORD=x\nAPI_TOKEN=\"quietpasture\""}`, `{"stdout": "DB_HOST=db\nDB_PASSWORD=[redacted]\n[redacted]\"[redacted]\""}`},
 		{"an escaped CR LF", `DB_PASSWORD=x\r\nAPI_TOKEN='quietpasture'`, `DB_PASSWORD=[redacted]'[redacted]'`},
 		{"an escaped tab between pairs", `DB_PASSWORD=x\tAPI_TOKEN='quietpasture'`, `DB_PASSWORD=[redacted]'[redacted]'`},
 		{"no closing quote", `DB_PASSWORD=x\nAPI_TOKEN='quietpasture`, `DB_PASSWORD=[redacted]'[redacted]`},

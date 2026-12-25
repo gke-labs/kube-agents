@@ -648,14 +648,32 @@ func Scrub(text string, seen *Seen) string {
 	// glued Authorization step then adds to that whole output, its keys
 	// read from the text as given and as the seen pass leaves it (#9536).
 	redacted := seen.Redact(text)
-	out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
-	given, glued := gluedAuthorizationCredentials(text)
-	if redacted != text {
-		after, gluedAfter := gluedAuthorizationCredentials(redacted)
-		given = append(given, after...)
-		glued = glued || gluedAfter
+	if !hasStringLineEscape(text) || !hasStringLineEscape(redacted) {
+		out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
+		given, glued := gluedAuthorizationCredentials(text)
+		if redacted != text {
+			after, gluedAfter := gluedAuthorizationCredentials(redacted)
+			given = append(given, after...)
+			glued = glued || gluedAfter
+		}
+		return readWhole(scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued}), func(o string) string { return Scrub(o, seen) })
 	}
-	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued})
+	// A line or control escape inside a JSON string: the seen pass reads the
+	// whole text, the rest a piece between such escapes at a time
+	// (scrubStringLines). The last step's texts are what the whole text and
+	// each of its pieces give, as given and as the seen pass leaves it.
+	parts := lastStepTextsOfPieces(text, func(s string) lastStepTexts { return lastStepTexts{parts: jwtJoinedParts(s)} })
+	glued := func(s string) lastStepTexts {
+		creds, g := gluedAuthorizationCredentials(s)
+		return lastStepTexts{creds: creds, gluedAuth: g}
+	}
+	given, after := lastStepTextsOfPieces(text, glued), lastStepTextsOfPieces(redacted, glued)
+	sharedParts := lastStepTexts{shared: newLastStepSet(parts.parts, nil)}
+	last := lastStepTexts{gluedAuth: given.gluedAuth || after.gluedAuth, shared: newLastStepSet(nil, append(given.creds, after.creds...))}
+	core := func(p string) string {
+		return scrubGluedAuthorizationLast(scrubLastStepOf(scrubInlineJoinedJWTs(p), sharedParts), last)
+	}
+	return scrubStringLines(redacted, core, func(s string) string { return wholeChain(core(s)) })
 }
 
 var (
