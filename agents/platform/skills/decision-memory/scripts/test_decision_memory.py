@@ -1149,6 +1149,192 @@ class WhyAndOutcomeTests(unittest.TestCase):
         self.assertNotIn("guard", rec.meta)
 
 
+class WhyNoMatchCompactionTests(unittest.TestCase):
+    UNMATCHED_PATHS = (
+        "clusters/prod-eu/web/nginx-a.yaml",
+        "clusters/prod-eu/web/nginx-b.yaml",
+        "clusters/prod-eu/web/nginx-c.yaml",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.r = Repo()
+        long_body = "Automated rollout and tuning notes for nginx workload.\n" * 15
+        for idx in range(1, 13):
+            for path in cls.UNMATCHED_PATHS:
+                name = Path(path).stem
+                cls.r.write(
+                    path,
+                    (
+                        "apiVersion: apps/v1\n"
+                        "kind: Deployment\n"
+                        "metadata:\n"
+                        f"  name: {name}\n"
+                        "  namespace: web\n"
+                        "spec:\n"
+                        "  replicas: 2\n"
+                        "  template:\n"
+                        "    spec:\n"
+                        "      containers:\n"
+                        "        - name: nginx\n"
+                        f"          image: nginx:1.27.{idx}\n"
+                    ),
+                )
+            if idx == 10:
+                msg = f"chore(web): reformat nginx deployment labels\n\n{long_body}"
+            elif idx == 11:
+                msg = (
+                    "chore(web): tune nginx deployment readiness probes\n\n"
+                    f"See merge request acme/gitops!{100 + idx}\n{long_body}"
+                )
+            elif idx == 12:
+                padding = "detail-" * 20
+                msg = (
+                    f"chore(web): bump nginx deployments to 1.27.{idx} {padding}(#{100 + idx})\n\n"
+                    f"{long_body}"
+                )
+            else:
+                msg = f"chore(web): bump nginx deployments to 1.27.{idx} (#{100 + idx})\n\n{long_body}"
+            cls.r.commit(msg)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.r.close()
+
+    def _run_raw(self, *argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = dm.main(["--repo", str(self.r.path), *argv])
+        raw = buf.getvalue()
+        return rc, raw, json.loads(raw)
+
+    def test_multipath_no_match_is_compact_and_under_8kb(self):
+        rc, raw, out = self._run_raw("why", *self.UNMATCHED_PATHS)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "no_match")
+        self.assertEqual(out["records"], [])
+        self.assertEqual(out["note"], dm.WHY_MULTI_NO_MATCH_COMPACT_NOTE)
+        self.assertEqual(len(out["results"]), 3)
+        self.assertLess(len(raw.encode("utf-8")), 8192)
+
+        for item in out["results"]:
+            self.assertEqual(item["status"], "no_match")
+            self.assertNotIn("history_without_record", item)
+            self.assertEqual(item["history_count"], dm.DEFAULT_WHY_HISTORY_LIMIT)
+            self.assertEqual(
+                item["history_omitted"],
+                dm.DEFAULT_WHY_HISTORY_LIMIT - dm.WHY_NO_MATCH_HISTORY_CAP,
+            )
+            self.assertEqual(item["history_without_record_count"], dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
+            self.assertEqual(len(item["history"]), dm.WHY_NO_MATCH_HISTORY_CAP)
+            self.assertEqual([h.get("pull_request") for h in item["history"]], ["112", "111", None])
+            self.assertNotIn("pull_request", item["history"][2])
+            self.assertEqual(len(item["history"][0]["subject"]), dm.WHY_NO_MATCH_SUBJECT_MAX_CHARS)
+            self.assertTrue(item["history"][0]["subject"].endswith(dm.WHY_TRUNCATION_SUFFIX))
+            for entry in item["history"]:
+                self.assertNotIn("body", entry)
+                self.assertNotIn("author", entry)
+                self.assertEqual(len(entry["date"]), dm.ISO_DATE_LENGTH)
+            self.assertIn("not of why", item["note"])
+            self.assertIn(dm.WHY_INCLUDE_HISTORY_FLAG, item["note"])
+
+    def test_include_history_restores_full_history_on_no_match(self):
+        rc, _, out = self._run_raw("why", "--include-history", *self.UNMATCHED_PATHS)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "no_match")
+        self.assertEqual(out["note"], dm.WHY_MULTI_NO_MATCH_NOTE)
+        for item in out["results"]:
+            self.assertEqual(len(item["history"]), dm.DEFAULT_WHY_HISTORY_LIMIT)
+            self.assertEqual(len(item["history_without_record"]), dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
+            self.assertIn("body", item["history"][0])
+            self.assertEqual(len(item["history"][0]["body"]), dm.MAX_COMMIT_BODY_SNIPPET)
+            self.assertIn("author", item["history"][0])
+            self.assertNotIn("history_count", item)
+            self.assertNotIn("history_omitted", item)
+            self.assertNotIn("history_without_record_count", item)
+
+        rc_single, _, single = self._run_raw("why", "--include-history", self.UNMATCHED_PATHS[0])
+        self.assertEqual(rc_single, 0)
+        self.assertEqual(single["status"], "no_match")
+        self.assertEqual(single["note"], dm.WHY_NO_MATCH_NOTE)
+        self.assertEqual(len(single["history"]), dm.DEFAULT_WHY_HISTORY_LIMIT)
+        self.assertEqual(len(single["history_without_record"]), dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
+        self.assertIn("body", single["history"][0])
+
+    def test_single_path_no_match_is_compact_and_respects_small_limit(self):
+        rc, raw, out = self._run_raw("why", self.UNMATCHED_PATHS[0])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "no_match")
+        self.assertLess(len(raw.encode("utf-8")), 2048)
+        self.assertNotIn("history_without_record", out)
+        self.assertEqual(len(out["history"]), dm.WHY_NO_MATCH_HISTORY_CAP)
+        self.assertEqual(out["history_count"], dm.DEFAULT_WHY_HISTORY_LIMIT)
+        self.assertEqual(
+            out["history_omitted"],
+            dm.DEFAULT_WHY_HISTORY_LIMIT - dm.WHY_NO_MATCH_HISTORY_CAP,
+        )
+        self.assertEqual(out["history_without_record_count"], dm.DEFAULT_WHY_HISTORY_LIMIT - 1)
+        self.assertNotIn("body", out["history"][0])
+        self.assertIn("not of why", out["note"])
+        self.assertIn(dm.WHY_INCLUDE_HISTORY_FLAG, out["note"])
+
+        rc_lim, _, out_lim = self._run_raw("why", "--limit", "2", self.UNMATCHED_PATHS[0])
+        self.assertEqual(rc_lim, 0)
+        self.assertEqual(len(out_lim["history"]), 2)
+        self.assertEqual(out_lim["history_count"], 2)
+        self.assertEqual(out_lim["history_omitted"], 0)
+        self.assertEqual(out_lim["history_without_record_count"], 2)
+
+    def test_zero_history_no_match_does_not_suggest_include_history(self):
+        missing = ["clusters/prod-eu/web/uncommitted-a.yaml", "clusters/prod-eu/web/uncommitted-b.yaml"]
+        rc_s, _, single = self._run_raw("why", missing[0])
+        self.assertEqual(rc_s, 0)
+        self.assertEqual(single["status"], "no_match")
+        self.assertEqual(single["history"], [])
+        self.assertEqual(single["history_count"], 0)
+        self.assertEqual(single["history_omitted"], 0)
+        self.assertEqual(single["history_without_record_count"], 0)
+        self.assertEqual(single["note"], dm.WHY_NO_MATCH_NOTE)
+        self.assertNotIn(dm.WHY_INCLUDE_HISTORY_FLAG, single["note"])
+
+        rc_m, _, multi = self._run_raw("why", *missing)
+        self.assertEqual(rc_m, 0)
+        self.assertEqual(multi["status"], "no_match")
+        self.assertEqual(multi["note"], dm.WHY_MULTI_NO_MATCH_NOTE)
+        self.assertNotIn(dm.WHY_INCLUDE_HISTORY_FLAG, multi["note"])
+        for item in multi["results"]:
+            self.assertEqual(item["note"], dm.WHY_NO_MATCH_NOTE)
+
+    def test_mixed_multipath_keeps_full_history_on_found_and_compacts_no_match(self):
+        rc, _, out = self._run_raw(
+            "why",
+            "clusters/prod-eu/payments/checkout.yaml",
+            self.UNMATCHED_PATHS[0],
+            self.UNMATCHED_PATHS[1],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "found")
+        self.assertEqual([r["id"] for r in out["records"]], ["LES-2026-001"])
+
+        matched = out["results"][0]
+        self.assertEqual(matched["status"], "found")
+        self.assertIn("body", matched["history"][0])
+        self.assertIn("author", matched["history"][0])
+        self.assertEqual([h["pull_request"] for h in matched["history_without_record"]], ["5"])
+        self.assertNotIn("history_omitted", matched)
+
+        for unmatched in out["results"][1:]:
+            self.assertEqual(unmatched["status"], "no_match")
+            self.assertEqual(len(unmatched["history"]), dm.WHY_NO_MATCH_HISTORY_CAP)
+            self.assertNotIn("body", unmatched["history"][0])
+            self.assertNotIn("history_without_record", unmatched)
+            self.assertEqual(unmatched["history_count"], dm.DEFAULT_WHY_HISTORY_LIMIT)
+            self.assertEqual(
+                unmatched["history_omitted"],
+                dm.DEFAULT_WHY_HISTORY_LIMIT - dm.WHY_NO_MATCH_HISTORY_CAP,
+            )
+
+
 class DreamTests(unittest.TestCase):
     def setUp(self):
         self.r = Repo()
