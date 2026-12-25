@@ -96,6 +96,8 @@ The harness of a profile worker is `core-agent` (`a2a/go.mod:9`).
   alias such as model-default included) it drops search and logs that once"
   (`a2a/cmd/core-agent-harness/model_test.go:29-32`). Each of the six profiles of the chart has
   `model: model-default` (`charts/kube-agents/values.yaml:2881,2922,2970,3017,3070,3106`).
+  Build item 2 adds the search under that alias for one kind of default route
+  (`a2a/cmd/core-agent-harness/websearch.go`).
 - **Memory.** A worker pod cannot reach the memory service: its egress is "DNS, the bus, LiteLLM
   and the credential broker's credentialed port only"
   (`k8s-operator/internal/controller/agentprofile_namespace.go:295-297`), and the memory design
@@ -249,7 +251,13 @@ profile worker, and build item 3 follows.
    `a2a/cmd/core-agent-harness`), which the area "Agent-to-agent bus" owns: a turn whose policy
    grants `web_search` sends the search when the route behind the alias of the profile offers it.
    Two ways are open for the owner: the profile names the model of the route, or the harness gets
-   one setting that says that the route offers a search. With a test for the alias. The answer
+   one setting that says that the route offers a search. With a test for the alias. The build
+   took the second way: the operator states the provider and the model of the install's default
+   route to the worker, and the harness adds the search under the alias when that route is
+   Vertex AI with a model named Gemini 3 or later. A default route of another provider is as
+   before. When the route that answers refuses a request that carries the search with a
+   bad-request status, the harness sends that request again without the search, and the rest
+   of the turn goes without it, so such a turn runs as it did before. The answer
    of the security approver of 2026-12-18 is "yes, with conditions", and each condition is a
    part of this item: "Only personas that already grant `web_search`." "Results are labelled as
    untrusted content." "The build records a per-turn search count, so it's visible the way the
@@ -324,8 +332,8 @@ read-only mount of the persona.
 
 Not checked:
 
-- No run on an install. That a web search is dropped under the alias is read in the code and in
-  its unit test; no live turn shows it. That the gate refuses a redirect to `/home/node` is read
+- No run on an install. That a web search is dropped under the alias, on a default route that
+  build item 2 does not cover, is read in the code and in its unit test; no live turn shows it. That the gate refuses a redirect to `/home/node` is read
   in the comment of the harness; no shell call ran against it. The list of the Hermes bundle
   needs a run of `hack/agent_tool_surface.py` in a pod.
 - How often a turn of the platform agent sends a web search or gets a recalled entry. The
@@ -338,10 +346,13 @@ Not checked:
 - The curator answers a shared query from local record files when it has no Hindsight
   (`a2a/memory/curator.go:3083`). The proposal does not use that: row 6 attaches nothing with no
   Hindsight-backed memory.
-- If `core-agent` has a setting that turns the search on for a model name that it does not know
-  (build item 2 names two ways and picks none).
+- If `core-agent` has a setting that turns the search on for a model name that it does not know.
+  Build item 2 did not need one: the harness adds the search itself
+  (`a2a/cmd/core-agent-harness/websearch.go`).
 - How the harness labels the results of a search that the model provider runs, and where it
-  counts the searches of a turn. Build item 2 decides both.
+  counts the searches of a turn: build item 2 decided both. The turn's instructions carry one
+  untrusted-data notice, and the harness counts the queries that the model responses name
+  (`a2a/cmd/core-agent-harness/websearch.go`, `events.go`).
 - Each platform prompt for a background run or a file tool: this page quotes the places that tell
   one, from a search of `agents/platform/` for `background`, `write_file` and `patch`. It did not
   read the prompts of `agents/chat/` or of an AgentPlugin.

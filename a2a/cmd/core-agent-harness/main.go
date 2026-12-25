@@ -47,6 +47,9 @@ type options struct {
 	personaRequired  bool
 	model            string
 	compactOverBytes int
+	// route is what stands behind model when model is the install's alias
+	// (--route-provider, --route-model); empty otherwise.
+	route modelRoute
 }
 
 func main() {
@@ -74,6 +77,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.BoolVar(&o.personaRequired, "persona-required", false, "fail the turn when --persona-dir is missing, writable, or doesn't match its content manifest, rather than run with no persona")
 	fs.IntVar(&o.compactOverBytes, "compact-over-bytes", defaultCompactOverBytes, "compact the conversation before the turn when its history is over this many bytes")
 	fs.StringVar(&o.model, "model", "", "the model name (required)")
+	fs.StringVar(&o.route.provider, "route-provider", "", "the provider behind --model when it is the install's model alias (the PlatformAgent's status.inference.provider); empty when unknown")
+	fs.StringVar(&o.route.model, "route-model", "", "the model behind --model when it is the install's model alias (the PlatformAgent's status.inference.model); empty when unknown")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -124,7 +129,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 // turn builds the agent for one turn and runs it, emitting its events.
 func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(coreagentwire.Event), stderr io.Writer) error {
-	llm, err := newModel(ctx, o.model, env.Policy.WebSearch)
+	llm, err := turnModel(ctx, o.model, env.Policy.WebSearch, o.route)
 	if err != nil {
 		return fmt.Errorf("model: %w", err)
 	}
@@ -207,6 +212,12 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	for _, line := range env.Instructions {
 		opts = append(opts, agent.WithExtraInstruction(line))
 	}
+	// A turn whose requests carry Google Search beside function declarations
+	// is told how to read what a search returns; no other turn's
+	// instructions change.
+	if sendsSearch(o.model, env.Policy.WebSearch, o.route) {
+		opts = append(opts, agent.WithExtraInstruction(webSearchNotice))
+	}
 	a, err := agent.New(llm, opts...)
 	if err != nil {
 		return fmt.Errorf("agent: %w", err)
@@ -270,7 +281,10 @@ func seedSession(ctx context.Context, env coreagentwire.Envelope) (session.Servi
 }
 
 // emitAdded writes an event line for each event the session holds past the
-// first seeded.
+// first seeded. A line keeps no grounding metadata: a searched response's
+// metadata holds the queries and, for each source, an address and a title
+// the page's author wrote, and the lines are the next turn's history. The
+// turn's count is taken from the events as they arrive (mapper.observe).
 func emitAdded(ctx context.Context, svc session.Service, id string, seeded int, emit func(coreagentwire.Event)) error {
 	got, err := svc.Get(ctx, &session.GetRequest{AppName: agent.DefaultAppName, UserID: userID, SessionID: id})
 	if err != nil {
@@ -279,7 +293,9 @@ func emitAdded(ctx context.Context, svc session.Service, id string, seeded int, 
 	i := 0
 	for ev := range got.Session.Events().All() {
 		if i >= seeded {
-			raw, err := json.Marshal(ev)
+			line := *ev
+			line.GroundingMetadata = nil
+			raw, err := json.Marshal(&line)
 			if err != nil {
 				return err
 			}

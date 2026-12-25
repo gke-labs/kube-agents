@@ -95,7 +95,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
 - The worker's configuration. The worker makes no configuration directory for a task, and it
   writes no `settings.json`. This holds for each harness: the Antigravity driver has a method
   for a per-task `HOME`, and no code outside the tests calls it. The worker starts the
-  core-agent harness with `--model`, `--persona-dir` and `--persona-required`. That harness
+  core-agent harness with `--model`, `--persona-dir` and `--persona-required`, and with
+  `--route-provider` and `--route-model` when its model is the install's alias and the operator
+  states the route. That harness
   reads no configuration directory and gives
   core-agent an empty configuration, so no file of the worker can give it a `hooks` key.
   (The hermes-bridge adds a `hooks.outbound` entry to the Hermes configuration of the

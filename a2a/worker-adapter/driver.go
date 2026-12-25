@@ -253,8 +253,8 @@ type turnBudgeter interface {
 
 // resultTelemetry is one result line's figures for the usage artifact, read
 // field by field so one off-shape field costs that field alone: the
-// per-turn usage (model from the init line, the token counts; zero where the
-// line had nothing), and the names of the fields that were present but did
+// per-turn usage (model from the init line, the token counts, the web search
+// count; zero where the line had nothing), and the names of the fields that were present but did
 // not decode, for the one warning the adapter logs per line.
 type resultTelemetry struct {
 	usage   lib.Usage

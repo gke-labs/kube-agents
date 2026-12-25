@@ -2412,11 +2412,12 @@ func (a *adapter) completeWithLayout(resultText string, layout bool) (Result, er
 }
 
 // publishUsage publishes one result line's figures as a part on the usage
-// artifact: the model from init, the turn's token counts and, where the
-// driver reads one, its duration. A line with no figure publishes nothing,
-// so a reader sees absence rather than zeroes. Best-effort, like the other
-// stream telemetry: the deliverable and the terminal are the load-bearing
-// publishes.
+// artifact: the model from init, the turn's token counts, its web search
+// count and, where the driver reads one, its duration. A turn with a web
+// search count also gets one log line (websearchlog.go). A line with no
+// token, cost or time figure publishes nothing, so a reader sees absence
+// rather than zeroes. Best-effort, like the other stream telemetry: the
+// deliverable and the terminal are the load-bearing publishes.
 func (a *adapter) publishUsage(ctx context.Context, t resultTelemetry) {
 	t.usage.Model = a.harnessModel
 	if len(t.dropped) > 0 {
@@ -2426,6 +2427,13 @@ func (a *adapter) publishUsage(ctx context.Context, t resultTelemetry) {
 			"fields", t.dropped)
 	}
 	u := t.usage
+	if u.WebSearches > 0 {
+		// The turn's server-side web searches, on the task's logger. The
+		// count is the worker's own word, labelled so, and the line says
+		// the turn read web content nobody checked.
+		a.log.Info(webSearchesMsg, webSearchesKey, u.WebSearches, webSearchesContentKey, webSearchesContentUntrusted,
+			toolLineReportedByKey, toolLineReportedByWorker)
+	}
 	part, err := lib.UsagePart(u)
 	if err != nil {
 		if u != (lib.Usage{Model: u.Model}) {

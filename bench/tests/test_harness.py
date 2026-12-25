@@ -8666,6 +8666,36 @@ def test_settle_reads_the_door_route_entry_as_no_front_door_action(monkeypatch: 
     assert res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
 
 
+def test_settle_reads_the_web_search_entry_as_no_front_door_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The web search count the harness writes for a turn that searched is
+    not the front door acting: an inject run whose worker hit a rate-limit
+    storm is still infrastructure with it in the trajectory."""
+    body = "provider rate limit: API retries exhausted (failure_reason=rate_limit): 429"
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {"t_1": harness._WorkerLog(body, "100", "100")})
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(
+        entries=[], tokens={}, unbilled=[], summary={},
+    ))
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+    fold = harness.inject.Fold("task-1")
+    fold.usage, fold.web_searches = {"input": 1500, "output": 200}, 2
+    trajectory = [
+        {"name": harness.inject.EVENT_ENTRY_TASK},
+        harness.web_searches.entry("task-1", fold),
+    ]
+    res = harness.AgentResult(output="router ack", trajectory=list(trajectory))
+    harness.KubeAgentsHarness._settle(res, [], ["t_1"], board_messages=[body])
+    assert res.has_errors()
+    assert res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    # The control: outside the set the same entry reads as the front door
+    # acting, and the run is graded.
+    monkeypatch.setattr(
+        harness, "_FRONT_DOOR_NON_ACTION_TOOLS", harness._FRONT_DOOR_NON_ACTION_TOOLS - {harness.web_searches.ENTRY}
+    )
+    graded = harness.AgentResult(output="router ack", trajectory=list(trajectory))
+    harness.KubeAgentsHarness._settle(graded, [], ["t_1"], board_messages=[body])
+    assert not graded.has_errors()
+
+
 # --- a board seeded for the run (#9417) --------------------------------------------
 
 # The pod's paths the in-pod scripts name, and the stand-in for its Hermes.

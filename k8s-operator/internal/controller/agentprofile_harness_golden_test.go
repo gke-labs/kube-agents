@@ -66,9 +66,11 @@ func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 // Job template for a profile that doesn't set the harness type
 // (testdata/profile-worker-templates.json), so a change to that render is
 // seen. It was last regenerated when every worker pod gained
-// A2A_PROFILE_SCRIPTS_ONLY (empty for these profiles), which rolls each such
-// warm pool once at upgrade; before that, when the default became core-agent,
-// which added core-agent's persona render. Regenerate only for an intended change, with
+// A2A_ROUTE_PROVIDER and A2A_ROUTE_MODEL (empty here: the test agent's status
+// states no route), which rolls each warm pool once at upgrade; before that,
+// when every worker pod gained A2A_PROFILE_SCRIPTS_ONLY (empty for these
+// profiles), and when the default became core-agent, which added core-agent's
+// persona render. Regenerate only for an intended change, with
 // -update-profile-worker-golden.
 func TestAProfileWithoutAHarnessTypeRendersAsBefore(t *testing.T) {
 	got, err := json.MarshalIndent(renderProfileWorkerGolden(t), "", "  ")
