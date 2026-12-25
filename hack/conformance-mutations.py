@@ -9813,8 +9813,8 @@ Mutation(
     ),
     Mutation(
         "A3-a2a-entra-alg-unpinned",
-        "a2a/gateway/a2adoor_entra.go",
-        ("\tif header.Alg != a2aEntraAlgorithm {", "\tif false {"),
+        "a2a/lib/jwks/token.go",
+        ("\tif header.Alg != AlgorithmRS256 {", "\tif false {"),
         "test_A3_an_entra_token_is_checked_against_the_tenants_keys_with_the_algorithm_pinned",
         "let the token name its own algorithm, so a forger who writes alg none "
         "or an HMAC alg keyed with the public key is checked the way they ask",
@@ -9845,8 +9845,8 @@ Mutation(
     ),
     Mutation(
         "A3-a2a-entra-any-bearer-parsed",
-        "a2a/gateway/a2adoor_entra.go",
-        ("\tif !entraTokenShaped(token) {", "\tif false {"),
+        "a2a/lib/jwks/token.go",
+        ("\t\tif !isBase64URLSegment(s) {", "\t\tif false {"),
         "test_A3_a_bearer_that_is_not_a_jwt_never_reaches_the_tenants_keys",
         "decode every non-static bearer as a JWT, so junk bearers and a "
         "mistyped door token cost a parse and a key lookup each",

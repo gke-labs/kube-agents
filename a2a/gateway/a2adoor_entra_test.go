@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/jwks"
 )
 
 // The A2A door's Microsoft Entra token class: the verifier against a fake
@@ -72,6 +74,17 @@ type fakeTenant struct {
 	srv     *httptest.Server
 }
 
+type testEntraKeySet struct {
+	Keys []testEntraJWK `json:"keys"`
+}
+
+type testEntraJWK struct {
+	Kty string `json:"kty"`
+	Kid string `json:"kid"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+}
+
 func newFakeTenant(t *testing.T) *fakeTenant {
 	t.Helper()
 	signing, _, _ := entraKeys(t)
@@ -84,14 +97,9 @@ func newFakeTenant(t *testing.T) *fakeTenant {
 			w.WriteHeader(f.status)
 			return
 		}
-		var set entraKeySet
+		var set testEntraKeySet
 		for kid, key := range f.keys {
-			set.Keys = append(set.Keys, struct {
-				Kty string `json:"kty"`
-				Kid string `json:"kid"`
-				N   string `json:"n"`
-				E   string `json:"e"`
-			}{
+			set.Keys = append(set.Keys, testEntraJWK{
 				Kty: "RSA", Kid: kid,
 				N: base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
 				E: base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
@@ -235,7 +243,7 @@ func TestEntraVerifierRefusals(t *testing.T) {
 		// unknown key is a refusal only once a fresh set has been read.
 		fresh bool
 	}{
-		"not a JWT":                       {token: "ya29.not-a-jwt", want: "not shaped"},
+		"not a JWT":                       {token: a2aGoogleAccessTokenPrefix + "not-a-jwt", want: "not shaped"},
 		"two segments":                    {token: "aGVhZGVy.cGF5bG9hZA", want: "not shaped"},
 		"empty segment":                   {token: "aGVhZGVy..c2ln", want: "not shaped"},
 		"oversized":                       {token: strings.Repeat("a", a2aEntraMaxTokenBytes) + ".b.c", want: "not shaped"},
@@ -344,7 +352,7 @@ func TestEntraVerifierNeverFetchesForABearerThatIsNotAJWT(t *testing.T) {
 	v := testEntraVerifier(f)
 	signing, _, _ := entraKeys(t)
 	for _, token := range []string{
-		"ya29.google-token", "static-token", "a.b", strings.Repeat("x", a2aEntraMaxTokenBytes+1),
+		a2aGoogleAccessTokenPrefix + "google-token", "static-token", "a.b", strings.Repeat("x", a2aEntraMaxTokenBytes+1),
 		mintEntra(t, signing, map[string]any{"alg": "none", "kid": entraTestKid}, entraClaimsFor()),
 	} {
 		if _, err := v.verify(context.Background(), token); err == nil {
@@ -494,13 +502,13 @@ func TestEntraVerifierRefusesShortRSAKeys(t *testing.T) {
 		"zero-padded 1024-bit": paddedWeak,
 		"2047-bit":             bits2047,
 	} {
-		if _, err := entraRSAKey(base64.RawURLEncoding.EncodeToString(modulus), exp); err == nil {
-			t.Errorf("%s: entraRSAKey accepted a key shorter than 2048 bits", name)
+		if _, err := jwks.ParseRSAPublicKey(base64.RawURLEncoding.EncodeToString(modulus), exp); err == nil {
+			t.Errorf("%s: ParseRSAPublicKey accepted a key shorter than 2048 bits", name)
 		}
 	}
 	signing, _, _ := entraKeys(t)
-	if _, err := entraRSAKey(base64.RawURLEncoding.EncodeToString(signing.N.Bytes()), base64.RawURLEncoding.EncodeToString(big.NewInt(int64(signing.E)).Bytes())); err != nil {
-		t.Errorf("2048-bit: entraRSAKey rejected a valid key: %v", err)
+	if _, err := jwks.ParseRSAPublicKey(base64.RawURLEncoding.EncodeToString(signing.N.Bytes()), base64.RawURLEncoding.EncodeToString(big.NewInt(int64(signing.E)).Bytes())); err != nil {
+		t.Errorf("2048-bit: ParseRSAPublicKey rejected a valid key: %v", err)
 	}
 
 	// Alongside a 2048-bit key, the short key is skipped: a token signed by it
@@ -749,7 +757,7 @@ func TestA2ADoorDispatchesBetweenTheGoogleAndEntraClasses(t *testing.T) {
 	}
 	// A Google access token with dots of its own is still Google's: the
 	// prefix decides the class, not the JWT shape.
-	if _, code := identify("ya29.c.dotted-token"); code != http.StatusUnauthorized {
+	if _, code := identify(a2aGoogleAccessTokenPrefix + "c.dotted-token"); code != http.StatusUnauthorized {
 		t.Errorf("a dotted Google token: HTTP %d, want 401 from Google's refusal", code)
 	}
 	if tokeninfo.calls.Load() != 2 {
@@ -971,13 +979,8 @@ func TestEntraVerifierSharesOneFetchAcrossConcurrentTokens(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fetches.Add(1)
 		<-release
-		set := entraKeySet{}
-		set.Keys = append(set.Keys, struct {
-			Kty string `json:"kty"`
-			Kid string `json:"kid"`
-			N   string `json:"n"`
-			E   string `json:"e"`
-		}{Kty: "RSA", Kid: entraTestKid, N: base64.RawURLEncoding.EncodeToString(signing.N.Bytes()), E: base64.RawURLEncoding.EncodeToString(big.NewInt(int64(signing.E)).Bytes())})
+		set := testEntraKeySet{}
+		set.Keys = append(set.Keys, testEntraJWK{Kty: "RSA", Kid: entraTestKid, N: base64.RawURLEncoding.EncodeToString(signing.N.Bytes()), E: base64.RawURLEncoding.EncodeToString(big.NewInt(int64(signing.E)).Bytes())})
 		_ = json.NewEncoder(w).Encode(set)
 	}))
 	t.Cleanup(srv.Close)
@@ -1000,11 +1003,11 @@ func TestEntraVerifierSharesOneFetchAcrossConcurrentTokens(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	locked := make(chan struct{})
-	go func() { v.keysMu.Lock(); v.keysMu.Unlock(); close(locked) }()
+	go func() { _ = v.keys.Ready(); close(locked) }()
 	select {
 	case <-locked:
 	case <-time.After(2 * time.Second):
-		t.Error("keysMu is held while the fetch is in flight")
+		t.Error("keys cache lock is held while the fetch is in flight")
 	}
 	close(release)
 	wg.Wait()

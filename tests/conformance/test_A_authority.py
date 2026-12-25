@@ -9893,26 +9893,38 @@ class A3TheA2ADoorsEntraClassAssertsOnlyAVerifiedObjectID(unittest.TestCase):
 
     def test_A3_an_entra_token_is_checked_against_the_tenants_keys_with_the_algorithm_pinned(self) -> None:
         body = h.go_function_body(h.text("a2a_door_entra"), "verify")
-        self.assertRegex(
-            body,
-            r'if header\.Alg != a2aEntraAlgorithm \{\s*return id, fmt\.Errorf\("%w',
-            "a token naming another signing algorithm is no longer refused",
+        self.assertLess(
+            body.index("jwks.ParseRS256(token, a2aEntraMaxTokenBytes)"),
+            body.index("v.keys.Lookup(ctx, tok.Kid)"),
+            "the token header and algorithm are no longer checked before a key is read",
         )
         self.assertLess(
-            body.index("header.Alg != a2aEntraAlgorithm"),
-            body.index("v.key(ctx, header.Kid)"),
-            "the algorithm is no longer pinned before a key is read",
-        )
-        self.assertIn("rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature)", body)
-        self.assertLess(
-            body.index("rsa.VerifyPKCS1v15"),
+            body.index("tok.VerifyClaims(key.PublicKey, &claims)"),
             body.index("v.identity(claims)"),
             "the claims are read before the signature is verified",
         )
+        parse_body = h.go_function_body(h.text("a2a_jwks_token"), "ParseRS256")
+        self.assertRegex(
+            parse_body,
+            r"if header\.Alg != AlgorithmRS256 \{\s*return Token\{\}, ErrUnsupportedAlgorithm",
+            "a token naming another signing algorithm is no longer refused",
+        )
+        verify_body = h.go_function_body(h.text("a2a_jwks_token"), "VerifyClaims")
+        self.assertIn("rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], t.signature)", verify_body)
+        self.assertLess(
+            verify_body.index("rsa.VerifyPKCS1v15"),
+            verify_body.index("json.Unmarshal(payload, dst)"),
+            "the payload is decoded before the signature is verified",
+        )
         self.assertEqual(
-            re.search(r'\ba2aEntraAlgorithm\s*=\s*"([^"]*)"', h.text("a2a_door_entra")).group(1),
+            re.search(r'\bAlgorithmRS256\s*=\s*"([^"]*)"', h.text("a2a_jwks")).group(1),
             "RS256",
             "the pinned algorithm is no longer RS256",
+        )
+        self.assertRegex(
+            h.text("a2a_door_entra"),
+            r"\ba2aEntraAlgorithm\s*=\s*jwks\.AlgorithmRS256\b",
+            "a2aEntraAlgorithm no longer aliases jwks.AlgorithmRS256",
         )
 
     def test_A3_an_entra_token_is_bound_to_the_tenant_and_the_application(self) -> None:
@@ -9942,13 +9954,24 @@ class A3TheA2ADoorsEntraClassAssertsOnlyAVerifiedObjectID(unittest.TestCase):
         body = h.go_function_body(h.text("a2a_door_entra"), "verify")
         self.assertRegex(
             body,
-            r"if !entraTokenShaped\(token\) \{\s*return id, fmt\.Errorf",
+            r"tok, err := jwks\.ParseRS256\(token, a2aEntraMaxTokenBytes\)\s*if err != nil \{\s*return id, entraParseError\(err\)",
             "a bearer not shaped like a JWT is no longer refused before anything is read",
         )
         self.assertLess(
-            body.index("entraTokenShaped(token)"),
-            body.index("v.key("),
+            body.index("jwks.ParseRS256(token, a2aEntraMaxTokenBytes)"),
+            body.index("v.keys.Lookup("),
             "the shape check no longer runs before the key lookup",
+        )
+        parse_body = h.go_function_body(h.text("a2a_jwks_token"), "ParseRS256")
+        self.assertRegex(
+            parse_body,
+            r"if !isBase64URLSegment\(s\) \{\s*return Token\{\}, ErrMalformedToken",
+            "a non-base64url segment is no longer refused before decoding",
+        )
+        self.assertLess(
+            parse_body.index("isBase64URLSegment(s)"),
+            parse_body.index("base64.RawURLEncoding.DecodeString(segments[0])"),
+            "the base64url shape check no longer runs before header decoding",
         )
 
     def test_A3_the_entra_class_admits_only_a_prefixed_allowlisted_object_id(self) -> None:
