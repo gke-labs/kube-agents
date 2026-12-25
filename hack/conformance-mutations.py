@@ -2227,6 +2227,17 @@ MUTATIONS: list[Mutation] = [
         "reaches the broker's listing",
     ),
     Mutation(
+        "A3-listing-none-watch-profile-entry-off-its-pin",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "listing-none-watch" }}\n',
+         "      path: /opt/kube-agents/scripts/helpers/listing_none_watch_row.py\n"),
+        "test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path",
+        "name the profile's entry by the _row.py convention the other helper "
+        "ports use, since the profile is the chart's own -- until the entry "
+        "the broker's listing grant trusts runs a file the image never vetted, "
+        "or the admission policy refuses the chart's own helpers profile",
+    ),
+    Mutation(
         "A3-listing-none-watch-switch-ignored",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not listing_none_watch_routes_on():\n        return False\n",

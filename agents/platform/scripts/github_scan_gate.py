@@ -102,6 +102,34 @@ import clean_merges
 import forge
 import gitops_workspace
 import kubeagents_switches
+# The listing_none sweep's notice texts, times and record keys, shared with the
+# helpers row that takes the sweep's place, so the two say the same.
+from listing_none_watch import (
+    LISTING_NONE_CAUSE,
+    LISTING_NONE_CAUSE_DEFAULT,
+    LISTING_NONE_COUNTED,
+    LISTING_NONE_FIX,
+    LISTING_NONE_FIX_DEFAULT,
+    LISTING_NONE_HELD,
+    LISTING_NONE_HELD_AT_FORMAT,
+    LISTING_NONE_HELD_NO_BOUND,
+    LISTING_NONE_HELD_REPEAT_AFTER,
+    LISTING_NONE_NOTICE_AFTER,
+    LISTING_NONE_NOTICE_MAX_NAMED,
+    LISTING_NONE_NOW_HELD,
+    LISTING_NONE_NOW_HELD_NO_BOUND,
+    LISTING_NONE_PARTS_SEPARATOR,
+    LISTING_NONE_RECORD_HELD_AT_KEY,
+    LISTING_NONE_RECORD_HELD_KEY,
+    LISTING_NONE_RECORD_HELD_VALUE,
+    LISTING_NONE_ROW,
+    LISTING_NONE_ROW_DEFAULT,
+    LISTING_NONE_ROW_MORE,
+    LISTING_NONE_ROW_ONE_MORE,
+    LISTING_NONE_SEVERAL,
+    LISTING_NONE_SEVERAL_COUNTED,
+    LISTING_NONE_SEVERAL_FIX,
+)
 import post_merge_check
 import post_merge_report
 import post_merge_stepdown
@@ -453,6 +481,9 @@ PR_SWEEP_SINCE = "since"
 # it, so a broker restart, which empties the broker's list for a pass, posts
 # nothing twice.
 #
+# The notice's texts, times and record keys live in listing_none_watch.py,
+# the helpers script row that takes this sweep's place (imported above).
+#
 # The sweep asks only on an install whose incident count reads the listing
 # (`incident_count_runs` in credential_proxy.py): the opt-in
 # INCIDENT_PR_OPT_IN_ENV on and a limit above 0 in INCIDENT_PR_LIMIT_ENV, the
@@ -495,77 +526,12 @@ LISTING_ROW_SOURCE_FIELD = "source"
 LISTING_ROW_SOURCE_REPO_FIELD = "sourceRepo"
 LISTING_ROW_LABELS_FIELD = "labels"
 LISTING_KEY_SEPARATOR = ":"
-LISTING_NONE_NOTICE_AFTER = timedelta(days=1)
-LISTING_NONE_NOTICE_MAX_NAMED = 5
 LISTING_NONE_RECORD = Path("github-repo-watcher") / "listing-none-notices.json"
 # The record is written beside itself under a name of this form, then renamed.
 LISTING_NONE_RECORD_TMP_PREFIX = ".listing-none-notices."
 LISTING_NONE_RECORD_TMP_SUFFIX = ".tmp"
-# No repository's key can be this: a key holds LISTING_KEY_SEPARATOR.
-LISTING_NONE_RECORD_HELD_KEY = "held"
-LISTING_NONE_RECORD_HELD_VALUE = "true"
-LISTING_NONE_RECORD_HELD_AT_KEY = "heldAt"
-LISTING_NONE_HELD_REPEAT_AFTER = timedelta(days=1)
-LISTING_NONE_HELD_AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-LISTING_NONE_CAUSE_DEFAULT = "⚠️ **{repo}:** Kage hasn't been able to list this repository on {forge} for a day."
-LISTING_NONE_CAUSE = {
-    "not_found": (
-        "⚠️ **{repo}:** Kage hasn't been able to list this repository for a day, and {forge} now refuses to "
-        "show it: it is gone, renamed, or hidden from Kage's credentials."
-    ),
-}
-LISTING_NONE_FIX_DEFAULT = "An admin needs to check the repository, or remove it from the `repositories` list."
-LISTING_NONE_FIX = {
-    "not_found": (
-        "An admin needs to fix the repository's name or its access, or remove it from the `repositories` list."
-    ),
-}
-# What the broker does with the repository: counts it at what it last knew
-# within the bound, answers unknown past it.
-LISTING_NONE_COUNTED = "Kage counts the pull requests of its own that it last saw there."
-LISTING_NONE_HELD = (
-    "Too many repositories are in that state for Kage to count them from what it last saw, so while an "
-    "incident limit is set Kage opens no automatic incident pull requests."
-)
-# An install of so few repositories that the broker's bound is none at all:
-# "too many" would be one, and nothing there is counted from what was last seen.
-LISTING_NONE_HELD_NO_BOUND = (
-    "With this few repositories Kage does not count one it can't list from what it last saw, so while an "
-    "incident limit is set Kage opens no automatic incident pull requests."
-)
-# A post of more than one repository: the first line, then one row for each
-# named repository and one for the rest.
-LISTING_NONE_SEVERAL = "⚠️ **Kage hasn't been able to list {count} repositories for a day.** {effect} {fix}"
-LISTING_NONE_SEVERAL_COUNTED = "Kage counts the pull requests of its own that it last saw in each."
-LISTING_NONE_SEVERAL_FIX = (
-    "An admin needs to check each repository's name and access, or remove it from the `repositories` list."
-)
-LISTING_NONE_ROW_DEFAULT = "• **{repo}** on {forge}"
-LISTING_NONE_ROW = {
-    "not_found": (
-        "• **{repo}** on {forge}, which now refuses to show it: it is gone, renamed, or hidden from Kage's "
-        "credentials"
-    ),
-}
-LISTING_NONE_ROW_MORE = "• {count} more: the credential broker's log names each one"
-LISTING_NONE_ROW_ONE_MORE = "• 1 more: the credential broker's log names it"
-# The bound crossed with no new repository to post about.
-LISTING_NONE_NOW_HELD = (
-    "⚠️ **Automatic incident pull requests are on hold:** too many repositories can't be listed for Kage to "
-    "count them from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
-    "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
-    "can list them again."
-)
-# The same line on an install whose bound is none at all, where "too many" would be one.
-LISTING_NONE_NOW_HELD_NO_BOUND = (
-    "⚠️ **Automatic incident pull requests are on hold:** with this few repositories Kage does not count one "
-    "it can't list from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
-    "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
-    "can list them again."
-)
 # A key is `type:host/path`: the host ends at the first of these after the type.
 LISTING_KEY_HOST_SEPARATOR = "/"
-LISTING_NONE_PARTS_SEPARATOR = " "
 
 # Decision Memory proposal sweep constants (declared above the first function per
 # .agents/rules/core_engineering.md).
