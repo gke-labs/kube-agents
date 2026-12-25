@@ -64,7 +64,7 @@ func TestASessionPodCarriesTheHarnessOnlyWhenNamedAndTheWaiverEmptyAlways(t *tes
 		cs := k8sfake.NewSimpleClientset()
 		s := &podSpawner{cfg: &cfg, client: cs, log: slog.Default()}
 		rec := &SessionRecord{Key: "k", ContextID: "ctx", BusSession: "pod", Addressee: "pod"}
-		if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1, false); err != nil {
 			t.Fatal(err)
 		}
 		pod, err := cs.CoreV1().Pods(ns).Get(context.Background(), "pod", metav1.GetOptions{})

@@ -1619,7 +1619,7 @@ type fakeSpawner struct {
 	maxLive    int
 }
 
-func (s *fakeSpawner) Reusable(_ context.Context, podName string) (bool, error) {
+func (s *fakeSpawner) Reusable(_ context.Context, podName string, _ bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.reusableErr != nil {
@@ -1710,18 +1710,19 @@ func (s *fakeSpawner) setSessionPods(p ...sessionPod) {
 }
 
 type fakeSpawn struct {
-	Session   string
-	TaskID    string
-	OriginSeq uint64
+	Session     string
+	TaskID      string
+	OriginSeq   uint64
+	ClusterView bool
 }
 
-func (s *fakeSpawner) Spawn(_ context.Context, rec *SessionRecord, taskID, _ string, originSeq uint64) (string, error) {
+func (s *fakeSpawner) Spawn(_ context.Context, rec *SessionRecord, taskID, _ string, originSeq uint64, clusterView bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.spawnErr != nil {
 		return "", s.spawnErr
 	}
-	s.spawns = append(s.spawns, fakeSpawn{Session: rec.BusSession, TaskID: taskID, OriginSeq: originSeq})
+	s.spawns = append(s.spawns, fakeSpawn{Session: rec.BusSession, TaskID: taskID, OriginSeq: originSeq, ClusterView: clusterView})
 	if s.liveSpawns {
 		s.live++
 		s.maxLive = max(s.maxLive, s.live)

@@ -816,7 +816,7 @@ func TestAReusedPodIsSpawnedWithTheFlagTheLifetimeAndThePerTaskTool(t *testing.T
 			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-wake", Addressee: "chat-otter-wake",
 				SessionRouted: !tc.fixedRoute, Tasks: []TaskRef{{ID: "task-w", Role: taskRoleWake}}}
-			if _, err := s.Spawn(context.Background(), rec, "task-w", "", 1); err != nil {
+			if _, err := s.Spawn(context.Background(), rec, "task-w", "", 1, false); err != nil {
 				t.Fatal(err)
 			}
 			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-wake", metav1.GetOptions{})
@@ -883,7 +883,7 @@ func TestReusableJudgesThePodAgainstTheGatewaysEffectiveHarness(t *testing.T) {
 			if _, err := cs.CoreV1().Pods("test-ns").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			got, err := s.Reusable(context.Background(), pod.Name)
+			got, err := s.Reusable(context.Background(), pod.Name, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -957,7 +957,7 @@ func TestPodReusable(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := base()
 			tc.mutate(p)
-			if got := podReusable(p, "tls-1", tc.runtimeClass, "core-agent", deadline, now); got != tc.want {
+			if got := podReusable(p, "tls-1", tc.runtimeClass, "core-agent", deadline, false, now); got != tc.want {
 				t.Errorf("podReusable = %v, want %v", got, tc.want)
 			}
 		})
