@@ -38,6 +38,7 @@ const (
 	ToolTaskControl         = "task_control"
 	ToolReadTopics          = "read_topics"
 	ToolInspectPR           = "inspect_pr"
+	ToolVerifyPR            = "verify_pr"
 	ToolPollEvents          = "poll_events"
 )
 
@@ -257,6 +258,10 @@ type ServerOptions struct {
 	// VersionText is what --version prints: the binary's name and the release or commit
 	// it was built for. Empty prints the MCP server name and version initialize reports.
 	VersionText string
+	// VerifyCommand overrides the local command invoked by verify_pr (for example
+	// []string{"python3", "/path/to/kube_agents_verify.py"}). When empty, verify_pr
+	// resolves KUBE_AGENTS_VERIFY_SCRIPT or `kube-agents-verify` on PATH.
+	VerifyCommand []string
 }
 
 type gatewayBridgeSession struct {
@@ -634,11 +639,12 @@ func (g *gatewayBridgeSession) queryRemoteSwarm(ctx context.Context, swarmReq an
 
 // Server implements the kube-agents Model Context Protocol (MCP) thin bridge over stdio.
 type Server struct {
-	store      *ConfigStore
-	cluster    ClusterAccess
-	runner     CommandRunner
-	apiBaseURL string
-	host       HostIntegration
+	store         *ConfigStore
+	cluster       ClusterAccess
+	runner        CommandRunner
+	verifyCommand []string
+	apiBaseURL    string
+	host          HostIntegration
 	// stepStreaming is never empty: NewServer turns an empty setting into StepStreamingAuto.
 	stepStreaming StepStreaming
 
@@ -737,6 +743,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		store:                store,
 		cluster:              cluster,
 		runner:               opts.Runner,
+		verifyCommand:        slices.Clone(opts.VerifyCommand),
 		apiBaseURL:           opts.APIBaseURL,
 		host:                 opts.Host,
 		inFlightCancels:      make(map[string]context.CancelFunc),
@@ -1269,6 +1276,8 @@ func (s *Server) CallTool(ctx context.Context, name string, rawArgs json.RawMess
 		text, err = s.handleReadTopics(ctx, rawArgs)
 	case ToolInspectPR:
 		text, err = s.handleInspectPR(ctx, rawArgs)
+	case ToolVerifyPR:
+		text, err = s.handleVerifyPR(ctx, rawArgs)
 	case ToolPollEvents:
 		if s.host != nil {
 			text, err = s.host.HandlePollEvents(ctx, s, rawArgs)

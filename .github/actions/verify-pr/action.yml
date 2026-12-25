@@ -1,0 +1,257 @@
+name: kube-agents Pre-Merge Verification
+description: >-
+  Run deterministic Decision Memory (OKF DEC-*/LES-* guards) and 4-axis PR risk
+  classification against GitOps manifest changes with zero LLM calls and zero
+  cluster write permissions.
+
+inputs:
+  repo-root:
+    description: Target GitOps repository root to verify.
+    required: false
+    default: "."
+  base-ref:
+    description: >-
+      Git base revision to diff against (defaults to the pull request base SHA
+      when triggered by pull_request).
+    required: false
+    default: "${{ github.event.pull_request.base.sha }}"
+  head-ref:
+    description: Git head revision to verify when base-ref is used.
+    required: false
+    default: "HEAD"
+  files:
+    description: >-
+      Optional newline- or space-separated list of repository-relative manifest
+      files or directories to verify instead of (or in addition to) base-ref.
+    required: false
+    default: ""
+  knowledge-root:
+    description: >-
+      Optional override directory holding OKF knowledge/ records (defaults to
+      the base-ref git tree when base-ref is set, otherwise repo-root).
+    required: false
+    default: ""
+  fail-on:
+    description: >-
+      Exit non-zero when verdict reaches this level: block (default), warn, or
+      never.
+    required: false
+    default: "block"
+  max-risk:
+    description: >-
+      Optional deterministic risk ceiling (low, medium, high, or critical); a
+      higher tier or unknown fails closed as block.
+    required: false
+    default: ""
+  post-merge-marker:
+    description: >-
+      Emit a structured <!-- kube-agents:verify-pr ... --> pre-merge
+      verification metadata trailer (recording post_merge_check_mode for
+      external or future post-merge watchers) in the summary and outputs
+      without granting CI cluster credentials.
+    required: false
+    default: "false"
+  post-merge-mode:
+    description: >-
+      Value for post_merge_check_mode recorded in the verification trailer
+      (report or silent).
+    required: false
+    default: "report"
+  write-summary:
+    description: Append the Markdown verification report to GITHUB_STEP_SUMMARY.
+    required: false
+    default: "true"
+  report-path:
+    description: >-
+      File path where the structured JSON verification report is written
+      (defaults to a file under runner.temp).
+    required: false
+    default: ""
+  python-version:
+    description: Python version to configure on the runner.
+    required: false
+    default: "3.13"
+
+outputs:
+  verdict:
+    description: Overall verification verdict (pass, warn, or block).
+    value: ${{ steps.verify.outputs.verdict }}
+  risk-tier:
+    description: >-
+      Deterministic PR risk level (low, medium, high, critical, or unknown).
+    value: ${{ steps.verify.outputs.risk-tier }}
+  blocked-count:
+    description: Number of blocking findings.
+    value: ${{ steps.verify.outputs.blocked-count }}
+  warn-count:
+    description: Number of warnings.
+    value: ${{ steps.verify.outputs.warn-count }}
+  report-path:
+    description: Path to the written JSON verification report.
+    value: ${{ steps.verify.outputs.report-path }}
+  post-merge-marker:
+    description: >-
+      Rendered <!-- kube-agents:verify-pr ... --> HTML comment verification
+      metadata trailer when post-merge-marker is true (empty otherwise).
+    value: ${{ steps.verify.outputs.post-merge-marker }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Ensure PyYAML is installed
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        ACTION_REPO_ROOT="$(cd "$ACTION_PATH/../../.." && pwd)"
+        if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+          PYYAML_REQ="$(mktemp)"
+          trap 'rm -f "$PYYAML_REQ"' EXIT
+          awk '/^pyyaml==/{found=1} found{print; if(!/\\$/) exit}' \
+            "$ACTION_REPO_ROOT/tests/conformance/requirements.txt" > "$PYYAML_REQ"
+          if [ ! -s "$PYYAML_REQ" ]; then
+            echo "::error::Could not locate pinned pyyaml requirement in tests/conformance/requirements.txt"
+            exit 2
+          fi
+          python3 -m pip install --quiet --disable-pip-version-check \
+            --require-hashes --no-deps -r "$PYYAML_REQ"
+        fi
+
+    - name: Run kube-agents deterministic verification
+      id: verify
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_REPO_ROOT: ${{ inputs.repo-root }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_HEAD_REF: ${{ inputs.head-ref }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_KNOWLEDGE_ROOT: ${{ inputs.knowledge-root }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_MAX_RISK: ${{ inputs.max-risk }}
+        INPUT_POST_MERGE_MARKER: ${{ inputs.post-merge-marker }}
+        INPUT_POST_MERGE_MODE: ${{ inputs.post-merge-mode }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+        INPUT_REPORT_PATH: ${{ inputs.report-path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        ACTION_REPO_ROOT="$(cd "$ACTION_PATH/../../.." && pwd)"
+        VERIFIER="$ACTION_REPO_ROOT/scripts/kube_agents_verify.py"
+
+        REPORT_PATH="$INPUT_REPORT_PATH"
+        if [ -z "$REPORT_PATH" ]; then
+          REPORT_PATH="${RUNNER_TEMP_DIR:-/tmp}/kube-agents-verify-report.json"
+        fi
+
+        RESOLVED_BASE="$INPUT_BASE_REF"
+        if [ -n "$RESOLVED_BASE" ]; then
+          case "$RESOLVED_BASE" in
+            -*)
+              echo "::error::Invalid base-ref starting with '-': $RESOLVED_BASE"
+              exit 2
+              ;;
+          esac
+          if ! git -C "$INPUT_REPO_ROOT" rev-parse --verify "${RESOLVED_BASE}^{commit}" >/dev/null 2>&1; then
+            if git -C "$INPUT_REPO_ROOT" fetch --no-tags --depth=1 origin -- "$RESOLVED_BASE" >/dev/null 2>&1; then
+              if git -C "$INPUT_REPO_ROOT" rev-parse --verify "${RESOLVED_BASE}^{commit}" >/dev/null 2>&1; then
+                :
+              elif git -C "$INPUT_REPO_ROOT" rev-parse --verify "origin/${RESOLVED_BASE}^{commit}" >/dev/null 2>&1; then
+                RESOLVED_BASE="origin/${RESOLVED_BASE}"
+              elif git -C "$INPUT_REPO_ROOT" rev-parse --verify "FETCH_HEAD^{commit}" >/dev/null 2>&1; then
+                RESOLVED_BASE="FETCH_HEAD"
+              else
+                echo "::error::Fetched base-ref '$RESOLVED_BASE' but could not resolve it to a commit"
+                exit 2
+              fi
+            else
+              echo "::error::Could not resolve or fetch base-ref '$RESOLVED_BASE'"
+              exit 2
+            fi
+          fi
+        fi
+
+        ARGS=(
+          "--repo-root" "$INPUT_REPO_ROOT"
+          "--format" "markdown"
+          "--fail-on" "$INPUT_FAIL_ON"
+          "--output-file" "$REPORT_PATH"
+        )
+        if [ -n "$RESOLVED_BASE" ]; then
+          ARGS+=("--base-ref" "$RESOLVED_BASE" "--head-ref" "$INPUT_HEAD_REF")
+        fi
+        if [ -n "$INPUT_KNOWLEDGE_ROOT" ]; then
+          ARGS+=("--knowledge-root" "$INPUT_KNOWLEDGE_ROOT")
+        fi
+        if [ -n "$INPUT_MAX_RISK" ]; then
+          ARGS+=("--max-risk" "$INPUT_MAX_RISK")
+        fi
+        if [ "${INPUT_POST_MERGE_MARKER,,}" = "true" ]; then
+          ARGS+=("--post-merge-marker" "--post-merge-mode" "$INPUT_POST_MERGE_MODE")
+        fi
+        if [ "${INPUT_WRITE_SUMMARY,,}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          ARGS+=("--summary-file" "$GITHUB_STEP_SUMMARY")
+        fi
+        if [ -n "$INPUT_FILES" ]; then
+          FILES_LIST_TMP="$(mktemp)"
+          trap 'rm -f "$FILES_LIST_TMP"' EXIT
+          python3 - "$FILES_LIST_TMP" <<'PY'
+        import os, shlex, sys
+        items = [item for item in shlex.split(os.environ.get("INPUT_FILES", "")) if item]
+        with open(sys.argv[1], "wb") as handle:
+            for item in items:
+                handle.write(item.encode("utf-8") + b"\x00")
+        PY
+          mapfile -d '' -t FILE_ITEMS < "$FILES_LIST_TMP"
+          rm -f "$FILES_LIST_TMP"
+          if [ "${#FILE_ITEMS[@]}" -gt 0 ]; then
+            ARGS+=("--files" "${FILE_ITEMS[@]}")
+          fi
+        fi
+
+        set +e
+        python3 "$VERIFIER" "${ARGS[@]}"
+        VERIFY_RC=$?
+        set -e
+
+        if [ -f "$REPORT_PATH" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+          REPORT_PATH="$REPORT_PATH" python3 - <<'PY'
+        import json
+        import os
+        import uuid
+
+        report_path = os.environ["REPORT_PATH"]
+        if "\n" in report_path or "\r" in report_path:
+            raise ValueError("report-path must not contain line breaks")
+        output_path = os.environ["GITHUB_OUTPUT"]
+        with open(report_path, encoding="utf-8") as handle:
+            report = json.load(handle)
+
+        verdict = str(report.get("verdict") or "block")
+        risk_tier = str((report.get("risk") or {}).get("risk_level") or "unknown")
+        counts = report.get("counts") or {}
+        blocked_count = str(int(counts.get("blocked") or 0))
+        warn_count = str(int(counts.get("warnings") or 0))
+        marker = str((report.get("post_merge_watch") or {}).get("marker") or "")
+
+        delim = f"EOF_{uuid.uuid4().hex}"
+        while delim in marker:
+            delim = f"EOF_{uuid.uuid4().hex}"
+
+        with open(output_path, "a", encoding="utf-8") as out:
+            out.write(f"verdict={verdict}\n")
+            out.write(f"risk-tier={risk_tier}\n")
+            out.write(f"blocked-count={blocked_count}\n")
+            out.write(f"warn-count={warn_count}\n")
+            out.write(f"report-path={report_path}\n")
+            out.write(f"post-merge-marker<<{delim}\n{marker}\n{delim}\n")
+        PY
+        fi
+
+        exit "$VERIFY_RC"

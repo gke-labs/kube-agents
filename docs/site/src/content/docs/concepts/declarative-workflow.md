@@ -98,6 +98,8 @@ Nothing the helper runs stages a file the agent did not name. `commit` records t
 
 Sending a branch up is **fast-forward only**: a second round on the same branch extends it, and a branch somebody else has moved since you read it is refused by name rather than overwritten. The one thing the helper removes from the forge is a spent branch, the agent's own branch left behind by a closed or squash-merged pull request, so the name can be used again. The broker refuses the delete for anything else, under the rule in [Security and IAM](/reference/security-and-iam/#secure-write-path-gitops).
 
+For pull requests opened by developers or external coding agents outside the Platform Agent, see [Pre-merge pull request verification](/deploy/pr-verification/), which runs the same Decision Memory guards and deterministic risk rules via CLI, GitHub Action, or MCP.
+
 ### Size ceilings on the working copy
 
 In step 1 the credential broker clones the repository and sends its history to the agent as one bundle. The clone and the bundle each have a size ceiling. The broker refuses a repository over either one with a code, `prepare` fails, and no working copy is made.
