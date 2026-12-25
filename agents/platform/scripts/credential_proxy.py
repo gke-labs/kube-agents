@@ -11080,6 +11080,9 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
+# A credential carrying a permit whose task check (check_task_revocation) did
+# not answer ok.
+RULE_TASK_CREDENTIAL_ENDED = "caller.task-credential-ended"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES and
 # FINDINGS_READ_ROUTES.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
@@ -11110,6 +11113,13 @@ class TaskCredentialRefused(Exception):
     """
 
 
+class TaskCredentialEnded(TaskCredentialRefused):
+    """The revocation process did not answer ok for a permit credential's task check.
+
+    Refused as any task credential is, under RULE_TASK_CREDENTIAL_ENDED.
+    """
+
+
 class ProfileTaskGate:
     """Verify a profile caller's task credential and bind it to the caller.
 
@@ -11124,11 +11134,22 @@ class ProfileTaskGate:
         identities: "Mapping[str, Any] | ProfileIdentities",
         max_lifetime_raw: str | None,
         clock: Callable[[], float] = time.time,
+        task_ends: bool = False,
+        revocation_socket: str | None = None,
+        revocation_timeout: float | None = None,
     ) -> None:
         import task_credential
 
         self._verifier = task_credential
         self.trusted = trusted
+        # The task check (check_end): asked when the revocation process runs
+        # its task half (TASK_REVOCATIONS_ENV), for a credential with a permit.
+        # None is the default socket and timeout, defined below this class.
+        self.task_ends = task_ends
+        self.revocation_socket = SESSION_REVOCATIONS_SOCKET if revocation_socket is None else revocation_socket
+        self.revocation_timeout = (
+            SESSION_REVOCATIONS_TIMEOUT_SECONDS if revocation_timeout is None else revocation_timeout
+        )
         # The authenticator's map, so the two bind to the same entries,
         # including after a reload of the file.
         self._identities = (
@@ -11153,6 +11174,16 @@ class ProfileTaskGate:
         self._identities = ProfileIdentities.fixed(identities)
 
     def admit(self, principal: Principal, token: str | None, carry_schedule_claims: bool = False) -> Principal:
+        """``principal`` with its task, or unchanged when no credential came (``_admit``).
+
+        A credential ``_admit`` admits that carries a permit is then held to
+        its task check (``check_end``), which raises TaskCredentialEnded.
+        """
+        admitted = self._admit(principal, token, carry_schedule_claims)
+        self.check_end(admitted)
+        return admitted
+
+    def _admit(self, principal: Principal, token: str | None, carry_schedule_claims: bool) -> Principal:
         """``principal`` with its task, or unchanged when no credential came.
 
         Raises TaskCredentialRefused for a credential that is present and
@@ -11283,6 +11314,19 @@ class ProfileTaskGate:
             carry_schedule_claims,
         )
 
+    def check_end(self, principal: Principal) -> None:
+        """Return if the admitted credential needs no task check or passes it; raise TaskCredentialEnded otherwise.
+
+        Asked per request, by ``admit`` once the credential is admitted, for a
+        credential that carries any permit, when the revocation process runs
+        its task half (``task_ends``). A credential without a permit, or no
+        task, is never asked about.
+        """
+        task = principal.task
+        if task is None or not getattr(task, "permits", None) or not self.task_ends:
+            return
+        check_task_revocation(self.revocation_socket, task.jti, task.issued_at, self.revocation_timeout)
+
 
 def build_profile_gate(
     authenticator: NullAuthenticator | ServiceAccountAuthenticator,
@@ -11312,7 +11356,10 @@ def build_profile_gate(
         trusted=trusted,
         identities=getattr(authenticator, "profile_source", None) or authenticator.profile_identities,
         max_lifetime_raw=os.getenv(TASK_CREDENTIAL_MAX_LIFETIME_ENV),
+        task_ends=os.getenv(TASK_REVOCATIONS_ENV, "") == "1",
     )
+    if not gate.task_ends:
+        LOGGER.info("%s is not \"1\"; the task check is not asked", TASK_REVOCATIONS_ENV)
     if gate.lifetime_problem is not None:
         LOGGER.error("%s; every profile task credential is refused", gate.lifetime_problem)
     return gate
@@ -11341,6 +11388,16 @@ SESSION_REVOCATIONS_MAX_ANSWER_BYTES = 4096
 # The longest refusal reason taken from the revocation check's answer into
 # the broker's own refusal.
 SESSION_REVOCATIONS_MAX_REASON_CHARS = 200
+# The same process's task check (`GET /check?kind=task&jti=...&iat=...`), on
+# the same socket: start-services.sh runs its task half where the operator
+# sets this to "1", beside the task-signing key (A2A_TASK_REVOCATIONS,
+# credentialProxyTaskRevocationsEnabled). A task credential that carries a
+# permit is honoured only when the task check answers ok for its jti and iat:
+# its task has not ended, and the process has been subscribed to task ends
+# since before it was issued. Without the variable the broker does not ask
+# (ProfileTaskGate.check_end).
+TASK_REVOCATIONS_ENV = "A2A_TASK_REVOCATIONS"
+TASK_REVOCATIONS_KIND = "task"
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -11361,15 +11418,19 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float) -> None:
-    """Return if the revocation process honours this credential; raise TaskCredentialRefused otherwise.
+def _ask_revocations(
+    path: str, fields: Mapping[str, str], timeout: float, what: str, jti: str, refused: type[Exception],
+    kind: str | None = None,
+) -> None:
+    """Return if the revocation process answers 200 ``{"ok": true}`` to ``/check?<fields>``; raise ``refused`` otherwise.
 
     Every way the answer is not a 200 carrying ``{"ok": true}`` refuses: no
     socket, a timeout, any other status, a body that is not that JSON. The
-    process is the only thing that knows whether the turn has ended, so not
-    hearing from it is not hearing "no".
+    process is the only thing that knows whether the credential has ended, so
+    not hearing from it is not hearing "no". ``what`` names the check and the
+    credential in the refusal.
     """
-    query = urllib.parse.urlencode({"jti": jti, "iat": str(int(issued_at))})
+    query = urllib.parse.urlencode(fields)
     connection = _UnixHTTPConnection(path, timeout)
     try:
         connection.request("GET", "/check?" + query)
@@ -11377,8 +11438,8 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
         status = response.status
         body = response.read(SESSION_REVOCATIONS_MAX_ANSWER_BYTES + 1)
     except Exception as exc:  # noqa: BLE001 - any failure refuses the credential
-        raise TaskCredentialRefused(
-            f"the session revocation check did not answer ({type(exc).__name__}) (jti {jti})"
+        raise refused(
+            f"the {what} revocation check did not answer ({type(exc).__name__}) (jti {jti})"
         ) from exc
     finally:
         connection.close()
@@ -11389,9 +11450,39 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
         answer = None
     if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
         reason = answer["reason"][:SESSION_REVOCATIONS_MAX_REASON_CHARS]
-    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
+    # A kind the caller asked about must come back in the answer: a process
+    # that predates the kind answers as the session check does, with none.
+    kind_answered = kind is None or (isinstance(answer, dict) and answer.get("kind") == kind)
+    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True or not kind_answered:
         detail = f": {reason}" if reason else f" (status {status})"
-        raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
+        raise refused(f"the {what} credential is revoked or cannot be checked{detail} (jti {jti})")
+
+
+def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float) -> None:
+    """Return if the revocation process honours this session credential; raise TaskCredentialRefused otherwise.
+
+    The session check, which names no kind (_ask_revocations).
+    """
+    _ask_revocations(
+        path, {"jti": jti, "iat": str(int(issued_at))}, timeout, "session", jti, TaskCredentialRefused,
+    )
+
+
+def check_task_revocation(path: str, jti: str, issued_at: int, timeout: float) -> None:
+    """Return if the revocation process honours this task credential; raise TaskCredentialEnded otherwise.
+
+    The task check, ``kind=task``, answered as the session check is
+    (_ask_revocations).
+    """
+    _ask_revocations(
+        path,
+        {"kind": TASK_REVOCATIONS_KIND, "jti": jti, "iat": str(int(issued_at))},
+        timeout,
+        "task",
+        jti,
+        TaskCredentialEnded,
+        kind=TASK_REVOCATIONS_KIND,
+    )
 
 
 # The schedule tool's relay (cron epic #4685, piece 4): the revocation
@@ -24129,7 +24220,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
         ``caller.namespace-credential-route``. The line of each of these four
         refusals carries the tool-execution audit mapping with the rule and
-        the task keys of the credential (`_route_policy_audit`).
+        the task keys of the credential (`_route_policy_audit`). A credential
+        that carries a permit is also held to its task check
+        (ProfileTaskGate.check_end), refused under
+        ``caller.task-credential-ended``.
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -24160,7 +24254,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
-                    "rule": RULE_TASK_CREDENTIAL,
+                    "rule": RULE_TASK_CREDENTIAL_ENDED if isinstance(exc, TaskCredentialEnded) else RULE_TASK_CREDENTIAL,
                     "message": f"The task credential was refused: {exc}.",
                 },
             )

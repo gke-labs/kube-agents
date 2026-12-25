@@ -29,6 +29,7 @@ from unittest import mock
 import credential_proxy
 import task_credential
 from credential_proxy import CredentialProxyHandler, Policy
+import test_credential_proxy_profile as profile_tests
 from test_credential_proxy_profile import _RecordingExecutor, _StubAuthenticator
 
 FIXTURES = Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "session_fixtures.json"
@@ -51,6 +52,10 @@ SESSION_SA = "system:serviceaccount:kubeagents-system:test-agent-a2a-session"
 SESSION_POD = "chat-session-abc12"
 POD_UID = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
 PROFILE_SA = "system:serviceaccount:kubeagents-profiles:agentprofile-chat-read"
+# Profile credentials that carry a permit (credential_proxy_fixtures.json).
+PERMIT = profile_tests.CASES["a permit"]
+UNATTENDED = profile_tests.CASES["the unattended permit, a builtin schedule trigger with a stream"]
+UNATTENDED_REPORT = profile_tests.CASES["the unattended permit on a report credential"]
 
 
 class _RevocationHandler(BaseHTTPRequestHandler):
@@ -312,6 +317,25 @@ class SessionRouteTest(unittest.TestCase):
                 self.revocations.answer = (status, body)
                 self.assert_refused(*self.post(token=SESSION["token"]))
 
+    def test_the_session_refusals_say_what_they_always_said(self):
+        # The session check's messages, pinned: the shared client
+        # (_ask_revocations) must keep them word for word.
+        path = self.revocations.server_address
+        self.revocations.answer = (200, b'{"ok":false,"reason":"its turn has ended"}')
+        with self.assertRaises(credential_proxy.TaskCredentialRefused) as refused:
+            credential_proxy.check_session_revocation(path, "j1", 1, 1.0)
+        self.assertEqual("the session credential is revoked or cannot be checked: its turn has ended (jti j1)",
+                         str(refused.exception))
+        self.revocations.answer = (500, b"boom")
+        with self.assertRaises(credential_proxy.TaskCredentialRefused) as refused:
+            credential_proxy.check_session_revocation(path, "j2", 1, 1.0)
+        self.assertEqual("the session credential is revoked or cannot be checked (status 500) (jti j2)",
+                         str(refused.exception))
+        with self.assertRaises(credential_proxy.TaskCredentialRefused) as refused:
+            credential_proxy.check_session_revocation(path + ".absent", "j3", 1, 1.0)
+        self.assertRegex(str(refused.exception), r"^the session revocation check did not answer \(\w+\) \(jti j3\)$")
+        self.assertNotIsInstance(refused.exception, credential_proxy.TaskCredentialEnded)
+
     def test_no_socket_refuses_the_credential(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -472,6 +496,217 @@ class SessionGateEnvironmentTest(unittest.TestCase):
 
     def test_the_two_env_names_agree_across_modules(self):
         self.assertEqual(task_credential.SESSION_SIGNING_KEYS_ENV, credential_proxy.SESSION_SIGNING_KEYS_ENV)
+
+
+
+
+# The task check's ok answer echoes its kind (#10497's revocation process).
+TASK_OK = b'{"ok":true,"kind":"task"}'
+
+
+class TaskEndCheckTest(unittest.TestCase):
+    """The task check (check_task_revocation) for a profile caller's credential that carries a permit.
+
+    The same revocation process and socket as the session check, asked with
+    kind=task. A credential without a permit is never asked about.
+    """
+
+    def setUp(self):
+        self.revocations = FakeRevocations.start(self)
+        self.revocations.answer = (200, TASK_OK)
+        self.task_ends = True
+        self.socket_path = None
+        self.timeout = 1.0
+        profile_tests.ProfileRouteTest.setUp(self)
+
+    _restore = staticmethod(profile_tests.ProfileRouteTest._restore)
+    post = profile_tests.ProfileRouteTest.post
+
+    def set_gate(self):
+        CredentialProxyHandler.profile_gate = credential_proxy.ProfileTaskGate(
+            trusted=tuple(profile_tests.DOC["trusted"]),
+            identities=self.identities,
+            max_lifetime_raw=f"{profile_tests.DOC['max_lifetime_seconds']}s",
+            clock=lambda: self.now,
+            task_ends=self.task_ends,
+            revocation_socket=self.socket_path or self.revocations.server_address,
+            revocation_timeout=self.timeout,
+        )
+
+    def kubectl(self, case):
+        return self.post({"argv": ["kubectl", "get", "pods"]}, token=case["token"])
+
+    def assert_ended(self, status, body):
+        self.assertEqual(403, status, body)
+        self.assertEqual("SECURITY_POLICY_BLOCKED", body.get("code"), body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL_ENDED, body["rule"])
+        self.assertEqual([], self.executor.calls, "a refused call reached the executor")
+
+    def test_an_ok_answer_admits_a_permit_credential_and_is_asked_with_kind_jti_and_iat(self):
+        claims = task_credential.verify(PERMIT["token"], tuple(profile_tests.DOC["trusted"]), PERMIT["now"],
+                                        float(profile_tests.DOC["max_lifetime_seconds"]))
+        status, body = self.kubectl(PERMIT)
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.revocations.requests))
+        url = urllib.parse.urlsplit(self.revocations.requests[0])
+        self.assertEqual("/check", url.path)
+        self.assertEqual({"kind": ["task"], "jti": [claims.jti], "iat": [str(claims.issued_at)]},
+                         urllib.parse.parse_qs(url.query))
+
+    def test_every_answer_but_ok_true_refuses_a_permit_credential(self):
+        for status, body in (
+            (200, b'{"ok":false,"reason":"its task has ended"}'),
+            (403, b'{"ok":false,"reason":"its task has ended"}'),
+            (403, b'{"ok":false,"reason":"not served by this revocation process"}'),
+            (400, b'{"ok":false,"reason":"kind, if given, is session or task"}'),
+            (403, b'{"ok":true}'),
+            (500, b'{"ok":true}'),
+            (200, b"not json"),
+            (200, b""),
+            (200, b'{"ok":"true"}'),
+            (200, b'{"ok":1}'),
+            (200, b"[true]"),
+            (200, b'{"ok":true,"pad":"' + b"x" * credential_proxy.SESSION_REVOCATIONS_MAX_ANSWER_BYTES + b'"}'),
+        ):
+            with self.subTest(status=status, body=body[:60]):
+                self.revocations.answer = (status, body)
+                self.assert_ended(*self.kubectl(PERMIT))
+
+    def test_no_socket_refuses_a_permit_credential(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.socket_path = os.path.join(directory.name, "absent.sock")
+        self.set_gate()
+        self.assert_ended(*self.kubectl(PERMIT))
+        status, body = self.kubectl(profile_tests.VALID)
+        self.assertEqual(200, status, body)
+
+    def test_a_slow_answer_refuses_a_permit_credential(self):
+        self.revocations.delay = 0.5
+        self.timeout = 0.1
+        self.set_gate()
+        self.assert_ended(*self.kubectl(PERMIT))
+
+    def test_each_permit_is_checked(self):
+        for case in (PERMIT, UNATTENDED):
+            with self.subTest(case=case["name"]):
+                self.revocations.requests.clear()
+                self.revocations.answer = (200, TASK_OK)
+                status, body = self.kubectl(case)
+                self.assertEqual(200, status, body)
+                self.assertEqual(1, len(self.revocations.requests))
+                self.revocations.answer = (403, b'{"ok":false,"reason":"its task has ended"}')
+                self.executor.calls.clear()
+                self.assert_ended(*self.kubectl(case))
+
+    def test_a_report_credential_with_a_permit_is_checked(self):
+        self.identities = {profile_tests.PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")}
+        self.set_gate()
+        self.revocations.answer = (403, b'{"ok":false,"reason":"its task has ended"}')
+        self.assert_ended(*self.kubectl(UNATTENDED_REPORT))
+
+    def test_every_request_is_checked(self):
+        for _ in range(3):
+            status, body = self.kubectl(PERMIT)
+            self.assertEqual(200, status, body)
+        self.assertEqual(3, len(self.revocations.requests))
+        self.revocations.answer = (403, b'{"ok":false,"reason":"its task has ended"}')
+        self.executor.calls.clear()
+        self.assert_ended(*self.kubectl(PERMIT))
+
+    def test_an_ok_without_the_task_kind_is_refused(self):
+        # A process that predates kind=task answers as the session check does,
+        # with no kind: that's no task answer.
+        for body in (b'{"ok":true}', b'{"ok":true,"kind":"session"}', b'{"ok":true,"kind":"Task"}', b'{"ok":true,"kind":null}'):
+            with self.subTest(body=body):
+                self.revocations.answer = (200, body)
+                self.assert_ended(*self.kubectl(PERMIT))
+
+    def test_a_refusal_while_the_process_catches_up_is_for_that_request_only(self):
+        # During start-up the process refuses (not caught up yet). Nothing is
+        # remembered: the same credential is admitted on retry once the process
+        # answers ok.
+        self.revocations.answer = (403, b'{"ok":false,"reason":"the dispatcher has not been heard for long enough"}')
+        self.assert_ended(*self.kubectl(PERMIT))
+        self.revocations.answer = (200, TASK_OK)
+        self.executor.calls.clear()
+        status, body = self.kubectl(PERMIT)
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.executor.calls))
+        self.assertEqual(2, len(self.revocations.requests))
+
+    def test_a_credential_without_a_permit_is_never_checked(self):
+        # The same answer and executor call with the check off and on, and
+        # with nothing listening: no permit, no socket call.
+        self.task_ends = False
+        self.set_gate()
+        before = self.kubectl(profile_tests.VALID)
+        before_calls = list(self.executor.calls)
+        self.assertEqual(200, before[0], before)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.task_ends = True
+        for socket_path in (None, os.path.join(directory.name, "absent.sock")):
+            with self.subTest(socket_path=socket_path):
+                self.socket_path = socket_path
+                self.set_gate()
+                self.revocations.answer = (403, b'{"ok":false,"reason":"its task has ended"}')
+                self.executor.calls.clear()
+                self.assertEqual(before, self.kubectl(profile_tests.VALID))
+                self.assertEqual(len(before_calls), len(self.executor.calls))
+                self.assertEqual(before_calls[0][0], self.executor.calls[0][0])
+        self.assertEqual([], self.revocations.requests)
+
+    def test_check_end_asks_nothing_without_a_task_or_a_permit(self):
+        gate = CredentialProxyHandler.profile_gate
+        gate.revocation_socket = "/nonexistent/revocations.sock"
+        gate.check_end(self.principal)
+        valid = gate.admit(self.principal, profile_tests.VALID["token"])
+        gate.check_end(valid)
+        with self.assertRaises(credential_proxy.TaskCredentialEnded):
+            gate.admit(self.principal, PERMIT["token"])
+        with self.assertRaises(credential_proxy.TaskCredentialEnded):
+            gate.check_end(gate._admit(self.principal, PERMIT["token"], False))
+
+    def test_the_check_is_not_asked_when_the_task_half_is_not_running(self):
+        # Readers first: without A2A_TASK_REVOCATIONS=1 the revocation process
+        # runs no task half, so a permit credential is admitted as it was.
+        self.task_ends = False
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.socket_path = os.path.join(directory.name, "absent.sock")
+        self.set_gate()
+        for case in (PERMIT, UNATTENDED):
+            with self.subTest(case=case["name"]):
+                status, body = self.kubectl(case)
+                self.assertEqual(200, status, body)
+        self.assertEqual([], self.revocations.requests)
+
+
+class TaskEndCheckEnvironmentTest(unittest.TestCase):
+    """build_profile_gate turns the task check on exactly when A2A_TASK_REVOCATIONS is "1"."""
+
+    def build(self, **env):
+        return profile_tests.ProfileEnvironmentTest.build(
+            self,
+            CREDENTIAL_PROXY_PROFILE_AUDIENCE="aud-profile",
+            CREDENTIAL_PROXY_PROFILE_IDENTITIES=json.dumps({profile_tests.PROFILE_SA: {"profile": "auditor", "tier": "read"}}),
+            A2A_TASK_SIGNING_PUBLIC_KEYS=profile_tests.DOC["trusted"][0],
+            **env,
+        )[1]
+
+    BASE = profile_tests.ProfileEnvironmentTest.BASE
+
+    def test_one_turns_the_check_on(self):
+        gate = self.build(A2A_TASK_REVOCATIONS="1")
+        self.assertTrue(gate.task_ends)
+        self.assertEqual(credential_proxy.SESSION_REVOCATIONS_SOCKET, gate.revocation_socket)
+
+    def test_anything_else_leaves_it_off(self):
+        self.assertFalse(self.build().task_ends)
+        for value in ("", "0", "true", "yes", " 1"):
+            with self.subTest(value=value):
+                self.assertFalse(self.build(A2A_TASK_REVOCATIONS=value).task_ends)
 
 
 if __name__ == "__main__":
