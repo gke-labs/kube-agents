@@ -87,6 +87,9 @@ SANDBOX_AUDIT_AUTO_PROMOTE_FILE="/run/kube-agents-sandbox/audit-auto-promote"
 SANDBOX_POST_MERGE_CHECK_FILE="/run/kube-agents-sandbox/post-merge-check"
 SANDBOX_AUTOMERGE_FILE="/run/kube-agents-sandbox/automerge"
 SANDBOX_DIAL_FILE="/run/kube-agents-sandbox/dial"
+# KUBEAGENTS_GITOPS_ATTRIBUTION: off when "false", read by manifest_attribution.py
+# in the session (submit_suggestion.py and the fleet audit's no-pdb fix). No
+# root-owned file: it only decides metadata on the agent's own pull requests.
 # FLEET_AUDIT_REPORT_STORE: the fleet-audit scripts' report store switch, which
 # the operator renders as "broker" on the shell container (#6110). The scripts
 # read it in the session; set on the container alone it never reaches them, and
@@ -96,7 +99,7 @@ SANDBOX_DIAL_FILE="/run/kube-agents-sandbox/dial"
 # CREDENTIAL_PROXY_URL when no connection can be made or the URL is malformed.
 # Unforwarded, a session would always take the fallback and nothing would say
 # so.
-SANDBOX_FORWARDED_ENV_NAMES="CREDENTIAL_PROXY_URL CREDENTIAL_PROXY_EXEC_URL CREDENTIAL_PROXY_TOKEN_FILE KUBE_PROXY_URL KUBE_PROXY_CA_FILE KUBE_CONTEXT_NAME GKE_PROJECT_ID GKE_CLUSTER_NAME GKE_LOCATION GOOGLE_CLOUD_UNIVERSE_DOMAIN KUBEAGENTS_SCOPE_DECLARED KUBEAGENTS_AUDIT_AUTO_PROMOTE KUBEAGENTS_POST_MERGE_CHECK KUBEAGENTS_AUTOMERGE KUBEAGENTS_DIAL FLEET_AUDIT_REPORT_STORE"
+SANDBOX_FORWARDED_ENV_NAMES="CREDENTIAL_PROXY_URL CREDENTIAL_PROXY_EXEC_URL CREDENTIAL_PROXY_TOKEN_FILE KUBE_PROXY_URL KUBE_PROXY_CA_FILE KUBE_CONTEXT_NAME GKE_PROJECT_ID GKE_CLUSTER_NAME GKE_LOCATION GOOGLE_CLOUD_UNIVERSE_DOMAIN KUBEAGENTS_SCOPE_DECLARED KUBEAGENTS_AUDIT_AUTO_PROMOTE KUBEAGENTS_GITOPS_ATTRIBUTION KUBEAGENTS_POST_MERGE_CHECK KUBEAGENTS_AUTOMERGE KUBEAGENTS_DIAL FLEET_AUDIT_REPORT_STORE"
 
 # Nearly every name under $DATA is owned by uid 1000 -- the image trees step 1a
 # stages are root's, everything else is the model's -- and all of it survives a

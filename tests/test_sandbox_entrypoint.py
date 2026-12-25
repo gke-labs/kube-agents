@@ -656,6 +656,8 @@ class SandboxEntrypointForwardedEnvTest(unittest.TestCase):
             "KUBEAGENTS_SCOPE_DECLARED",
             # The audits' auto-promotion switch, read by audit_report.py in the session.
             "KUBEAGENTS_AUDIT_AUTO_PROMOTE",
+            # The attribution switch, read by manifest_attribution.py in the session.
+            "KUBEAGENTS_GITOPS_ATTRIBUTION",
             # The earned-autonomy switches, read by kubeagents_switches.py in the session.
             "KUBEAGENTS_POST_MERGE_CHECK",
             "KUBEAGENTS_AUTOMERGE",
