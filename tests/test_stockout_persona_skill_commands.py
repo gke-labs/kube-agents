@@ -105,7 +105,9 @@ _CLI_ANYWHERE_RE = re.compile(
 )
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
-_STANDALONE_PLACEHOLDER_RE = re.compile(r"(?<![^\s>])<[A-Za-z][A-Za-z0-9_./:-]*>(?!\S)")
+_STANDALONE_PLACEHOLDER_RE = re.compile(
+    r"(?<![^\s>=])<[A-Za-z][A-Za-z0-9_./:-]*>(?:[-/:@,]<[A-Za-z][A-Za-z0-9_./:-]*>)*(?!\S)"
+)
 _ANY_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z0-9_{@*?!#$-]")
 _SAMPLE_PROJECT = "demo-proj"
@@ -1021,6 +1023,10 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             '`<pod> on node`, `note; <pod> on node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
             '`<cluster> uses helm`, `<class> has timeout`, `<pod> without kubectl`, '
             '`<region> at time`, `<pod> to cat`, `<namespace>/<pod>`, '
+            '`<namespace>/<pod> on node`, `<pod>/<container> uses helm`, '
+            '`<project>/<location>/<name> on node`, `<host>:<port> on node`, '
+            '`<a>-<b> on node`, `<user>@<host> in env`, `<a>,<b> on node`, '
+            '`app=<name> on node`, '
             '`<owner/repo> on node`, `<Kind/namespace/name> in env`, `<ns/workload> uses helm`, '
             '`<project:id> in env`, `<a.b> on node`, '
             '`foo -> kubectl`, `>kubectl`, `123"4">out kubectl`, and `">out" kubectl`.\n\n'
@@ -1389,6 +1395,7 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_glued_cmd_in_out_space": 'Run `kubectl<in> /tmp/x delete pod foo`.',
             "inline_redir_glued_fd_in_out_space": 'Run `2<in> /tmp/x kubectl delete pod foo`.',
             "inline_redir_glued_env_in_out_space": 'Run `FOO=1<in> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_glued_out_in_out_space": 'Run `>/dev/null<in> /dev/null kubectl delete pod foo`.',
             "inline_env_placeholder_kubeconfig": 'Run `KUBECONFIG=<path> kubectl delete pod foo`.',
             "inline_env_placeholder_path_slash": 'Run `KUBECONFIG=<path/to/config> kubectl delete pod foo`.',
             "inline_env_placeholder_colon": 'Run `FOO=<project:id> kubectl delete pod foo`.',
