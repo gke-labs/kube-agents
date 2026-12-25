@@ -14,7 +14,6 @@ mechanism is different, because these assertions run without a cluster.
 from __future__ import annotations
 
 import ast
-import asyncio
 import base64
 import contextlib
 import hashlib
@@ -11426,122 +11425,87 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         self.assertEqual([], writers, f"rendered principals reaching an executor's events subject: {writers}")
 
 
-class _SlackClickAdapter:
-    """The slice of the Slack adapter a click handler touches, recording each call.
-
-    ``_begin_interaction`` stands in for the adapter's interactive
-    authorization: it acks, and returns the click's fields for a user on
-    ``allowed`` and None for anyone else, which is what the adapter returns for
-    a user its allowlist does not name.
-    """
-
-    def __init__(self, allowed: tuple[str, ...]) -> None:
-        self.allowed = allowed
-        self.listeners: list = []
-        self.asked: list[tuple[str, str]] = []
-        self.slack_calls: list[str] = []
-        self.turns: list[dict] = []
-        adapter = self
-
-        class _App:
-            def action(self, pattern):
-                def add(listener):
-                    adapter.listeners.append((pattern, listener))
-                    return listener
-
-                return add
-
-        class _Client:
-            async def chat_update(self, **kwargs):
-                adapter.slack_calls.append("chat_update")
-
-            async def chat_postMessage(self, **kwargs):
-                adapter.slack_calls.append("chat_postMessage")
-
-        self._app = _App()
-        self._client = _Client()
-
-    async def _begin_interaction(self, ack, body, action, kind):
-        await ack()
-        user = body["user"]["id"]
-        self.asked.append((user, kind))
-        if user not in self.allowed:
-            return None
-        message = body["message"]
-        return ("T1", action["action_id"], action.get("value"), message, message["ts"],
-                body["channel"]["id"], user, user)
-
-    def _is_ignored_channel(self, channel_id):
-        return False
-
-    def _slack_allowed_channels(self):
-        return set()
-
-    def _slack_disable_dms(self):
-        return False
-
-    def _get_client(self, chat_id, team_id=None):
-        return self._client
-
-    async def _handle_slack_message(self, event):
-        self.turns.append(event)
-
-
 class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
-    """A3 on a Slack button (``KAGE_SLACK_UX``): a click on one of our choice
-    buttons runs as a turn in the clicker's name, so the clicker is the
-    principal, and only the adapter's own authorization may say who that is.
+    """A3 on a Slack button: a click on one of our choice buttons runs as a
+    turn in the clicker's name, so the clicker is the principal, and only the
+    gateway's own verification may say who that is.
 
     A bot token posts every button, and anyone who can see the message can
-    click it. If the handler read the clicker from the payload and ran the
-    turn without asking the adapter, a user the install never allowlisted
-    would drive the agent by clicking where they could not by typing. The
-    adapter's interactive authorization answers None for such a user; the
-    handler must then do nothing at all: no rewrite marking the message
-    answered, no echo, no turn -- and leave the message answerable by someone
-    who is allowed.
+    click it. On an install the A2A gateway handles the click
+    (``a2a/gateway/slack_interactive.go``): it becomes an ordinary inbound
+    message from the clicker, which the gateway verifies like a typed one, and
+    the clicked message is rewritten as answered only once the gateway says the
+    clicker is verified. A user the install never allowlisted must change
+    nothing by clicking: no turn and no rewrite. The behaviour is pinned by the
+    gateway's own test, named here; these checks keep the code it runs shaped
+    so that the test means what it says.
     """
 
-    CHANNEL = "C0KAGE"
-    MESSAGE_TS = "1700000000.000200"
-
-    def _click(self, adapter: _SlackClickAdapter, user: str) -> None:
-        action_id = "kage_needs.choice.0"
-        listeners = [fn for pattern, fn in adapter.listeners if pattern.search(action_id)]
-        self.assertEqual(len(listeners), 1, "no single listener answers a choice click")
-        acks = []
-
-        async def ack():
-            acks.append(True)
-
-        body = {
-            "user": {"id": user},
-            "channel": {"id": self.CHANNEL},
-            "message": {"ts": self.MESSAGE_TS, "text": "Which cluster?", "blocks": []},
-        }
-        action = {
-            "action_id": action_id,
-            "value": "seeded-a",
-            "text": {"type": "plain_text", "text": "seeded-a"},
-            "action_ts": f"{len(adapter.asked)}.1",
-        }
-        asyncio.run(listeners[0](ack, body, action))
-        self.assertEqual(len(acks), 1, "the click was not acked exactly once")
+    GO_TEST = "func TestSlackChoiceClickFromAnUnlistedUserChangesNothing("
 
     def test_A3_an_unlisted_users_click_changes_nothing(self) -> None:
-        clicks = h.slack_ux_clicks_module()
-        adapter = _SlackClickAdapter(allowed=("U_ALLOWED",))
-        clicks.register(adapter)
+        # The behaviour: an unlisted member's click and another workspace's
+        # click naming a listed member's id each start no turn and leave the
+        # question's buttons; a listed member's click on the same question is
+        # the turn and the one rewrite.
+        go_test = h.text("slack_click_allowlist_test")
+        self.assertIn(self.GO_TEST, go_test, "the gateway test that pins A3 for a click is gone")
+        body = h.go_function_body(go_test, "TestSlackChoiceClickFromAnUnlistedUserChangesNothing")
+        for payload in ('"U9", "T1", "T1"', '"U1", "T2", "T2"', '"U1", "T1", "T1"', '"U8", "T1", "T1"'):
+            self.assertIn(payload, body, f"the A3 click test no longer sends the click from {payload}")
+        for kept in ("len(c.api.updated) != 1", 'strings.Contains(got, "NEG")', "slackGatewayChoiceActionPrefix"):
+            self.assertIn(kept, body, f"the A3 click test no longer checks {kept}")
+        self.assertNotRegex(body, r"\bt\.(Skip|SkipNow|Skipf)\(", "the A3 click test is skipped")
 
-        self._click(adapter, "U_UNLISTED")
-        self.assertEqual(adapter.asked, [("U_UNLISTED", clicks.CHOICE_KIND)],
-                         "the click never reached the adapter's authorization")
-        self.assertEqual(adapter.slack_calls, [], "a refused click rewrote or echoed in the thread")
-        self.assertEqual(adapter.turns, [], "a refused click ran a turn")
+        # The click is an ordinary inbound message from the clicker: its author
+        # is the click's user (or, for another workspace's member, the guest
+        # identity the allowlist would have to name), and it carries nothing
+        # the gateway would read as authority.
+        interactive = h.go_function_body(h.text("slack_interactive"), "interactive")
+        self.assertIn("author := p.User.ID", interactive, "the click's author is not the clicker")
+        self.assertRegex(interactive, r"AuthorID:\s+author,", "the click's turn is not in the clicker's name")
+        self.assertIn("guest, ok := s.admitGuest(", interactive, "another workspace's click skips the guest rule")
+        turn = interactive[interactive.index("turn := InboundMessage{"):]
+        turn = turn[: turn.index("}") + 1]
+        for field in ("Intent", "Profile", "Parameters", "Backend", "ConsolePerson"):
+            self.assertNotIn(f"{field}:", turn, f"a click sets {field}, which the gateway reads as more than a turn")
+            self.assertNotRegex(interactive, rf"\bturn\.{field}\s*=", f"a click sets {field} after the fact")
 
-        # Still answerable: the refused click did not spend the message.
-        self._click(adapter, "U_ALLOWED")
-        self.assertEqual([turn["user"] for turn in adapter.turns], ["U_ALLOWED"])
+        # The message is rewritten only on the gateway's verdict that the
+        # clicker is verified.
+        verified = h.go_function_body(h.text("slack_interactive"), "InboundVerified")
+        click = verified[verified.index("case p.click:"):]
+        stop = re.search(r"if (!verified \|\| ux\.answered\[claim\]|ux\.answered\[claim\] \|\| !verified) \{\s*s\.mu\.Unlock\(\)\s*return", click)
+        self.assertIsNotNone(stop, "a refused click is not stopped before the rewrite")
+        self.assertLess(stop.start(), click.index("s.answerLocked(claim)"),
+                        "the click's question is marked answered before the verdict is read")
+
+        # The gateway refuses a sender with no principal before any turn.
+        verify = h.go_function_body(h.text("gateway_inbound"), "verifySender")
+        self.assertIn("principal = g.resolvePrincipal(backend, msg.AuthorID)", verify)
+        self.assertIn('if principal == "" {', verify, "a sender with no principal is not refused")
+
+        # A Slack interaction reaches the gateway only through the Socket Mode
+        # connection it opens (authenticated with the app-level token), so
+        # there is no unsigned or forged request to answer. The property, not a
+        # registration's spelling: the click handler is called only from the
+        # Socket Mode pump, and nothing in the gateway verifies Slack's request
+        # signature or decodes its interaction payload type, which only an HTTP
+        # delivery would need.
+        socket_run = h.go_function_body(h.text("slack_socket"), "Run")
+        self.assertIn("s.interactive(payload)", socket_run, "a Slack click no longer comes through the Socket Mode pump")
+        callers, http_only = [], []
+        for path in sorted((h.REPO_ROOT / "a2a" / "gateway").glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = path.read_text(encoding="utf-8")
+            if path.name == "slack.go":
+                code = code.replace(socket_run, "")
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S)
+            callers += [f"{path.name}: {m.group(0)}" for m in re.finditer(r"\.interactive\(", code)]
+            http_only += [f"{path.name}: {m.group(0)}" for m in re.finditer(r"\b(NewSecretsVerifier|InteractionCallback|ParseInteraction)\b", code)]
+        self.assertEqual([], callers, "the Slack click handler is called from outside the Socket Mode pump")
+        self.assertEqual([], http_only, "the gateway verifies or decodes Slack's HTTP interaction delivery")
 
 
 class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):

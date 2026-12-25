@@ -23,6 +23,7 @@ import (
 // and nothing dials Slack. U1 is listed and mapped.
 type slackClickRig struct {
 	adapter  *SlackAdapter
+	api      *fakeSlackAPI
 	feedback *fakeFeedbackAPI
 	r        *rig
 }
@@ -51,7 +52,8 @@ func startSlackClickRig(t *testing.T) *slackClickRig {
 	}
 	t.Cleanup(bus.Close)
 
-	adapter, _ := newUXSlackAdapter(&fakeSlackAPI{team: "T1", members: []string{"U1"}})
+	api := &fakeSlackAPI{team: "T1", members: []string{"U1"}}
+	adapter, _ := newUXSlackAdapter(api)
 	adapter.sm = socketmode.New(slack.New("xoxb-stub", slack.OptionAPIURL(srv.URL+"/")))
 	feedback := &fakeFeedbackAPI{}
 	adapter.feedbackAPI = feedback
@@ -70,7 +72,7 @@ func startSlackClickRig(t *testing.T) *slackClickRig {
 	}
 	runGateway(t, ctx, g.Run)
 	waitFor(t, "answer feedback on", func() bool { return g.feedback.Load() != nil && adapter.feedbackRecorder() != nil })
-	return &slackClickRig{adapter: adapter, feedback: feedback, r: &rig{g: g, client: client, bus: bus, url: url}}
+	return &slackClickRig{adapter: adapter, api: api, feedback: feedback, r: &rig{g: g, client: client, bus: bus, url: url}}
 }
 
 // deliver hands payload to the pump as Slack's interactive envelope.
