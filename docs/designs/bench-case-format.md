@@ -60,9 +60,9 @@ harness fills in the placeholders `bench/CUSTOM-TASKS.md` lists (`{{AGENT_CLUSTE
 A first line of `[bench:slack-question-wake]` makes the run a replay of the wake a card blocked
 on a question sends, rather than an ask
 ([`bench/kube_agents_bench/card_wake.py`](../../bench/kube_agents_bench/card_wake.py)); a replay
-sends its turns to the agent's API server under either `AGENT_TRANSPORT`, as a card's wake reaches
-the front door there too. A `session: fresh` answer carries the Slack thread context the
-api transport sends and the inject door does not, so a case with one stays in
+sends its turns from inside the agent pod under every `AGENT_TRANSPORT` (`kubectl exec` to the pod's
+own API server, the wake marked as one), as a card's wake reaches the front door there too. A
+`session: fresh` answer carries the Slack thread context the replay sends and the inject door does not, so a case with one stays in
 `hack/eval/inject-lane-exclusions.txt`, which no CI lane runs. The reply to a wake is posted nowhere, but the
 same front door writes it, so a case that grades that reply still runs on the inject lane. A
 first line of `[bench:card-block-wake]`, with `title`, `kind` (`transient`, `capability`,
