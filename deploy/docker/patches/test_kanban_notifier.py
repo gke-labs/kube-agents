@@ -1460,6 +1460,19 @@ class ActionableReportTest(unittest.TestCase):
             with self.subTest(case["name"]):
                 self.assertEqual(actionable_report(case["report"]), case["actionable"])
 
+    def test_the_triage_report_corpus(self):
+        # The reports in the triage persona's formats, which lib.ActionableReport,
+        # incident_context and the bench delivery-contract test read too.
+        corpus = json.loads(
+            (Path(__file__).resolve().parents[3] / "agents/triage/testdata/triage_reports.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertTrue(corpus["cases"])
+        for case in corpus["cases"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(actionable_report(case["text"]), case["actionable"])
+
 
 class StoreIncidentReportTest(unittest.TestCase):
     def test_a_completed_triage_report_is_stored_against_its_thread(self):

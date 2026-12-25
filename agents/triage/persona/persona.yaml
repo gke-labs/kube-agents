@@ -1,0 +1,54 @@
+apiVersion: persona.kube-agents.x-k8s.io/v1alpha1
+name: triage
+description: >-
+  Triage of one alert on one GKE cluster, read-only on that cluster: reads the
+  live state behind an event warning, an out-of-band change or a controller
+  stall and returns a grounded root cause analysis as a report in the format an
+  `apply` reply acts on (a "What to do" section with lettered options or a
+  "To authorize:" call to action, or "No action needed"). Never mutates
+  cluster state and never opens a pull request: the report's options are for a
+  person to pick and for the agent that holds the GitOps write path to act on.
+model: model-default
+tools:
+  - read_file
+  - shell
+  - web_search
+  - developer_knowledge
+# The cluster target, as the cluster persona's, then the three report
+# parameters. Each report parameter is optional and takes only the values its
+# description lists; the instructions read an absent or unlisted value as the
+# default. No submitter sets these yet: the binary that will submit the run is
+# to set `report`, and the other two are to come from the store's answer to
+# the triage gate.
+parameters:
+  - name: project
+    description: The GCP project of the target cluster.
+    required: true
+  - name: cluster
+    description: The target cluster's name.
+    required: true
+  - name: location
+    description: The target cluster's zone or region.
+    required: true
+  - name: report
+    description: >-
+      Which report to write: "event" (an event warning), "drift" (an
+      out-of-band change to a live object) or "stall" (controllers that stopped
+      making progress). Absent or any other value is "event".
+    required: false
+  - name: open_pull_request
+    description: >-
+      "true" or "false", for the event report: whether the install opens the
+      pull request for the recommended fix without a reply. Nothing on this
+      path opens one yet, so the persona currently treats every value, "true"
+      included, as "false": no automatic pull request, and the report waits
+      for an apply reply.
+    required: false
+  - name: gitops
+    description: >-
+      "registered" when the install has a usable GitOps repository, "none" when
+      it has none. Read for the drift report only. Absent or any other value is
+      "registered".
+    required: false
+requires:
+  commands: [kubectl, gcloud, jq, python3, git]
