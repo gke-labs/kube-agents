@@ -592,8 +592,8 @@ so nothing in it reads as an `apply`. That fails closed: no fix is recorded and 
 An `apply` acts only on a report that offers a fix (`lib.IncidentOffersFix`): the row's source, or the relayed
 report's source, is on the apply list (`lib.IncidentApplySources`, today only the kanban notifier's
 `kanban-triage`), and the report carries a "What to do" heading followed by a lettered option or the
-`To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). Under any other
-report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
+`To authorize:` call to action (`lib.ActionableReport`, the kanban notifier's `actionable_report`). The verdict on each report comes from
+`lib.JudgeIncidentApply`. Under any other report, the gateway's own posted reports included, the `apply` is not recorded and the report is not attached: the
 turn gets the user's words under the line `lib.IncidentReportNothingToApply`. Any other reply gets the report as
 before. session-kv holds `POST /v1/incidents/apply` to the same rule, answering 409. A relayed report is
 acted on only under its own source, and the store is not read for an `apply` under one that is not on the list. `a2a-triage`, the gateway's triage report in an alert's thread, is not on it: the gateway keeps and relays a report under that source only for a completed triage run whose report offers options, and this bridge stores it without `replace`, first one kept, after checking `lib.ActionableReport` itself, but an `apply` under it is refused until the source is added to the apply list. The

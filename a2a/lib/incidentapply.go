@@ -58,8 +58,19 @@ func MayBeIncidentApply(text string) bool {
 // from (triageTitles). Text of that shape whose label is neither ("yes —
 // apply") is read as typed.
 func IsIncidentApply(text, report string) bool {
+	_, _, ok := incidentApply(text, report)
+	return ok
+}
+
+// incidentApply is IsIncidentApply, with the option text the reply named
+// when it names one by its text, a button's label or the text after the
+// colon, as option text (incidentOptionText), and the option letter it
+// names (optionLetter). The option is "" for a bare `apply`, and for
+// `apply Option B` or `apply B`; the letter is "" for a form that names
+// none (a bare `apply`, `apply: <text>`, "<label> — apply").
+func incidentApply(text, report string) (option, letter string, ok bool) {
 	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
-		return true
+		return label, letter, true
 	}
 	cleaned := stripIncidentMarkup(stripStruck(text))
 	lead := incidentApplyLead.FindStringIndex(cleaned)
@@ -69,23 +80,41 @@ func IsIncidentApply(text, report string) bool {
 	}
 	m := incidentApplyRe.FindStringSubmatchIndex(rest)
 	if m == nil {
-		return false
+		return "", "", false
 	}
-	// Group 1 is the colon text after a letter, group 2 the colon text after
-	// a bare apply: the hook's one group, split by where RE2 spells its \b.
-	start, end := m[2], m[3]
+	// Group 1 is the letter, when the reply names one. Group 2 is the colon
+	// text after a letter, group 3 the colon text after a bare apply: the
+	// hook's one group, split by where RE2 spells its \b.
+	if m[2] >= 0 {
+		letter = optionLetter(rest[m[2]:m[3]])
+	}
+	start, end := m[4], m[5]
 	if start < 0 {
-		start, end = m[4], m[5]
+		start, end = m[6], m[7]
 	}
 	if start < 0 {
-		return true
+		return "", letter, true
 	}
-	option := strings.TrimRight(incidentOptionText(rest[start:end]), incidentApplyTextEnd)
+	option = strings.TrimRight(incidentOptionText(rest[start:end]), incidentApplyTextEnd)
 	option = strings.TrimRight(strings.TrimSuffix(option, incidentApplyRecommendedSuffix), incidentApplyTextEnd)
 	if option == "" || strings.HasSuffix(option, incidentApplyQuestionEnd) {
-		return false
+		return "", "", false
 	}
-	return strings.Contains(incidentOptionText(report), option)
+	if !strings.Contains(incidentOptionText(report), option) {
+		return "", "", false
+	}
+	return option, letter, true
+}
+
+// optionLetter is the letter incidentApplyRe matched, upper case, or "" when
+// its upper case is no ASCII letter (the dotted capital I and the Kelvin sign
+// the pattern's case folding lets in).
+func optionLetter(s string) string {
+	u := strings.ToUpper(s)
+	if len(u) != 1 || u[0] < 'A' || u[0] > 'Z' {
+		return ""
+	}
+	return u
 }
 
 const (
@@ -145,9 +174,10 @@ var (
 	// `\b` is ASCII only, so the letter's branch spells out what may follow
 	// it instead: a colon, punctuation, space or the end, never a courtesy
 	// with nothing between (`apply Bthanks` is no apply). The bare branch is
-	// the hook's tail as written.
+	// the hook's tail as written. Group 1 keeps the letter, which the hook
+	// does not; it changes nothing the pattern matches.
 	incidentApplyRe = regexp.MustCompile(
-		`(?is)^apply(?:[` + pySpace + `]+(?:opt[i` + pyFoldI + `]on[` + pySpace + `]+)?[A-Z` + pyFoldI + `]` +
+		`(?is)^apply(?:[` + pySpace + `]+(?:opt[i` + pyFoldI + `]on[` + pySpace + `]+)?([A-Z` + pyFoldI + `])` +
 			`(?::(.*)|(?:[,.!]+(?:[` + pySpace + `]*` + incidentCourtesy + `)?|[` + pySpace + `]+` + incidentCourtesy + `)?[` + pySpace + `]*)` +
 			`|(?::(.*)|[,.!]*(?:[` + pySpace + `]*` + incidentCourtesy + `)?[` + pySpace + `]*))$`)
 	// triageButtonAction is the action half of an option button's reply;
