@@ -5794,8 +5794,10 @@ class MergeClusterSetTest(SplitCase):
 
     def document(self):
         """The set the gateway would write for SplitFleet: every cluster the
-        project lists, the PROVISIONING one (out of scope) included."""
+        project lists, the PROVISIONING one (out of scope) included, marked
+        as naming its exclusions (excludedNamed)."""
         return {
+            "excludedNamed": True,
             "projects": [
                 {"project": "alpha", "at": self.AT, "complete": True, "clusters": [["us-central1", "lag"], ["us-east1", "quiet"]]},
                 {"project": "beta", "at": self.AT, "complete": True, "clusters": [["us-central1", "edge"], ["us-central1", "fresh"]]},
@@ -5849,6 +5851,53 @@ class MergeClusterSetTest(SplitCase):
         self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
         self.assertNotIn('"_', json.dumps(merged))
 
+    def test_a_set_naming_an_excluded_cluster_still_equals_the_sweep(self):
+        """The gateway names lag in alpha's excluded when exclude.clusters
+        drops it; the sweep run with that exclusion drops it too
+        (`declared_scope.drop_excluded`), so the merge takes the set as
+        covering alpha (excluded_ok) and equals that sweep whole."""
+        lag = "alpha/us-central1/lag"
+        exclude = pr.fleet_scope_args.format_cluster_ref(*lag.split("/"))
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None, exclude)
+        sweep = self.sweep()
+        self.assertNotIn(lag, by_target(sweep))
+        doc = self.document()
+        doc["projects"][0]["clusters"] = [["us-east1", "quiet"]]
+        doc["projects"][0]["excluded"] = [["us-central1", "lag"]]
+        cs = self.loaded(doc)
+        self.assertFalse(cs.status("alpha").complete, "a project-level reader is refused")
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=cs)
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(undated(merged), undated(sweep))
+        self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
+    def test_an_unmarked_set_leaves_3_3_unjudged_even_with_matching_exclusions(self):
+        """An older worker drops `excluded` and the excludedNamed marker
+        together, so a set without the marker can't show that its exclusions
+        are the run's: the merge refuses it with REASON_EXCLUSIONS_UNKNOWN,
+        though the run declares the very cluster the gateway excluded."""
+        lag = "alpha/us-central1/lag"
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None, pr.fleet_scope_args.format_cluster_ref(*lag.split("/")))
+        doc = self.document()
+        del doc["excludedNamed"]
+        doc["projects"][0]["clusters"] = [["us-east1", "quiet"]]
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assert_unjudged(merged, "alpha: " + cluster_set.REASON_EXCLUSIONS_UNKNOWN)
+
+    def test_a_set_excluding_a_cluster_the_run_doesnt_leaves_3_3_unjudged(self):
+        """The set names alpha's old in excluded, but the run's declared scope
+        excludes nothing: a sweep of that scope would judge old, which no
+        child collected, so the merge can't take the set as covering alpha
+        and refuses with REASON_EXCLUDED."""
+        doc = self.document()
+        doc["excludedNamed"] = True
+        doc["projects"][0]["excluded"] = [["us-west1", "old"]]
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assert_unjudged(merged, "alpha: " + cluster_set.REASON_EXCLUDED.format(cluster="us-west1/old"))
+
     def test_an_out_of_scope_listed_cluster_counts_as_present(self):
         """fresh is PROVISIONING: its child's record is good and says out of
         scope, as the sweep's row does, and the sweep's 3.3 just leaves it
@@ -5898,6 +5947,45 @@ class MergeClusterSetTest(SplitCase):
         self.assertEqual(undated(merged), undated(sweep))
         self.assertIn("fleet-spread", {c["check"] for c in by_target(merged)["alpha/us-central1/lag"]["candidates"]})
         self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
+    def gamma_excluding_far(self, *, declared, marked=True):
+        """The set with gamma, which the run's projects leave out, listed
+        complete with no clusters but far excluded; the run declares far
+        excluded when `declared`, and the set carries excludedNamed when
+        `marked`."""
+        exclude = pr.fleet_scope_args.format_cluster_ref("gamma", "us-central1", "far") if declared else None
+        pr.declared_scope.set(",".join(SplitFleet.PROJECTS), None, exclude)
+        doc = self.document()
+        if not marked:
+            del doc["excludedNamed"]
+        doc["projects"].append({"project": "gamma", "at": self.AT, "complete": True, "clusters": [], "excluded": [["us-central1", "far"]]})
+        return doc
+
+    def test_an_unrun_project_holding_only_a_declared_exclusion_equals_the_sweep(self):
+        """gamma's only cluster is far, which exclude.clusters drops and the
+        run declares excluded: the sweep run with that exclusion drops far
+        before reading anything, so it has no rows for gamma, and the merge
+        takes gamma as empty and makes both claims."""
+        doc = self.gamma_excluding_far(declared=True)
+        sweep = self.sweep()
+        with redirect_stderr(io.StringIO()):
+            merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+        self.assertEqual(by_target(merged), by_target(sweep))
+        self.assertEqual(undated(merged), undated(sweep))
+        self.assertIn("fleet-spread", {c["check"] for c in by_target(merged)["alpha/us-central1/lag"]["candidates"]})
+        self.assertNotIn("fleet-spread", json.dumps([e.get("checks_unevaluated", []) for e in merged["clusters"]]))
+
+    def test_an_unrun_project_holding_an_undeclared_or_unmarked_exclusion_refuses(self):
+        """The same gamma when the run doesn't declare far excluded (a sweep
+        of that scope would judge far), or when the set lacks excludedNamed
+        (its exclusions may be lost): gamma may hold clusters the merge never
+        saw, so no claim."""
+        for name, kwargs in {"undeclared": {"declared": False}, "unmarked": {"declared": True, "marked": False}}.items():
+            with self.subTest(case=name):
+                doc = self.gamma_excluding_far(**kwargs)
+                with redirect_stderr(io.StringIO()):
+                    merged = pr.merge_records(self.fleet.results(), cluster_set=self.loaded(doc))
+                self.assert_unjudged(merged, pr.CLUSTER_SET_REASON_PROJECT_NOT_RUN.format(project="gamma"))
 
     def test_a_set_listing_an_unrun_project_that_may_hold_clusters_refuses(self):
         """gamma left out of the run but incomplete, on notCarried, listed

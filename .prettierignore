@@ -86,6 +86,11 @@ k8s-operator/internal/controller/testdata/fleet-audit-profile-*.yaml
 # compares it byte for byte with its render, so it keeps Go's json.MarshalIndent layout.
 agents/platform/scripts/testdata/operator-tier-permissions.json
 
+# The Go lib writes this fixture (TestScopeClusterSetSharedFixture, with
+# KA_WRITE_SCOPE_CLUSTER_SET_FIXTURE=1) and compares it byte for byte with
+# json.Marshal's compact output, which the Python reader's tests share.
+a2a/lib/testdata/scope-cluster-set.json
+
 # Verbatim upstream license and notice files pinned by SHA-256 in
 # hack/licenses/envoy/MANIFEST.json and hack/licenses/*-notice-exceptions.txt.
 # Reformatting changes their bytes and fails the SHA-256 checks.

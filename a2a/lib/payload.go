@@ -1157,7 +1157,11 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // and Complete. Complete is true only when the gateway can vouch that the
 // clusters are the project's whole set for this run: the publisher said the
 // listing was complete, it is within the resolved scope's freshness bound,
-// and nothing but an exclusion dropped a cluster. A project the scope admits
+// and nothing but an exclusion dropped a cluster. Excluded names the
+// clusters of the listing that the install's exclude.clusters dropped, as
+// [location, name] pairs, so a reader that judges project-level objects can
+// tell that a complete project's clusters are not all of its clusters; it is
+// omitted when there are none, and needs an At. A project the scope admits
 // but no listing carries is an entry with no At, no clusters, and Complete
 // false. NotCarried names the projects left out whole because they didn't
 // fit the caps; a project there, or absent, is not complete.
@@ -1170,11 +1174,20 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
 // (worker-adapter/declaredfiles.go). The security-patch and waste merges
 // read it (patch_readiness.py and fleet_waste.py, --merge-records with
-// --cluster-set).
+// --cluster-set, through cluster_set.py).
+//
+// ExcludedNamed says the writer names each project's excluded clusters
+// (ScopeClusterSetProject.Excluded), so a project with none has none.
+// NewScopeClusterSet, the gateway's one way to build a set, always sets it.
+// The worker adapter re-marshals the part from this struct into its file,
+// so a worker built before a field existed drops it: a set without the
+// marker may have lost its excluded pairs on the way, and a reader that
+// judges a project's objects can't take its silence as "none".
 type ScopeClusterSet struct {
-	Unknown    bool                     `json:"unknown,omitempty"`
-	Projects   []ScopeClusterSetProject `json:"projects"`
-	NotCarried []string                 `json:"notCarried,omitempty"`
+	Unknown       bool                     `json:"unknown,omitempty"`
+	ExcludedNamed bool                     `json:"excludedNamed,omitempty"`
+	Projects      []ScopeClusterSetProject `json:"projects"`
+	NotCarried    []string                 `json:"notCarried,omitempty"`
 }
 
 // ScopeClusterSetProject is one project's entry in a scopeClusterSet.
@@ -1183,15 +1196,18 @@ type ScopeClusterSetProject struct {
 	At       string     `json:"at,omitempty"`
 	Complete bool       `json:"complete"`
 	Clusters [][]string `json:"clusters"`
+	Excluded [][]string `json:"excluded,omitempty"`
 }
 
 // ScopeClusterSetMaxClusters is the most clusters one scopeClusterSet
-// carries across its projects, and ScopeClusterSetMaxBytes bounds the encoded
+// carries across its projects, ScopeClusterSetMaxExcluded the most excluded
+// pairs it carries across its projects, and ScopeClusterSetMaxBytes bounds the encoded
 // set (the part's value), both mirroring the sweep's bound. A reader refuses
 // a value past the byte bound before it decodes it. ScopeClusterSetTimeFormat
 // is an entry's `at`: the scope publisher's SNAPSHOT_TIME_FORMAT.
 const (
 	ScopeClusterSetMaxClusters = 1024
+	ScopeClusterSetMaxExcluded = ScopeClusterSetMaxClusters
 	ScopeClusterSetMaxBytes    = 256 * 1024
 	ScopeClusterSetTimeFormat  = "2006-01-02T15:04:05Z"
 )
@@ -1207,7 +1223,7 @@ func validateScopeClusterSet(s ScopeClusterSet) error {
 		onValidateScopeClusterSet()
 	}
 	listed := make(map[string]bool, len(s.Projects))
-	total := 0
+	total, excluded := 0, 0
 	for i, p := range s.Projects {
 		if !validDNS1123Label(p.Project) {
 			return fmt.Errorf("scope cluster set: %q is not a project", p.Project)
@@ -1242,6 +1258,24 @@ func validateScopeClusterSet(s ScopeClusterSet) error {
 			}
 			seen[k] = true
 		}
+		if p.At == "" && len(p.Excluded) > 0 {
+			return fmt.Errorf("scope cluster set: project %q has excluded clusters with no listing time", p.Project)
+		}
+		excluded += len(p.Excluded)
+		if excluded > ScopeClusterSetMaxExcluded {
+			return fmt.Errorf("scope cluster set: more than %d excluded clusters", ScopeClusterSetMaxExcluded)
+		}
+		dropped := make(map[[2]string]bool, len(p.Excluded))
+		for _, c := range p.Excluded {
+			if len(c) != 2 || !validDNS1123Label(c[0]) || !validDNS1123Label(c[1]) {
+				return fmt.Errorf("scope cluster set: excluded %q in project %q is not a [location, name] pair", c, p.Project)
+			}
+			k := [2]string{c[0], c[1]}
+			if dropped[k] || seen[k] {
+				return fmt.Errorf("scope cluster set: excluded %s/%s is named twice or also listed in project %q", c[0], c[1], p.Project)
+			}
+			dropped[k] = true
+		}
 	}
 	notCarried := make(map[string]bool, len(s.NotCarried))
 	for _, p := range s.NotCarried {
@@ -1261,24 +1295,24 @@ func validateScopeClusterSet(s ScopeClusterSet) error {
 
 // NewScopeClusterSet packs projects, in the order given, into a set under the
 // caps: each project is carried whole or named in NotCarried, never half
-// listed. A project that would take the set past ScopeClusterSetMaxClusters
-// or ScopeClusterSetMaxBytes goes to NotCarried, and a later one that still
+// listed. A project that would take the set past ScopeClusterSetMaxClusters,
+// ScopeClusterSetMaxExcluded or ScopeClusterSetMaxBytes goes to NotCarried, and a later one that still
 // fits is carried. The byte count is exact, and reserves room for every
 // project not yet carried to be named in NotCarried, so the set always fits.
+// The set is marked ExcludedNamed: the caller names each project's excluded
+// clusters, or it has none.
 // It is an error when the projects' names alone don't fit, or the result
 // breaks a bound (a bad name, say).
 func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeClusterSet, error) {
-	out := ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}}
+	out := ScopeClusterSet{Unknown: unknown, ExcludedNamed: true, Projects: []ScopeClusterSetProject{}}
 	entries := make([]int, len(projects))
 	names := make([]int, len(projects))
-	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}})
+	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, ExcludedNamed: true, Projects: []ScopeClusterSetProject{}})
 	// Every project starts named in NotCarried: `,"notCarried":[` + `]`.
 	const notCarriedKey = len(`,"notCarried":[]`)
 	size := len(head)
 	for i, p := range projects {
-		if p.Clusters == nil {
-			p.Clusters = [][]string{}
-		}
+		p = normalizedScopeClusterSetProject(p)
 		e, err := json.Marshal(p)
 		if err != nil {
 			return ScopeClusterSet{}, err
@@ -1296,7 +1330,7 @@ func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeC
 	if size > ScopeClusterSetMaxBytes {
 		return ScopeClusterSet{}, fmt.Errorf("scope cluster set: %d projects' names alone pass %d bytes", len(projects), ScopeClusterSetMaxBytes)
 	}
-	clusters, carried, named := 0, 0, len(projects)
+	clusters, excluded, carried, named := 0, 0, 0, len(projects)
 	in := make([]bool, len(projects))
 	for i, p := range projects {
 		// Carrying p moves it from NotCarried to Projects.
@@ -1309,15 +1343,12 @@ func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeC
 		if carried > 0 {
 			next++ // one comma more among the entries
 		}
-		if clusters+len(p.Clusters) > ScopeClusterSetMaxClusters || next > ScopeClusterSetMaxBytes {
+		if clusters+len(p.Clusters) > ScopeClusterSetMaxClusters || excluded+len(p.Excluded) > ScopeClusterSetMaxExcluded || next > ScopeClusterSetMaxBytes {
 			continue
 		}
-		if p.Clusters == nil {
-			p.Clusters = [][]string{}
-		}
-		out.Projects = append(out.Projects, p)
+		out.Projects = append(out.Projects, normalizedScopeClusterSetProject(p))
 		in[i] = true
-		size, clusters, carried, named = next, clusters+len(p.Clusters), carried+1, named-1
+		size, clusters, excluded, carried, named = next, clusters+len(p.Clusters), excluded+len(p.Excluded), carried+1, named-1
 	}
 	for i, p := range projects {
 		if !in[i] {
@@ -1328,6 +1359,19 @@ func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeC
 		return ScopeClusterSet{}, err
 	}
 	return out, nil
+}
+
+// normalizedScopeClusterSetProject is p as the part carries it, and as
+// ScopeClusterSetOf reads it back: a nil Clusters as an empty list, and an
+// empty Excluded as none (the key is omitted). p's slices are not changed.
+func normalizedScopeClusterSetProject(p ScopeClusterSetProject) ScopeClusterSetProject {
+	if p.Clusters == nil {
+		p.Clusters = [][]string{}
+	}
+	if len(p.Excluded) == 0 {
+		p.Excluded = nil
+	}
+	return p
 }
 
 // PackScopeClusterSetPart is NewScopeClusterSet(unknown, projects) as a data
@@ -1351,8 +1395,8 @@ func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
 }
 
 // ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
-// A nil Projects or a project's nil Clusters is carried as an empty list, as
-// NewScopeClusterSet carries it, so ScopeClusterSetOf reads back every part
+// A nil Projects or a project's nil Clusters is carried as an empty list, and
+// an empty Excluded as none, as NewScopeClusterSet carries them, so ScopeClusterSetOf reads back every part
 // this accepts; the caller's slices are not changed.
 func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
 	if s.Projects == nil {
@@ -1360,10 +1404,7 @@ func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
 	} else {
 		projects := make([]ScopeClusterSetProject, len(s.Projects))
 		for i, p := range s.Projects {
-			if p.Clusters == nil {
-				p.Clusters = [][]string{}
-			}
-			projects[i] = p
+			projects[i] = normalizedScopeClusterSetProject(p)
 		}
 		s.Projects = projects
 	}
