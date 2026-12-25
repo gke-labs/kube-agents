@@ -753,6 +753,12 @@ _RISK_SHALLOW_FETCH_DEPTH = 64
 _RISK_DEEPEN_STEP = 192
 _MAX_PUBLISH_RISK_PROPOSALS = 3
 _PUBLISH_SYNC_DELAYS: tuple[float, ...] = (0.5, 1.0)
+# A raise of the auto risk label step that is the forge's own trouble
+# (`CLAIM_TRANSIENT_CODES`) is tried again only when the step has used less
+# than this by then. It bounds when a new try may start, not how long
+# that try runs: each try redoes the whole judgement, and the caller of the
+# write it rides on waits for all of them.
+_RISK_LABEL_RETRY_BUDGET_SECONDS = 10.0
 _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
     {
         "UNRENDERED_PACKAGE_OR_OVERLAY",
@@ -4221,6 +4227,12 @@ class VcsBroker:
                             created["risk"] = _risk_summary_payload(risk_res)
                             if isinstance(risk_res.get("applied_labels"), list):
                                 prop["labels"] = list(risk_res["applied_labels"])
+                    else:
+                        LOGGER.warning(
+                            "auto risk label skipped repo=%s number=%s: the forge's answer carries no full source revision id",
+                            bound.repo,
+                            num,
+                        )
                 if self._track_record_reader is not None:
                     self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
                 self._note_opened(send_payload, prop)
@@ -6961,19 +6973,40 @@ class VcsBroker:
                 req["cluster"] = payload["cluster"]
             if expected_head_sha:
                 req["expected_head_sha"] = expected_head_sha
-            res = self.proposal_risk_label(req)
-            if expected_head_sha:
-                for delay in _PUBLISH_SYNC_DELAYS:
+            # Tried again on the same waits: a head the forge has not caught
+            # up with, and a raise that is the forge's own trouble, unless the
+            # step has already used its budget. Any other raise, and any answer
+            # the step returns, is final.
+            delays = iter(_PUBLISH_SYNC_DELAYS)
+            started = time.monotonic()
+            while True:
+                try:
+                    res = self.proposal_risk_label(req)
+                except Exception as exc:  # noqa: BLE001 -- tried again below, then logged
+                    delay = next(delays, None)
+                    if (
+                        delay is None
+                        or not isinstance(exc, WorkspaceError)
+                        or exc.fields.get(forge_budget.CODE_FIELD) not in CLAIM_TRANSIENT_CODES
+                        or time.monotonic() - started >= _RISK_LABEL_RETRY_BUDGET_SECONDS
+                    ):
+                        raise
+                    LOGGER.info(
+                        "auto risk label retry repo=%s number=%s: %s",
+                        bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                    )
+                else:
                     codes = {
                         r.get("code")
                         for r in (res.get("reasons") or [])
                         if isinstance(r, Mapping)
                     }
-                    if "HEAD_SHA_MISMATCH" not in codes:
-                        break
-                    time.sleep(delay)
-                    res = self.proposal_risk_label(req)
-            return res
+                    if not expected_head_sha or "HEAD_SHA_MISMATCH" not in codes:
+                        return res
+                    delay = next(delays, None)
+                    if delay is None:
+                        return res
+                time.sleep(delay)
         except Exception as exc:  # noqa: BLE001 -- never fail proposal_create or publish
             LOGGER.warning("auto risk label skipped repo=%s number=%s: %s", bound.repo, number, str(exc)[:300])
             return None

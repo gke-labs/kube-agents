@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextlib
+import itertools
 import json
 import os
 import subprocess
@@ -18,10 +19,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import automerge_eligibility
+import forge_budget
 import risk_classifier
 import vcs_broker
 from providers import NoCredential
 from providers.base import BROKER_VERBS, LIBRARY_VERBS
+from providers.errors import UNAVAILABLE, forge_error
 from workspace_paths import WorkspaceError
 
 DEPLOY_V1 = """\
@@ -650,6 +653,232 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             r_spoof = self._risk_label(broker, 20, cluster="my-gcp-project/us-east4/dev-c1")
         self.assertFalse(r_spoof["labelled"])
         self.assertIn("does not match", r_spoof["reason"])
+
+    _OPEN_PAYLOAD = {"repository": "acme/infra", "source": "platform-agent/retry", "target": "main", "title": "Bump"}
+
+    def _push_retry_branch(self) -> str:
+        return self._push_branch(
+            "platform-agent/retry", {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")}
+        )
+
+    def test_auto_risk_label_is_tried_again_when_the_judge_step_raises_once(self) -> None:
+        self._push_retry_branch()
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        real = broker.proposal_risk_label
+        calls: list[int] = []
+
+        def flaky(payload: dict[str, Any]) -> dict[str, Any]:
+            calls.append(1)
+            if len(calls) == 1:
+                raise forge_error(503, "simulated forge error")
+            return real(payload)
+
+        broker.proposal_risk_label = flaky  # type: ignore[method-assign]
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True), \
+                mock.patch.object(vcs_broker.time, "sleep") as sleep:
+            created = broker.proposal_create(dict(self._OPEN_PAYLOAD))
+        num = created["proposal"]["number"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [vcs_broker._PUBLISH_SYNC_DELAYS[0]])
+        self.assertEqual(sorted(self.forge.proposals[num]["labels"]), ["kube-agents:auto-merge", "risk:low"])
+        self.assertTrue(created["risk"]["labelled"])
+
+    def test_auto_risk_label_gives_up_after_bounded_tries_and_the_open_still_returns(self) -> None:
+        self._push_retry_branch()
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        judge = mock.Mock(side_effect=forge_error(503, "simulated forge error"))
+        broker.proposal_risk_label = judge  # type: ignore[method-assign]
+        with mock.patch.object(vcs_broker.time, "sleep") as sleep, \
+                self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+            created = broker.proposal_create(dict(self._OPEN_PAYLOAD))
+        num = created["proposal"]["number"]
+        self.assertEqual(judge.call_count, 1 + len(vcs_broker._PUBLISH_SYNC_DELAYS))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], list(vcs_broker._PUBLISH_SYNC_DELAYS))
+        skipped = [line for line in logs.output if "auto risk label skipped" in line]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn(f"number={num}", skipped[0])
+        self.assertIn(UNAVAILABLE.text[:40], skipped[0])
+        self.assertNotIn("risk", created)
+        self.assertEqual(self.forge.proposals[num]["labels"], [])
+
+    def test_auto_risk_label_is_not_tried_again_for_a_proposal_that_is_no_longer_open(self) -> None:
+        self._push_retry_branch()
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        real_create = self.forge.proposal_create
+
+        def create_then_merge(api: Any, repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+            out = real_create(api, repo, payload)
+            self.forge.proposals[out["proposal"]["number"]]["state"] = "merged"
+            return out
+
+        self.forge.proposal_create = create_then_merge  # type: ignore[method-assign]
+        real = broker.proposal_risk_label
+        judge = mock.Mock(side_effect=real)
+        broker.proposal_risk_label = judge  # type: ignore[method-assign]
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True), \
+                mock.patch.object(vcs_broker.time, "sleep") as sleep, \
+                self.assertLogs(vcs_broker.LOGGER, level="INFO") as logs:
+            created = broker.proposal_create(dict(self._OPEN_PAYLOAD))
+        num = created["proposal"]["number"]
+        self.assertEqual(judge.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(self.forge.proposals[num]["labels"], [])
+        self.assertEqual(self.forge.status_calls, [])
+        self.assertFalse(created["risk"]["labelled"])
+        self.assertIn("the proposal is not open", created["risk"]["reason"])
+        self.assertTrue(
+            any(f"number={num}" in line and "the proposal is not open" in line for line in logs.output)
+        )
+
+    def test_auto_risk_label_skipped_for_a_missing_source_revision_is_logged(self) -> None:
+        self._push_retry_branch()
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        real_create = self.forge.proposal_create
+        for bad in (None, "abc123"):
+            def create_without_revision(api: Any, repo: str, payload: dict[str, Any], bad: Any = bad) -> dict[str, Any]:
+                out = real_create(api, repo, payload)
+                if bad is None:
+                    out["proposal"].pop("sourceRevision")
+                else:
+                    out["proposal"]["sourceRevision"] = bad
+                return out
+
+            self.forge.proposal_create = create_without_revision  # type: ignore[method-assign]
+            judge = mock.Mock()
+            broker.proposal_risk_label = judge  # type: ignore[method-assign]
+            with self.subTest(source_revision=bad), self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+                created = broker.proposal_create(dict(self._OPEN_PAYLOAD))
+                num = created["proposal"]["number"]
+                judge.assert_not_called()
+                self.assertNotIn("risk", created)
+                skipped = [line for line in logs.output if "auto risk label skipped" in line]
+                self.assertEqual(len(skipped), 1)
+                self.assertIn("repo=acme/infra", skipped[0])
+                self.assertIn(f"number={num}", skipped[0])
+                self.assertIn("source revision", skipped[0])
+
+    def test_auto_risk_label_head_mismatch_retry_is_unchanged(self) -> None:
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        bound = broker._bind({})
+        mismatch = {"reasons": [{"code": "HEAD_SHA_MISMATCH"}]}
+        settled = {"reasons": [], "labelled": True}
+        payload = {"repository": "acme/infra"}
+        waits = list(vcs_broker._PUBLISH_SYNC_DELAYS)
+        for answers, want_calls, want_sleeps, want in (
+            ([settled], 1, [], settled),
+            ([mismatch, settled], 2, waits[:1], settled),
+            ([mismatch, mismatch, settled], 3, waits, settled),
+            ([mismatch, mismatch, mismatch], 3, waits, mismatch),
+        ):
+            judge = mock.Mock(side_effect=list(answers))
+            broker.proposal_risk_label = judge  # type: ignore[method-assign]
+            with self.subTest(answers=len(answers), settled=want is settled), \
+                    mock.patch.object(vcs_broker.time, "sleep") as sleep:
+                res = broker._best_effort_risk_label(bound, payload, 7, expected_head_sha="a" * 40)
+                self.assertIs(res, want)
+                self.assertEqual(judge.call_count, want_calls)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], want_sleeps)
+        # A raise and a head mismatch share the one set of waits.
+        judge = mock.Mock(side_effect=[forge_error(503, "boom"), mismatch, settled])
+        broker.proposal_risk_label = judge  # type: ignore[method-assign]
+        with mock.patch.object(vcs_broker.time, "sleep") as sleep:
+            res = broker._best_effort_risk_label(bound, payload, 7, expected_head_sha="a" * 40)
+        self.assertIs(res, settled)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], waits)
+
+    def test_auto_risk_label_is_not_tried_again_after_a_try_that_raised_late(self) -> None:
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra"}
+        budget = vcs_broker._RISK_LABEL_RETRY_BUDGET_SECONDS
+        for spent, want_calls in ((budget - 1.0, 2), (budget, 1), (budget + 60.0, 1)):
+            judge = mock.Mock(side_effect=[forge_error(503, "simulated late forge error"), {"reasons": []}])
+            broker.proposal_risk_label = judge  # type: ignore[method-assign]
+            with self.subTest(spent=spent), \
+                    mock.patch.object(vcs_broker.time, "sleep"), \
+                    mock.patch.object(
+                        vcs_broker.time, "monotonic",
+                        side_effect=itertools.chain([100.0], itertools.repeat(100.0 + spent)),
+                    ), \
+                    self.assertLogs(vcs_broker.LOGGER, level="INFO") as logs:
+                res = broker._best_effort_risk_label(bound, payload, 7, expected_head_sha="a" * 40)
+            self.assertEqual(judge.call_count, want_calls)
+            skipped = [line for line in logs.output if "auto risk label skipped" in line]
+            if want_calls == 1:
+                self.assertIsNone(res)
+                self.assertEqual(len(skipped), 1)
+            else:
+                self.assertEqual(res, {"reasons": []})
+                self.assertEqual(skipped, [])
+
+    def test_auto_risk_label_is_not_tried_again_on_a_rate_limit_refusal(self) -> None:
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        bound = broker._bind({})
+        limited = {forge_budget.CODE_FIELD: forge_budget.RATE_LIMITED_CODE, forge_budget.RETRY_AT_FIELD: 60}
+        for name, fields in (
+            ("the forge's refusal", limited),
+            ("the broker's own hold", {**limited, forge_budget.HELD_BY_FIELD: forge_budget.HELD_BY_BROKER}),
+        ):
+            judge = mock.Mock(side_effect=WorkspaceError("rate limited", 429, **fields))
+            broker.proposal_risk_label = judge  # type: ignore[method-assign]
+            with self.subTest(name), \
+                    mock.patch.object(vcs_broker.time, "sleep") as sleep, \
+                    self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+                res = broker._best_effort_risk_label(bound, {"repository": "acme/infra"}, 7)
+            self.assertIsNone(res)
+            self.assertEqual(judge.call_count, 1)
+            sleep.assert_not_called()
+            self.assertEqual(len([line for line in logs.output if "auto risk label skipped" in line]), 1)
+
+    def test_auto_risk_label_is_tried_again_only_on_the_forges_own_trouble(self) -> None:
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        bound = broker._bind({})
+        tries = 1 + len(vcs_broker._PUBLISH_SYNC_DELAYS)
+        for name, raised, want_calls in (
+            ("forge 500", forge_error(500), tries),
+            ("forge 503", forge_error(503), tries),
+            ("no answer from the forge", forge_error(0, "connection reset"), tries),
+            ("forge 401", forge_error(401), 1),
+            ("forge 403", forge_error(403), 1),
+            ("forge 404", forge_error(404), 1),
+            ("forge 409", forge_error(409), 1),
+            ("forge 422", forge_error(422), 1),
+            ("a refusal of the broker's own", WorkspaceError("not this install's proposal", 403), 1),
+            ("an error that is not a forge answer", RuntimeError("simulated defect"), 1),
+        ):
+            judge = mock.Mock(side_effect=raised)
+            broker.proposal_risk_label = judge  # type: ignore[method-assign]
+            with self.subTest(name), \
+                    mock.patch.object(vcs_broker.time, "sleep"), \
+                    self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+                res = broker._best_effort_risk_label(bound, {"repository": "acme/infra"}, 7)
+            self.assertIsNone(res)
+            self.assertEqual(judge.call_count, want_calls)
+            self.assertEqual(len([line for line in logs.output if "auto risk label skipped" in line]), 1)
+
+    def test_auto_risk_label_tried_again_after_a_partial_write_ends_in_one_judgement(self) -> None:
+        self._push_retry_branch()
+        broker = self._make_broker(switch="on", auto_label_risk=True)
+        real_ensure = self.forge.label_ensure
+        ensure_calls: list[int] = []
+
+        def ensure_fails_once(api: Any, repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+            ensure_calls.append(1)
+            if len(ensure_calls) == 1:
+                raise forge_error(503, "simulated forge error after the statuses were posted")
+            return real_ensure(api, repo, payload)
+
+        with mock.patch.object(self.forge, "label_ensure", side_effect=ensure_fails_once), \
+                mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True), \
+                mock.patch.object(vcs_broker.time, "sleep") as sleep:
+            created = broker.proposal_create(dict(self._OPEN_PAYLOAD))
+        num = created["proposal"]["number"]
+        rev = self.forge.proposals[num]["sourceRevision"]
+        self.assertGreater(len(ensure_calls), 1)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [vcs_broker._PUBLISH_SYNC_DELAYS[0]])
+        self.assertEqual(sorted(self.forge.proposals[num]["labels"]), ["kube-agents:auto-merge", "risk:low"])
+        self.assertEqual(self.forge.statuses[(rev, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)][0], "success")
+        self.assertTrue(created["risk"]["labelled"])
 
     def test_fork_pr_returns_unknown_and_toctou_same_sha_merge_preserves_labels(self) -> None:
         self.forge.proposals[30] = {
