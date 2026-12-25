@@ -66,12 +66,10 @@ updates:
       gomod:
         patterns:
           - "*"
-    # Each entry is a hold that a comment beside the pin in a2a/go.mod or
+    # Each entry is a hold that a comment beside the pin in
     # deploy/github-token-minter/go.mod explains, with what ends it. Remove the
     # entry in the change that ends the hold.
     ignore:
-      - dependency-name: "github.com/nats-io/jwt/v2"
-        versions: [">= 2.9.0"]
       # deploy/github-token-minter/go.mod: the source it builds is upstream's
       # at one tag, which moves by hand with the ARG lines of the Dockerfile.
       - dependency-name: "github.com/abcxyz/github-token-minter"
