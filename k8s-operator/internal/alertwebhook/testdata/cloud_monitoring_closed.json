@@ -1,0 +1,35 @@
+{
+  "incident": {
+    "incident_id": "0.example1incident",
+    "scoping_project_id": "example-scoping-project",
+    "scoping_project_number": 123456789012,
+    "url": "https://console.cloud.google.com/monitoring/alerting/incidents/0.example1incident?project=example-scoping-project",
+    "severity": "Critical",
+    "started_at": 1767261600,
+    "ended_at": 1767265200,
+    "state": "closed",
+    "resource": {
+      "type": "k8s_container",
+      "labels": {
+        "project_id": "example-workload-project",
+        "location": "us-central1",
+        "cluster_name": "example-cluster-1",
+        "namespace_name": "shop",
+        "pod_name": "checkout-7d9c5b6f4-x2x7q",
+        "container_name": "checkout"
+      }
+    },
+    "metric": {
+      "type": "kubernetes.io/container/restart_count",
+      "displayName": "Restart count",
+      "labels": {}
+    },
+    "policy_name": "Example container restarts",
+    "condition_name": "Example restart count above 3",
+    "condition": {
+      "name": "projects/example-scoping-project/alertPolicies/1111111111111111111/conditions/2222222222222222222"
+    },
+    "summary": "Restart count for example-workload-project checkout-7d9c5b6f4-x2x7q returned to normal with a value of 0."
+  },
+  "version": "1.2"
+}

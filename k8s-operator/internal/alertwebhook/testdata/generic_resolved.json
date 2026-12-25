@@ -1,0 +1,6 @@
+{
+  "schema": "kube-agents.alert/v1",
+  "state": "resolved",
+  "dedupeId": "example-episode-1",
+  "title": "Example queue is too long"
+}

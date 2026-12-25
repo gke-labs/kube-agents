@@ -1,0 +1,58 @@
+{
+  "incident": {
+    "incident_id": "0.example1incident",
+    "scoping_project_id": "example-scoping-project",
+    "scoping_project_number": 123456789012,
+    "url": "https://console.cloud.google.com/monitoring/alerting/incidents/0.example1incident?project=example-scoping-project",
+    "severity": "Critical",
+    "started_at": 1767261600,
+    "ended_at": null,
+    "state": "open",
+    "resource_id": "",
+    "resource_name": "example-workload-project checkout-7d9c5b6f4-x2x7q",
+    "resource_display_name": "checkout-7d9c5b6f4-x2x7q",
+    "resource_type_display_name": "Kubernetes Container",
+    "resource": {
+      "type": "k8s_container",
+      "labels": {
+        "project_id": "example-workload-project",
+        "location": "us-central1",
+        "cluster_name": "example-cluster-1",
+        "namespace_name": "shop",
+        "pod_name": "checkout-7d9c5b6f4-x2x7q",
+        "container_name": "checkout"
+      }
+    },
+    "metric": {
+      "type": "kubernetes.io/container/restart_count",
+      "displayName": "Restart count",
+      "labels": {
+        "container_name": "checkout-from-metric",
+        "reason": "example"
+      }
+    },
+    "metadata": {
+      "system_labels": { "top_level_controller_name": "checkout" },
+      "user_labels": { "app": "checkout" }
+    },
+    "policy_name": "Example container restarts",
+    "policy_user_labels": {
+      "team": "payments",
+      "reason": "from-policy"
+    },
+    "condition_name": "Example restart count above 3",
+    "threshold_value": "3",
+    "observed_value": "5",
+    "condition": {
+      "name": "projects/example-scoping-project/alertPolicies/1111111111111111111/conditions/2222222222222222222",
+      "displayName": "Example restart count above 3"
+    },
+    "documentation": {
+      "content": "Example documentation text.",
+      "mime_type": "text/markdown",
+      "subject": "Example subject"
+    },
+    "summary": "Restart count for example-workload-project checkout-7d9c5b6f4-x2x7q is above the threshold of 3 with a value of 5."
+  },
+  "version": "1.2"
+}
