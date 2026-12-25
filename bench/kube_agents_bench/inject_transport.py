@@ -170,6 +170,20 @@ PLANT_REPORT_SUFFIX = "/plant-report"
 # its answer has the same field. A door from before the mark drops the key and
 # answers without it, so the answer says if the plant has the mark.
 PLANT_ALERT_RUN_FIELD = "alertRun"
+# The plant's durable option (``plantReportRequest.Durable`` and ``Source``):
+# with ``{PLANT_DURABLE_FIELD: true}`` the door also stores the report in the
+# gateway's report store at the conversation's thread address, so the next
+# turn that opens in the thread carries it as a chat thread's stored report.
+# The conversation must be an inject thread (``INJECT_THREAD_KEY_PREFIX``);
+# ``PLANT_SOURCE_FIELD`` names the stored row's source, one an ``apply`` acts
+# on. A door from before the option answers without the field, so the answer
+# says if anything was stored.
+PLANT_DURABLE_FIELD = "durable"
+PLANT_SOURCE_FIELD = "source"
+# The inject door's thread-keyed conversation form (``lib.InjectThreadKeyPrefix``
+# in ``a2a/lib/notify.go``): a key that reads as one thread, whose stored
+# report address keeps the door's prefix.
+INJECT_THREAD_KEY_PREFIX = "inject:thread/"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,

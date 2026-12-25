@@ -1828,7 +1828,8 @@ func (c gatewayConversations) KeepReportMemory(conversation, root, message, text
 // under the root it minted, in the plant route's own cache (ReportKeeper).
 // A plant that the door marked as the post of an alert route's run
 // (alertRun) is kept with the alert runs' incident source, and each other
-// plant with none. That cache has no stored rows, so the source of a plant
+// plant with none. That cache has no stored rows (a durable plant's row is
+// written apart from it, KeepDurablePlantedReport), so the source of a plant
 // stays in memory with its text.
 func (c gatewayConversations) KeepPlantedReport(conversation, root, text string, alertRun bool) {
 	incidentSource := ""
@@ -1840,6 +1841,19 @@ func (c gatewayConversations) KeepPlantedReport(conversation, root, text string,
 	// root of that report as the turn's replyTo (InjectAdapter.clickedRoot):
 	// the gateway reads the report by the root.
 	c.g.planted.putAs(conversation, root, "", text, incidentSource)
+}
+
+// KeepDurablePlantedReport is a durable plant of the inject door's plant
+// route (DurableReportKeeper): the report is stored at conversation's
+// inject thread address (pushedReports.storePlanted), then kept in the plant
+// route's cache with source, as KeepPlantedReport keeps one. A refused or
+// failed store keeps nothing.
+func (c gatewayConversations) KeepDurablePlantedReport(conversation, root, text, source string) error {
+	if err := c.g.reports.storePlanted(conversation, root, text, source); err != nil {
+		return err
+	}
+	c.g.planted.putAs(conversation, root, "", text, source)
+	return nil
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {

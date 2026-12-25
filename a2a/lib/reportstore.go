@@ -42,6 +42,10 @@ const (
 	// ReportSourceRelay is the gateway's relay of the reports the notify
 	// route posted (a2a/gateway/reports.go).
 	ReportSourceRelay = "relay"
+	// ReportSourceInjectPlant is the inject door's durable plant, which an
+	// eval install alone has (a2a/gateway/inject_plant.go). It writes only
+	// at an inject thread's address (InjectThreadKeyPrefix).
+	ReportSourceInjectPlant = "inject-plant"
 )
 
 // ReportRecord is one report row's value.
@@ -150,7 +154,10 @@ func ReportAddresses(conversationKey, hermesSessionID, replyTo string) []ReportA
 // thread gchat:spaces/<s>/threads/<t>, or gchat:dm/spaces/<s>/threads/<t> in
 // a DM home, is (spaces/<s>, the thread name) either way; a Teams channel
 // thread is (its conversation id, the same id). A thread in a Slack DM has
-// none: no home-channel post is stored for one.
+// none: no home-channel post is stored for one. The inject door's thread
+// form inject:thread/<id> is (the key, the key): its chat id keeps
+// InjectKeyPrefix, which no chat backend's chat id begins with, so it never
+// names a real thread's row.
 func ReportThreadAddress(key string) (ReportAddress, bool) {
 	key = strings.TrimSpace(key)
 	if !ThreadKeyedConversation(key) {
@@ -178,6 +185,8 @@ func ReportThreadAddress(key string) (ReportAddress, bool) {
 			return ReportAddress{}, false
 		}
 		return ReportAddress{ChatID: thread, ThreadID: thread}, true
+	case strings.HasPrefix(key, InjectThreadKeyPrefix):
+		return ReportAddress{ChatID: key, ThreadID: key}, true
 	}
 	return ReportAddress{}, false
 }
