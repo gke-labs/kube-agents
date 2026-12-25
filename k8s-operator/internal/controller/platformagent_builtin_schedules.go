@@ -204,7 +204,8 @@ func collectorChildSealCommand(audit string) string {
 // sealed record (`record --from-manifest ... --seal`), which carries the audit's check roster,
 // so no canary's prompt has to. The seal runs as its own plain command, so it qualifies for the
 // worker's verbatim allowlist (#5620): the worker returns the record from that call's stdout,
-// and the model never retypes it. The parent merges the records by the saved paths, each bound
+// and the model never retypes it, and attaches the whole record the seal wrote to its file
+// beside it (#9795). The parent merges the records by the saved paths, each bound
 // to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
 // waiver, as a parent without one always has.
 //

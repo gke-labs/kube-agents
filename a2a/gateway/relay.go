@@ -213,6 +213,10 @@ type relayState struct {
 	state           lib.TaskState
 	progress        string
 	result          []lib.Part
+	// record is a delegated child's record artifact (lib.ArtifactRecord,
+	// #9795), relayed to a profile parent beside its result and never
+	// rendered; nil when none came, or after a restart lost it.
+	record relayedRecord
 	// lastLine is the rolling line as last rendered, so a display mode that
 	// drops the narration does not burn a backend edit per progress artifact
 	// re-rendering an unchanged line.
@@ -1195,6 +1199,13 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
 		g.handleDelegateRequest(ctx, rec, subject, taskID, a.Artifact.Parts)
+	case lib.ArtifactRecord:
+		// A delegated child's whole record, for its profile parent only
+		// (relayTerminal); never rendered. One that doesn't decode is none.
+		rs.record = relayedRecord{refused: lib.RecordRefusedOf(a.Artifact.Parts)}
+		if !rs.record.refused {
+			rs.record.data, _ = lib.RecordArtifactOf(a.Artifact.Parts)
+		}
 	case lib.ArtifactThinking, lib.ArtifactActivity:
 		// Debug/audit views only; never rendered to chat.
 	}
@@ -1776,13 +1787,17 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		if s.Status.State == lib.StateCompleted {
 			text = result
 		}
-		g.batchChildEnded(ctx, rec, ref, BatchEnd{State: s.Status.State, Text: text, Source: source, Cards: toCards}, reason)
+		end := BatchEnd{State: s.Status.State, Text: text, Source: source, Cards: toCards}
+		if s.Status.State == lib.StateCompleted {
+			end.Record = rs.record
+		}
+		g.batchChildEnded(ctx, rec, ref, end, reason)
 		return
 	}
 	// A delegated child's end wakes the session that asked, or reaches a
 	// parent addressed to an AgentProfile, which waits open, on its .in.
 	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild {
-		handled, sent := g.handChildResult(ctx, rec, ref, s.Status.State, result, reason)
+		handled, sent := g.handChildResult(ctx, rec, ref, s.Status.State, result, reason, rs.record)
 		if heldForParent != nil && !sent {
 			// The answer was held back for a parent that didn't get it (it
 			// stopped reading, or the publish failed), so the room is shown

@@ -9,6 +9,7 @@ Run:
 import argparse
 import contextlib
 import io
+import hashlib
 import json
 import os
 import re
@@ -1554,7 +1555,9 @@ class RecordsTest(unittest.TestCase):
             audit_report._seal_from_manifest(args, AUDIT, manifest, collected_at=stamp["collected_at"])
             line = printed.getvalue().strip()
             self.assertTrue(line, "no record was printed")
-        body = json.loads(out.read_text())
+        # The printed, text-route record is the one packed to RECORD_MAX_BYTES;
+        # the file holds the whole record at the artifact cap (#9795).
+        body = audit_report.parse_record(line, AUDIT)[0]
         self.assertEqual(body["collected_by"], "record --collect")
         self.assertEqual(len(body["findings"]) + self.left_out_count(body["clusters"][0]), 3)
         self.assertLess(len(body["findings"]), 3)
@@ -1574,7 +1577,8 @@ class RecordsTest(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()) as printed:
                     audit_report._seal_from_manifest(args, AUDIT, manifest, collected_at=stamp["collected_at"])
                 self.assertTrue(printed.getvalue().strip(), "no record was printed")
-                body = json.loads(out.read_text())
+                # The printed, text-route record is the one packed to the cap (#9795).
+                body = audit_report.parse_record(printed.getvalue(), AUDIT, cap)[0]
                 self.assertLessEqual(audit_report._sealed_size(body), cap)
                 self.assertEqual(len(body["findings"]) == 3, kept_all)
                 self.assertEqual(len(body["findings"]) + self.left_out_count(body["clusters"][0]), 3)
@@ -1670,7 +1674,7 @@ class RecordsTest(unittest.TestCase):
         manifest = self.child_manifest(candidates=self.candidates(3))
         rc, out, err = self.seal_from_manifest(rec, manifest)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out.count("\n"), 1)
+        out = self.record_and_digest(out, rec)
         self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
         # The same record the two-step route seals.
         two = self.dir / "two.json"
@@ -2033,7 +2037,7 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(out_path.parent.name.startswith("fleet-audit-collect-"))
         self.assertFalse(out_path.parent.exists())
         # stdout is the one record line; the collector's summary went to stderr.
-        self.assertEqual(out.count("\n"), 1)
+        out = self.record_and_digest(out, rec)
         self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
         self.assertIn("1 cluster collected", err)
         # The record --from-manifest seals over the same collection, stamped.
@@ -2102,7 +2106,7 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(reason, "")
         self.assertNotEqual(record["collected_at"], "2020-01-01T00:00:00Z")
         self.assertNotIn("earlier-file-marker", out + rec.read_text())
-        self.assertEqual(json.loads(rec.read_text()), record | {})
+        self.assertEqual(audit_report.parse_record(rec.read_text(), AUDIT, audit_report.RECORD_ARTIFACT_MAX_BYTES)[0], record)
         # And again: each run prints the record it collected.
         with patch, mock.patch.object(audit_report, "datetime", wraps=audit_report.datetime) as clock:
             clock.now.return_value = audit_report.datetime(2031, 1, 1, tzinfo=audit_report.timezone.utc)
@@ -2121,7 +2125,8 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(target.read_text(), "untouched")
         self.assertFalse(link.is_symlink())
-        self.assertEqual(audit_report.parse_record(out, AUDIT)[0], json.loads(link.read_text()))
+        # The file holds the sealed line (#9795), here the same record printed.
+        self.assertEqual(audit_report.parse_record(out, AUDIT)[0], audit_report.parse_record(link.read_text(), AUDIT, audit_report.RECORD_ARTIFACT_MAX_BYTES)[0])
 
     def test_collect_seal_that_loses_the_race_to_recreate_refuses_and_prints_nothing(self):
         calls, patch = self.fake_collector(self.child_manifest())
@@ -2256,6 +2261,187 @@ class RecordsTest(unittest.TestCase):
             rc, _, _, _ = self.assemble_with_manifest([(name, saved)], mout)
         self.assertNotEqual(rc, 0)
         self.assertFalse(mout.exists())
+
+
+    # The record artifact (#9795): the seal's file carries the whole record,
+    # which the parent's worker saves beside the child's result.
+
+    def record_and_digest(self, out, rec):
+        """The seal's stdout: the record line, then the --file's digest line. The record line, returned."""
+        lines = out.split("\n")
+        self.assertEqual(len(lines), 3, out[:200])
+        self.assertEqual(lines[2], "")
+        digest = hashlib.sha256(Path(rec).read_bytes()).hexdigest()
+        self.assertEqual(lines[1], audit_report.RECORD_FILE_DIGEST_PREFIX + digest)
+        return lines[0] + "\n"
+
+    def artifact_seal(self, n, tag):
+        """Seal a cluster with n candidates; (stdout line, file line)."""
+        rec = self.dir / f"rec-{tag}.json"
+        rc, out, err = self.seal_from_manifest(rec, self.child_manifest(candidates=self.candidates(n)))
+        self.assertEqual(rc, 0, err)
+        return self.record_and_digest(out, rec), rec.read_text()
+
+    def saved_pair(self, tag, text_line, artifact=None, refused=None):
+        """The parent's saved files for one child: <id>.txt, and maybe <id>.record or <id>.record-refused."""
+        d = self.dir / f"delegations-{tag}"
+        d.mkdir()
+        txt = d / "task-0123abcd.txt"
+        txt.write_text("Reviewed.\n" + text_line)
+        if artifact is not None:
+            (d / "task-0123abcd.record").write_text(artifact)
+        if refused is not None:
+            (d / "task-0123abcd.record-refused").write_text(refused)
+        return txt
+
+    def test_a_cluster_that_fits_the_text_cap_files_the_same_record_it_prints(self):
+        out, filed = self.artifact_seal(3, "small")
+        self.assertEqual(filed, out)
+        self.assertTrue(filed.startswith(audit_report.RECORD_PREFIX))
+
+    def test_a_cluster_over_the_text_cap_files_every_finding_and_prints_the_capped_record(self):
+        out, filed = self.artifact_seal(200, "mid")
+        printed, _ = audit_report.parse_record(out, AUDIT)
+        whole, reason = audit_report.parse_record(filed, AUDIT, audit_report.RECORD_ARTIFACT_MAX_BYTES)
+        self.assertEqual(reason, "")
+        self.assertLess(len(printed["findings"]), 200)
+        self.assertEqual(len(whole["findings"]), 200)
+        self.assertFalse(audit_report._record_left_out(whole))
+        self.assertGreater(len(filed.encode()), audit_report.RECORD_MAX_BYTES)
+        # Read at the text cap alone, the file is refused: only the artifact route takes it.
+        self.assertIsNone(audit_report.parse_record(filed, AUDIT)[0])
+        # The parent assembles every finding from the saved artifact.
+        name = "acme-prod/us-east1/prod-a"
+        txt = self.saved_pair("mid", out, artifact=filed)
+        rc, doc, err = self.assemble([(name, txt)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(json.loads(doc.read_text())["findings"]), 200)
+        # With no artifact saved (an older child, gateway or parent worker), the text route.
+        txt2 = self.saved_pair("mid-text", out)
+        rc, doc, err = self.assemble([(name, txt2)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(json.loads(doc.read_text())["findings"]), len(printed["findings"]))
+
+    def test_a_cluster_over_the_artifact_cap_files_the_capped_record_and_says_so(self):
+        out, filed = self.artifact_seal(1100, "huge")
+        self.assertEqual(filed, out)
+        record, reason = audit_report.parse_record(filed, AUDIT)
+        self.assertEqual(reason, "")
+        limitation = record["clusters"][0]["limitations"]
+        self.assertIn("artifact cap", limitation)
+        self.assertIn("left out", limitation)
+
+    def test_a_text_record_packed_to_its_cap_still_seals_with_the_artifact_cap_note(self):
+        # The packer may land the text-route record right at its cap; the
+        # over-artifact-cap note is counted against that cap, so the record
+        # still seals rather than the cluster being lost.
+        real = audit_report.record_from_manifest
+
+        def packed_to_the_cap(record, manifest, cluster, audit_id, cap=None):
+            out = real(record, manifest, cluster, audit_id, cap)
+            if cap is not None and cap <= audit_report.RECORD_MAX_BYTES and out["clusters"]:
+                entry = out["clusters"][-1]
+                entry["limitations"] = str(entry.get("limitations") or "") + "x" * (cap - audit_report._sealed_size(out))
+                self.assertEqual(audit_report._sealed_size(out), cap)
+            return out
+
+        with mock.patch.object(audit_report, "record_from_manifest", packed_to_the_cap):
+            out, filed = self.artifact_seal(1100, "packed")
+        self.assertEqual(filed, out)
+        self.assertLessEqual(len(out.rstrip("\n").encode("utf-8")), audit_report.RECORD_MAX_BYTES)
+        record, reason = audit_report.parse_record(filed, AUDIT)
+        self.assertEqual(reason, "")
+        self.assertIn("artifact cap", record["clusters"][0]["limitations"])
+
+    def _assemble_a_malformed_record_beside(self, **sibling):
+        # A sealed text-route record whose cluster entry isn't an object, beside
+        # a record artifact or its refusal: read before validation, it is
+        # refused on its own, and the sibling cluster still assembles.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        malformed = audit_report.empty_record(AUDIT)
+        malformed["clusters"].append("x")
+        line = audit_report.seal_record(malformed)
+        if sibling.get("artifact") is True:
+            sibling["artifact"] = line
+        txt = self.saved_pair("malformed", line, **sibling)
+        rc, doc, err = self.assemble([(a, txt), (b, self.child_result(b, [finding(b)]))])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(doc.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], [b])
+        self.assertIn(a, [s["cluster"] for s in document["scope"]["skipped"]])
+        self.assertIn("refused", err)
+
+    def test_a_malformed_record_beside_a_refused_artifact_loses_its_cluster_not_the_run(self):
+        self._assemble_a_malformed_record_beside(refused="the gateway's secret scrub changed it")
+
+    def test_a_malformed_record_beside_an_artifact_loses_its_cluster_not_the_run(self):
+        self._assemble_a_malformed_record_beside(artifact=True)
+
+    def test_a_refused_artifact_assembles_from_the_text_record_and_says_so(self):
+        # Over the text cap, the whole record refused on the way (a scrub
+        # changed it in a finding only the whole record carries): the cluster
+        # is its text-route record, with the refusal in the document, and
+        # nothing of the whole record reaches it.
+        name = "acme-prod/us-east1/prod-a"
+        out, filed = self.artifact_seal(200, "ref")
+        printed, _ = audit_report.parse_record(out, AUDIT)
+        whole, _ = audit_report.parse_record(filed, AUDIT, audit_report.RECORD_ARTIFACT_MAX_BYTES)
+        shown = {f["object"] for f in printed["findings"]}
+        left_out = [f["object"] for f in whole["findings"] if f["object"] not in shown]
+        self.assertTrue(left_out)
+        marker = "Namespace/marker-only-in-the-whole-record"
+        planted = filed.replace(left_out[-1], marker)
+        self.assertNotIn(marker, out)
+        # A stray .record beside the refusal is not read either.
+        txt = self.saved_pair("ref", out, artifact=planted, refused="the gateway's secret scrub changed it")
+        rc, doc, err = self.assemble([(name, txt)])
+        self.assertEqual(rc, 0, err)
+        body = doc.read_text()
+        document = json.loads(body)
+        self.assertEqual(len(document["findings"]), len(printed["findings"]))
+        self.assertNotIn(marker, body)
+        self.assertNotIn(left_out[-1], body)
+        self.assertIn(audit_report.RECORD_ARTIFACT_SCRUBBED_TEXT, body)
+        self.assertNotIn("gateway", audit_report.RECORD_ARTIFACT_SCRUBBED_TEXT)
+
+    def test_a_refused_artifact_whose_text_record_was_changed_too_leaves_its_cluster_not_inspected(self):
+        # The scrub changed the capped part as well: the text-route record
+        # fails its seal, so the cluster is not inspected, as today.
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        out, _ = self.artifact_seal(200, "ref2")
+        printed, _ = audit_report.parse_record(out, AUDIT)
+        masked = out.replace(printed["findings"][0]["object"], "Namespace/[redacted]")
+        self.assertNotEqual(masked, out)
+        txt = self.saved_pair("ref2", masked, refused="the worker's secret scrub changed it")
+        rc, doc, err = self.assemble([(a, txt), (b, self.child_result(b))])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(doc.read_text())
+        self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], [a])
+
+    def test_an_artifact_changed_on_the_way_is_refused_never_the_text_record(self):
+        a, b = "acme-prod/us-east1/prod-a", "acme-prod/us-east1/prod-b"
+        out, filed = self.artifact_seal(3, "chg")
+        masked = filed.replace("Namespace/ns-netpol-missing-1", "Namespace/[redacted]")
+        self.assertNotEqual(masked, filed)
+        txt = self.saved_pair("chg", out, artifact=masked)
+        other = self.child_result(b)
+        rc, doc, err = self.assemble([(a, txt), (b, other)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("refused on the way", err)
+        document = json.loads(doc.read_text())
+        self.assertEqual([s["cluster"] for s in document["scope"]["skipped"]], [a])
+
+    def test_an_artifact_another_seal_wrote_is_not_used_the_printed_record_is(self):
+        # A whole, valid record, but not the one this child's seal printed.
+        name = "acme-prod/us-east1/prod-a"
+        out, _ = self.artifact_seal(3, "printed")
+        _, other = self.artifact_seal(5, "other")
+        txt = self.saved_pair("unbound", out, artifact=other)
+        rc, doc, err = self.assemble([(name, txt)])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(doc.read_text())
+        self.assertEqual(len(document["findings"]), 3)
+        self.assertIn("not the record the collector printed", json.dumps(document))
 
 
 def git_checkout(root, files):
@@ -2402,7 +2588,6 @@ class WorkspaceTest(unittest.TestCase):
             with self.subTest(error=type(error).__name__), mock.patch.object(vcs_client, "clone", side_effect=error):
                 rc, out, _ = self.run_workspace()
                 self.assert_gap(rc, out, f"cloning acme/fleet failed: {error}")
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
 package workeradapter
 
 // Verbatim collector records (#5620). A fleet-audit child runs one collector
-// command and returns the one line it prints, a sealed record its parent
-// merges. Its model relays that line in its own reply, and a model can't
+// command and returns the record line it prints, a sealed record its parent
+// merges (the fleet-audit seal also prints its record file's digest line). Its model relays that line in its own reply, and a model can't
 // retype kilobytes of opaque text verbatim: live runs saw the line dropped,
 // and changed inside so it no longer decoded. The parent's worker already
 // saves each child's end as it arrives (delegationfiles.go); this is the
@@ -27,28 +27,49 @@ package workeradapter
 // the child's result is the model's text with its record-shaped lines
 // replaced.
 //
+// An entry may also name the fixed file its command writes the whole record
+// to (VerbatimCommand.File, #9795), for a record over what the result's text
+// carries. After a qualifying call whose stdout printed the record and the
+// file's digest line, the worker reads that one file once, with the checks
+// recordFile lists, and keeps it only when those bytes hash to the digest;
+// the adapter publishes it as the record artifact (lib.ArtifactRecord) when
+// the scrub would leave it as it is, and a content-free refusal part in its
+// place when it wouldn't (publishRecord). That guards against a stale or
+// mismatched file. Any other outcome attaches nothing, and the parent reads
+// the result's capped record as before.
+//
 // This guards against relay corruption, not a hostile agent: the agent runs
 // in the same pod with a writable home, and could make an allowlisted command
 // print what it likes, as it could always write any line in its own reply.
 // The collector's seal is a digest, not a signature, either way.
 //
-// Nothing here widens what reaches the parent. The record is text the child's
-// own tool printed and the model already read. The result still goes through
-// the child's scrub (publishResult), and the parent's delivery still cuts it at
+// The result's record is text the child's own tool printed and the model
+// already read. The result still goes through the child's scrub
+// (publishResult), and the parent's delivery still cuts it at
 // lib.ChildResultTextCap and scrubs it before it saves the file or shows it
-// (childwait.go, delegationfiles.go). The collectors still check each record's
-// seal, slice and cluster.
+// (childwait.go, delegationfiles.go). The record artifact carries more, up
+// to lib.ChildRecordCap, from a file the model may not have read whole, and
+// is not cut: it reaches the parent only when neither the child's worker's
+// scrub, nor the gateway's, nor the parent's would change it. The collectors
+// still check each record's seal, slice and cluster.
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -83,6 +104,10 @@ const (
 	verbatimNone = "No record: the collector command's last run printed no single whole record line, so the worker returned none. The model's own reply follows."
 	// verbatimDropped replaces a record-shaped line in the model's reply.
 	verbatimDropped = "[a record line in the model's reply, dropped: only the worker returns a record]"
+
+	// verbatimFileDigestSuffix makes an entry's file digest line prefix from
+	// its record prefix's word: FLEET_AUDIT_RECORD_FILE sha256:<hex> (#9795).
+	verbatimFileDigestSuffix = "_FILE sha256:"
 )
 
 var (
@@ -95,17 +120,29 @@ var (
 	// verbatimHeredoc is a quoted-delimiter heredoc's opener as the last
 	// argument: its body is taken literally.
 	verbatimHeredoc = regexp.MustCompile(`^<<'([A-Z][A-Z0-9_]{0,31})'$`)
+	// verbatimFile is an entry's record file: one fixed name in /tmp.
+	verbatimFile = regexp.MustCompile(`^/tmp/[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
+	// verbatimDigest is a file digest line's hex.
+	verbatimDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // VerbatimCommand is one allowlist entry. Args, when set, is a regular
 // expression the command's arguments after the script, joined by single
 // spaces, must match whole: an entry with it qualifies one exact command
 // form, so an appended argument takes a command off the allowlist.
+//
+// File, when set, is the fixed path the command writes its whole record to
+// (#9795), which Args must name: after a qualifying call that printed a
+// record and the file's digest line, the worker reads that one path and
+// attaches it as the record artifact (recordFile). The path is the
+// allowlist's, never the command's, so nothing the model writes names
+// which file is read.
 type VerbatimCommand struct {
 	Script string `json:"script"`
 	Flag   string `json:"flag"`
 	Prefix string `json:"prefix"`
 	Args   string `json:"args,omitempty"`
+	File   string `json:"file,omitempty"`
 
 	args *regexp.Regexp
 }
@@ -166,6 +203,13 @@ func parseVerbatimResults(path string, raw []byte) (*VerbatimResults, error) {
 			return nil, fmt.Errorf("verbatim-record allowlist %s: record prefix %q is on more than one entry", path, c.Prefix)
 		}
 		seen[c.Prefix] = true
+		if c.File != "" {
+			// The file is named in the exact command form, so a call that
+			// qualifies is one that wrote to it.
+			if !verbatimFile.MatchString(c.File) || c.Args == "" || !strings.Contains(c.Args, regexp.QuoteMeta(c.File)) {
+				return nil, fmt.Errorf("verbatim-record allowlist %s: entry for %s: file %q is not one name under /tmp that its args pattern names", path, c.Script, c.File)
+			}
+		}
 		if c.Args != "" {
 			re, err := regexp.Compile(`^(?:` + c.Args + `)$`)
 			if err != nil {
@@ -291,15 +335,24 @@ func (v *VerbatimResults) prefixes() []string {
 // allowlisted command, and the record the last of them printed. The zero
 // value with a nil allowlist captures nothing.
 type verbatimCapture struct {
-	allow   *VerbatimResults
-	pending map[string]*VerbatimCommand // by the harness's call id
-	ran     bool                        // an allowlisted command's result came in
-	record  string                      // the last such result's record line, or ""
-	log     *slog.Logger                // the match result per call naming an entry's script; nil logs none
+	allow    *VerbatimResults
+	pending  map[string]verbatimCall // by the harness's call id
+	ran      bool                    // an allowlisted command's result came in
+	record   string                  // the last such result's record line, or ""
+	artifact []byte                  // that result's record file, read once (recordFile), or nil
+	log      *slog.Logger            // the match result per call naming an entry's script; nil logs none
+	// fileRoot, when set, is where a test puts an entry's File; "" is /.
+	fileRoot string
+}
+
+// verbatimCall is an allowlisted call under way.
+type verbatimCall struct {
+	cmd       *VerbatimCommand
+	namesFile bool // its arguments name cmd.File
 }
 
 func newVerbatimCapture(allow *VerbatimResults) *verbatimCapture {
-	return &verbatimCapture{allow: allow, pending: map[string]*VerbatimCommand{}}
+	return &verbatimCapture{allow: allow, pending: map[string]verbatimCall{}}
 }
 
 // withLog has c log each call's match result to log (logMatch).
@@ -323,7 +376,8 @@ func (c *verbatimCapture) started(ev Event) {
 	}
 	cmd, reason := c.allow.matchReason(in.Command)
 	if cmd != nil {
-		c.pending[ev.CallID] = cmd
+		head, _, _ := strings.Cut(in.Command, "\n")
+		c.pending[ev.CallID] = verbatimCall{cmd: cmd, namesFile: cmd.File != "" && hasArg(strings.Fields(head), cmd.File)}
 	}
 	c.logMatch(c.allow.named(in.Command), cmd, reason)
 }
@@ -353,17 +407,21 @@ func (c *verbatimCapture) logMatch(named, cmd *VerbatimCommand, reason string) {
 // code (any: a collector prints a record naming its own read error and exits
 // 1) and didn't time out, its output wasn't cut, and exactly one such line
 // is there. Any other result of
-// an allowlisted call leaves no record, so the last run decides.
+// an allowlisted call leaves no record, so the last run decides. For an
+// entry with a File, a call whose arguments named it and whose stdout also
+// had exactly one whole digest line keeps the file as the record artifact
+// when recordFile reads it and it hashes to that digest.
 func (c *verbatimCapture) ended(ev Event) {
 	if c == nil {
 		return
 	}
-	cmd, ok := c.pending[ev.CallID]
+	call, ok := c.pending[ev.CallID]
 	if !ok || ev.CallID == "" {
 		return
 	}
+	cmd := call.cmd
 	delete(c.pending, ev.CallID)
-	c.ran, c.record = true, ""
+	c.ran, c.record, c.artifact = true, "", nil
 	if ev.Failed {
 		return
 	}
@@ -383,19 +441,138 @@ func (c *verbatimCapture) ended(ev Event) {
 	// A record line counts only when a newline ends it, so an output that
 	// ends mid-line (a stream the process left open) gives no record. A
 	// cut output carries core-agent's marker, refused above.
-	var found []string
+	var found, digests []string
+	digestPrefix := strings.TrimSuffix(cmd.Prefix, " ") + verbatimFileDigestSuffix
 	lines := strings.Split(out.Stdout, "\n")
 	for i, l := range lines {
-		if strings.HasPrefix(l, cmd.Prefix) {
+		l = strings.TrimSuffix(l, "\r")
+		switch {
+		case strings.HasPrefix(l, cmd.Prefix):
 			if i == len(lines)-1 {
 				return
 			}
-			found = append(found, strings.TrimSuffix(l, "\r"))
+			found = append(found, l)
+		case strings.HasPrefix(l, digestPrefix) && i < len(lines)-1:
+			digests = append(digests, strings.TrimPrefix(l, digestPrefix))
 		}
 	}
-	if len(found) == 1 {
-		c.record = found[0]
+	if len(found) != 1 {
+		return
 	}
+	c.record = found[0]
+	// The record file, attached only when this call's own stdout gave its
+	// digest, once, and the file read now hashes to it: so the artifact is
+	// the file this call's seal wrote, not a stale or mismatched one.
+	if cmd.File != "" && len(digests) == 1 && verbatimDigest.MatchString(digests[0]) && call.namesFile {
+		c.artifact = c.recordFile(cmd.File, digests[0])
+	}
+}
+
+// hasArg is whether file is one of args.
+func hasArg(args []string, file string) bool {
+	for _, a := range args {
+		if a == file {
+			return true
+		}
+	}
+	return false
+}
+
+// recordFile is the record file at path read once, or nil: the file must
+// be a regular file this worker's user owns, with one link, of 1 to
+// lib.ChildRecordCap bytes of UTF-8
+// with no NUL, and its sha256 the digest the call printed. The directory
+// and the file are opened without following a symlink, the file without
+// blocking (text_file's checks, readDelegateTaskFile, without its private
+// directory: /tmp is shared, and the digest the call printed ties the file
+// to the call instead). The bytes hashed are the bytes returned,
+// never read again, so what is attached is what matched.
+func (c *verbatimCapture) recordFile(path, digest string) []byte {
+	full := filepath.Join(c.fileRoot, path)
+	dirfd, err := openDirNoFollow(filepath.Dir(full))
+	if err != nil {
+		c.fileSkipped("dir", err)
+		return nil
+	}
+	defer unix.Close(dirfd)
+	fd, err := unix.Openat(dirfd, filepath.Base(full), unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		c.fileSkipped("open", err)
+		return nil
+	}
+	f := os.NewFile(uintptr(fd), full)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		c.fileSkipped("stat", err)
+		return nil
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
+		c.fileSkipped("kind", nil)
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, lib.ChildRecordCap+1))
+	if err != nil {
+		c.fileSkipped("read", err)
+		return nil
+	}
+	if len(data) == 0 || len(data) > lib.ChildRecordCap || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		c.fileSkipped("content", nil)
+		return nil
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != digest {
+		c.fileSkipped("digest", nil)
+		return nil
+	}
+	return data
+}
+
+// fileSkipped logs why a record file wasn't attached: a check's name and
+// the error's, never a path's content.
+func (c *verbatimCapture) fileSkipped(check string, err error) {
+	if c.log == nil {
+		return
+	}
+	attrs := []any{"check", check}
+	if err != nil {
+		attrs = append(attrs, "err", err)
+	}
+	c.log.Info("verbatim record file not attached; the result's record is the text route's", attrs...)
+}
+
+// recordArtifact is the record file the last allowlisted call's seal wrote,
+// as read and matched when the call ended, or nil.
+func (c *verbatimCapture) recordArtifact() []byte {
+	if c == nil {
+		return nil
+	}
+	return c.artifact
+}
+
+// openDirNoFollow opens the clean absolute directory dir from /, one
+// component at a time, following no symlink.
+func openDirNoFollow(dir string) (int, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return -1, fmt.Errorf("%q is not a clean absolute path", dir)
+	}
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", flags, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, name := range strings.Split(strings.TrimPrefix(dir, "/"), "/") {
+		if name == "" {
+			continue
+		}
+		next, err := unix.Openat(fd, name, flags, 0)
+		_ = unix.Close(fd)
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
 }
 
 // compose is the child's result: the model's text with every record-shaped
