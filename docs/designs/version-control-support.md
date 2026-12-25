@@ -4060,6 +4060,9 @@ clone that passes it fails as `GIT_FAILED`, with no size code.
 - [`docs/designs/pluggable-knowledge-backend.md`](pluggable-knowledge-backend.md) —
   proposed broker and provider design for operational knowledge and agent output
   stores, modeled on this seam.
+- [`docs/designs/source-refusal-hold.md`](source-refusal-hold.md) — proposed
+  `source-check` verb and the broker's hold on a workload's change that was
+  refused for a repository that does not deliver it.
 - [`docs/designs/live-test-lease.md`](live-test-lease.md) — how to take the
   install before validating any of this against it.
 - Issue #1154 — the GitLab/Bitbucket tracking issue.
