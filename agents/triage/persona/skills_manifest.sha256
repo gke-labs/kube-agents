@@ -16,13 +16,13 @@ b1a36df4a393186f157f340a5b52d3d5d1a082f49d0b31abc5de7b0114577720  ./skills/gke-w
 377070f31145a9a8c60d722f6341315b08b6ebca705de2ce5359221b9794aad0  ./skills/gke-workload-security/assets/default-deny-netpol.yaml
 a4894f438f56f48ea03d2ffebcb04028bd13d7cdcb7e5f02047cc90dfb35a3ab  ./skills/gke-workload-security/assets/workload-identity-pod.yaml
 ee3a9a02dc9773a7aa27998ed55e5b464b5e0dc6731ea17e3a253bfed46bdbfb  ./skills/gke-workload-security/scripts/audit_cluster.sh
-eae3ba2e23f50c4f63e7fb86839c32d317ee5c9019a8fbdae1f5f359a57843c2  ./skills/gke-workload-troubleshooting/SKILL.md
+1a4ef81e98f6b7bc775b42f7c09aa2d325f5615a1f0b3a6fabbab3cbe25f04e9  ./skills/gke-workload-troubleshooting/SKILL.md
 45efddc1fd5060953253d23b5f0e9bbaabc61e63f374b7e2e1c1644887f68250  ./skills/pod-container-creating/SKILL.md
 c35c9f9f6718b9628a02ac8690d179a29ba1a61a1c65b1b7ccfa70e81e00b143  ./skills/pod-crashloop-oom/SKILL.md
 ddec41db41637ec60c3b30a910b93f80ccb2642f798f14e663d073fd8b6d7be0  ./skills/pod-pending-scheduling/SKILL.md
-3882edc0a51f2363da7dd95bf5514696bd0ebc21a28adc2dd1e5d13617cdc82f  ./skills/service-connectivity/SKILL.md
+4dfefa6aa832e30d6a7e278c5736c24efeadd382e9c652e08ede3dbb1aa2fa9d  ./skills/service-connectivity/SKILL.md
 d345e3517c4be66537cf773c2209490e5bcbd280b99dbc3cffef8bfb5a8f0d07  ./skills/version-control/SKILL.md
 772db736f38950b1eeb951ee00eb474b5293248d2fcd516c40b5433f12690703  ./skills/version-control/scripts/vcs.py
-c397f91e68d0ad01dda2722b0ea08daa2184cc79dfc8c52105c1408d2e58baf2  ./skills/workload-triage-scan/SKILL.md
+f61837699999cf90bf50115a6c279bf755ee5292d5cca21af87db8a024b7fe25  ./skills/workload-triage-scan/SKILL.md
 7df4645f87e111b88c9ae2054c552e6814951162a89a59226586a79f25a6dd9e  ./skills/workload-triage-scan/references/reporting.md
 e9ebd041c71dc7a1c225180b837cb3bcb9728e4752f6b1f4537f5c492917eccd  ./skills/workload-triage-scan/scripts/workload_triage.py
