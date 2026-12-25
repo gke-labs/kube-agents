@@ -79,7 +79,7 @@ const (
 
 // pinGateRetiredRows are gated rows' names that may still be rendered from an earlier
 // release though their row has left the table: the withdraw deletes them too.
-var pinGateRetiredRows = []string{saRoleWatchCanaryName, eodReportCanaryName}
+var pinGateRetiredRows = []string{saRoleWatchCanaryName, eodReportCanaryName, memoryDreamCanaryName, memoryDreamName}
 
 // saRoleWatchRow is the canary row. Its parameters are the PlatformAgent's management
 // project, which the script requires, and the PlatformAgent's own namespace, where the

@@ -63,11 +63,13 @@ Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 {{- $images := include "kube-agents.helpersProfileImageRepositories" . | fromJson }}
 {{- /* pinned, as CEL, from kube-agents.helpersScriptPaths: one entry a line, in key order. */}}
 {{- $pinned := list }}
+{{- $pinnedNames := list }}
 {{- range $name, $path := include "kube-agents.helpersScriptPaths" . | fromJson }}
 {{- if or (contains "'" $name) (contains "'" $path) }}
 {{- fail (printf "kube-agents.helpersScriptPaths: %s -> %s has a quote the policy's CEL can't hold" $name $path) }}
 {{- end }}
 {{- $pinned = append $pinned (printf "'%s': '%s'" $name $path) }}
+{{- $pinnedNames = append $pinnedNames $name }}
 {{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -113,7 +115,7 @@ spec:
     - expression: >-
         !has(object.spec.scripts) ||
         object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
-      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch, listing-none-watch, eod-event-watcher-daily-report) must have its reserved path in the worker image"
+      message: "each of the helpers AgentProfile's pinned scripts ({{ join ", " $pinnedNames }}) must have its reserved path in the worker image"
       reason: Forbidden
     - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
       message: "the helpers AgentProfile must keep spec.scriptsOnly true"

@@ -379,6 +379,14 @@ class LiveRunTest(unittest.TestCase):
         self._run(run, store=FakeStore(state), when=NOW + timedelta(minutes=30))
         self.assertEqual(run.calls, [], "no curator call inside the backoff")
 
+    def test_the_back_off_allows_the_hourly_start_slack(self):
+        # The next hourly run starts a few seconds earlier past the hour than
+        # the failed one: the hour's back-off is over, as the due check allows.
+        _, _, store = self._run(curator(code=2))
+        run = curator(QUIET)
+        self._run(run, store=FakeStore(store.saved[0]), when=NOW + timedelta(seconds=row.NO_RESPONDERS_BACKOFF_SECONDS - 7))
+        self.assertEqual(len(run.calls), 1, "the run an hour later dreams")
+
     def test_an_empty_list_keeps_a_state_that_held_repositories(self):
         before = {"v": 1, "repos": {"acme/a": {"last_dream_at": 1}}, "selected": []}
         run = curator(FINDINGS)

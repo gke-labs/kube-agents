@@ -763,7 +763,8 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # and eod-event-watcher-daily-report and the admission policy's pins).
         self.assertEqual(spec["scripts"], [
             {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
-            {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
+            # memory-dream alone opts in to the bus: its live run calls the curator (#9951).
+            {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300, "bus": True},
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
             {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
         ])

@@ -451,8 +451,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
       timeoutSeconds: 300
     - name: memory-dream
-      path: /opt/kube-agents/scripts/helpers/memory_dream_row.py
+      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "memory-dream" }}
       timeoutSeconds: 300
+      bus: true
     - name: sa-role-watch
       path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "sa-role-watch" }}
       timeoutSeconds: 600

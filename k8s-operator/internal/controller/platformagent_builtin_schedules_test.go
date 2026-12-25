@@ -851,8 +851,9 @@ func TestTheShippedTableIsTheCanaries(t *testing.T) {
 		t.Fatalf("shipped rows %v, want %d fleet-audit canaries and %v", builtinScheduleNames(rows), len(want), others)
 	}
 	for _, row := range rows {
-		// Only sa-role-watch runs a script the broker grants reads to.
-		if row.PinGate != (row.Name == saRoleWatchCanaryName) {
+		// The rows on pinned helpers scripts are gated: sa-role-watch's (broker reads) and
+		// memory-dream's (its state and report writes; the curator once live).
+		if row.PinGate != (row.Name == saRoleWatchCanaryName || row.Name == memoryDreamCanaryName) {
 			t.Errorf("%s pinned %v", row.Name, row.PinGate)
 		}
 		if slices.Contains(others, row.Name) {

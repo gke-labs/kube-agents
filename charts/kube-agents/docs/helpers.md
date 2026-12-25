@@ -151,8 +151,8 @@ _before the define, above:_ `{{- define "kube-agents.helpersScriptPaths" -}}`
 The helpers profile's pinned scripts, as a JSON object of script name to path in
 the worker image (a2a/Dockerfile.worker puts them there). The chart's one source
 of these paths: the kube-agents-helpers-script-paths admission policy renders its
-CEL `pinned` map from it, the helpers profile's sa-role-watch and
-eod-event-watcher-daily-report entries take their paths from it, and
+CEL `pinned` map from it, the helpers profile's sa-role-watch,
+memory-dream and eod-event-watcher-daily-report entries take their paths from it, and
 kube-agents.profilePins hands it to the operator as the helpers entry's
 scriptPaths. upgrade-readiness-watch and listing-none-watch are pinned ahead of
 the profile listing them, so no entry by those names can point elsewhere. A path or name may not
