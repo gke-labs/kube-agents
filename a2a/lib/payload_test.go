@@ -534,6 +534,71 @@ func TestScopeClustersUnknownAndUnlisted(t *testing.T) {
 	}
 }
 
+func TestScopeProjectsRoundTripAndBounds(t *testing.T) {
+	t.Parallel()
+	cases := map[string]ScopeProjects{
+		"explicit":  {Projects: []string{"mgmt-proj", "proj-a"}, Total: 2},
+		"truncated": {Projects: []string{"proj-a", "proj-b"}, Total: 25},
+		"partial":   {Projects: []string{"mgmt-proj"}, Total: 1, Partial: true},
+		"unbounded": {Projects: []string{}, Unbounded: true},
+		"empty":     {Projects: []string{}},
+	}
+	for name, want := range cases {
+		part, err := ScopeProjectsPart(want)
+		if err != nil {
+			t.Errorf("%s: ScopeProjectsPart failed: %v", name, err)
+			continue
+		}
+		got, ok, err := ScopeProjectsOf([]Part{{Kind: "text", Text: "what projects?"}, part})
+		if err != nil || !ok || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: ScopeProjectsOf = %+v ok=%v err=%v, want %+v", name, got, ok, err, want)
+		}
+	}
+	if _, ok, err := ScopeProjectsOf([]Part{{Kind: "text", Text: "plain"}}); ok || err != nil {
+		t.Fatalf("absent: ok=%v err=%v, want false nil", ok, err)
+	}
+	p, _ := ScopeProjectsPart(ScopeProjects{Projects: []string{"proj-a"}, Total: 1})
+	if _, ok, err := ScopeProjectsOf([]Part{p, p}); !ok || err == nil {
+		t.Fatalf("duplicate: ok=%v err=%v, want true error", ok, err)
+	}
+	over := make([]string, ScopeProjectsMax+1)
+	for i := range over {
+		over[i] = fmt.Sprintf("proj-%02d", i)
+	}
+	for name, bad := range map[string]ScopeProjects{
+		"over max":          {Projects: over, Total: len(over)},
+		"empty with total":  {Projects: []string{}, Total: 1},
+		"total under len":   {Projects: []string{"proj-a", "proj-b"}, Total: 1},
+		"duplicate":         {Projects: []string{"proj-a", "proj-a"}, Total: 2},
+		"unsorted":          {Projects: []string{"proj-b", "proj-a"}, Total: 2},
+		"unbounded+project": {Projects: []string{"proj-a"}, Total: 1, Unbounded: true},
+		"unbounded+partial": {Projects: []string{}, Partial: true, Unbounded: true},
+		"bad label":         {Projects: []string{"Not_A_Project"}, Total: 1},
+	} {
+		if _, err := ScopeProjectsPart(bad); err == nil {
+			t.Errorf("%s: ScopeProjectsPart accepted %+v", name, bad)
+		}
+	}
+	noList := Part{Kind: "data", Data: json.RawMessage(`{"scopeProjects":{"total":0}}`)}
+	if _, ok, err := ScopeProjectsOf([]Part{noList}); !ok || err == nil {
+		t.Fatalf("missing projects array: ok=%v err=%v, want true error", ok, err)
+	}
+	oversized := Part{Kind: "data", Data: json.RawMessage(`{"scopeProjects":{` + strings.Repeat(" ", ScopeProjectsMaxBytes) + `"projects":[],"total":0}}`)}
+	if _, ok, err := ScopeProjectsOf([]Part{oversized}); !ok || err == nil {
+		t.Fatalf("oversized raw payload: ok=%v err=%v, want true error", ok, err)
+	}
+	for name, raw := range map[string]string{
+		"empty with total": `{"scopeProjects":{"projects":[],"total":1}}`,
+		"duplicate":        `{"scopeProjects":{"projects":["proj-a","proj-a"],"total":2}}`,
+		"unsorted":         `{"scopeProjects":{"projects":["proj-b","proj-a"],"total":2}}`,
+	} {
+		part := Part{Kind: "data", Data: json.RawMessage(raw)}
+		if _, ok, err := ScopeProjectsOf([]Part{part}); !ok || err == nil {
+			t.Errorf("ScopeProjectsOf(%s): ok=%v err=%v, want true error", name, ok, err)
+		}
+	}
+}
+
 func TestReplyToRoundTrip(t *testing.T) {
 	t.Parallel()
 	want := ReplyTo{TaskID: "task-0a1b2c3d"}

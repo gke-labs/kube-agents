@@ -31,6 +31,15 @@ const (
 	taskSocketSuffixBytes = 8
 	delegateSocketLabel   = "delegate"
 	taskSocketNameSep     = "-"
+
+	scopeProjectsHeading     = "GCP Projects in Scope: "
+	scopeProjectsUnbounded   = scopeProjectsHeading + "no project scope is declared for this install (spec.scope is unset), so there is no fixed project list."
+	scopeProjectsNone        = "none"
+	scopeProjectsNonePartial = "none listed yet"
+	scopeProjectsPartialNote = " (partial: scope discovery has not fully resolved all declared folders, organizations or selectors)"
+	scopeProjectsMoreFormat  = ", and %d more"
+	scopeProjectsSep         = ", "
+	scopeProjectsEnd         = "."
 )
 
 // delegateAsk is one request handed from the listener to supervise, which
@@ -285,4 +294,41 @@ func delegateRoundsOf(origin *lib.Envelope) int {
 		return 1
 	}
 	return targets.Rounds()
+}
+
+// scopeProjectsInstruction renders the submission's scopeProjects part as a
+// system-prompt line for the session agent, or "" when no valid part is
+// present.
+func scopeProjectsInstruction(origin *lib.Envelope) string {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return ""
+	}
+	sp, ok, err := lib.ScopeProjectsOf(m.Parts)
+	if !ok || err != nil {
+		return ""
+	}
+	return formatScopeProjects(sp)
+}
+
+func formatScopeProjects(sp lib.ScopeProjects) string {
+	if sp.Unbounded {
+		return scopeProjectsUnbounded
+	}
+	var list string
+	switch {
+	case len(sp.Projects) > 0:
+		list = strings.Join(sp.Projects, scopeProjectsSep)
+		if sp.Total > len(sp.Projects) {
+			list += fmt.Sprintf(scopeProjectsMoreFormat, sp.Total-len(sp.Projects))
+		}
+	case sp.Partial:
+		list = scopeProjectsNonePartial
+	default:
+		list = scopeProjectsNone
+	}
+	if sp.Partial {
+		return scopeProjectsHeading + list + scopeProjectsPartialNote + scopeProjectsEnd
+	}
+	return scopeProjectsHeading + list + scopeProjectsEnd
 }

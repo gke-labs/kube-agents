@@ -1124,9 +1124,12 @@ type Config struct {
 	ScriptDelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
-	// checked against (A2A_SCOPE_FILE; checkTargetScope). It is read per
-	// routed task, so an edit reaches the gateway without a restart. A
-	// missing or unreadable file refuses every target.
+	// checked against (A2A_SCOPE_FILE; checkTargetScope) and the install's
+	// in-scope project summary for human session turns is built from
+	// (sessionScopeProjectsPart, scopeProjects). It is read per task, so an
+	// edit reaches the gateway without a restart. A missing or unreadable
+	// file refuses every routed target and omits scopeProjects from session
+	// turns.
 	ScopeFile string
 
 	// ManagementProject is the install's own project

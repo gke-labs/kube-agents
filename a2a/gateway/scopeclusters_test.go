@@ -733,3 +733,356 @@ func TestAScriptParentsPageIsOneBatchOfTheScriptWidth(t *testing.T) {
 	}
 	mustPart(t, got)
 }
+
+func TestSessionScopeProjects(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+
+	t.Run("declared with resolved scope", func(t *testing.T) {
+		t.Parallel()
+		tr := startScopeClustersRig(t, false)
+		part, ok := tr.g.sessionScopeProjectsPart("task-1", "corr-1")
+		if !ok {
+			t.Fatal("sessionScopeProjectsPart returned false, want true")
+		}
+		got, found, err := lib.ScopeProjectsOf([]lib.Part{part})
+		if !found || err != nil {
+			t.Fatalf("ScopeProjectsOf: found=%v err=%v", found, err)
+		}
+		// explicit-a, member-a, member-b, member-c, mgmt-proj are in scope;
+		// legacy-old is excluded and member-denied has outcome=denied (marking Partial).
+		want := lib.ScopeProjects{
+			Projects: []string{"explicit-a", "member-a", "member-b", "member-c", "mgmt-proj"},
+			Total:    5,
+			Partial:  true,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("explicit only without folders is not partial", func(t *testing.T) {
+		t.Parallel()
+		scope := filepath.Join(t.TempDir(), "scope.json")
+		if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["proj-b","proj-a"],"exclude":{"projects":["proj-b"]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g := &Gateway{
+			cfg: &Config{ScopeFile: scope, ManagementProject: "mgmt-proj"},
+			log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		part, ok := g.sessionScopeProjectsPart("task-2", "corr-2")
+		if !ok {
+			t.Fatal("sessionScopeProjectsPart returned false, want true")
+		}
+		got, found, err := lib.ScopeProjectsOf([]lib.Part{part})
+		if !found || err != nil {
+			t.Fatalf("ScopeProjectsOf: found=%v err=%v", found, err)
+		}
+		want := lib.ScopeProjects{Projects: []string{"mgmt-proj", "proj-a"}, Total: 2}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("unbounded when spec.scope unset", func(t *testing.T) {
+		t.Parallel()
+		scope := filepath.Join(t.TempDir(), "scope.json")
+		if err := os.WriteFile(scope, []byte(`{"present":false}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g := &Gateway{
+			cfg: &Config{ScopeFile: scope, ManagementProject: "kind"},
+			log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		part, ok := g.sessionScopeProjectsPart("task-3", "corr-3")
+		if !ok {
+			t.Fatal("sessionScopeProjectsPart returned false, want true")
+		}
+		got, found, err := lib.ScopeProjectsOf([]lib.Part{part})
+		if !found || err != nil {
+			t.Fatalf("ScopeProjectsOf: found=%v err=%v", found, err)
+		}
+		want := lib.ScopeProjects{Projects: []string{}, Unbounded: true}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("absent scope file attaches no part", func(t *testing.T) {
+		t.Parallel()
+		g := &Gateway{
+			cfg: &Config{ScopeFile: filepath.Join(t.TempDir(), "missing.json")},
+			log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		if _, ok := g.sessionScopeProjectsPart("task-4", "corr-4"); ok {
+			t.Fatal("sessionScopeProjectsPart returned true for missing scope.json")
+		}
+	})
+
+	t.Run("capped at ScopeProjectsMax with full Total", func(t *testing.T) {
+		t.Parallel()
+		projects := make([]string, lib.ScopeProjectsMax+5)
+		for i := range projects {
+			projects[i] = fmt.Sprintf("proj-%02d", i)
+		}
+		decl := &scopeDeclaration{Present: true, Projects: projects}
+		g := &Gateway{cfg: &Config{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		idx := newResolvedIndex(nil, decl)
+		got := buildScopeProjects(decl, nil, idx, false, "", now, g.scopeVerdict(decl, idx, false, now))
+		if len(got.Projects) != lib.ScopeProjectsMax || got.Total != len(projects) || got.Partial || got.Unbounded {
+			t.Fatalf("got len=%d total=%d partial=%v unbounded=%v, want len=%d total=%d",
+				len(got.Projects), got.Total, got.Partial, got.Unbounded, lib.ScopeProjectsMax, len(projects))
+		}
+	})
+
+	t.Run("partial when container outcome is not ok", func(t *testing.T) {
+		t.Parallel()
+		decl := &scopeDeclaration{Present: true, Folders: []string{"123"}}
+		stamp := now.UTC().Format(time.RFC3339)
+		baseDoc := func(containers string) *resolvedScope {
+			return &resolvedScope{
+				V:          resolvedScopeVersion,
+				ResolvedAt: stamp,
+				MemberHash: memberHash(decl),
+				State:      resolvedScopeStateOK,
+				Projects:   []resolvedRow{{ID: "member-a", Via: []string{"folders/123"}, Outcome: resolvedOutcomeOK, ConfirmedAt: stamp}},
+				Containers: json.RawMessage(containers),
+			}
+		}
+		g := &Gateway{cfg: &Config{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+		// Healthy container: not partial.
+		healthy := baseDoc(`[{"id":"folders/123","outcome":"ok","projects":1}]`)
+		idx := newResolvedIndex(healthy, decl)
+		got := buildScopeProjects(decl, healthy, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		if got.Partial || !reflect.DeepEqual(got.Projects, []string{"member-a"}) {
+			t.Fatalf("healthy container: got %+v, want Partial=false Projects=[member-a]", got)
+		}
+
+		// Denied container: partial.
+		denied := baseDoc(`[{"id":"folders/123","outcome":"denied","projects":0}]`)
+		idx = newResolvedIndex(denied, decl)
+		got = buildScopeProjects(decl, denied, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		if !got.Partial {
+			t.Fatalf("denied container: got %+v, want Partial=true", got)
+		}
+
+		// Malformed containers JSON: fails closed as partial.
+		malformed := baseDoc(`"not-an-array"`)
+		idx = newResolvedIndex(malformed, decl)
+		got = buildScopeProjects(decl, malformed, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		if !got.Partial {
+			t.Fatalf("malformed containers: got %+v, want Partial=true", got)
+		}
+	})
+
+	t.Run("partial when non-excluded row confirmedAt is stale", func(t *testing.T) {
+		t.Parallel()
+		decl := &scopeDeclaration{Present: true, Folders: []string{"123"}}
+		stamp := now.UTC().Format(time.RFC3339)
+		stale := now.Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+		doc := &resolvedScope{
+			V:          resolvedScopeVersion,
+			ResolvedAt: stamp,
+			MemberHash: memberHash(decl),
+			State:      resolvedScopeStateOK,
+			Projects: []resolvedRow{
+				{ID: "member-fresh", Via: []string{"folders/123"}, Outcome: resolvedOutcomeOK, ConfirmedAt: stamp},
+				{ID: "member-stale", Via: []string{"folders/123"}, Outcome: resolvedOutcomeOK, ConfirmedAt: stale},
+			},
+		}
+		g := &Gateway{cfg: &Config{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		idx := newResolvedIndex(doc, decl)
+		got := buildScopeProjects(decl, doc, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		want := lib.ScopeProjects{Projects: []string{"member-fresh"}, Total: 1, Partial: true}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("partial when carried has unnamed numeric member", func(t *testing.T) {
+		t.Parallel()
+		decl := &scopeDeclaration{Present: true, Projects: []string{"explicit-a"}, MetricsScopes: []string{"ms-1"}}
+		stamp := now.UTC().Format(time.RFC3339)
+		g := &Gateway{cfg: &Config{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+		// Unnamed numeric Metrics Scope member not in inScope marks partial.
+		unnamed := &resolvedScope{
+			V:          resolvedScopeVersion,
+			ResolvedAt: stamp,
+			MemberHash: memberHash(decl),
+			State:      resolvedScopeStateOK,
+			Projects:   []resolvedRow{{ID: "member-a", Via: []string{"metricsScopes/ms-1"}, Outcome: resolvedOutcomeOK, ConfirmedAt: stamp}},
+			Carried:    json.RawMessage(`[{"id":"123456789012","via":["metricsScopes/ms-1"],"outcome":"ok"}]`),
+		}
+		idx := newResolvedIndex(unnamed, decl)
+		got := buildScopeProjects(decl, unnamed, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		want := lib.ScopeProjects{Projects: []string{"explicit-a", "member-a"}, Total: 2, Partial: true}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("unnamed carried: got %+v, want %+v", got, want)
+		}
+
+		// Carried explicit project already in inScope with ok outcome is not partial.
+		accounted := &resolvedScope{
+			V:          resolvedScopeVersion,
+			ResolvedAt: stamp,
+			MemberHash: memberHash(decl),
+			State:      resolvedScopeStateOK,
+			Projects:   []resolvedRow{{ID: "member-a", Via: []string{"metricsScopes/ms-1"}, Outcome: resolvedOutcomeOK, ConfirmedAt: stamp}},
+			Carried:    json.RawMessage(`[{"id":"explicit-a","via":["explicit","metricsScopes/ms-1"],"outcome":"ok"}]`),
+		}
+		idx = newResolvedIndex(accounted, decl)
+		got = buildScopeProjects(decl, accounted, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		wantAccounted := lib.ScopeProjects{Projects: []string{"explicit-a", "member-a"}, Total: 2, Partial: false}
+		if !reflect.DeepEqual(got, wantAccounted) {
+			t.Fatalf("accounted carried: got %+v, want %+v", got, wantAccounted)
+		}
+
+		// Malformed carried JSON fails closed as partial.
+		malformed := &resolvedScope{
+			V:          resolvedScopeVersion,
+			ResolvedAt: stamp,
+			MemberHash: memberHash(decl),
+			State:      resolvedScopeStateOK,
+			Carried:    json.RawMessage(`"bad"`),
+		}
+		idx = newResolvedIndex(malformed, decl)
+		got = buildScopeProjects(decl, malformed, idx, true, "", now, g.scopeVerdict(decl, idx, true, now))
+		if !got.Partial {
+			t.Fatalf("malformed carried: got %+v, want Partial=true", got)
+		}
+	})
+
+	t.Run("partial when explicit project refused as unconfirmed by numeric exclude", func(t *testing.T) {
+		t.Parallel()
+		scope := filepath.Join(t.TempDir(), "scope.json")
+		if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["proj-a"],"exclude":{"projects":["123456789012"]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g := &Gateway{
+			cfg: &Config{ScopeFile: scope, ManagementProject: "mgmt-proj"},
+			log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		part, ok := g.sessionScopeProjectsPart("task-num", "corr-num")
+		if !ok {
+			t.Fatal("sessionScopeProjectsPart returned false, want true")
+		}
+		got, found, err := lib.ScopeProjectsOf([]lib.Part{part})
+		if !found || err != nil {
+			t.Fatalf("ScopeProjectsOf: found=%v err=%v", found, err)
+		}
+		want := lib.ScopeProjects{Projects: []string{"mgmt-proj"}, Total: 1, Partial: true}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("skips resolved scope load when unbounded or explicit-only", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			json string
+		}{
+			{"unbounded", `{"present":false}`},
+			{"explicit-only", `{"present":true,"projects":["proj-a"]}`},
+		} {
+			scope := filepath.Join(t.TempDir(), "scope.json")
+			if err := os.WriteFile(scope, []byte(tc.json), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			src := &fakeResolvedSource{}
+			g := &Gateway{
+				cfg:           &Config{ScopeFile: scope, ManagementProject: "mgmt-proj"},
+				log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+				resolvedScope: src,
+			}
+			if _, ok := g.sessionScopeProjectsPart("task-skip", "corr-skip"); !ok {
+				t.Fatalf("%s: sessionScopeProjectsPart returned false, want true", tc.name)
+			}
+			if src.calls != 0 {
+				t.Errorf("%s: resolved scope loaded %d times, want 0", tc.name, src.calls)
+			}
+		}
+	})
+}
+
+// TestStartTaskWithScopeProjectsGate asserts that scopeProjects rides only on
+// a person's own session turn (not wake, platform, or profile turns).
+func TestStartTaskWithScopeProjectsGate(t *testing.T) {
+	t.Parallel()
+	writeScope := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "scope.json")
+		if err := os.WriteFile(path, []byte(`{"present":true,"projects":["proj-a"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	t.Run("human session turn carries scopeProjects and wakes omit it", func(t *testing.T) {
+		t.Parallel()
+		r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+		r.g.cfg.ScopeFile = writeScope(t)
+		r.g.cfg.ManagementProject = "mgmt-proj"
+		conv := "discord:g1/t-scope-gate"
+		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "sg-1", Text: "which projects are in scope?"}
+		waitFor(t, "the session spawned", func() bool { return len(spawn.calls()) == 1 })
+		session := spawn.calls()[0].Session
+		origin := r.awaitTask(t, session)
+		got, found, err := lib.ScopeProjectsOf(messageParts(t, origin))
+		if err != nil || !found {
+			t.Fatalf("human session turn scopeProjects: found=%v err=%v", found, err)
+		}
+		want := lib.ScopeProjects{Projects: []string{"mgmt-proj", "proj-a"}, Total: 2}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("human session turn scopeProjects = %+v, want %+v", got, want)
+		}
+
+		rec := waitForRecord(t, r, conv, "the record", func(rec *SessionRecord) bool { return rec.BusSession == session })
+		for _, wakeDelegate := range []bool{false, true} {
+			taskID, ok := r.g.startTaskWith(context.Background(), rec, taskStart{
+				Text:         "the child came back",
+				Role:         taskRoleWake,
+				Requester:    TaskRequester{Backend: "discord", Subject: "1001"},
+				WakeDelegate: wakeDelegate,
+			})
+			if !ok {
+				t.Fatalf("wake (delegate=%v) was not submitted", wakeDelegate)
+			}
+			var wake *lib.Envelope
+			waitFor(t, "the wake on the bus", func() bool {
+				for _, e := range streamEnvelopes(t, r.url, lib.TaskInSubject(session, taskID)) {
+					wake = e.env
+				}
+				return wake != nil
+			})
+			if _, found, err := lib.ScopeProjectsOf(messageParts(t, wake)); found || err != nil {
+				t.Fatalf("wake (delegate=%v) carried scopeProjects: found=%v err=%v", wakeDelegate, found, err)
+			}
+		}
+	})
+
+	t.Run("platform turn omits scopeProjects", func(t *testing.T) {
+		t.Parallel()
+		r := startRig(t)
+		r.g.cfg.ScopeFile = writeScope(t)
+		r.g.cfg.ManagementProject = "mgmt-proj"
+		r.adapter.inbox <- InboundMessage{Conversation: "discord:g1/t-scope-pl", Kind: "group", AuthorID: "1001", MessageID: "sg-pl-1", Text: "hello"}
+		origin := r.awaitTask(t, "platform")
+		if _, found, err := lib.ScopeProjectsOf(messageParts(t, origin)); found || err != nil {
+			t.Fatalf("platform turn carried scopeProjects: found=%v err=%v", found, err)
+		}
+	})
+
+	t.Run("profile turn omits scopeProjects", func(t *testing.T) {
+		t.Parallel()
+		r := startDelegateTargetsRig(t)
+		r.g.cfg.ScopeFile = writeScope(t)
+		r.g.cfg.ManagementProject = "mgmt-proj"
+		origin := rootOn(t, r, "console:scope-prof", "chat")
+		if _, found, err := lib.ScopeProjectsOf(messageParts(t, origin)); found || err != nil {
+			t.Fatalf("profile turn carried scopeProjects: found=%v err=%v", found, err)
+		}
+	})
+}

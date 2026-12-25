@@ -86,7 +86,11 @@ func TestACoreAgentSessionTurnGetsTheDelegateServerGrantAndPromptTogetherExceptO
 	if err != nil {
 		t.Fatal(err)
 	}
-	submitWithParts(t, c, session, "task-ca-1", "use cluster", part)
+	scopePart, err := lib.ScopeProjectsPart(lib.ScopeProjects{Projects: []string{"mgmt-proj", "proj-a"}, Total: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitWithParts(t, c, session, "task-ca-1", "use cluster", part, scopePart)
 	cfg := reuseConfig(url, "task-ca-1", session, recordingCoreAgentStub(t, dir))
 	cfg.DelegateSocket = sock
 	cfg.Driver = NewCoreAgentDriver(coreagentwire.Policy{Tools: []string{"read_file"}, Allow: []string{"read_file:/workspace/*"}}, nil)
@@ -123,8 +127,33 @@ func TestACoreAgentSessionTurnGetsTheDelegateServerGrantAndPromptTogetherExceptO
 	if !slices.Contains(first.Instructions, "session prompt") {
 		t.Errorf("the human turn's instructions = %q, want the session's beside the delegate prompt", first.Instructions)
 	}
+	if want := "GCP Projects in Scope: mgmt-proj, proj-a."; !slices.Contains(first.Instructions, want) {
+		t.Errorf("the human turn's instructions = %q, want %q", first.Instructions, want)
+	}
 
-	submitWithAuthority(t, c, session, "task-ca-2", "the delegation came back", authorityWithVia(t, c, "task-ca-2", session))
+	// Even if a wake carries a scopeProjects part (for example from an older
+	// gateway), the adapter suppresses the scope instruction on wakes.
+	wakePayload, err := json.Marshal(lib.Message{
+		Role:      "user",
+		Parts:     []lib.Part{{Kind: "text", Text: "the delegation came back"}, scopePart},
+		MessageID: "msg-task-ca-2",
+		TaskID:    "task-ca-2",
+		ContextID: "ctx-task-ca-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeEnv, err := lib.NewMessageEnvelope(gatewayParty, "task-ca-2", "ctx-task-ca-2", "corr-task-ca-2", wakePayload,
+		lib.WithTo(lib.Party{Session: session}),
+		lib.WithAuthority(authorityWithVia(t, c, "task-ca-2", session)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubCtx, pubCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer pubCancel()
+	if err := c.Publish(pubCtx, lib.TaskInSubject(session, "task-ca-2"), wakeEnv); err != nil {
+		t.Fatal(err)
+	}
 	waitRun(t, dir, "envelope", 2)
 	waitState(t, c, session, "task-ca-2", lib.StateCompleted)
 	wake := readEnvelope(t, dir, 2)
@@ -136,6 +165,9 @@ func TestACoreAgentSessionTurnGetsTheDelegateServerGrantAndPromptTogetherExceptO
 	}
 	if !slices.Contains(wake.Policy.Allow, "read_file:/workspace/*") || !slices.Contains(wake.Instructions, "session prompt") {
 		t.Errorf("the wake lost the session's own grant or prompt: allow %v, instructions %q", wake.Policy.Allow, wake.Instructions)
+	}
+	if slices.Contains(wake.Instructions, "GCP Projects in Scope: mgmt-proj, proj-a.") {
+		t.Errorf("the wake carried scope projects instruction: %q", wake.Instructions)
 	}
 	cancel()
 	waitOutcome(t, done, 30*time.Second)
@@ -350,7 +382,11 @@ func TestADelegatingCoreAgentProfileWorkerGivesEachTaskItsOwnDelegateServerAndGr
 		if err != nil {
 			t.Fatal(err)
 		}
-		d.offer(task, profileSubmissionWithParts(t, task, "read it through "+target, part), 5)
+		scopePart, err := lib.ScopeProjectsPart(lib.ScopeProjects{Projects: []string{"mgmt-proj", "proj-a"}, Total: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.offer(task, profileSubmissionWithParts(t, task, "read it through "+target, part, scopePart), 5)
 		if a := d.nextAccept(5 * time.Second); a.TaskID != task || !a.Accepted {
 			t.Fatalf("answer = %+v, want an accept", a)
 		}
@@ -387,6 +423,9 @@ func TestADelegatingCoreAgentProfileWorkerGivesEachTaskItsOwnDelegateServerAndGr
 				t.Errorf("%s: allow rule %q appears twice: %v", task, r, p.Allow)
 			}
 			seen[r] = true
+		}
+		if slices.Contains(env.Instructions, "GCP Projects in Scope: mgmt-proj, proj-a.") {
+			t.Errorf("%s: profile worker carried session scope projects instruction: %q", task, env.Instructions)
 		}
 	}
 	first := run("task-pw-delegate-1", "tse")
