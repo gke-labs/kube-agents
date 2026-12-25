@@ -106,7 +106,7 @@ _CLI_ANYWHERE_RE = re.compile(
 _CONFIGMAP_RESOURCES = frozenset({"cm", "configmap", "configmaps"})
 _PLACEHOLDER_RE = re.compile(r"<[A-Za-z][A-Za-z0-9_-]*>")
 _STANDALONE_PLACEHOLDER_RE = re.compile(
-    r"(?<![^\s>=])<[A-Za-z][A-Za-z0-9_./:-]*>(?:[-/:@,]<[A-Za-z][A-Za-z0-9_./:-]*>)*(?!\S)"
+    r"(?:(?<![^\s>])|(?<!\S)[A-Za-z_][A-Za-z0-9_]*=)<[A-Za-z][A-Za-z0-9_./:-]*>(?:[-/:@,.]<[A-Za-z][A-Za-z0-9_./:-]*>)*(?!\S)"
 )
 _ANY_PLACEHOLDER_RE = re.compile(r"<[^<>\s]+>")
 _UNEXPANDED_VAR_RE = re.compile(r"\$[A-Za-z0-9_{@*?!#$-]")
@@ -1020,13 +1020,16 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             'Note `note ")&&" kubectl`, `note ";" kubectl`, `note "|" kubectl`, '
             '`note "; kubectl" end`, `note \'; kubectl\' end`, `note ")&& kubectl" end`, '
             '`note \\; kubectl`, `<class> node`, `<cluster>`, `<pod> -> <node>`, '
-            '`<pod> on node`, `note; <pod> on node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
+            '`<pod> on node`, `note; <pod> on node`, `<pod> ... node`, `<pod> on node <node>`, `<class> is node`, `<pod> in env`, '
             '`<cluster> uses helm`, `<class> has timeout`, `<pod> without kubectl`, '
             '`<region> at time`, `<pod> to cat`, `<namespace>/<pod>`, '
             '`<namespace>/<pod> on node`, `<pod>/<container> uses helm`, '
             '`<project>/<location>/<name> on node`, `<host>:<port> on node`, '
             '`<a>-<b> on node`, `<user>@<host> in env`, `<a>,<b> on node`, '
-            '`app=<name> on node`, '
+            '`<a>.<b> on node`, `<check>.<cluster>.<namespace>.<object> on node`, '
+            '`app=<name> on node`, `k=<val> on node`, `KEY=<val> on node`, `_key=<val> on node`, '
+            '`appKey=<val> on node`, `v1=<val> on node`, `app_name=<val> on node`, '
+            '`cloud.google.com/compute-class=<NAME> on node`, `--region=<region> on node`, '
             '`<owner/repo> on node`, `<Kind/namespace/name> in env`, `<ns/workload> uses helm`, '
             '`<project:id> in env`, `<a.b> on node`, '
             '`foo -> kubectl`, `>kubectl`, `123"4">out kubectl`, and `">out" kubectl`.\n\n'
@@ -1396,6 +1399,15 @@ class StockoutPersonaSkillCommandsTest(unittest.TestCase):
             "inline_redir_glued_fd_in_out_space": 'Run `2<in> /tmp/x kubectl delete pod foo`.',
             "inline_redir_glued_env_in_out_space": 'Run `FOO=1<in> /tmp/x kubectl delete pod foo`.',
             "inline_redir_glued_out_in_out_space": 'Run `>/dev/null<in> /dev/null kubectl delete pod foo`.',
+            "inline_redir_eq_herestr_in_out_space": 'Run `<<<a=<b> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_out_in_out_space": 'Run `>out=<a> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_append_in_out_space": 'Run `>>out=<a> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_fd_out_in_out_space": 'Run `2>a=<b> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_fd_in_in_out_space": 'Run `2<a=<b> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_env_out_in_out_space": 'Run `FOO=1>a=<b> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_devnull_in_out_space": 'Run `>/dev/null=<a> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_double_assign_in_out_space": 'Run `FOO=bar=<a> /tmp/x kubectl delete pod foo`.',
+            "inline_redir_eq_append_assign_in_out_space": 'Run `FOO+=<a> /tmp/x kubectl delete pod foo`.',
             "inline_env_placeholder_kubeconfig": 'Run `KUBECONFIG=<path> kubectl delete pod foo`.',
             "inline_env_placeholder_path_slash": 'Run `KUBECONFIG=<path/to/config> kubectl delete pod foo`.',
             "inline_env_placeholder_colon": 'Run `FOO=<project:id> kubectl delete pod foo`.',
