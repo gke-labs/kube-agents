@@ -514,11 +514,43 @@ type AgentScheduleStatus struct {
 	// +kubebuilder:validation:MaxItems=10
 	// +optional
 	RecentRuns []AgentScheduleRun `json:"recentRuns,omitempty"`
+	// MigratedRefused counts a migrated schedule's consecutive runs the
+	// gateway refused. At two it stops firing (Accepted=False,
+	// MigratedRunRefused), so its Hermes cron copy runs again, until
+	// something its basis records changes. Only on migrated schedules.
+	// +optional
+	MigratedRefused *AgentScheduleMigratedRefused `json:"migratedRefused,omitempty"`
 	// Conditions are the latest observations of the schedule.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// AgentScheduleMigratedRefused is a migrated schedule's run refusals and
+// what they were refused under: the stop lasts while the basis is unchanged.
+type AgentScheduleMigratedRefused struct {
+	// Count is the refusals in a row, reset only by a run the gateway takes
+	// (or by its stop clearing).
+	// +kubebuilder:validation:Minimum=0
+	Count int32 `json:"count"`
+	// Reason is the gateway's last refusal.
+	// +kubebuilder:validation:MaxLength=1024
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// Since is when the first refusal in the row came.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+	// ProfileUID is the profile's uid when refused.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	ProfileUID string `json:"profileUID,omitempty"`
+	// ProfileGeneration is the profile's generation when refused.
+	// +optional
+	ProfileGeneration int64 `json:"profileGeneration,omitempty"`
+	// AgentGeneration is the PlatformAgent's generation when refused.
+	// +optional
+	AgentGeneration int64 `json:"agentGeneration,omitempty"`
 }
 
 // +kubebuilder:object:root=true

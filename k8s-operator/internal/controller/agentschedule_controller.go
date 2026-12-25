@@ -767,6 +767,21 @@ func (r *AgentScheduleReconciler) acceptMigrated(ctx context.Context, sched *age
 		return nil, nil, false, err
 	}
 	pass.origin = scheduleTriggerOriginMigrated
+	if rf := sched.Status.MigratedRefused; rf != nil && rf.Count >= migratedRefusedStop {
+		// It reached the stop and is admitted now, so its refusals' basis
+		// changed (the profile, the install or the schedule): the count
+		// starts afresh, whatever reason Accepted carried in between (a
+		// profile deleted and recreated reads ProfileNotFound first).
+		sched.Status.MigratedRefused = nil
+		if r.Recorder != nil {
+			job := sched.Annotations[MigratedJobIDAnnotation]
+			// Sent once the status that clears the stop is written.
+			pass.events = append(pass.events, func() {
+				r.Recorder.Eventf(sched, corev1.EventTypeNormal, agentScheduleEventMigratedRunResumed,
+					"migrated job %q fires again: the profile, the PlatformAgent or the schedule changed since its runs were refused", job)
+			})
+		}
+	}
 	cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
 	cond.Message = "migrated from Hermes cron and admitted under the provenance policy in force: it runs at its profile's unattended tier" + setRunWindows(sched, agent, &profile, pass)
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -1398,6 +1413,7 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 			st.NextScheduleTime = ptrTime(cronSched.Next(now))
 		}
 		pass.count(agentScheduleRunsTotal.WithLabelValues(sched.Name, agentScheduleRunSubmitted))
+		st.MigratedRefused = nil
 		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
 			Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionTrue,
 			Reason: agentScheduleReasonSubmitted, Message: "the gateway took the last run", ObservedGeneration: sched.Generation,
@@ -1428,13 +1444,20 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		// The gateway refused the submission itself (invalid,
 		// profile_unknown, tier_not_allowed): sending it again won't help, so
 		// the slot is dropped at once and the refusal is shown. The next slot
-		// tries again, since a profile still being published can clear.
+		// tries again, since a profile still being published can clear; a
+		// migrated schedule refused twice in a row stops firing instead
+		// (recordMigratedRefusal).
 		logf.FromContext(ctx).Error(err, "the gateway refused a scheduled run", "schedule", sched.Name, "key", p.IdempotencyKey)
 		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
 			Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
 			Reason: agentScheduleReasonGatewayRefused, Message: agentScheduleRefusalMessage(err), ObservedGeneration: sched.Generation,
 		})
 		pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipRefused))
+		if pass.origin == scheduleTriggerOriginMigrated {
+			if err := r.recordMigratedRefusal(ctx, sched, agent, agentScheduleRefusalMessage(err), now, pass); err != nil {
+				return false, err
+			}
+		}
 		r.dropPending(sched, cronSched, now)
 		return false, nil
 	default:
@@ -1770,6 +1793,12 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		// A migrated schedule runs at its profile's unattended tier, as a
 		// built-in does, so its profile must allow it.
 		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("a migrated schedule runs at its profile's %s tier, and AgentProfile %q doesn't allow it", agentv1alpha1.AgentProfileTierUnattended, profile.Name), nil
+	case migrated && migratedRefusedStopped(sched, &profile, agent):
+		// The gateway refused its runs twice in a row under this basis, for
+		// a reason admission doesn't mirror: it stops firing, so its Hermes
+		// copy runs again, until the profile, the install or the schedule
+		// changes.
+		return agentScheduleReasonMigratedRunRefused, migratedRefusedMessage(sched), nil
 	case migrated && migratedClusterProblem(&profile, sched.Spec.Parameters) != "":
 		// A migrated run gets no report credential, so the gateway refuses
 		// one whose route names no cluster. Admitted, it would stand its
@@ -1991,7 +2020,7 @@ func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1
 		p := byName[o.Spec.ProfileRef.Name]
 		if migratedWaitsForAdoption(o) != "" || p == nil ||
 			!slices.Contains(p.AllowedTierList(), agentv1alpha1.AgentProfileTierUnattended) ||
-			migratedClusterProblem(p, o.Spec.Parameters) != "" {
+			migratedClusterProblem(p, o.Spec.Parameters) != "" || migratedRefusedStopped(o, p, agent) {
 			return false
 		}
 	}
