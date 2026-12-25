@@ -2467,6 +2467,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// the running task was granted: refused rather than steered in as
 		// text that asks for a change the task has no permit to make.
 		g.post(rec.Key, noticeTurnNotStarted+noticeConfirmWhileRunning)
+	case msg.Intent == IntentConfirm && backend != consoleBackend && !g.legacyInjectConfirm(msg, backend) && !g.admitConfirm(rec, &msg, backend):
+		// A confirm grants a write permit, so it must name the
+		// conversation's live offer and come from someone who asked for
+		// the turn that offered it (confirm_offer.go); admitted, its offer
+		// is spent once the default branch's checks pass, just before its
+		// task is submitted. Refused, nothing is submitted or
+		// steered. The console's confirm frame keeps its own path (#8812).
 	case active != nil && !active.Detached && rec.fanOutPending(active.TaskID):
 		// Text while a batch runs steers nothing: a session's turn that
 		// asked has ended, a profile parent is waiting on its children,
@@ -2516,7 +2523,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// profile it resolved to; the next plain ask re-homes as after a
 			// delegated task.
 			rec.Addressee = route.Profile
-		} else if rest, ok := chattext.IsDelegate(msg.Text); ok && g.spawner != nil {
+		} else if rest, ok := chattext.IsDelegate(msg.Text); ok && g.spawner != nil && msg.confirmOffer == "" {
+			// An admitted confirm's text is its offer's summary, and its
+			// kind is the offer's, never its words': a summary that reads
+			// as the Delegate wording takes the conversation's route below.
 			// The Delegate flow (W4 amendment): this ONE task goes to a
 			// freshly spawned session worker - the addressee is the new
 			// session name, the rest of the text is the task. On a
@@ -2609,7 +2619,18 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// A message that starts a task sets an open "/new" prompt aside: the
 		// person moved on, and a later yes or no is for the task.
 		g.setAsideFresh(rec)
-		if taskID := g.startTask(ctx, rec, msg, backend, principal, authority, route); taskID != "" {
+		// An admitted confirm spends its offer here, after every check
+		// above, so a turn they refuse leaves the offer live; a spend that
+		// does not land starts nothing, and a task that does not start puts
+		// the spend back (confirm_offer.go).
+		if msg.confirmOffer != "" && !g.spendOffer(ctx, rec, msg, backend) {
+			break
+		}
+		taskID := g.startTask(ctx, rec, msg, backend, principal, authority, route)
+		if taskID == "" && msg.confirmOffer != "" {
+			g.unspendOffer(ctx, rec, msg)
+		}
+		if taskID != "" {
 			if ahead, busy := g.fixedRouteAhead(ctx, rec, backend, taskID); busy {
 				g.showBusy(rec, taskID, ahead)
 			}
@@ -3185,6 +3206,9 @@ func (g *Gateway) baseConversationState() ConversationState {
 // so neither can drift from the other.
 func (g *Gateway) probeRecord(ctx context.Context, rec *SessionRecord, taskID string, state ConversationState) (ConversationState, error) {
 	state.ContextID = rec.ContextID
+	if rec.Offer.live(time.Now()) {
+		state.OfferID = rec.Offer.ID
+	}
 	active := rec.ActiveTask
 	if taskID == "" {
 		if active == nil {
