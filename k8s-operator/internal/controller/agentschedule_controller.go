@@ -41,6 +41,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -81,14 +82,23 @@ const (
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
 	// agentScheduleReasonUserDeferred: a user schedule with a creator that is
 	// admitted (written under the creator policy in place; within the limits;
-	// its profile exists) but doesn't fire yet (an admitted migrated schedule
-	// fires instead: acceptMigrated):
-	// the gateway takes user submissions from Track 7's fire path (#5624),
-	// which this operator doesn't send yet.
+	// its profile exists) but doesn't fire yet, since its PlatformAgent's run
+	// claims are off (the RunClaims condition not True, #5624 Track 7) and the
+	// gateway refuses a user run without them. An admitted migrated schedule
+	// fires instead (acceptMigrated).
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
+	// agentScheduleReasonUserAdmitted: a user schedule with a creator that is
+	// admitted and fires: its PlatformAgent mints run claims, so each run is
+	// submitted under the user origin and runs at its creator's tier
+	// (acceptUser).
+	agentScheduleReasonUserAdmitted = "UserScheduleAdmitted"
 	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
 	// schedule's run-now token gets (ignoreUserRunNow).
 	agentScheduleEventRunNowIgnored = "RunNowIgnored"
+	// agentScheduleEventClaimDropped: the Warning a user schedule's claim
+	// waiting on a gateway retry gets when run claims turn off before the
+	// gateway takes it (holdUserSchedule).
+	agentScheduleEventClaimDropped = "ClaimDropped"
 	// agentScheduleEventRunStoredNoReport,
 	// agentScheduleEventRunHadNoClusterInScope and
 	// agentScheduleEventRunScopeListingUnavailable: the Warnings a built-in
@@ -181,7 +191,7 @@ const (
 
 	// userScheduleAdmittedMessage is an admitted user schedule's Accepted
 	// message (UserSchedulesDeferred), before any note after it.
-	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; it fires once this PlatformAgent's run claims are on (spec.harness.tuning.runClaims, with its RunClaims condition True)"
 	// migratedScheduleAdmittedMessage is the same for a migrated schedule.
 	migratedScheduleAdmittedMessage = "admitted: migrated from Hermes cron under the provenance policy in force, within the limits, and its profile exists"
 
@@ -366,6 +376,10 @@ type schedulePass struct {
 	// neighbours' own status moves don't requeue it, so such a schedule is
 	// retried.
 	capReadPolicy bool
+	// runClaimsOffCron is set, to the schedule's parsed cron, when accept()
+	// found an admitted user schedule with a creator deferred only because
+	// its PlatformAgent's run claims are off (holdUserSchedule).
+	runClaimsOffCron cron.Schedule
 }
 
 func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metrics, c) }
@@ -550,6 +564,9 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if !accepted && pass.runClaimsOffCron != nil {
+		return r.holdUserSchedule(ctx, &sched, pass)
+	}
 	if !accepted {
 		// A user schedule that isn't admitted runs no run-now: its token is
 		// marked handled and a Warning says why (#5624). Left pending, a
@@ -681,9 +698,24 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 			if reason == agentScheduleReasonUserDeferred && migratedSchedule(sched) {
 				// Admitted and migrated: it fires at its profile's
 				// unattended tier (decided on #9880), under the migrated
-				// trigger origin. A user schedule with a creator stays
-				// deferred until its own fire path ships.
+				// trigger origin, whatever the run claims.
 				return r.acceptMigrated(ctx, sched, agent, cronSched, cond, pass)
+			}
+			// Admitted with a creator, and its PlatformAgent mints run
+			// claims: it fires at its creator's tier (#5624 Track 7). Without
+			// run claims the gateway refuses every user run, so it stays
+			// deferred rather than submitting a run per slot to be refused.
+			if reason == agentScheduleReasonUserDeferred {
+				if runClaimsOn(agent) {
+					return r.acceptUser(ctx, sched, agent, cronSched, cond, pass)
+				}
+				// Gate closed: nothing new is submitted, but a run it started
+				// while it was open is still tracked and stoppable
+				// (holdUserSchedule), against its profile's run windows.
+				if _, err := r.setUserRunWindows(ctx, sched, agent, pass); err != nil {
+					return nil, nil, false, err
+				}
+				pass.runClaimsOffCron = cronSched
 			}
 			cond.Reason, cond.Message = reason, msg
 		}
@@ -740,6 +772,66 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
 }
 
+// runClaimsOn is whether agent's run claims are in force: its RunClaims
+// condition True, which the PlatformAgent reconciler sets only when it renders
+// the gateway's A2A_MINT_RUN_CLAIMS. Absent or False (the field unset, or the
+// operator refusing it) is off.
+//
+// The condition's observedGeneration isn't checked: a True condition from an
+// older generation (spec.harness.tuning.runClaims just turned off, the
+// PlatformAgent not yet reconciled) still reads on. Treating it as off would
+// defer every user schedule across each PlatformAgent spec edit, dropping a
+// claim waiting on a gateway retry (holdUserSchedule), and buys nothing: the
+// gateway's own run-claims gate refuses a user run run_claims_off until the
+// operator has rendered the new setting, and that refusal is counted and the
+// slot dropped (submitPending). The condition turning False then closes the
+// gate here too.
+func runClaimsOn(agent *agentv1alpha1.PlatformAgent) bool {
+	return agent != nil && meta.IsStatusConditionTrue(agent.Status.Conditions, runClaimsCondition)
+}
+
+// runClaimsChanged passes a PlatformAgent update whose run claims turned on or
+// off (runClaimsOn), so its user schedules are re-decided: the condition is a
+// status write, which the generation predicate drops.
+var runClaimsChanged = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldAgent, ok1 := e.ObjectOld.(*agentv1alpha1.PlatformAgent)
+		newAgent, ok2 := e.ObjectNew.(*agentv1alpha1.PlatformAgent)
+		return ok1 && ok2 && runClaimsOn(oldAgent) != runClaimsOn(newAgent)
+	},
+}
+
+// acceptUser accepts a user schedule with a creator that userScheduleProblem
+// admitted, on a PlatformAgent that mints run claims: Accepted=True,
+// UserScheduleAdmitted, with its run windows from its profile as a built-in's.
+// Its runs are submitted under the user origin with the creator
+// (triggerSubmitFor), and the gateway runs each at the creator's tier.
+func (r *AgentScheduleReconciler) acceptUser(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent,
+	cronSched cron.Schedule, cond metav1.Condition, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
+	note, err := r.setUserRunWindows(ctx, sched, agent, pass)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonUserAdmitted
+	cond.Message = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; it runs at its creator's tier" + note
+	meta.SetStatusCondition(&sched.Status.Conditions, cond)
+	return cronSched, agent, true, nil
+}
+
+// setUserRunWindows sets a user schedule's run windows from its profile
+// (setRunWindows) and returns the note for any run limit its runs don't get.
+func (r *AgentScheduleReconciler) setUserRunWindows(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent,
+	pass *schedulePass) (string, error) {
+	var profile agentv1alpha1.AgentProfile
+	if err := r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile); err != nil {
+		return "", err
+	}
+	return setRunWindows(sched, agent, &profile, pass), nil
+}
+
 // setRunWindows sets the pass's offer window and active deadline from the
 // profile, as a built-in run gets them, and returns the note for any run
 // limit the schedule sets that its runs don't get (unappliedRunLimits).
@@ -751,6 +843,67 @@ func setRunWindows(sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.Plat
 	pass.offerWindow = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart
 	pass.activeDeadline = pass.offerWindow + applied
 	return unappliedRunLimits(sched, applied, profile)
+}
+
+// holdUserSchedule is the pass of an admitted user schedule whose run claims
+// are off: it submits nothing, but a run it started while they were on is
+// still tracked to its end (or loss) and still stopped by a stop token. A
+// claim still waiting on a gateway retry is dropped, counted as a run-claims
+// refusal and reported in a Warning, since the gateway would refuse it and,
+// held, it would be sent as soon as run claims turn on again, however late (a
+// run-now told meanwhile it was ignored, or a slot past its starting
+// deadline). A claim the gateway did take before an unanswered submit can't
+// be told apart; dropped, that run ends at its own deadline untracked, as a
+// claim dropped at its starting deadline does (submitPending).
+func (r *AgentScheduleReconciler) holdUserSchedule(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (ctrl.Result, error) {
+	st := &sched.Status
+	now := r.now()
+	if p := st.PendingSlot; p != nil {
+		what := "the slot at " + p.SlotTime.UTC().Format(time.RFC3339)
+		if p.RunNow != "" {
+			what = fmt.Sprintf("run-now %q", p.RunNow)
+		}
+		r.skip(pass, sched, agentScheduleSkipRunClaimsOff, &st.SkipCounts.RunClaimsOff)
+		r.dropPending(sched, pass.runClaimsOffCron, now)
+		if r.Recorder != nil {
+			pass.events = append(pass.events, func() {
+				r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventClaimDropped,
+					"%s was dropped before the gateway took it: this PlatformAgent's run claims turned off, so it doesn't run", what)
+			})
+		}
+	}
+	r.ignoreUserRunNow(sched, pass)
+	r.trackDeliveries(ctx, sched, now, pass)
+	if st.ActiveTaskID != "" {
+		r.trackActive(ctx, sched, now, pass)
+	}
+	stopRetry, err := r.handleStop(ctx, sched, pass)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.writeStatus(ctx, sched, pass); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Only a run in flight, a report delivery still awaited or a stop being
+	// retried needs a pass before the next event; the cadence doesn't.
+	var requeue time.Duration
+	if st.ActiveTaskID != "" {
+		requeue = agentScheduleActivePoll
+	}
+	for _, run := range st.RecentRuns {
+		if awaitingDelivery(run, st.ActiveTaskID, now) {
+			requeue = agentScheduleActivePoll
+		}
+	}
+	if stopRetry && (requeue == 0 || agentScheduleRetry < requeue) {
+		requeue = agentScheduleRetry
+	}
+	// Admitted on a cap verdict that rested on a policy nothing watches
+	// (capReadPolicy): retried, as Reconcile retries any such schedule.
+	if pass.capReadPolicy && (requeue == 0 || creatorPolicyRetry < requeue) {
+		requeue = creatorPolicyRetry
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // acceptMigrated accepts a migrated schedule userScheduleProblem admitted:
@@ -837,7 +990,7 @@ func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duratio
 // maxTurnsAboveBudgetNote is the note for a schedule whose spec.maxTurns is
 // above its profile's per-turn budget, which its runs get instead (#8659),
 // and "" otherwise. A built-in's condition carries it through
-// unappliedRunLimits, an admitted user schedule's beside its admission.
+// unappliedRunLimits, as does an admitted user schedule's.
 func maxTurnsAboveBudgetNote(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile) string {
 	t := sched.Spec.MaxTurns
 	if t == nil || profile == nil {
@@ -1022,8 +1175,10 @@ func (r *AgentScheduleReconciler) fire(ctx context.Context, sched *agentv1alpha1
 	// provenance policy does, and nothing watches the policy: so it is
 	// re-read within the retry, and the schedule's Accepted (which retiring
 	// Hermes cron reads as "it runs") never says True for long after the
-	// policy is gone. submitPending checks again before each submit.
-	if pass.origin == scheduleTriggerOriginMigrated && creatorPolicyRetry < requeue {
+	// policy is gone. submitPending checks again before each submit. An
+	// admitted user schedule whose cap verdict rested on that policy
+	// (capReadPolicy) is retried the same way, as the deferred path retries it.
+	if (pass.origin == scheduleTriggerOriginMigrated || pass.capReadPolicy) && creatorPolicyRetry < requeue {
 		requeue = creatorPolicyRetry
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
@@ -1624,8 +1779,11 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// re-queue every schedule.
 		Watches(&agentv1alpha1.AgentProfile{}, handler.EnqueueRequestsFromMapFunc(r.schedulesForProfile),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// A PlatformAgent's RunClaims condition is a status write, but it
+		// decides whether its user schedules fire (runClaimsOn), so it
+		// turning on or off re-queues them too.
 		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
-			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, runClaimsChanged))).
 		// A user schedule's place under the cap depends on its neighbours:
 		// one created, deleted, adopted (annotated) or re-timed re-queues the
 		// others. Status writes change none of these, so they don't fan out.
@@ -1689,10 +1847,11 @@ func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, ag
 // it (its provenance), UserLimitExceeded past the cap, and otherwise
 // admitted, which reads UserSchedulesDeferred: for a schedule with a
 // creator the run's tier is its creator's, resolved by the gateway when it
-// fires, so no tier is checked here for it, and the operator doesn't submit
-// those yet. A migrated schedule admitted here runs at its profile's
-// unattended tier, which its profile must allow, and is accepted and fired
-// by acceptMigrated instead. The checks before the cap make the schedule fully
+// fires, so no tier is checked here for it, and acceptUser turns it into
+// UserScheduleAdmitted where the PlatformAgent mints run claims. A migrated
+// schedule admitted here runs at its profile's unattended tier, which its
+// profile must allow, and is accepted and fired by acceptMigrated instead.
+// The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule, pass *schedulePass) (string, string, error) {

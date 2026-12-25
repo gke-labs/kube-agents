@@ -1,0 +1,2 @@
+change: "The operator fires an admitted user AgentSchedule (one with a creator, made through the schedule tool's confirm) once its PlatformAgent's run claims are on (`spec.harness.tuning.runClaims`, `RunClaims` `True`): it reads `Accepted=True` (`UserScheduleAdmitted`) and each run is at its creator's tier."
+meets: "Nothing while run claims are off: an admitted user schedule keeps reading `UserSchedulesDeferred` and never fires. With run claims on, every admitted user schedule starts firing on its cron, and its `run-now` and the schedule tool's `run` start runs."
