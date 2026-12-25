@@ -1137,6 +1137,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # the agent's own install: the verb whose admitted requests must rise. The
     # verifier's model requires it, with the outcome and the caller.
     "broker_vcs_request": ("verb",),
+    # This repository, reading the broker's task confinement counter on the
+    # agent's own install: the tool whose verdicts must rise within bounds. The
+    # verifier's model requires it, with the subcommand and the outcome.
+    "broker_confinement": ("tool",),
     # This repository, project-reading: whether the planted objects were on the
     # `expect` side of an SOP's age gate. The verifier's model requires it; a
     # case pairs it with the answer each side calls for under `any`/`sequence`.
@@ -1337,7 +1341,11 @@ ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
 # entry that converges runs its check again until its budget ends, so the
 # reading would reach past the run, and the poll reports a later error as an
 # earlier fail. An entry that holds one of these must assert.
-ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request", "broker_confinement"})
+# Check types whose reading names no task: a count of the install that another
+# unit of the lane could raise between the check's two readings. A case that
+# holds one runs alone in the lane's serial phase (`writes_alone: true`).
+WRITES_ALONE_TYPES = frozenset({"broker_confinement"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -2035,6 +2043,24 @@ def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
             f"seeds done cards but does not declare '{WRITES_ALONE_KEY}: true': the cards stay on the shared board "
             "until after the grading, so the case runs alone in the lane's serial phase"
         )
+
+
+def _writes_alone_checks(spec: dict[str, Any], problems: list[str]) -> None:
+    """A case holding a check whose reading names no task declares `writes_alone: true`.
+
+    The lane then runs each of its units alone in its serial phase, so no other
+    unit raises the count between the check's two readings."""
+    entries = spec.get("verification_spec")
+    held: set[str] = set()
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            _check_types(entry.get("check"), held)
+    for node_type in sorted(held & WRITES_ALONE_TYPES):
+        if spec.get(WRITES_ALONE_KEY) is not True:
+            problems.append(
+                f"holds a '{node_type}' check but does not declare '{WRITES_ALONE_KEY}: true': the count it reads "
+                "names no task, so the case runs alone in the lane's serial phase"
+            )
 
 
 def _with_sample_delegating_name(prompt: str) -> str:
@@ -2848,6 +2874,7 @@ def validate_case(
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
     _seed_done_cards(spec, problems)
+    _writes_alone_checks(spec, problems)
     asked = without_seed_directive(spec)
     _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
     _profile_directive(asked, problems)

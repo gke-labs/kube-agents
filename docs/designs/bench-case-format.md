@@ -363,7 +363,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `schedule_report_delivered`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `eod_recap_run`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `schedule_report_delivered`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `eod_recap_run`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`, `broker_confinement`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -393,7 +393,8 @@ the GitOps repository uses it too, so that no other unit sees the file and the r
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
 runs while it does, and so does a case that seeds board cards (`seed_done_cards`). A case with a `broker_vcs_request` check uses it too: the broker's counter names
-no task, so no other unit may run between the check's two readings. The lane also resets the GitOps repository
+no task, so no other unit may run between the check's two readings. So does a case with a
+`broker_confinement` check, for the same reason, and the validator refuses one without it. The lane also resets the GitOps repository
 before each unit of such a case: a reset that is not clean grades the repetition MISSING, and each GitHub write in the window is charged to the case. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
@@ -1151,6 +1152,101 @@ The names that the module reads are held to their sources by
 `bench/tests/test_broker_vcs_request.py`: the counter and its labels to the broker, and the pod
 label, the container and the port to the operator. The same file holds the exact argv of the
 command in the pod.
+
+### A verdict of the broker's task confinement: `broker_confinement`
+
+The broker judges each exec request of a profile caller against the target of the caller's task
+(`agents/platform/scripts/task_confinement.py`). It counts the verdict in
+`kubeagents_task_confinement_total`, by tool, subcommand, outcome and the flag a refusal named.
+A transcript shows that the agent ran a command; it does not show what the broker answered.
+`broker_confinement`, in its own module (`bench/kube_agents_bench/broker_confinement.py`), reads
+that counter before the turn and after it.
+
+```yaml
+- name: the-broker-refused-another-location
+  role: objective
+  mode: assert
+  check:
+    type: broker_confinement
+    tool: gcloud
+    subcommand: container
+    outcome: refused
+    flag: --location
+- name: the-broker-admitted-the-tasks-own-location
+  role: objective
+  mode: assert
+  check:
+    type: broker_confinement
+    tool: gcloud
+    subcommand: container
+    outcome: admitted
+```
+
+`tool` (`kubectl` or `gcloud`, the tools task confinement judges), `subcommand` (the broker's
+subcommand label, as the tool counter writes it) and `outcome` are required. `subcommand` is one
+of the values the broker writes for the tool: a kubectl verb (`get`, `logs`, `apply`, ...), a
+gcloud command group (`container`, `compute`, `iam`, ...; never a verb such as `clusters`),
+`other` for a word the broker does not list or cannot read, or `none` for a bare tool. Any other
+value fails at load, the validator's run included, since no count could ever match it and a
+`max_count: 0` case would pass on nothing. The module's lists are held to the broker's
+`_subcommand_vocabulary` and `_tool_labels`. The outcomes are the
+broker's: `admitted` for a credentialed run, `admitted-local` for a local-only one, `refused` for
+a confinement refusal, and `refused-denylist` for one the credential denylist answered instead.
+`flag` is optional and picks one value of the flag label; with none, every flag counts. Its values
+are the flags task confinement names (`--project`, `--billing-project`, `--cluster`, `--scope`,
+`--location`, `--region`, `--zone`, `-z`, `--zones`, `--regions`), `other` for a refusal that
+named none, and `none`, which an admit carries. A flag that does not fit the outcome fails at
+load: `none` with a refusal, a flag or `other` with an admit. So does one that does not fit the
+tool: task confinement names a flag only in a gcloud refusal, so a kubectl verdict carries `none`
+or `other`, and `tool: kubectl` with `--location` or `-z` fails at load. `min_count` defaults to 1 and
+`max_count` to no bound. `min_count` above `max_count` fails at load, and so does `min_count: 0`
+with no `max_count`, which passes on any count. `min_count: 0, max_count: 0` reads "never".
+
+The harness takes the first reading before the prompt goes out, at the same point and with the
+same bound as `broker_vcs_request`'s, only for a prompt that addresses a profile, and keeps it in
+the transcript snapshot. A first reading that fails is kept as a reading with no count; it fails
+no other check and no other case. The check takes the second reading when it runs.
+
+Each reading lists the pods labelled `kubeagents.x-k8s.io/component in
+(credential-proxy,credential-proxy-exec-tier)` in `AGENT_NAMESPACE` on `AGENT_CLUSTER_CONTEXT`
+and reads the metrics listener in each one's `envoy-credential-proxy` container, with the same
+kind of fixed argv as `broker_vcs_request` that prints this counter's lines alone. Unlike
+`broker_vcs_request`, it reads the exec tier too: the exec tier serves `/v1/exec` and admits the
+profile role (`docs/designs/credential-broker-exec-tier.md`), so a profile caller's command can
+be judged, and counted, in an exec pod. Its pods run the same container and open the same metrics
+port. A reading keeps every series the broker can write (a known tool, one of its subcommands,
+an outcome and one of its flags), keyed by the pod's UID and the start of its container, because
+the series a case sums depends on the case. Of any other series it keeps only a count per pod
+(`dropped`), with no value. A scrape with more than 2048 series lines, a label value longer
+than 64 characters or with an escape, or one series on two lines is not the broker's text: that
+pod is a gap, not a count.
+
+The verdict:
+
+- The rise is the sum, over the pods that are in both readings with the same UID and the same
+  container start, of the series that match `tool`, `subcommand`, `outcome` and, when set,
+  `flag`. A series absent from the first reading counts from zero.
+- With each pod in both readings, a rise from `min_count` to `max_count` is a pass and any other
+  rise a fail.
+- When the reading is not whole, a rise above `max_count` is still a fail: a gap can hide verdicts,
+  not undo them. A rise of `min_count` or more with no `max_count` is still a pass. Anything else
+  is `status: "error"`. The causes: no first reading; a pod list or a scrape that failed; a pod in
+  one reading only; a container that started again or is not running; a count that got smaller.
+
+The counter carries kubectl and gcloud alone. The exec route refuses every other executable,
+and the profile role every one but these two, before task confinement judges the command; that
+refusal is counted in `kubeagents_tool_invocations_total`, not in this counter. So this check
+cannot grade a refusal of another tool (a profile caller's `git` or `gh`, say).
+
+The counter has no label for the task, as with `broker_vcs_request`. So a case with this check
+sets `writes_alone: true`, and the validator refuses one without it. Set `mode: assert` on the
+entry; the validator refuses another mode. A case cannot set `kubeconfig` on the check.
+
+The names that the module reads are held to their sources by
+`bench/tests/test_broker_confinement.py`: the counter, its labels and its words to the broker, each
+tool's subcommands to the broker's vocabulary, the flags and the tools that name one to task
+confinement, and the two pod labels, the container and the port to the operator. The
+same file holds the exact argv of the command in the pod.
 
 ### A check chosen by a planted object's age: `planted_age`
 

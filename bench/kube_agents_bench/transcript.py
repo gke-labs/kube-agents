@@ -145,6 +145,12 @@ class TranscriptSnapshot:
     # as ``status="error"``. A read that failed is a reading with a gap and no
     # count.
     broker_vcs_first: dict[str, Any] | None = None
+    # The broker's task confinement verdict counts before the prompt went out
+    # (``broker_confinement.first_reading``): per pod of the stateful broker
+    # and of the exec tier, keyed by its UID and container start, every
+    # series of the counter. Taken, and ``None``, as ``broker_vcs_first`` is;
+    # ``broker_confinement`` reports a missing one as ``status="error"``.
+    broker_confinement_first: dict[str, Any] | None = None
     # The turn's own reply, as the console transport records it apart from
     # the card reports folded after it (``harness._execute_console``):
     # ``report_contains`` reads it under ``scope: turn``. ``None`` from any
@@ -170,6 +176,7 @@ def set(  # noqa: A001 - deliberate, matches get/clear
     child_count: int | None = None,
     answer_chat: dict[str, Any] | None = None,
     broker_vcs_first: dict[str, Any] | None = None,
+    broker_confinement_first: dict[str, Any] | None = None,
     turn_reply: str | None = None,
 ) -> None:
     """Stash the just-finished run's transcript for the verifiers.
@@ -195,6 +202,7 @@ def set(  # noqa: A001 - deliberate, matches get/clear
         child_count=child_count,
         answer_chat=None if answer_chat is None else dict(answer_chat),
         broker_vcs_first=None if broker_vcs_first is None else dict(broker_vcs_first),
+        broker_confinement_first=None if broker_confinement_first is None else dict(broker_confinement_first),
         turn_reply=turn_reply,
     )
 

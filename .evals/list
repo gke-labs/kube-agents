@@ -36,6 +36,7 @@ EXTERNAL_VERIFIERS = {
     "audit_report_stored",
     "board_count_in_reply",
     "board_latest_in_reply",
+    "broker_confinement",
     "broker_vcs_request",
     "ledger_issue_contains",
     "pull_request_opened",
