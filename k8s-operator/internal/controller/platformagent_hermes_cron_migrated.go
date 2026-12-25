@@ -39,16 +39,21 @@ var hermesCronProfilesSince = ""
 // while the schedule already reads Accepted, so a yielded job would run
 // nowhere. It is marked, so a rollback keeps it off, under the same rule
 // with the profile reader and the marker also before this release.
-// "" until known: nothing migrated yields.
-var hermesCronMigratedSince = ""
+// 0.67.0 is the first whose operator fires one (#10435, checked against the
+// released operator image, which 0.66.0's lacks). It turns nothing on by
+// itself: nothing migrated yields while hermesCronProfilesSince is unset.
+var hermesCronMigratedSince = "0.67.0"
 
 // hermesCronTimeZoneSince is the first release whose operator fires a
 // migrated schedule that carries the import's time-zone annotation, because
 // spec.timeZone gives it the job's zone (#10035). The annotation stays on
 // such a schedule, so a release before that holds it for adoption again; a
 // yielded job of one is marked only when that release also precedes this
-// one, or a rollback would leave it running nowhere. "" until known.
-var hermesCronTimeZoneSince = ""
+// one, or a rollback would leave it running nowhere. 0.67.0: spec.timeZone
+// has shipped since 0.64.0 (#10288), so the binding release is the first
+// that fires migrated schedules at all (hermesCronMigratedSince). It marks
+// nothing while the profiles map isn't written (hermesCronProfilesSince).
+var hermesCronTimeZoneSince = "0.67.0"
 
 // hermesCronMaxProfileIDs and hermesCronMaxProfiles bound the profiles map
 // as the agent's reader does (MAX_IDS, across every profile's yield, and
