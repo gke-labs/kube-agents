@@ -736,6 +736,16 @@ type Gateway struct {
 	capKick         chan struct{}
 	capWaitOverride atomic.Int64
 	capPollOverride atomic.Int64
+	// consoleStepInterval, when positive, stands in for
+	// consoleStepFrameInterval (tests only); set before Run.
+	consoleStepInterval time.Duration
+	// consoleStepNow and consoleStepAfter, when set, stand in for the
+	// pacers' clock and window timer (tests only); set before Run.
+	consoleStepNow   func() time.Time
+	consoleStepAfter func(time.Duration, func()) stepTimer
+	// consoleSteps, guarded by mu, paces each console turn's step frames,
+	// by task id (console_step_frames.go).
+	consoleSteps map[string]*consoleStepPacer
 	// reapCursor tracks the scan position in session-state across reap passes,
 	// so a scan that hits reapPassTimeout resumes from where it left off
 	// rather than restarting from the beginning.
@@ -1513,6 +1523,8 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 		// was not started while the adapter can still post.
 		g.refuseParkedAtStop()
 		g.relayInFlight.drain(drain)
+		// No batch renders past the drain, so no pacer starts after it.
+		g.drainConsoleSteps()
 		if sub != nil {
 			sub.Stop()
 		}
@@ -4010,6 +4022,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 	if !isConsoleConversation(rec.Key) {
 		return
 	}
+	// The task's last step frame goes out before its end, and none after;
+	// a canceled task's is dropped, as everything else it wrote is.
+	g.closeConsoleSteps(taskID, state != lib.StateCanceled)
 	delivered, ok := g.consoleResults.take(taskID)
 	// The chain's mark is on its root's entry (TaskRef.CardsPending), taken
 	// here once; the caller writes the record.
@@ -5686,6 +5701,7 @@ func (g *Gateway) cancelTaskVoiced(ctx context.Context, rec *SessionRecord, auth
 	// residue; replaying the in subject for the cancel envelope is the
 	// close if it ever bites.
 	rec.MarkCanceled(active.TaskID)
+	g.dropConsoleSteps(active.TaskID)
 	if quiet {
 		rec.markQuietCancel(active.TaskID)
 	} else {
@@ -5751,6 +5767,7 @@ func (g *Gateway) cancelNamedTask(ctx context.Context, rec *SessionRecord, taskI
 		return
 	}
 	rec.MarkCanceled(taskID)
+	g.dropConsoleSteps(taskID)
 	// And its stop record, for a task submitted to an AgentProfile: the
 	// heal released it, so the dispatcher may still hold the submission
 	// queued, and the cancel on .in is not something it reads.

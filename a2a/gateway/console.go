@@ -131,6 +131,9 @@ const (
 	// at the conversation (a kanban card's report), as distinct from a
 	// notice about a turn and from a task's terminal.
 	consoleFrameKindNotify = "notify"
+	// consoleFrameKindStep marks one tool step of a turn's own task, live
+	// (console_step_frames.go): never a turn's end, a result or a report.
+	consoleFrameKindStep = "step"
 	// consoleNotifyIDPrefix starts a notify frame's messageId; the rest is
 	// the adapter's boot id and a counter, as a notice's is.
 	consoleNotifyIDPrefix = "n-"
@@ -273,7 +276,9 @@ const consoleIdentityTimeout = 15 * time.Second
 // frame whose turn started it (InReplyTo); a delegated child's line doesn't,
 // so a line with TaskID and no InReplyTo is a child's (#9238), and is never
 // the turn's own task. A child's line names the task that delegated it
-// instead (ParentTaskID, #9395).
+// instead (ParentTaskID, #9395). A step frame (Kind "step") carries Step
+// and StepsNotShown, its task (TaskID) and its turn (InReplyTo), and no
+// text.
 //
 // Two kinds end a turn that gets no terminal frame, each naming the frame
 // it answers (InReplyTo, #9982), on that frame's own reply subject: a
@@ -320,6 +325,17 @@ type ConsoleOutFrame struct {
 	// it is in (#9395). Absent on every other frame, a top-level line
 	// included; an older client ignores it.
 	ParentTaskID string `json:"parentTaskId,omitempty"`
+	// Step, on a step frame (Kind "step", #9350), is one tool step of the
+	// task the turn named in InReplyTo started: the tool and its scrubbed
+	// title, as the run read shows them (consoleStepOf). Nil on a
+	// count-only marker past the cap. Text stays empty on a step frame, so
+	// a reader that ignores kinds renders nothing, and a step frame never
+	// ends a turn.
+	Step *lib.ConsoleStep `json:"step,omitempty"`
+	// StepsNotShown, on a step frame, counts the steps not shown since the
+	// previous step frame, never a running total: a reader adds them up.
+	// Past the cap a marker carries it alone, with no Step.
+	StepsNotShown int `json:"stepsNotShown,omitempty"`
 }
 
 // ConsoleTerminal is one task's end as a console conversation is told it.

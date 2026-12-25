@@ -1195,7 +1195,11 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
 		g.handleDelegateRequest(ctx, rec, subject, taskID, a.Artifact.Parts)
-	case lib.ArtifactThinking, lib.ArtifactActivity:
+	case lib.ArtifactActivity:
+		// Never rendered to chat. A console turn's own task's tool steps
+		// go out as step frames (console_step_frames.go).
+		g.relayConsoleSteps(rec, taskID, a.Artifact.Parts)
+	case lib.ArtifactThinking:
 		// Debug/audit views only; never rendered to chat.
 	}
 }
@@ -1717,6 +1721,11 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// and is dropped rather than re-rendered (assertion 10 lives in the lib
 	// and the fold; the gateway's job is only to never replay the result at
 	// the room).
+	// The task's held step frame goes out before the route (and its
+	// pacer) goes, or is dropped for a canceled task.
+	if isConsoleConversation(rec.Key) {
+		g.closeConsoleSteps(taskID, endState != lib.StateCanceled)
+	}
 	g.retireTaskRoute(ctx, taskID, ref.CorrelationID)
 	rec.setStopPending(taskID, false)
 	rec.setCancelUnsent(taskID, false)
@@ -2215,6 +2224,8 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID str
 	if err := g.reg.DropTask(ctx, taskID); err != nil {
 		g.log.Warn("relay: task index cleanup failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
+	// After the route is gone, so no step makes a pacer behind it.
+	g.forgetConsoleSteps(taskID)
 }
 
 // withRetry runs f up to n times with a linear backoff based on kvRetryPause

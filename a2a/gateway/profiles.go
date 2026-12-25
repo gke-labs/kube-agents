@@ -1403,6 +1403,7 @@ func (g *Gateway) cancelWaitingProfileParents(ctx context.Context, rec *SessionR
 				return
 			}
 			rec.MarkCanceled(parent.ID)
+			g.dropConsoleSteps(parent.ID)
 			g.publishDispatchStop(ctx, parent)
 		}
 		ref, ok = parent, true
