@@ -205,6 +205,26 @@ TRACK_RECORD_ERROR_MAX_CHARS = 300
 # no matching ref; any other failure is a remote it could not ask.
 LS_REMOTE_NO_MATCH_EXIT_CODE = 2
 
+# Conditional clone fields: a client that already holds a clean working copy
+# sends its branch and HEAD SHA so `clone` can answer with `upToDate: True`
+# after a single `ls-remote` instead of cloning and bundling the repository again.
+CLONE_HAVE_REVISION_FIELD = "haveRevision"
+CLONE_HAVE_BRANCH_FIELD = "haveBranch"
+CLONE_UP_TO_DATE_FIELD = "upToDate"
+CLONE_BRANCH_FIELD = "branch"
+CLONE_REVISION_FIELD = "revision"
+CLONE_SIZE_FIELD = "size"
+CLONE_BASE_BRANCH_FIELD = "baseBranch"
+LS_REMOTE_CMD = "ls-remote"
+LS_REMOTE_EXIT_CODE_FLAG = "--exit-code"
+LS_REMOTE_HEADS_FLAG = "--heads"
+LS_REMOTE_SYMREF_FLAG = "--symref"
+LS_REMOTE_SYMREF_PREFIX = "ref: refs/heads/"
+LS_REMOTE_HEAD_REF = "HEAD"
+LS_REMOTE_TAB = "\t"
+REFS_HEADS_PREFIX = "refs/heads/"
+LS_REMOTE_COLUMNS = 2
+
 # The fields every adapter's proposal-create reads, plus the repository it is
 # bound to. A profile caller's proposal-create may carry no other
 # (VcsBroker.require_agent_proposal): none names a source repository today, and
@@ -1927,6 +1947,54 @@ class VcsBroker:
         )
 
     @staticmethod
+    def _parse_ls_remote_head(stdout: str, expected_ref: str) -> tuple[str, str]:
+        """Parse ``git ls-remote`` output into ``(branch_name, sha)`` for ``expected_ref``."""
+        if expected_ref == LS_REMOTE_HEAD_REF:
+            symref_branch = ""
+            head_sha = ""
+            head_suffix = f"{LS_REMOTE_TAB}{LS_REMOTE_HEAD_REF}"
+            for line in stdout.splitlines():
+                if line.startswith(LS_REMOTE_SYMREF_PREFIX) and line.rstrip().endswith(head_suffix):
+                    symref_branch = line[len(LS_REMOTE_SYMREF_PREFIX) :].split(LS_REMOTE_TAB, 1)[0].strip()
+                    continue
+                parts = line.strip().split(LS_REMOTE_TAB)
+                if (
+                    len(parts) == LS_REMOTE_COLUMNS
+                    and parts[1] == LS_REMOTE_HEAD_REF
+                    and _OBJECT_ID.fullmatch(parts[0])
+                ):
+                    head_sha = parts[0]
+            return symref_branch, head_sha
+        target_branch = (
+            expected_ref[len(REFS_HEADS_PREFIX) :]
+            if expected_ref.startswith(REFS_HEADS_PREFIX)
+            else expected_ref
+        )
+        for line in stdout.splitlines():
+            parts = line.strip().split(LS_REMOTE_TAB)
+            if (
+                len(parts) == LS_REMOTE_COLUMNS
+                and parts[1] == expected_ref
+                and _OBJECT_ID.fullmatch(parts[0])
+            ):
+                return target_branch, parts[0]
+        return "", ""
+
+    @staticmethod
+    def _clone_up_to_date_answer(
+        bound: Binding, branch: str, revision: str, base: str | None
+    ) -> dict[str, Any]:
+        return bound.stamp(
+            {
+                CLONE_BRANCH_FIELD: branch,
+                CLONE_REVISION_FIELD: revision,
+                CLONE_SIZE_FIELD: 0,
+                CLONE_UP_TO_DATE_FIELD: True,
+                CLONE_BASE_BRANCH_FIELD: base,
+            }
+        )
+
+    @staticmethod
     def _default_branch(git: Callable, root: Path) -> str:
         result = git(
             root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD",
@@ -2065,6 +2133,19 @@ class VcsBroker:
             bound.ensure()
             git = bound.git
 
+        raw_have_rev = payload.get(CLONE_HAVE_REVISION_FIELD)
+        raw_have_branch = payload.get(CLONE_HAVE_BRANCH_FIELD)
+        have_rev = (
+            raw_have_rev.strip().lower()
+            if isinstance(raw_have_rev, str) and _OBJECT_ID.fullmatch(raw_have_rev.strip())
+            else None
+        )
+        have_branch = (
+            raw_have_branch.strip()
+            if isinstance(raw_have_branch, str) and raw_have_branch.strip()
+            else None
+        )
+
         root = self._scratch("clone")
         bundle = root / f"{root.name}{SCRATCH_BUNDLE_SUFFIX}"
         try:
@@ -2074,11 +2155,41 @@ class VcsBroker:
                 # repository only to be thrown away. A remote that could not
                 # be asked falls through to the check after the clone.
                 probe = git(
-                    root, "ls-remote", "--exit-code", "--heads", url,
-                    f"refs/heads/{base}", check=False,
+                    root, LS_REMOTE_CMD, LS_REMOTE_EXIT_CODE_FLAG, LS_REMOTE_HEADS_FLAG, url,
+                    f"{REFS_HEADS_PREFIX}{base}", check=False,
                 )
                 if probe.returncode == LS_REMOTE_NO_MATCH_EXIT_CODE:
                     raise _base_branch_missing(bound.repo, base)
+                if have_rev and have_branch == base and probe.returncode == 0:
+                    _, remote_sha = self._parse_ls_remote_head(
+                        probe.stdout or "", f"{REFS_HEADS_PREFIX}{base}"
+                    )
+                    if remote_sha.lower() == have_rev:
+                        return self._clone_up_to_date_answer(bound, base, remote_sha, base)
+            elif have_rev and have_branch:
+                if branch is not None:
+                    if branch == have_branch:
+                        probe = git(
+                            root, LS_REMOTE_CMD, LS_REMOTE_HEADS_FLAG, url,
+                            f"{REFS_HEADS_PREFIX}{branch}", check=False,
+                        )
+                        if probe.returncode == 0:
+                            _, remote_sha = self._parse_ls_remote_head(
+                                probe.stdout or "", f"{REFS_HEADS_PREFIX}{branch}"
+                            )
+                            if remote_sha.lower() == have_rev:
+                                return self._clone_up_to_date_answer(bound, branch, remote_sha, base)
+                else:
+                    probe = git(
+                        root, LS_REMOTE_CMD, LS_REMOTE_SYMREF_FLAG, url, LS_REMOTE_HEAD_REF,
+                        check=False,
+                    )
+                    if probe.returncode == 0:
+                        symref_branch, remote_sha = self._parse_ls_remote_head(
+                            probe.stdout or "", LS_REMOTE_HEAD_REF
+                        )
+                        if symref_branch == have_branch and remote_sha.lower() == have_rev:
+                            return self._clone_up_to_date_answer(bound, symref_branch, remote_sha, base)
             argv = ["clone", "--quiet", "--no-recurse-submodules"]
             if branch is not None:
                 argv += ["--single-branch", "--branch", branch]

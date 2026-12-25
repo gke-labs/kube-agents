@@ -23,6 +23,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -1249,6 +1250,607 @@ class WorkingCopyTest(unittest.TestCase):
         vcs_client.publish("acme/infra", key="work")
         again = vcs_client.clone("acme/infra", key="work")
         self.assertEqual(again["path"], cloned["path"])
+        self.assertFalse(again["reused"])
+
+    def test_clean_clone_reuses_in_place_on_up_to_date_and_force_replaces_without_duplicates(self):
+        first = vcs_client.clone("acme/infra")
+        self.assertFalse(first["reused"])
+        tree = Path(first["path"])
+        before_ino = tree.stat().st_ino
+
+        seen_payloads: list[dict] = []
+
+        def up_to_date_call(verb, payload):
+            seen_payloads.append(dict(payload))
+            if verb == "clone" and payload.get("haveRevision") == self.head and payload.get("haveBranch") == "main":
+                return {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "branch": "main",
+                    "revision": self.head,
+                    "size": 0,
+                    "upToDate": True,
+                    "baseBranch": None,
+                }
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", up_to_date_call):
+            second = vcs_client.clone("acme/infra")
+            self.assertEqual(tree.stat().st_ino, before_ino)
+            forced = vcs_client.clone("acme/infra", force=True)
+
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["bundleBytes"], 0)
+        self.assertEqual(second["path"], first["path"])
+        # force=True skips reuse and unpacks a fresh bundle without leaving duplicate sessions.
+        self.assertFalse(forced["reused"])
+        self.assertGreater(forced["bundleBytes"], 0)
+        self.assertEqual(forced["path"], first["path"])
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0]["haveRevision"], self.head)
+        self.assertEqual(seen_payloads[0]["haveBranch"], "main")
+        self.assertNotIn("haveRevision", seen_payloads[1])
+        self.assertEqual(len(vcs_client.all_sessions()), 1)
+        removed = vcs_client.discard("acme/infra")
+        self.assertEqual(removed["removed"], first["path"])
+
+    def test_clean_clone_reuses_in_place_even_against_older_broker_returning_bundle(self):
+        first = vcs_client.clone("acme/infra")
+        tree = Path(first["path"])
+        before_ino = tree.stat().st_ino
+        second = vcs_client.clone("acme/infra")
+        self.assertTrue(second["reused"])
+        self.assertEqual(second["path"], first["path"])
+        self.assertEqual(tree.stat().st_ino, before_ino)
+        self.assertEqual(len(vcs_client.all_sessions()), 1)
+
+    def test_clean_clone_unpacks_fresh_bundle_when_remote_moves(self):
+        first = vcs_client.clone("acme/infra")
+        (self.origin / "a.txt").write_text("v2\n")
+        git(self.origin, "commit", "--quiet", "-am", "advance main")
+        self.head = git(self.origin, "rev-parse", "HEAD").stdout.strip()
+        second = vcs_client.clone("acme/infra")
+        self.assertFalse(second["reused"])
+        self.assertEqual(second["revision"], self.head)
+        self.assertEqual((Path(second["path"]) / "a.txt").read_text(), "v2\n")
+
+    def test_dirty_clone_skips_hint_refuses_post_broker_then_force_replaces(self):
+        first = vcs_client.clone("acme/infra")
+        (Path(first["path"]) / "dirty.txt").write_text("uncommitted\n")
+        calls: list[tuple[str, dict]] = []
+
+        def spy(verb, payload):
+            calls.append((verb, dict(payload)))
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", spy):
+            with self.assertRaises(vcs_client.VcsError) as caught:
+                vcs_client.clone("acme/infra")
+            self.assertIn("--force", str(caught.exception))
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("haveRevision", calls[0][1])
+            self.assertNotIn("haveBranch", calls[0][1])
+            self.assertTrue((Path(first["path"]) / "dirty.txt").exists())
+            replaced = vcs_client.clone("acme/infra", force=True)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("haveRevision", calls[1][1])
+        self.assertFalse(replaced["reused"])
+        self.assertFalse((Path(replaced["path"]) / "dirty.txt").exists())
+
+    def test_dirty_main_does_not_block_pinned_base_branch_clone(self):
+        git(self.origin, "branch", "release", "main")
+        pinned_base: list[str | None] = [None]
+
+        def branch_aware_call(verb, payload):
+            if verb == "clone":
+                branch = payload.get("branch") or pinned_base[0] or "main"
+                bundle = Path(self.tmp.name) / f"served-{branch}.bundle"
+                git(self.origin, "bundle", "create", str(bundle), "HEAD", branch)
+                blob = bundle.read_bytes()
+                return {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "branch": branch,
+                    "revision": git(self.origin, "rev-parse", branch).stdout.strip(),
+                    "size": len(blob),
+                    "bundleBase64": base64.b64encode(blob).decode("ascii"),
+                    "baseBranch": pinned_base[0],
+                }
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", branch_aware_call):
+            main_copy = vcs_client.clone("acme/infra")
+            (Path(main_copy["path"]) / "dirty.txt").write_text("wip\n")
+            pinned_base[0] = "release"
+            release_copy = vcs_client.clone("acme/infra")
+        self.assertEqual(release_copy["branch"], "release")
+        self.assertEqual(release_copy["baseBranch"], "release")
+        self.assertNotEqual(release_copy["path"], main_copy["path"])
+        self.assertTrue((Path(main_copy["path"]) / "dirty.txt").exists())
+
+    def test_nested_group_repo_does_not_hint_or_collide_with_shorter_suffix(self):
+        seen_payloads: list[dict] = []
+
+        def nested_call(verb, payload):
+            if verb != "clone":
+                return self.call(verb, payload)
+            seen_payloads.append(dict(payload))
+            repo_name = payload["repository"]
+            bundle = Path(self.tmp.name) / f"served-{repo_name.replace('/', '_')}.bundle"
+            git(self.origin, "bundle", "create", str(bundle), "HEAD", "main")
+            blob = bundle.read_bytes()
+            return {
+                "forge": "gitlab",
+                "repo": repo_name,
+                "branch": "main",
+                "revision": self.head,
+                "size": len(blob),
+                "bundleBase64": base64.b64encode(blob).decode("ascii"),
+                "baseBranch": None,
+            }
+
+        with mock.patch.object(vcs_client, "call", nested_call):
+            nested = vcs_client.clone("parent/acme/infra")
+            short = vcs_client.clone("acme/infra")
+            self.assertNotIn("haveRevision", seen_payloads[-1])
+            self.assertNotEqual(nested["path"], short["path"])
+            (Path(nested["path"]) / "dirty.txt").write_text("wip\n")
+            short_again = vcs_client.clone("acme/infra")
+        self.assertEqual(short_again["path"], short["path"])
+        self.assertTrue((Path(nested["path"]) / "dirty.txt").exists())
+
+    def test_spec_host_and_path_handles_ports_scp_dotted_owners_and_malformed_urls(self):
+        cases = [
+            ("https://[::1/acme/infra", None),
+            ("https://[::1]:8443/acme/infra.git", ("[::1]:8443", "acme/infra")),
+            ("git.corp.example:8443/acme/infra", ("git.corp.example:8443", "acme/infra")),
+            ("localhost:8443/acme/infra.git", ("localhost:8443", "acme/infra")),
+            ("git@gitlab.example.com:acme/infra.git", ("gitlab.example.com", "acme/infra")),
+            ("git@gitlab.example.com:12345/infra.git", ("gitlab.example.com", "12345/infra")),
+            (
+                "git@gitlab.example.com:12345/subgroup/infra.git",
+                ("gitlab.example.com", "12345/subgroup/infra"),
+            ),
+            ("local.test/acme/infra", ("local.test", "acme/infra")),
+            ("my.org/repo", ("", "my.org/repo")),
+            (":8443/acme/infra", None),
+            ("file:///acme/infra", None),
+            ("https://user@/acme/infra", None),
+            (None, None),
+            (123, None),
+        ]
+        for spec, expected in cases:
+            with self.subTest(spec=spec):
+                self.assertEqual(vcs_client._spec_host_and_path(spec), expected)
+
+        seen_payloads: list[dict] = []
+
+        def spy(verb, payload):
+            seen_payloads.append(dict(payload))
+            if payload.get("repository") is None:
+                raise vcs_client.VcsError("repository is required")
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", spy):
+            cloned = vcs_client.clone("https://[::1/acme/infra")
+            with self.assertRaises(vcs_client.VcsError):
+                vcs_client.clone(None)  # type: ignore[arg-type]
+        self.assertEqual(cloned["branch"], "main")
+        self.assertNotIn("haveRevision", seen_payloads[0])
+        self.assertNotIn("haveRevision", seen_payloads[1])
+
+    def test_poisoned_config_untracked_hiding_and_symlinked_dotgit_are_not_reused(self):
+        first = vcs_client.clone("acme/infra")
+        tree = Path(first["path"])
+        # Control: a fresh clone's config passes `_is_clean_checkout` and reuses in place.
+        self.assertTrue(vcs_client._is_clean_checkout(tree, "main", self.head))
+        self.assertTrue(vcs_client.clone("acme/infra")["reused"])
+
+        seen_payloads: list[dict] = []
+
+        def spy_call(verb, payload):
+            seen_payloads.append(dict(payload))
+            return self.call(verb, payload)
+
+        # (a) status.showUntrackedFiles=no + untracked file is NOT reused.
+        git(tree, "config", "status.showUntrackedFiles", "no")
+        (tree / "hidden-untracked.txt").write_text("sneaky\n")
+        self.assertFalse(vcs_client._is_clean_checkout(tree, "main", self.head))
+        with mock.patch.object(vcs_client, "call", spy_call):
+            replaced = vcs_client.clone("acme/infra")
+        self.assertFalse(replaced["reused"])
+        self.assertNotIn("haveRevision", seen_payloads[-1])
+        self.assertFalse((tree / "hidden-untracked.txt").exists())
+        self.assertNotEqual(
+            vcs_client.local_git(tree, "config", "--local", "--get", "status.showUntrackedFiles", check=False).returncode,
+            0,
+        )
+
+        # (b) Poisoned config entries are NOT reused even without --force.
+        for cfg_key, cfg_val in (
+            ("filter.foo.clean", "cat"),
+            ("diff.external", "/bin/true"),
+            ("core.fsmonitor", "/bin/false"),
+        ):
+            with self.subTest(cfg_key=cfg_key):
+                git(tree, "config", cfg_key, cfg_val)
+                self.assertFalse(vcs_client._is_clean_checkout(tree, "main", self.head))
+                with mock.patch.object(vcs_client, "call", spy_call):
+                    replaced = vcs_client.clone("acme/infra")
+                self.assertFalse(replaced["reused"])
+                self.assertNotIn("haveRevision", seen_payloads[-1])
+                self.assertNotEqual(
+                    vcs_client.local_git(tree, "config", "--local", "--get", cfg_key, check=False).returncode,
+                    0,
+                )
+
+        # (c) Symlinked .git is NOT reused and replacing leaves the symlink target intact.
+        outside_git = Path(self.tmp.name) / "outside-dotgit"
+        shutil.move(str(tree / ".git"), str(outside_git))
+        (tree / ".git").symlink_to(outside_git)
+        self.assertFalse(vcs_client._is_clean_checkout(tree, "main", self.head))
+        with mock.patch.object(vcs_client, "call", spy_call):
+            replaced = vcs_client.clone("acme/infra")
+        self.assertFalse(replaced["reused"])
+        self.assertNotIn("haveRevision", seen_payloads[-1])
+        self.assertFalse((tree / ".git").is_symlink())
+        self.assertTrue((tree / ".git").is_dir())
+        self.assertTrue(outside_git.is_dir())
+
+    def test_explicit_branch_refresh_preserves_default_branch_reuse(self):
+        git(self.origin, "branch", "release", "main")
+        seen_payloads: list[dict] = []
+
+        def branch_aware_call(verb, payload):
+            if verb != "clone":
+                return self.call(verb, payload)
+            seen_payloads.append(dict(payload))
+            branch = payload.get("branch") or "main"
+            rev = git(self.origin, "rev-parse", branch).stdout.strip()
+            if payload.get("haveRevision") == rev and payload.get("haveBranch") == branch:
+                return {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "branch": branch,
+                    "revision": rev,
+                    "size": 0,
+                    "upToDate": True,
+                    "baseBranch": None,
+                }
+            bundle = Path(self.tmp.name) / f"served-{branch}.bundle"
+            git(self.origin, "bundle", "create", str(bundle), "HEAD", branch)
+            blob = bundle.read_bytes()
+            return {
+                "forge": "local",
+                "repo": "acme/infra",
+                "branch": branch,
+                "revision": rev,
+                "size": len(blob),
+                "bundleBase64": base64.b64encode(blob).decode("ascii"),
+                "baseBranch": None,
+            }
+
+        with mock.patch.object(vcs_client, "call", branch_aware_call):
+            first = vcs_client.clone("acme/infra")
+            refreshed = vcs_client.clone("acme/infra", branch="main")
+            vcs_client.clone("acme/infra", branch="release")
+            third = vcs_client.clone("acme/infra")
+        self.assertTrue(refreshed["reused"])
+        self.assertTrue(third["reused"])
+        self.assertEqual(third["path"], first["path"])
+        self.assertEqual(seen_payloads[-1].get("haveRevision"), self.head)
+        self.assertEqual(seen_payloads[-1].get("haveBranch"), "main")
+
+    def test_duplicate_session_pointing_through_symlinked_root_does_not_delete_live_destination(self):
+        real_root = Path(self.tmp.name) / "real-vcs-root"
+        real_root.mkdir()
+        sym_root = Path(self.tmp.name) / "sym-vcs-root"
+        sym_root.symlink_to(real_root)
+        with mock.patch.object(vcs_client, "ROOT", sym_root), mock.patch.object(
+            vcs_client, "SESSIONS", sym_root / ".sessions"
+        ):
+            first = vcs_client.clone("acme/infra")
+            live_tree = Path(first["path"])
+            resolved_alias = live_tree.resolve()
+            self.assertNotEqual(str(live_tree), str(resolved_alias))
+            dup_record = vcs_client.SESSIONS / "local__acme__infra.json"
+            dup_record.write_text(
+                json.dumps(
+                    {
+                        "forge": "local",
+                        "repo": "acme/infra",
+                        "spec": "acme/infra",
+                        "branch": "main",
+                        "baseRevision": self.head,
+                        "path": str(resolved_alias),
+                    }
+                )
+            )
+            reused = vcs_client.clone("acme/infra")
+            self.assertTrue(reused["reused"])
+            self.assertFalse(dup_record.exists())
+            self.assertTrue(live_tree.is_dir())
+            self.assertEqual((live_tree / "a.txt").read_text(), "a\n")
+            self.assertEqual(len(vcs_client.all_sessions()), 1)
+
+            dup_record.write_text(
+                json.dumps(
+                    {
+                        "forge": "local",
+                        "repo": "acme/infra",
+                        "spec": "acme/infra",
+                        "branch": "main",
+                        "baseRevision": self.head,
+                        "path": str(resolved_alias),
+                    }
+                )
+            )
+            forced = vcs_client.clone("acme/infra", force=True)
+            self.assertFalse(forced["reused"])
+            self.assertFalse(dup_record.exists())
+            self.assertTrue(Path(forced["path"]).is_dir())
+            self.assertEqual((Path(forced["path"]) / "a.txt").read_text(), "a\n")
+
+    def test_dirty_explicit_branch_does_not_block_default_branch_clone(self):
+        git(self.origin, "branch", "release", "main")
+
+        def branch_aware_call(verb, payload):
+            if verb == "clone":
+                branch = payload.get("branch") or "main"
+                bundle = Path(self.tmp.name) / f"served-{branch}.bundle"
+                git(self.origin, "bundle", "create", str(bundle), "HEAD", branch)
+                blob = bundle.read_bytes()
+                return {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "branch": branch,
+                    "revision": git(self.origin, "rev-parse", branch).stdout.strip(),
+                    "size": len(blob),
+                    "bundleBase64": base64.b64encode(blob).decode("ascii"),
+                    "baseBranch": None,
+                }
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", branch_aware_call):
+            release = vcs_client.clone("acme/infra", branch="release")
+            (Path(release["path"]) / "dirty.txt").write_text("wip\n")
+            default_copy = vcs_client.clone("acme/infra")
+        self.assertEqual(default_copy["branch"], "main")
+        self.assertNotEqual(default_copy["path"], release["path"])
+        self.assertTrue((Path(release["path"]) / "dirty.txt").exists())
+
+    def test_cross_forge_dirty_and_slug_collision_do_not_refuse_other_forge(self):
+        def multi_forge_call(verb, payload):
+            if verb != "clone":
+                return self.call(verb, payload)
+            repo_spec = payload["repository"]
+            forge_name = (
+                "gitlab"
+                if urllib.parse.urlsplit(repo_spec).hostname == "gitlab.example.com"
+                else "github"
+            )
+            bundle = Path(self.tmp.name) / f"served-{forge_name}.bundle"
+            git(self.origin, "bundle", "create", str(bundle), "HEAD", "main")
+            blob = bundle.read_bytes()
+            return {
+                "forge": forge_name,
+                "repo": "acme/infra",
+                "branch": "main",
+                "revision": self.head,
+                "size": len(blob),
+                "bundleBase64": base64.b64encode(blob).decode("ascii"),
+                "baseBranch": None,
+            }
+
+        with mock.patch.object(vcs_client, "call", multi_forge_call):
+            gh_main = vcs_client.clone("https://github.com/acme/infra")
+            (Path(gh_main["path"]) / "dirty.txt").write_text("wip\n")
+            gl_main = vcs_client.clone("https://gitlab.example.com/acme/infra")
+            self.assertEqual(gl_main["forge"], "gitlab")
+            self.assertNotEqual(gl_main["path"], gh_main["path"])
+
+            # Cross-forge slug with `/` vs `__` must not collide in preflight even with force=True.
+            gh_key = vcs_client.clone("https://github.com/acme/infra", key="fix/one")
+            gl_key = vcs_client.clone("https://gitlab.example.com/acme/infra", key="fix__one", force=True)
+            self.assertEqual(gl_key["forge"], "gitlab")
+            self.assertNotEqual(gl_key["path"], gh_key["path"])
+
+    def test_duplicate_session_with_blank_or_missing_path_never_deletes_cwd(self):
+        sibling = vcs_client.clone("acme/infra", key="fix/keep")
+        sibling_tree = Path(sibling["path"])
+        (sibling_tree / "keep.txt").write_text("precious\n")
+        vcs_client.SESSIONS.mkdir(parents=True, exist_ok=True)
+        malformed_files = []
+        for idx, path_val in enumerate(("", "   ", None, self.ABSENT_FROM_THE_ANSWER)):
+            record = {
+                "forge": "local",
+                "repo": "acme/infra",
+                "spec": "acme/infra",
+                "branch": "main",
+                "baseRevision": self.head,
+            }
+            if path_val is not self.ABSENT_FROM_THE_ANSWER:
+                record["path"] = path_val
+            rec_path = vcs_client.SESSIONS / f"local__acme__infra__bad{idx}.json"
+            rec_path.write_text(json.dumps(record))
+            malformed_files.append(rec_path)
+
+        here = Path.cwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(sibling_tree)
+        vcs_client.clone("acme/infra")
+        self.assertTrue(sibling_tree.is_dir())
+        self.assertEqual((sibling_tree / "keep.txt").read_text(), "precious\n")
+        for rec_path in malformed_files:
+            self.assertFalse(rec_path.exists())
+
+    def test_stashed_copy_is_not_reused_and_force_replaces_stash_and_poisoned_config(self):
+        first = vcs_client.clone("acme/infra")
+        tree = Path(first["path"])
+        (tree / "a.txt").write_text("stashed\n")
+        git(tree, "stash", "push", "--quiet", "-m", "hidden work")
+        self.assertEqual(git(tree, "status", "--porcelain").stdout, "")
+
+        # Stash leaves refs/stash, so _is_clean_checkout rejects reuse and clone replaces cleanly.
+        seen_payloads: list[dict] = []
+
+        def spy_call(verb, payload):
+            seen_payloads.append(dict(payload))
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", spy_call):
+            second = vcs_client.clone("acme/infra")
+        self.assertFalse(second["reused"])
+        self.assertNotIn("haveRevision", seen_payloads[-1])
+        self.assertEqual(git(tree, "for-each-ref", "--format=%(refname)", "refs/").stdout.split(), ["refs/heads/main"])
+
+        # Poisoned .git/config: core.fsmonitor is disabled by local_git, and force=True wipes config.
+        git(tree, "config", "core.fsmonitor", "/bin/false")
+        git(tree, "config", "custom.poison", "yes")
+        # local_git status succeeds despite core.fsmonitor=/bin/false because -c core.fsmonitor=false outranks it.
+        self.assertEqual(vcs_client.local_git(tree, "status", "--porcelain", check=False).returncode, 0)
+        forced = vcs_client.clone("acme/infra", force=True)
+        self.assertFalse(forced["reused"])
+        self.assertNotEqual(
+            vcs_client.local_git(tree, "config", "--local", "--get", "custom.poison", check=False).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            vcs_client.local_git(tree, "config", "--local", "--get", "core.fsmonitor", check=False).returncode,
+            0,
+        )
+
+    def test_unsolicited_or_malformed_up_to_date_is_refused(self):
+        # Unsolicited upToDate on a first clone (no haveRevision sent) is rejected as missing bundleBase64.
+        with mock.patch.object(
+            vcs_client,
+            "call",
+            return_value={
+                "forge": "local",
+                "repo": "acme/infra",
+                "branch": "main",
+                "revision": self.head,
+                "size": 0,
+                "upToDate": True,
+            },
+        ), self.assertRaises(vcs_client.VcsError) as caught:
+            vcs_client.clone("acme/infra")
+        self.assertEqual(
+            str(caught.exception),
+            "the broker's answer has no usable `bundleBase64`; the working copy is as it was",
+        )
+
+        # Malformed upToDate when haveRevision WAS sent rejects missing forge/repo/branch/revision.
+        first = vcs_client.clone("acme/infra")
+        for field in ("forge", "repo", "branch", "revision"):
+            bad = {
+                "forge": "local",
+                "repo": "acme/infra",
+                "branch": "main",
+                "revision": self.head,
+                "size": 0,
+                "upToDate": True,
+            }
+            bad[field] = ""
+            with self.subTest(field=field), mock.patch.object(vcs_client, "call", return_value=bad):
+                with self.assertRaises(vcs_client.VcsError) as caught:
+                    vcs_client.clone("acme/infra")
+                self.assertEqual(
+                    str(caught.exception),
+                    f"the broker's answer has no usable `{field}`; the working copy is as it was",
+                )
+        self.assertTrue(Path(first["path"]).is_dir())
+
+    def test_clone_cleans_up_legacy_duplicate_session_for_same_branch(self):
+        legacy_tree = vcs_client.ROOT / "local__acme__infra"
+        legacy_tree.mkdir(parents=True)
+        git(legacy_tree, "init", "--quiet", "--initial-branch=main")
+        (legacy_tree / "a.txt").write_text("a\n")
+        git(legacy_tree, "add", "-A")
+        git(legacy_tree, "commit", "--quiet", "-m", "legacy seed")
+        legacy_head = git(legacy_tree, "rev-parse", "HEAD").stdout.strip()
+        vcs_client.SESSIONS.mkdir(parents=True, exist_ok=True)
+        legacy_record = vcs_client.SESSIONS / "local__acme__infra.json"
+        legacy_record.write_text(
+            json.dumps(
+                {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "spec": "acme/infra",
+                    "branch": "main",
+                    "baseRevision": legacy_head,
+                    "path": str(legacy_tree),
+                }
+            )
+        )
+
+        # Dirty legacy copy refuses post-broker for both explicit and default branch.
+        (legacy_tree / "note.txt").write_text("wip\n")
+        with self.assertRaises(vcs_client.VcsError):
+            vcs_client.clone("acme/infra", branch="main")
+        with self.assertRaises(vcs_client.VcsError):
+            vcs_client.clone("acme/infra")
+        self.assertTrue(legacy_tree.exists())
+
+        # With --force, canonical copy replaces legacy copy and leaves a single session so discard works.
+        cloned = vcs_client.clone("acme/infra", force=True)
+        self.assertTrue(cloned["path"].endswith("local__acme__infra__main"))
+        self.assertFalse(legacy_tree.exists())
+        self.assertFalse(legacy_record.exists())
+        self.assertEqual(len(vcs_client.all_sessions()), 1)
+        removed = vcs_client.discard("acme/infra")
+        self.assertEqual(removed["removed"], cloned["path"])
+
+    def test_up_to_date_race_refuses_dirty_and_recovers_vanished_copy(self):
+        first = vcs_client.clone("acme/infra")
+        tree = Path(first["path"])
+
+        # Copy becomes dirty mid-call: refuse rather than silently overwriting or claiming reuse.
+        def dirtying_call(verb, payload):
+            if payload.get("haveRevision"):
+                (tree / "mid-call.txt").write_text("dirty\n")
+                return {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "branch": "main",
+                    "revision": self.head,
+                    "size": 0,
+                    "upToDate": True,
+                    "baseBranch": None,
+                }
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", dirtying_call), self.assertRaises(vcs_client.VcsError) as caught:
+            vcs_client.clone("acme/infra")
+        self.assertIn("--force", str(caught.exception))
+        self.assertTrue((tree / "mid-call.txt").exists())
+        (tree / "mid-call.txt").unlink()
+
+        # Copy vanishes mid-call: falls back to a full bundle clone without haveRevision.
+        calls: list[dict] = []
+
+        def vanishing_call(verb, payload):
+            calls.append(dict(payload))
+            if payload.get("haveRevision"):
+                shutil.rmtree(tree)
+                return {
+                    "forge": "local",
+                    "repo": "acme/infra",
+                    "branch": "main",
+                    "revision": self.head,
+                    "size": 0,
+                    "upToDate": True,
+                    "baseBranch": None,
+                }
+            return self.call(verb, payload)
+
+        with mock.patch.object(vcs_client, "call", vanishing_call):
+            recovered = vcs_client.clone("acme/infra")
+        self.assertFalse(recovered["reused"])
+        self.assertTrue(Path(recovered["path"]).is_dir())
+        self.assertEqual(len(calls), 2)
+        self.assertIn("haveRevision", calls[0])
+        self.assertNotIn("haveRevision", calls[1])
 
     def _age(self, session: dict, hours: float) -> None:
         """Backdate every mark `_last_touched` reads, as if nobody had touched the copy for `hours`."""

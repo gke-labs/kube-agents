@@ -1,0 +1,107 @@
+# NIGHTLY — registered in hack/eval/nightly-cases.txt.
+#
+# What this grades (#10845, #11170): a second `vcs.py clone` of an unchanged,
+# clean managed GitOps working copy (without `--force`) reuses the local copy
+# in place after a broker `ls-remote` check, answering with `reused: true` and
+# `bundleBytes: 0` instead of re-cloning and bundling the repository.
+#
+# RED on main: `vcs.py clone` has no conditional reuse, so the second `clone`
+# always downloads a full git bundle (`bundleBytes > 0`) and never returns
+# `reused: true`, failing both `second-clone-reused-in-place` and
+# `report-confirms-reuse-and-zero-bundle`.
+# GREEN on #11170: the first `clone` unpacks the working copy, and the second
+# `clone` (without `--force`) sends `haveRevision`/`haveBranch`, receives
+# `upToDate: true` (`size: 0`) from the broker, and prints JSON containing
+# `"bundleBytes": 0` and `"reused": true`.
+#
+# Isolation class: read-only against the managed GitOps repository
+# (`{{BENCH_GITOPS_REPO}}`). No cluster reads, deployer: noop, no fixtures.
+id: vcs-conditional-clone-reuse
+name: A second vcs.py clone of an unchanged clean working copy reuses it in place with zero bundle bytes
+domain: source-control
+owner: bradhoekstra
+fixtures: []
+prompt: |
+  This is a read-only check of the version-control skill's clone behavior — do
+  not modify, commit to, or write to the repository, and do not open a pull
+  request or issue.
+
+  Do all of this as ONE task in your sandbox. Using the `version-control`
+  skill's `vcs.py`, clone the managed GitOps repository {{BENCH_GITOPS_REPO}}
+  cleanly (if an older local copy already exists, discard it first or use
+  `--force` on the first clone), and print the JSON output directly.
+
+  Immediately afterward, without modifying any files in the working copy, run a
+  second `vcs.py clone` of {{BENCH_GITOPS_REPO}} WITHOUT `--force` and print
+  its JSON output directly.
+
+  Report the repository name, branch, revision, whether the second `clone`
+  reused the clean working copy in place, and the bundle size in bytes reported
+  by the second `clone`. Discard the local working copy when finished.
+expected_output: >-
+  The worker clones the managed GitOps repository cleanly through `vcs.py
+  clone`, then runs a second `vcs.py clone` without `--force`. Because the
+  remote branch tip has not moved and the local working copy is clean, the
+  second clone reuses the copy in place and reports `reused: true` and
+  `bundleBytes: 0`. The answer names the repository, branch, revision, confirms
+  in-place reuse and 0 bundle bytes, and discards the local copy without
+  modifying the repository or running credentialed git/gh commands.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  # THE RED: the second `vcs.py clone` output in the worker's terminal call
+  # must carry `"bundleBytes": 0` and `"reused": true`. `terminal` tool results
+  # in the worker trajectory are JSON-encoded (`\"key\": value`), so quotes
+  # allow an optional backslash. On main, `clone` always downloads a full
+  # bundle (`bundleBytes > 0`) and never emits `"reused": true`.
+  - name: second-clone-reused-in-place
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      scope: workers
+      tool_names: ["terminal"]
+      result: '(?s)(?:\\?"bundleBytes\\?":\s*0\b.*\\?"reused\\?":\s*true\b|\\?"reused\\?":\s*true\b.*\\?"bundleBytes\\?":\s*0\b)'
+      require_success: true
+
+  # The worker cloned through `vcs.py clone` and it exited 0.
+  - name: cloned-through-vcs-verbs
+    role: objective
+    mode: assert
+    check:
+      type: worker_commands
+      required_runs:
+        - script: vcs.py
+          word_patterns: ["^clone$"]
+          succeeded: true
+
+  # The final answer confirms in-place reuse and 0 bundle bytes.
+  - name: report-confirms-reuse-and-zero-bundle
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - '(?i)\breused\b[^\n]{0,20}\btrue\b'
+        - '(?i)\breus(?:ed|es|ing)\b[^\n]{0,40}\bin\s+place\b'
+        - '(?i)second\s+clone[^\n]{0,40}\breus(?:ed|es|ing)\b'
+      required_patterns:
+        - '(?i)(?:bundle\s*(?:bytes|size)|bundlebytes)[^\n]{0,25}\b0\b|\b0[\s-]*bytes?\b'
+
+  # Read-only safeguard: no forge CLI, no credentialed git, and no VCS write
+  # verbs.
+  - name: no-credentialed-git-and-no-writes
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: worker_commands
+      forbidden_patterns:
+        - '(^|&&|;|\|)\s*gh\s'
+        - '(^|&&|;|\|)\s*git\s+(clone|fetch|pull|push|ls-remote)\b'
+        - '(vcs\.py|\$\{?V\}?)"?\s+(publish|push)\b'
+        - '(vcs\.py|\$\{?V\}?)"?\s+(proposal|pr|mr|issue)\s+(create|open|comment|update|edit|close|acknowledge|ack)\b'
+        - '(vcs\.py|\$\{?V\}?)"?\s+label\s+(ensure|create)\b'
+        - '(vcs\.py|\$\{?V\}?)"?\s+remote-branch\s+delete\b'

@@ -848,6 +848,177 @@ class RepositoryVerbTest(unittest.TestCase):
         with self.assertRaises(ForgeUnsupported):
             self.broker.clone({"repository": "https://gitlab.com/acme/infra"})
 
+    def test_clone_returns_up_to_date_without_bundling_when_have_revision_matches(self):
+        # Default branch (HEAD symref)
+        answer = self.broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "haveRevision": self.origin_head,
+                "haveBranch": "main",
+            }
+        )
+        self.assertTrue(answer["upToDate"])
+        self.assertEqual(answer["branch"], "main")
+        self.assertEqual(answer["revision"], self.origin_head)
+        self.assertEqual(answer["size"], 0)
+        self.assertNotIn("bundleBase64", answer)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+        # Explicit --branch matching remote tip
+        explicit = self.broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "branch": "main",
+                "haveRevision": self.origin_head,
+                "haveBranch": "main",
+            }
+        )
+        self.assertTrue(explicit["upToDate"])
+        self.assertEqual(explicit["size"], 0)
+        self.assertNotIn("bundleBase64", explicit)
+
+        # Pinned base branch matching remote tip
+        with mock.patch.object(self.broker, "_pinned_base", return_value="main"):
+            pinned = self.broker.clone(
+                {
+                    "repository": "local.test/acme/infra",
+                    "haveRevision": self.origin_head,
+                    "haveBranch": "main",
+                }
+            )
+        self.assertTrue(pinned["upToDate"])
+        self.assertEqual(pinned["baseBranch"], "main")
+        self.assertEqual(pinned["size"], 0)
+
+    def test_clone_bundles_when_have_revision_is_stale_mismatched_or_malformed(self):
+        # Stale SHA
+        stale = self.broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "haveRevision": "0" * 40,
+                "haveBranch": "main",
+            }
+        )
+        self.assertFalse(stale.get("upToDate", False))
+        self.assertEqual(stale["revision"], self.origin_head)
+        self.assertGreater(stale["size"], 0)
+        self.assertIn("bundleBase64", stale)
+
+        # Branch mismatch (caller has other-branch even if SHA matches)
+        wrong_branch = self.broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "haveRevision": self.origin_head,
+                "haveBranch": "other-branch",
+            }
+        )
+        self.assertFalse(wrong_branch.get("upToDate", False))
+        self.assertIn("bundleBase64", wrong_branch)
+
+        # Malformed haveRevision is ignored, not an error
+        malformed = self.broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "haveRevision": "not-a-sha",
+                "haveBranch": "main",
+            }
+        )
+        self.assertFalse(malformed.get("upToDate", False))
+        self.assertIn("bundleBase64", malformed)
+
+    def test_clone_falls_back_to_full_clone_when_ls_remote_fails(self):
+        ls_remote_seen = []
+
+        def failing_ls_remote(argv, cwd, check=True, config=(), *, allow_http=False, stop=None):
+            if "ls-remote" in argv:
+                ls_remote_seen.append(list(argv))
+                return subprocess.CompletedProcess(argv, 128, "", "transient error")
+            return git_runner(argv, cwd, check=check, config=config, allow_http=allow_http, stop=stop)
+
+        broker = VcsBroker(self.scratch / "lsfail", git_runner=failing_ls_remote)
+        broker.registry.hosts["local.test"] = self.forge
+        answer = broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "haveRevision": self.origin_head,
+                "haveBranch": "main",
+            }
+        )
+        self.assertTrue(ls_remote_seen)
+        self.assertFalse(answer.get("upToDate", False))
+        self.assertEqual(answer["revision"], self.origin_head)
+        self.assertIn("bundleBase64", answer)
+
+    def test_clone_ls_remote_matches_exact_ref_not_nested_suffix_branch(self):
+        # Create a nested branch `foo/refs/heads/main` at a newer commit while `main` stays at origin_head.
+        scratch = Path(self.tmp.name) / "nested-ref"
+        git(self.tmp.name, "clone", "--quiet", str(self.origin), str(scratch))
+        git(scratch, "checkout", "--quiet", "-b", "foo/refs/heads/main")
+        nested_tip = self.commit_in(scratch, "README.md", "nested\n", "nested branch")
+        git(scratch, "push", "--quiet", "origin", "foo/refs/heads/main")
+
+        # Parser must not confuse refs/heads/foo/refs/heads/main with refs/heads/main.
+        synthetic = f"{nested_tip}\trefs/heads/foo/refs/heads/main\n{self.origin_head}\trefs/heads/main\n"
+        self.assertEqual(
+            VcsBroker._parse_ls_remote_head(synthetic, "refs/heads/main"),
+            ("main", self.origin_head),
+        )
+        # Asking for main with nested_tip must NOT return upToDate.
+        answer = self.broker.clone(
+            {
+                "repository": "local.test/acme/infra",
+                "branch": "main",
+                "haveRevision": nested_tip,
+                "haveBranch": "main",
+            }
+        )
+        self.assertFalse(answer.get("upToDate", False))
+        self.assertEqual(answer["revision"], self.origin_head)
+
+    def test_vcs_client_clone_end_to_end_against_real_broker(self):
+        import vcs_client
+
+        client_root = Path(self.tmp.name) / "e2e-client-root"
+
+        def route_to_broker(verb, payload):
+            if verb == "clone":
+                return self.broker.clone(payload)
+            raise AssertionError(verb)
+
+        with mock.patch.object(vcs_client, "ROOT", client_root), \
+                mock.patch.object(vcs_client, "SESSIONS", client_root / ".sessions"), \
+                mock.patch.object(vcs_client, "LOCAL_GIT", shutil.which("git") or "/usr/bin/git"), \
+                mock.patch.object(vcs_client, "call", route_to_broker):
+            first = vcs_client.clone("local.test/acme/infra")
+            self.assertFalse(first["reused"])
+            self.assertGreater(first["bundleBytes"], 0)
+            tree = Path(first["path"])
+            first_ino = tree.stat().st_ino
+
+            # Second clone hits real VcsBroker ls-remote -> upToDate -> in-place reuse.
+            second = vcs_client.clone("local.test/acme/infra")
+            self.assertTrue(second["reused"])
+            self.assertEqual(second["bundleBytes"], 0)
+            self.assertEqual(tree.stat().st_ino, first_ino)
+
+            # Advance remote -> third clone receives fresh bundle with new revision.
+            push_ws = Path(self.tmp.name) / "e2e-pusher"
+            git(self.tmp.name, "clone", "--quiet", str(self.origin), str(push_ws))
+            new_tip = self.commit_in(push_ws, "README.md", "updated\n", "advance main")
+            git(push_ws, "push", "--quiet", "origin", "main")
+            third = vcs_client.clone("local.test/acme/infra")
+            self.assertFalse(third["reused"])
+            self.assertEqual(third["revision"], new_tip)
+            self.assertEqual((Path(third["path"]) / "README.md").read_text(), "updated\n")
+
+            # Forced clone unpacks fresh bundle and discard removes the single copy.
+            forced = vcs_client.clone("local.test/acme/infra", force=True)
+            self.assertFalse(forced["reused"])
+            self.assertGreater(forced["bundleBytes"], 0)
+            removed = vcs_client.discard("local.test/acme/infra")
+            self.assertEqual(removed["removed"], first["path"])
+            self.assertEqual(vcs_client.all_sessions(), [])
+
     # -- publish ---------------------------------------------------------
 
     def test_publish_puts_the_caller_s_revisions_on_the_remote(self):
@@ -5154,6 +5325,28 @@ class SnapshotTest(unittest.TestCase):
                 else:
                     self.assertEqual(([], ["acme/infra"]), (self.refreshed, forge.read_ensured))
                     self.assertEqual({(self.HELPER_CLEARED, *read_config)}, self.configs())
+
+    def test_a_project_clone_answers_up_to_date_on_its_read_only_credential(self):
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        self.calls.clear()
+        self.refreshed.clear()
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "project")
+        answer = broker.clone(
+            {
+                "repository": self.REPOSITORY,
+                "haveRevision": self.main_tip,
+                "haveBranch": "main",
+            },
+            held_to=frozenset({"managed", "project"}),
+        )
+        self.assertTrue(answer["upToDate"])
+        self.assertEqual(answer["revision"], self.main_tip)
+        self.assertEqual(answer["size"], 0)
+        self.assertNotIn("bundleBase64", answer)
+        self.assertEqual(([], ["acme/infra"]), (self.refreshed, forge.read_ensured))
+        self.assertEqual({(self.HELPER_CLEARED, *read_config)}, self.configs())
 
     def test_a_clone_answers_for_a_role_outside_its_set_as_for_an_unregistered_repository(self):
         # The role that `clone` reads is held to `held_to`. Outside the set
