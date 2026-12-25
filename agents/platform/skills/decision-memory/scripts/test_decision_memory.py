@@ -667,6 +667,68 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(got_dm, want)
                 self.assertEqual(got_dm, got_okf)
 
+        # Pin single-source sharing: decision_memory delegates directly to okf_guard.
+        self.assertIs(dm.evaluate_guard, okf_guard.evaluate_guard)
+        self.assertIs(dm.compare, okf_guard.compare_values)
+        self.assertIs(dm._match_glob, okf_guard.match_glob)
+        self.assertIs(dm.yaml_get, okf_guard.yaml_get)
+        self.assertIs(dm._precedence_suppression, okf_guard.precedence_suppression)
+
+    def test_match_change_parses_each_yaml_file_once_across_multiple_records(self):
+        import okf_guard  # noqa: PLC0415
+        import yaml  # noqa: PLC0415
+
+        records = [
+            dm.Record(
+                path="knowledge/decisions/DEC-2026-050.md",
+                meta={
+                    "type": "decision",
+                    "id": "DEC-2026-050",
+                    "title": "Memory floor",
+                    "status": "active",
+                    "scope": {"paths": ["clusters/*/payments/checkout.yaml"]},
+                    "guard": {
+                        "rule": "memory >= 256Mi",
+                        "severity": "block",
+                        "expect": {
+                            "file": "clusters/*/payments/checkout.yaml",
+                            "path": "spec.template.spec.containers[name=app].resources.requests.memory",
+                            "op": ">=",
+                            "value": "256Mi",
+                        },
+                    },
+                },
+                body="",
+            ),
+            dm.Record(
+                path="knowledge/decisions/DEC-2026-051.md",
+                meta={
+                    "type": "decision",
+                    "id": "DEC-2026-051",
+                    "title": "Replicas floor",
+                    "status": "active",
+                    "scope": {"paths": ["clusters/*/payments/checkout.yaml"]},
+                    "guard": {
+                        "rule": "replicas >= 2",
+                        "severity": "block",
+                        "expect": {
+                            "file": "clusters/*/payments/checkout.yaml",
+                            "path": "spec.replicas",
+                            "op": ">=",
+                            "value": 2,
+                        },
+                    },
+                },
+                body="",
+            ),
+        ]
+        changed = {"clusters/prod-eu/payments/checkout.yaml": DEPLOY.format(mem="512Mi")}
+        with mock.patch.object(okf_guard.yaml, "safe_load_all", wraps=yaml.safe_load_all) as load_all_spy:
+            findings = dm.match_change(records, changed)
+        self.assertEqual(len(findings), 2)
+        self.assertTrue(all(f["verdict"] == "consistent" for f in findings))
+        self.assertEqual(load_all_spy.call_count, 1)
+
     def test_guard_passes_on_head_accepts_valueless_ops(self):
         repo = Repo()
         self.addCleanup(repo.close)
