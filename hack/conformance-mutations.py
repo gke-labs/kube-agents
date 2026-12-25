@@ -10397,6 +10397,51 @@ Mutation(
         "reads it anyway -- anyone on the bus then reads every event run's report",
     ),
     Mutation(
+        "A3-console-ping-behind-the-login-check",
+        "a2a/gateway/console_read.go",
+        ("\tif op == lib.ConsoleReadPing {\n\t\t// Ahead of the login check",
+         "\tif op == lib.ConsoleReadPing && identity != nil {\n\t\t// Ahead of the login check"),
+        "test_A3_a_ping_is_answered_ahead_of_the_login_check",
+        "answer a ping only where a login check is set, since that's where the "
+        "console reads -- a port-forwarded console then never sees the gateway's health",
+    ),
+    Mutation(
+        "A3-console-ping-takes-a-read-slot",
+        "a2a/gateway/console_read.go",
+        ("\tif op == lib.ConsoleReadPing {\n\t\trespond(consolePingAnswer())\n\t\treturn\n\t}\n\tif inFlight.Add(1) > consoleReadInFlight {",
+         "\tif inFlight.Add(1) > consoleReadInFlight {"),
+        "test_A3_a_ping_is_answered_ahead_of_the_login_check",
+        "send pings through the read slots like any ask -- a burst of unauthenticated "
+        "pings then answers a person's reads unavailable",
+    ),
+    Mutation(
+        "A3-console-scope-before-the-token-check",
+        "a2a/gateway/console_read.go",
+        ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
+         "\tif op == lib.ConsoleReadScope {\n\t\tsc, _ := r.Scope()\n\t\treturn lib.ConsoleReadAnswer{Scope: &sc}\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+        "test_A3_the_scope_read_takes_the_routes_token_check",
+        "answer the scope before checking the login, since every admitted person "
+        "reads it anyway -- anyone on the bus then reads which projects and clusters the install reaches",
+    ),
+    Mutation(
+        "A3-console-ping-says-its-version",
+        "a2a/gateway/console_read.go",
+        ("func consolePingAnswer() lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{} }",
+         "func consolePingAnswer() lib.ConsoleReadAnswer { return lib.ConsoleReadAnswer{Message: \"gateway \" + buildVersion} }"),
+        "test_A3_a_pings_answer_is_empty",
+        "say the gateway's version in the ping, to help debug skew -- anyone who "
+        "can publish the ping then learns the build to target, with no login",
+    ),
+    Mutation(
+        "A3-console-route-env-adds-a-login-check",
+        "k8s-operator/internal/controller/platformagent_a2a_console_identity.go",
+        ("\t\treturn []corev1.EnvVar{{Name: a2aConsoleReadEnvVar, Value: strconv.FormatBool(true)}}\n",
+         "\t\treturn []corev1.EnvVar{{Name: a2aConsoleReadEnvVar, Value: strconv.FormatBool(true)}, {Name: a2aConsoleIdentityEnvVar, Value: `{}`}}\n"),
+        "test_A3_a_web_console_on_the_bus_gets_the_route_switch_alone",
+        "give the bus-only route an empty login check so it behaves like the "
+        "configured one -- the gateway then reads a check no one set and may admit tokens it shouldn't",
+    ),
+    Mutation(
         "A3-console-bad-cursor-is-the-first-page",
         "a2a/gateway/console_read.go",
         ("\t\t\tif before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {\n\t\t\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadMalformed, Message: err.Error()}\n\t\t\t}\n",

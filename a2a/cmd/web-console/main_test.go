@@ -3219,8 +3219,17 @@ const fetch = async url => {
   const clearedProfileHandles = getAgentDefinitions().filter(a => a.fromProfile).map(a => a.handle);
   const clearedRosterHasTse = elems["roster-specialists"].innerHTML.includes("@tse");
 
+  // The platform's idle line names the door (#9348).
+  const idleLine = () => getAgentDefinitions().find(a => a.handle === "@platform").statusText;
+  const agentAPIIdle = idleLine();
+  consoleDoor = "gateway";
+  const gatewayIdle = idleLine();
+  consoleDoor = "agent-api";
+
   console.log(JSON.stringify({
     pollMs: ENVIRONMENT_POLL_MS,
+    agentAPIIdle,
+    gatewayIdle,
     emptyHandles,
     zeroHandles,
     handles: defs.map(a => a.handle),
@@ -3266,6 +3275,8 @@ const fetch = async url => {
 })();`
 	var got struct {
 		PollMs                           int               `json:"pollMs"`
+		AgentAPIIdle                     string            `json:"agentAPIIdle"`
+		GatewayIdle                      string            `json:"gatewayIdle"`
 		EmptyHandles                     []string          `json:"emptyHandles"`
 		ZeroHandles                      []string          `json:"zeroHandles"`
 		Handles                          []string          `json:"handles"`
@@ -3311,6 +3322,9 @@ const fetch = async url => {
 	raw := runPageJS(t, script)
 	if err := json.Unmarshal([]byte(raw), &got); err != nil {
 		t.Fatalf("decode %q: %v", raw, err)
+	}
+	if got.AgentAPIIdle != "Ready · Listening on Hermes gateway" || got.GatewayIdle != "Ready · Listening on the A2A gateway" {
+		t.Errorf("platform idle lines: agent API %q, gateway %q", got.AgentAPIIdle, got.GatewayIdle)
 	}
 	wantEmpty := []string{"@platform", "@cluster-prod-a", "@event-watcher", "@scheduler"}
 	if !slices.Equal(got.EmptyHandles, wantEmpty) || !slices.Equal(got.ZeroHandles, wantEmpty) {
@@ -3403,6 +3417,8 @@ const navigator = { userAgent: "" };
 		"seenSpecialists",
 		"lastEnvironment",
 		"knownClusterAgents",
+		"consoleDoor",
+		"gatewayDoor",
 		"feedbackContextMarkdown",
 	) + `
 lastEnvironment = {

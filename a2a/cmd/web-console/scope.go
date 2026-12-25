@@ -24,6 +24,10 @@ limitations under the License.
 // the snapshot file has not been written yet, the handler falls back to the
 // existing /health probe and reports the host cluster from the console's own
 // config, so the #alerts empty-state banner and drawers always render.
+//
+// With the console door on (WEB_CONSOLE_GATEWAY_TURNS), the page reads the
+// A2A gateway's scope answer instead, mapped into the same shape
+// (scope_gateway.go, #9348).
 
 package main
 
@@ -321,6 +325,9 @@ type scopeResponse struct {
 	Containers   []scopeContainerRow `json:"containers,omitempty"`
 	EventWatcher scopeWatcherStatus  `json:"event_watcher"`
 	Schedule     scopeScheduleInfo   `json:"schedule"`
+	// Notice says why the page shows no scope on the A2A gateway: no login
+	// (a port-forward), or the gateway's refusal (#9348).
+	Notice string `json:"notice,omitempty"`
 }
 
 // outcomeRemediation returns actionable remediation guidance for non-ok
@@ -435,6 +442,10 @@ func nextDailyAudit(now time.Time) scopeScheduleInfo {
 }
 
 func (s *server) handleScope(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		s.handleGatewayScope(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), scopeTimeout)
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.readScope(ctx, time.Now().UTC()))

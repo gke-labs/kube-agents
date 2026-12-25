@@ -595,8 +595,10 @@ type Config struct {
 
 	// ConsoleRead (A2A_CONSOLE_READ=true) serves the console read route
 	// (#9208): the web console server's asks for one person's
-	// conversations, a conversation and its transcript. It needs
-	// ConsoleIdentity; without it every ask is refused.
+	// conversations, a conversation and its transcript, the report
+	// channels, the install's scope, and a ping (#9348). Every ask but the
+	// ping needs ConsoleIdentity; without it they are refused, and the ping,
+	// which needs no login, is still answered.
 	ConsoleRead bool
 
 	// ConsoleIdentity (A2A_CONSOLE_IDENTITY_TOKEN, the identityToken setting

@@ -6634,7 +6634,12 @@
       }
 
       function renderScopeSection() {
-        const html = renderScopeRosterHtml(lastScope);
+        // Why the A2A gateway showed no scope: no login, or its refusal (#9348).
+        const notice =
+          lastScope && lastScope.notice
+            ? `<div class="roster-card"><div class="roster-status">${escapeHtml(lastScope.notice)}</div></div>`
+            : "";
+        const html = notice + renderScopeRosterHtml(lastScope);
         const rosterEl = $("roster-scope");
         if (rosterEl) rosterEl.innerHTML = html;
         const aboutEl = $("about-scope");
@@ -6657,39 +6662,46 @@
           !isWatching &&
           Boolean(ew.enabled) &&
           ew.status === "degraded";
-        const ewBadgeCls = !hasWatcher
-          ? "badge-grey"
-          : isWatching
-            ? "badge-green"
-            : ew.enabled
-              ? "badge-amber"
-              : "badge-grey";
+        // The A2A gateway doesn't report the watcher yet (#10224).
+        const isUnknown = hasWatcher && ew.status === "unknown";
+        const ewBadgeCls =
+          !hasWatcher || isUnknown
+            ? "badge-grey"
+            : isWatching
+              ? "badge-green"
+              : ew.enabled
+                ? "badge-amber"
+                : "badge-grey";
         const ewBadgeLabel = !hasWatcher
           ? "Loading"
-          : isWatching
-            ? "Watching"
-            : ew.enabled
-              ? isStarting
-                ? "Starting"
-                : isDegraded
-                  ? "Degraded"
-                  : "Unreachable"
-              : "Disabled";
+          : isUnknown
+            ? "Not reported"
+            : isWatching
+              ? "Watching"
+              : ew.enabled
+                ? isStarting
+                  ? "Starting"
+                  : isDegraded
+                    ? "Degraded"
+                    : "Unreachable"
+                : "Disabled";
         const ewDetail = !hasWatcher
           ? "Loading Kubernetes Event Watcher status…"
           : ew.detail ||
             "Kubernetes Event Watcher streams Warning events into # alerts as they occur.";
         const alertsLeadText = !hasWatcher
           ? "Checking Kubernetes Event Watcher status. Scheduled daily fleet audits run on their UTC schedule below."
-          : isWatching
-            ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
-            : !ew.enabled
-              ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
-              : isStarting
-                ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
-                : isDegraded
-                  ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
-                  : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
+          : isUnknown
+            ? "This console doesn't see the Kubernetes Event Watcher's status yet. Scheduled daily fleet audits run on their UTC schedule below."
+            : isWatching
+              ? "Proactive fleet monitoring is active. New Kubernetes warning incidents appear here automatically, and scheduled daily fleet audits run on their UTC schedule below."
+              : !ew.enabled
+                ? "Kubernetes Event Watcher is disabled for this install, so live warning incidents are not streamed here. Scheduled daily fleet audits still run on their UTC schedule below."
+                : isStarting
+                  ? "Kubernetes Event Watcher is starting up and assembling its cluster watch set. Scheduled daily fleet audits still run on their UTC schedule below."
+                  : isDegraded
+                    ? "Kubernetes Event Watcher is degraded and watching no clusters right now. Scheduled daily fleet audits still run on their UTC schedule below."
+                    : "Kubernetes Event Watcher is unreachable, so live warning incidents may not appear until it recovers. Scheduled daily fleet audits still run on their UTC schedule below.";
         const nextName = sch.next_audit_name || "Daily fleet audit";
         const nextAt = sch.next_audit_at || "";
         const windowUtc = sch.window_utc || "";
@@ -6791,7 +6803,9 @@
             busy: platformBusy,
             statusText: platformBusy
               ? formatStatusWithTimer(activeTurn)
-              : "Ready · Listening on Hermes gateway",
+              : gatewayDoor()
+                ? "Ready · Listening on the A2A gateway"
+                : "Ready · Listening on Hermes gateway",
             prompt:
               "@platform Summarise current cluster health and open incidents",
           },
@@ -7657,6 +7671,8 @@
         for (const hook of consoleDoorHooks) hook();
       }
 
+      // The roster's idle line names the door (#9348).
+      consoleDoorHooks.push(() => renderRoster());
       // The rail's notes, the open thread or feed, an open post and the
       // conversation list follow the door (#9347).
       consoleDoorHooks.push(() => {
@@ -8601,7 +8617,10 @@
           c = env.counts || {};
         const rows = [
           ["kube-agents", releaseHtml()],
-          ["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`],
+          // No Hermes on the A2A gateway (#9348): the row is left out there.
+          ...(gatewayDoor() && !v.hermes
+            ? []
+            : [["Agent runtime", `Hermes ${escapeHtml(v.hermes || "?")}`]]),
           ["Installed", escapeHtml(fmtDate(inst.installed_at))],
           [
             "Last upgrade / rollout",
@@ -10698,7 +10717,8 @@
           ["latest", "behind", "ahead"].includes(lastRelease.status)
         )
           lines.push(`- Release check: ${lastRelease.detail}`);
-        lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
+        if (!gatewayDoor() || v.hermes)
+          lines.push(`- Agent runtime: Hermes ${v.hermes || "?"}`);
         lines.push(`- Installed: ${fmtDate(inst.installed_at)}`);
         lines.push(
           `- Last upgrade / rollout: ${fmtDate(inst.last_rollout_at)}${inst.phase ? ` · PlatformAgent ${inst.phase}, generation ${inst.generation}` : ""}`,

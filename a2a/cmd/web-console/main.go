@@ -759,14 +759,19 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 	defer cancel()
 	agent := upstreamStatus{}
-	resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
-	switch {
-	case err != nil:
-		agent.Detail = "agent gateway unreachable: " + err.Error()
-	default:
-		drainAndClose(resp)
-		agent.Healthy = resp.StatusCode == http.StatusOK
-		agent.Detail = fmt.Sprintf("agent gateway answered HTTP %d", resp.StatusCode)
+	if s.door != nil {
+		// On the A2A gateway: the bus connection and a ping (#9348).
+		agent = s.gatewayHealth(ctx)
+	} else {
+		resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
+		switch {
+		case err != nil:
+			agent.Detail = "agent gateway unreachable: " + err.Error()
+		default:
+			drainAndClose(resp)
+			agent.Healthy = resp.StatusCode == http.StatusOK
+			agent.Detail = fmt.Sprintf("agent gateway answered HTTP %d", resp.StatusCode)
+		}
 	}
 	writeJSON(w, http.StatusOK, statusResponse{
 		Cluster:      s.cfg.ClusterName,

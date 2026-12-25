@@ -9,9 +9,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,6 +97,9 @@ type fakeConsoleReader struct {
 	reportErr  error
 	readErr    error
 	readErrKey string
+	// scope is what Scope answers, or scopeErr fails it.
+	scope    lib.ConsoleScope
+	scopeErr error
 	// runs holds each run's events by addressee/taskID for the run op;
 	// runErr fails every run read.
 	runs   map[string][]*lib.Envelope
@@ -105,6 +110,8 @@ type fakeConsoleReader struct {
 	keptErr   error
 	keptReads map[string]int
 }
+
+func (f fakeConsoleReader) Scope() (lib.ConsoleScope, error) { return f.scope, f.scopeErr }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
 	if f.reportErr != nil {
@@ -527,5 +534,126 @@ func TestTheConsoleReadRouteAnswersOnlyTheReplyNamespace(t *testing.T) {
 	}
 	if m, err := bad.NextMsg(time.Second); err == nil {
 		t.Fatalf("an ask naming chat.console.*.out was answered there: %s", m.Data)
+	}
+}
+
+// untouchedReader fails any read: a ping must never reach the reader.
+type untouchedReader struct{ consoleReader }
+
+// A ping is answered with an empty answer, with or without a login check
+// configured and whatever its body says, and reads nothing (#9348). The
+// answer is exactly {}: no version, build or identity.
+func TestTheConsolePingAnswersEmptyAndReadsNothing(t *testing.T) {
+	keys := newCRKeys(t)
+	for name, identity := range map[string]*identitytoken.Verifier{"no login check": nil, "login check": keys.v} {
+		for _, body := range [][]byte{nil, []byte(`not json`), crAsk(t, lib.ConsoleReadAsk{Token: "x"})} {
+			ans := consoleRead(context.Background(), identity, nil, untouchedReader{}, lib.ConsoleReadPing, body)
+			got, err := json.Marshal(ans)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != "{}" {
+				t.Fatalf("%s, body %q: ping answered %s, want exactly {}", name, body, got)
+			}
+		}
+	}
+}
+
+// With the route on and no login check (an install whose console has no
+// login token: a port-forward), the route still runs: it answers a ping
+// with {} and refuses every op that needs a login (#9348).
+func TestTheConsoleRouteWithNoLoginCheckAnswersPingAndRefusesEveryTokenOp(t *testing.T) {
+	t.Parallel()
+	r := startRigWith(t, func(c *Config) { c.ConsoleRead = true })
+	nc, err := connectTest(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	reply, err := nc.SubscribeSync("a2a.console.reply.p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(op string, body []byte) []byte {
+		if err := nc.PublishRequest(lib.ConsoleReadPrefix+op, "a2a.console.reply.p1", body); err != nil {
+			t.Fatal(err)
+		}
+		m, err := reply.NextMsg(500 * time.Millisecond)
+		if err != nil {
+			return nil
+		}
+		return m.Data
+	}
+	var got []byte
+	waitFor(t, "the route answers a ping", func() bool {
+		got = ask(lib.ConsoleReadPing, nil)
+		return got != nil
+	})
+	if string(got) != "{}" {
+		t.Fatalf("ping answered %s, want exactly {}", got)
+	}
+	for _, op := range lib.ConsoleReadOps {
+		if op == lib.ConsoleReadPing {
+			continue
+		}
+		body := crAsk(t, lib.ConsoleReadAsk{Token: "x", Conversation: "console:" + crTokenA})
+		var ans lib.ConsoleReadAnswer
+		data := ask(op, body)
+		if err := json.Unmarshal(data, &ans); err != nil || ans.Code != lib.ConsoleReadRefused {
+			t.Fatalf("op %s with no login check answered %s, want refused", op, data)
+		}
+	}
+}
+
+// The scope read takes any verified login, the read floor (#9348), and only
+// a verified one: a refused token never reaches the read, and a read that
+// fails answers unavailable.
+func TestTheConsoleScopeReadTakesAnyVerifiedLoginAndNothingLess(t *testing.T) {
+	keys := newCRKeys(t)
+	other := newCRKeys(t)
+	want := lib.ConsoleScope{Present: true, Projects: []lib.ConsoleScopeProject{{ID: "p1", Via: []string{"explicit"}}}, Clusters: []lib.ScopeCluster{}}
+	for name, tc := range map[string]struct {
+		v   *identitytoken.Verifier
+		tok string
+	}{
+		"no login check": {nil, keys.token(t, "alice", nil)},
+		"forged":         {keys.v, other.token(t, "alice", nil)},
+		"expired":        {keys.v, keys.token(t, "alice", map[string]any{"exp": time.Now().Add(-time.Hour).Unix()})},
+		"no token":       {keys.v, ""},
+	} {
+		ans := consoleRead(context.Background(), tc.v, crPS, untouchedReader{}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: tc.tok}))
+		if ans.Code != lib.ConsoleReadRefused || ans.Scope != nil {
+			t.Errorf("%s: answer %+v, want refused and no scope", name, ans)
+		}
+	}
+	// Any verified person, including one no tier lists.
+	for _, who := range []string{"alice", "someone-unlisted"} {
+		ans := consoleRead(context.Background(), keys.v, crPS, fakeConsoleReader{scope: want}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, who, nil)}))
+		if ans.Code != "" || ans.Scope == nil || ans.Scope.Projects[0].ID != "p1" {
+			t.Fatalf("%s: answer %+v, want the scope", who, ans)
+		}
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, fakeConsoleReader{scopeErr: errors.New("boom")}, lib.ConsoleReadScope, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, "alice", nil)}))
+	if ans.Code != lib.ConsoleReadUnavailable || ans.Scope != nil {
+		t.Fatalf("a failed scope read: %+v, want unavailable", ans)
+	}
+}
+
+// A ping is answered even with every read slot taken, and takes none; any
+// other ask past the bound is answered unavailable without running (#9348).
+func TestAConsolePingIsAnsweredWithEveryReadSlotTaken(t *testing.T) {
+	var inFlight atomic.Int32
+	inFlight.Store(consoleReadInFlight)
+	var got []lib.ConsoleReadAnswer
+	respond := func(a lib.ConsoleReadAnswer) { got = append(got, a) }
+	ran := false
+	run := func() lib.ConsoleReadAnswer { ran = true; return lib.ConsoleReadAnswer{} }
+	dispatchConsoleRead(lib.ConsoleReadPing, &inFlight, respond, run)
+	if len(got) != 1 || got[0].Code != "" || ran || inFlight.Load() != consoleReadInFlight {
+		t.Fatalf("ping with the slots full: answers %+v, ran %v, in flight %d", got, ran, inFlight.Load())
+	}
+	dispatchConsoleRead(lib.ConsoleReadConversations, &inFlight, respond, run)
+	if len(got) != 2 || got[1].Code != lib.ConsoleReadUnavailable || ran || inFlight.Load() != consoleReadInFlight {
+		t.Fatalf("a read with the slots full: answers %+v, ran %v, in flight %d", got, ran, inFlight.Load())
 	}
 }
