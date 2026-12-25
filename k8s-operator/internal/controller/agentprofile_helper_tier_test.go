@@ -26,8 +26,9 @@ import (
 // The helper profiles, helpers and helpers-cluster, take scheduled work only
 // as scripts. The CRD holds the built-in tier name unattended to scriptsOnly;
 // the gateway hands a scheduled run's children to a profile listing any tier
-// of the unattended mode (#9769), so the operator refuses a helper profile
-// without scriptsOnly that lists a Tier of that mode under another name.
+// of the unattended mode (#9769), or setting spec.scheduledChildren Accept
+// (#9485), so the operator refuses a helper profile without scriptsOnly that
+// lists a Tier of that mode under another name or sets Accept.
 
 const helperTierRefusalWords = "a helper profile takes scheduled work only as scripts"
 
@@ -76,6 +77,54 @@ func TestAHelperProfileWithACustomUnattendedModeTierNeedsScriptsOnly(t *testing.
 			}
 			if r.reason != reasonAgentProfileInvalid || !strings.Contains(r.refused.Error(), helperTierRefusalWords) || !strings.Contains(r.refused.Error(), `"`+c.refused+`"`) {
 				t.Fatalf("refused with %s: %v; want %s with %q and the tier %q", r.reason, r.refused, reasonAgentProfileInvalid, helperTierRefusalWords, c.refused)
+			}
+			if len(r.identities) != 0 {
+				t.Fatalf("a refused profile has the identities %+v", r.identities)
+			}
+		})
+	}
+}
+
+// spec.scheduledChildren Accept (#9485) takes a scheduled run's children with
+// no unattended tier at all, past the CRD's scriptsOnly rule, so the same
+// refusal holds a helper profile that sets it without scriptsOnly.
+func TestAHelperProfileThatAcceptsScheduledChildrenNeedsScriptsOnly(t *testing.T) {
+	agent := a2aTestAgent()
+	accept, refuse := agentv1alpha1.AgentProfileScheduledChildrenAccept, agentv1alpha1.AgentProfileScheduledChildrenRefuse
+	for _, c := range []struct {
+		name, profile, value string
+		scriptsOnly          bool
+		tiers                []string
+		refused              bool
+	}{
+		{"helpers with Accept", "helpers", accept, false, []string{"read"}, true},
+		{"helpers-cluster with Accept", "helpers-cluster", accept, false, []string{"read"}, true},
+		{"an older chart's helpers profile, with Accept added", "helpers", accept, false, []string{"read", "unattended"}, true},
+		{"helpers-cluster with Accept and scriptsOnly", "helpers-cluster", accept, true, []string{"read"}, false},
+		{"helpers with Refuse", "helpers", refuse, false, []string{"read"}, false},
+		{"an older chart's helpers profile, the field unset", "helpers", "", false, []string{"read", "unattended"}, false},
+		{"control: another profile with Accept", "cluster", accept, false, []string{"read"}, false},
+		{"control: a name that only starts with helpers", "helpers-clusters", accept, false, []string{"read"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := testAgentProfile("test-ns", c.profile, func(p *agentv1alpha1.AgentProfile) {
+				p.Spec.AllowedTiers = c.tiers
+				p.Spec.ScheduledChildren = c.value
+				p.Spec.ScriptsOnly = c.scriptsOnly
+			})
+			n := *narrowedCopy(&p, decideTiers(&p, boundTierCatalog(), nil))
+			r := resolveAgentProfileIdentities(agent, []agentv1alpha1.AgentProfile{n})[c.profile]
+			if !c.refused {
+				if r.refused != nil {
+					t.Fatalf("refused: %v; want it rendered", r.refused)
+				}
+				if len(r.identities) == 0 {
+					t.Fatalf("rendered with no identities; want the profile served")
+				}
+				return
+			}
+			if r.refused == nil || r.reason != reasonAgentProfileInvalid || !strings.Contains(r.refused.Error(), helperTierRefusalWords) || !strings.Contains(r.refused.Error(), "spec.scheduledChildren is Accept") {
+				t.Fatalf("refused with %s: %v; want %s with %q naming spec.scheduledChildren", r.reason, r.refused, reasonAgentProfileInvalid, helperTierRefusalWords)
 			}
 			if len(r.identities) != 0 {
 				t.Fatalf("a refused profile has the identities %+v", r.identities)

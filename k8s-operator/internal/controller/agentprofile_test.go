@@ -632,13 +632,14 @@ func checkFixture(t *testing.T, path, rendered string) {
 func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 	at := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
 	// With declared parameters, yieldToPinned, delegates, scriptsOnly,
-	// scripts and concurrency, so the a2a contract test can hold the routing
-	// fields' names to lib.AgentCard's.
+	// scripts, concurrency and scheduledChildren, so the a2a contract test can
+	// hold the routing fields' names to lib.AgentCard's.
 	card := desiredAgentCard(ptr.To(testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.YieldToPinned = true
 		p.Spec.Delegates = true
 		p.Spec.ScriptsOnly = true
+		p.Spec.ScheduledChildren = agentv1alpha1.AgentProfileScheduledChildrenAccept
 		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
 		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300}}
 	})))
@@ -764,9 +765,11 @@ func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
 		raw  []byte
 		want bool
 	}{
-		"the rendered card":          {plain, true},
-		"a top-level unrendered key": {withKey("scheduledChildren", "Accept"), false},
-		"an unrendered key, as null": {withKey("scheduledChildren", nil), false},
+		"the rendered card": {plain, true},
+		// A key no operator renders yet; scheduledChildren, the first such key,
+		// is rendered since #9485.
+		"a top-level unrendered key": {withKey("aKeyFromANewerOperator", "Accept"), false},
+		"an unrendered key, as null": {withKey("aKeyFromANewerOperator", nil), false},
 		"a nested unrendered key":    {withKey("clusterRef.zone", "us-east1-b"), false},
 	} {
 		entry, err := parseDirectoryEntry(tc.raw)
@@ -791,7 +794,7 @@ func TestACardWithAKeyThisOperatorDoesNotRenderIsStale(t *testing.T) {
 	if err := json.Unmarshal(stale, &card); err != nil {
 		t.Fatal(err)
 	}
-	card["scheduledChildren"] = "Accept"
+	card["aKeyFromANewerOperator"] = "Accept"
 	payload, _ := json.Marshal(card)
 	raw, _ := json.Marshal(a2aCardEnvelope{Kind: a2aKindAgentCard, Payload: payload})
 	entry, err := parseDirectoryEntry(raw)
