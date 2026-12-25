@@ -205,9 +205,11 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// start-services.sh runs it in the broker role only, and an exec pod
 	// carries no bus token for it.
 	credentialProxySessionRevocationsEnvVar: true,
+	credentialProxyTaskRevocationsEnvVar:    true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
 	a2aBusUserEnv:                           true,
+	a2aBusTokenFileEnv:                      true,
 	// The schedule tool's switch: its calls relay through the revocation
 	// process, which an exec pod doesn't run.
 	a2aMintRunClaimsEnvVar: true,
@@ -377,7 +379,7 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	// So do the bus token and CA of the broker's revocation process
 	// (credential_proxy_session_revocations.go): an exec pod runs none.
 	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true,
-		a2aBusTokenVolume: true, a2aNATSCABundleVolumeName: true}
+		a2aBusTokenVolume: true, a2aBrokerTaskEndsTokenVolume: true, a2aNATSCABundleVolumeName: true}
 	// Two Secrets stay: the outbound CA, and the profile identity map, which
 	// names ServiceAccounts and holds no credential, and which an exec pod
 	// verifies a profile caller's task credential against as the broker does.

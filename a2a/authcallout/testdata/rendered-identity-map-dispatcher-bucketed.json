@@ -1,5 +1,5 @@
 {
-  "version": "ada29271959f2069",
+  "version": "b661291b7ae5a364",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -320,6 +320,21 @@
       }
     },
     {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
+      "audience": "a2a-bus-broker-taskends",
+      "user": "broker-taskends",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "_INBOX.broker-taskends.>"
+        ],
+        "subscribe": [
+          "credential.task.end",
+          "_INBOX.broker-taskends.>"
+        ]
+      }
+    },
+    {
       "serviceAccount": "system:serviceaccount:kubeagents-system-profiles:agentprofile-tse-read",
       "user": "profile-tse-read",
       "account": "APP",
@@ -357,6 +372,7 @@
           "$JS.FC.KV_PROFILE_LEASES.>",
           "a2a.dispatch.*.*.*",
           "a2a.cap.verify.dispatcher",
+          "credential.task.end",
           "_INBOX.dispatcher.>"
         ],
         "subscribe": [

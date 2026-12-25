@@ -53,6 +53,16 @@ const (
 	// principal.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
+	// A2ABrokerTaskEndsBusTokenAudience is the bus audience of the broker's
+	// task credential end reader: on an install without the session view,
+	// the broker container mounts a token for this audience alone, which the
+	// callout resolves to an entry of its own on the broker's ServiceAccount
+	// (subscribe to the task credential end subject and its own inbox),
+	// rather than to the broker's full identity. Reserved like
+	// A2ABusTokenAudience (BusCredentialRoutes below) so no CR volume
+	// projects it.
+	A2ABrokerTaskEndsBusTokenAudience = "a2a-bus-broker-taskends" // #nosec G101 -- Token audience name, not a credential
+
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
 	WatcherTokenAudience = "kubeagents-credential-proxy-watcher" // #nosec G101 -- Token audience name, not a credential
@@ -487,8 +497,9 @@ type BusCredentialRouteKind string
 
 const (
 	// BusCredentialRouteAudience is a projected serviceAccountToken source whose
-	// audience is A2ABusTokenAudience: a valid bus token for the pod's
-	// ServiceAccount, under whatever volume name the CR chose.
+	// audience is A2ABusTokenAudience or A2ABrokerTaskEndsBusTokenAudience: a
+	// valid bus token for the pod's ServiceAccount, under whatever volume name
+	// the CR chose.
 	BusCredentialRouteAudience BusCredentialRouteKind = "audience"
 	// BusCredentialRouteWatcherAudience is a projected serviceAccountToken source
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
@@ -581,7 +592,7 @@ func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 		for i, src := range v.Projected.Sources {
 			if src.ServiceAccountToken != nil {
 				switch src.ServiceAccountToken.Audience {
-				case A2ABusTokenAudience:
+				case A2ABusTokenAudience, A2ABrokerTaskEndsBusTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAudience, Source: i})
 				case WatcherTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
@@ -1876,8 +1887,8 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is a ServiceAccount token projection for the "a2a-bus" or
-	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// its source is a ServiceAccount token projection for the "a2a-bus",
+	// "a2a-bus-agent-api-auth" or "a2a-bus-broker-taskends" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys), as either a secret volume or a
 	// projected secret source. The
@@ -1900,8 +1911,8 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
-	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// at admission -- a ServiceAccount token projection for the "a2a-bus",
+	// "a2a-bus-agent-api-auth" or "a2a-bus-broker-taskends" audience, or a reference to a Secret with the name of one that the
 	// operator writes for its own workloads (the A2A bus credentials, the
 	// inference gateway's caller keys) -- and dropped from the render on an
 	// install running the A2A surface.

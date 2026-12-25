@@ -3399,7 +3399,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "d54e0d69bcdc08e1",
+      "version": "cdb0259ea0630dee",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3708,6 +3708,7 @@ data:
               "$JS.FC.KV_PROFILE_LEASES.>",
               "a2a.dispatch.*.*.*",
               "a2a.cap.verify.dispatcher",
+              "credential.task.end",
               "_INBOX.dispatcher.>"
             ],
             "subscribe": [
@@ -3726,7 +3727,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: d54e0d69bcdc08e1
+    kubeagents.x-k8s.io/a2a-authmap-version: cdb0259ea0630dee
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3960,6 +3961,8 @@ spec:
                 secretKeyRef:
                   key: xkey-seed
                   name: platformagent-a2a-callout-keys
+            - name: A2A_TOKEN_EXTRA_AUDIENCES
+              value: a2a-bus-broker-taskends
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
           image: ghcr.io/gke-labs/kube-agents/a2a-authcallout:latest

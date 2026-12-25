@@ -54,7 +54,7 @@ func connectEveryRenderedPrincipalWith(t *testing.T, tweaks ...harnessOption) (*
 	tokens := map[string]Attested{}
 	for _, id := range m.Identities {
 		token := renderedPrincipalToken(id.User)
-		a := Attested{ServiceAccount: id.ServiceAccount}
+		a := Attested{ServiceAccount: id.ServiceAccount, Audience: id.Audience}
 		user := id.User
 		if id.Narrowing == NarrowingPod || id.Narrowing == NarrowingProfile {
 			a.PodName, a.PodUID = id.User+"-pod-k3j8w", "uid-"+id.User

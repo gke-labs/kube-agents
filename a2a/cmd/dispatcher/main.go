@@ -46,6 +46,9 @@ const natsUser = "dispatcher"
 const (
 	// envNamespace is the dispatcher's own namespace, where its ConfigMap is.
 	envNamespace = "POD_NAMESPACE"
+	// envPodName is the dispatcher's pod name, when the Deployment renders
+	// it; the host name stands in otherwise.
+	envPodName = "POD_NAME"
 	// envConfigMap names the dispatch ConfigMap (<agent>-a2a-dispatch) the
 	// operator renders.
 	envConfigMap = "DISPATCH_CONFIGMAP"
@@ -193,6 +196,9 @@ type settings struct {
 	bucketAuth [][]nats.Option
 	// metricsPort is the metrics listener's port, 0 for no listener.
 	metricsPort int
+	// podName is POD_NAME, the source of the task credential end
+	// heartbeat; empty is the host name.
+	podName string
 }
 
 // taskSigning loads the task-signing key from envTaskSigningSeedFile and the
@@ -233,7 +239,8 @@ func taskSigning(getenv func(string) string, log *slog.Logger) (nkeys.KeyPair, t
 }
 
 func readSettings(getenv func(string) string) (settings, error) {
-	s := settings{natsURL: getenv("NATS_URL"), namespace: getenv(envNamespace), configMap: getenv(envConfigMap)}
+	s := settings{natsURL: getenv("NATS_URL"), namespace: getenv(envNamespace), configMap: getenv(envConfigMap),
+		podName: strings.TrimSpace(getenv(envPodName))}
 	switch {
 	case s.natsURL == "":
 		return s, errors.New("NATS_URL is required")
@@ -327,6 +334,7 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 	})
 	cfg := dispatch.DefaultConfig()
 	cfg.TaskSigningKey, cfg.TaskCredentialMaxLifetime = s.taskKey, s.taskMaxLifetime
+	cfg.PodName = s.podName
 	d, err := dispatch.New(cfg, client, store, pool, busVerifier{conn: client.Conn, log: log}, log)
 	if err != nil {
 		return err

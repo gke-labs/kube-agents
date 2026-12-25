@@ -119,7 +119,12 @@ type holding struct {
 	// proxyJTI is the id of the credential-proxy credential its confirm
 	// carried, the task credential the broker records under jti, for the
 	// task's span; empty without a signing key.
-	proxyJTI   string
+	proxyJTI string
+	// proxyEnd is that credential's end, when it carries a write permit
+	// (noteProxyCredential): published once the task ends
+	// (publishTaskCredentialEnd), then cleared. Nil for a task re-adopted
+	// after a restart, whose credential this process did not mint.
+	proxyEnd   *taskCredentialEnd
 	unattended bool
 	// unattendedChain is a child below an unattended trigger's run: its
 	// requester is the trigger's (capability.TriggerRequesterBackend), which
@@ -358,6 +363,18 @@ type Dispatcher struct {
 	// admission policy (job.go): none once a Job is admitted, and a task's
 	// goes once it no longer waits (#8159).
 	jobRefusals map[holdKey]jobRefusal
+
+	// taskEnds is the task credential ends whose publish failed
+	// (task_end.go). publishTaskEnd and publishTaskEndHeartbeat, set (tests
+	// only), stand in for bus's publishes on lib.TaskCredentialEndSubject;
+	// taskEndHeartbeatEvery paces the heartbeat (zero is
+	// lib.SessionTurnEndHeartbeatInterval), and taskEndTerm is its term,
+	// the process start in Unix nanoseconds.
+	taskEnds                taskEnds
+	publishTaskEnd          func(jti string, exp time.Time) error
+	publishTaskEndHeartbeat func(source string, term uint64, now time.Time) error
+	taskEndHeartbeatEvery   time.Duration
+	taskEndTerm             uint64
 }
 
 // regrantSlot is one connection's regrant state.
@@ -452,6 +469,7 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
 		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
+		taskEndTerm: uint64(processStart.UnixNano()),
 		metrics:     NewMetrics(),
 		active:      map[holdKey]*holding{},
 		offers:      map[offerKey]chan lib.DispatchAccept{},
@@ -503,6 +521,21 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	defer leaseSub.Stop()
 	d.running.Store(true)
 	defer d.running.Store(false)
+	if d.mint != nil {
+		// The heartbeat outlives the holds: it stops after shutdown has
+		// waited for them, so an end a stopping hold could not publish is
+		// tried again first.
+		hbCtx, hbStop := context.WithCancel(context.WithoutCancel(ctx))
+		hbDone := make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			d.taskEndHeartbeatLoop(hbCtx)
+		}()
+		defer func() {
+			hbStop()
+			<-hbDone
+		}()
+	}
 
 	d.syncBindings(ctx)
 	d.syncStops()
@@ -1578,7 +1611,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		}
 		rr := base
 		rr.RepoRead = true
-		proxyToken, h.proxyJTI, err = d.mintOne(log, rr, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
+		proxyToken, err = d.mintProxy(log, h, rr, nil, nil, rc, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1595,7 +1628,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 			// the grant's own validation), but say so if it ever does.
 			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "pod", pod)
 		}
-		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
+		proxyToken, err = d.mintProxy(log, h, base, nil, nil, rc, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1620,7 +1653,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a script child reached a pool pod; minting no child script")
 			}
 		}
-		proxyToken, h.proxyJTI, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, mode, now)
+		proxyToken, err = d.mintProxy(log, h, proxy, h.cluster, h.trigger, h.claims, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1632,7 +1665,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// literal one taskcred and the broker require, not any
 		// unattended-mode tier: the gateway refuses a trigger run at a Tier
 		// resource of that mode that names no cluster (#9769).
-		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, mode, now)
+		proxyToken, err = d.mintProxy(log, h, base, nil, h.trigger, h.claims, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1689,10 +1722,27 @@ func claimsOnlyTurn(h *holding) bool {
 		!h.unattended && h.claims.requester != nil && h.claims.interactive
 }
 
+// mintProxy mints h's credential-proxy credential (mintOne) and records it
+// on h (noteProxyCredential).
+func (d *Dispatcher) mintProxy(log *slog.Logger, h *holding, c taskcred.Claims, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, mode taskcred.UnattendedMode, now time.Time) (string, error) {
+	token, back, err := d.mintVerified(log, c, taskcred.AudienceCredentialProxy, target, trigger, rc, mode, now)
+	if err != nil {
+		return "", err
+	}
+	h.noteProxyCredential(back)
+	return token, nil
+}
+
 // mintOne mints one credential for aud, reads it back and logs its jti.
 // rc goes on the credential as its run claims; taskcred takes them on
 // AudienceCredentialProxy alone, so every other audience is minted with none.
 func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, mode taskcred.UnattendedMode, now time.Time) (token, id string, err error) {
+	token, back, err := d.mintVerified(log, c, aud, target, trigger, rc, mode, now)
+	return token, back.ID, err
+}
+
+// mintVerified is mintOne, returning the credential as read back.
+func (d *Dispatcher) mintVerified(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, mode taskcred.UnattendedMode, now time.Time) (string, taskcred.Claims, error) {
 	c.Audience = aud
 	if target != nil {
 		t := *target
@@ -1711,16 +1761,16 @@ func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.A
 		sr := *rc.scheduledRun
 		c.ScheduledRun = &sr
 	}
-	token, err = d.mint(c, mode)
+	token, err := d.mint(c, mode)
 	if err != nil {
-		return "", "", fmt.Errorf("mint the %s credential: %w", aud, err)
+		return "", taskcred.Claims{}, fmt.Errorf("mint the %s credential: %w", aud, err)
 	}
 	back, err := taskcred.VerifyWith(token, d.taskKeys, aud, now, d.taskMaxLifetime, authcallout.TaskCredentialSkew, mode)
 	if err != nil {
-		return "", "", fmt.Errorf("the %s credential just minted does not verify: %w", aud, err)
+		return "", taskcred.Claims{}, fmt.Errorf("the %s credential just minted does not verify: %w", aud, err)
 	}
 	log.Info("task credential minted", "pod", c.Pod, "audience", string(aud), lib.LogKeyJTI, back.ID, "expires", back.Expires, "permits", back.Permits)
-	return token, back.ID, nil
+	return token, back, nil
 }
 
 // freePodLocked is a pod of the (profile, tier) pool that holds no task
