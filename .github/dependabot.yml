@@ -72,6 +72,14 @@ updates:
     ignore:
       - dependency-name: "github.com/nats-io/jwt/v2"
         versions: [">= 2.9.0"]
+      # a2a/go.mod and k8s-operator/go.mod: nats-server v2.15.4 requires
+      # jwt/v2 v2.9.1, past the jwt/v2 pin, and a nats-server bump raises jwt
+      # with it (the entry above only stops jwt's own bump). Only this version
+      # is ignored, so a later release, a security one included, is still
+      # raised; if it also requires jwt v2.9, its PR lifts the jwt hold too and
+      # taskcred's tests fail until the hold has ended.
+      - dependency-name: "github.com/nats-io/nats-server/v2"
+        versions: ["2.15.4"]
       # deploy/github-token-minter/go.mod: the source it builds is upstream's
       # at one tag, which moves by hand with the ARG lines of the Dockerfile.
       - dependency-name: "github.com/abcxyz/github-token-minter"
