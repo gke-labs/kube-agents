@@ -730,8 +730,9 @@ forms.
 - The built-in `devteam` profile and its persona. They are the next change of #3009, with its
   bench case. That case needs a requester that a binding can list; the inject door is none
   today.
-- The pull-request part of #3009: the confirm from chat (#4429) and a repository bound for a
-  proposal (#4428).
+- The pull-request part of #3009: a repository bound for a proposal (#4428). The confirm from
+  chat (#4429), first listed here, has since been delivered by #10451, #10554 and the change
+  that gave the cluster persona its offer.
 - A write with a dry run for a bound task. The decision of 2026-11-28 refuses it.
 - Group claims for a team (#1999). #7355, a follow-up of #3009 below the epic, tracks them. A
   later design can propose that a group takes the place of the `members` list.

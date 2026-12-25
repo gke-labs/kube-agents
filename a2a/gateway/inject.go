@@ -262,6 +262,14 @@ const (
 	// whole. It is a record for a reader that grades the layout, not a
 	// message: the posts after it are the reply, as they always were.
 	InjectEntryChat = "chat"
+	// InjectEntryOffer is a confirm offer's summary as the door shows it
+	// (PostConfirm): the whole summary, escaped, with the line that says the
+	// offer is confirmed by its id (confirmInjectText), and the offer's id.
+	// It is what a chat backend's summary message is, and the offer can be
+	// confirmed only once it is written (ConfirmOffer.SummaryPosted). It is
+	// not a post, so the posts after a task entry are still the reply, and
+	// the reply still the last post before the terminal.
+	InjectEntryOffer = "offer"
 )
 
 // Why a POST was answered with no task id. The note beside it is prose for a
@@ -360,6 +368,9 @@ type InjectEntry struct {
 	// and the task's stream, for a conversation it didn't hold (#7456),
 	// rather than one it saw happen.
 	Recovered bool `json:"recovered,omitempty"`
+	// OfferID is set on an offer entry only (InjectEntryOffer): the id a
+	// confirm of it names (injectRequest.OfferID).
+	OfferID string `json:"offerId,omitempty"`
 	// Chat is set on a chat entry only (InjectEntryChat): the
 	// kube-agents.chat/v1 message the gateway would have drawn, already read
 	// and validated for its carrier. Text holds its whole text fallback.
@@ -404,6 +415,16 @@ type injectRequest struct {
 	// the turn's task is submitted with a change requested. Anything else
 	// is refused.
 	Intent string `json:"intent,omitempty"`
+	// OfferID names the offer a confirm approves (InboundMessage.OfferID):
+	// the conversation's live offer, which the read route reports
+	// (probeReport.OfferID). Optional with intent "confirm" until a follow-up
+	// to the persona's offer marker (#4429 PR 3): without it the confirm takes
+	// its old path (legacyInjectConfirm); with it, a confirm naming an id
+	// that is not the conversation's
+	// live offer, or from an author who is not a requester of the
+	// conversation, is refused by the gateway with nothing started
+	// (injectRefusalNoTask). Held to an offer id's shape here.
+	OfferID string `json:"offerId,omitempty"`
 	// Profile, when set, addresses the turn to that AgentProfile as a new
 	// top task, as the console's frame can (#5945): the turn takes the one
 	// shared profile path every door takes (handleInbound), with its card,
@@ -569,6 +590,11 @@ type probeReport struct {
 	TerminalSource string `json:"terminalSource,omitempty"`
 	Result         string `json:"result,omitempty"`
 	Reason         string `json:"reason,omitempty"`
+	// OfferID is the conversation's live confirm offer, the id a confirm
+	// names (injectRequest.OfferID): absent when there is none, the
+	// newest has been used or has expired, or its summary entry was never
+	// written (ConversationState.OfferID).
+	OfferID string `json:"offerId,omitempty"`
 	// Activity is the task's tool-call trace as its stream holds it, final
 	// or not: the data part of every part of the activity artifact, in
 	// arrival order (stream order for an executor that appends to one
@@ -935,6 +961,20 @@ func NewInjectAdapter(listen, token string, firstEventGrace time.Duration, log *
 	}, nil
 }
 
+// offerIDWellFormed holds an offer id to the shape the gateway mints
+// (ConfirmOffer.ID): lowercase hex, twice confirmOfferIDBytes long.
+func offerIDWellFormed(id string) bool {
+	if len(id) != 2*confirmOfferIDBytes {
+		return false
+	}
+	for _, c := range id {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // injectConfirmOffError is the 400 for intent "confirm" on a door not armed
 // to take it.
 const injectConfirmOffError = `intent "confirm" is not enabled on this inject door: it requests a change, and only an install armed for evals (A2A_INJECT_CONFIRM=true) takes it`
@@ -1060,6 +1100,21 @@ func (a *InjectAdapter) postEntry(conversation, text string, continues bool) (st
 	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID, Continues: continues})
 	return messageID, nil
 }
+
+// PostConfirm records an offer's summary as an offer entry
+// (InjectEntryOffer, ConfirmPoster): the door's caller confirms by the
+// offer's id, so this entry is the summary it is shown before any confirm
+// of the offer is admitted. It returns no message id: the entry is a record,
+// not a message, and the closing edit would add an entry to a later task's
+// reply.
+func (a *InjectAdapter) PostConfirm(conversation string, c ConfirmControl) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryOffer, Text: confirmInjectText(c.Summary), OfferID: c.Offer})
+	return "", nil
+}
+
+var _ ConfirmPoster = (*InjectAdapter)(nil)
 
 // Edit rewrites a previously posted message -- the rolling progress line. The
 // edit is appended as its own entry rather than mutating the post: a reader
@@ -1778,6 +1833,14 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, injectConfirmOffError)
 		return
 	}
+	if req.OfferID != "" && req.Intent != IntentConfirm {
+		injectError(w, http.StatusBadRequest, "offerId goes with intent \"confirm\" only")
+		return
+	}
+	if req.OfferID != "" && !offerIDWellFormed(req.OfferID) {
+		injectError(w, http.StatusBadRequest, "offerId is not an offer id")
+		return
+	}
 	if req.Profile != "" && !lib.ValidSubjectToken(req.Profile) {
 		injectError(w, http.StatusBadRequest, "profile is not an agent profile's name")
 		return
@@ -1869,6 +1932,7 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		MessageID:    messageID,
 		Text:         req.Text,
 		Intent:       req.Intent,
+		OfferID:      req.OfferID,
 		Profile:      req.Profile,
 		Parameters:   req.Parameters,
 		ReplyTo:      req.ReplyTo,
@@ -2384,6 +2448,7 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		InjectOnly:     state.InjectOnly,
 		GraceSeconds:   int(state.Grace / time.Second),
 		ContextID:      state.ContextID,
+		OfferID:        state.OfferID,
 		Active:         state.Active,
 		TaskID:         state.TaskID,
 		AgeSeconds:     int(state.Age / time.Second),

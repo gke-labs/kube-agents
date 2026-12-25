@@ -5,7 +5,9 @@ an SRE for one GKE cluster, read-only on that cluster, which each task names
 through the `project`, `cluster` and `location` parameters. It opens a pull
 request on the install's managed repository only when the task asks for that
 change, and the credential broker admits that write only under the task's
-permit. It is the example persona for
+permit. Otherwise, when it proposes a fix it did not publish, it ends its
+answer with `[confirm: <summary>]`, which the gateway turns into an offer the
+person can confirm. It is the example persona for
 #3656, for the profile dispatcher (#3655) to run.
 
 It ships as its own image, `persona-cluster` (`a2a/Dockerfile.persona-cluster`,
