@@ -521,3 +521,119 @@ console.log(out.join(","));`
 		}
 	}
 }
+
+// A turn the console gives up on (its deadline passes after the gateway took
+// it) sends a cancel frame naming that turn and returns what the gateway
+// answered; the turn frame itself carried the deadline. A cancel nobody
+// answers returns after the bound with no outcome.
+func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
+	s := startDoorServer(t)
+	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{
+				{MessageID: "c-2", Text: "🛑 cancel sent", InReplyTo: in.MessageID},
+				{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID},
+			}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) {}, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || gaveUp.outcome != "🛑 cancel sent" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("turn err = %v (%T)", err, err)
+	}
+	if doorErrorCode(err) != "turn_timeout" {
+		t.Fatalf("code = %q", doorErrorCode(err))
+	}
+	if len(*got) != 2 {
+		t.Fatalf("frames sent = %+v, want the turn and its cancel", *got)
+	}
+	turn, c := (*got)[0], (*got)[1]
+	if turn.Deadline < start.UnixMilli() || turn.Deadline > start.Add(time.Second).UnixMilli() {
+		t.Fatalf("turn deadline = %d, want the context's (~%d)", turn.Deadline, start.Add(500*time.Millisecond).UnixMilli())
+	}
+	if c.Kind != "cancel" || c.Cancel != turn.MessageID || c.Text != "" || c.Token != "Bearer tok" ||
+		!replySubjectShape.MatchString(c.ReplySubject) || c.ReplySubject == turn.ReplySubject || c.MessageID == turn.MessageID {
+		t.Fatalf("cancel frame = %+v (turn %+v)", c, turn)
+	}
+}
+
+func TestADoorCancelNobodyAnswersEndsAtTheBound(t *testing.T) {
+	s := startDoorServer(t)
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	d := testDoor(t, s.ClientURL())
+	start := time.Now()
+	if out, ended := d.cancelTurn("0123456789abcdef0123456789abcdef", "m-1", ""); out != "" || ended {
+		t.Fatalf("outcome = %q, ended = %v, want none", out, ended)
+	}
+	if el := time.Since(start); el < consoleDoorCancelWait-time.Second || el > consoleDoorCancelWait+5*time.Second {
+		t.Fatalf("waited %s, want about %s", el, consoleDoorCancelWait)
+	}
+	// With no end at all, the page says the turn may still be running.
+	msg := (&consoleTurnGaveUp{cause: context.DeadlineExceeded}).Error()
+	if !strings.Contains(msg, "heard nothing back") || strings.Contains(msg, "took the cancel") {
+		t.Fatalf("no-answer message = %q", msg)
+	}
+}
+
+// A cancel whose own turn ends with no line before it was still taken: on an
+// unowned conversation, a turn taken out of the session cap's line gets its
+// "won't run" line on that turn's reply subject, so the cancel's subject sees
+// only the bare end. The page says the gateway took the cancel, not that it
+// heard nothing back.
+func TestADoorCancelAnsweredWithABareEndWasTaken(t *testing.T) {
+	s := startDoorServer(t)
+	fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID}}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ waiting for a free session"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) {}, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || gaveUp.outcome != "" || !gaveUp.ended {
+		t.Fatalf("turn err = %v (%+v)", err, gaveUp)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "the gateway took the cancel") || !strings.Contains(msg, "check the conversation for the outcome") || strings.Contains(msg, "heard nothing back") {
+		t.Fatalf("message = %q", msg)
+	}
+	if el := time.Since(start); el > consoleDoorCancelWait/2 {
+		t.Fatalf("waited %s: the end should release the tab, not the bound", el)
+	}
+}
+
+// On the JSON route the turn's context is the request's: a request that ends
+// (a closed tab) after the gateway answered sends the cancel as the timeout
+// does.
+func TestADoorTurnWhoseRequestEndsCancelsItsTurn(t *testing.T) {
+	s := startDoorServer(t)
+	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
+		if in.Kind == "cancel" {
+			return []consoleOutFrame{{MessageID: "e-2", Kind: "notice", InReplyTo: in.MessageID, Text: "🛑 cancel sent"}}
+		}
+		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
+	})
+	d := testDoor(t, s.ClientURL())
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(300 * time.Millisecond); cancel() }()
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) {}, nil)
+	var gaveUp *consoleTurnGaveUp
+	if !errors.As(err, &gaveUp) || !errors.Is(err, context.Canceled) || gaveUp.outcome != "🛑 cancel sent" {
+		t.Fatalf("turn err = %v", err)
+	}
+	if len(*got) != 2 || (*got)[1].Kind != "cancel" || (*got)[1].Cancel != (*got)[0].MessageID || (*got)[0].Deadline != 0 {
+		t.Fatalf("frames = %+v, want the turn (no deadline: the context had none) and its cancel", *got)
+	}
+}

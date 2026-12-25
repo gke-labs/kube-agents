@@ -217,7 +217,28 @@ type ConsoleInFrame struct {
 	// to .out alone. The web console, which can't read .out, names a random
 	// one on every frame, and reads what it missed through the read route.
 	ReplySubject string `json:"replySubject,omitempty"`
+	// Cancel, on a frame of kind "cancel", names the messageId of a turn
+	// this client gave up waiting on (#10021): the gateway cancels the chain
+	// that turn started, if it is still the running one, or takes the turn
+	// out of the session cap's line if it is parked there, and does nothing
+	// else (no card stop, no other task). A cancel frame carries no text.
+	// Only on .in; a .confirm frame of kind "cancel" is dropped.
+	Cancel string `json:"cancel,omitempty"`
+	// Deadline, on a turn frame, is the time this client stops waiting for
+	// the turn's answer, in Unix milliseconds (#10021). The gateway records
+	// it on the chain the turn starts and cancels that chain itself once it
+	// passes, in case the client's cancel frame is lost. One in the past, or
+	// further ahead than consoleDeadlineMax, is ignored.
+	Deadline int64 `json:"deadline,omitempty"`
 }
+
+// consoleFrameKindCancel is ConsoleInFrame.Kind for a cancel of a turn the
+// client gave up on (ConsoleInFrame.Cancel).
+const consoleFrameKindCancel = "cancel"
+
+// consoleDeadlineMax bounds how far ahead a turn frame's Deadline may be:
+// the reply subject's lifetime, past which the client hears nothing anyway.
+const consoleDeadlineMax = consoleReplyTTL
 
 // consoleReplyTTL bounds how long a turn's reply subject keeps receiving the
 // conversation's output. A turn configured to run longer, or a card's report
@@ -673,11 +694,21 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		return InboundMessage{}, "", false
 	}
 	// kind is sender-chosen too, so it is logged bounded, by the same cap.
-	if f.Kind != "" && f.Kind != "text" {
+	cancelFrame := f.Kind == consoleFrameKindCancel && parts[3] == consoleInSuffix
+	if f.Kind != "" && f.Kind != "text" && !cancelFrame {
 		a.log.Warn("console frame dropped", "reason", "unknown kind", "kind", truncateRunes(f.Kind, consoleMessageIDCap), "conversation", conversation, "messageId", f.MessageID)
 		return InboundMessage{}, "", false
 	}
+	if cancelFrame && (f.Cancel == "" || len(f.Cancel) > consoleMessageIDCap) {
+		a.log.Warn("console frame dropped", "reason", "cancel names no turn", "conversation", conversation, "messageId", f.MessageID)
+		return InboundMessage{}, "", false
+	}
 	text := strings.TrimSpace(f.Text)
+	if cancelFrame {
+		// The cancel is the frame's whole meaning; any text it carries is
+		// not an ask and is not read.
+		text = "stop"
+	}
 	if text == "" {
 		a.log.Warn("console frame dropped", "reason", "empty text", "conversation", conversation, "messageId", f.MessageID)
 		return InboundMessage{}, "", false
@@ -729,6 +760,16 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 	}
 	if parts[3] == consoleConfirmSuffix {
 		msg.Intent = IntentConfirm
+	}
+	if cancelFrame {
+		msg.Intent, msg.ConsoleCancelTurn = IntentCancel, f.Cancel
+	} else if f.Deadline > 0 {
+		deadline := time.UnixMilli(f.Deadline).UTC()
+		if now := a.clock(); deadline.After(now) && deadline.Sub(now) <= consoleDeadlineMax {
+			msg.ConsoleDeadline = deadline
+		} else {
+			a.log.Warn("console turn deadline ignored: past, or beyond the bound", "conversation", conversation, "messageId", f.MessageID)
+		}
 	}
 	if len(text) > consoleTextCap {
 		a.log.Warn("console frame dropped", "reason", "oversize", "conversation", conversation, "messageId", f.MessageID, "bytes", len(text))
