@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,7 +95,7 @@ func TestKubePathSendsTheBearerOnlyThroughTheTunnelsDialer(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Setenv(EnvMCPToken, "")
 	res := srv.CallTool(context.Background(), ToolConnectDeployment, json.RawMessage(`{"deployment":"d"}`))
-	if res.IsError || res.Content[0].Text != "status ok" {
+	if res.IsError || !strings.Contains(res.Content[0].Text, "status ok") {
 		t.Fatalf("connect_deployment over the stream tunnel: %+v", res)
 	}
 	if got := <-auth; got != "Bearer kube-secret-token" {

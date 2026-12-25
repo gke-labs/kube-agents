@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -99,7 +100,85 @@ const (
 	// StreamingStepContinuePrefix marks a tool response whose remote A2A task is still streaming.
 	StreamingStepContinuePrefix = "STREAMING_STEP_CONTINUE: "
 	// staleStreamingTaskAge is how long a tracked task no call has touched is kept.
-	staleStreamingTaskAge = 10 * time.Minute
+	staleStreamingTaskAge        = 10 * time.Minute
+	maxRemoteToolAttempts        = 2
+	maxSwarmQueryAttempts        = 2
+	maxHTTPErrorBodyBytes        = 4096
+	gkeConsoleClusterURLFormat   = "https://console.cloud.google.com/kubernetes/clusters/details/%s/%s/details?project=%s"
+	defaultDeploymentDisplayName = "kube-agents"
+	defaultPlatformNamespace     = "kubeagents-system"
+	platformConsumerName         = "bridge-platform"
+	platformConsumerProblemKey   = "consumer tasks/bridge-platform:"
+	stalledWaitingNextStepMarker = "waiting for next step from"
+	submittedStatusMarker        = "**submitted**"
+	disconnectedStatusMarker     = ", disconnected"
+	toolActivityHeadingMarker    = "**tool activity**"
+	thoughtHeadingMarker         = "**thought**"
+	progressHeadingMarker        = "**progress**"
+	cardStatusHeadingMarker      = "**card status**"
+	inlineToolMarker             = "tool:"
+	problemsSectionHeading       = "### problems"
+	sandboxErrorMarker           = "sandbox"
+	notFoundErrorMarker          = "not found"
+)
+
+var (
+	blankClusterPlaceholders = []string{
+		"on cluster `\u2014`",
+		"on cluster `\u2013`",
+		"on cluster `-`",
+		"on cluster \u2014",
+		"on cluster \u2013",
+	}
+	platformConsumerOfflineMarkers = []string{
+		"| false |",
+		"bound: false",
+		"unbound",
+		"offline",
+		"consumer not found",
+	}
+	staleTunnelErrorMarkers = []string{
+		"eof",
+		"broken pipe",
+		"connection reset",
+		"connection refused",
+		"closed network connection",
+		"creating port-forward",
+		"opening port-forward",
+		"port-forward:",
+		"reading port-forward error stream",
+		"timed out after",
+		"timeout occurred",
+		"failed to find sandbox",
+		"transport down",
+	}
+	preSendTunnelErrorMarkers = []string{
+		"creating port-forward",
+		"opening port-forward",
+		"timed out after",
+		"timeout occurred",
+		"failed to find sandbox",
+	}
+)
+
+var (
+	// connectionStatusTimeout bounds connection_status RPCs so a dead or wedged tunnel
+	// fails fast instead of hanging for minutes.
+	connectionStatusTimeout = 10 * time.Second
+	// swarmQueryTimeout bounds /mcp/swarm status polls.
+	swarmQueryTimeout = 8 * time.Second
+	// connectVersionEnrichTimeout bounds GitHub release enrichment during connect_deployment.
+	connectVersionEnrichTimeout = 2 * time.Second
+	// idleTunnelProbeThreshold triggers a quick health probe before reusing a tunnel that
+	// has been idle longer than this window.
+	idleTunnelProbeThreshold = 2 * time.Minute
+	// idleTunnelProbeTimeout bounds the pre-request idle liveness probe.
+	idleTunnelProbeTimeout = 3 * time.Second
+	// stalledSubmittedThreshold is how long a streamed task may sit in submitted state with
+	// no steps before the bridge checks @platform health and surfaces a diagnostic warning.
+	stalledSubmittedThreshold = 20 * time.Second
+	// stalledPreflightTimeout bounds the diagnostic connection_status probe for stalled tasks.
+	stalledPreflightTimeout = 4 * time.Second
 )
 
 type (
@@ -267,6 +346,7 @@ type gatewayBridgeSession struct {
 	bearerToken string
 	httpClient  *http.Client
 	closed      bool
+	lastSuccess atomic.Int64
 }
 
 func validateDirectMCPURL(rawURL string) (string, error) {
@@ -347,13 +427,15 @@ func connectGatewayBridge(ctx context.Context, cluster ClusterAccess, prof Deplo
 			IdleConnTimeout:     90 * time.Second,
 		}}
 	}
-	return &gatewayBridgeSession{
+	sess := &gatewayBridgeSession{
 		profile:     prof,
 		tunnel:      tun,
 		baseURL:     baseURL,
 		bearerToken: bearer,
 		httpClient:  httpClient,
-	}, nil
+	}
+	sess.markSuccess()
+	return sess, nil
 }
 
 func (g *gatewayBridgeSession) Profile() DeploymentProfile {
@@ -382,6 +464,35 @@ func (g *gatewayBridgeSession) IsHealthy() bool {
 	return !closed && baseURL != ""
 }
 
+func (g *gatewayBridgeSession) markSuccess() {
+	if g == nil {
+		return
+	}
+	g.lastSuccess.Store(time.Now().UnixNano())
+}
+
+func (g *gatewayBridgeSession) isIdleBeyond(threshold time.Duration) bool {
+	if g == nil || threshold <= 0 || g.currentTunnel() == nil {
+		return false
+	}
+	last := g.lastSuccess.Load()
+	if last <= 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, last)) > threshold
+}
+
+// ensureLiveBeforeRequest probes a tunnel that has been idle beyond idleTunnelProbeThreshold
+// so a stale SPDY connection is restarted before the real tool request hits it.
+func (g *gatewayBridgeSession) ensureLiveBeforeRequest(ctx context.Context) {
+	if g == nil || !g.isIdleBeyond(idleTunnelProbeThreshold) {
+		return
+	}
+	if !g.WaitForHealthy(ctx, idleTunnelProbeTimeout) && ctx.Err() == nil && g.httpClient != nil {
+		g.httpClient.CloseIdleConnections()
+	}
+}
+
 func (g *gatewayBridgeSession) WaitForHealthy(ctx context.Context, timeout time.Duration) bool {
 	if !g.IsHealthy() {
 		return false
@@ -396,12 +507,19 @@ func (g *gatewayBridgeSession) WaitForHealthy(ctx context.Context, timeout time.
 	if err != nil {
 		// The probe's own timeout is a tunnel failure; the caller's cancel is not.
 		if tun := g.currentTunnel(); tun != nil && ctx.Err() == nil {
+			if g.httpClient != nil {
+				g.httpClient.CloseIdleConnections()
+			}
 			tun.Restart()
 		}
 		return false
 	}
 	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	if resp.StatusCode == http.StatusOK {
+		g.markSuccess()
+		return true
+	}
+	return false
 }
 
 // currentTunnel is the session's tunnel, or nil once Close has taken it. Read it once into a
@@ -493,9 +611,42 @@ func (g *gatewayBridgeSession) callRemoteTool(
 		return "", "", "", err
 	}
 
+	g.ensureLiveBeforeRequest(ctx)
+
+	for attempt := 0; attempt < maxRemoteToolAttempts; attempt++ {
+		text, customTitle, customMarkdown, tunnelErr, preSend, callErr := g.doRemoteToolOnce(ctx, rpcPayload, onProgress)
+		if callErr == nil {
+			g.markSuccess()
+			return text, customTitle, customMarkdown, nil
+		}
+		if attempt == 0 && tunnelErr && ctx.Err() == nil && g.currentTunnel() != nil && isRetryableOnTunnelError(toolName, rawArgs, preSend) {
+			continue
+		}
+		return text, customTitle, customMarkdown, callErr
+	}
+	return "", "", "", errors.New("a2a-mcp request failed after tunnel restart")
+}
+
+func (g *gatewayBridgeSession) restartTunnelForTransportError(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if tun := g.currentTunnel(); tun != nil {
+		if g.httpClient != nil {
+			g.httpClient.CloseIdleConnections()
+		}
+		tun.Restart()
+	}
+}
+
+func (g *gatewayBridgeSession) doRemoteToolOnce(
+	ctx context.Context,
+	rpcPayload []byte,
+	onProgress func(step int, msg string),
+) (text, customTitle, customMarkdown string, tunnelErr, preSend bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+remoteMCPPath, bytes.NewReader(rpcPayload))
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, false, err
 	}
 	req.Header.Set("Content-Type", contentTypeJSON)
 	req.Header.Set("Accept", contentTypeNDJSON)
@@ -510,16 +661,21 @@ func (g *gatewayBridgeSession) callRemoteTool(
 	if err != nil {
 		// The caller's own cancel or deadline says nothing about the tunnel, and restarting it
 		// would reset every other stream on the shared connection (a concurrent stop among them).
-		if tun := g.currentTunnel(); tun != nil && ctx.Err() == nil {
-			tun.Restart()
-		}
-		return "", "", "", err
+		g.restartTunnelForTransportError(ctx)
+		return "", "", "", isStaleTunnelError(err), isPreSendTunnelError(err), err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", "", "", fmt.Errorf("a2a-mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+		httpErr := fmt.Errorf("a2a-mcp HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		if isStaleTunnelError(httpErr) {
+			g.restartTunnelForTransportError(ctx)
+			// An HTTP status response means the request already reached a2a-mcp, so never
+			// classify it as preSend (which would allow mutating tools to double-submit).
+			return "", "", "", true, false, httpErr
+		}
+		return "", "", "", false, false, httpErr
 	}
 
 	var finalResp rpcResponse
@@ -556,28 +712,28 @@ func (g *gatewayBridgeSession) callRemoteTool(
 			gotFinal = true
 		}
 	}
-	if err := scanner.Err(); err != nil && !gotFinal {
-		return "", "", "", fmt.Errorf("reading a2a-mcp response: %w", err)
+	if scanErr := scanner.Err(); scanErr != nil && !gotFinal {
+		g.restartTunnelForTransportError(ctx)
+		return "", "", "", true, false, fmt.Errorf("reading a2a-mcp response: %w", scanErr)
 	}
 	if !gotFinal {
-		return "", "", "", fmt.Errorf("empty JSON-RPC response from a2a-mcp")
+		g.restartTunnelForTransportError(ctx)
+		return "", "", "", true, false, fmt.Errorf("empty JSON-RPC response from a2a-mcp")
 	}
 	if finalResp.Error != nil {
-		return "", "", "", fmt.Errorf("%s (code %d)", finalResp.Error.Message, finalResp.Error.Code)
+		return "", "", "", false, false, fmt.Errorf("%s (code %d)", finalResp.Error.Message, finalResp.Error.Code)
 	}
 	rawRes, err := json.Marshal(finalResp.Result)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, false, err
 	}
 	var toolRes mcpproto.CallToolResult
 	if err := json.Unmarshal(rawRes, &toolRes); err != nil {
-		return "", "", "", err
+		return "", "", "", false, false, err
 	}
-	text := ""
 	if len(toolRes.Content) > 0 {
 		text = toolRes.Content[0].Text
 	}
-	var customTitle, customMarkdown string
 	var customEnv struct {
 		Custom bool   `json:"_custom_tool_result"`
 		Title  string `json:"title"`
@@ -590,9 +746,75 @@ func (g *gatewayBridgeSession) callRemoteTool(
 		customMarkdown = customEnv.MD
 	}
 	if toolRes.IsError {
-		return text, customTitle, customMarkdown, fmt.Errorf("%s", text)
+		return text, customTitle, customMarkdown, false, false, fmt.Errorf("%s", text)
 	}
-	return text, customTitle, customMarkdown, nil
+	return text, customTitle, customMarkdown, false, false, nil
+}
+
+// isStaleTunnelError reports whether err indicates a dropped, timed-out, or replaced
+// port-forward / pod sandbox connection.
+func isStaleTunnelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range staleTunnelErrorMarkers {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return strings.Contains(msg, sandboxErrorMarker) && strings.Contains(msg, notFoundErrorMarker)
+}
+
+// isPreSendTunnelError reports whether a tunnel failure happened during dial/stream setup
+// (before the remote MCP HTTP handler could have accepted the request).
+func isPreSendTunnelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range preSendTunnelErrorMarkers {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return strings.Contains(msg, sandboxErrorMarker) && strings.Contains(msg, notFoundErrorMarker)
+}
+
+// isRetryableOnTunnelError reports whether a single transparent retry after restarting a stale
+// tunnel is safe for toolName with rawArgs. Read-only/idempotent tools always retry once;
+// mutating tools only retry when the error happened before the HTTP request reached the pod.
+func isRetryableOnTunnelError(toolName string, rawArgs json.RawMessage, preSend bool) bool {
+	if preSend {
+		return true
+	}
+	switch toolName {
+	case ToolConnectionStatus, ToolReadTopics, ToolPollEvents:
+		return true
+	case ToolTaskControl:
+		var a struct {
+			Action string `json:"action"`
+		}
+		if len(rawArgs) > 0 {
+			_ = json.Unmarshal(rawArgs, &a)
+		}
+		act := strings.ToLower(strings.TrimSpace(a.Action))
+		return act == "" || act == taskActionGet
+	case ToolManageSession:
+		var a struct {
+			Action string `json:"action"`
+		}
+		if len(rawArgs) > 0 {
+			_ = json.Unmarshal(rawArgs, &a)
+		}
+		act := strings.ToLower(strings.TrimSpace(a.Action))
+		return act == "" || act == actionList || act == actionHelp
+	default:
+		return false
+	}
 }
 
 // calledConversation is the local conversation alias a forwarded call names: its conversation
@@ -612,24 +834,58 @@ func (g *gatewayBridgeSession) queryRemoteSwarm(ctx context.Context, swarmReq an
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+remoteMCPSwarmPath, bytes.NewReader(payload))
-	if err != nil {
-		return err
+	qCtx := ctx
+	if swarmQueryTimeout > 0 {
+		var cancel context.CancelFunc
+		qCtx, cancel = context.WithTimeout(ctx, swarmQueryTimeout)
+		defer cancel()
 	}
-	req.Header.Set("Content-Type", contentTypeJSON)
-	if g.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+g.bearerToken)
+	g.ensureLiveBeforeRequest(qCtx)
+
+	for attempt := 0; attempt < maxSwarmQueryAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(qCtx, http.MethodPost, g.baseURL+remoteMCPSwarmPath, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", contentTypeJSON)
+		if g.bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+g.bearerToken)
+		}
+		resp, err := g.httpClient.Do(req)
+		if err != nil {
+			g.restartTunnelForTransportError(qCtx)
+			if attempt == 0 && qCtx.Err() == nil && g.currentTunnel() != nil && isStaleTunnelError(err) {
+				continue
+			}
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+			_ = resp.Body.Close()
+			httpErr := fmt.Errorf("a2a-mcp /mcp/swarm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			if isStaleTunnelError(httpErr) {
+				g.restartTunnelForTransportError(qCtx)
+				if attempt == 0 && qCtx.Err() == nil && g.currentTunnel() != nil {
+					continue
+				}
+			}
+			return httpErr
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(swarmResp)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			if isStaleTunnelError(decErr) {
+				g.restartTunnelForTransportError(qCtx)
+				if attempt == 0 && qCtx.Err() == nil && g.currentTunnel() != nil {
+					continue
+				}
+			}
+			return decErr
+		}
+		g.markSuccess()
+		return nil
 	}
-	resp, err := g.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("a2a-mcp /mcp/swarm HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return json.NewDecoder(resp.Body).Decode(swarmResp)
+	return errors.New("a2a-mcp /mcp/swarm failed after tunnel restart")
 }
 
 // Server implements the kube-agents Model Context Protocol (MCP) thin bridge over stdio.
@@ -674,6 +930,8 @@ type activeStreamingTask struct {
 	BridgeCancelled bool
 	StartedAt       time.Time
 	UpdatedAt       time.Time
+	SubmittedSince  time.Time
+	StepsObserved   bool
 }
 
 type callMetaContextKey struct{}
@@ -1407,18 +1665,23 @@ func (s *Server) handleConnectDeployment(ctx context.Context, rawArgs json.RawMe
 	if s.host != nil {
 		s.host.OnConnectDeployment(ctx, s, &prof, conv, rawArgs, meta)
 	}
-	EnrichDeploymentVersionStatus(ctx, &prof)
+	enrichCtx, cancelEnrich := context.WithTimeout(ctx, connectVersionEnrichTimeout)
+	EnrichDeploymentVersionStatus(enrichCtx, &prof)
+	cancelEnrich()
 
 	sess, err := s.connectSession(ctx, prof, sameConnectionTarget(prof, saved))
 	if err != nil {
 		return "", err
 	}
 
-	if text, _, _, rErr := sess.callRemoteTool(ctx, ToolConnectionStatus, nil, meta, s.store.Snapshot(), nil); rErr == nil && text != "" {
-		return text, nil
+	statusCtx, cancelStatus := context.WithTimeout(ctx, connectionStatusTimeout)
+	defer cancelStatus()
+	if text, _, _, rErr := sess.callRemoteTool(statusCtx, ToolConnectionStatus, nil, meta, s.store.Snapshot(), nil); rErr == nil && text != "" {
+		return enrichClusterStatusOutput(sess.Profile(), text, true), nil
 	}
-	return fmt.Sprintf("## 🔌 Connected to Kube-Agents Deployment `%s`\n\n- **Namespace / PlatformAgent**: `%s/%s`\n- **MCP Endpoint**: `%s`\n- **Active Conversation**: **`%s`** (token `console:%s`)\n",
-		prof.Name, prof.Namespace, prof.PlatformAgentName, sess.baseURL, conv.Alias, conv.Token), nil
+	banner := formatConnectBanner(sess.Profile())
+	return fmt.Sprintf("%s\n\n- **Namespace / PlatformAgent**: `%s/%s`\n- **MCP Endpoint**: `%s`\n- **Active Conversation**: **`%s`** (token `console:%s`)\n",
+		banner, prof.Namespace, prof.PlatformAgentName, sess.baseURL, conv.Alias, conv.Token), nil
 }
 
 // resolveKubeContextOverride is the kubeconfig context a connect_deployment kube_context
@@ -1451,18 +1714,90 @@ func (s *Server) resolveKubeContextOverride(kc string) (string, error) {
 }
 
 func (s *Server) handleConnectionStatus(ctx context.Context) (string, error) {
-	sess, err := s.ensureConnected(ctx)
+	statusCtx, cancel := context.WithTimeout(ctx, connectionStatusTimeout)
+	defer cancel()
+	sess, err := s.ensureConnected(statusCtx)
 	if err != nil {
 		return "", err
 	}
-	text, _, _, cErr := sess.callRemoteTool(ctx, ToolConnectionStatus, nil, CallMetaFromContext(ctx), s.store.Snapshot(), nil)
+	text, _, _, cErr := sess.callRemoteTool(statusCtx, ToolConnectionStatus, nil, CallMetaFromContext(ctx), s.store.Snapshot(), nil)
 	if cErr != nil {
 		prof := sess.Profile()
 		conv := s.ReadOnlyConversationFor(ctx, "")
 		return fmt.Sprintf("## 🔌 Kube-Agents MCP Status\n\n- **Active Deployment**: **`%s`** (`%s/%s`)\n- **MCP Endpoint**: `%s`\n- **Active Conversation**: **`%s`** (`console:%s`)\n- **Remote Status Warning**: %v\n",
 			prof.Name, prof.Namespace, prof.PlatformAgentName, sess.baseURL, conv.Alias, conv.Token, cErr), nil
 	}
-	return text, nil
+	return enrichClusterStatusOutput(sess.Profile(), text, false), nil
+}
+
+// gkeClusterConsoleURL returns the Cloud Console cluster detail URL when prof holds GKE metadata.
+func gkeClusterConsoleURL(prof DeploymentProfile) string {
+	project := strings.TrimSpace(prof.ProjectID)
+	location := strings.TrimSpace(prof.Location)
+	cluster := strings.TrimSpace(prof.ClusterName)
+	if project == "" || location == "" || cluster == "" {
+		return ""
+	}
+	return fmt.Sprintf(gkeConsoleClusterURLFormat,
+		url.PathEscape(location), url.PathEscape(cluster), url.QueryEscape(project))
+}
+
+func formatConnectBanner(prof DeploymentProfile) string {
+	name := FirstNonEmptyStr(strings.TrimSpace(prof.Name), strings.TrimSpace(prof.ClusterName), strings.TrimSpace(prof.PlatformAgentName), defaultDeploymentDisplayName)
+	var details []string
+	if kc := strings.TrimSpace(prof.KubeContext); kc != "" {
+		details = append(details, fmt.Sprintf("context `%s`", kc))
+	}
+	if ns := strings.TrimSpace(prof.Namespace); ns != "" {
+		details = append(details, fmt.Sprintf("namespace `%s`", ns))
+	}
+	if cluster := strings.TrimSpace(prof.ClusterName); cluster != "" {
+		loc := cluster
+		if proj := strings.TrimSpace(prof.ProjectID); proj != "" {
+			if region := strings.TrimSpace(prof.Location); region != "" {
+				loc = fmt.Sprintf("%s (%s/%s)", cluster, proj, region)
+			} else {
+				loc = fmt.Sprintf("%s (%s)", cluster, proj)
+			}
+		}
+		details = append(details, fmt.Sprintf("cluster `%s`", loc))
+	}
+	if consoleURL := gkeClusterConsoleURL(prof); consoleURL != "" {
+		details = append(details, fmt.Sprintf("[GKE Console](%s)", consoleURL))
+	}
+	if len(details) == 0 {
+		return fmt.Sprintf("**Connected to deployment** `%s`", name)
+	}
+	return fmt.Sprintf("**Connected to deployment** `%s` (%s)", name, strings.Join(details, ", "))
+}
+
+// enrichClusterStatusOutput fills any blank cluster placeholder (dash) from prof
+// and optionally prepends a concise deployment identity banner (used by connect_deployment).
+func enrichClusterStatusOutput(prof DeploymentProfile, text string, includeBanner bool) string {
+	clusterLabel := FirstNonEmptyStr(strings.TrimSpace(prof.ClusterName), strings.TrimSpace(prof.Name))
+	if clusterLabel != "" {
+		replacement := fmt.Sprintf("on cluster `%s`", clusterLabel)
+		if proj := strings.TrimSpace(prof.ProjectID); proj != "" {
+			if loc := strings.TrimSpace(prof.Location); loc != "" {
+				replacement = fmt.Sprintf("on cluster `%s` (`%s/%s`)", clusterLabel, proj, loc)
+			} else {
+				replacement = fmt.Sprintf("on cluster `%s` (`%s`)", clusterLabel, proj)
+			}
+		}
+		for _, placeholder := range blankClusterPlaceholders {
+			if strings.Contains(text, placeholder) {
+				text = strings.ReplaceAll(text, placeholder, replacement)
+			}
+		}
+	}
+	if !includeBanner {
+		return text
+	}
+	banner := formatConnectBanner(prof)
+	if strings.TrimSpace(text) == "" {
+		return banner
+	}
+	return banner + "\n\n" + text
 }
 
 func (s *Server) handleSendMessage(ctx context.Context, rawArgs json.RawMessage) (string, string, string, error) {
@@ -1770,6 +2105,9 @@ func (s *Server) handleTaskControl(ctx context.Context, rawArgs json.RawMessage)
 		s.registerStreamingCallStart(streamKey, taskID, owner, callerID, meta.ArtifactsDir, cancelCall)
 		txt, title, md, callErr := sess.callRemoteTool(callCtx, ToolTaskControl, rawArgs, meta, s.store.Snapshot(), progressCallbackFromContext(ctx))
 		s.finishStreamingCall(streamKey, owner, callerID, meta.ArtifactsDir, txt, callCtx.Err(), callErr)
+		if callErr == nil && act == taskActionGet {
+			txt, md = s.maybeAppendStalledPlatformDiagnostic(ctx, sess, taskID, txt, md)
+		}
 		return txt, title, md, callErr
 	}
 
@@ -1856,6 +2194,26 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 	if entry != nil && knownTaskID == "" {
 		knownTaskID = entry.TaskID
 	}
+	var prevSubmittedSince time.Time
+	var prevStepsObserved bool
+	if entry != nil {
+		if !entry.SubmittedSince.IsZero() {
+			prevSubmittedSince = entry.SubmittedSince
+		}
+		prevStepsObserved = entry.StepsObserved
+	}
+	if (prevSubmittedSince.IsZero() || !prevStepsObserved) && knownTaskID != "" {
+		for _, st := range s.activeStreamingTasks {
+			if st != nil && sameTaskRef(st.TaskID, knownTaskID) {
+				if prevSubmittedSince.IsZero() && !st.SubmittedSince.IsZero() {
+					prevSubmittedSince = st.SubmittedSince
+				}
+				if st.StepsObserved {
+					prevStepsObserved = true
+				}
+			}
+		}
+	}
 	delete(s.activeStreamingTasks, key)
 	// The same task may be tracked under its other spelling ("task:<addressee>/<id>" from a
 	// send, "task:<id>" from a get): this answer supersedes those entries too. Only the call's
@@ -1895,14 +2253,25 @@ func (s *Server) finishStreamingCall(key, convAlias, hostConvID, artifactsDir, r
 
 	if isContinue && callErr == nil && knownTaskID != "" {
 		now := time.Now()
+		stepsObserved := prevStepsObserved || !isTaskSubmittedWithNoSteps(responseText)
+		submittedSince := time.Time{}
+		if !stepsObserved {
+			if !prevSubmittedSince.IsZero() {
+				submittedSince = prevSubmittedSince
+			} else {
+				submittedSince = now
+			}
+		}
 		s.activeStreamingTasks["task:"+knownTaskID] = &activeStreamingTask{
-			TaskID:       knownTaskID,
-			ConvAlias:    convAlias,
-			HostConvID:   hostConvID,
-			ArtifactsDir: artifactsDir,
-			InFlight:     false,
-			StartedAt:    now,
-			UpdatedAt:    now,
+			TaskID:         knownTaskID,
+			ConvAlias:      convAlias,
+			HostConvID:     hostConvID,
+			ArtifactsDir:   artifactsDir,
+			InFlight:       false,
+			StartedAt:      now,
+			UpdatedAt:      now,
+			SubmittedSince: submittedSince,
+			StepsObserved:  stepsObserved,
 		}
 	}
 	s.mu.Unlock()
@@ -1957,8 +2326,9 @@ func (s *Server) taskOwnerConversation(taskID string) string {
 // "Task `<addressee>/<id>` carries the turn, but reading it failed: ...".
 // Both regexes are matched against serverTaskLine only, never the whole text.
 var (
-	runningTaskRefRegex       = regexp.MustCompile("^(?:Task `([^`\\s]+)`: \\*\\*[^*\\n]+\\*\\* \\(still running|" + StreamingStepContinuePrefix + "Task `([^`\\s]+)` is actively running|Task `([^`\\s]+)` carries the turn, but reading it failed)")
-	taskSessionWorkerRefRegex = regexp.MustCompile("^(?:" + StreamingStepContinuePrefix + ")?Task `(((?:chat|s)-[A-Za-z0-9_-]+)/task-[A-Za-z0-9_-]+)`")
+	runningTaskRefRegex             = regexp.MustCompile("^(?:Task `([^`\\s]+)`: \\*\\*[^*\\n]+\\*\\* \\(still running|" + StreamingStepContinuePrefix + "Task `([^`\\s]+)` is actively running|Task `([^`\\s]+)` carries the turn, but reading it failed)")
+	taskSessionWorkerRefRegex       = regexp.MustCompile("^(?:" + StreamingStepContinuePrefix + ")?Task `(((?:chat|s)-[A-Za-z0-9_-]+)/task-[A-Za-z0-9_-]+)`")
+	waitingForAgentToolSummaryRegex = regexp.MustCompile(`toolsummary: "waiting for @[^"]+ response(?: \(elapsed [^"]+\))?"`)
 )
 
 // serverTaskLine is the in-cluster server's own task line in a tool response: the line a
@@ -2323,6 +2693,102 @@ func (s *Server) runKeepAliveLoop(ctx context.Context) {
 	}
 }
 
+func isTaskSubmittedWithNoSteps(text string) bool {
+	taskLine := strings.ToLower(serverTaskLine(text))
+	if strings.Contains(taskLine, submittedStatusMarker) {
+		return true
+	}
+	if strings.HasPrefix(text, StreamingStepContinuePrefix) {
+		lower := strings.ToLower(text)
+		if strings.Contains(lower, stalledWaitingNextStepMarker) &&
+			waitingForAgentToolSummaryRegex.MatchString(lower) &&
+			!strings.Contains(lower, toolActivityHeadingMarker) &&
+			!strings.Contains(lower, thoughtHeadingMarker) &&
+			!strings.Contains(lower, progressHeadingMarker) &&
+			!strings.Contains(lower, cardStatusHeadingMarker) &&
+			!strings.Contains(lower, inlineToolMarker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) taskSubmittedSince(taskID string) time.Time {
+	if s == nil || taskID == "" {
+		return time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.activeStreamingTasks {
+		if st != nil && sameTaskRef(st.TaskID, taskID) && !st.SubmittedSince.IsZero() {
+			return st.SubmittedSince
+		}
+	}
+	return time.Time{}
+}
+
+// maybeAppendStalledPlatformDiagnostic checks @platform health when a streamed task remains
+// queued in submitted state beyond stalledSubmittedThreshold, so callers see an immediate
+// diagnostic instead of looping silently while bridge-platform is offline.
+func (s *Server) maybeAppendStalledPlatformDiagnostic(ctx context.Context, sess *gatewayBridgeSession, taskID, text, md string) (string, string) {
+	if s == nil || sess == nil || stalledSubmittedThreshold <= 0 || !isTaskSubmittedWithNoSteps(text) {
+		return text, md
+	}
+	since := s.taskSubmittedSince(taskID)
+	if since.IsZero() {
+		return text, md
+	}
+	stalledFor := time.Since(since)
+	if stalledFor < stalledSubmittedThreshold {
+		return text, md
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, stalledPreflightTimeout)
+	defer cancel()
+	statusText, _, _, statusErr := sess.callRemoteTool(probeCtx, ToolConnectionStatus, nil, CallMeta{}, s.store.Snapshot(), nil)
+	if !platformAppearsOffline(statusText, statusErr) {
+		return text, md
+	}
+	prof := sess.Profile()
+	ns := FirstNonEmptyStr(strings.TrimSpace(prof.Namespace), defaultPlatformNamespace)
+	warn := fmt.Sprintf("\n\n⚠️ **Platform health warning**: Task `%s` has been queued in `submitted` state for %s and `@platform` (`%s`) currently appears offline or unbound. Check the platform-agent pods in namespace `%s` or retry once healthy.",
+		taskID, stalledFor.Round(time.Second), platformConsumerName, ns)
+	text += warn
+	if md != "" {
+		md += warn
+	}
+	return text, md
+}
+
+func platformAppearsOffline(statusText string, statusErr error) bool {
+	if statusErr != nil {
+		return false
+	}
+	lower := strings.ToLower(statusText)
+	if strings.Contains(lower, disconnectedStatusMarker) {
+		return true
+	}
+	inProblems := false
+	for line := range strings.SplitSeq(lower, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "### ") {
+			inProblems = trimmed == problemsSectionHeading
+			continue
+		}
+		if !strings.Contains(trimmed, platformConsumerName) {
+			continue
+		}
+		if inProblems || strings.Contains(trimmed, platformConsumerProblemKey) {
+			return true
+		}
+		for _, marker := range platformConsumerOfflineMarkers {
+			if strings.Contains(trimmed, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) keepAliveTick(ctx context.Context) {
 	if s == nil || ctx.Err() != nil {
 		return
@@ -2337,6 +2803,10 @@ func (s *Server) keepAliveTick(ctx context.Context) {
 	}
 	if !skipAutoConnect && (sess == nil || !sess.IsHealthy()) {
 		s.ensureConnectedAsync()
+		return
+	}
+	if sess != nil && sess.IsHealthy() && sess.isIdleBeyond(idleTunnelProbeThreshold) {
+		_ = sess.WaitForHealthy(ctx, keepAliveProbeTimeout)
 	}
 }
 
