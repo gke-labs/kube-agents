@@ -5,8 +5,8 @@
 // for its answer, manage persistent /session workers, read and stop tasks,
 // read the card reports that arrive after an answer (poll_events), read
 // blackboard topics, and inspect or download the GitHub pull requests an
-// agent filed. It relays notifications/progress frames as live progress, but
-// the in-cluster server sends none yet: a turn's result shows when it ends.
+// agent filed. It relays notifications/progress frames and emits progress
+// updates while coalescing no-op streaming step polls.
 //
 // It is a thin client of the in-cluster a2a-mcp server (<agent>-a2a-mcp:8089):
 // it forwards tool calls over HTTP/NDJSON (a2a/mcpproto) and manages local

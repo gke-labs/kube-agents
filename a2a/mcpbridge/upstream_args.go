@@ -160,7 +160,16 @@ func parseWaitSeconds(v any) (float64, error) {
 // is for, resolved from the bridge's alias or console token to the alias the server knows.
 // The wait is read as send_message's is (parseWaitSeconds) and sent as whole seconds; a value
 // that is not a number is an error.
+type stopTarget struct {
+	value   string
+	isToken bool
+}
+
 func serverTaskControlArgs(raw json.RawMessage, stopConversation string) (json.RawMessage, error) {
+	return serverTaskControlArgsWithTarget(raw, stopTarget{value: stopConversation})
+}
+
+func serverTaskControlArgsWithTarget(raw json.RawMessage, target stopTarget) (json.RawMessage, error) {
 	args := map[string]any{}
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &args)
@@ -188,8 +197,13 @@ func serverTaskControlArgs(raw json.RawMessage, stopConversation string) (json.R
 	if act != "" {
 		args["action"] = act
 	}
-	if act == taskActionStop && stopConversation != "" {
-		args["conversation"] = stopConversation
+	if act == taskActionStop && target.value != "" {
+		if target.isToken {
+			args["conversation_token"] = target.value
+			delete(args, "conversation")
+		} else {
+			args["conversation"] = target.value
+		}
 	}
 	return json.Marshal(args)
 }
@@ -231,14 +245,14 @@ func (s *Server) upstreamArgs(ctx context.Context, toolName string, rawArgs json
 		if taskActionAwaitsServer(act) {
 			return nil, errTaskActionNotSupported(act)
 		}
-		stopConversation := ""
+		var stopTgt stopTarget
 		if act == taskActionStop || act == taskActionCancel {
 			var err error
-			if stopConversation, err = s.stopConversationAlias(ctx, args.Conversation, strings.TrimSpace(args.TaskID)); err != nil {
+			if stopTgt, err = s.stopConversationTarget(ctx, args.Conversation, strings.TrimSpace(args.TaskID)); err != nil {
 				return nil, err
 			}
 		}
-		return serverTaskControlArgs(rawArgs, stopConversation)
+		return serverTaskControlArgsWithTarget(rawArgs, stopTgt)
 	case ToolManageSession:
 		var args struct {
 			Action string `json:"action"`
@@ -320,12 +334,16 @@ func serverPollEventsArgs(raw json.RawMessage, conversation, serverToken string)
 // present and not null, must be a string: a value of another type is refused rather than read as
 // absent, which would poll the active conversation instead of the one the caller named.
 func pollEventsConversationArgs(raw json.RawMessage) (conversation, token string, err error) {
+	return conversationArgsForTool(ToolPollEvents, raw)
+}
+
+func conversationArgsForTool(toolName string, raw json.RawMessage) (conversation, token string, err error) {
 	if len(raw) == 0 {
 		return "", "", nil
 	}
 	var args map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return "", "", fmt.Errorf("invalid poll_events arguments: %v", err)
+		return "", "", fmt.Errorf("invalid %s arguments: %v", toolName, err)
 	}
 	read := func(key string) (string, error) {
 		v, ok := args[key]
