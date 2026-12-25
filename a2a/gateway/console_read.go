@@ -173,7 +173,8 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	if ask.Before != "" {
 		// A cursor pages a report op or the run op, each with its own kind, and
 		// a bad one is refused, never read as the first page (#10223). The run
-		// op reads its step cursor itself (consoleRun).
+		// op reads its cursors itself (consoleRun): a step cursor for a run
+		// read from TASKS, or a kept-record cursor (#10231), never a report's.
 		switch op {
 		case lib.ConsoleReadScheduled, lib.ConsoleReadAlerts:
 			if before, err = lib.ParseConsoleReportCursor(ask.Before); err != nil {

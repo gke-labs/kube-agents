@@ -735,7 +735,7 @@ func TestNoPermitOmitsTheClaim(t *testing.T) {
 // The unattended write permit rides only on a builtin schedule trigger that
 // binds its stream, and never beside the confirmed permit
 // (docs/designs/unattended-write-permit.md, rows 1 and 2): never beside the
-// two event triggers the triage profile takes, so no write opt-in reaches a
+// event triggers the triage profile takes, so no write opt-in reaches a
 // run of that profile. Mint and Verify
 // share the check, so Mint refuses each shape as well; the parity fixtures
 // hold Verify and the Python verifier to the same verdicts.
@@ -778,6 +778,7 @@ func TestTheUnattendedWritePermitNeedsAScheduleTriggerWithItsStream(t *testing.T
 		"no trigger":                                     proxy(only, nil),
 		"a collector trigger":                            proxy(only, &Trigger{Name: "stall-watch", Origin: TriggerOriginBuiltin}),
 		"the event watcher's trigger":                    proxy(only, &Trigger{Name: "event-watcher/k8s-event", Origin: TriggerOriginBuiltin}),
+		"the event watcher's stockout trigger":           proxy(only, &Trigger{Name: "event-watcher/ccc-stockout", Origin: TriggerOriginBuiltin}),
 		"the drift detector's trigger":                   proxy(only, &Trigger{Name: "drift-detector/gitops-drift", Origin: TriggerOriginBuiltin}),
 		"a schedule trigger with no stream":              proxy(only, &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin}),
 		"a schedule trigger with a script and no stream": proxy(only, &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Script: "nightly"}),
