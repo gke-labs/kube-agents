@@ -364,7 +364,9 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # them (--merge-records), which reads no cluster.
 # fleet_waste.py splits the same way for the waste audit: each cluster child
 # prints its cluster's record (--cluster-record), and the parent merges them
-# into the sweep's manifest (--merge-records), reading nothing.
+# into the sweep's manifest (--merge-records), reading nothing. The merge
+# imports cluster_set.py, the reader of the scope's cluster set file the
+# worker writes (KA_SCOPE_CLUSTER_SET_FILE, its --cluster-set, #10284).
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -472,14 +474,16 @@ RUN cd /opt/kube-agents/scripts/helpers \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
 # The weekday recap (eod_report_generator.py, #10605), on the same terms: it
 # reads the events ledger through the broker's recap route with
-# credential_proxy_client, copied above, and imports nothing else of the
-# repository. The admission policy pins its entry to this path too.
+# credential_proxy_client, and publishes its run's ring entry and latest on its
+# own stream with report_status, under the install's store key
+# (gitops_workspace, repo_ref), all four copied above; it imports nothing else
+# of the repository. The admission policy pins its entry to this path too.
 COPY --chmod=0755 agents/platform/scripts/eod_report_generator.py /opt/kube-agents/scripts/helpers/eod_report_generator.py
 RUN cd /opt/kube-agents/scripts/helpers \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' eod_report_generator.py \
     && test "$(head -n 1 eod_report_generator.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' eod_report_generator.py)" = 'root 755' \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client, report_status, gitops_workspace, repo_ref" \
     && PYTHONDONTWRITEBYTECODE=1 ./eod_report_generator.py --help | grep -q -- --window-hours
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile

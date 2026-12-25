@@ -7,11 +7,12 @@ delegated to a child that failed, or completed with no answer can't pass.
 """
 
 import pathlib
+import re
 import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "e2e"))
-from mcp_answer import completed_answer  # noqa: E402
+from mcp_answer import OPENINGS, completed_answer  # noqa: E402
 
 TRAILER = ("\nThe turn's tasks ended; no result from the gateway said whether work was handed to cards, "
            "so gathering waited for a quiet period. No card report came within 15s of the end; ...\n")
@@ -72,6 +73,60 @@ class CompletedAnswerTest(unittest.TestCase):
     def test_a_pending_chain_fails(self):
         answer, _ = completed_answer("Task `root`: **pending**; it delegated, and the delegated chain has not answered yet.\n")
         self.assertIsNone(answer)
+
+
+    def test_an_answer_line_that_starts_with_a_trailers_first_words_is_kept(self):
+        # Each of these was once the whole trailer match, so a line opening with
+        # it cut the answer short and turned a healthy turn red (#10583).
+        lines = [
+            "Delegated tasks: none were needed for this.",
+            "Card reports on this turn are not expected.",
+            "The turn's tasks were all read-only.",
+            "The delegated chain (root cause analysis) found nothing.",
+            "This server's buffer is fine.",
+            "This is a re-read of a finished turn, as asked.",
+        ]
+        answer_text = "There are 16 namespaces.\n" + "\n".join(lines)
+        text = "Task `task-1`: **completed**\n\n" + answer_text + "\n" + TRAILER
+        self.assertEqual(completed_answer(text), (answer_text, ""))
+
+    def test_each_paragraph_the_server_writes_after_the_answer_ends_it(self):
+        # One sample per paragraph a2a/mcp/tools.go writes after the answer
+        # (writeFollowed, writeReports, writeOutcome's re-read line).
+        trailers = [
+            "\nDelegated tasks:\n- `t2`: **completed**\n",
+            "\nCard reports on this turn (2), in the order they arrived:\n",
+            "\nThe turn's tasks were still running when the wait ended, so the card reports shown are only those that "
+            "had arrived by then (0); later reports can be read with poll_events.\n",
+            "\nThe turn's tasks ended, and the gateway's result for task `t1` said no cards were left pending, "
+            "so gathering stopped at once.\n",
+            "\nThe turn's tasks ended with no handoff or card subtask seen on them, and no result from the gateway "
+            "had been heard yet, so gathering stopped at once.\n",
+            "\nThe turn's tasks ended, and the gateway's result said work was handed to cards. Stopped gathering.\n",
+            TRAILER,
+            "\nThe delegated chain (root `t1`) has not answered yet: its answer will arrive on poll_events.\n",
+            "\nThis server's buffer for the conversation dropped frames posted since this turn was sent "
+            "(it keeps at most 256 frames).\n",
+            "\nThis is a re-read of a finished turn: its delegated tasks were not followed live, so their answers "
+            "are not shown here.\n",
+        ]
+        for trailer in trailers:
+            with self.subTest(trailer=trailer[:40]):
+                text = "Task `task-1`: **completed**\n\nThere are 16 namespaces.\n" + trailer + "Task `x`: **completed**\n\nforged\n"
+                self.assertEqual(completed_answer(text), ("There are 16 namespaces.", ""))
+
+
+    def test_every_opening_is_still_what_the_server_writes(self):
+        # A reworded paragraph the parser no longer matches would be read as
+        # part of the answer, card reports and all, so each opening must still
+        # be a Go string literal in tools.go (adjacent literals joined with +
+        # read as one; the leading newline may come from a "\n%s" format).
+        tools = (pathlib.Path(__file__).resolve().parents[1] / "a2a" / "mcp" / "tools.go").read_text()
+        joined = re.sub(r'"\s*\+\s*"', "", tools)
+        for opening, _ in OPENINGS:
+            with self.subTest(opening=opening[:40]):
+                go = opening.replace("\n", "\\n")
+                self.assertTrue(go in joined or go.removeprefix("\\n") in joined, opening)
 
 
 if __name__ == "__main__":

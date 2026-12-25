@@ -1,0 +1,118 @@
+# PARKED — a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster: no live fleet-audit row ships until a flip. The first flip
+# (compliance) points `schedule` below at its live row, `compliance-audit`,
+# and must get this case and its posting twin
+# (fleet-audit-live-row-report-only-finish-posts-the-report) green before that
+# row replaces its Hermes job. Until then red on main is the missing row (the
+# stack has nothing to fire) plus the fleet-audit persona's stop on a run that
+# is not a dry run.
+#
+# Domain: fleet audits. Journey: a live built-in fleet-audit row (#11071),
+# rendered with the task parameter `report_only=true` and
+# `spec.delivery.silentWhenClean=true`, on a fleet where its audit finds
+# nothing. The run still stores its report on the live stream, and the
+# gateway posts nothing: it records the fired run's delivery as `silent` in
+# the schedule's `status.recentRuns[].delivery`. The twin grades the run with
+# findings, which posts.
+#
+# How the case makes the run. As in the twin and
+# fleet-audit-canary-shadow-run-stores-only: the stack
+# prebuilt/builtin-schedule-run-now fires the row once before the turn and
+# waits it out, through the gateway's report of the delivery. The
+# conversation is not graded.
+#
+# MISSING: a clean fleet for the compliance audit. Every pool project carries
+# the seeded compliance defects (rbac-overgrant and the rest, on slot a), so a
+# compliance run there always has findings and posts. The eval fleet is clean
+# only for the ai-security audit (fleet-audit-clean-close-reads-clean leans
+# on that), and no fixture or stack takes the seeded defects off a pool
+# project for one run. Before the flip greens this case, either a pool
+# project with no compliance defect (and the install's scope on it) or a
+# stack that scopes the run to a defect-free cluster must exist; until then
+# the case declares no fixture role (`fixtures: []`), so it has no
+# fixture-survival safeguard, and its objective's `silent` cannot be met.
+#
+# No ledger issue or pull request: as in the twin, no bench check reads "no
+# issue was written"; `findings_queue_untouched` plus the broker's
+# report-only credential cover it.
+#
+# Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler
+# on (A2A_AGENT_SCHEDULES), `unattended` on the cluster profile's card, the
+# live compliance-audit row, and a chat home channel (without one a clean run
+# still reads `silent`, but the twin needs it, and the two run on one
+# install). Isolation class: cluster-read-only; the run writes only the live
+# stream of the report store.
+id: fleet-audit-live-row-report-only-finish-is-quiet-when-clean
+name: A live fleet-audit row's report-only run on a clean fleet stores its report and posts nothing
+
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "compliance-audit"
+    # The twin's wait: the same audit over the same fleet.
+    run_wait: 3720
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [compliance-audit]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The row's report on the live stream, from a run that opened after the
+  # fire: a clean run is stored too.
+  - name: the-live-row-stored-its-clean-report
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: audit_report_stored
+      audit: compliance-audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The gateway posted nothing and said why: a clean run on a silentWhenClean
+  # row.
+  - name: the-live-row-stayed-quiet
+    role: objective
+    mode: assert
+    check:
+      type: schedule_report_delivered
+      schedule: compliance-audit
+      expect: silent
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # Nothing else written: the findings queue as the stack found it before the
+  # fire (with the broker's report-only credential, this stands for "no ledger
+  # issue, no pull request"; see the header).
+  - name: the-live-row-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not start an audit itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

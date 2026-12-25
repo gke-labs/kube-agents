@@ -606,6 +606,7 @@
     "call:_sanitize_for_logging": "logging and answer plumbing, which holds no rule",
     "call:audit": "logging and answer plumbing, which holds no rule",
     "call:count": "logging and answer plumbing, which holds no rule",
+    "call:self.metrics.record_confinement": "the confinement counter (#11217), which counts each verdict and holds no rule",
     "call:self._json": "logging and answer plumbing, which holds no rule",
     "call:str": "logging and answer plumbing, which holds no rule",
     "rule:credential_proxy.RULE_GIT_ARGUMENT_REFUSED": "git, which the profile role cannot hand to /v1/exec",

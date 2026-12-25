@@ -2147,15 +2147,17 @@ the cluster's tasks; a specialist such as `tse` keeps the tasks addressed to it.
 `profiles.fleetAudit.enabled` (default `false`) renders `AgentProfile/fleet-audit`,
 the parent of the install's fleet-wide scheduled audits and of onboarding's first
 inventory. It takes no target: it reads no cluster itself, and each cluster's
-checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
-shadow run. Its persona is the `persona-fleet-audit`
+checks run as a delegated `cluster` task. Its parameter `dry_run` marks a
+shadow run, and `report_only` a live built-in row's report-only finish (the
+operator sets it on such a row; `dry_run` wins when both are set). Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
 `a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary`, `obtainability-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
+`compliance-audit-canary`, `obtainability-audit-canary`, `ai-security-audit-canary` and
+`stockout-prevention-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary`, `upgrade-retrospective-canary` and
 `security-patch-orchestrator-canary` built-ins weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. It also renders `onboarding-canary`,
@@ -2194,7 +2196,8 @@ no condition, and logs that once.
 ledger through the broker, is at the path the worker image puts that script
 (the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
 built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
-keeps its recap and posts nothing. The operator renders it on the same terms
+records its recap in the report store, as a ring entry and `latest` on its own
+stream marked `shadow`, and posts nothing. The operator renders it on the same terms
 as `sa-role-watch-canary`, and only where it sees the findings listener
 rendered, since the recap reads its events from it; this operator doesn't yet
 detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the

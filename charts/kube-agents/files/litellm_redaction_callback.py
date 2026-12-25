@@ -42,9 +42,10 @@ redacted thinking's data and a thought signature; provider-encrypted
 content the provider checks byte for byte (a Responses reasoning item's
 `encrypted_content`, and in the assistant's turn a web search result's
 `encrypted_content`, `reasoning_details` data and signature, the
-`thought_signature` LiteLLM carries on the message and its tool calls, and the
-one a client replays on a tool call under `extra_content.google` when it is
-shaped as a signature); and,
+`thought_signature` LiteLLM carries on the message and its tool calls, and,
+in a request bound for a Gemini model, a tool call id that carries its
+signature, when the call id is a plain one and the rest is shaped as a
+signature); and,
 anywhere a part may
 carry one, a binary payload of a listed binary media type (images, PDF,
 audio, video) that decodes as base64 and starts the way that media does; a
@@ -81,7 +82,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import HTTPException
 from litellm.integrations.custom_logger import CustomLogger
@@ -164,22 +165,39 @@ REASONING_DETAILS_KEY = "reasoning_details"
 REASONING_DETAIL_KEPT_KEYS = ("data", "signature")
 PROVIDER_FIELDS_KEY = "provider_specific_fields"
 PROVIDER_THOUGHT_SIGNATURE_KEY = "thought_signature"
-# Where an OpenAI-shaped client replays a Gemini tool call's thought signature
-# (tool_calls[k].extra_content.google.thought_signature, as the agent image's
-# Hermes sends it back on every later turn): the same opaque, model-written
-# value as the provider_specific_fields copy, kept at exactly that path in the
-# assistant's turn.
-EXTRA_CONTENT_KEY = "extra_content"
-EXTRA_CONTENT_GOOGLE_KEY = "google"
-# And only when it is shaped as a signature: one unbroken base64 string (one
-# alphabet, standard or URL-safe; padding optional but whole) that decodes,
-# within the bounds a provider signature has. Anything else at that path, free text or a
-# JSON document, gets the text rules like any other value.
+# Where LiteLLM carries a Gemini tool call's thought signature for a client
+# that keeps only the call's id: its response appends the signature to the id
+# (`<call id>__thought__<signature>`), and on the next turn it reads the
+# signature back from that id when the call carries no provider fields, which
+# an OpenAI-shaped client such as the agent image's Hermes doesn't send
+# (litellm get_thought_signature_from_tool; TestLiteLLMSignatureSources pins
+# where the pinned release reads it). In the assistant's turn of a request
+# bound for a Gemini model only, such an id is kept whole when its call id is a
+# plain one and the rest is shaped as a signature: one unbroken base64 string
+# (one alphabet, standard or URL-safe; padding optional but whole) that
+# decodes, within the bounds a provider signature has. Any other id, and any
+# id in another role's message or bound for another model, gets the text rules
+# like any other value.
+ID_KEY = "id"
+TOOL_CALL_ID_KEY = "tool_call_id"
+CALL_ID_SIGNATURE_SEPARATOR = "__thought__"
+CALL_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 # A signature runs to hundreds of characters at least; the floor keeps a bare
 # key or token, almost always shorter, from passing as one.
 THOUGHT_SIGNATURE_MIN_CHARS = 128
 THOUGHT_SIGNATURE_MAX_CHARS = 1 << 20
 TOOL_CALLS_KEY = "tool_calls"
+# The request's model alias, and how a deployment of it names its model. The
+# call-id exemption applies only when every deployment of the alias is a
+# Gemini model, as the thinking-replay callback decides
+# (litellm_thinking_replay_callback.py, held equal by a test); an alias the
+# hook can't resolve, a mixed one, or no router means no exemption.
+MODEL_KEY = "model"
+DEPLOYMENT_PARAMS_KEY = "litellm_params"
+DEPLOYMENT_MODEL_KEY = "model"
+GEMINI_PROVIDERS = frozenset({"gemini", "vertex_ai"})
+GEMINI_MODEL_PREFIX = "gemini-"
+PROVIDER_SEPARATOR = "/"
 RESPONSES_INPUT_KEY = "input"
 # A Responses input part whose base64 payload sits at the part's own file_data.
 RESPONSES_INPUT_FILE_TYPE = "input_file"
@@ -346,6 +364,71 @@ def _config_path_from_env() -> str:
     return path
 
 
+# Whether the hook has already said it can't resolve aliases, so a LiteLLM
+# change that blinds it is logged once rather than on every request.
+_blind_warned = False
+
+
+def is_gemini_model(model: str) -> bool:
+    """Whether a deployment's ``litellm_params.model`` names a Gemini model."""
+    provider, _, name = str(model or "").partition(PROVIDER_SEPARATOR)
+    return provider in GEMINI_PROVIDERS and name.rsplit(PROVIDER_SEPARATOR, 1)[-1].startswith(GEMINI_MODEL_PREFIX)
+
+
+def routes_to_gemini(model_name: Any, router: Any) -> bool:
+    """Whether every deployment ``router`` serves ``model_name`` with is a
+    Gemini model. False when the alias can't be resolved, so the call-id
+    exemption is off and the id is redacted like any other value."""
+    if router is None:
+        _warn_blind("no LiteLLM router to resolve aliases with")
+        return False
+    if not isinstance(model_name, str) or not model_name:
+        return False
+    try:
+        deployments = router.get_model_list(model_name=model_name) or []
+    except Exception as exc:  # noqa: BLE001 - an unresolvable alias gets no exemption
+        _warn_blind(f"the router could not resolve an alias ({type(exc).__name__})")
+        return False
+    models = [(d.get(DEPLOYMENT_PARAMS_KEY) or {}).get(DEPLOYMENT_MODEL_KEY, "") for d in deployments if isinstance(d, dict)]
+    return bool(models) and all(is_gemini_model(m) for m in models)
+
+
+def _warn_blind(reason: str) -> None:
+    global _blind_warned
+    if not _blind_warned:
+        _blind_warned = True
+        logger.warning("redaction: %s; tool call ids are redacted like any other value", reason)
+
+
+def _router() -> Any:
+    try:
+        from litellm.proxy.proxy_server import llm_router
+    except Exception:  # noqa: BLE001 - outside the proxy there is no router
+        return None
+    return llm_router
+
+
+def _once(answer: Callable[[], bool]) -> Callable[[], bool]:
+    """answer, asked at most once."""
+    memo: List[bool] = []
+
+    def ask() -> bool:
+        if not memo:
+            memo.append(bool(answer()))
+        return memo[0]
+
+    return ask
+
+
+def _signature_carrying_call_id(value: Any) -> bool:
+    """Whether value is a plain call id, exactly one separator, and a
+    signature-shaped rest."""
+    if not isinstance(value, str) or value.count(CALL_ID_SIGNATURE_SEPARATOR) != 1:
+        return False
+    call_id, _, signature = value.partition(CALL_ID_SIGNATURE_SEPARATOR)
+    return CALL_ID_PATTERN.fullmatch(call_id) is not None and _signature_shaped(signature)
+
+
 def _signature_shaped(value: Any) -> bool:
     """Whether value is shaped as a provider thought signature: a string of
     THOUGHT_SIGNATURE_MIN_CHARS to THOUGHT_SIGNATURE_MAX_CHARS base64
@@ -464,10 +547,10 @@ class KubeAgentsRedactionCallback(CustomLogger):
             self._carve_parts(part[CONTENT_KEY], path + (CONTENT_KEY,), kept, nested=True, assistant=False)
 
     @staticmethod
-    def _carve_assistant_opaque(message: Dict[str, Any], path: tuple, kept: List[tuple]) -> None:
+    def _carve_assistant_opaque(message: Dict[str, Any], path: tuple, kept: List[tuple], gemini: Callable[[], bool]) -> None:
         """An assistant message's reasoning details, the thought signature
-        LiteLLM carries on the message and on each tool call, and the one a
-        client replays on a tool call under extra_content.google."""
+        LiteLLM carries on the message and on each tool call, and, bound for a
+        Gemini model, a tool call id that carries its signature."""
         details = message.get(REASONING_DETAILS_KEY)
         for j, detail in enumerate(details if isinstance(details, list) else []):
             if isinstance(detail, dict):
@@ -481,14 +564,11 @@ class KubeAgentsRedactionCallback(CustomLogger):
             fields = holder.get(PROVIDER_FIELDS_KEY)
             if isinstance(fields, dict) and isinstance(fields.get(PROVIDER_THOUGHT_SIGNATURE_KEY), str):
                 kept.append((where + (PROVIDER_FIELDS_KEY, PROVIDER_THOUGHT_SIGNATURE_KEY), fields[PROVIDER_THOUGHT_SIGNATURE_KEY]))
-        # A tool call's extra_content.google.thought_signature only: nothing
-        # else under extra_content, and never on the message itself.
+        # A tool call's id that carries its signature (Gemini aliases only):
+        # the whole id, never the message's or another field's.
         for k, call in enumerate(calls if isinstance(calls, list) else []):
-            extra = call.get(EXTRA_CONTENT_KEY) if isinstance(call, dict) else None
-            google = extra.get(EXTRA_CONTENT_GOOGLE_KEY) if isinstance(extra, dict) else None
-            if isinstance(google, dict) and _signature_shaped(google.get(PROVIDER_THOUGHT_SIGNATURE_KEY)):
-                kept.append((path + (TOOL_CALLS_KEY, k, EXTRA_CONTENT_KEY, EXTRA_CONTENT_GOOGLE_KEY, PROVIDER_THOUGHT_SIGNATURE_KEY),
-                             google[PROVIDER_THOUGHT_SIGNATURE_KEY]))
+            if isinstance(call, dict) and _signature_carrying_call_id(call.get(ID_KEY)) and gemini():
+                kept.append((path + (TOOL_CALLS_KEY, k, ID_KEY), call[ID_KEY]))
 
     def _carve_parts(self, parts: List[Any], path: tuple, kept: List[tuple], nested: bool = False, assistant: bool = False) -> None:
         for i, part in enumerate(parts):
@@ -522,9 +602,10 @@ class KubeAgentsRedactionCallback(CustomLogger):
                 mime = next((inline[k] for k in GEMINI_MIME_KEYS if k in inline), None)
                 self._keep_payload(mime, inline.get(DATA_KEY), path + (key, DATA_KEY), kept)
 
-    def _carve(self, data: Dict[str, Any]) -> List[tuple]:
+    def _carve(self, data: Dict[str, Any], gemini: Optional[Callable[[], bool]] = None) -> List[tuple]:
         """The fields to leave as they are, as (path from the request, value)."""
         kept: List[tuple] = []
+        gemini = _once(gemini or (lambda: False))
         for i, message in enumerate(data.get(MESSAGES_KEY) or []):
             assistant = message.get(ROLE_KEY) in ASSISTANT_ROLES
             if isinstance(message.get(CONTENT_KEY), list):
@@ -532,7 +613,18 @@ class KubeAgentsRedactionCallback(CustomLogger):
             if assistant and isinstance(message.get(THINKING_BLOCKS_KEY), list):
                 self._carve_parts(message[THINKING_BLOCKS_KEY], (MESSAGES_KEY, i, THINKING_BLOCKS_KEY), kept, assistant=True)
             if assistant:
-                self._carve_assistant_opaque(message, (MESSAGES_KEY, i), kept)
+                self._carve_assistant_opaque(message, (MESSAGES_KEY, i), kept, gemini)
+        # A tool result's tool_call_id, only when it is exactly a call id kept
+        # above: LiteLLM pairs a result with its call by comparing the two, and
+        # sends Gemini only the call id before the separator, so keeping it lets
+        # nothing new reach the provider.
+        kept_ids = {value for path, value in kept if len(path) == 5 and path[0] == MESSAGES_KEY and path[2] == TOOL_CALLS_KEY and path[4] == ID_KEY}
+        for i, message in enumerate((data.get(MESSAGES_KEY) or []) if kept_ids else []):
+            if not isinstance(message, dict) or message.get(ROLE_KEY) != TOOL_ROLE:
+                continue
+            call_id = message.get(TOOL_CALL_ID_KEY)
+            if isinstance(call_id, str) and call_id in kept_ids:
+                kept.append(((MESSAGES_KEY, i, TOOL_CALL_ID_KEY), message[TOOL_CALL_ID_KEY]))
         for i, item in enumerate(data.get(RESPONSES_INPUT_KEY) if isinstance(data.get(RESPONSES_INPUT_KEY), list) else []):
             if isinstance(item, dict) and item.get(TYPE_KEY) == REASONING_ITEM_TYPE and isinstance(item.get(ENCRYPTED_CONTENT_KEY), str):
                 kept.append(((RESPONSES_INPUT_KEY, i, ENCRYPTED_CONTENT_KEY), item[ENCRYPTED_CONTENT_KEY]))
@@ -948,7 +1040,8 @@ class KubeAgentsRedactionCallback(CustomLogger):
         # counts once for each.
         counts: Dict[str, int] = {}
         try:
-            kept = self._carve(data)
+            # The alias is resolved only for a request that carries such an id.
+            kept = self._carve(data, lambda: routes_to_gemini(data.get(MODEL_KEY), _router()))
             arguments = self._tool_arguments(data) + self._tool_outputs(data, counts)
             for key in list(data):
                 if key in CONTROL_KEYS or str(key).startswith(CONTROL_KEY_PREFIXES):

@@ -10482,6 +10482,24 @@ Mutation(
         "for 90 days and served to every reader of the run",
     ),
     Mutation(
+        "A3-console-run-kept-steps-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\tstep.Text, step.Truncated = consoleStepText(s.Text)\n", "\t\tstep.Text = s.Text\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's steps as stored, since the writer scrubbed them "
+        "-- a credential shape a later scrub rule knows, or a record written "
+        "by something else, then reaches the console for 90 days",
+    ),
+    Mutation(
+        "A3-console-run-kept-result-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\trun.Result = keptRunResult(scrubRunResult(r.Result).text)\n", "\t\trun.Result = keptRunResult(r.Result)\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's result as stored, since the writer scrubbed it "
+        "-- a credential shape a later scrub rule knows then reaches the "
+        "console for 90 days",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
@@ -10493,7 +10511,7 @@ Mutation(
     Mutation(
         "A3-console-run-names-the-tier",
         "a2a/lib/console_read.go",
-        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        ("\tRestarted bool `json:\"restarted,omitempty\"`\n}", "\tRestarted bool `json:\"restarted,omitempty\"`\n\tTier string `json:\"tier,omitempty\"`\n}"),
         "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
         "say what tier a run ran at, since it helps the reader -- the run's "
         "tier then leaves the gateway",
@@ -12748,8 +12766,8 @@ Mutation(
     Mutation(
         "A3-triage-triggers-take-an-alert-route",
         "a2a/gateway/trigger_ingress.go",
-        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
-         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
         "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
         "let an alert route's triage run on the triage profile as well",
     ),
