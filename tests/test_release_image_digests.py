@@ -75,7 +75,7 @@ python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).he
 # The next patch on MOCK_TARGET_RELEASE_TAG's line.
 _PATCH_VERSION = ".".join(MOCK_TARGET_RELEASE_TAG.split(".")[:2] + [str(int(MOCK_TARGET_RELEASE_TAG.split(".")[2]) + 1)])
 
-# What a release line cut before the two newest profile images carries in its
+# What a release line cut before two of the newer profile images carries in its
 # own common.sh: the profile images it publishes, without those two.
 _OLDER_LINE_UNPUBLISHED = ("persona-helpers-cluster", "persona-project-planner")
 

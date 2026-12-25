@@ -83,6 +83,21 @@ narrower and is the one that matters — **on the shapes the template actually
 produces, both gates say yes** — plus negatives, so a gate that accepts
 everything fails here rather than passing quietly.
 
+**The persona side.** The A2A gateway's triage path has no card: the watchers
+submit to the triage AgentProfile, whose persona (agents/triage/persona) holds
+the same three formats in its instructions, one section per report kind between
+``<!-- triage-format: <kind> -->`` markers. Until the Hermes triage path is
+removed the templates and the persona both write these reports, so each case in
+``CONTRACTS`` is also held against the persona section of its template's report
+kind (``REPORT_KIND``), and the persona's sections against the same anchors. The
+reports the persona produces are not cut from its text: they are the shared
+corpus agents/triage/testdata/triage_reports.json, labelled actionable or not,
+which ``lib.ActionableReport`` and the Python gates read too. Each actionable
+report of a kind passes every case of that kind and the notifier gate, each
+other report fails both, and each report's call to action is one the persona's
+section writes word for word. At Hermes removal the template side goes and the
+persona side stays.
+
 The template is read as TEXT rather than imported: ``session_kv_server`` pulls in
 fastapi, ``agent_common_server`` and mcp, none of which the bench environment
 installs. deploy/docker/patches/test_kanban_notifier.py reads
@@ -95,6 +110,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -160,6 +176,24 @@ NO_ACTION_SAYS_SO = "triage-says-no-action-needed"
 #: about a template rather than about a case. Sorted so the parametrize ids are
 #: stable between runs.
 TEMPLATES = sorted({template for _, template in CONTRACTS})
+
+#: The persona that writes the same reports on the A2A gateway's triage path,
+#: and the report kind each template's cases grade there. The persona's format
+#: for a kind is the text between its two markers, read with the rules every
+#: kind shares (the persona's section 8 up to the first marker).
+PERSONA_INSTRUCTIONS = REPO_ROOT / "agents" / "triage" / "persona" / "instructions.md"
+PERSONA_SHARED_START = "## 8. The report"
+PERSONA_FORMAT_OPEN = "<!-- triage-format: {kind} -->"
+PERSONA_FORMAT_CLOSE = "<!-- /triage-format: {kind} -->"
+REPORT_KIND = {TRIAGE_TEMPLATE: "event", DRIFT_TEMPLATE: "drift", STALL_TEMPLATE: "stall"}
+
+#: The corpus of reports in the persona's formats, shared with the Go and
+#: Python gates (a2a/lib/triagereports_test.go, incident_context and
+#: kanban_notifier tests).
+TRIAGE_REPORTS = REPO_ROOT / "agents" / "triage" / "testdata" / "triage_reports.json"
+#: The lines of a report that must be the persona's own words, whole: the call
+#: to action and the drift report's no-GitOps line. Each carries no placeholder.
+PERSONA_VERBATIM_PREFIXES = ("- **To authorize:**", "- No usable GitOps repository")
 
 #: The notifier is a Dockerfile-applied patch that lands flat at
 #: ``/opt/hermes/gateway/`` in the image and has no package in the checkout, so
@@ -506,3 +540,98 @@ def test_every_phrase_the_case_requires_is_still_in_the_template(contract):
         "The check still passes on the surviving alternative, so nothing else in "
         "the suite reds -- which is why this assertion is per-phrase."
     )
+
+
+def _persona_format(kind: str) -> str:
+    """The persona's format for report ``kind``, with the rules every kind shares.
+
+    Each marker must occur exactly once: a missing one reads as a reworded
+    persona, and a second one means the slice no longer picks out one section.
+    """
+    text = PERSONA_INSTRUCTIONS.read_text()
+    open_marker = PERSONA_FORMAT_OPEN.format(kind=kind)
+    close_marker = PERSONA_FORMAT_CLOSE.format(kind=kind)
+    for marker in (PERSONA_SHARED_START, open_marker, close_marker):
+        assert text.count(marker) == 1, f"{marker!r} appears {text.count(marker)} times in {PERSONA_INSTRUCTIONS}"
+    shared = text[text.index(PERSONA_SHARED_START) : text.index("<!-- triage-format: ")]
+    section = text[text.index(open_marker) : text.index(close_marker)]
+    assert WHAT_TO_DO_HEADING in section, f"the persona's {kind} format writes no {WHAT_TO_DO_HEADING!r}"
+    return shared + section
+
+
+def _corpus(kind: str | None = None) -> list[dict]:
+    cases = json.loads(TRIAGE_REPORTS.read_text(encoding="utf-8"))["cases"]
+    assert cases, f"{TRIAGE_REPORTS} has no cases"
+    return [c for c in cases if kind is None or c["report"] == kind]
+
+
+@pytest.mark.parametrize("kind", sorted(set(REPORT_KIND.values())))
+def test_the_persona_writes_the_anchors_both_gates_read(kind):
+    """Each persona format carries the heading, both fix shapes' labels, the call
+    to action and the no-action bullet, as each template does."""
+    text = _persona_format(kind)
+    for anchor in (WHAT_TO_DO_HEADING, "Option A", SINGLE_OPTION_ANCHOR, "To authorize:", NO_ACTION_ANCHOR):
+        assert anchor in text, f"the persona's {kind} format no longer writes {anchor!r}"
+
+
+def test_every_phrase_the_case_requires_is_in_the_persona_format(contract):
+    """The join, held against the persona section of the case's report kind as
+    ``test_every_phrase_the_case_requires_is_still_in_the_template`` holds it
+    against the template: every required phrase and every alternative."""
+    case_path, template = contract
+    text = _normalize(_persona_format(REPORT_KIND[template]))
+    check = _delivery_check(case_path)
+    required = check.get("required_phrases", [])
+    assert WHAT_TO_DO_PHRASE in required
+    missing = [p for p in required if _normalize(p) not in text]
+    assert not missing, f"{CHECK_NAME} requires phrases the persona no longer writes: {missing}"
+    alternatives = check.get("any_of_phrases", [])
+    assert alternatives
+    dead = [p for p in alternatives if _normalize(p) not in text]
+    assert not dead, f"{CHECK_NAME} offers alternatives the persona no longer writes: {dead}"
+
+
+def test_the_corpus_has_both_verdicts_for_every_report_kind():
+    """A gate that took every report of a kind, or none, would pass a corpus
+    with one verdict for it."""
+    for kind in sorted(set(REPORT_KIND.values())):
+        verdicts = {c["actionable"] for c in _corpus(kind)}
+        assert verdicts == {True, False}, f"the corpus has only actionable={verdicts} for {kind}"
+
+
+def test_both_gates_read_the_corpus_by_its_labels(contract):
+    """Each actionable report of the case's kind passes the case's delivery
+    objective and the notifier gate; each other report fails both."""
+    case_path, template = contract
+    reports = _corpus(REPORT_KIND[template])
+    assert reports
+    for case in reports:
+        assert _eval_check_accepts(case["text"], case_path) == case["actionable"], case["name"]
+        assert actionable_report(case["text"]) == case["actionable"], case["name"]
+
+
+def test_the_no_action_case_passes_the_corpus_no_action_report_only():
+    """autoops-warning-event-no-action-triage on the persona's event reports:
+    the no-action report passes both of the case's report objectives, and every
+    event report that offers a fix fails the nothing-to-apply one."""
+    event = _corpus(REPORT_KIND[TRIAGE_TEMPLATE])
+    no_action = [c for c in event if c["shape"] == "no-action"]
+    assert no_action, "the corpus has no event no-action report"
+    for case in no_action:
+        assert _named_check_accepts(case["text"], NO_ACTION_CASE, NO_ACTION_NOTHING_TO_APPLY), case["name"]
+        assert _named_check_accepts(case["text"], NO_ACTION_CASE, NO_ACTION_SAYS_SO), case["name"]
+    for case in (c for c in event if c["actionable"]):
+        assert not _named_check_accepts(case["text"], NO_ACTION_CASE, NO_ACTION_NOTHING_TO_APPLY), case["name"]
+
+
+def test_each_corpus_report_says_what_its_persona_format_writes():
+    """A report's call to action and the no-GitOps line are the persona's words
+    for its kind, whole, so the corpus cannot drift from the persona: a reword in
+    either reds here, and the corpus is reworded with it."""
+    for case in _corpus():
+        text = _persona_format(case["report"])
+        lines = [line for line in case["text"].splitlines() if line.startswith(PERSONA_VERBATIM_PREFIXES)]
+        if case["actionable"] or case["shape"] == "no-gitops":
+            assert lines, f"{case['name']}: no call to action or no-GitOps line"
+        for line in lines:
+            assert line in text, f"{case['name']}: {line!r} is not in the persona's {case['report']} format"

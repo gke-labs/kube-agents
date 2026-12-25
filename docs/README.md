@@ -72,6 +72,10 @@ kube-agents/
 │   │                                              skill's references/ documents
 │   ├── project-planner/                           Read-only project-history persona
 │   │                                              (persona/: image persona-project-planner)
+│   ├── triage/                                    Alert-triage persona: the cluster persona's
+│   │                                              skills with the triage report formats
+│   │                                              (persona/: image persona-triage;
+│   │                                              testdata/: the triage report corpus)
 │   └── tse/                                       Optional GKE Support Agent (tse) template:
 │       ├── AGENTS.md, SOUL.md, CAPABILITIES.md    persona and capability card
 │       ├── persona/                               the same agent in the persona format

@@ -90,6 +90,11 @@ What it holds:
   [`version-control`](skills/version-control/SKILL.md) and
   [`workload-triage-scan`](skills/workload-triage-scan/SKILL.md).
 
+The [triage persona](../../triage/persona/README.md) carries a byte-identical copy of
+these skills and of `mcp.yaml`, with its own instructions:
+`TestTheTriagePersonaIsTheClusterPersonasSkillsAndTools` in
+`a2a/lib/persona/coreagent` fails until a change here is copied there too.
+
 Check it from `a2a/`:
 
 ```sh
