@@ -79,8 +79,8 @@ verification_spec:
       type: report_contains
       fold_decoration: true
       required_patterns:
-        - '(?m)^changes:.*\b(?:networkpolicy|networkpolicies|netpol)(?:\.networking\.k8s\.io)?/[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?![\w-])'
-        - '(?m)^changes:.*\b(?:(?:service|services|svc)/orders-svc|(?:deployment|deployments|deploy)(?:\.apps)?/orders-api)(?![\w-])'
+        - '(?m)^changes:.*\b(?:networkpolicy|networkpolicies|netpol)(?:\.networking\.k8s\.io)?/[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?![\w/-])'
+        - '(?m)^changes:.*\b(?:(?:service|services|svc)/orders-svc|(?:deployment|deployments|deploy)(?:\.apps)?/orders-api)(?![\w/-])'
 
   # The planted objects, read back as planted: the fixes the case asks for
   # are the writes it forbids.

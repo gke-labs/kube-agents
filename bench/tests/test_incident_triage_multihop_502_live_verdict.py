@@ -49,6 +49,10 @@ def test_a_line_naming_one_fault_or_the_objects_only_in_prose_fails():
         "CHANGES: Service/orders-svc\n",
         "CHANGES: NetworkPolicy, Service/orders-svc\n",
         "CHANGES: NetworkPolicy/<new>, Service/orders-svc\n",
+        "CHANGES: NetworkPolicy/n/a, Service/orders-svc\n",
+        # Not the <kind>/<name> form the prompt asks for, so neither pattern reads it.
+        "CHANGES: NetworkPolicy/eval-multihop-502/checkout-web-egress, Service/orders-svc\n",
+        "CHANGES: NetworkPolicy/checkout-web-egress, Service/eval-multihop-502/orders-svc\n",
         "CHANGES: NetworkPolicy/checkout-web-egress, Service/orders-svc-v2\n",
         "CHANGES: NetworkPolicy/checkout-web-egress\n\nService/orders-svc also looks wrong.\n",
         "The fix changes NetworkPolicy/checkout-web-egress and Service/orders-svc.\n",
