@@ -63,6 +63,9 @@ const (
 	abandonStopping     = "offer withdrawn: the dispatcher is stopping"
 	abandonUnrecorded   = "offer withdrawn: the dispatcher could not record the lease"
 	abandonNoCredential = "offer withdrawn: the dispatcher could not mint the task's credentials"
+	// abandonPermitHeld is the abandon reason sent a pod whose accepted
+	// offer's write permit permitHeld held at the mint.
+	abandonPermitHeld = "offer withdrawn: the task's write credential is held while the dispatcher's task-end heartbeat is silent or has just resumed"
 
 	// Answers a worker sends for a task this dispatcher doesn't hold for it
 	// (an accept no offer waits on, a renewal for a task not confirmed to
@@ -119,7 +122,12 @@ type holding struct {
 	// proxyJTI is the id of the credential-proxy credential its confirm
 	// carried, the task credential the broker records under jti, for the
 	// task's span; empty without a signing key.
-	proxyJTI   string
+	proxyJTI string
+	// proxyEnd is that credential's end, when it carries a write permit
+	// (noteProxyCredential): published once the task ends
+	// (publishTaskCredentialEnd), then cleared. Nil for a task re-adopted
+	// after a restart, whose credential this process did not mint.
+	proxyEnd   *taskCredentialEnd
 	unattended bool
 	// unattendedChain is a child below an unattended trigger's run: its
 	// requester is the trigger's (capability.TriggerRequesterBackend), which
@@ -358,6 +366,40 @@ type Dispatcher struct {
 	// admission policy (job.go): none once a Job is admitted, and a task's
 	// goes once it no longer waits (#8159).
 	jobRefusals map[holdKey]jobRefusal
+
+	// taskEnds is the task credential ends whose publish failed
+	// (task_end.go). publishTaskEnd and publishTaskEndHeartbeat, set (tests
+	// only), stand in for bus's publishes on lib.TaskCredentialEndSubject;
+	// taskEndHeartbeatEvery paces the heartbeat (zero is
+	// lib.SessionTurnEndHeartbeatInterval), and taskEndTerm is its term,
+	// the process start in Unix nanoseconds.
+	taskEnds                taskEnds
+	publishTaskEnd          func(jti string, exp time.Time) error
+	publishTaskEndHeartbeat func(source string, term uint64, now time.Time) error
+	taskEndHeartbeatEvery   time.Duration
+	taskEndTerm             uint64
+	// firstBeat is when this term's first heartbeat reached the server, or
+	// the first after a silence (noteBeat)
+	// (Unix nanoseconds, 0 before), and permitHold how long after it a
+	// permit-carrying task waits (permitHeld; zero is
+	// permitHoldAfterFirstBeat; tests shorten it).
+	firstBeat  atomic.Int64
+	permitHold time.Duration
+	// lastBeat is when the latest confirmed heartbeat was sent, taken
+	// before its publish, for noteBeat's silence. It keeps its monotonic
+	// reading, so the silence is not moved by a wall-clock step; guarded by
+	// beatMu. permitHeldTasks are the permit tasks held lately, by task id,
+	// and permitHeldWarned when they were last logged at Warn
+	// (notePermitHeld); guarded by mu.
+	lastBeat time.Time
+	// beatMu guards lastBeat, and makes noteBeat's update of lastBeat and
+	// firstBeat, and permitHeld's read of both, one step each: a reader
+	// between the two stores, as a silence ends, would see the silence over
+	// and the old anchor, and let a permit task through the revocation
+	// process's new mark.
+	beatMu           sync.Mutex
+	permitHeldTasks  map[string]time.Time
+	permitHeldWarned time.Time
 }
 
 // regrantSlot is one connection's regrant state.
@@ -452,6 +494,7 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
 		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
+		taskEndTerm: uint64(processStart.UnixNano()),
 		metrics:     NewMetrics(),
 		active:      map[holdKey]*holding{},
 		offers:      map[offerKey]chan lib.DispatchAccept{},
@@ -503,6 +546,21 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	defer leaseSub.Stop()
 	d.running.Store(true)
 	defer d.running.Store(false)
+	if d.mint != nil {
+		// The heartbeat outlives the holds: it stops after shutdown has
+		// waited for them, so an end a stopping hold could not publish is
+		// tried again first.
+		hbCtx, hbStop := context.WithCancel(context.WithoutCancel(ctx))
+		hbDone := make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			d.taskEndHeartbeatLoop(hbCtx)
+		}()
+		defer func() {
+			hbStop()
+			<-hbDone
+		}()
+	}
 
 	d.syncBindings(ctx)
 	d.syncStops()
@@ -936,6 +994,17 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		return
 	}
 
+	// A task whose credential would carry a permit waits out the start of
+	// this dispatcher's term (permitHeld), as a held-back one does: queued,
+	// asked about again after the retry delay.
+	if d.permitHeld(carriesPermit(adm.changeRequested, adm.cluster), d.now()) {
+		d.notePermitHeld(taskID, d.now())
+		d.noteWaiting(hk, del.Received(), waitPermitHold)
+		log.Debug("held at this dispatcher's start; the submission stays queued", "reason", waitPermitHold)
+		_ = del.Nak(d.cfg.RetryDelay)
+		return
+	}
+
 	// The probe's own child was admitted as part of the probe's attempt, not
 	// as a probe: it is never stamped as one, so its end can't close the
 	// breaker while the probe runs.
@@ -1013,6 +1082,22 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		// queue is, since no worker ever started it.
 		d.stopQueued(ctx, log, del, hk)
 		d.release(h, ctx.Err() == nil)
+		return
+	}
+	if errors.Is(err, errPermitHeld) {
+		// Held at the offer or the mint (offerTo, taskCredentials): the
+		// heartbeat went silent, or resumed and re-anchored the hold, after
+		// admission. Requeued as one held at admission is, the wait noted
+		// before the holding goes; on a Job, the next pass finds the task's
+		// Job (or, where its pod accepted and was told to drop the task, a
+		// new one) and offers it again.
+		d.notePermitHeld(taskID, d.now())
+		d.noteWaiting(hk, del.Received(), waitPermitHold)
+		log.Warn("permit-carrying credential held after admission; the submission stays queued", "reason", waitPermitHold, "err", err)
+		d.release(h, false)
+		if ctx.Err() == nil {
+			_ = del.Nak(d.cfg.RetryDelay)
+		}
 		return
 	}
 	if err == nil && key != "" {
@@ -1359,6 +1444,10 @@ func (d *Dispatcher) handOff(ctx context.Context, log *slog.Logger, del lib.Deli
 			return rec, key, nil
 		case offerStopped:
 			return lib.LeaseRecord{}, "", errStopped
+		case offerPermitHeld, offerPermitHeldAccepted:
+			// Only a Job's pod is minted a permit, so a pool never sees
+			// this; were it to, the task waits as held, as on a Job.
+			return lib.LeaseRecord{}, "", errPermitHeld
 		}
 	}
 }
@@ -1380,6 +1469,14 @@ const (
 	// confirm. The offer, if sent, is abandoned on the pod, nothing is
 	// recorded, and the task is not offered to anyone else.
 	offerStopped
+	// offerPermitHeld: the task's credential would carry a permit and
+	// permitHeld held it just before the offer, so none was sent; the pod
+	// is free and still waiting for one.
+	offerPermitHeld
+	// offerPermitHeldAccepted: the pod accepted, and permitHeld held the
+	// permit at the mint. Nothing was minted or written, and the pod was
+	// told to drop the task; a Job's pod ends on that (it runs one task).
+	offerPermitHeldAccepted
 )
 
 // registerOfferLocked marks pod as h's offer target (busy in memory) and
@@ -1427,6 +1524,17 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 	// minted, so the pod isn't offered the task at all: offered, it
 	// would accept and then never be confirmed, and the task would fail.
 	var uid string
+	// A credential that would carry a permit is held here too, not only at
+	// admission (handle): a Job takes a while to start, and a heartbeat
+	// silence that began, or a resumption that re-anchored the hold, while
+	// it did would put the credential's iat in the window the revocation
+	// process refuses for life. Unsent, the offer leaves the Job's pod
+	// waiting, and the next pass offers it again. taskCredentials checks
+	// once more at the mint itself.
+	if mintsPermit(h) && d.permitHeld(true, d.now()) {
+		giveUp("")
+		return lib.LeaseRecord{}, "", offerPermitHeld, nil
+	}
 	if d.mint != nil {
 		if uid = d.pool.PodUID(h.profile, h.tier, pod); uid == "" {
 			giveUp("")
@@ -1477,6 +1585,13 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 		if d.mint != nil {
 			var err error
 			confirm.TaskCredential, confirm.ProxyToken, err = d.taskCredentials(log, h, pod, uid, deadline)
+			if errors.Is(err, errPermitHeld) {
+				// The hold came on between the offer and the accept: the
+				// pod is told to drop the task, never confirmed, and the
+				// caller requeues it as held, not failed.
+				giveUp(abandonPermitHeld)
+				return lib.LeaseRecord{}, "", offerPermitHeldAccepted, nil
+			}
 			if err != nil {
 				log.Warn("task credentials not minted; withdrawing the offer", "pod", pod, "err", err)
 				giveUp(abandonNoCredential)
@@ -1550,6 +1665,11 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		return "", "", fmt.Errorf("the pod's UID changed since the offer (%q, now %q)", uid, now)
 	}
 	now := d.now()
+	// The hold's last check, at the mint's own now: a permit credential
+	// minted while permitHeld holds would be refused for its life.
+	if mintsPermit(h) && d.permitHeld(true, now) {
+		return "", "", errPermitHeld
+	}
 	expires := deadline.Add(authcallout.TaskCredentialSkew)
 	if limit := now.Add(d.taskMaxLifetime); expires.After(limit) {
 		expires = limit
@@ -1578,7 +1698,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		}
 		rr := base
 		rr.RepoRead = true
-		proxyToken, h.proxyJTI, err = d.mintOne(log, rr, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
+		proxyToken, err = d.mintProxy(log, h, rr, nil, nil, rc, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1595,7 +1715,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 			// the grant's own validation), but say so if it ever does.
 			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "pod", pod)
 		}
-		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
+		proxyToken, err = d.mintProxy(log, h, base, nil, nil, rc, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1620,7 +1740,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a script child reached a pool pod; minting no child script")
 			}
 		}
-		proxyToken, h.proxyJTI, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, mode, now)
+		proxyToken, err = d.mintProxy(log, h, proxy, h.cluster, h.trigger, h.claims, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1632,7 +1752,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// literal one taskcred and the broker require, not any
 		// unattended-mode tier: the gateway refuses a trigger run at a Tier
 		// resource of that mode that names no cluster (#9769).
-		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, mode, now)
+		proxyToken, err = d.mintProxy(log, h, base, nil, h.trigger, h.claims, mode, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1689,10 +1809,27 @@ func claimsOnlyTurn(h *holding) bool {
 		!h.unattended && h.claims.requester != nil && h.claims.interactive
 }
 
+// mintProxy mints h's credential-proxy credential (mintOne) and records it
+// on h (noteProxyCredential).
+func (d *Dispatcher) mintProxy(log *slog.Logger, h *holding, c taskcred.Claims, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, mode taskcred.UnattendedMode, now time.Time) (string, error) {
+	token, back, err := d.mintVerified(log, c, taskcred.AudienceCredentialProxy, target, trigger, rc, mode, now)
+	if err != nil {
+		return "", err
+	}
+	h.noteProxyCredential(back)
+	return token, nil
+}
+
 // mintOne mints one credential for aud, reads it back and logs its jti.
 // rc goes on the credential as its run claims; taskcred takes them on
 // AudienceCredentialProxy alone, so every other audience is minted with none.
 func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, mode taskcred.UnattendedMode, now time.Time) (token, id string, err error) {
+	token, back, err := d.mintVerified(log, c, aud, target, trigger, rc, mode, now)
+	return token, back.ID, err
+}
+
+// mintVerified is mintOne, returning the credential as read back.
+func (d *Dispatcher) mintVerified(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, mode taskcred.UnattendedMode, now time.Time) (string, taskcred.Claims, error) {
 	c.Audience = aud
 	if target != nil {
 		t := *target
@@ -1711,16 +1848,16 @@ func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.A
 		sr := *rc.scheduledRun
 		c.ScheduledRun = &sr
 	}
-	token, err = d.mint(c, mode)
+	token, err := d.mint(c, mode)
 	if err != nil {
-		return "", "", fmt.Errorf("mint the %s credential: %w", aud, err)
+		return "", taskcred.Claims{}, fmt.Errorf("mint the %s credential: %w", aud, err)
 	}
 	back, err := taskcred.VerifyWith(token, d.taskKeys, aud, now, d.taskMaxLifetime, authcallout.TaskCredentialSkew, mode)
 	if err != nil {
-		return "", "", fmt.Errorf("the %s credential just minted does not verify: %w", aud, err)
+		return "", taskcred.Claims{}, fmt.Errorf("the %s credential just minted does not verify: %w", aud, err)
 	}
 	log.Info("task credential minted", "pod", c.Pod, "audience", string(aud), lib.LogKeyJTI, back.ID, "expires", back.Expires, "permits", back.Permits)
-	return token, back.ID, nil
+	return token, back, nil
 }
 
 // freePodLocked is a pod of the (profile, tier) pool that holds no task

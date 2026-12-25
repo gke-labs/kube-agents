@@ -174,7 +174,8 @@ type a2aAuthMapIdentity struct {
 	ServiceAccount string `json:"serviceAccount"`
 
 	// Audience is set only on an entry for an extra token audience (the
-	// agent-api-auth container's, triageWatchersIdentity): the callout keys
+	// agent-api-auth container's, triageWatchersIdentity, or the broker's task
+	// credential end reader, brokerTaskEndsIdentity): the callout keys
 	// its map on (serviceAccount, audience), and an entry without one
 	// matches the bus audience. Omitted elsewhere, so adding it changed no
 	// other entry's bytes.
@@ -286,7 +287,17 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 		ids, profiles = busMigrationFrozenIdentities(agent), nil
 	}
 	gatewayDenyProfiles, _ := dispatcherGrantNames(agent, profiles, draining)
+	profileEntries := len(agentProfileMapEntries(agent, profiles)) > 0
+	sessionView := a2aSessionClusterViewEnabled(agent)
+	if profileEntries && !sessionView {
+		// The task credential end reader's own entry, beside the broker's,
+		// on the broker's ServiceAccount and its own audience.
+		if id, ok := brokerTaskEndsIdentityFor(agent, agent.Namespace); ok {
+			ids = append(ids, id)
+		}
+	}
 	for _, id := range ids {
+		id = withBrokerTaskEnds(id, profileEntries && sessionView)
 		if id.user == a2aGatewayUser {
 			// nats.conf's per-profile supervisor deny, from the same
 			// names (gatewayCalloutEntry).

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -115,10 +116,23 @@ func tokenReviewer(tokens map[string]Attested, onReview func(token string) func(
 				"authentication.kubernetes.io/pod-uid":  {att.PodUID},
 			}
 		}
+		// The intersection of the requested audiences and the token's: the
+		// primary one, or the one att names.
+		audiences := req.Spec.Audiences
+		if len(audiences) > 1 {
+			want := audiences[0]
+			if att.Audience != "" {
+				want = att.Audience
+			}
+			audiences = nil
+			if slices.Contains(req.Spec.Audiences, want) {
+				audiences = []string{want}
+			}
+		}
 		req.Status = authnv1.TokenReviewStatus{
 			Authenticated: true,
 			User:          user,
-			Audiences:     req.Spec.Audiences,
+			Audiences:     audiences,
 		}
 		return req, nil
 	})
@@ -350,7 +364,16 @@ func finishHarness(t *testing.T, srv *natsserver.Server, url, identityMap string
 		t.Fatalf("loading the identity map: %v", err)
 	}
 
-	validator, err := NewTokenValidator(tokenReviewer(tokens, options.onTokenReview), testAudience)
+	// The extra audiences the tokens name, as the operator renders them on
+	// the callout (A2A_TOKEN_EXTRA_AUDIENCES).
+	var extras []string
+	for _, att := range tokens {
+		if att.Audience != "" && !slices.Contains(extras, att.Audience) {
+			extras = append(extras, att.Audience)
+		}
+	}
+	slices.Sort(extras)
+	validator, err := NewTokenValidator(tokenReviewer(tokens, options.onTokenReview), testAudience, extras...)
 	if err != nil {
 		t.Fatalf("NewTokenValidator: %v", err)
 	}

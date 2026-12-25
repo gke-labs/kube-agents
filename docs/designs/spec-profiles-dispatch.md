@@ -521,7 +521,15 @@ leave open:
   offer's deadline plus the callout's 30s clock skew, and never later than
   `A2A_TASK_CREDENTIAL_MAX_LIFETIME` (6h by default) from the mint. An offer or an abandon
   never carries either, and renewals mint nothing. A pod with no UID in the pool isn't
-  offered the task. The credentials are minted on the accept, before the lease is recorded.
+  offered the task. When a permit-carrying task's Job is ended, the dispatcher publishes the
+  end of its `proxyToken` on `credential.task.end` for the broker's revocation process, and it
+  heartbeats on that subject. It doesn't offer a permit-carrying task (it waits as
+  `permit-hold`) until `taskcred.Skew` plus 5s past its first confirmed heartbeat, and again
+  during and after a silence between its heartbeats' send times longer than the stale bound
+  less those 5s (10s). A task held after admission is logged at Warn, held tasks are
+  counted on the health line (`permitHeld`), and a durable whose waiting submissions are all
+  held gets the health line's stalled Warn. The payload spec's credential section
+  has the subject and the check. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
   declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no
   task for such a confirm (the task fails `lease-expired`), and the dispatcher warns at startup. A file that is set but can't be read

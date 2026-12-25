@@ -66,6 +66,9 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		"gateway": "",
 		// The credential broker's revocation process.
 		"broker": "",
+		// Its task credential end reader, on an install without the session
+		// view: the broker's ServiceAccount, an audience of its own.
+		"broker-taskends": "",
 		// The web console server (#9208), unnarrowed, in CONSOLE.
 		"web-console": "",
 	}

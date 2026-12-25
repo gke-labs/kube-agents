@@ -1,5 +1,5 @@
 {
-  "version": "b6628a4984fcbbdb",
+  "version": "506e745a87a929b1",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -308,6 +308,7 @@
           "$JS.FC.KV_PROFILE_LEASES.>",
           "a2a.dispatch.*.*.*",
           "a2a.cap.verify.dispatcher",
+          "credential.task.end",
           "_INBOX.dispatcher.>"
         ],
         "subscribe": [

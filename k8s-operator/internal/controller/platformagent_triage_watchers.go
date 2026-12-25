@@ -163,13 +163,18 @@ func triageWatchersGatewayEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVa
 	}
 }
 
-// triageWatchersCalloutEnv has the callout accept the agent-api-auth audience
-// with the switch on, and is nothing with it off.
-func triageWatchersCalloutEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
-	if !triageWatcherSubmitEnabled(agent) {
-		return nil
+// a2aCalloutExtraAudiencesEnv lists, comma separated, the token audiences
+// besides the bus's that key identity map entries of their own
+// (authcallout.NewTokenValidator): the broker's task credential end reader's
+// (brokerTaskEndsIdentity) always, and agent-api-auth's
+// (triageWatchersIdentity) only with the triage switch on. A token for one
+// that no entry names resolves to nothing.
+func a2aCalloutExtraAudiencesEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	audiences := []string{a2aBrokerTaskEndsTokenAudience}
+	if triageWatcherSubmitEnabled(agent) {
+		audiences = append(audiences, triageWatchersBusTokenAudience)
 	}
-	return []corev1.EnvVar{{Name: a2aCalloutExtraAudiencesEnvVar, Value: triageWatchersBusTokenAudience}}
+	return []corev1.EnvVar{{Name: a2aCalloutExtraAudiencesEnvVar, Value: strings.Join(audiences, ",")}}
 }
 
 // buildTriageWatchersBusTokenVolume projects the principal's token. Mounted
