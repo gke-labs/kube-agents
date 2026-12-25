@@ -1374,6 +1374,25 @@ class AgentAPIProxyTest(unittest.TestCase):
         )
         self.assertEqual(1, unreadable_res["discovery_errors"])
 
+    def test_parse_event_watcher_metrics_counts_scope_discovery_errors(self):
+        # Synthetic scope-* profiles never have a directory under profiles/, so they bypass
+        # the on-disk staleness filter; zero-valued samples and non-scope-* missing profiles do not.
+        metrics_text = (
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="scope-proj-a-c1-us-central1-6cb737e8"} 2\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="scope-proj-a-c2-us-east1-12345678"} 1\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="scope-proj-a-zero-us-west1-deadbeef"} 0\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="scoped-removed"} 3\n'
+            'k8s_event_watcher_cluster_discovery_errors_total{profile="cluster-scope-removed"} 4\n'
+            "k8s_event_watcher_watch_set_ready 1\n"
+        )
+        res = credential_proxy.AgentAPIProxyHandler._parse_event_watcher_metrics(
+            metrics_text,
+            profile_identities=[],
+            present_profiles=set(),
+            profiles_dir_unreadable=False,
+        )
+        self.assertEqual(2, res["discovery_errors"])
+
     def test_scope_route_clears_recovered_and_removed_discovery_errors_end_to_end(self):
         root = Path(self.workspace_dir.name)
         profiles_dir = root / "profiles"
@@ -1450,6 +1469,14 @@ class AgentAPIProxyTest(unittest.TestCase):
             with urllib.request.urlopen(req) as resp:
                 second = json.loads(resp.read())
             self.assertEqual(0, second["event_watcher"]["discovery_errors"])
+
+            # A synthetic scope-* error has no directory on disk and must still be reported.
+            metrics_state["body"] += (
+                b'k8s_event_watcher_cluster_discovery_errors_total{profile="scope-proj-a-c3-us-west1-abcdef01"} 1\n'
+            )
+            with urllib.request.urlopen(req) as resp:
+                third = json.loads(resp.read())
+            self.assertEqual(1, third["event_watcher"]["discovery_errors"])
 
     def test_scope_route_skips_unreadable_profile_and_coerces_bool_max_projects(self):
         root = Path(self.workspace_dir.name)

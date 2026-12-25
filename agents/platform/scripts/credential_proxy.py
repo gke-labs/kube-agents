@@ -2353,6 +2353,7 @@ AGENT_API_METRIC_LOCATION_LABEL = "location"
 AGENT_API_METRIC_PROFILE_LABEL = "profile"
 AGENT_API_METRIC_NO_PROFILE_VALUE = "-"
 AGENT_API_EVENT_WATCHER_DIRECT_PROFILE = "direct"
+AGENT_API_EVENT_WATCHER_SCOPE_PROFILE_PREFIX = "scope-"
 AGENT_API_FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 AGENT_API_IDENTITY_CACHE_MAX_ENTRIES = 1024
 _PROMETHEUS_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
@@ -12999,7 +13000,10 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         not None`), drop stale counter entries for profiles that were removed
         from disk or that recovered and now uniquely map to a watched cluster in
         `clusters` (even when `up=False`, where discovery succeeded and informer
-        health is tracked separately via `clusters_up`).
+        health is tracked separately via `clusters_up`). Synthetic `scope-*`
+        profiles (emitted for scope-ConfigMap-discovered clusters) have no
+        directory on disk, so they bypass the on-disk staleness filter and stay
+        counted until `k8s-event-watcher` restarts.
         """
         if not discovery_error_profiles:
             return 0
@@ -13036,6 +13040,9 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         watched_errored_by_triple: dict[tuple[str, str, str], int] = {}
         for prof in discovery_error_profiles:
             if not prof or prof == AGENT_API_METRIC_NO_PROFILE_VALUE:
+                continue
+            if prof.startswith(AGENT_API_EVENT_WATCHER_SCOPE_PROFILE_PREFIX):
+                active += 1
                 continue
             if prof not in present_profiles:
                 continue
