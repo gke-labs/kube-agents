@@ -402,6 +402,16 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   prompt tasks again, so the render fails there instead. */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scriptsOnly") }}
   scriptsOnly: true
+  {{- /* Not a value either: a helper script that fans out (leeway-watch, one
+  child per cluster on helpers-cluster) asks for script children over the
+  worker's delegate socket (a2a/worker-adapter/scriptdelegate.go), which the
+  worker opens only on a scriptsOnly profile that delegates. Being scriptsOnly,
+  this profile can hand on only script children, each one a script the target's
+  card offers it, never a model child. helpers-cluster doesn't delegate, so a
+  child can't hand on again. An AgentProfile CRD from before the field would
+  prune it silently, so the render fails there instead. */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "delegates") }}
+  delegates: true
   {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
   its order: the non-target set helper schedules pass. The gateway refuses a
   parameter the card doesn't declare. Nothing compares this list with the
@@ -465,7 +475,7 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
 {{- $hc := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (dict
   "description" "Deterministic helper-script runner for one target cluster: each task runs one script from the profile's allowlist against the cluster it names, with no model turn."
   "persona" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster"))
-  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 4
+  "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 10
   "resources" (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "500m" "memory" "1Gi"))) (deepCopy .Values.profiles.helpersCluster) }}
 {{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
   allowedTiers:
