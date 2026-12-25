@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
@@ -475,5 +476,39 @@ func TestATurnThatUsedItsBudgetFailsWithErrorMaxTurns(t *testing.T) {
 		if tok, _, _ := strings.Cut(evs[0].Token, reasonDetailSeparator); tok != want {
 			t.Errorf("%s: token %q, want %q", line, evs[0].Token, want)
 		}
+	}
+}
+
+// WithTurnBudget records the remaining wall-clock budget on the driver's
+// envelope without altering argv.
+func TestCoreAgentDriverWithTurnBudgetEncodesDeadlineSeconds(t *testing.T) {
+	d := NewCoreAgentDriver(coreagentwire.Policy{}, nil).(coreAgentDriver)
+	argv := []string{"core-agent-harness", "--model", "gemini-2.5-flash"}
+	gotArgv := d.WithTurnBudget(argv, 1770*time.Second)
+	if len(gotArgv) != len(argv) {
+		t.Fatalf("WithTurnBudget changed argv: %v", gotArgv)
+	}
+	raw, err := d.EncodeUser("hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.DeadlineSeconds != 1770 {
+		t.Fatalf("DeadlineSeconds = %d, want 1770", env.DeadlineSeconds)
+	}
+	d.WithTurnBudget(argv, -10*time.Second)
+	raw, err = d.EncodeUser("hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = coreagentwire.Envelope{}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.DeadlineSeconds != 0 {
+		t.Fatalf("negative budget encoded DeadlineSeconds = %d, want 0", env.DeadlineSeconds)
 	}
 }
