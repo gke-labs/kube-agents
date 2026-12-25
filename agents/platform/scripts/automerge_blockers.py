@@ -12,6 +12,9 @@ Checks two things for a repository's target branch:
    `kube-agents/auto-merge` commit status context (`.github/workflows/*.yml`,
    `.github/workflows/*.yaml`, `.gitlab-ci.yml`, `.gitlab/**/*.yml`,
    `.gitlab/**/*.yaml`).
+   The same files are read for a use of the forge's own auto-merge: with a
+   merge workflow and no such use, a disabled auto-merge setting is a note
+   rather than a blocker.
 
 Stdlib + `automation_rules` only: staged into the shell sandbox alongside
 `automerge_switch.py`.
@@ -19,7 +22,8 @@ Stdlib + `automation_rules` only: staged into the shell sandbox alongside
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -35,6 +39,12 @@ PROTECTION_UNREADABLE = "unreadable"
 
 AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
 WORKFLOW_MARKERS = (automation_rules.AUTOMERGE_LABEL, AUTOMERGE_STATUS_CONTEXT)
+# What a workflow that merges through the forge's own auto-merge writes: `gh pr merge --auto` (the
+# whole flag, not `--auto-approve` or `--autostash`), the GraphQL mutation, or an action named after
+# it. Such a workflow needs the repository setting.
+FORGE_AUTOMERGE_PATTERN = re.compile(
+    r"(?<![\w-])--auto(?![\w-])|enablePullRequestAutoMerge|enable-pull-request-automerge"
+)
 
 GITHUB_WORKFLOWS_DIR = ".github/workflows"
 GITLAB_CI_FILE = ".gitlab-ci.yml"
@@ -51,8 +61,16 @@ MAX_WORKFLOW_FILES = 100
 BLOCKED_PREFIX = "Won't merge on its own: "
 UNREADABLE_PREFIX = "Could not verify unattended merge: "
 PR_NOTE_PREFIX = "**Unattended merge check:** "
+PR_NOTE_ALSO = " (Also: {also}.)"
+PR_NOTE_SETUP_LINK = " See [{label}]({url})."
+REASON_SEPARATOR = "; "
 SETUP_LINK_LABEL = "automation rules setup"
 MISSING_ADMIN_ACCESS_HINT = "missing admin read access"
+AUTOMERGE_SETTING_BLOCKER = "auto-merge disabled"
+AUTOMERGE_SETTING_NOTE = (
+    "the forge's auto-merge setting is off (a workflow that merges through the API does not need it;"
+    " one that uses the forge's own auto-merge does)"
+)
 
 
 class BlockerReport(NamedTuple):
@@ -169,11 +187,8 @@ def _line_matches_marker(line: str, markers: tuple[str, ...]) -> bool:
     return any(marker in code for marker in markers)
 
 
-def has_merge_workflow(
-    tree: Path,
-    markers: tuple[str, ...] = WORKFLOW_MARKERS,
-) -> bool:
-    """Whether any workflow or CI file in `tree` references `markers` outside comments."""
+def _ci_file_lines(tree: Path) -> Iterator[list[str]]:
+    """The lines of each readable workflow or CI file in `tree` no larger than `MAX_WORKFLOW_FILE_BYTES`."""
     for path in _iter_ci_files(tree):
         try:
             if path.stat().st_size > MAX_WORKFLOW_FILE_BYTES:
@@ -181,10 +196,26 @@ def has_merge_workflow(
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for line in text.splitlines():
-            if _line_matches_marker(line, markers):
-                return True
-    return False
+        yield text.splitlines()
+
+
+def has_merge_workflow(
+    tree: Path,
+    markers: tuple[str, ...] = WORKFLOW_MARKERS,
+) -> bool:
+    """Whether any workflow or CI file in `tree` references `markers` outside comments."""
+    return any(
+        _line_matches_marker(line, markers) for lines in _ci_file_lines(tree) for line in lines
+    )
+
+
+def uses_forge_automerge(tree: Path) -> bool:
+    """Whether any workflow or CI file in `tree` shows a use of the forge's own auto-merge outside comments."""
+    return any(
+        FORGE_AUTOMERGE_PATTERN.search(_strip_inline_comment(line))
+        for lines in _ci_file_lines(tree)
+        for line in lines
+    )
 
 
 def _positive_int(value: Any) -> int:
@@ -230,7 +261,7 @@ def inspect_protection(
         blockers.append(msg)
 
     if answer.get("allowAutoMerge") is False:
-        blockers.append("auto-merge disabled")
+        blockers.append(AUTOMERGE_SETTING_BLOCKER)
 
     prot_unreadable = prot.get("status") == PROTECTION_UNREADABLE
     rulesets_unreadable = prot.get("rulesetsStatus") == PROTECTION_UNREADABLE
@@ -250,6 +281,14 @@ def inspect_protection(
     return blockers, warnings
 
 
+def _pr_note(lead: str, also: Sequence[str]) -> str:
+    """The rules pull request's note: `lead`, then `also` in brackets when there is any, then the setup link."""
+    note = f"{PR_NOTE_PREFIX}{lead}."
+    if also:
+        note += PR_NOTE_ALSO.format(also=REASON_SEPARATOR.join(also))
+    return note + PR_NOTE_SETUP_LINK.format(label=SETUP_LINK_LABEL, url=SETUP_DOC_URL)
+
+
 def check(
     tree: Path,
     branch: str,
@@ -257,20 +296,25 @@ def check(
 ) -> BlockerReport:
     """Check branch protection, rulesets, and merge workflow presence for `branch` in `tree`."""
     blockers, warnings = inspect_protection(branch, forge)
+    # A workflow that merges through the forge's API does not need the setting: with a merge workflow
+    # and no use of the forge's own auto-merge in any CI file, the setting is a note, not a blocker.
+    notes: list[str] = []
     if not has_merge_workflow(tree):
         blockers.append(f"no workflow for {automation_rules.AUTOMERGE_LABEL}")
+    elif AUTOMERGE_SETTING_BLOCKER in blockers and not uses_forge_automerge(tree):
+        blockers.remove(AUTOMERGE_SETTING_BLOCKER)
+        notes.append(AUTOMERGE_SETTING_NOTE)
+    reported = tuple(warnings + notes)
 
     if blockers:
-        summary = BLOCKED_PREFIX + "; ".join(blockers)
-        pr_note = f"{PR_NOTE_PREFIX}{summary}."
-        if warnings:
-            pr_note += f" (Also: {'; '.join(warnings)}.)"
-        pr_note += f" See [{SETUP_LINK_LABEL}]({SETUP_DOC_URL})."
-        return BlockerReport(STATUS_BLOCKED, tuple(blockers), tuple(warnings), summary, pr_note)
+        summary = BLOCKED_PREFIX + REASON_SEPARATOR.join(blockers)
+        return BlockerReport(STATUS_BLOCKED, tuple(blockers), reported, summary, _pr_note(summary, reported))
 
     if warnings:
-        summary = UNREADABLE_PREFIX + "; ".join(warnings)
-        pr_note = f"{PR_NOTE_PREFIX}{summary}. See [{SETUP_LINK_LABEL}]({SETUP_DOC_URL})."
-        return BlockerReport(STATUS_UNREADABLE, (), tuple(warnings), summary, pr_note)
+        summary = UNREADABLE_PREFIX + REASON_SEPARATOR.join(warnings)
+        return BlockerReport(STATUS_UNREADABLE, (), reported, summary, _pr_note(summary, notes))
+
+    if notes:
+        return BlockerReport(STATUS_CLEAR, (), reported, "", _pr_note(REASON_SEPARATOR.join(notes), ()))
 
     return BlockerReport(STATUS_CLEAR, (), (), "", "")
