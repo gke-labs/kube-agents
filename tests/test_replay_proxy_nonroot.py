@@ -76,23 +76,20 @@ EXPECTED_CONTAINER_SECURITY_CONTEXT = {
 
 COMMENT_PREFIX = "#"
 CONTINUATION = "\\"
+ARG_PREFIX = "ARG "
 FROM_PREFIX = "FROM "
 USER_PREFIX = "USER "
-ENV_PREFIX = "ENV "
 EXPOSE_PREFIX = "EXPOSE "
-CMD_PREFIX = "CMD "
-RUN_PREFIX = "RUN "
-DATA_DIR_INSTALL = f"install -d -m 0755 -o {NONROOT_UID} -g {NONROOT_UID} {DATA_DIR}"
-REPLAY_PROXY_CHMOD = "chmod 0644 /app/replay_proxy.py"
-NO_BYTECODE_ENV = "PYTHONDONTWRITEBYTECODE=1"
-APT_UPDATE_CMD = "apt-get update"
-BUILDKIT_ONLY_FLAGS = ("--chmod=", "--mount=")
-PORT_FLAG = "--port"
-MAX_APT_UPDATES = 1
+DATA_DIR_COPY = f"COPY --from=builder --chown={NONROOT_UID}:{NONROOT_UID} /out/data {DATA_DIR}"
+ENTRYPOINT_PREFIX = "ENTRYPOINT "
+EXPECTED_ENTRYPOINT = ["/usr/local/bin/replay-proxy"]
+DISTROLESS_REPO_PREFIX = "gcr.io/distroless/"
+ARG_VAR_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
+BUILDKIT_ONLY_FLAGS = ("--chmod=", "--mount=", "--platform=")
 
 
-def _final_stage_instructions(text: str) -> list[str]:
-    """Return Dockerfile instructions of the final stage with comments stripped and continuations joined."""
+def _all_instructions(text: str) -> list[str]:
+    """Return all Dockerfile instructions with comments stripped and continuations joined."""
     all_instructions: list[str] = []
     current = ""
     for raw in text.splitlines():
@@ -107,18 +104,49 @@ def _final_stage_instructions(text: str) -> list[str]:
         current = ""
     if current.strip():
         all_instructions.append(re.sub(r"\s+", " ", current.strip()))
+    return all_instructions
 
+
+def _final_stage(text: str) -> tuple[str, list[str]]:
+    """Return (final FROM instruction, subsequent instructions) with comments stripped and continuations joined."""
+    all_instructions = _all_instructions(text)
     last_from = -1
     for index, instruction in enumerate(all_instructions):
         if instruction.upper().startswith(FROM_PREFIX):
             last_from = index
-    return all_instructions[last_from + 1 :] if last_from != -1 else all_instructions
+    if last_from == -1:
+        return "", all_instructions
+    return all_instructions[last_from], all_instructions[last_from + 1 :]
+
+
+def _resolved_final_from_repo(all_insts: list[str], from_inst: str) -> str:
+    """Resolve global ARG defaults above the first FROM and return the final FROM repository."""
+    global_args: dict[str, str] = {}
+    for inst in all_insts:
+        if inst.upper().startswith(FROM_PREFIX):
+            break
+        if inst.upper().startswith(ARG_PREFIX):
+            for word in inst[len(ARG_PREFIX) :].split():
+                name, sep, default = word.partition("=")
+                if sep:
+                    global_args[name] = default.strip("\"'")
+    words = [w for w in from_inst.split()[1:] if not w.startswith("--")]
+    image = words[0] if words else ""
+    resolved = ARG_VAR_RE.sub(lambda m: global_args.get(m.group(1) or m.group(2), m.group(0)), image)
+    return resolved.split("@", 1)[0].split(":", 1)[0]
 
 
 def _dockerfile_problems(text: str) -> list[str]:
     """Return violations of the non-root and hardening invariants on the replay-proxy Dockerfile."""
-    stage = _final_stage_instructions(text)
+    all_insts = _all_instructions(text)
+    from_inst, stage = _final_stage(text)
     problems: list[str] = []
+
+    resolved_repo = _resolved_final_from_repo(all_insts, from_inst)
+    if not resolved_repo.startswith(DISTROLESS_REPO_PREFIX):
+        problems.append(
+            f"final stage base repository {resolved_repo!r} does not start with {DISTROLESS_REPO_PREFIX!r}"
+        )
 
     users = [
         inst[len(USER_PREFIX) :].strip()
@@ -132,23 +160,12 @@ def _dockerfile_problems(text: str) -> list[str]:
             f"final stage ends with USER {users[-1]!r}, expected {NONROOT_USER_SPEC!r}"
         )
 
-    runs = [inst for inst in stage if inst.upper().startswith(RUN_PREFIX)]
-    if not any(DATA_DIR_INSTALL in run for run in runs):
+    if not any(inst == DATA_DIR_COPY for inst in stage):
         problems.append(f"final stage does not pre-create {DATA_DIR} owned by {NONROOT_USER_SPEC}")
-    if not any(REPLAY_PROXY_CHMOD in run for run in runs):
-        problems.append("final stage does not chmod 0644 /app/replay_proxy.py for non-root reads")
-
-    apt_updates = sum(run.count(APT_UPDATE_CMD) for run in runs)
-    if apt_updates > MAX_APT_UPDATES:
-        problems.append(f"final stage runs {APT_UPDATE_CMD!r} {apt_updates} times, expected at most {MAX_APT_UPDATES}")
 
     for flag in BUILDKIT_ONLY_FLAGS:
-        if any(flag in inst for inst in stage):
-            problems.append(f"final stage uses BuildKit-only flag {flag!r} unsupported by classic builders")
-
-    envs = [inst for inst in stage if inst.upper().startswith(ENV_PREFIX)]
-    if not any(NO_BYTECODE_ENV in env.split() for env in envs):
-        problems.append(f"final stage does not set {NO_BYTECODE_ENV}")
+        if any(flag in inst for inst in all_insts):
+            problems.append(f"Dockerfile uses BuildKit-only flag {flag!r} unsupported by classic builders")
 
     expose_ports: list[int] = []
     for inst in stage:
@@ -162,20 +179,21 @@ def _dockerfile_problems(text: str) -> list[str]:
     elif any(port < MIN_UNPRIVILEGED_PORT for port in expose_ports):
         problems.append(f"EXPOSE port below {MIN_UNPRIVILEGED_PORT}: {expose_ports}")
 
-    cmds = [inst[len(CMD_PREFIX) :].strip() for inst in stage if inst.upper().startswith(CMD_PREFIX)]
-    if not cmds:
-        problems.append("final stage declares no CMD")
+    entrypoints = [
+        inst[len(ENTRYPOINT_PREFIX) :].strip()
+        for inst in stage
+        if inst.upper().startswith(ENTRYPOINT_PREFIX)
+    ]
+    if not entrypoints:
+        problems.append("final stage declares no ENTRYPOINT")
     else:
         try:
-            argv = json.loads(cmds[-1])
+            argv = json.loads(entrypoints[-1])
         except json.JSONDecodeError:
-            argv = cmds[-1].split()
-        if PORT_FLAG not in argv or argv.index(PORT_FLAG) + 1 >= len(argv):
-            problems.append(f"CMD does not pass {PORT_FLAG}: {argv}")
+            problems.append(f"ENTRYPOINT must use JSON exec form for distroless: {entrypoints[-1]!r}")
         else:
-            port_value = argv[argv.index(PORT_FLAG) + 1]
-            if not str(port_value).isdigit() or int(port_value) < MIN_UNPRIVILEGED_PORT:
-                problems.append(f"CMD {PORT_FLAG} is privileged or invalid: {port_value!r}")
+            if argv != EXPECTED_ENTRYPOINT:
+                problems.append(f"ENTRYPOINT is {argv!r}, expected {EXPECTED_ENTRYPOINT!r}")
 
     return problems
 
@@ -279,20 +297,44 @@ class ReplayProxyDockerfileNonRootTest(unittest.TestCase):
 
     def test_mutated_dockerfiles_are_caught(self) -> None:
         mutations = {
+            "non-distroless base": self.text.replace(
+                "FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}", "FROM ubuntu:resolute"
+            ),
+            "non-distroless ARG default": self.text.replace(
+                "ARG DISTROLESS_IMAGE=gcr.io/distroless/static", "ARG DISTROLESS_IMAGE=debian"
+            ),
+            "non-distroless base with distroless stage alias": self.text.replace(
+                "FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}", "FROM ubuntu:resolute AS distroless"
+            ),
             "missing USER": self.text.replace(f"USER {NONROOT_USER_SPEC}\n", ""),
             "USER root": self.text.replace(f"USER {NONROOT_USER_SPEC}", "USER root"),
             "USER 0:0": self.text.replace(f"USER {NONROOT_USER_SPEC}", "USER 0:0"),
             "trailing USER root override": self.text + "USER root\n",
-            "missing /data ownership": self.text.replace(DATA_DIR_INSTALL, "true"),
-            "missing replay_proxy.py chmod": self.text.replace(REPLAY_PROXY_CHMOD, "true"),
-            "missing PYTHONDONTWRITEBYTECODE=1": self.text.replace(f" {NO_BYTECODE_ENV}", ""),
+            "missing /data ownership": self.text.replace(
+                DATA_DIR_COPY, f"COPY --from=builder /out/data {DATA_DIR}"
+            ),
+            "wrong /data destination prefix": self.text.replace(
+                DATA_DIR_COPY, f"{DATA_DIR_COPY}-other"
+            ),
             "privileged EXPOSE port": self.text.replace("EXPOSE 8080", "EXPOSE 80"),
-            "privileged CMD port": self.text.replace('"--port", "8080"', '"--port", "80"'),
-            "duplicate apt-get update": self.text.replace(
-                "RUN chmod", "RUN apt-get update && chmod"
+            "missing ENTRYPOINT": self.text.replace(
+                'ENTRYPOINT ["/usr/local/bin/replay-proxy"]\n', ""
+            ),
+            "shell-form ENTRYPOINT": self.text.replace(
+                'ENTRYPOINT ["/usr/local/bin/replay-proxy"]',
+                "ENTRYPOINT /usr/local/bin/replay-proxy",
             ),
             "BuildKit-only COPY --chmod": self.text.replace(
-                "COPY replay_proxy.py .", "COPY --chmod=0644 replay_proxy.py ."
+                "COPY --from=builder /out/replay-proxy /usr/local/bin/replay-proxy",
+                "COPY --from=builder --chmod=0755 /out/replay-proxy /usr/local/bin/replay-proxy",
+            ),
+            "BuildKit-only FROM --platform=$BUILDPLATFORM": self.text.replace(
+                "FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
+                "FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
+            ),
+            "BuildKit-only FROM --platform=${BUILDPLATFORM}": self.text.replace(
+                "FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
+                "FROM --platform=${BUILDPLATFORM} ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder",
             ),
         }
         for case, mutated in mutations.items():

@@ -1,7 +1,7 @@
 """Each Ubuntu-based runtime image restricts apt to main/universe and keeps Ubuntu invariants.
 
-The four runtime images built on Ubuntu 26.04 LTS (a2a-worker, agent-sandbox,
-credential-proxy and replay-proxy) must rewrite /etc/apt/sources.list.d/ubuntu.sources
+The three runtime images built on Ubuntu 26.04 LTS (a2a-worker, agent-sandbox,
+and credential-proxy) must rewrite /etc/apt/sources.list.d/ubuntu.sources
 to `Components: main universe` and assert that neither `restricted` nor `multiverse`
 remains before their first `apt-get update`. The sandbox image must also drop Ubuntu's
 stock UID/GID 1000 user before creating `agent`, precompile both stdlib and purelib
@@ -22,7 +22,6 @@ UBUNTU_DOCKERFILES = (
     ("a2a/Dockerfile.worker", None),
     ("deploy/docker/Dockerfile", "proxy-tools"),
     ("deploy/sandbox/Dockerfile", None),
-    ("examples/inference-replay/replay-proxy/Dockerfile", None),
 )
 SANDBOX_DOCKERFILE = REPO_ROOT / "deploy" / "sandbox" / "Dockerfile"
 UBUNTU_SOURCES_PATH = "/etc/apt/sources.list.d/ubuntu.sources"
