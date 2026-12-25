@@ -32,19 +32,22 @@ import (
 
 // spec.hold rides in a ConfigMap of its own, never in <agent>-config:
 // that one is in the agent pod's config-hash, and a hold must take effect
-// without rolling anything. No pod template hashes this ConfigMap; kube-proxy
-// and the credential broker mount it as a directory (no subPath, so the
-// kubelet swaps the file in place) and stat it on every request.
+// without rolling anything. No pod template hashes this ConfigMap; kube-proxy,
+// the credential broker and agent-api-auth (the event watcher) mount it as a
+// directory (no subPath, so the kubelet swaps the file in place) and read it
+// live.
 const (
-	holdConfigMapSuffix = "-hold"
-	holdKey             = "hold.json"
-	holdVolumeName      = "platform-agent-hold-vol"
+	holdConfigMapSuffix        = "-hold"
+	holdKey                    = "hold.json"
+	holdVolumeName             = "platform-agent-hold-vol"
+	eventWatcherHoldVolumeName = "event-watcher-hold"
 	// holdDir sits beside brokerScopeDir, not inside it: the runtime
 	// cannot create a mount point inside a read-only ConfigMap volume.
 	holdDir = "/etc/kube-agents/hold"
 
 	kubeProxyHoldFileEnvVar       = "KUBE_PROXY_HOLD_FILE"
 	credentialProxyHoldFileEnvVar = "CREDENTIAL_PROXY_HOLD_FILE" // #nosec G101 -- Environment variable name, not a credential
+	watcherHoldFileEnvVar         = "WATCHER_HOLD_FILE"
 
 	holdFileMode int32 = 0444
 )
@@ -119,8 +122,21 @@ func (r *PlatformAgentReconciler) reconcileHoldConfigMap(ctx context.Context, ag
 // directory; the readers refuse every cluster on a configured file they
 // cannot read until the kubelet fills it in.
 func holdVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	return holdVolumeNamed(agent, holdVolumeName)
+}
+
+// eventWatcherHoldVolume projects hold.json at holdDir for the gateway pod's
+// agent-api-auth container. It uses a watcher-scoped volume name rather than
+// holdVolumeName ("platform-agent-hold-vol") so it never collides with a CR
+// spec.deployment.storages entry named "platform-agent-hold" (each storage
+// renders "<name>-vol").
+func eventWatcherHoldVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	return holdVolumeNamed(agent, eventWatcherHoldVolumeName)
+}
+
+func holdVolumeNamed(agent *agentv1alpha1.PlatformAgent, volumeName string) corev1.Volume {
 	return corev1.Volume{
-		Name: holdVolumeName,
+		Name: volumeName,
 		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
 			LocalObjectReference: corev1.LocalObjectReference{Name: holdConfigMapName(agent)},
 			Items:                []corev1.KeyToPath{{Key: holdKey, Path: holdKey}},
@@ -131,7 +147,15 @@ func holdVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
 }
 
 func holdMount() corev1.VolumeMount {
-	return corev1.VolumeMount{Name: holdVolumeName, MountPath: holdDir, ReadOnly: true}
+	return holdMountNamed(holdVolumeName)
+}
+
+func eventWatcherHoldMount() corev1.VolumeMount {
+	return holdMountNamed(eventWatcherHoldVolumeName)
+}
+
+func holdMountNamed(volumeName string) corev1.VolumeMount {
+	return corev1.VolumeMount{Name: volumeName, MountPath: holdDir, ReadOnly: true}
 }
 
 func holdFilePath() string {

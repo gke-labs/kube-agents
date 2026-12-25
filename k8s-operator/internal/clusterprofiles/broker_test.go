@@ -739,3 +739,53 @@ func TestBrokerCachesBoundedAndRaceSafe(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestBrokerResolveAPIHostAndWatcherGCPBaseURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		universe string
+		apiHost  string
+		wantHost string
+		wantBase string
+	}{
+		{
+			name:     "default commercial monitoring",
+			universe: "",
+			apiHost:  MonitoringAPIHost,
+			wantHost: "monitoring.googleapis.com",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/monitoring.googleapis.com/",
+		},
+		{
+			name:     "explicit googleapis.com monitoring",
+			universe: DefaultUniverseDomain,
+			apiHost:  MonitoringAPIHost,
+			wantHost: "monitoring.googleapis.com",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/monitoring.googleapis.com/",
+		},
+		{
+			name:     "custom universe monitoring",
+			universe: "custom-universe.example",
+			apiHost:  MonitoringAPIHost,
+			wantHost: "monitoring.custom-universe.example",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/monitoring.custom-universe.example/",
+		},
+		{
+			name:     "custom universe container",
+			universe: "CUSTOM-UNIVERSE.EXAMPLE",
+			apiHost:  ContainerAPIHost,
+			wantHost: "container.custom-universe.example",
+			wantBase: "http://proxy.ns.svc:8765/v1/watcher/gcp/container.custom-universe.example/",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Broker{URL: "http://proxy.ns.svc:8765", TokenFile: "/var/run/tok", UniverseDomain: tc.universe}
+			if got := b.ResolveAPIHost(tc.apiHost); got != tc.wantHost {
+				t.Errorf("ResolveAPIHost(%q) = %q, want %q", tc.apiHost, got, tc.wantHost)
+			}
+			if got := b.WatcherGCPBaseURL(tc.apiHost); got != tc.wantBase {
+				t.Errorf("WatcherGCPBaseURL(%q) = %q, want %q", tc.apiHost, got, tc.wantBase)
+			}
+		})
+	}
+}
