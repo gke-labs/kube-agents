@@ -288,9 +288,12 @@ numbered rule, and is listed last here.
   member in the listing (by project, location and name); the host's other members carry a note
   saying where. One existing sequence is one `risk` naming its stages, each with its
   fleet projects, cluster selector and soak, because the platform allows one sequence per host
-  project and refuses a plan that creates a second (FAILED_PRECONDITION); no sequence is a note. A
-  refused, failed, cut or unparsable read is unknown and, since the rule can never block, goes in
-  the note and leaves the verdict to the other rules. Action: Add the train as stages of the existing
+  project and refuses a plan that creates a second (FAILED_PRECONDITION); no sequence is a note. On
+  profile work the broker holds `--project` to the task's own project, so a host known to be
+  another project is refused (`policy rule: caller.task-target`) and is the note "fleet host
+  project <host> not read: outside this cluster's project", not an unknown. Any other refused,
+  failed, cut or unparsable read is unknown and, since the rule can never block, goes in the note
+  and leaves the verdict to the other rules. Action: Add the train as stages of the existing
   sequence, or plan it in a separate host project.
 
 A blocking rule declares what its mechanism holds (`HOLDS`): a control-plane move, a node-pool move, or both. The fold stamps it on each `rule_blocking` row as `holds`, and the Monday audit's `upgrade-blocked` check counts the block for the move the cluster's lag makes due: `lb-connection-draining` and `orphan-node-objects` hold a node's removal and do not count where the control plane alone is due, as a budget does not; `cluster-status-age` and `target-patch-valid` hold both moves. A blocking rule's `unknown` (a read it needed failed) carries `holds` too, and the check records the member unevaluated for it on the move due, never clean; a block on the row still wins.
