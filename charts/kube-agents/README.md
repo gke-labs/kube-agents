@@ -2214,7 +2214,10 @@ feedback-prompt's `installed_at`, `enabled` and `delay`, memory-dream's
 itself with and never a target), all optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
-prompt task on it (a chat turn, a model child, a schedule's prompt run).
+prompt task on it (a chat turn, a model child, a schedule's prompt run). It
+also always sets `delegates`, again not a value, so a helper script that fans
+out can ask for script children over the worker's delegate socket: only
+scripts a target profile's card offers it, never a model child.
 Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
 `crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
 `helm install` fail at render until you apply them (`upgrade.sh` does).
@@ -2238,7 +2241,11 @@ a delegate target. `unattended` is what lets a scheduled run hand it a child,
 and the AgentProfile CRD refuses that tier on `helpers` or `helpers-cluster`
 without `spec.scriptsOnly`. It can't run anything yet: it ships with an empty allowlist. At `read`
 the dispatcher runs only a script child, in Job mode, on a cluster target
-(#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
+(#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its `concurrency` (10)
+lets a round of a helper's children run side by side, but the install's
+ceiling binds first: a default install runs at most 3 at a time
+(`platformAgent.harness.tuning.profiles.ceiling` and `childReserve` set that). It doesn't delegate, so a
+child can't hand on again. Its
 persona is the `persona-helpers-cluster` image, built from
 `agents/helpers-cluster/persona`, which grants no tools and has no skills.
 `profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`

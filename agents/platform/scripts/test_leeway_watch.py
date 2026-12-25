@@ -5,10 +5,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import types
+import typing
 import unittest
 import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
@@ -17,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import delegate_client as real_delegate_client  # noqa: E402
 import leeway_watch as watch  # noqa: E402
 
 ROSTER = Path(__file__).resolve().parent.parent / "cron" / "jobs.json"
@@ -3973,6 +3978,8 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
             "An admin needs to fix this before it can run; the details are in the agent's log.",
         )
         self.assertEqual(code2, 0)
+        # A suppressed repeat says nothing (the roster's job; a script task
+        # says the marker instead, SilenceMarkerTests).
         self.assertEqual(buf2.getvalue(), "")
         self.assertIn("leeway watch: writing the ledger or the report failed: cannot write ledger: disk full", self.log_text())
 
@@ -4275,6 +4282,1464 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
                 "The topology skew check read every project cleanly again.",
             ],
         )
+
+
+class ScriptRunParameterTests(unittest.TestCase):
+    """A script run on the helpers profile (#5622) gets a cleared environment
+    and its schedule's parameters as KA_PARAM_<NAME>; the roster's run keeps
+    the container's environment."""
+
+    SETTINGS = (
+        ("REFRESH_DAYS", watch.refresh_days, "3", 3, "5", 5),
+        ("MIN_SEVERITY", watch.min_severity_rank, "critical", watch.SEVERITY_RANKS["critical"], "info", watch.SEVERITY_RANKS["info"]),
+        ("MIN_DRIFT", watch.min_drift, "0.5", 0.5, "0.25", 0.25),
+        ("MIN_MAX_DOMAIN_SHARE", watch.min_max_domain_share, "0.9", 0.9, "0.75", 0.75),
+        ("MIN_EXCESS_OVER_FLOOR", watch.min_excess_over_floor, "4", 4, "2", 2),
+    )
+
+    def setUp(self) -> None:
+        names = [f"{p}{n}" for n, *_ in self.SETTINGS for p in ("KA_PARAM_", "LEEWAY_WATCH_")]
+        names += ["KA_PARAM_MANAGEMENT_PROJECT", "GCP_PROJECT_ID"]
+        env = mock.patch.dict(os.environ, {})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in names:
+            os.environ.pop(name, None)
+
+    def test_each_setting_reads_its_parameter_before_the_container_variable(self) -> None:
+        for name, read, param, want_param, env, want_env in self.SETTINGS:
+            with self.subTest(setting=name):
+                with mock.patch.dict(os.environ, {f"LEEWAY_WATCH_{name}": env}):
+                    self.assertEqual(want_env, read())
+                    with mock.patch.dict(os.environ, {f"KA_PARAM_{name}": param}):
+                        self.assertEqual(want_param, read())
+
+    def test_a_parameter_out_of_range_falls_back_to_the_default_as_the_variable_does(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_REFRESH_DAYS": "-1", "KA_PARAM_MIN_DRIFT": "nan"}):
+            self.assertEqual(watch.REFRESH_DAYS_DEFAULT, watch.refresh_days())
+            self.assertEqual(watch.MIN_DRIFT_DEFAULT, watch.min_drift())
+
+    def test_every_parameter_name_fits_a_script_parameter(self) -> None:
+        # a2a/worker-adapter/script.go: upper case, at most 32 characters after KA_PARAM_.
+        for name, *_ in self.SETTINGS:
+            self.assertRegex(name, r"^[A-Z][A-Z0-9_]{0,31}$")
+
+    def test_the_management_project_reads_its_parameter_first(self) -> None:
+        self.assertEqual("", watch.management_project())
+        with mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "env-proj"}):
+            self.assertEqual("env-proj", watch.management_project())
+            with mock.patch.dict(os.environ, {"KA_PARAM_MANAGEMENT_PROJECT": "param-proj"}):
+                self.assertEqual("param-proj", watch.management_project())
+
+    def test_a_bare_project_parameter_is_not_read(self) -> None:
+        # Admission refuses a lone `project` (a2a/dispatch/admission.go).
+        with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "bare-proj"}):
+            self.assertEqual("", watch.management_project())
+
+    def test_a_project_that_would_read_as_a_flag_is_refused_naming_the_variable(self) -> None:
+        for name, value in (("KA_PARAM_MANAGEMENT_PROJECT", "--impersonate-service-account=x"), ("GCP_PROJECT_ID", "a b")):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                with self.assertRaises(watch.NoProject) as caught:
+                    watch.management_project()
+                self.assertIn(name, str(caught.exception))
+                self.assertNotIn(value, str(caught.exception))
+
+    def test_the_sweep_uses_the_parameter_project_with_no_scope_and_no_profiles(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_MANAGEMENT_PROJECT": "param-proj"}), mock.patch.object(
+            watch, "roster_projects", return_value=set()
+        ), mock.patch.object(watch.sandbox_exec, "run", side_effect=AssertionError("no gcloud config read")):
+            self.assertEqual(["param-proj"], watch.projects(scope=None))
+
+
+class SilenceMarkerTests(unittest.TestCase):
+    """Run as a script task, only the exact marker is silent: an empty result
+    is posted (a2a/gateway/scheduled_reports.go). The roster's job is unchanged."""
+
+    def run_main(self, side_effect, env=None, argv=None) -> tuple[str, str, list]:
+        calls: list = []
+
+        def tick(dry_run):
+            calls.append(dry_run)
+            if isinstance(side_effect, BaseException):
+                raise side_effect
+            return side_effect(dry_run)
+
+        environ = {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token"} if env is None else env
+        out, err = io.StringIO(), io.StringIO()
+        # A script run keeps its state through helper_state, faked here.
+        with mock.patch.dict(os.environ, environ, clear=False), mock.patch.object(
+            watch, "tick", side_effect=tick
+        ), mock.patch.dict(sys.modules, {"helper_state": FakeHelperState().module}), redirect_stdout(out), redirect_stderr(err):
+            for name in ("CREDENTIAL_PROXY_TASK_TOKEN_FILE", "KA_PARAM_DRY_RUN"):
+                if name not in environ:
+                    os.environ.pop(name, None)
+            self.assertEqual(0, watch.main(argv or []))
+        return out.getvalue(), err.getvalue(), calls
+
+    def test_a_quiet_tick_prints_exactly_the_marker(self) -> None:
+        out, _, calls = self.run_main(lambda dry_run: 0)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual([False], calls)
+
+    def test_a_tick_that_says_something_prints_it_and_no_marker(self) -> None:
+        def says(dry_run):
+            print("one")
+            print("two")
+            return 0
+
+        self.assertEqual("one\ntwo\n", self.run_main(says)[0])
+
+    def test_a_failed_tick_still_prints_its_failure_line(self) -> None:
+        out = self.run_main(RuntimeError("boom"))[0]
+        self.assertIn("didn't run today", out)
+        self.assertNotIn("[SILENT]", out)
+
+    def test_the_rosters_quiet_tick_prints_nothing(self) -> None:
+        for token in (None, "", "  "):
+            env = {} if token is None else {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": token}
+            with self.subTest(token=token):
+                out, err, calls = self.run_main(lambda dry_run: 0, env=env)
+                self.assertEqual(("", ""), (out, err))
+                self.assertEqual([False], calls)
+
+    def test_the_roster_ignores_the_dry_run_parameter(self) -> None:
+        out, _, calls = self.run_main(lambda dry_run: 0, env={"KA_PARAM_DRY_RUN": "true"})
+        self.assertEqual("", out)
+        self.assertEqual([False], calls)
+
+    def test_a_dry_run_parameter_posts_only_the_marker_and_previews_on_stderr(self) -> None:
+        def says(dry_run):
+            print("would page")
+            return 0
+
+        # Exactly "true" is the canary row: a real tick, still posting only
+        # the marker. Any other true value is a dry tick.
+        for value in ("1", "true", "on", "TRUE", "yes", "ture"):
+            with self.subTest(value=value):
+                out, err, calls = self.run_main(
+                    says, env={"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token", "KA_PARAM_DRY_RUN": value}
+                )
+                self.assertEqual("[SILENT]\n", out)
+                self.assertEqual("would page\n", err)
+                self.assertEqual([value != "true"], calls)
+
+    def test_only_an_explicit_false_makes_a_script_run_live(self) -> None:
+        for value in ("", "0", "false", "No", " off "):
+            with self.subTest(value=value):
+                _, _, calls = self.run_main(
+                    lambda dry_run: 0, env={"CREDENTIAL_PROXY_TASK_TOKEN_FILE": "/run/token", "KA_PARAM_DRY_RUN": value}
+                )
+                self.assertEqual([False], calls)
+
+    def test_the_dry_run_flag_still_works_in_a_script_run(self) -> None:
+        _, _, calls = self.run_main(lambda dry_run: 0, argv=["--dry-run"])
+        self.assertEqual([True], calls)
+
+
+C1 = "p1/us-central1/c1"
+C2 = "p1/us-central1/c2"
+
+
+def child_ok(cluster: str, findings: list[dict] | None = None, rank: list[dict] | None = None) -> str:
+    """What a leeway-cluster child prints for an ok read of `cluster`."""
+    row = {"cluster": cluster, "status": "ok", "topology_findings": findings or [], "rank_findings": rank or []}
+    return watch.part_to_child_text({"clusters": [row]}, cluster)
+
+
+def delegate_targets(clusters, *, unlisted=(), width=None, rounds=None, advertised=True, scripts=("leeway-cluster",), **sweep_fields) -> dict:
+    """A delegate targets file as the worker writes it: delegateTargets,
+    the sweep window and the page beside it."""
+    part = {"scriptChildren": advertised, "targets": [{"name": "helpers-cluster", "scripts": list(scripts)}]}
+    if width is not None:
+        part["widthMax"] = width
+    if rounds is not None:
+        part["roundsMax"] = rounds
+    sweep = {"clusters": [dict(zip(("project", "location", "cluster"), c.split("/"))) for c in clusters], **sweep_fields}
+    page = {"count": 0, "clusters": [], "truncated": False, "cursor": ""}
+    if unlisted:
+        page["unlistedProjects"] = list(unlisted)
+    return {"delegateTargets": part, "scopeClustersSweep": sweep, "scopeClusters": page}
+
+
+class FakeDelegate:
+    """The delegate client with its socket faked: the cursor helpers are the
+    real ones, and each child's end comes from `children` (cluster -> (state,
+    text)); a cluster missing from it brings back no result."""
+
+    def __init__(self, targets, children: dict | None = None, *, order=None) -> None:
+        self.targets_doc = targets
+        self.children = children or {}
+        self.order = order
+        self.rounds: list[list[dict]] = []
+        self.module = types.ModuleType("delegate_client")
+        for name in ("sweep_plan", "record_checks", "unchecked", "RoundGate", "cluster_key", "DelegateError", "NoDelegateSocket"):
+            setattr(self.module, name, getattr(real_delegate_client, name))
+        self.module.targets = self.targets
+        self.module.delegate = self.delegate
+        self.module.wait = self.wait
+
+    def targets(self):
+        if isinstance(self.targets_doc, BaseException):
+            raise self.targets_doc
+        return self.targets_doc
+
+    def delegate(self, tasks):
+        self.rounds.append(tasks)
+        return "delegated"
+
+    def wait(self):
+        results = []
+        for entry, task in enumerate(self.rounds[-1], start=1):
+            params = task["parameters"]
+            end = self.children.get(f"{params['project']}/{params['location']}/{params['cluster']}")
+            if end is not None:
+                results.append({"entry": entry, "target": task["addressee"], "state": end[0], "text": end[1]})
+        return self.order(results) if self.order else results
+
+    def asked(self) -> list[str]:
+        return [
+            "/".join(t["parameters"][k] for k in ("project", "location", "cluster"))
+            for tasks in self.rounds
+            for t in tasks
+        ]
+
+
+class DelegatedSweepTests(unittest.TestCase):
+    """A script task's sweep: each cluster read by a leeway-cluster child,
+    never by this process, and nothing a child didn't read cleanly retired."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "leeway"
+        env = mock.patch.dict(
+            os.environ,
+            {
+                watch.WATCH_HOME_ENV: str(self.home),
+                watch.HOME_ENV: self.tmp.name,
+                watch.SCRIPT_MODE_ENV: "/run/token",
+                # Where script_log writes the agent's log.
+                "PLATFORM_AGENT_HOME": str(self.home),
+                watch.CLUSTERS_ENV: "",
+                watch.PROJECTS_ENV: "",
+                watch.NATS_URL_ENV: "",
+                watch.DRY_RUN_PARAM_ENV: "",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (watch.REFRESH_DAYS_ENV, watch.MIN_SEVERITY_ENV, watch.MIN_DRIFT_ENV,
+                     watch.MIN_MAX_DOMAIN_SHARE_ENV, watch.MIN_EXCESS_OVER_FLOOR_ENV):
+            os.environ.pop(name, None)
+            os.environ.pop(watch.PARAM_ENV_PREFIX + name.removeprefix(watch.WATCH_ENV_PREFIX), None)
+
+    def run_tick(self, fake: FakeDelegate, now: datetime = T0, *, dry_run: bool = False) -> str:
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, {"delegate_client": fake.module}), mock.patch.object(
+            watch.sandbox_exec, "run", side_effect=AssertionError("the parent runs no leeway")
+        ), redirect_stdout(out):
+            self.assertEqual(0, watch.tick(now=now, dry_run=dry_run))
+        return out.getvalue()
+
+    def ledger(self) -> dict:
+        return json.loads((self.home / "ledger.json").read_text(encoding="utf-8"))
+
+    def finding_clusters(self) -> set[str]:
+        return {f["cluster"] for f in self.ledger()["findings"].values()}
+
+    def seed(self, clusters: list[str]) -> None:
+        """A first tick in which every cluster's child reports one finding."""
+        fake = FakeDelegate(
+            delegate_targets(clusters),
+            {c: ("completed", child_ok(c, [make_topology_finding(name=c.rsplit("/", 1)[-1])])) for c in clusters},
+        )
+        self.run_tick(fake)
+        self.assertEqual(set(clusters), self.finding_clusters())
+
+    def test_childrens_findings_reach_the_ledger_and_post_as_the_rosters_would(self) -> None:
+        reports = {
+            C1: [make_topology_finding(name="api")],
+            C2: [make_topology_finding(name="web", cause="unknown", actual_a=3, actual_b=0, replicas=3)],
+        }
+        fake = FakeDelegate(delegate_targets([C1, C2]), {c: ("completed", child_ok(c, f)) for c, f in reports.items()})
+        script_out = self.run_tick(fake)
+        self.assertEqual([C1, C2], sorted(fake.asked()))
+        self.assertEqual(
+            {"addressee": "helpers-cluster", "script": "leeway-cluster",
+             "parameters": {"project": "p1", "location": "us-central1", "cluster": "c1"}},
+            next(t for t in fake.rounds[0] if t["parameters"]["cluster"] == "c1"),
+        )
+        script_ledger = self.ledger()
+        self.assertEqual({C1, C2}, set(script_ledger[watch.CLUSTER_RUNS_KEY]))
+        self.assertEqual(1, script_ledger[watch.DELEGATE_CURSOR_KEY]["v"])
+
+        # The roster's run over the same two clusters and the same leeway rows.
+        roster_home = Path(self.tmp.name) / "roster"
+        rep = {"clusters": [{"cluster": c, "status": "ok", "topology_findings": f, "rank_findings": []} for c, f in reports.items()]}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {watch.WATCH_HOME_ENV: str(roster_home), watch.CLUSTERS_ENV: f"{C1},{C2}"}), \
+                mock.patch.object(watch.sandbox_exec, "run", return_value=completed_json(rep)), redirect_stdout(out):
+            os.environ.pop(watch.SCRIPT_MODE_ENV)
+            watch.tick(now=T0)
+        roster_ledger = json.loads((roster_home / "ledger.json").read_text(encoding="utf-8"))
+        self.assertEqual(roster_ledger["findings"], script_ledger["findings"])
+        self.assertEqual(out.getvalue(), script_out)
+        self.assertIn("pod placement problems", script_out)
+
+    def test_an_unlisted_project_is_a_scan_error_and_holds_its_findings(self) -> None:
+        held = "p9/us-central1/x"
+        self.seed([C1, held])
+        fake = FakeDelegate(delegate_targets([C1], unlisted=["p9"]), {C1: ("completed", child_ok(C1))})
+        out = self.run_tick(fake)
+        # c1 read clean without its finding, so it retires; p9's is held.
+        self.assertEqual({held}, self.finding_clusters())
+        errors = self.ledger()[watch.SCAN_ERRORS_KEY]
+        self.assertEqual({"p9": "p9 was not swept: in scope, but no cluster listing names it"}, errors)
+        self.assertIn("couldn't read p9", out)
+
+    def test_a_cut_window_retires_nothing_outside_it(self) -> None:
+        gone = "p1/us-central1/gone"
+        cases = {
+            "truncated": {"truncated": True},
+            "unknown": {"unknown": True},
+            "not listed": {"notListed": 3},
+        }
+        for name, fields in cases.items():
+            with self.subTest(cut=name):
+                shutil.rmtree(self.home, ignore_errors=True)
+                self.seed([C1, gone])
+                fake = FakeDelegate(delegate_targets([C1], **fields), {C1: ("completed", child_ok(C1))})
+                self.run_tick(fake)
+                self.assertEqual({gone}, self.finding_clusters())
+                self.assertIn(gone, self.ledger()[watch.CLUSTER_RUNS_KEY])
+        # An uncut window vouches its projects' lists: the cluster it no longer
+        # names retires, and its stamp is forgotten.
+        fake = FakeDelegate(delegate_targets([C1]), {C1: ("completed", child_ok(C1))})
+        self.run_tick(fake)
+        self.assertEqual(set(), self.finding_clusters())
+        self.assertNotIn(gone, self.ledger()[watch.CLUSTER_RUNS_KEY])
+
+    def test_an_entry_the_parent_cannot_key_cuts_the_window(self) -> None:
+        targets = delegate_targets([C1])
+        targets["scopeClustersSweep"]["clusters"].append({"project": "p1", "location": "us-central1"})
+        listing = watch.delegated_listing(targets)
+        self.assertEqual([("p1", "us-central1", "c1")], listing.clusters)
+        self.assertTrue(listing.cut)
+        self.assertFalse(watch.delegated_listing(delegate_targets([C1])).cut)
+
+    def test_a_child_that_read_nothing_fails_its_cluster_and_holds_its_findings(self) -> None:
+        good = child_ok(C2)
+        # The parent's worker cuts at the cap and marks it with an ellipsis:
+        # a part padded to the cap, which would parse but for the cut.
+        padded = good[:-1] + ',"pad":"' + "x" * watch.CHILD_RESULT_TEXT_CAP + '"}'
+        at_cap = padded.encode()[: watch.CHILD_RESULT_TEXT_CAP - 3].decode() + "\u2026"
+        cases = {
+            "failed": ("failed", good),
+            "cut": ("completed", good + "\n[output truncated]"),
+            "cut by the parent's worker": ("completed", at_cap),
+            "garbage": ("completed", "leeway: panic"),
+            "empty": ("completed", ""),
+            "wrong version": ("completed", good.replace('"v":1', '"v":2')),
+            "bool version": ("completed", good.replace('"v":1', '"v":true')),
+            "no findings lists": ("completed", json.dumps({"v": 1, "status": "ok"})),
+            "bad status": ("completed", json.dumps({"v": 1, "status": "maybe", "topology_findings": [], "rank_findings": []})),
+            "no result": None,
+        }
+        cut_cases = {"cut", "cut by the parent's worker"}
+        for name, end in cases.items():
+            with self.subTest(child=name):
+                shutil.rmtree(self.home, ignore_errors=True)
+                self.seed([C1, C2])
+                children = {C1: ("completed", child_ok(C1))}
+                if end is not None:
+                    children[C2] = end
+                self.run_tick(FakeDelegate(delegate_targets([C1, C2]), children))
+                self.assertEqual({C2}, self.finding_clusters())
+                ledger = self.ledger()
+                self.assertTrue(ledger[watch.SCAN_ERRORS_KEY]["p1"].startswith("1 of 2 clusters read — 1 failed ("))
+                if name in cut_cases:
+                    self.assertIn(watch.CHILD_CUT_CAUSE, ledger[watch.SCAN_ERRORS_KEY]["p1"])
+                self.assertEqual({"p1": ["p1/us-central1/c2"]}, ledger[watch.ANNOUNCED_KEY][watch.ANNOUNCED_FAILED_TARGETS_KEY])
+
+    def test_an_error_row_from_a_child_holds_its_findings(self) -> None:
+        self.seed([C1, C2])
+        error_part = watch.part_to_child_text({"clusters": [{"cluster": C2, "status": "error", "error": "forbidden"}]}, C2)
+        self.run_tick(FakeDelegate(delegate_targets([C1, C2]), {C1: ("completed", child_ok(C1)), C2: ("completed", error_part)}))
+        self.assertEqual({C2}, self.finding_clusters())
+        self.assertEqual("1 of 2 clusters read — c2 returned an error (forbidden)", self.ledger()[watch.SCAN_ERRORS_KEY]["p1"])
+
+    def test_when_no_child_reads_anything_the_tick_fails_and_retires_nothing(self) -> None:
+        self.seed([C1, C2])
+        out = self.run_tick(FakeDelegate(delegate_targets([C1, C2]), {C1: ("failed", ""), C2: ("canceled", "")}))
+        self.assertIn("Reading the clusters failed", out)
+        self.assertEqual({C1, C2}, self.finding_clusters())
+
+    def test_results_pair_with_their_clusters_by_entry_not_position(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        children = {c: ("completed", child_ok(c, [make_topology_finding(name=f"w{c[-1]}")])) for c in clusters}
+        # Out of order, with a stray entry 0 and one past the round.
+        stray = {"entry": 0, "target": "helpers-cluster", "state": "completed", "text": child_ok(clusters[0])}
+        past = dict(stray, entry=99)
+        fake = FakeDelegate(delegate_targets(clusters), children, order=lambda r: [stray, *reversed(r), past])
+        self.run_tick(fake)
+        findings = self.ledger()["findings"].values()
+        self.assertEqual({(f["cluster"], f["subject_name"]) for f in findings}, {(c, f"w{c[-1]}") for c in clusters})
+
+    def test_clusters_past_the_round_are_not_reached_and_go_first_next_run(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(5)]
+        children = {c: ("completed", child_ok(c)) for c in clusters}
+        first = FakeDelegate(delegate_targets(clusters, width=2), children)
+        self.run_tick(first)
+        self.assertEqual(clusters[:2], first.asked())
+        ledger = self.ledger()
+        self.assertEqual("2 of 5 clusters read — 3 not reached (left for a later run)", ledger[watch.SCAN_ERRORS_KEY]["p1"])
+        self.assertEqual(set(clusters[:2]), set(ledger[watch.CLUSTER_RUNS_KEY]))
+
+        second = FakeDelegate(delegate_targets(clusters, width=2), children)
+        self.run_tick(second, now=T0 + timedelta(days=1))
+        self.assertEqual(clusters[2:4], second.asked())
+        third = FakeDelegate(delegate_targets(clusters, width=2), children)
+        self.run_tick(third, now=T0 + timedelta(days=2))
+        self.assertEqual(clusters[4], third.asked()[0])
+
+    def test_the_advertised_rounds_each_take_a_round_of_the_width(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(5)]
+        children = {c: ("completed", child_ok(c)) for c in clusters}
+        fake = FakeDelegate(delegate_targets(clusters, width=2, rounds=2), children)
+        self.run_tick(fake)
+        self.assertEqual([2, 2], [len(r) for r in fake.rounds])
+        self.assertEqual(clusters[:4], fake.asked())
+        ledger = self.ledger()
+        self.assertEqual("4 of 5 clusters read — 1 not reached (left for a later run)", ledger[watch.SCAN_ERRORS_KEY]["p1"])
+        # More rounds than the window needs: only the rounds with clusters run.
+        everyone = FakeDelegate(delegate_targets(clusters, width=2, rounds=16), children)
+        self.run_tick(everyone, now=T0 + timedelta(days=1))
+        self.assertEqual([2, 2, 1], [len(r) for r in everyone.rounds])
+        self.assertEqual(set(clusters), set(everyone.asked()))
+
+    def test_rounds_the_gate_holds_back_are_not_reached_not_failed(self) -> None:
+        # The gateway grants rounds by count; a slow round uses up the run's
+        # time, and the gate starts no round whose estimate passes the reserve.
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        children = {c: ("completed", child_ok(c)) for c in clusters}
+        fake = FakeDelegate(delegate_targets(clusters, width=2, rounds=2), children)
+        starts = iter((True, False))
+        fake.module.RoundGate = lambda *a, **kw: types.SimpleNamespace(may_start=lambda: next(starts), round_done=lambda *_: None)
+        out = self.run_tick(fake)
+        self.assertEqual(clusters[:2], fake.asked())
+        ledger = self.ledger()
+        self.assertEqual("2 of 4 clusters read — 2 not reached (left for a later run)", ledger[watch.SCAN_ERRORS_KEY]["p1"])
+        self.assertNotIn("couldn't read", out)
+
+    def test_a_cluster_not_reached_keeps_its_findings(self) -> None:
+        self.seed([C1, C2])
+        fake = FakeDelegate(delegate_targets([C1, C2], width=1), {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))})
+        out = self.run_tick(fake)
+        self.assertEqual(1, len(fake.asked()))
+        self.assertEqual({C1, C2} - set(fake.asked()), self.finding_clusters())
+        # Not reached is no failure: no partial-scan line.
+        self.assertNotIn("couldn't read", out)
+
+    def test_no_socket_no_sweep_part_or_no_children_is_the_ticks_one_failure(self) -> None:
+        no_part = delegate_targets([C1])
+        del no_part["scopeClustersSweep"]
+        cases = {
+            "no socket": real_delegate_client.NoDelegateSocket(),
+            "no sweep part": no_part,
+            "no script children": delegate_targets([C1], advertised=False),
+            "script not offered": delegate_targets([C1], scripts=("stall-scan",)),
+        }
+        for name, targets in cases.items():
+            with self.subTest(case=name):
+                (self.home / "last-failure.txt").unlink(missing_ok=True)
+                fake = FakeDelegate(targets, {C1: ("completed", child_ok(C1))})
+                out = self.run_tick(fake)
+                self.assertEqual([], fake.rounds)
+                self.assertIn("didn't run today", out)
+                log = (self.home / "logs" / watch.WATCH_LOG_FILE).read_text(encoding="utf-8")
+                self.assertIn("DelegateUnavailable", log.splitlines()[-1])
+
+    def test_the_rosters_run_never_imports_the_delegate_client(self) -> None:
+        rep = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [], "rank_findings": []}]}
+        os.environ.pop(watch.SCRIPT_MODE_ENV)
+        with mock.patch.dict(sys.modules, {"delegate_client": None}), mock.patch.dict(
+            os.environ, {watch.CLUSTERS_ENV: C1}
+        ), mock.patch.object(watch.sandbox_exec, "run", return_value=completed_json(rep)), redirect_stdout(io.StringIO()):
+            self.assertEqual(0, watch.tick(now=T0))
+        self.assertNotIn(watch.DELEGATE_CURSOR_KEY, self.ledger())
+        self.assertNotIn(watch.SCAN_ERRORS_KEY, self.ledger())
+
+    def test_refused_or_unreported_clusters_rotate_behind_the_others(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        for state in ("refused", "unreported", None):
+            with self.subTest(end=state):
+                shutil.rmtree(self.home, ignore_errors=True)
+                children = {c: ("completed", child_ok(c)) for c in clusters[2:]}
+                if state is not None:
+                    children.update({c: (state, "") for c in clusters[:2]})
+                first = FakeDelegate(delegate_targets(clusters, width=2), children)
+                self.run_tick(first)
+                self.assertEqual(clusters[:2], first.asked())
+                second = FakeDelegate(delegate_targets(clusters, width=2), children)
+                self.run_tick(second, now=T0 + timedelta(days=1))
+                self.assertEqual(clusters[2:], second.asked())
+
+    def test_a_failed_tick_keeps_the_cursor(self) -> None:
+        self.seed([C1, C2])
+        before = self.ledger()[watch.DELEGATE_CURSOR_KEY]
+        # Every child fails: the tick fails, and its stamps and cursor are kept.
+        out = self.run_tick(
+            FakeDelegate(delegate_targets([C1, C2]), {C1: ("failed", ""), C2: ("failed", "")}), now=T0
+        )
+        self.assertIn("didn't run today", out)
+        after = self.ledger()[watch.DELEGATE_CURSOR_KEY]
+        self.assertNotEqual(before, after)
+        self.assertEqual({C1, C2}, set(after["checked"]))
+
+    def test_an_unlisted_project_with_clusters_in_the_window_retires_nothing_by_absence(self) -> None:
+        other = "p1/us-central1/other"
+        self.seed([C1, other])
+        self.run_tick(FakeDelegate(delegate_targets([C1], unlisted=["p1"]), {C1: ("completed", child_ok(C1))}))
+        self.assertEqual({other}, self.finding_clusters())
+        self.assertIn(other, self.ledger()[watch.CLUSTER_RUNS_KEY])
+
+    def test_more_unlisted_projects_than_the_page_names_cuts_the_window(self) -> None:
+        targets = delegate_targets([C1], unlisted=["p9"])
+        targets["scopeClusters"]["unlistedCount"] = 17
+        self.assertTrue(watch.delegated_listing(targets).cut)
+        targets["scopeClusters"]["unlistedCount"] = 1
+        self.assertFalse(watch.delegated_listing(targets).cut)
+        # A finding on an unnamed unlisted project's cluster is held.
+        held = "p8/us-central1/x"
+        self.seed([C1, held])
+        targets["scopeClusters"]["unlistedCount"] = 17
+        self.run_tick(FakeDelegate(targets, {C1: ("completed", child_ok(C1))}))
+        self.assertEqual({held}, self.finding_clusters())
+
+    def test_no_page_beside_the_window_cuts_it(self) -> None:
+        for page in ("missing", None, "not a page"):
+            with self.subTest(page=page):
+                targets = delegate_targets([C1])
+                if page == "missing":
+                    del targets["scopeClusters"]
+                else:
+                    targets["scopeClusters"] = page
+                self.assertTrue(watch.delegated_listing(targets).cut)
+        self.assertFalse(watch.delegated_listing(delegate_targets([C1])).cut)
+        # A finding on a project the missing page would have named is held.
+        held = "p2/us-central1/c2"
+        self.seed([C1, held])
+        targets = delegate_targets([C1])
+        del targets["scopeClusters"]
+        self.run_tick(FakeDelegate(targets, {C1: ("completed", child_ok(C1))}))
+        self.assertEqual({held}, self.finding_clusters())
+
+    def test_a_large_fleet_retires_what_it_read_and_holds_the_rest_quietly(self) -> None:
+        outside = "p1/us-central1/outside"
+        self.seed([C1, C2, outside])
+        # Today's window holds c1 and c2 of 1500 clusters in scope.
+        fake = FakeDelegate(
+            delegate_targets([C1, C2], count=1500, offset=0, notListed=1498, truncated=True),
+            {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))},
+        )
+        out = self.run_tick(fake)
+        self.assertEqual({outside}, self.finding_clusters())
+        self.assertIn("2 pod placement problems have cleared", out.replace("**", ""))
+        self.assertNotIn("couldn't read", out)
+        ledger = self.ledger()
+        self.assertNotIn(watch.ANNOUNCED_FAILED_TARGETS_KEY, ledger.get(watch.ANNOUNCED_KEY, {}))
+        self.assertEqual(
+            {watch.WINDOW_CUT_TARGET: "today's window held 2 of 1500 clusters in scope; the rest are read on other days"},
+            ledger[watch.SCAN_ERRORS_KEY],
+        )
+
+    def test_a_lower_bound_count_holds_absence_everywhere(self) -> None:
+        gone = "p1/us-central1/gone"
+        self.seed([C1, C2, gone])
+        fake = FakeDelegate(
+            delegate_targets([C1, C2], count=2, notListed=0, unknown=True, truncated=True),
+            {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))},
+        )
+        out = self.run_tick(fake)
+        # c1 and c2 were read clean and retire; gone is only absent, so it is held.
+        self.assertEqual({gone}, self.finding_clusters())
+        self.assertIn(gone, self.ledger()[watch.CLUSTER_RUNS_KEY])
+        self.assertNotIn("couldn't read", out)
+        self.assertEqual(watch.WINDOW_UNKNOWN_DETAIL, self.ledger()[watch.SCAN_ERRORS_KEY][watch.WINDOW_CUT_TARGET])
+
+    def test_a_cut_window_keeps_open_episodes_open(self) -> None:
+        p2 = "p2/us-central1/d1"
+        self.seed([C1, C2, p2])
+        # c2 and p2's cluster fail: both projects' episodes open.
+        self.run_tick(
+            FakeDelegate(delegate_targets([C1, C2, p2]), {C1: ("completed", child_ok(C1)), C2: ("failed", ""), p2: ("failed", "")}),
+            now=T0 + timedelta(days=1),
+        )
+        opened = self.ledger()[watch.ANNOUNCED_KEY][watch.ANNOUNCED_FAILED_TARGETS_KEY]
+        self.assertEqual({"p1": [C2], "p2": [p2]}, opened)
+        # A cut window reads c1 only: neither c2 nor p2 was read, so neither
+        # episode closes, and nothing says every project read cleanly.
+        out = self.run_tick(
+            FakeDelegate(delegate_targets([C1], notListed=2, truncated=True), {C1: ("completed", child_ok(C1))}),
+            now=T0 + timedelta(days=2),
+        )
+        self.assertNotIn("cleanly again", out)
+        self.assertEqual(opened, self.ledger()[watch.ANNOUNCED_KEY][watch.ANNOUNCED_FAILED_TARGETS_KEY])
+        self.assertEqual({C2, p2}, self.finding_clusters())
+
+    def test_two_results_for_one_entry_fail_the_cluster(self) -> None:
+        self.seed([C1, C2])
+
+        def dup(results):
+            return results + [dict(r) for r in results if r["entry"] == 2]
+
+        self.run_tick(
+            FakeDelegate(delegate_targets([C1, C2]), {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))}, order=dup)
+        )
+        self.assertEqual({C2}, self.finding_clusters())
+        self.assertIn(watch.CHILD_DUPLICATE_CAUSE, self.ledger()[watch.SCAN_ERRORS_KEY]["p1"])
+
+    def test_the_roster_saves_no_cursor_it_loaded(self) -> None:
+        self.home.mkdir(parents=True)
+        cursor = {"v": 1, "checked": {C1: 1.0}, "seen": {C1: 1.0}}
+        (self.home / "ledger.json").write_text(json.dumps({"findings": {}, watch.DELEGATE_CURSOR_KEY: cursor}))
+        rep = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [], "rank_findings": []}]}
+        os.environ.pop(watch.SCRIPT_MODE_ENV)
+        with mock.patch.dict(os.environ, {watch.CLUSTERS_ENV: C1}), mock.patch.object(
+            watch.sandbox_exec, "run", return_value=completed_json(rep)
+        ), redirect_stdout(io.StringIO()):
+            watch.tick(now=T0)
+        self.assertNotIn(watch.DELEGATE_CURSOR_KEY, self.ledger())
+
+    def test_an_unlisted_projects_stamps_are_not_pruned(self) -> None:
+        old = watch.iso(T0 - timedelta(days=60))
+        self.home.mkdir(parents=True)
+        (self.home / "ledger.json").write_text(json.dumps({
+            "findings": {},
+            watch.CLUSTER_RUNS_KEY: {"p9/us-central1/x": old, "p8/us-central1/y": old},
+        }))
+        self.run_tick(FakeDelegate(delegate_targets([C1], unlisted=["p9"]), {C1: ("completed", child_ok(C1))}))
+        runs = self.ledger()[watch.CLUSTER_RUNS_KEY]
+        self.assertIn("p9/us-central1/x", runs)
+        self.assertNotIn("p8/us-central1/y", runs)
+
+    def test_a_partial_window_prunes_no_stamps(self) -> None:
+        old = watch.iso(T0 - timedelta(days=60))
+        self.home.mkdir(parents=True)
+        (self.home / "ledger.json").write_text(json.dumps({"findings": {}, watch.CLUSTER_RUNS_KEY: {"p8/us-central1/y": old}}))
+        self.run_tick(FakeDelegate(delegate_targets([C1], count=1500, notListed=1499, truncated=True), {C1: ("completed", child_ok(C1))}))
+        self.assertIn("p8/us-central1/y", self.ledger()[watch.CLUSTER_RUNS_KEY])
+
+    def test_a_gate_that_says_no_asks_nothing_and_holds_every_finding(self) -> None:
+        self.seed([C1, C2])
+
+        class ClosedGate:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def may_start(self, **kwargs) -> bool:
+                return False
+
+            def round_done(self, seconds) -> None:
+                raise AssertionError("no round ran")
+
+        fake = FakeDelegate(delegate_targets([C1, C2]), {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))})
+        fake.module.RoundGate = ClosedGate
+        out = self.run_tick(fake, now=T0 + timedelta(days=1))
+        self.assertEqual([], fake.rounds)
+        self.assertEqual({C1, C2}, self.finding_clusters())
+        self.assertNotIn("couldn't read", out)
+        self.assertEqual("0 of 2 clusters read — 2 not reached (left for a later run)", self.ledger()[watch.SCAN_ERRORS_KEY]["p1"])
+
+    def test_a_dry_run_saves_no_ledger_and_no_cursor(self) -> None:
+        fake = FakeDelegate(delegate_targets([C1, C2]), {C1: ("completed", child_ok(C1)), C2: ("completed", child_ok(C2))})
+        self.run_tick(fake, dry_run=True)
+        self.assertEqual([C1, C2], sorted(fake.asked()))
+        self.assertFalse((self.home / "ledger.json").exists())
+        self.seed([C1])
+        before = (self.home / "ledger.json").read_text(encoding="utf-8")
+        self.run_tick(FakeDelegate(delegate_targets([C1]), {C1: ("completed", child_ok(C1))}), now=T0 + timedelta(days=1), dry_run=True)
+        self.assertEqual(before, (self.home / "ledger.json").read_text(encoding="utf-8"))
+
+    def test_a_part_too_large_for_one_result_is_an_error_part(self) -> None:
+        # About 1.6 KB a finding of this shape: 38 fit under the guard, 39 don't.
+        fits = child_ok(C1, [make_topology_finding(name=f"w{i:03d}") for i in range(38)])
+        self.assertEqual("ok", json.loads(fits)["status"])
+        self.assertLessEqual(len(fits.encode()), watch.CHILD_PART_MAX_BYTES)
+        big = child_ok(C1, [make_topology_finding(name=f"w{i:03d}") for i in range(39)])
+        self.assertEqual({"v": 1, "status": "error", "error": watch.CHILD_PART_TOO_LARGE_ERROR}, json.loads(big))
+
+
+class ChildPartTests(unittest.TestCase):
+    """The leeway-cluster child's printed part: one cluster's row, versioned."""
+
+    def test_the_part_round_trips_to_the_clusters_row(self) -> None:
+        finding = make_topology_finding()
+        report = {"clusters": [
+            {"cluster": "other", "source": "gke:p2/us-east1/other", "status": "ok", "topology_findings": [make_topology_finding(name="x")]},
+            {"cluster": C1, "status": "ok", "topology_findings": [finding], "rank_findings": []},
+        ]}
+        text = watch.part_to_child_text(report, C1)
+        self.assertEqual({"v": 1, "status": "ok", "topology_findings": [finding], "rank_findings": []}, json.loads(text))
+        self.assertEqual(json.dumps(json.loads(text), separators=(",", ":"), sort_keys=True), text)
+        row = watch.part_from_child(C1, text)
+        self.assertEqual((C1, "gke:" + C1, "ok"), (row["cluster"], row["source"], row["status"]))
+
+    def test_an_error_row_wins_and_a_missing_row_is_an_error(self) -> None:
+        report = {"clusters": [
+            {"cluster": C1, "status": "ok", "topology_findings": []},
+            {"cluster": "gke_p1_us-central1_c1", "status": "error", "error": "forbidden"},
+        ]}
+        self.assertEqual({"v": 1, "status": "error", "error": "forbidden"}, json.loads(watch.part_to_child_text(report, C1)))
+        self.assertEqual(
+            {"v": 1, "status": "error", "error": watch.CHILD_NO_ROW_ERROR},
+            json.loads(watch.part_to_child_text({"clusters": [{"cluster": C2, "status": "ok"}]}, C1)),
+        )
+
+    def test_a_part_cannot_name_another_cluster(self) -> None:
+        text = json.dumps({"v": 1, "status": "ok", "cluster": C2, "source": "gke:" + C2,
+                           "topology_findings": [make_topology_finding()], "rank_findings": []})
+        row = watch.part_from_child(C1, text)
+        self.assertEqual((C1, "gke:" + C1), (row["cluster"], row["source"]))
+        findings, ok, _ = watch.extract_findings(watch.merge_reports([{"clusters": [row]}], T0))
+        self.assertEqual({C1}, ok)
+        self.assertTrue(all(key.startswith(C1 + "/") for key in findings))
+
+    def test_round_width_is_the_advertised_width_within_the_batch_cap(self) -> None:
+        for width, want in ((4, 4), (16, 16), (17, 16), (32, 16), (0, 10), (-1, 10), (True, 10), ("8", 10), (None, 10)):
+            with self.subTest(width=width):
+                self.assertEqual(want, watch.round_width(delegate_targets([C1], width=width)))
+
+    def test_the_round_limits_are_the_gateways(self) -> None:
+        repo = Path(__file__).resolve().parents[3]
+        go = {
+            "DelegateBatchMax": ("a2a/lib/payload.go", watch.DELEGATE_BATCH_MAX),
+            "DelegateRoundsCeiling": ("a2a/lib/payload.go", watch.DELEGATE_ROUNDS_CEILING),
+            "defaultDelegationWidthMax": ("a2a/gateway/config.go", watch.DEFAULT_ROUND_WIDTH),
+        }
+        for name, (path, ours) in go.items():
+            with self.subTest(name=name):
+                found = re.search(rf"^const {name} = (\d+)$", (repo / path).read_text(), re.M)
+                self.assertIsNotNone(found, f"{name} not found in {path}")
+                self.assertEqual(int(found.group(1)), ours)
+
+    def test_round_count_is_the_advertised_rounds_within_the_ceiling(self) -> None:
+        for rounds, want in ((None, 1), (1, 1), (4, 4), (16, 16), (17, 16), (64, 16), (0, 1), (-2, 1), (True, 1), ("3", 1), (2.0, 1)):
+            with self.subTest(rounds=rounds):
+                self.assertEqual(want, watch.round_count(delegate_targets([C1], rounds=rounds)))
+
+
+# A stand-in kubectl for the observer tests. It prints FAKE_OUT to stdout and
+# FAKE_ERR to stderr, then exits FAKE_CODE; it notes that it ran in
+# FAKE_MARK when that is set.
+FAKE_KUBECTL = """#!/bin/sh
+[ -n "$FAKE_MARK" ] && printf '%s\\n' "$0" >> "$FAKE_MARK"
+printf '%s' "$FAKE_OUT"
+printf '%s' "$FAKE_ERR" >&2
+exit "${FAKE_CODE:-0}"
+"""
+CTX1 = "gke_p1_us-central1_c1"
+CTX2 = "gke_p1_us-central1_c2"
+
+
+class KubectlObserverTests(unittest.TestCase):
+    """The child's kubectl shim: a refused read errors its cluster, it runs
+    the kubectl the child's PATH resolved, and it fails closed."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="lw-shim-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = self.fake_dir("bin")
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.observer = watch.install_kubectl_observer(self.home, str(self.bin))
+
+    def fake_dir(self, name: str) -> Path:
+        d = self.tmp / name
+        d.mkdir()
+        fake = d / "kubectl"
+        fake.write_text(FAKE_KUBECTL)
+        fake.chmod(0o755)
+        return d
+
+    def kubectl(self, *args: str, code: int = 0, out: str = "", err: str = "", path: str | None = None,
+                mark: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+        env = {"PATH": path or self.observer.path, "FAKE_CODE": str(code), "FAKE_OUT": out, "FAKE_ERR": err}
+        if mark is not None:
+            env["FAKE_MARK"] = str(mark)
+        # As leeway runs it: the name, resolved on PATH.
+        return subprocess.run(["kubectl", *args], env=env, capture_output=True, check=False, timeout=60)
+
+    def refusals(self, clusters: list[str] | None = None) -> dict[str, str]:
+        return watch.kubectl_refusals(self.observer.record, clusters or [C1, C2])
+
+    def test_a_refused_policy_read_errors_its_cluster_only(self) -> None:
+        for code in (3, 75, 126):
+            with self.subTest(code=code):
+                self.observer.record.write_bytes(b"")
+                done = self.kubectl(f"--context={CTX1}", "get", "leewaypolicies.x", "-A", "-o", "json", code=code)
+                self.assertEqual(code, done.returncode)
+                self.assertEqual({C1: watch.KUBECTL_REFUSED_ERROR.format(code=code)}, self.refusals())
+
+    def test_the_refused_cluster_prints_an_error_part_over_an_ok_row(self) -> None:
+        self.kubectl("--context", CTX1, "get", "leewaypolicies.x", "-A", code=3)
+        refused = self.refusals([C1])
+        report = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [], "rank_findings": []}]}
+        part = json.loads(watch.part_to_child_text(report, C1, refused.get(C1)))
+        self.assertEqual({"v": 1, "status": "error", "error": watch.KUBECTL_REFUSED_ERROR.format(code=3)}, part)
+        self.assertEqual("error", watch.part_from_child(C1, json.dumps(part))["status"])
+
+    def test_notfound_stays_clean_and_forbidden_is_noted(self) -> None:
+        self.kubectl(f"--context={CTX1}", "get", "leewaypolicies.x", "-A", code=1,
+                     err='error: the server doesn\'t have a resource type "leewaypolicies"\nError from server (NotFound): x\n')
+        self.assertEqual({}, self.refusals())
+        self.kubectl(f"--context={CTX2}", "get", "computeclasses", code=1, err="Error from server (Forbidden): no\n")
+        self.assertEqual({C2: watch.KUBECTL_REFUSED_ERROR.format(code=403)}, self.refusals())
+
+    def test_a_forbidden_marker_split_across_reads_is_seen(self) -> None:
+        self.kubectl(f"--context={CTX1}", "get", "x", code=1, err="e" * 65530 + "(Forbidden)\n")
+        self.assertEqual({C1: watch.KUBECTL_REFUSED_ERROR.format(code=403)}, self.refusals())
+
+    def test_a_forbidden_marker_on_success_is_not_a_refusal(self) -> None:
+        self.kubectl(f"--context={CTX1}", "get", "x", code=0, err="Warning (Forbidden)\n")
+        self.assertEqual({}, self.refusals())
+
+    def test_stdout_stderr_and_the_code_pass_through_and_nothing_is_stored(self) -> None:
+        done = self.kubectl(f"--context={CTX1}", "get", "ns", code=3, out='{"items":[]}', err="refused: why\n")
+        self.assertEqual((3, b'{"items":[]}', b"refused: why\n"), (done.returncode, done.stdout, done.stderr))
+        self.assertEqual(f"3 {CTX1}\n", self.observer.record.read_text())
+
+    def test_a_refusal_with_no_context_or_another_context_errors_every_cluster(self) -> None:
+        self.kubectl("get", "ns", code=3)
+        self.assertEqual({C1, C2}, set(self.refusals()))
+        self.observer.record.write_bytes(b"")
+        self.kubectl("--context=gke_p9_us-east1_z", "get", "ns", code=126)
+        self.assertEqual({C1, C2}, set(self.refusals()))
+        self.observer.record.write_bytes(b"")
+        self.kubectl("--context=bad/ctx", "get", "ns", code=126)
+        self.assertEqual(f"126 {watch.KUBECTL_NO_CONTEXT}\n", self.observer.record.read_text())
+
+    def test_a_context_after_the_argument_end_is_not_the_call_s_context(self) -> None:
+        self.kubectl("exec", "--", "--context=" + CTX1, code=3)
+        self.assertEqual({C1, C2}, set(self.refusals()))
+
+    def test_a_missing_oversized_or_malformed_record_errors_every_cluster(self) -> None:
+        unreadable = dict.fromkeys([C1, C2], watch.KUBECTL_RECORD_UNREADABLE_ERROR)
+        self.observer.record.unlink()
+        self.assertEqual(unreadable, self.refusals())
+        self.observer.record.write_bytes(b"x" * (watch.KUBECTL_RECORD_MAX_BYTES + 1))
+        self.assertEqual(unreadable, self.refusals())
+        self.observer.record.write_text(f"3 {CTX1}\n1 {CTX2}\n")
+        self.assertEqual(unreadable, self.refusals())
+        self.observer.record.write_text(f"3 {CTX1}")
+        self.assertEqual([C1], list(self.refusals()))
+
+    def test_a_refusal_the_shim_cannot_note_errors_every_cluster(self) -> None:
+        self.observer.record.chmod(0o400)
+        self.kubectl(f"--context={CTX1}", "get", "x", code=3)
+        self.assertFalse(self.observer.record.exists())
+        self.assertEqual({C1, C2}, set(self.refusals()))
+
+    def test_the_shim_runs_the_kubectl_the_child_s_path_resolved_first(self) -> None:
+        # A wrapper earlier on the child's PATH (the sandbox's session-kubectl)
+        # is the one run, never a later kubectl or a fixed path.
+        wrapper = self.fake_dir("wrapper")
+        home = self.tmp / "home2"
+        home.mkdir()
+        observer = watch.install_kubectl_observer(home, os.pathsep.join([str(wrapper), str(self.bin)]))
+        mark = self.tmp / "ran"
+        self.kubectl("get", "ns", path=observer.path, mark=mark)
+        self.assertEqual([str(wrapper / "kubectl")], mark.read_text().splitlines())
+
+    def test_no_kubectl_or_the_shim_itself_fails_closed(self) -> None:
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        with self.assertRaises(watch.KubectlShimUnavailable):
+            watch.install_kubectl_observer(self.tmp / "h3", str(empty))
+        with self.assertRaises(watch.KubectlShimUnavailable):
+            watch.install_kubectl_observer(self.tmp / "h4", "")
+        # The child's PATH already starts with this home's shim.
+        with self.assertRaises(watch.KubectlShimUnavailable):
+            watch.install_kubectl_observer(self.home, self.observer.path)
+
+    def test_the_shim_and_its_record_are_the_child_s_own(self) -> None:
+        shim = self.home / watch.KUBECTL_SHIM_DIR / "kubectl"
+        self.assertEqual(0o700, shim.stat().st_mode & 0o777)
+        self.assertEqual(0o700, shim.parent.stat().st_mode & 0o777)
+        self.assertTrue(shim.read_text().startswith(f"#!{sys.executable} -I\n"))
+        self.assertEqual(b"", self.observer.record.read_bytes())
+
+
+class FakeTransition(typing.NamedTuple):
+    new_failure: bool
+    standing: bool
+    recovered: bool
+    previous: dict | None
+    failure: dict | None
+
+
+class FakeHelperState:
+    """helper_state with its store faked in memory: the newest record is what
+    the next load returns, a failed save carries the loaded state unchanged,
+    and a failure stands while its stage and class repeat."""
+
+    def __init__(self, record: tuple[str, dict] | None = None, *, load_error=None, save_error=None) -> None:
+        self.record = record
+        self.load_error = load_error
+        self.save_error = save_error
+        self.saves: list[tuple[str, object, object]] = []
+        self.streams: list[str] = []
+        self.module = types.ModuleType("helper_state")
+
+        class RunAlreadySaved(Exception):
+            pass
+
+        self.module.RunAlreadySaved = RunAlreadySaved
+        # A canary row's stream, as helper_state names it.
+        self.module.stream_name = lambda base: base + "-canary" if os.environ.get("KA_PARAM_DRY_RUN") == "true" else base
+        self.module.load = self.load
+        self.module.classify = self.classify
+        self.module.save_ok = self.save_ok
+        self.module.save_failed = self.save_failed
+
+    def load(self, stream):
+        self.streams.append(stream)
+        if self.load_error is not None:
+            raise self.load_error
+        return self.record
+
+    def classify(self, loaded, failure):
+        previous = loaded[1].get("failure") if loaded is not None else None
+        if failure is None:
+            return FakeTransition(False, False, previous is not None, previous, None)
+        stored = {**failure, "fingerprint": f"{failure['stage']}/{failure['error_class']}"}
+        standing = previous is not None and previous.get("fingerprint") == stored["fingerprint"]
+        return FakeTransition(not standing, standing, False, previous, stored)
+
+    def save_ok(self, stream, state, summary):
+        if self.save_error is not None:
+            raise self.save_error
+        # What the store keeps is JSON: a state that isn't fails here.
+        state = json.loads(json.dumps(state))
+        self.saves.append(("ok", state, summary))
+        self.record = (f"run-{len(self.saves)}", {"run_id": f"run-{len(self.saves)}", "v": 1, "state": state, "failure": None})
+
+    def save_failed(self, stream, loaded, failure):
+        if self.save_error is not None:
+            raise self.save_error
+        state = loaded[1].get("state") if loaded is not None else None
+        self.saves.append(("failed", state, failure))
+        self.record = (f"run-{len(self.saves)}", {"run_id": f"run-{len(self.saves)}", "v": 1, "state": state, "failure": failure})
+
+    def state(self) -> dict:
+        return self.record[1]["state"]
+
+
+class ScriptRunStateTests(unittest.TestCase):
+    """A script run's ledger lives in helper_state's run record: loaded,
+    unpacked into a scratch home, saved back as a good or a failed run."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(
+            os.environ,
+            {
+                watch.HOME_ENV: self.tmp.name,
+                watch.SCRIPT_MODE_ENV: "/run/token",
+                "PLATFORM_AGENT_HOME": str(Path(self.tmp.name) / "agent"),
+                watch.CLUSTERS_ENV: "",
+                watch.PROJECTS_ENV: "",
+                watch.NATS_URL_ENV: "",
+                watch.DRY_RUN_PARAM_ENV: "",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(watch.WATCH_HOME_ENV, None)
+        for name in (watch.REFRESH_DAYS_ENV, watch.MIN_SEVERITY_ENV, watch.MIN_DRIFT_ENV,
+                     watch.MIN_MAX_DOMAIN_SHARE_ENV, watch.MIN_EXCESS_OVER_FLOOR_ENV):
+            os.environ.pop(name, None)
+            os.environ.pop(watch.PARAM_ENV_PREFIX + name.removeprefix(watch.WATCH_ENV_PREFIX), None)
+        self.store = FakeHelperState()
+
+    def run_main(self, fake: FakeDelegate, *, dry: bool = False) -> tuple[str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(sys.modules, {"delegate_client": fake.module, "helper_state": self.store.module}), \
+                mock.patch.object(watch.sandbox_exec, "run", side_effect=AssertionError("the parent runs no leeway")), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(0, watch.main(["--dry-run"] if dry else []))
+        self.assertIsNone(os.environ.get(watch.WATCH_HOME_ENV))
+        return out.getvalue(), err.getvalue()
+
+    def ok_fleet(self, findings: bool = True) -> FakeDelegate:
+        return FakeDelegate(
+            delegate_targets([C1, C2]),
+            {c: ("completed", child_ok(c, [make_topology_finding(name=c[-2:])] if findings else [])) for c in (C1, C2)},
+        )
+
+    def test_a_good_run_saves_its_ledger_and_the_next_run_loads_it(self) -> None:
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertIn("2 pod placement problems", out)
+        kind, state, summary = self.store.saves[-1]
+        self.assertEqual("ok", kind)
+        self.assertEqual({"open_findings": 2}, summary)
+        ledger = state["ledger"]
+        self.assertEqual({C1, C2}, {f["cluster"] for f in ledger["findings"].values()})
+        self.assertEqual({C1, C2}, set(ledger[watch.DELEGATE_CURSOR_KEY]["checked"]))
+        self.assertEqual({C1, C2}, set(ledger[watch.CLUSTER_RUNS_KEY]))
+        self.assertIsNone(state["last_failure"])
+        self.assertEqual(["leeway-watch"], self.store.streams)
+        first_seen = {k: f["first_seen"] for k, f in ledger["findings"].items()}
+
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual(first_seen, {k: f["first_seen"] for k, f in self.store.state()["ledger"]["findings"].items()})
+
+    def test_a_run_whose_children_all_failed_is_a_good_run_that_advances_the_cursor(self) -> None:
+        self.run_main(self.ok_fleet())
+        failing = FakeDelegate(delegate_targets([C1, C2]), {C1: ("failed", ""), C2: ("failed", "")})
+        before = self.store.state()["ledger"][watch.DELEGATE_CURSOR_KEY]
+        out, _ = self.run_main(failing)
+        self.assertIn("Reading the clusters failed", out)
+        kind, state, _ = self.store.saves[-1]
+        self.assertEqual("ok", kind)
+        self.assertNotEqual(before, state["ledger"][watch.DELEGATE_CURSOR_KEY])
+        self.assertEqual(watch.FAILED_REASON_ERROR, state["last_failure"])
+        # Held, not retired, and the failure posts once while it stands.
+        self.assertEqual(2, len(state["ledger"]["findings"]))
+        out, _ = self.run_main(failing)
+        self.assertEqual("[SILENT]\n", out)
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertIn(watch.RECOVERED_LINE, out)
+        self.assertIsNone(self.store.state()["last_failure"])
+
+    def test_a_record_that_cannot_be_loaded_is_a_failed_tick_that_saves_nothing(self) -> None:
+        # The store's refusal of a superseded seed (#10820), and any other
+        # load failure, is a failed tick named by its class: never an empty
+        # ledger, which would post every open finding as new.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+        import report_status  # noqa: PLC0415 - the store client, for its error
+
+        for error in (report_status.SeedSuperseded("seed superseded", 409), report_status.ReportStoreError("refused", 403)):
+            with self.subTest(error=type(error).__name__):
+                self.store = FakeHelperState(load_error=error)
+                fleet = self.ok_fleet()
+                out, err = self.run_main(fleet)
+                self.assertIn(watch.FAILED_REASON_LEDGER, out)
+                self.assertNotIn("pod placement problem", out)
+                self.assertIn(f"loading its run record: {type(error).__name__}", err)
+                self.assertEqual([], self.store.saves)
+                self.assertEqual([], fleet.rounds)
+
+    def test_a_run_that_never_reached_a_round_keeps_the_loaded_state(self) -> None:
+        self.run_main(self.ok_fleet())
+        loaded_state = self.store.state()
+        no_socket = FakeDelegate(real_delegate_client.NoDelegateSocket())
+        out, _ = self.run_main(no_socket)
+        self.assertIn("didn't run today", out)
+        kind, state, failure = self.store.saves[-1]
+        self.assertEqual(("failed", "delegate-unavailable", "DelegateUnavailable"), (kind, failure["stage"], failure["error_class"]))
+        self.assertEqual(loaded_state, state)
+        # A standing failure says nothing; the run after it says it recovered.
+        out, _ = self.run_main(no_socket)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual("failed", self.store.saves[-1][0])
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertEqual(watch.RECOVERED_LINE, out.splitlines()[0])
+        self.assertEqual("ok", self.store.saves[-1][0])
+
+    def test_a_refused_first_round_and_no_advertised_children_are_failed_runs(self) -> None:
+        refused = FakeDelegate(delegate_targets([C1]))
+        refused.module.delegate = mock.Mock(side_effect=real_delegate_client.DelegateError("refused"))
+        for fake in (refused, FakeDelegate(delegate_targets([C1], advertised=False))):
+            with self.subTest(fake=fake):
+                self.run_main(fake)
+                self.assertEqual("failed", self.store.saves[-1][0])
+
+    def test_a_failure_detail_is_redacted_before_it_is_stored(self) -> None:
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        self.run_main(FakeDelegate(RuntimeError(f"socket said Authorization: Bearer {token}")))
+        detail = self.store.saves[-1][2]["detail"]
+        self.assertNotIn(token, detail)
+        self.assertIn("[REDACTED]", detail)
+
+    def test_a_state_that_is_not_this_scripts_is_kept_as_a_failed_run(self) -> None:
+        self.store.record = ("run-0", {"run_id": "run-0", "v": 1, "state": {"ledger": []}, "failure": None})
+        out, _ = self.run_main(self.ok_fleet())
+        kind, state, failure = self.store.saves[-1]
+        self.assertEqual(("failed", "state", {"ledger": []}), (kind, failure["stage"], state))
+        self.assertIn("record of earlier runs", out)
+
+    def test_a_record_that_cannot_be_loaded_is_not_saved_over(self) -> None:
+        self.store.load_error = RuntimeError("store down")
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertEqual([], self.store.saves)
+        self.assertIn("record of earlier runs", out)
+
+    def test_a_retried_run_posts_nothing_more(self) -> None:
+        self.store.save_error = self.store.module.RunAlreadySaved("saved before")
+        self.assertEqual(("[SILENT]\n"), self.run_main(self.ok_fleet())[0])
+        self.assertEqual(("[SILENT]\n"), self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()))[0])
+
+    def test_a_run_that_cannot_save_posts_only_that(self) -> None:
+        self.store.save_error = RuntimeError("store down")
+        out, _ = self.run_main(self.ok_fleet())
+        self.assertIn("It couldn't save its report", out)
+        self.assertNotIn("pod placement", out)
+
+    def test_a_dry_run_saves_nothing(self) -> None:
+        out, err = self.run_main(self.ok_fleet(), dry=True)
+        self.assertEqual("[SILENT]\n", out)
+        self.assertIn("pod placement problems", err)
+        self.assertEqual([], self.store.saves)
+        out, err = self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()), dry=True)
+        self.assertEqual(("[SILENT]\n", []), (out, self.store.saves))
+
+    def test_a_canary_saves_its_own_advanced_state_and_posts_only_the_marker(self) -> None:
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "true"}):
+            out, err = self.run_main(self.ok_fleet())
+            self.assertEqual("[SILENT]\n", out)
+            self.assertIn("2 pod placement problems", err)
+            kind, state, _ = self.store.saves[-1]
+            self.assertEqual("ok", kind)
+            self.assertEqual(2, len(state["ledger"]["findings"]))
+            self.assertEqual({C1, C2}, set(state["ledger"][watch.DELEGATE_CURSOR_KEY]["checked"]))
+            self.assertIn(watch.OUTAGE_KEY, state["ledger"])
+            # The next canary run loads it: nothing new to say.
+            out, err = self.run_main(self.ok_fleet())
+            self.assertEqual(("[SILENT]\n", ""), (out, err))
+        self.assertEqual(["leeway-watch-canary"] * 2, self.store.streams)
+
+    def test_a_canary_reaches_no_topic_and_no_log(self) -> None:
+        published = []
+
+        def publish(summary, path):
+            published.append(os.environ.get(watch.NATS_URL_ENV))
+            return True, None
+
+        agent_logs = Path(os.environ["PLATFORM_AGENT_HOME"]) / "logs"
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "true", watch.NATS_URL_ENV: "nats://bus:4222"}), \
+                mock.patch.object(watch, "publish_blackboard_topic", side_effect=publish):
+            self.run_main(self.ok_fleet())
+            out, err = self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()))
+            self.assertEqual(os.environ[watch.NATS_URL_ENV], "nats://bus:4222")
+        self.assertEqual([None], published)
+        self.assertFalse(agent_logs.exists())
+        # The failed canary run saves on its stream and says its line only on stderr.
+        self.assertEqual(("[SILENT]\n", "failed"), (out, self.store.saves[-1][0]))
+        self.assertIn("didn't run today", err)
+
+    def test_any_other_dry_run_parameter_saves_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "1"}):
+            out, err = self.run_main(self.ok_fleet())
+        self.assertEqual("[SILENT]\n", out)
+        self.assertIn("pod placement problems", err)
+        self.assertEqual(([], ["leeway-watch"]), (self.store.saves, self.store.streams))
+
+    def test_a_quiet_runs_stderr_preview_is_cut_to_what_the_worker_keeps(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(io.StringIO()) as out:
+            watch.emit("é" * watch.STDERR_PREVIEW_MAX_BYTES, quiet=True)
+        self.assertEqual("[SILENT]\n", out.getvalue())
+        self.assertLessEqual(len(err.getvalue().encode()), watch.STDERR_PREVIEW_MAX_BYTES)
+        self.assertTrue(err.getvalue().endswith(watch.STDERR_PREVIEW_CUT_MARK))
+
+    def cutover_fleet(self, per_cluster: dict[str, int]) -> FakeDelegate:
+        clusters = sorted(per_cluster)
+        return FakeDelegate(
+            delegate_targets(clusters),
+            {c: ("completed", child_ok(c, [make_topology_finding(name=f"w{i}") for i in range(n)])) for c, n in per_cluster.items()},
+        )
+
+    def test_the_first_run_on_an_empty_record_lists_open_findings_once_as_not_new(self) -> None:
+        out, _ = self.run_main(self.cutover_fleet({C1: 1, C2: 1}))
+        self.assertEqual(
+            "**2 pod placement problems on 2 clusters (already open, not new)**\n"
+            "- w0 (shop) on c1\n"
+            "- w0 (shop) on c2\n"
+            "These were open before this check started keeping its own record, so none is posted as new. "
+            "Ask me how to fix any of these. If they're still open, I'll post them again on or after "
+            f"{(watch.now_utc() + timedelta(days=7)).strftime('%Y-%m-%d')}.\n",
+            out,
+        )
+        self.assertNotIn("new)", out.replace("not new)", ""))
+        kind, state, _ = self.store.saves[-1]
+        self.assertEqual("ok", kind)
+        findings = state["ledger"]["findings"].values()
+        self.assertEqual(2, len(findings))
+        self.assertTrue(all(f["first_seen"] == f["last_report_at"] for f in findings))
+        # After it, every run is a normal one: quiet while nothing changes, a
+        # severity rise posts as changed, and a new finding posts as new.
+        self.assertEqual("[SILENT]\n", self.run_main(self.cutover_fleet({C1: 1, C2: 1}))[0])
+        worse = FakeDelegate(delegate_targets([C1, C2]), {
+            C1: ("completed", child_ok(C1, [make_topology_finding(name="w0", severity="critical")])),
+            C2: ("completed", child_ok(C2, [make_topology_finding(name="w0"), make_topology_finding(name="w9")])),
+        })
+        out, _ = self.run_main(worse)
+        self.assertIn("(1 new, 1 changed)", out)
+        self.assertNotIn("already open", out)
+
+    def lap_fleet(self, children: dict[str, object], *, width: int | None = None, rounds: int | None = None) -> FakeDelegate:
+        """Clusters, each a list of finding names (read clean) or "fail"."""
+        ends = {
+            c: ("failed", "") if spec == "fail" else ("completed", child_ok(c, [make_topology_finding(name=n) for n in spec]))
+            for c, spec in children.items()
+        }
+        return FakeDelegate(delegate_targets(sorted(children), width=width, rounds=rounds), ends)
+
+    def lap(self) -> dict | None:
+        return self.store.state()["ledger"].get(watch.CUTOVER_KEY)
+
+    def test_a_finding_opening_on_a_cluster_read_earlier_in_the_lap_posts_as_new(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(3)]
+        self.run_main(self.lap_fleet({c[0]: ["w0"], c[1]: ["w0"], c[2]: ["w0"]}, width=2))
+        self.assertEqual({"runs": 1, "cap_runs": 5, "first_read": c[:2]}, {k: v for k, v in self.lap().items() if k != "started"})
+        # The second run reads c2 for the first time and c0 again, where w9 opened.
+        out, _ = self.run_main(self.lap_fleet({c[0]: ["w0", "w9"], c[1]: ["w0"], c[2]: ["w0"]}, width=2))
+        self.assertIn("**1 pod placement problem on cluster c2 (already open, not new)**\n- w0 (shop) on c2\n" + watch.CUTOVER_NOTE + "\n", out)
+        self.assertIn("**1 pod placement problem on cluster c0 (new)**\n- w9 (shop) on c0:", out)
+        self.assertEqual(1, out.count("Ask me how to fix"))
+
+    def test_a_fleet_of_one_round_has_one_cutover_post(self) -> None:
+        self.run_main(self.cutover_fleet({C1: 1, C2: 1}))
+        self.assertIsNone(self.lap())
+
+    def test_a_fleet_past_one_round_lists_each_clusters_first_read_then_turns_normal(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(4)]
+        fleet = {k: ["w0"] for k in c}
+        out, _ = self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIn("**2 pod placement problems on 2 clusters (already open, not new)**", out)
+        self.assertEqual(5, self.lap()["cap_runs"])
+        out, _ = self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIn("- w0 (shop) on c2\n- w0 (shop) on c3", out)
+        self.assertIn("already open, not new", out)
+        self.assertIsNone(self.lap())
+        out, _ = self.run_main(self.lap_fleet({**fleet, c[0]: ["w0", "w9"]}, width=2))
+        self.assertIn("(new)", out)
+        self.assertNotIn("already open", out)
+
+    def test_a_run_that_reads_nothing_clean_does_not_advance_the_lap(self) -> None:
+        out, _ = self.run_main(self.lap_fleet({C1: "fail", C2: "fail"}))
+        self.assertNotIn("already open", out)
+        self.assertEqual((0, []), (self.lap()["runs"], self.lap()["first_read"]))
+        out, _ = self.run_main(self.lap_fleet({C1: ["w0"], C2: ["w0"]}))
+        self.assertIn("**2 pod placement problems on 2 clusters (already open, not new)**", out)
+
+    def test_the_run_cap_ends_the_lap_and_a_late_read_posts_as_new(self) -> None:
+        # cap_runs = ceil(2 / 2) + 3 = 4.
+        for run in range(1, 5):
+            self.run_main(self.lap_fleet({C1: ["w0"], C2: "fail"}, width=2))
+            if run < 4:
+                self.assertEqual(run, self.lap()["runs"])
+        self.assertIsNone(self.lap())
+        out, _ = self.run_main(self.lap_fleet({C1: ["w0"], C2: ["w0"]}, width=2))
+        self.assertIn("**1 pod placement problem on cluster c2 (new)**", out)
+        self.assertNotIn("already open", out)
+
+    def test_the_run_cap_counts_every_round_a_run_asks_for(self) -> None:
+        # cap_runs = ceil(9 / (2 x 2)) + 3 = 6, not ceil(9 / 2) + 3 = 8.
+        c = [f"p1/us-central1/c{i}" for i in range(9)]
+        self.run_main(self.lap_fleet({k: ["w0"] for k in c}, width=2, rounds=2))
+        self.assertEqual(6, self.lap()["cap_runs"])
+
+    def test_the_day_cap_ends_the_lap_even_when_runs_are_skipped(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(4)]
+        fleet = {k: ["w0"] for k in c}
+        with mock.patch.object(watch, "now_utc", return_value=T0):
+            self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIsNotNone(self.lap())
+        with mock.patch.object(watch, "now_utc", return_value=T0 + timedelta(days=watch.CUTOVER_MAX_DAYS)):
+            out, _ = self.run_main(self.lap_fleet(fleet, width=2))
+        self.assertIn("w0 (shop) on c2", out)
+        self.assertNotIn("already open", out)
+        self.assertIsNone(self.lap())
+
+    def test_a_cluster_joining_mid_lap_is_labelled_inside_it_and_normal_after(self) -> None:
+        c = [f"p1/us-central1/c{i}" for i in range(5)]
+        self.run_main(self.lap_fleet({k: ["w0"] for k in c[:3]}, width=2))
+        out, _ = self.run_main(self.lap_fleet({k: ["w0"] for k in c[:4]}, width=2))
+        self.assertIn("- w0 (shop) on c2\n- w0 (shop) on c3", out)
+        self.assertIn("already open, not new", out)
+        self.assertIsNone(self.lap())
+        out, _ = self.run_main(self.lap_fleet({k: ["w0"] for k in c}, width=2))
+        self.assertIn("**1 pod placement problem on cluster c4 (new)**", out)
+
+    def test_the_follow_up_date_is_the_refresh_cooldown(self) -> None:
+        for days, date in (("3", "2026-10-22"), ("10", "2026-10-29")):
+            with self.subTest(days=days):
+                self.store = FakeHelperState()
+                with mock.patch.dict(os.environ, {"KA_PARAM_REFRESH_DAYS": days}), \
+                        mock.patch.object(watch, "now_utc", return_value=T0):
+                    out, _ = self.run_main(self.cutover_fleet({C1: 1}))
+                self.assertIn(f"I'll post them again on or after {date}.", out)
+
+    def test_the_cutover_is_for_that_run_alone(self) -> None:
+        self.run_main(self.cutover_fleet({C1: 1}))
+        # A roster tick in the same process afterwards posts its findings as new.
+        rep = {"clusters": [{"cluster": C1, "status": "ok", "topology_findings": [make_topology_finding()], "rank_findings": []}]}
+        out = io.StringIO()
+        os.environ.pop(watch.SCRIPT_MODE_ENV)
+        with mock.patch.dict(os.environ, {watch.WATCH_HOME_ENV: str(Path(self.tmp.name) / "roster"), watch.CLUSTERS_ENV: C1}), \
+                mock.patch.object(watch.sandbox_exec, "run", return_value=completed_json(rep)), redirect_stdout(out):
+            watch.tick(now=T0)
+        self.assertIn("(new)", out.getvalue())
+        self.assertNotIn("already open", out.getvalue())
+
+    def test_the_cutover_list_is_capped_as_the_due_list_is(self) -> None:
+        out, _ = self.run_main(self.cutover_fleet({C1: 5}))
+        lines = out.splitlines()
+        self.assertEqual("**5 pod placement problems on cluster c1 (already open, not new)**", lines[0])
+        self.assertEqual(watch.MAX_CHAT_ITEMS, sum(1 for line in lines if line.startswith("- w")))
+        self.assertIn("- and 2 more", lines)
+        self.assertEqual(5, len(self.store.state()["ledger"]["findings"]))
+
+    def test_a_record_that_loads_is_no_cutover(self) -> None:
+        empty = {"ledger": {"schema_version": 1, "findings": {}}, "last_failure": None}
+        self.store.record = ("run-0", {"run_id": "run-0", "v": 1, "state": empty, "failure": None})
+        out, _ = self.run_main(self.cutover_fleet({C1: 1}))
+        self.assertIn("(new)", out)
+        self.assertNotIn("already open", out)
+        self.assertIsNone(self.lap())
+
+    def test_a_first_run_that_failed_still_leaves_the_cutover_to_the_first_good_run(self) -> None:
+        self.run_main(FakeDelegate(real_delegate_client.NoDelegateSocket()))
+        self.assertEqual("failed", self.store.saves[-1][0])
+        out, _ = self.run_main(self.cutover_fleet({C1: 1, C2: 1}))
+        self.assertIn("**2 pod placement problems on 2 clusters (already open, not new)**", out)
+        self.assertNotIn("new)", out.replace("not new)", ""))
+
+    def test_a_restored_state_with_findings_is_no_cutover(self) -> None:
+        self.run_main(self.cutover_fleet({C1: 1}))
+        out, _ = self.run_main(self.cutover_fleet({C1: 2}))
+        self.assertIn("(new)", out)
+        self.assertNotIn("already open", out)
+
+    def test_an_empty_record_with_no_open_findings_posts_nothing(self) -> None:
+        out, _ = self.run_main(self.cutover_fleet({C1: 0, C2: 0}))
+        self.assertEqual("[SILENT]\n", out)
+        self.assertEqual("ok", self.store.saves[-1][0])
+
+    def test_a_canary_on_an_empty_stream_posts_nothing_and_saves_the_findings(self) -> None:
+        with mock.patch.dict(os.environ, {watch.DRY_RUN_PARAM_ENV: "true"}):
+            out, err = self.run_main(self.cutover_fleet({C1: 2}))
+        self.assertEqual("[SILENT]\n", out)
+        self.assertIn("(already open, not new)", err)
+        self.assertEqual(2, len(self.store.state()["ledger"]["findings"]))
+        self.assertEqual(["leeway-watch-canary"], self.store.streams)
+
+    def test_a_full_lap_with_no_clean_read_posts_the_outage_line_once(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(4)]
+        error = {c: ("completed", watch.part_to_child_text({"clusters": [{"cluster": c, "status": "error", "error": "forbidden"}]}, c)) for c in clusters}
+        outage = watch.OUTAGE_LINE.format(count=4)
+
+        def run(children) -> str:
+            return self.run_main(FakeDelegate(delegate_targets(clusters, width=2), children))[0]
+
+        # c0 and c1, then c2 and c3: every cluster asked, none read clean
+        # (an error row is no clean read).
+        self.assertNotIn(outage, run(error))
+        self.assertIn(outage, run(error))
+        self.assertNotIn(outage, run(error))
+        self.assertTrue(self.store.state()["ledger"][watch.OUTAGE_KEY]["announced"])
+        # A clean read resets it, and a later full lap trips it again.
+        some_clean = {**error, **{c: ("completed", child_ok(c)) for c in clusters[:1] + clusters[2:3]}}
+        self.assertNotIn(outage, run(some_clean))
+        self.assertFalse(self.store.state()["ledger"][watch.OUTAGE_KEY]["announced"])
+        self.assertNotIn(outage, run(error))
+        self.assertIn(outage, run(error))
+
+    def test_children_that_never_ran_count_toward_the_lap(self) -> None:
+        clusters = [f"p1/us-central1/c{i}" for i in range(2)]
+        out, _ = self.run_main(FakeDelegate(delegate_targets(clusters), {c: ("refused", "") for c in clusters}))
+        self.assertIn(watch.OUTAGE_LINE.format(count=2), out)
+        self.assertEqual("ok", self.store.saves[-1][0])
+
+
+class StateBoundsTests(unittest.TestCase):
+    """The run state is held to the ledger's own caps and the record's budget."""
+
+    # The longest names GKE allows: a 30-character project, a zone, a
+    # 40-character cluster; Kubernetes names at their 63 and 253 limits.
+    PROJECT = "p" * 30
+    LOCATION = "northamerica-northeast1-a"
+
+    def cluster(self, i: int) -> str:
+        return f"{self.PROJECT}/{self.LOCATION}/{f'c{i:05d}'.ljust(40, 'x')}"
+
+    def finding(self, i: int) -> tuple[str, dict]:
+        cluster = self.cluster(i % 64)
+        name = (f"w{i:05d}").ljust(253, "n")
+        namespace = (f"ns{i % 7}").ljust(63, "s")
+        key = f"{cluster}/{namespace}/Deployment/{name}/topology.kubernetes.io/zone/leeway.placement_drift"
+        return key, {
+            "cluster": cluster, "kind": "leeway.placement_drift", "namespace": namespace,
+            "subject_kind": "Deployment", "subject_name": name, "topology_key": "topology.kubernetes.io/zone",
+            "tier": "B", "severity": "warning", "suspected_cause": "constraint_ignored", "observed_skew": 12,
+            "max_domain_share": 0.9375, "excess_over_floor": 11,
+            "first_seen": "2026-10-19T08:30:00Z", "last_report_at": "2026-10-19T08:30:00Z",
+        }
+
+    def full_ledger(self, scale: int = 1) -> dict:
+        stamp = "2026-10-19T08:30:00Z"
+        clusters = [self.cluster(i) for i in range(watch.STAMPS_MAX * scale)]
+        return {
+            "schema_version": 1,
+            "last_tick": stamp,
+            "findings": dict(self.finding(i) for i in range(watch.FINDINGS_MAX * scale)),
+            "project_runs": {f"{self.PROJECT[:-5]}{i:05d}": stamp for i in range(watch.STAMPS_MAX * scale)},
+            "cluster_runs": dict.fromkeys(clusters, stamp),
+            "scan_errors": {f"{self.PROJECT[:-5]}{i:05d}": "x" * 1000 for i in range(watch.SCAN_ERRORS_MAX * scale)},
+            "announced": {"failed_targets": {
+                f"{self.PROJECT[:-5]}{i:05d}": [self.cluster(j) for j in range(watch.EPISODE_CLUSTERS_MAX * scale)]
+                for i in range(watch.EPISODES_MAX * scale)
+            }},
+            watch.DELEGATE_CURSOR_KEY: {"v": 1, "checked": dict.fromkeys(clusters, 1.7e9 + 0.123456),
+                                        "seen": dict.fromkeys(clusters, 1.7e9 + 0.123456)},
+            watch.OUTAGE_KEY: {"since": 1.7e9, "announced": False},
+            watch.CUTOVER_KEY: {"started": stamp, "runs": 3, "cap_runs": 105, "first_read": sorted(clusters)},
+        }
+
+    def test_a_ledger_at_the_caps_fits_the_budget_untouched(self) -> None:
+        state, lines = watch.bound_state(self.full_ledger(), watch.FAILED_REASON_ERROR)
+        self.assertEqual([], lines)
+        self.assertEqual(watch.FINDINGS_MAX, len(state["ledger"]["findings"]))
+        self.assertLess(watch.state_size(state), watch.STATE_BUDGET_BYTES)
+
+    def test_past_the_caps_it_drops_to_them_and_says_so(self) -> None:
+        state, lines = watch.bound_state(self.full_ledger(scale=2), "")
+        ledger = state["ledger"]
+        self.assertEqual(watch.FINDINGS_MAX, len(ledger["findings"]))
+        self.assertEqual(watch.EPISODES_MAX, len(ledger["announced"]["failed_targets"]))
+        episode = next(iter(ledger["announced"]["failed_targets"].values()))
+        self.assertIn(watch.WHOLE_TARGET_MARKER, episode)
+        self.assertEqual(watch.EPISODE_CLUSTERS_MAX + 1, len(episode))
+        for stamps in (ledger["cluster_runs"], ledger["project_runs"], ledger[watch.DELEGATE_CURSOR_KEY]["seen"]):
+            self.assertEqual(watch.STAMPS_MAX, len(stamps))
+        self.assertEqual(watch.SCAN_ERRORS_MAX, len(ledger["scan_errors"]))
+        self.assertLess(watch.state_size(state), watch.STATE_BUDGET_BYTES)
+        self.assertEqual(1, len(lines))
+        self.assertIn(f"{watch.FINDINGS_MAX} open findings", lines[0])
+
+    def test_the_most_severe_and_newest_findings_are_kept(self) -> None:
+        ledger = {"findings": dict(self.finding(i) for i in range(watch.FINDINGS_MAX + 2))}
+        critical = next(iter(ledger["findings"]))
+        ledger["findings"][critical] = {**ledger["findings"][critical], "severity": "critical"}
+        state, _ = watch.bound_state(ledger, "")
+        self.assertIn(critical, state["ledger"]["findings"])
+
+    def test_a_ledger_that_still_does_not_fit_sheds_findings_until_it_does(self) -> None:
+        with mock.patch.object(watch, "STATE_BUDGET_BYTES", 100_000):
+            state, lines = watch.bound_state({"findings": dict(self.finding(i) for i in range(watch.FINDINGS_MAX))}, "")
+            self.assertLess(watch.state_size(state), 100_000)
+        self.assertTrue(state["ledger"]["findings"])
+        self.assertIn("open findings", lines[0])
+
+    def test_the_newest_stamps_are_kept(self) -> None:
+        stamps = {f"c{i}": watch.iso(T0 + timedelta(minutes=i)) for i in range(watch.STAMPS_MAX + 5)}
+        state, _ = watch.bound_state({"findings": {}, "cluster_runs": stamps}, "")
+        self.assertNotIn("c0", state["ledger"]["cluster_runs"])
+        self.assertIn(f"c{watch.STAMPS_MAX + 4}", state["ledger"]["cluster_runs"])
 
 
 if __name__ == "__main__":

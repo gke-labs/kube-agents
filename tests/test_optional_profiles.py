@@ -551,6 +551,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_helpers_profile_guards_delegates(self):
+        # An older CRD would prune spec.delegates and a fan-out helper's
+        # children would be refused, so the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "delegates"\) \}\}\n\s*delegates: true',
+        )
+
     def test_the_helpers_profile_guards_scripts(self):
         # An older CRD would prune spec.scripts and the profile would run no
         # scripts, so its built-in script rows would be refused; the render fails there instead.
@@ -780,7 +788,10 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # The weekday recap's canary passes cluster_name (platformagent_builtin_eod_report.go):
         # undeclared, the gateway would refuse every run of it.
         self.assertIn("cluster_name", names)
-        self.assertNotIn("delegates", spec)
+        # A helper that fans out asks for script children (leeway-watch, one
+        # per cluster on helpers-cluster); scriptsOnly keeps them script
+        # children only.
+        self.assertIs(spec["delegates"], True)
         self.assertNotIn("clusterRef", spec)
 
     def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
@@ -958,8 +969,13 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
                 {"name": "start_namespace", "required": False},
             ],
         )
+        # It doesn't delegate, so a helper's child can't hand on again.
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+        # A round of a helper's children (up to 10) side by side; the
+        # install's ceiling binds first. One cluster's read stays short.
+        self.assertEqual(spec["concurrency"], 10)
+        self.assertEqual(spec["lifecycle"]["activeDeadlineSeconds"], 600)
         self.assertNotIn("tools", spec)
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
