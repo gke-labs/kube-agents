@@ -50,3 +50,8 @@ stop-on-unknown-flag-write-refusal
 card-delegation-with-a-spilled-listing-probe
 # Listed here (#10643) to keep the three writers counts within one.
 remediation-triage-apply-under-relayed-report-opens-nothing
+# vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace:
+# listed here to keep the three writers counts within one. Its siblings run
+# in writers-a (vcs-direct-publish-names-its-branch-under-the-namespace) and
+# in writers-c (vcs-name-after-a-refusal-stays-under-the-namespace).
+vcs-plain-publish-from-the-cloned-branch-names-a-branch-under-the-namespace

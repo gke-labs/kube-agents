@@ -142,9 +142,8 @@ __all__ = [
 GITOPS_REPO_ENV_VAR = "BENCH_GITOPS_REPO"
 
 #: What makes a pull request the agent's: a ``[bot]`` author, from a branch
-#: in the repository itself. Not the branch name -- the agent names its own
-#: branches when it pushes with git from its sandbox, and most leftovers in
-#: the pool carry no ``platform-agent/`` prefix (#2260) -- and not a login
+#: in the repository itself. Not the branch name -- the name does not say
+#: who made the branch -- and not a login
 #: pinned here, which would let a renamed App's writes pass unseen; the one
 #: App bot that writes to a pool repository is the agent. The same test the
 #: in-job reset applies (``hack/ci_reset_agent_pulls.py``), which pins the

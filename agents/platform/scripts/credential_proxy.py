@@ -2247,6 +2247,13 @@ WRITE_REFUSAL_KEY = "write_refusal"
 # A profile caller's permitted write that names a proposal or branch this
 # install does not own (VcsBroker.require_agent_proposal, #3993).
 RULE_CALLER_VCS_OWNERSHIP = "caller.vcs-ownership"
+# A shell caller's publish, the Platform Agent's, to a branch that is not under
+# the install's branch namespace (VcsBroker.require_agent_branch_namespace,
+# vcs_broker.BranchOutsideNamespace).
+RULE_CALLER_VCS_BRANCH_NAMESPACE = "caller.vcs-branch-namespace"
+# The most characters of that refusal's reason the log line keeps: the reason
+# holds the branch name, which the caller chose.
+BRANCH_NAMESPACE_REASON_LOG_LENGTH = 256
 # A profile caller's proposal-update that edits labels (#3993): refused whoever
 # owns the proposal (vcs_broker.ProfileLabelsRefused).
 RULE_CALLER_VCS_LABELS = "caller.vcs-labels"
@@ -3714,6 +3721,11 @@ PROFILE_PERMIT_GATED_VCS_VERBS = frozenset({"publish", "proposal-create", "propo
 # proposal-create only from the install's own branch in this repository. Every
 # profile write verb is in this set.
 PROFILE_OWNERSHIP_GATED_VCS_VERBS = frozenset({"publish", "proposal-create", "proposal-update"})
+
+# The shell role's write held to the install's branch namespace
+# (VcsBroker.require_agent_branch_namespace): the Platform Agent publishes only
+# under AGENT_BRANCH_PREFIX. `publish` is the one verb that the rule reads.
+SHELL_NAMESPACE_GATED_VCS_VERB = "publish"
 
 
 def vcs_verb_permitted(role: str, verb: str) -> bool:
@@ -29567,7 +29579,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 # The profile role's ownership bar (#3993), after the managed
                 # list and before the verb: under the permit it still updates
                 # only the install's own proposals and publishes only under the
-                # install's branch namespace. The shell never comes here.
+                # install's branch namespace. The shell does not come here: its
+                # `publish` has the namespace rule below.
                 if role == CALLER_ROLE_PROFILE and verb in PROFILE_OWNERSHIP_GATED_VCS_VERBS:
                     try:
                         self.vcs.require_agent_proposal(verb, payload)
@@ -29591,6 +29604,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                                 "error": str(exc),
                                 "code": exc.fields.get("code"),
                                 "rule": rule,
+                            },
+                        )
+                        return TOOL_STATUS_BLOCKED
+                # The shell role's branch namespace rule, after the managed list
+                # and before the verb: the Platform Agent publishes only under
+                # the install's branch namespace, a new branch and an existing
+                # one alike. A branch name that the rule cannot read is the
+                # request error of `publish` itself, answered below. Under the
+                # namespace the verb runs with each check of its own.
+                if role == CALLER_ROLE_SHELL and verb == SHELL_NAMESPACE_GATED_VCS_VERB:
+                    try:
+                        self.vcs.require_agent_branch_namespace(payload)
+                    except vcs_broker.BranchOutsideNamespace as exc:
+                        # Redacted before it is sanitized: the reason holds
+                        # the branch name, which the caller chose.
+                        reason = redact_credentials(str(exc))
+                        LOGGER.warning(
+                            "vcs write refused for a shell caller verb=%s rule=%s reason=%s",
+                            _sanitize_for_logging(verb),
+                            RULE_CALLER_VCS_BRANCH_NAMESPACE,
+                            _sanitize_for_logging(reason, max_length=BRANCH_NAMESPACE_REASON_LOG_LENGTH),
+                        )
+                        self._json(
+                            HTTPStatus.FORBIDDEN,
+                            {
+                                "status": "blocked",
+                                "error": reason,
+                                "code": exc.fields.get("code"),
+                                "rule": RULE_CALLER_VCS_BRANCH_NAMESPACE,
                             },
                         )
                         return TOOL_STATUS_BLOCKED

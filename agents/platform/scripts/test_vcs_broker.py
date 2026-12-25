@@ -1200,6 +1200,10 @@ class RepositoryVerbTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.fields.get("code"), "TARGET_IS_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto this one.",
+            str(caught.exception),
+        )
         self.assertEqual(self.remote_tip("main"), answer["revision"])
         self.assertEqual(list(self.scratch.iterdir()), [])
 
@@ -1229,6 +1233,10 @@ class RepositoryVerbTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.fields.get("code"), "PROTECTED_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
         self.assertEqual(self.remote_tip("main"), answer["revision"])
         self.assertEqual(list(self.scratch.iterdir()), [])
 
@@ -1339,6 +1347,10 @@ class RepositoryVerbTest(unittest.TestCase):
             )
         self.assertEqual(caught.exception.status, 409)
         self.assertEqual(caught.exception.fields.get("code"), "CLONED_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
 
     def test_publish_still_reaches_a_non_default_branch_of_the_callers_own(self):
         # The guard is about the default branch only; a topic branch that
@@ -1417,6 +1429,10 @@ class RepositoryVerbTest(unittest.TestCase):
                 }
             )
         self.assertEqual(caught.exception.fields.get("code"), "CLONED_BRANCH")
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
         self.assertEqual(forge.listed[0]["source"], "release-1.2")
         self.assertEqual(self.remote_tip("release-1.2"), self.origin_head)
 
@@ -1484,6 +1500,10 @@ class RepositoryVerbTest(unittest.TestCase):
         self.assertEqual(caught.exception.fields.get("code"), "CLONED_BRANCH")
         self.assertIn("a-colleague", str(caught.exception))
         self.assertIn("kube-agents[bot]", str(caught.exception))
+        self.assertIn(
+            "Publish a branch of your own under platform-agent/ and open a proposal onto it.",
+            str(caught.exception),
+        )
         self.assertEqual(self.remote_tip("release-1.2"), self.origin_head)
 
     def test_advance_is_honoured_when_the_open_proposal_is_the_installs_own(self):
@@ -7371,6 +7391,70 @@ class UnattendedProposalRuleTest(unittest.TestCase):
             broker = VcsBroker(Path(scratch) / "scratch", git_runner=git_runner)
             handlers = {getattr(handler, "__func__", handler) for handler in route_table(broker).values()}
             self.assertNotIn(VcsBroker.require_unattended_proposal_states, handlers)
+
+
+class AgentBranchNamespaceRuleTest(unittest.TestCase):
+    """`VcsBroker.require_agent_branch_namespace`: a `publish` only under `AGENT_BRANCH_PREFIX`."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.broker = VcsBroker(Path(self.tmp.name) / "scratch", git_runner=git_runner)
+
+    def rule(self, **fields):
+        return self.broker.require_agent_branch_namespace({"repository": "acme/infra", "target": "main", **fields})
+
+    def test_a_branch_under_the_namespace_passes(self):
+        for branch in ("platform-agent/fix", "platform-agent/fix-audit-0a1b2c3d4e", "platform-agent/memory/rec-1", " platform-agent/fix "):
+            for advance in (False, True):
+                with self.subTest(branch=branch, advance=advance):
+                    self.assertIsNone(self.rule(branch=branch, advance=advance))
+
+    def test_a_branch_outside_the_namespace_is_refused_with_a_code_of_its_own(self):
+        for branch in ("fix/replicas", "feature/person", "release-1.2", "main", "platform-agent", "platform-agentx/fix", "Platform-Agent/fix"):
+            for advance in (False, True):
+                with self.subTest(branch=branch, advance=advance):
+                    with self.assertRaises(vcs_broker.BranchOutsideNamespace) as caught:
+                        self.rule(branch=branch, advance=advance)
+                    refusal = caught.exception
+                    self.assertEqual(403, refusal.status)
+                    self.assertEqual("BRANCH_OUTSIDE_NAMESPACE", refusal.fields["code"])
+                    self.assertEqual(
+                        f"{branch} is not under platform-agent/, the namespace the Platform Agent publishes in. "
+                        "Publish the change on a branch under platform-agent/ and open a proposal from it. "
+                        f"If {branch} already has a proposal, link that proposal in the description of the new one.",
+                        str(refusal),
+                    )
+                    # Not the profile role's ownership refusal.
+                    self.assertNotIsInstance(refusal, vcs_broker.ProposalNotOurs)
+
+    def test_the_name_is_compared_as_publish_pushes_it(self):
+        # `publish` pushes refs/heads/<branch> with the name as it came.
+        for branch in ("heads/platform-agent/x", "refs/heads/platform-agent/x", "refs/platform-agent/x"):
+            with self.subTest(branch=branch):
+                with self.assertRaises(vcs_broker.BranchOutsideNamespace):
+                    self.rule(branch=branch)
+
+    def test_a_branch_that_cannot_be_read_gets_the_answer_of_publish(self):
+        for branch in (None, "", 7, ["platform-agent/fix"], "platform-agent/fix:main", "platform-agent/../main", "-platform-agent/fix"):
+            with self.subTest(branch=branch):
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.rule(branch=branch)
+                self.assertEqual(400, caught.exception.status)
+                self.assertEqual("branch is not an acceptable branch name", str(caught.exception))
+        with self.assertRaises(WorkspaceError) as caught:
+            self.broker.require_agent_branch_namespace({"repository": "acme/infra"})
+        self.assertEqual("branch is not an acceptable branch name", str(caught.exception))
+
+    def test_the_rule_reads_the_request_alone(self):
+        # No forge and no remote is asked: a new branch and an existing one get
+        # the same answer. A stand-in with no attribute shows it.
+        self.assertIsNone(VcsBroker.require_agent_branch_namespace(object(), {"branch": "platform-agent/fix"}))
+        with self.assertRaises(vcs_broker.BranchOutsideNamespace):
+            VcsBroker.require_agent_branch_namespace(object(), {"branch": "fix/replicas"})
+
+    def test_the_rule_is_no_verb(self):
+        self.assertNotIn(self.broker.require_agent_branch_namespace, route_table(self.broker).values())
 
 
 class ProposalStateRefusedTest(unittest.TestCase):
