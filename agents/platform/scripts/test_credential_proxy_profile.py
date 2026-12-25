@@ -5391,7 +5391,12 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
     The Cloud API relay is off too, so a read that passes its checks answers a
     fault; test_credential_proxy_profile_relay.py holds a forwarded read. The
     rule of the findings read refuses each credential of this test;
-    test_findings_read_routes.py holds a relayed read.
+    test_findings_read_routes.py holds a relayed read. The gate of the
+    sa-role-watch reads, of the upgrade-readiness watch's reads, of the
+    listing-none watch's read and of the weekday recap helper's events read
+    refuses each credential of this test too; test_sa_role_watch_routes.py,
+    test_upgrade_readiness_watch_routes.py, test_listing_none_watch_routes.py
+    and test_eod_report_routes.py hold an admitted read.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -5420,6 +5425,12 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
             {}, "gcp-api",
         ),
         "findings": ("GET", f"{credential_proxy.FINDINGS_PREFIX}/ranked", {}, "findings"),
+        "sa-role-watch": ("GET", credential_proxy.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE, {}, "sa-role-watch"),
+        "upgrade-readiness-watch": (
+            "GET", credential_proxy.UPGRADE_READINESS_WATCH_PROJECTS_ROUTE, {}, "upgrade-readiness-watch",
+        ),
+        "listing-none-watch": ("GET", credential_proxy.LISTING_NONE_WATCH_LISTING_ROUTE, {}, "listing-none-watch"),
+        "eod-report": ("GET", credential_proxy.EOD_REPORT_EVENTS_ROUTE, {}, "eod-report"),
     }
 
     def setUp(self):
@@ -5474,6 +5485,8 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
         expected = {
             "exec": ["started", "completed"], "vcs": ["failed"], "mcp": ["started", "failed"], "store": 1,
             "schedule": ["blocked"], "relay": ["started", "failed"], "findings": ["blocked"],
+            "sa-role-watch": ["blocked"], "upgrade-readiness-watch": ["blocked"], "listing-none-watch": ["blocked"],
+            "eod-report": ["blocked"],
         }
         self.assertEqual(set(self.ROUTES), set(expected))
         for route, statuses in expected.items():

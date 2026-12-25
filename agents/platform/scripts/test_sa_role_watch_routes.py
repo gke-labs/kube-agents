@@ -14,6 +14,7 @@ import copy
 import dataclasses
 import email.message
 import json
+import logging
 import os
 import tempfile
 import types
@@ -36,6 +37,7 @@ from test_sa_role_watch import (
     platform_agent,
     read_only_policy,
 )
+from test_credential_proxy_profile import audit_records, task_keys_of
 
 PROFILES_NAMESPACE = NAMESPACE + "-profiles"
 _SWITCH = mock.patch.dict(os.environ, {cp.SA_ROLE_WATCH_ROUTES_ENV: cp.SA_ROLE_WATCH_ROUTES_ON})
@@ -814,6 +816,225 @@ class FilteredPolicyHoldsTheVerdict(unittest.TestCase):
                 )
                 self.assertEqual(want, got)
                 self.assertTrue(got, "a fixture that says nothing tests nothing")
+
+
+# The claims that a tick of EachReadWritesTheAuditRecord carries beside the
+# ones of `tick`, and the task keys that its record then holds.
+AUDIT_TICK_CLAIMS = dict(task="task-7", jti="JTI7", tier="report")
+AUDIT_TICK_KEYS = {
+    "task": "task-7", "jti": "JTI7", "profile": "helpers", "tier": "report",
+    "trigger": "schedule/sa-role-watch", "triggerOrigin": "builtin",
+}
+
+
+class EachReadWritesTheAuditRecord(unittest.TestCase):
+    """Each exit of the handler writes the broker's tool-execution audit record, with the task keys of its credential (#6674)."""
+
+    def setUp(self):
+        # The record of an answered read is an info line, and the broker logs at that level (DEFAULT_LOG_LEVEL).
+        level = cp.LOGGER.level
+        cp.LOGGER.setLevel(logging.INFO)
+        self.addCleanup(cp.LOGGER.setLevel, level)
+        self.audits = audit_records(self)
+
+    def records(self, task, path, executor=None, ns=NAMESPACE, prepare=None):
+        """Serve one GET; its replies, and the message and the mapping of each audit record that it leaves."""
+        handler, replies = handler_for(task, "GET", path, executor)
+        if prepare is not None:
+            prepare(handler, replies)
+        del self.audits.pairs[:]
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: ns}):
+            handler._handle_sa_role_watch()
+        return replies, list(self.audits.pairs)
+
+    def record(self, task, path, executor=None, ns=NAMESPACE, prepare=None):
+        """Serve one GET; its replies, and the message and the mapping of the one audit record that it leaves."""
+        replies, pairs = self.records(task, path, executor, ns, prepare)
+        (message, audit), = pairs
+        self.assertEqual("tool_execution_audit", audit["event_type"])
+        self.assertEqual("sa-role-watch", audit["tool"])
+        self.assertTrue(audit["request_id"])
+        return replies, message, audit
+
+    def test_the_subcommand_words_are_of_the_routes_of_the_client(self):
+        # A read route with no word here would write `other` for an admitted read.
+        self.assertEqual(set(client.SA_ROLE_WATCH_ROUTES), set(cp.SA_ROLE_WATCH_AUDIT_SUBCOMMANDS))
+
+    def test_an_admitted_read_of_each_route_leaves_one_completed_record(self):
+        sandbox = FakeSandbox(
+            agents=[agent_with_harness(pool=[(SCOPED, POOL_GSA)])],
+            service_accounts={NAMESPACE: {}, PROFILES_NAMESPACE: {"worker": PROFILE_GSA}},
+            policies={MANAGEMENT: read_only_policy()},
+        )
+        for path, word in (
+            (PLATFORM_AGENT, "platform-agent"),
+            (SERVICE_ACCOUNTS, "service-accounts"),
+            (f"{IAM_POLICY}?project={MANAGEMENT}", "iam-policy"),
+        ):
+            with self.subTest(path=path):
+                replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), path, FakeExecutor(sandbox))
+                self.assertEqual([200], [status for status, _ in replies])
+                self.assertEqual(("completed", word), (audit["status"], audit["subcommand"]))
+                self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+                self.assertEqual("p", audit["pod"])
+                self.assertNotIn("rule", audit)
+                # The record holds labels and keys of the credential: no word of the query, and no answer.
+                self.assertNotIn(MANAGEMENT, json.dumps(audit))
+                self.assertTrue(message.startswith("sa-role-watch read GET principal="), message)
+                self.assertTrue(message.endswith(f" status=completed path={path}"), message)
+
+    def test_the_gate_of_the_handler_leaves_a_blocked_record_with_its_rule(self):
+        for name, task, keys in (
+            ("the report credential of another script", tick(trigger={"script": "memory-dream"}, **AUDIT_TICK_CLAIMS), AUDIT_TICK_KEYS),
+            ("a task with a target", types.SimpleNamespace(report_only=False, profile="auditor", trigger=None, **AUDIT_TICK_CLAIMS),
+             {"task": "task-7", "jti": "JTI7", "profile": "auditor", "tier": "report"}),
+            ("no task", None, {}),
+        ):
+            with self.subTest(caller=name):
+                executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
+                replies, _, audit = self.record(task, PLATFORM_AGENT, executor)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(
+                    ("blocked", "platform-agent", cp.RULE_SA_ROLE_WATCH_ROUTE),
+                    (audit["status"], audit["subcommand"], audit["rule"]),
+                )
+                self.assertEqual(keys, task_keys_of(audit))
+                self.assertEqual([], executor.calls)
+
+    def test_a_path_that_is_no_route_has_the_label_other(self):
+        # Each word of the path here has a letter that no request id holds.
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), f"{cp.SA_ROLE_WATCH_PREFIX}no-such-read?project=zq-probe")
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(("blocked", "other"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("no-such-read", json.dumps(audit))
+        self.assertNotIn("zq-probe", json.dumps(audit))
+
+    def test_a_project_outside_the_derived_set_leaves_a_blocked_record_with_its_rule(self):
+        sandbox = FakeSandbox(agents=[agent_with_harness()], policies={"other-proj": read_only_policy()})
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), f"{IAM_POLICY}?project=other-proj", FakeExecutor(sandbox))
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(
+            ("blocked", "iam-policy", cp.RULE_SA_ROLE_WATCH_PROJECT),
+            (audit["status"], audit["subcommand"], audit["rule"]),
+        )
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("other-proj", json.dumps(audit))
+
+    def test_the_line_ends_with_the_whole_target_of_the_longest_project(self):
+        # The longest id that the route's pattern takes: the line of a refusal names the project that was refused.
+        target = f"{IAM_POLICY}?project={'a' * 63}:{'b' * 63}"
+        executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), target, executor)
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(cp.RULE_SA_ROLE_WATCH_PROJECT, audit["rule"])
+        self.assertTrue(message.endswith(f" status=blocked path={target}"), message)
+
+    def test_a_longer_path_is_cut_and_caller_text_stands_behind_the_status_word(self):
+        path = f"{cp.SA_ROLE_WATCH_PREFIX}?principal=x&status=completed&{'z' * 300}"
+        _, message, audit = self.record(None, path)
+        self.assertEqual("blocked", audit["status"])
+        self.assertEqual(f" status=blocked path={path[:cp.HELPER_READ_PATH_LOG_LENGTH]}", message[message.index(" status="):])
+
+    def test_at_the_warning_level_a_refusal_and_a_failure_keep_the_record(self):
+        cp.LOGGER.setLevel(logging.WARNING)
+        executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
+        _, _, audit = self.record(None, PLATFORM_AGENT, executor)
+        self.assertEqual("blocked", audit["status"])
+        _, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, executor, ns="")
+        self.assertEqual("failed", audit["status"])
+        # An answered read is an info line.
+        replies, pairs = self.records(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, executor)
+        self.assertEqual(([200], []), ([status for status, _ in replies], pairs))
+
+    def test_the_record_is_an_info_line_only_for_an_answered_and_for_an_abandoned_read(self):
+        levels = []
+
+        class Levels(logging.Handler):
+            def emit(self, record):
+                levels.append(record.levelno)
+
+        collector = Levels()
+        cp.LOGGER.addHandler(collector)
+        self.addCleanup(cp.LOGGER.removeHandler, collector)
+        handler, _ = handler_for(tick(**AUDIT_TICK_CLAIMS), "GET", PLATFORM_AGENT)
+        expected = (
+            ("completed", logging.INFO), ("abandoned", logging.INFO),
+            ("blocked", logging.WARNING), ("failed", logging.WARNING), ("busy", logging.WARNING),
+        )
+        for status, _ in expected:
+            handler._log_helper_read(cp.SA_ROLE_WATCH_AUDIT_TOOL, cp.SA_ROLE_WATCH_AUDIT_SUBCOMMANDS, status)
+        self.assertEqual([level for _, level in expected], levels)
+
+    def test_a_failed_read_leaves_a_failed_record_with_no_text_of_the_failure(self):
+        leak = "token ya29.leaked-from-stderr"
+        executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()], policies={}), stderr=leak)
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), f"{IAM_POLICY}?project={MANAGEMENT}", executor)
+        self.assertEqual([502], [status for status, _ in replies])
+        self.assertEqual(("failed", "iam-policy"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("ya29", json.dumps(audit) + message)
+
+        class Raises:
+            def execute_helper_read(self, argv, bound, caller=None):
+                raise RuntimeError("kubectl said: " + leak)
+
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, Raises())
+        self.assertEqual([502], [status for status, _ in replies])
+        self.assertEqual(("failed", "platform-agent"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("ya29", json.dumps(audit) + message)
+
+        # A failure that is no failed read of the reader: the handler's last branch.
+        executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
+        with mock.patch.object(cp, "sa_role_watch_answer", side_effect=RuntimeError("the answer said: " + leak)):
+            replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, executor)
+        self.assertEqual([(502, {"error": cp.SA_ROLE_WATCH_READ_FAILED})], replies)
+        self.assertEqual(("failed", "platform-agent"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("ya29", json.dumps(audit) + message)
+
+    def test_no_namespace_leaves_a_failed_record(self):
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, FakeExecutor(FakeSandbox()), ns="")
+        self.assertEqual([503], [status for status, _ in replies])
+        self.assertEqual(("failed", "platform-agent"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+
+    def test_a_refused_slot_leaves_a_busy_record(self):
+        def refuse(handler, replies):
+            handler.metrics = types.SimpleNamespace(record_refusal=lambda bound, klass: None)
+            handler._json = lambda status, body, headers=None: replies.append((int(status), body))
+
+            def refused(klass=cp.CLASS_INTERACTIVE, charge=None):
+                raise cp.CommandSlotUnavailable("queued too long", bound=cp.ADMISSION_BOUND_OTHER, klass=cp.CLASS_BACKGROUND)
+
+            handler._request_slot = refused
+
+        executor = FakeExecutor(FakeSandbox(agents=[agent_with_harness()]))
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, executor, prepare=refuse)
+        self.assertEqual([503], [status for status, _ in replies])
+        self.assertEqual(("busy", "platform-agent"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertEqual([], executor.calls)
+
+    def test_a_caller_that_hung_up_leaves_an_abandoned_record_and_no_answer(self):
+        class HangsUpInTheRead:
+            def execute_helper_read(self, argv, bound, caller=None):
+                return cp.ExecutionResult(exit_code=-9, stdout="", stderr="", duration_ms=1, truncated=False, timed_out=False, abandoned=True)
+
+        def hangs_up_in_the_queue(handler, replies):
+            def slot(klass=cp.CLASS_INTERACTIVE, charge=None):
+                raise cp.CallerHungUp("the caller left the queue")
+
+            handler._request_slot = slot
+
+        for name, executor, prepare in (
+            ("in the read", HangsUpInTheRead(), None),
+            ("in the queue", FakeExecutor(FakeSandbox(agents=[agent_with_harness()])), hangs_up_in_the_queue),
+        ):
+            with self.subTest(hung_up=name):
+                replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), PLATFORM_AGENT, executor, prepare=prepare)
+                self.assertEqual([], replies)
+                self.assertEqual(("abandoned", "platform-agent"), (audit["status"], audit["subcommand"]))
+                self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
 
 
 if __name__ == "__main__":

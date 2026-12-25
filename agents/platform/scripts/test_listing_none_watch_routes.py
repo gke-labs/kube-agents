@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import email.message
 import json
+import logging
 import os
 import random
 import tempfile
@@ -25,6 +26,7 @@ import credential_proxy as cp
 import credential_proxy_client as client
 import providers
 import vcs_broker
+from test_credential_proxy_profile import audit_records, task_keys_of
 
 ROUTE = cp.LISTING_NONE_WATCH_LISTING_ROUTE
 
@@ -429,6 +431,178 @@ class TheAnswer(unittest.TestCase):
         self.assertEqual((503, {"error": cp.LISTING_NONE_WATCH_NO_LISTING}), (status, body))
         status, body = serve(tick(), FakeBroker(failure=RuntimeError("internal detail with kage/fix")))
         self.assertEqual((502, {"error": cp.LISTING_NONE_WATCH_READ_FAILED}), (status, body))
+
+
+# The claims that a tick of EachReadWritesTheAuditRecord carries beside the
+# ones of `tick`, and the task keys that its record then holds.
+AUDIT_TICK_CLAIMS = dict(task="task-7", jti="JTI7", tier="report")
+AUDIT_TICK_KEYS = {
+    "task": "task-7", "jti": "JTI7", "profile": "helpers", "tier": "report",
+    "trigger": "schedule/listing-none-watch", "triggerOrigin": "builtin",
+}
+
+
+class EachReadWritesTheAuditRecord(unittest.TestCase):
+    """Each exit of the handler writes the broker's tool-execution audit record, with the task keys of its credential (#6674)."""
+
+    def setUp(self):
+        # The record of an answered read is an info line, and the broker logs at that level (DEFAULT_LOG_LEVEL).
+        level = cp.LOGGER.level
+        cp.LOGGER.setLevel(logging.INFO)
+        self.addCleanup(cp.LOGGER.setLevel, level)
+        self.audits = audit_records(self)
+
+    def records(self, task, broker, path=ROUTE, prepare=None):
+        """Serve one GET; its replies, and the message and the mapping of each audit record that it leaves."""
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal = dataclasses.replace(PRINCIPAL, task=task)
+        handler.command, handler.path = "GET", path
+        handler.vcs = broker
+        handler._session_slot = lambda role: contextlib.nullcontext()
+        handler._request_slot = lambda klass=None, charge=None: contextlib.nullcontext()
+        replies: list = []
+        handler._json = lambda status, body: replies.append((int(status), body))
+        if prepare is not None:
+            prepare(handler, replies)
+        del self.audits.pairs[:]
+        handler._handle_listing_none_watch()
+        return replies, list(self.audits.pairs)
+
+    def record(self, task, broker, path=ROUTE, prepare=None):
+        """Serve one GET; its replies, and the message and the mapping of the one audit record that it leaves."""
+        replies, pairs = self.records(task, broker, path, prepare)
+        (message, audit), = pairs
+        self.assertEqual("tool_execution_audit", audit["event_type"])
+        self.assertEqual("listing-none-watch", audit["tool"])
+        self.assertTrue(audit["request_id"])
+        return replies, message, audit
+
+    def test_the_subcommand_words_are_of_the_routes_of_the_client(self):
+        # A read route with no word here would write `other` for an admitted read.
+        self.assertEqual(set(client.LISTING_NONE_WATCH_ROUTES), set(cp.LISTING_NONE_WATCH_AUDIT_SUBCOMMANDS))
+
+    def test_an_admitted_read_leaves_one_completed_record(self):
+        broker = FakeBroker(answer=LISTING)
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), broker)
+        self.assertEqual([(200, VIEW)], replies)
+        self.assertEqual(("completed", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertEqual("p", audit["pod"])
+        self.assertNotIn("rule", audit)
+        # The record holds labels and keys of the credential: no word of the answer.
+        self.assertNotIn("acme", json.dumps(audit) + message)
+        self.assertTrue(message.startswith("listing-none-watch read GET principal="), message)
+        self.assertTrue(message.endswith(f" status=completed path={ROUTE}"), message)
+
+    def test_the_gate_of_the_handler_leaves_a_blocked_record_with_its_rule(self):
+        for name, task, keys in (
+            ("the report credential of another script", tick(trigger={"script": "sa-role-watch"}, **AUDIT_TICK_CLAIMS), AUDIT_TICK_KEYS),
+            ("a task with a target", types.SimpleNamespace(report_only=False, profile="auditor", trigger=None, **AUDIT_TICK_CLAIMS),
+             {"task": "task-7", "jti": "JTI7", "profile": "auditor", "tier": "report"}),
+            ("no task", None, {}),
+        ):
+            with self.subTest(caller=name):
+                broker = FakeBroker(answer=LISTING)
+                replies, _, audit = self.record(task, broker)
+                self.assertEqual([403], [status for status, _ in replies])
+                self.assertEqual(
+                    ("blocked", "listing", cp.RULE_LISTING_NONE_WATCH_ROUTE),
+                    (audit["status"], audit["subcommand"], audit["rule"]),
+                )
+                self.assertEqual(keys, task_keys_of(audit))
+                self.assertEqual([], broker.calls)
+
+    def test_a_path_that_is_no_route_has_the_label_other(self):
+        # Each word of the path here has a letter that no request id holds.
+        broker = FakeBroker(answer=LISTING)
+        replies, _, audit = self.record(
+            tick(**AUDIT_TICK_CLAIMS), broker, path=f"{cp.LISTING_NONE_WATCH_PREFIX}no-such-read?repository=zq-probe",
+        )
+        self.assertEqual([403], [status for status, _ in replies])
+        self.assertEqual(("blocked", "other"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("no-such-read", json.dumps(audit))
+        self.assertNotIn("zq-probe", json.dumps(audit))
+        self.assertEqual([], broker.calls)
+
+    def test_at_the_warning_level_a_refusal_and_a_failure_keep_the_record(self):
+        cp.LOGGER.setLevel(logging.WARNING)
+        _, _, audit = self.record(None, FakeBroker(answer=LISTING))
+        self.assertEqual("blocked", audit["status"])
+        _, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), None)
+        self.assertEqual("failed", audit["status"])
+        # An answered read is an info line.
+        replies, pairs = self.records(tick(**AUDIT_TICK_CLAIMS), FakeBroker(answer=LISTING))
+        self.assertEqual(([200], []), ([status for status, _ in replies], pairs))
+
+    def test_no_broker_leaves_a_failed_record(self):
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), None)
+        self.assertEqual([(503, {"error": cp.LISTING_NONE_WATCH_NO_LISTING})], replies)
+        self.assertEqual(("failed", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("rule", audit)
+
+    def test_the_listings_own_refusal_leaves_a_failed_record_with_no_text_of_the_refusal(self):
+        refusal = providers.WorkspaceError(
+            "zq-message", status=vcs_broker.PROPOSAL_LISTING_UNAVAILABLE_STATUS,
+            code=vcs_broker.PROPOSAL_LISTING_UNAVAILABLE_CODE, detail="zq-detail",
+        )
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), FakeBroker(refusal=refusal))
+        self.assertEqual(
+            [(503, {"error": "zq-message", "code": vcs_broker.PROPOSAL_LISTING_UNAVAILABLE_CODE, "detail": "zq-detail"})], replies,
+        )
+        self.assertEqual(("failed", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("rule", audit)
+        self.assertNotIn("zq-", json.dumps(audit) + message)
+        self.assertNotIn(vcs_broker.PROPOSAL_LISTING_UNAVAILABLE_CODE, json.dumps(audit) + message)
+
+    def test_a_refusal_with_another_status_is_passed_on_and_its_record_is_failed(self):
+        # The answer carries the status of the refusal; the record's word does
+        # not follow it: a word taken from the status would be `rejected` here.
+        refusal = providers.WorkspaceError("zq-message", status=400, code="ZQ_CODE")
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), FakeBroker(refusal=refusal))
+        self.assertEqual([(400, {"error": "zq-message", "code": "ZQ_CODE"})], replies)
+        self.assertEqual(("failed", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertNotIn("rule", audit)
+
+    def test_a_failed_read_leaves_a_failed_record_with_no_text_of_the_failure(self):
+        leak = "token zq-leaked-from-the-forge"
+        replies, message, audit = self.record(tick(**AUDIT_TICK_CLAIMS), FakeBroker(failure=RuntimeError("the listing said: " + leak)))
+        self.assertEqual([(502, {"error": cp.LISTING_NONE_WATCH_READ_FAILED})], replies)
+        self.assertEqual(("failed", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertNotIn("zq-leaked", json.dumps(audit) + message)
+
+    def test_a_refused_slot_leaves_a_busy_record(self):
+        def refuse(handler, replies):
+            handler.metrics = types.SimpleNamespace(record_refusal=lambda bound, klass: None)
+            handler._json = lambda status, body, headers=None: replies.append((int(status), body))
+
+            def refused(klass=cp.CLASS_INTERACTIVE, charge=None):
+                raise cp.CommandSlotUnavailable("queued too long", bound=cp.ADMISSION_BOUND_OTHER, klass=cp.CLASS_BACKGROUND)
+
+            handler._request_slot = refused
+
+        broker = FakeBroker(answer=LISTING)
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), broker, prepare=refuse)
+        self.assertEqual([503], [status for status, _ in replies])
+        self.assertEqual(("busy", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertEqual([], broker.calls)
+
+    def test_a_caller_that_hung_up_leaves_an_abandoned_record_and_no_answer(self):
+        def hangs_up_in_the_queue(handler, replies):
+            def slot(klass=cp.CLASS_INTERACTIVE, charge=None):
+                raise cp.CallerHungUp("the caller left the queue")
+
+            handler._request_slot = slot
+
+        broker = FakeBroker(answer=LISTING)
+        replies, _, audit = self.record(tick(**AUDIT_TICK_CLAIMS), broker, prepare=hangs_up_in_the_queue)
+        self.assertEqual([], replies)
+        self.assertEqual(("abandoned", "listing"), (audit["status"], audit["subcommand"]))
+        self.assertEqual(AUDIT_TICK_KEYS, task_keys_of(audit))
+        self.assertEqual([], broker.calls)
 
 
 if __name__ == "__main__":
