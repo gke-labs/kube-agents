@@ -256,9 +256,10 @@ func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
 		// Held until spec.timeZone reads the schedule in its Hermes time
 		// zone. The annotation can't change after create, so a release that
 		// predates spec.timeZone, or a rollback that prunes it, still holds
-		// the job rather than firing it in UTC; #5625's yield gate (not
-		// merged yet) is to read this same predicate, so the Hermes copy
-		// stands down only once it fires.
+		// the job rather than firing it in UTC; #5625's yield gate reads
+		// this same predicate (hermesCronMigratedJobs' zoned set, marked
+		// only after hermesCronTimeZoneSince), so the Hermes copy stands
+		// down only once it fires.
 		return MigratedNonUTCReason
 	case sched.Annotations[MigratedPausedAnnotation] != "":
 		return migratedPausedReason
