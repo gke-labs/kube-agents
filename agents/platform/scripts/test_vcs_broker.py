@@ -35,6 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+import automation_rules
 import automerge_eligibility
 import providers
 import repo_ref
@@ -5419,6 +5420,68 @@ class SnapshotTest(unittest.TestCase):
         )
         self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
 
+    # -- the read of the practice rules ---------------------------------------
+
+    RULES_TEXT = "version: 1\nautomerge:\n  allow:\n    - fix: no-pdb\n      environments: [dev]\n"
+
+    def practice_rules(self, broker, repository) -> tuple:
+        """The status and the error of what `_practice_rules` gives for main."""
+        rules = broker._practice_rules({"repository": repository}, "main")
+        return rules.status, rules.error
+
+    def test_the_practice_rules_read_a_managed_repository_on_the_managed_credential(self):
+        # `_practice_rules` hands `snapshot` the set that holds only the
+        # managed role. A managed repository is read on the managed
+        # credential, and the read-only credential is not made current.
+        self.commit_in(self.seed, automation_rules.RULES_FILE, self.RULES_TEXT, "rules")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "managed")
+        self.assertEqual((automation_rules.LOADED, ""), self.practice_rules(broker, self.REPOSITORY))
+        self.assertEqual((["acme/infra"], []), (self.refreshed, forge.read_ensured))
+        self.assertEqual({(("credential.helper", "!managed"),)}, self.configs())
+
+    def test_the_practice_rules_read_no_repository_outside_the_managed_role(self):
+        # The set of the read holds only the managed role. For each other
+        # role, for lists that cannot be read, with no role reader and for a
+        # name outside the host table, `snapshot` answers one of its two
+        # refusals, and `_practice_rules` gives its result for a file that is
+        # not read. No credential is made current and no git command runs.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        not_managed = str(vcs_broker._repository_not_managed())
+        lists_unavailable = str(vcs_broker._repository_lists_unavailable())
+        url = (self.forges / "acme/infra").as_uri()
+        cases = (
+            ("a project repository", {"repository_role": lambda forge, repo: "project"}, not_managed),
+            ("a context repository", {"repository_role": lambda forge, repo: "context"}, not_managed),
+            ("an unregistered repository", {"repository_role": lambda forge, repo: "unregistered"}, not_managed),
+            ("lists that cannot be read", {"repository_role": unreadable}, lists_unavailable),
+            ("no role reader", {}, not_managed),
+            (
+                "a name outside the host table",
+                {
+                    "repository_role": lambda forge, repo: "managed",
+                    "bare_name_fallback": lambda repository, forges: ("elsewhere", "acme/infra", url),
+                },
+                not_managed,
+            ),
+        )
+        for case, wiring, why in cases:
+            with self.subTest(case=case):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, **wiring)
+                repository = "acme/infra" if "bare_name_fallback" in wiring else self.REPOSITORY
+                with self.assertNoLogs(vcs_broker.LOGGER, level="WARNING"):
+                    rules = self.practice_rules(broker, repository)
+                self.assertEqual((automation_rules.INVALID, f"not read ({why})"), rules)
+                self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
+
     def test_a_fallback_name_is_cloned_from_its_url_with_no_credential(self):
         url = (self.forges / "acme/infra").as_uri()
         seen = []
@@ -6934,9 +6997,9 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         seen = []
         original = broker.snapshot
 
-        def recording(payload):
+        def recording(payload, held_to=None):
             seen.append(payload.get("paths"))
-            return original(payload)
+            return original(payload, held_to=held_to)
 
         broker.snapshot = recording
         return seen
@@ -7071,6 +7134,38 @@ class DeclaredIntentRecordTest(unittest.TestCase):
                 self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
             self.assertEqual((403, "DECLARED_INTENT_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
         self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_the_read_is_one_snapshot_held_to_the_managed_role(self):
+        # The set of the read holds only the managed role, and a managed
+        # repository gets its record.
+        broker = self.managed_broker()
+        with mock.patch.object(broker, "snapshot", wraps=broker.snapshot) as snap:
+            record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        snap.assert_called_once_with({"repository": self.REPOSITORY}, held_to=frozenset({"managed"}))
+        self.assertEqual([f"{self.REPOSITORY}@{self.tip}"], record["searched"])
+
+    def test_a_refusal_of_the_held_snapshot_for_the_role_is_the_refusal_of_an_unmanaged_repository(self):
+        # The two refusals that a held `snapshot` answers for the role that
+        # it reads become this function's own refusal, with its status, code
+        # and text. Another refusal of the verb passes as it is.
+        own = (
+            403,
+            "DECLARED_INTENT_NOT_MANAGED",
+            f"{self.REPOSITORY} is not a repository this install manages; its declared intent is not read",
+        )
+        for refusal, want in (
+            (vcs_broker._repository_not_managed(), own),
+            (vcs_broker._repository_lists_unavailable(), own),
+            (WorkspaceError("the clone failed", status=502, code="GIT_FAILED"), (502, "GIT_FAILED", "the clone failed")),
+        ):
+            with self.subTest(code=refusal.fields.get("code")):
+                broker = self.managed_broker()
+                with mock.patch.object(broker, "snapshot", side_effect=refusal):
+                    with self.assertRaises(WorkspaceError) as caught:
+                        broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                exc = caught.exception
+                self.assertEqual(want, (exc.status, exc.fields.get("code"), str(exc)))
+                self.assertEqual([], list(self.scratch.iterdir()))
 
     def test_the_snapshots_ceilings_hold(self):
         broker = self.managed_broker()
