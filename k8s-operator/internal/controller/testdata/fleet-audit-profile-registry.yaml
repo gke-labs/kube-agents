@@ -26,6 +26,8 @@ spec:
   parameters:
     - name: dry_run
       required: false
+    - name: report_only
+      required: false
   lifecycle:
     activeDeadlineSeconds: 3600
     ttlSecondsAfterFinished: 600

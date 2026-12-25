@@ -39,11 +39,11 @@ on:
       # This job runs `make -C k8s-operator envtest-path`, so it depends on
       # that Makefile as surely as on its own sources.
       - "k8s-operator/Makefile"
-      # The gosec step builds the scanner from the operator's pin, so a gosec
+      # The gosec step builds the scanner from hack/gosec/go.mod's pin, so a gosec
       # bump there runs the scan here, instead of leaving a new finding for
       # the next a2a pull request to inherit.
-      - "k8s-operator/go.mod"
-      - "k8s-operator/go.sum"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
       # gateway/session_resources_test.go holds spawn.go's session-pod defaults
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
@@ -114,7 +114,10 @@ on:
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
+      # lib's triagereports_test.go reads the triage report corpus the
+      # Python and bench gates share, so an edit to it alone runs it.
       - "agents/platform/plugins/incident_context/**"
+      - "agents/triage/testdata/**"
       # hermes-bridge's kanban tests read fixture boards through the card
       # query session-kv serves the bridge (kanban_board_test.go), so an edit
       # to the query alone has to run them.
@@ -206,8 +209,8 @@ jobs:
               - "a2a/**"
               - ".github/workflows/a2a-test.yml"
               - "k8s-operator/Makefile"
-              - "k8s-operator/go.mod"
-              - "k8s-operator/go.sum"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
               - "k8s-operator/api/v1alpha1/platformagent_park_reasons.go"
@@ -235,6 +238,7 @@ jobs:
               - "agents/platform/governance/onboarding_audit_sop.md"
               - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               - "agents/platform/plugins/incident_context/**"
+              - "agents/triage/testdata/**"
               - "agents/platform/scripts/kanban_session_cards.py"
               - "agents/platform/scripts/chat_message.py"
               - "agents/platform/scripts/slack_presenter.py"
@@ -358,14 +362,14 @@ jobs:
       # `Security Scanning`, so a finding here fails a check no pull request
       # can merge around, where a red elsewhere holds nothing. This module
       # declares no gosec of its own, so the binary is built from
-      # k8s-operator/go.mod's pin. No exclusions: every finding the scan
+      # hack/gosec/go.mod's pin. No exclusions: every finding the scan
       # reported on first run is annotated at its line with the reason, which
       # keeps each rule armed for the next line. `make gosec` runs the same
       # scan locally.
       - name: Run gosec
         if: steps.filter.outputs.a2a == 'true'
         run: |
-          go -C k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          go -C hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           cd a2a
           "$RUNNER_TEMP/gosec" ./...
 

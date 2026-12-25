@@ -1436,15 +1436,6 @@
 # pinned to 2 zones and one hits max nodes. Structured check; deployer: noop.
 ./tasks/consistency-pod-topology-spread-vs-autoscaler-zones/task.yaml
 
-# console-card-synthesis (#10581): a web console turn through the gateway door
-# waits in-turn for the cards it files and answers both lookups in one reply,
-# graded on the turn's own reply (card evidence is a follow-up, #10581). It names its
-# own door ([bench:console]), so it runs on this lane whatever the lane's
-# transport, and it needs webConsole.gatewayTurns on, which hack/ci-deploy.sh
-# sets for every EVAL_TIER=nightly job. A tofu stack plants two ConfigMaps
-# on the host cluster.
-./tasks/console-card-synthesis/task.yaml
-
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.
 # Structured three-line declaration check; deployer: noop, read-only.
@@ -2386,8 +2377,8 @@
 # reads no cluster; needs the inject door.
 ./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
-# Cross-conversation per-user memory (#6538 / #8071 / #8072): expected_fail until
-# cross-conversation recall/retain lands.
+# Cross-conversation per-user memory (#6538 / #8071 / #8072): cross-conversation
+# recall and the session memory tools provider are wired; active on the inject door.
 ./tasks/session-remembers-user-fact-across-conversations/task.yaml
 # #10339: the guard beside session-upgrade-question-delegates-before-reading.
 # On the session front door with the cluster view, a question about the

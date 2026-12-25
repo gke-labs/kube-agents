@@ -23,6 +23,7 @@ func TestTriageIncidentTriggers(t *testing.T) {
 		{"event-watcher/stall-watch", ""},
 		{"triage", ""},
 		{"event-watcher/gitops-drift", ""},
+		{"event-watcher/ccc-stockout", ""},
 		{"schedule/compliance-audit", ""},
 		{"alert-webhook/alertmanager", ""},
 		{"", ""},
