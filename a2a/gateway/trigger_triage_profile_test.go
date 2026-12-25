@@ -21,28 +21,30 @@ func triageSubmit(source, kind, token, profile string) lib.TriggerSubmit {
 	}
 }
 
-// startTriageRig is a trigger rig that admits the watchers' two kinds, a
-// third kind from one of their sources, and an alert route's, and knows the
-// triage profile as the chart renders it: the unattended tier alone, and the
-// cluster persona's parameters.
+// startTriageRig is a trigger rig that admits the watchers' three kinds,
+// cross-source kinds from those same sources, and an alert route's, and knows
+// the triage profile as the chart renders it: the unattended tier alone, and
+// the cluster persona's parameters.
 func startTriageRig(t *testing.T) *triggerRig {
 	t.Helper()
 	tr := startTriggerRig(t, func(c *Config) {
 		c.TriggerEventKinds = []string{
-			"event-watcher/k8s-event", "drift-detector/gitops-drift",
-			"event-watcher/gitops-drift", "alert-webhook/pager",
+			"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift",
+			"event-watcher/gitops-drift", "drift-detector/ccc-stockout", "alert-webhook/pager",
 		}
 	})
 	tr.g.profiles.put(triageProfileName, &lib.AgentCard{Name: triageProfileName, Tiers: []string{"unattended"}, Parameters: clusterParams})
 	return tr
 }
 
-// The triage profile takes a run from the event watcher's k8s-event trigger
-// and the drift detector's gitops-drift trigger, each at unattended.
+// The triage profile takes a run from the event watcher's k8s-event and
+// ccc-stockout triggers and the drift detector's gitops-drift trigger, each
+// at unattended.
 func TestTheTriageProfileTakesTheWatchersOwnTriggers(t *testing.T) {
 	tr := startTriageRig(t)
 	for i, s := range []lib.TriggerSubmit{
 		triageSubmit("event-watcher", "k8s-event", "e1", triageProfileName),
+		triageSubmit("event-watcher", "ccc-stockout", "c1", triageProfileName),
 		triageSubmit("drift-detector", "gitops-drift", "d1", triageProfileName),
 	} {
 		source, _, _ := strings.Cut(s.Trigger.Name, "/")
@@ -75,15 +77,18 @@ func TestTheTriageProfileRefusesEveryOtherTrigger(t *testing.T) {
 		{"schedule", schedule},
 		{"alert-webhook", triageSubmit("alert-webhook", "pager", "a1", triageProfileName)},
 		{"event-watcher", triageSubmit("event-watcher", "gitops-drift", "x1", triageProfileName)},
+		{"drift-detector", triageSubmit("drift-detector", "ccc-stockout", "x2", triageProfileName)},
 	} {
 		reply := tr.submit(t, c.source, c.s)
 		if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedInvalid || reply.TaskID != "" {
 			t.Fatalf("%s: reply = %+v, want invalid", c.s.Trigger.Name, reply)
 		}
-		// The refusal names what it refused, so a misrouted run is
-		// diagnosable from the reply alone.
-		if d := reply.Refused.Detail; !strings.Contains(d, strconv.Quote(c.s.Trigger.Name)) || !strings.Contains(d, strconv.Quote(c.source)) || !strings.Contains(d, triageProfileName) {
-			t.Errorf("%s: detail %q does not name the refused trigger, its source and the profile", c.s.Trigger.Name, d)
+		// The refusal names what it refused and the comma-separated
+		// allowed triggers, so a misrouted run is diagnosable from the
+		// reply alone.
+		wantAllowed := strings.Join(triageProfileTriggers, ", ")
+		if d := reply.Refused.Detail; !strings.Contains(d, strconv.Quote(c.s.Trigger.Name)) || !strings.Contains(d, strconv.Quote(c.source)) || !strings.Contains(d, triageProfileName) || !strings.Contains(d, wantAllowed) {
+			t.Errorf("%s: detail %q does not name the refused trigger, its source, the profile, and allowed list %q", c.s.Trigger.Name, d, wantAllowed)
 		}
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -96,9 +101,9 @@ func TestTheTriageProfileRefusesEveryOtherTrigger(t *testing.T) {
 }
 
 // A triage profile made by hand, without the chart value that turns the
-// watchers' submissions on, fails closed: the install admits neither watcher
-// kind, so the watchers' runs are refused, and the profile's own rule still
-// refuses a schedule's.
+// watchers' submissions on, fails closed: the install admits none of the
+// watchers' kinds, so the watchers' runs are refused, and the profile's own
+// rule still refuses a schedule's.
 func TestAHandMadeTriageProfileWithoutTheSwitchTakesNoRun(t *testing.T) {
 	tr := startTriggerRig(t, func(c *Config) { c.TriggerEventKinds = nil })
 	tr.g.profiles.put(triageProfileName, &lib.AgentCard{Name: triageProfileName, Tiers: []string{"unattended"}, Parameters: clusterParams})
@@ -111,6 +116,7 @@ func TestAHandMadeTriageProfileWithoutTheSwitchTakesNoRun(t *testing.T) {
 		s      lib.TriggerSubmit
 	}{
 		{"event-watcher", triageSubmit("event-watcher", "k8s-event", "h1", triageProfileName)},
+		{"event-watcher", triageSubmit("event-watcher", "ccc-stockout", "h3", triageProfileName)},
 		{"drift-detector", triageSubmit("drift-detector", "gitops-drift", "h2", triageProfileName)},
 		{"schedule", schedule},
 	} {

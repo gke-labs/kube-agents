@@ -291,6 +291,7 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
      agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
      agents/platform/skills/fleet-audit/scripts/patch_readiness.py \
+     agents/platform/skills/fleet-audit/scripts/cluster_set.py \
      agents/platform/scripts/upgrade_readiness_brief_queue.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py \
@@ -349,17 +350,23 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # (--cluster-review), and the parent runs over the state with every read
 # answered from the children's records (--merge-reviews), reading no cluster.
 # The security-patch audit's collector (patch_readiness.py, #10244) needs
-# nothing beyond collect.py's closure and the readiness modules below, which
-# it imports at load: each cluster child prints its cluster's record
-# (--cluster-record), and the parent orders the clusters (--delegation-order)
-# and merges the records (--merge-records), reading no cluster. Its 3.11
-# (upgrade-blocked) runs the fleet-upgrade-verification reporter, which this
-# image does not carry, so on a worker a behind cluster's 3.11 is recorded
-# unevaluated.
+# collect.py's closure, cluster_set.py (the reader of the scope's cluster set
+# the worker writes, for its merge's --cluster-set) and the readiness modules
+# below, all of which it imports at load: each cluster child prints its
+# cluster's record (--cluster-record), and the parent orders the clusters
+# (--delegation-order) and merges the records (--merge-records), reading no
+# cluster. Its 3.11 (upgrade-blocked) runs the fleet-upgrade-verification
+# reporter, which this image does not carry, so on a worker a behind cluster's
+# 3.11 is recorded unevaluated.
 # The stockout audit's collector (fleet_stockout.py, #10269) adds
 # logging_reads.py, its Cloud Logging reads through the broker: each cluster
 # child prints its cluster's record (--cluster-record) and the parent merges
 # them (--merge-records), which reads no cluster.
+# fleet_waste.py splits the same way for the waste audit: each cluster child
+# prints its cluster's record (--cluster-record), and the parent merges them
+# into the sweep's manifest (--merge-records), reading nothing. The merge
+# imports cluster_set.py, the reader of the scope's cluster set file the
+# worker writes (KA_SCOPE_CLUSTER_SET_FILE, its --cluster-set, #10284).
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -381,6 +388,7 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && PYTHONDONTWRITEBYTECODE=1 python3 patch_readiness.py --help | grep -q -- --merge-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_stockout.py --help | grep -q -- --merge-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_waste.py --help | grep -q -- --merge-records \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # The findings nudge (agents/platform/scripts/findings_nudge.py, #5622) and
 # the modules it imports, flat in its own directory under the script root, for
@@ -453,22 +461,29 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/report_status.py \
      agents/platform/scripts/gitops_workspace.py \
      agents/platform/scripts/repo_ref.py \
      /opt/kube-agents/scripts/helpers/
+# helper_state.py (#5622): the run record a helper keeps in the audit-report
+# store between its runs, which a helper's port imports from beside it. Its
+# closure is report_status, gitops_workspace and repo_ref, copied above; the
+# import below fails the build if that stops being true.
+COPY --chmod=0644 agents/platform/scripts/helper_state.py /opt/kube-agents/scripts/helpers/
 RUN cd /opt/kube-agents/scripts/helpers \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' sa_role_watch.py \
     && test "$(head -n 1 sa_role_watch.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' sa_role_watch.py)" = 'root 755' \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import sa_role_watch, report_status, credential_proxy_client, gitops_workspace, repo_ref, helper_state" \
     && PYTHONDONTWRITEBYTECODE=1 ./sa_role_watch.py --help | grep -q -- --dry-run
 # The weekday recap (eod_report_generator.py, #10605), on the same terms: it
 # reads the events ledger through the broker's recap route with
-# credential_proxy_client, copied above, and imports nothing else of the
-# repository. The admission policy pins its entry to this path too.
+# credential_proxy_client, and publishes its run's ring entry and latest on its
+# own stream with report_status, under the install's store key
+# (gitops_workspace, repo_ref), all four copied above; it imports nothing else
+# of the repository. The admission policy pins its entry to this path too.
 COPY --chmod=0755 agents/platform/scripts/eod_report_generator.py /opt/kube-agents/scripts/helpers/eod_report_generator.py
 RUN cd /opt/kube-agents/scripts/helpers \
     && sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3 -sE|' eod_report_generator.py \
     && test "$(head -n 1 eod_report_generator.py)" = '#!/usr/bin/python3 -sE' \
     && test "$(stat -c '%U %a' eod_report_generator.py)" = 'root 755' \
-    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client" \
+    && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client, report_status, gitops_workspace, repo_ref" \
     && PYTHONDONTWRITEBYTECODE=1 ./eod_report_generator.py --help | grep -q -- --window-hours
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile

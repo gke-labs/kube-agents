@@ -35,6 +35,7 @@ import yaml
 import command_policy
 import forge_budget
 import credential_proxy
+import task_confinement
 import scoped_sa_pool
 import vcs_readings
 from credential_proxy import (
@@ -1042,6 +1043,53 @@ class ForgePaceRepositoriesTest(unittest.TestCase):
             budget.repositories = lambda: credential_proxy.forge_pace_repositories(self.registry)
             with self.assertLogs(forge_budget.LOGGER, "WARNING"):
                 self.assertIsNone(budget.pace()[0].repositories)
+
+
+class TaskConfinementLabelsTest(unittest.TestCase):
+    """kubeagents_task_confinement_total's closed label sets (#11217): a word
+    outside them folds, so no value opens a series of its own. The broker's
+    counting is tested end to end in test_credential_proxy_profile."""
+
+    FAMILY = credential_proxy.TASK_CONFINEMENT_METRIC
+
+    def test_each_outcome_and_flag_is_its_own_series(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("gcloud", "container", "refused", "--location")
+        metrics.record_confinement("gcloud", "container", "refused", "--location")
+        metrics.record_confinement("gcloud", "container", "admitted", "none")
+        families = _parse(metrics.render())
+        self.assertEqual(
+            2, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="refused", flag="--location")
+        )
+        self.assertEqual(
+            1, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="admitted", flag="none")
+        )
+        self.assertEqual(2, len(families[self.FAMILY]))
+
+    def test_an_unknown_flag_counts_as_other(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("gcloud", "container", "refused", "--some-new-flag")
+        metrics.record_confinement("gcloud", "container", "refused", "us-east1")
+        families = _parse(metrics.render())
+        self.assertEqual(
+            2, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="refused", flag="other")
+        )
+        self.assertNotIn("--some-new-flag", metrics.render())
+        self.assertNotIn("us-east1", metrics.render())
+
+    def test_an_unknown_outcome_counts_as_a_refusal(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("kubectl", "get", None, "none")
+        metrics.record_confinement("kubectl", "get", "weird", "none")
+        families = _parse(metrics.render())
+        self.assertEqual(2, _series(families, self.FAMILY, tool="kubectl", subcommand="get", outcome="refused", flag="none"))
+        self.assertNotIn("weird", metrics.render())
+
+    def test_every_confinement_flag_is_a_flag(self):
+        # The flag label's vocabulary is task_confinement's constant set.
+        self.assertTrue(task_confinement.CONFINEMENT_FLAGS)
+        for flag in task_confinement.CONFINEMENT_FLAGS:
+            self.assertRegex(flag, r"^--?[a-z][a-z-]*$")
 
 
 class VcsProviderLabelsTest(unittest.TestCase):

@@ -90,12 +90,12 @@ const (
 )
 
 // triageProfileTriggers are the only triggers a run on triageProfileName is
-// taken from: each watcher's source with its own kind, as the operator
+// taken from: each watcher's source with its own kinds, as the operator
 // admits them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go).
 // An AgentProfile has no field that says which triggers it takes, so this is
 // the one profile the ingress holds to a list: a schedule, an alert route or
 // any other event source naming it is refused, whatever its card's tiers say.
-var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}
+var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}
 
 // startTriggerIngress subscribes the elected gateway to every source's
 // submission subject, retrying a failed subscribe as the directory does, for
@@ -303,7 +303,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// record is read: a retry of a run admitted before this rule (on a
 	// hand-made profile named triage) is refused too, not answered.
 	if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {
-		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+strconv.Quote(s.Trigger.Name)+" from source "+strconv.Quote(source)+" may not run on profile "+triageProfileName+", which takes runs only from the "+strings.Join(triageProfileTriggers, " and ")+" triggers")
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+strconv.Quote(s.Trigger.Name)+" from source "+strconv.Quote(source)+" may not run on profile "+triageProfileName+", which takes runs only from the "+strings.Join(triageProfileTriggers, ", ")+" triggers")
 	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key

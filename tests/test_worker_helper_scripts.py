@@ -7,11 +7,13 @@ admission policy name, and runs the script from that layout the way the worker
 runs it: by its path, with no arguments and a cleared environment, against a
 stand-in broker that answers its three reads and the audit-report store. The
 weekday recap (eod_report_generator.py) is held the same way, against a
-stand-in broker that answers its one events read.
+stand-in broker that answers its one events read and takes its ring entry
+and `latest` on its own stream.
 """
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import os
@@ -309,10 +311,61 @@ class WorkerHelperScriptsTest(unittest.TestCase):
         self.assertNotIn("/v1/exec", parsed)
 
 
+# helper_state.py, the run record a helper's port imports from beside it: one
+# copy of its own, read-only, and a closure that is already in the directory.
+HELPER_STATE = "agents/platform/scripts/helper_state.py"
+HELPER_STATE_CLOSURE = ("report_status", "gitops_workspace", "repo_ref")
+
+
+class WorkerHelperStateTest(unittest.TestCase):
+    def test_the_copy_names_exactly_the_module(self):
+        found = [c for c in copies(WORKER_DOCKERFILE.read_text()) if HELPER_STATE in c]
+        self.assertEqual([["COPY", "--chmod=0644", HELPER_STATE, DEST]], found)
+
+    def test_its_closure_is_copied_beside_it(self):
+        imported = set()
+        for node in ast.walk(ast.parse((REPO_ROOT / HELPER_STATE).read_text())):
+            if isinstance(node, ast.Import):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".")[0])
+        local = sorted(imported - set(sys.stdlib_module_names) - {"__future__"})
+        self.assertEqual(sorted(HELPER_STATE_CLOSURE[:2]), local)
+        shipped = {Path(src).stem for src in MODULES}
+        self.assertTrue(set(HELPER_STATE_CLOSURE) <= shipped, shipped)
+
+    def test_the_build_imports_it_from_the_directory(self):
+        joined = re.sub(r"\\\n\s*", " ", WORKER_DOCKERFILE.read_text())
+        check = re.search(r"RUN cd /opt/kube-agents/scripts/helpers .*?\]; import ([^\"]+)\"", joined)
+        self.assertIsNotNone(check)
+        self.assertIn("helper_state", [name.strip() for name in check.group(1).split(",")])
+        # The import check's own line, not the first RUN in that directory:
+        # other steps cd there too.
+        self.assertLess(joined.index(HELPER_STATE), check.start())
+
+    def test_it_imports_from_one_directory_with_a_cleared_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = image_layout(tmp)
+            shutil.copy(REPO_ROOT / HELPER_STATE, d / "helper_state.py")
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            subprocess.run(
+                [sys.executable, "-I", "-c", "import sys; sys.path[:0] = ['.']; import helper_state; print(helper_state.stream_name('x'))"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+
+
 EOD_SCRIPT = "agents/platform/scripts/eod_report_generator.py"
 EOD_SCRIPT_DEST = DEST + "eod_report_generator.py"
 # The recap's closure beyond itself: copied by sa-role-watch's module COPY above.
-EOD_MODULES = ("agents/platform/scripts/credential_proxy_client.py",)
+# credential_proxy_client for the events read; report_status, gitops_workspace
+# and repo_ref for its ring entry and latest under the install's store key.
+EOD_MODULES = (
+    "agents/platform/skills/fleet-audit/scripts/report_status.py",
+    "agents/platform/scripts/credential_proxy_client.py",
+    "agents/platform/scripts/gitops_workspace.py",
+    "agents/platform/scripts/repo_ref.py",
+)
+EOD_IMPORTS = "import eod_report_generator, credential_proxy_client, report_status, gitops_workspace, repo_ref"
 EOD_ROUTE = "/v1/helpers/eod-event-watcher-daily-report/events"
 EOD_SCRIPT_NAME = "eod-event-watcher-daily-report"
 
@@ -330,13 +383,29 @@ def eod_layout(tmp: str, interpreter: str = HOST_SHEBANG) -> Path:
 
 
 class EventsBroker:
-    """The broker as the recap sees it: its one events read, two pages of one row each."""
+    """The broker as the recap sees it: its one events read, two pages of one
+    row each, and the store's two writes on the recap's stream, in memory."""
 
     def __init__(self):
         self.seen: list[tuple[str, str, bool]] = []
+        self.ring: dict[str, bytes] = {}
+        self.latest: bytes | None = None
         broker = self
+        stream = f"/v1/audit-reports/{EOD_SCRIPT_NAME}/no_forge%2Flocal"
 
         class Handler(BaseHTTPRequestHandler):
+            def do_PUT(self):  # noqa: N802
+                broker.seen.append(("PUT", self.path, bool(self.headers.get("X-Kube-Agents-Task-Credential"))))
+                data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path == f"{stream}/latest":
+                    broker.latest = data
+                elif self.path.startswith(f"{stream}/runs/"):
+                    broker.ring[self.path.rpartition("/")[2]] = data
+                else:
+                    return self.answer(403, {"rule": "report.trigger-stream"})
+                self.send_response(204)
+                self.end_headers()
+
             def answer(self, status, body):
                 data = json.dumps(body).encode()
                 self.send_response(status)
@@ -385,7 +454,7 @@ class WorkerEodScriptTest(unittest.TestCase):
     def test_the_copy_names_exactly_the_script(self):
         found = copies(WORKER_DOCKERFILE.read_text())
         self.assertEqual([["COPY", "--chmod=0755", EOD_SCRIPT, EOD_SCRIPT_DEST]], [c for c in found if c[-1] == EOD_SCRIPT_DEST])
-        # Its one import is in the helpers directory already, from sa-role-watch's module copy.
+        # Its imports (EOD_MODULES) are in the helpers directory already, from sa-role-watch's module copy.
         shipped = {w for c in found if c[-1] == DEST for w in c[1:-1] if not w.startswith("--")}
         self.assertLessEqual(set(EOD_MODULES), shipped)
 
@@ -413,15 +482,21 @@ class WorkerEodScriptTest(unittest.TestCase):
             d = eod_layout(tmp)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
             subprocess.run(
-                [sys.executable, "-c", "import sys; sys.path[:0] = ['.']; import eod_report_generator, credential_proxy_client"],
+                [sys.executable, "-c", f"import sys; sys.path[:0] = ['.']; {EOD_IMPORTS}"],
                 cwd=d, env=env, check=True, capture_output=True, text=True,
             )
+
+    def test_the_image_checks_the_closure_imports(self):
+        checks = re.findall(r"import eod_report_generator[^\"]*", WORKER_DOCKERFILE.read_text())
+        self.assertEqual([EOD_IMPORTS], checks)
 
     def test_the_script_runs_as_the_worker_runs_it(self):
         """By its path, with no arguments, and only the worker's hand-off
         variables and the task's parameters (a2a/worker-adapter/script.go)."""
         if not HOST_SHEBANG_FITS:
             self.skipTest("this suite's interpreter path does not fit a #! line")
+        if ON_AN_OPERATOR_POD:
+            self.skipTest("an operator pod's /etc/gitops is read in place of this run's state")
         broker = EventsBroker()
         self.addCleanup(broker.close)
         with tempfile.TemporaryDirectory() as tmp:
@@ -432,6 +507,9 @@ class WorkerEodScriptTest(unittest.TestCase):
             shadow.mkdir()
             (shadow / "python3").write_text("#!/bin/sh\necho shadowed > \"$HOME/shadowed\"\nexit 3\n")
             (shadow / "python3").chmod(0o755)
+            state = Path(tmp) / "gitops"
+            state.mkdir()
+            (state / "managed_repos").write_text("[]")
             env = {
                 "PATH": f"{shadow}:{Path(sys.executable).parent}:/usr/bin:/bin",
                 "HOME": tmp,
@@ -439,6 +517,9 @@ class WorkerEodScriptTest(unittest.TestCase):
                 "CREDENTIAL_PROXY_TOKEN_FILE": str(Path(tmp) / "broker-token"),
                 "CREDENTIAL_PROXY_TASK_TOKEN_FILE": str(Path(tmp) / "task-token"),
                 "KA_PARAM_DRY_RUN": "true",
+                # Off the operator's pod there is no /etc/gitops mount; the
+                # worker's environment carries no such variable.
+                "GITOPS_STATE_PATH": str(state / "managed_repos"),
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
             run = subprocess.run([str(d / "eod_report_generator.py")], cwd=tmp, env=env, capture_output=True, text=True, timeout=60)
@@ -447,9 +528,20 @@ class WorkerEodScriptTest(unittest.TestCase):
         self.assertIn("k8s-event-watcher Daily Activity Recap", run.stdout)
         self.assertIn("prod/api", run.stdout)
         self.assertIn("prod/web", run.stdout)
-        self.assertEqual(2, len(broker.seen), broker.seen)
-        self.assertTrue(all(sent and path.startswith(EOD_ROUTE + "?") for _, path, sent in broker.seen), broker.seen)
-
+        self.assertEqual("", run.stderr)
+        reads = [seen for seen in broker.seen if seen[0] == "GET"]
+        self.assertEqual(2, len(reads), broker.seen)
+        self.assertTrue(all(sent and path.startswith(EOD_ROUTE + "?") for _, path, sent in reads), broker.seen)
+        # Its ring entry, then latest, the same bytes, on its own stream: a
+        # canary's (dry_run) run, so a shadow one, holding the printed recap.
+        self.assertEqual(["PUT", "PUT"], [method for method, _, _ in broker.seen[2:]])
+        self.assertTrue(all(sent for _, _, sent in broker.seen[2:]))
+        self.assertEqual(1, len(broker.ring))
+        self.assertEqual(next(iter(broker.ring.values())), broker.latest)
+        body = json.loads(broker.latest)
+        self.assertEqual((EOD_SCRIPT_NAME, "no_forge/local", "task-1", "ok", True),
+                         (body["audit_id"], body["repo"], body["run_id"], body["outcome"], body["shadow"]))
+        self.assertEqual(run.stdout.rstrip("\n").split("\n"), body["lines"])
 
 if __name__ == "__main__":
     unittest.main()
