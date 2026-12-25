@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
@@ -66,6 +68,89 @@ func startServer(t *testing.T, name, dir string, clusterPort int) bustest.Server
 		o.ClusterName, o.ClusterPort, o.Routes = clusterOf(t, clusterPort)
 	}
 	return bustest.Start(t, o)
+}
+
+// metaFormTimeout is how long a test cluster gets to form its meta group.
+const metaFormTimeout = 30 * time.Second
+
+// waitMetaFormed waits until the servers are one JetStream meta group: every
+// server names the same leader, and the leader lists each other server as a
+// current, online peer. A JetStream account answer is not enough: it needs
+// only a quorum, two of three, and a raise to three replicas made while the
+// third has not joined is refused (no suitable peers, peer offline). On a
+// timeout it logs each server's view and log tail.
+func waitMetaFormed(t *testing.T, servers ...bustest.Server) {
+	t.Helper()
+	deadline := time.Now().Add(metaFormTimeout)
+	for {
+		why := metaNotFormed(servers)
+		if why == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			logServers(t, servers...)
+			t.Fatalf("the servers did not form one JetStream meta group within %s: %s", metaFormTimeout, why)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// metaNotFormed says why the servers are not one meta group, "" when they are.
+func metaNotFormed(servers []bustest.Server) string {
+	leaderName := ""
+	var leader *server.MetaClusterInfo
+	for _, s := range servers {
+		m := s.MetaCluster()
+		switch {
+		case m == nil:
+			return s.Name() + " reports no meta group"
+		case m.Leader == "":
+			return s.Name() + " names no meta leader"
+		case leaderName == "":
+			leaderName = m.Leader
+		case m.Leader != leaderName:
+			return fmt.Sprintf("%s names %s the meta leader, another server names %s", s.Name(), m.Leader, leaderName)
+		}
+		if s.Name() == m.Leader {
+			leader = m
+		}
+	}
+	if leader == nil {
+		return "the meta leader " + leaderName + " is not one of the servers"
+	}
+	for _, s := range servers {
+		if s.Name() == leaderName {
+			continue
+		}
+		i := slices.IndexFunc(leader.Replicas, func(p *server.PeerInfo) bool { return p != nil && p.Name == s.Name() })
+		if i < 0 {
+			return "the meta leader does not list " + s.Name()
+		}
+		if p := leader.Replicas[i]; !p.Current || p.Offline {
+			return fmt.Sprintf("the meta leader lists %s current %v, offline %v", s.Name(), p.Current, p.Offline)
+		}
+	}
+	return ""
+}
+
+// logServers logs each server's view of the meta group and its log tail, so
+// a failure that turns on a peer can be read from the test output.
+func logServers(t *testing.T, servers ...bustest.Server) {
+	t.Helper()
+	for _, s := range servers {
+		m := s.MetaCluster()
+		if m == nil {
+			t.Logf("%s: no meta group view\n%s", s.Name(), s.LogTail())
+			continue
+		}
+		peers := make([]string, 0, len(m.Replicas))
+		for _, p := range m.Replicas {
+			if p != nil {
+				peers = append(peers, fmt.Sprintf("%s current=%v offline=%v lag=%d active=%s", p.Name, p.Current, p.Offline, p.Lag, p.Active))
+			}
+		}
+		t.Logf("%s: meta leader %q, cluster size %d, peers %v\n%s", s.Name(), m.Leader, m.Size, peers, s.LogTail())
+	}
 }
 
 func shutdown(ss ...bustest.Server) {
@@ -369,5 +454,44 @@ func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
 			t.Fatalf("TASKS after the undo: %+v, err %v; want R3 with two followers and 5 msgs", info, err)
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// metaView is a server whose only answers are its name and meta group view.
+type metaView struct {
+	bustest.Server
+	name string
+	meta *server.MetaClusterInfo
+}
+
+func (v metaView) Name() string                         { return v.name }
+func (v metaView) MetaCluster() *server.MetaClusterInfo { return v.meta }
+
+// The wait passes only on one meta group with every server current in it; a
+// quorum short of a server, the state js.AccountInfo answers in, is not it.
+func TestMetaNotFormedHoldsUntilEveryServerIsCurrentUnderOneLeader(t *testing.T) {
+	peer := func(name string, current, offline bool) *server.PeerInfo {
+		return &server.PeerInfo{Name: name, Current: current, Offline: offline}
+	}
+	led := func(leader string, peers ...*server.PeerInfo) *server.MetaClusterInfo {
+		return &server.MetaClusterInfo{Leader: leader, Size: 3, Replicas: peers}
+	}
+	follower := led("n0")
+	for _, c := range []struct {
+		name    string
+		servers []bustest.Server
+		want    string
+	}{
+		{"formed", []bustest.Server{metaView{name: "n0", meta: led("n0", peer("n1", true, false), peer("n2", true, false))}, metaView{name: "n1", meta: follower}, metaView{name: "n2", meta: follower}}, ""},
+		{"the third server is offline to the leader", []bustest.Server{metaView{name: "n0", meta: led("n0", peer("n1", true, false), peer("n2", false, true))}, metaView{name: "n1", meta: follower}, metaView{name: "n2", meta: follower}}, "the meta leader lists n2 current false, offline true"},
+		{"the leader does not list the third", []bustest.Server{metaView{name: "n0", meta: led("n0", peer("n1", true, false))}, metaView{name: "n1", meta: follower}, metaView{name: "n2", meta: follower}}, "the meta leader does not list n2"},
+		{"a server names no leader", []bustest.Server{metaView{name: "n0", meta: led("n0", peer("n1", true, false), peer("n2", true, false))}, metaView{name: "n1", meta: follower}, metaView{name: "n2", meta: led("")}}, "n2 names no meta leader"},
+		{"servers name different leaders", []bustest.Server{metaView{name: "n0", meta: led("n0")}, metaView{name: "n1", meta: led("n1")}, metaView{name: "n2", meta: follower}}, "n1 names n1 the meta leader, another server names n0"},
+		{"a server reports no meta group", []bustest.Server{metaView{name: "n0", meta: led("n0")}, metaView{name: "n1"}, metaView{name: "n2", meta: follower}}, "n1 reports no meta group"},
+		{"the leader is none of the servers", []bustest.Server{metaView{name: "n0", meta: led("x")}, metaView{name: "n1", meta: led("x")}, metaView{name: "n2", meta: led("x")}}, "the meta leader x is not one of the servers"},
+	} {
+		if got := metaNotFormed(c.servers); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }

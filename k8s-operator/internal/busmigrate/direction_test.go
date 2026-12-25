@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -98,13 +97,7 @@ func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
 			t.Fatal(err)
 		}
 		js, _ := nc.JetStream()
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-			if _, err := js.AccountInfo(); err == nil {
-				break
-			} else if time.Now().After(deadline) {
-				t.Fatalf("the cluster's JetStream never came up: %v", err)
-			}
-		}
+		waitMetaFormed(t, s0, s1, s2)
 		seedBus(t, s1.ClientURL(), 3)
 		var buf bytes.Buffer
 		meta, err := Snapshot(ctx, nc, "TASKS", &buf)
@@ -157,13 +150,7 @@ func TestTheWayBackIntoThreeServersWaitsForItsConsumers(t *testing.T) {
 	}
 	defer nc.Close()
 	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	seedBus(t, s1.ClientURL(), 3)
 	var buf bytes.Buffer
 	meta, err := Snapshot(ctx, nc, "TASKS", &buf)

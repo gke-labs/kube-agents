@@ -125,6 +125,14 @@ type Server interface {
 	// group as the embedded server's methods of those names do.
 	JetStreamIsClustered() bool
 	JetStreamIsLeader() bool
+	// MetaCluster is the server's view of the JetStream meta group, as its
+	// /jsz reports it (only the leader's peer currency and lag are
+	// authoritative); nil when it runs no clustered JetStream or can't be
+	// read.
+	MetaCluster() *server.MetaClusterInfo
+	// LogTail is the end of the server's log, for a failing test to show; an
+	// embedded server logs nowhere of its own and says so.
+	LogTail() string
 	// Shutdown stops the server and waits for it. It is safe to call twice.
 	Shutdown()
 	// Kill stops the server abruptly, as a crash or a lost node does, and
@@ -412,6 +420,18 @@ func (e Embedded) ClusterPort() int {
 // Routez is the embedded server's Routez with no options.
 func (e Embedded) Routez() (*server.Routez, error) { return e.Server.Routez(nil) }
 
+// MetaCluster is the embedded server's /jsz meta group.
+func (e Embedded) MetaCluster() *server.MetaClusterInfo {
+	jsz, err := e.Server.Jsz(&server.JSzOptions{})
+	if err != nil || jsz == nil {
+		return nil
+	}
+	return jsz.Meta
+}
+
+// LogTail says an embedded server keeps no log of its own.
+func (e Embedded) LogTail() string { return "(embedded server: no log of its own)" }
+
 // Kill is Shutdown for an embedded server.
 func (e Embedded) Kill() { e.Shutdown() }
 
@@ -591,9 +611,9 @@ func (p *Process) NumRoutes() int {
 	return rz.NumRoutes
 }
 
-// metaCluster reads /jsz's meta group; nil when the server runs no clustered
+// MetaCluster reads /jsz's meta group; nil when the server runs no clustered
 // JetStream (or can't be read).
-func (p *Process) metaCluster() *server.MetaClusterInfo {
+func (p *Process) MetaCluster() *server.MetaClusterInfo {
 	var jsz server.JSInfo
 	if p.get("/jsz", &jsz) != nil {
 		return nil
@@ -602,11 +622,11 @@ func (p *Process) metaCluster() *server.MetaClusterInfo {
 }
 
 // JetStreamIsClustered reports whether /jsz shows a JetStream meta group.
-func (p *Process) JetStreamIsClustered() bool { return p.metaCluster() != nil }
+func (p *Process) JetStreamIsClustered() bool { return p.MetaCluster() != nil }
 
 // JetStreamIsLeader reports whether /jsz names this server the meta leader.
 func (p *Process) JetStreamIsLeader() bool {
-	m := p.metaCluster()
+	m := p.MetaCluster()
 	return m != nil && m.Leader != "" && m.Leader == p.name
 }
 
