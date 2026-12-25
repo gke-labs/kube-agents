@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from tests.testing.common import create_mock_git_repo
-from tests.testing.release import parse_required_release_images
+from tests.testing.release import parse_required_release_images, parse_retired_release_images
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO_ROOT / "scripts" / "release" / "release_vex.py"
@@ -215,8 +215,23 @@ class CheckedInStatementsTest(unittest.TestCase):
     def test_checked_in_statements_are_valid_and_name_release_images(self):
         # The release reads this file after the GA tag is public, so a source it
         # would refuse, or an image name it would silently skip, fails here.
-        known = set(parse_required_release_images(_COMMON_SH.read_text()))
+        common_text = _COMMON_SH.read_text()
+        known = set(parse_required_release_images(common_text)) | set(parse_retired_release_images(common_text))
         release_vex.load_source(_STATEMENTS, known)
+
+    def test_parse_retired_release_images(self):
+        self.assertEqual(parse_retired_release_images("export REQUIRED_RELEASE_IMAGES=(\n  \"a\"\n)\n"), [])
+        self.assertEqual(parse_retired_release_images("export RETIRED_RELEASE_IMAGES=(\n)\n"), [])
+        self.assertEqual(
+            parse_retired_release_images("export RETIRED_RELEASE_IMAGES=(\n  \"replay-proxy\"\n)\n"),
+            ["replay-proxy"],
+        )
+        for bad in (
+            "export RETIRED_RELEASE_IMAGES=(\n  replay-proxy\n)\n",
+            "export RETIRED_RELEASE_IMAGES=(\n  \"a\"\n  \"a\"\n)\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_retired_release_images(bad)
 
 
 class SelectForReleaseTest(unittest.TestCase):

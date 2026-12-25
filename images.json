@@ -46,15 +46,6 @@
       "description": "The Kubebuilder controller manager reconciling PlatformAgent resources, and stage, the static copier that stages plugin, persona and tools images into their pods."
     },
     {
-      "name": "replay-proxy",
-      "origin": "first-party",
-      "repository": "ghcr.io/gke-labs/kube-agents/replay-proxy",
-      "tagPolicy": "release",
-      "override": "REPLAY_IMAGE",
-      "pulledBy": "The optional inference-replay integration.",
-      "description": "Record/replay proxy for model traffic."
-    },
-    {
       "name": "pubsub-platform",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/pubsub-platform",
