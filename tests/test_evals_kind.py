@@ -50,6 +50,8 @@ class EvalsKindTest(unittest.TestCase):
         )
         self.assertGreater(len(eval_sets["kind-kube-agents"]["evals"]), 0)
         self.assertGreater(len(eval_sets["kind-kube-agents-session"]["evals"]), 0)
+        session_ids = {entry["id"] for entry in eval_sets["kind-kube-agents-session"]["evals"]}
+        self.assertIn("kube-agents-session/alert-config-terraform-promql-probe", session_ids)
 
         seen_ids = set()
         for eval_set in eval_sets.values():
