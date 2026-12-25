@@ -403,7 +403,9 @@ Placeholders are substituted in the prompt, the expected output, and the verific
 The prompt, and only the prompt, may also name a cluster the harness fills in before sending it.
 `{{AGENT_CLUSTER_PROJECT}}`, `{{AGENT_CLUSTER_LOCATION}}` and `{{AGENT_CLUSTER_NAME}}` are the
 agent's own cluster, from `AGENT_CLUSTER_CONTEXT` (a `gke_<project>_<location>_<cluster>` context,
-or a renamed one whose kubeconfig cluster entry still has that name). `{{FLEET_CLUSTER_PROJECT:<role>}}`,
+or a renamed one whose kubeconfig cluster entry still has that name) or, on non-GKE installs such
+as kind, from `AGENT_CLUSTER_PROJECT`, `AGENT_CLUSTER_LOCATION` and `AGENT_CLUSTER_NAME` when all
+three are set. `{{FLEET_CLUSTER_PROJECT:<role>}}`,
 `{{FLEET_CLUSTER_LOCATION:<role>}}` and `{{FLEET_CLUSTER_NAME:<role>}}` are the seeded-fleet
 cluster that carries a fixture role, from the context `hack/fleet-kubeconfigs.sh` writes; the role
 must be in the case's `fixtures:`, which `scripts/validate_bench_cases.py` checks. A placeholder the

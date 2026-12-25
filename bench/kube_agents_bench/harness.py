@@ -42,6 +42,14 @@ it reads):
     AGENT_SERVICE_NAME: Service to port-forward to (default ``platform-agent``).
     AGENT_NAMESPACE: Namespace of the service (default ``kubeagents-system``).
     AGENT_CLUSTER_CONTEXT: Optional kubectl context for the port-forward.
+    AGENT_CLUSTER_PROJECT: Optional fallback for ``{{AGENT_CLUSTER_PROJECT}}``
+        when ``AGENT_CLUSTER_CONTEXT`` is not a ``gke_*`` context (e.g. kind);
+        all three ``AGENT_CLUSTER_{PROJECT,LOCATION,NAME}`` variables must be
+        set together, and a ``gke_*`` ``AGENT_CLUSTER_CONTEXT`` takes precedence.
+    AGENT_CLUSTER_LOCATION: Optional fallback for ``{{AGENT_CLUSTER_LOCATION}}``
+        (see ``AGENT_CLUSTER_PROJECT``).
+    AGENT_CLUSTER_NAME: Optional fallback for ``{{AGENT_CLUSTER_NAME}}``
+        (see ``AGENT_CLUSTER_PROJECT``).
     AGENT_CONTAINER: Container to exec into when reading back a delegated card's
         artifacts and its workers' session stores, and when clearing its state
         (default ``platform-agent``).
@@ -144,8 +152,9 @@ it reads):
         drives a customer conversation under ``spec.mode: next``
         (:mod:`kube_agents_bench.inject_transport`). Same harness, same
         ``AgentResult``, same transcript stash for the verifiers. The inject
-        path reads ``AGENT_NAMESPACE``, ``AGENT_CLUSTER_CONTEXT``, the
-        delegation variables, and:
+        path reads ``AGENT_NAMESPACE``, ``AGENT_CLUSTER_CONTEXT``,
+        ``AGENT_CLUSTER_PROJECT``, ``AGENT_CLUSTER_LOCATION``,
+        ``AGENT_CLUSTER_NAME``, the delegation variables, and:
     AGENT_INJECT_SERVICE: The Service to port-forward to (default
         ``<AGENT_SERVICE_NAME>-a2a-inject``, which is what the operator
         renders under its eval flag).
@@ -304,6 +313,12 @@ INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
 # never records a baseline, so the nightly, which keeps both, is where their
 # trend lives.
 SKIP_REPORT_ONLY_JUDGES_ENV = "KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES"
+
+# Explicit host-cluster identity env vars for non-GKE installs (such as kind)
+# whose AGENT_CLUSTER_CONTEXT is not a gke_<project>_<location>_<cluster> name.
+AGENT_CLUSTER_PROJECT_ENV = "AGENT_CLUSTER_PROJECT"
+AGENT_CLUSTER_LOCATION_ENV = "AGENT_CLUSTER_LOCATION"
+AGENT_CLUSTER_NAME_ENV = "AGENT_CLUSTER_NAME"
 
 # The doors ``AGENT_TRANSPORT`` selects between. ``inject`` goes through the
 # A2A gateway, the path every CI lane and every user takes, and is the default
@@ -3680,7 +3695,8 @@ def _post_turn(
 
 
 # Placeholders a case prompt may use for the cluster the agent itself runs on,
-# expanded from AGENT_CLUSTER_CONTEXT before the prompt is sent
+# expanded from AGENT_CLUSTER_CONTEXT (or AGENT_CLUSTER_{PROJECT,LOCATION,NAME}
+# on non-GKE installs such as kind) before the prompt is sent
 # (:func:`expand_agent_cluster_placeholders`). The runner substitutes only
 # {{CLUSTER_NAME}} and {{PROJECT_ID}}; a delegation to the generic cluster
 # profile needs the location too.
@@ -3726,11 +3742,13 @@ def expand_agent_cluster_placeholders(prompt: str, context: str | None) -> tuple
     """``prompt`` with the agent's own cluster written in, and the setup problem, if any.
 
     A prompt that names none of the placeholders is returned as it is,
-    whatever the context. One that names any needs ``context`` to be a GKE
-    kubectl context (``gke_<project>_<location>_<cluster>``), or a renamed one
-    whose kubeconfig cluster entry still has that form; otherwise the second
-    value says why, and the caller records the run as a setup failure, never
-    as the model's.
+    whatever the context. One that names any resolves from ``context`` when it
+    is a GKE kubectl context (``gke_<project>_<location>_<cluster>``) or a
+    renamed one whose kubeconfig cluster entry still has that form, and
+    otherwise falls back to ``AGENT_CLUSTER_PROJECT``,
+    ``AGENT_CLUSTER_LOCATION`` and ``AGENT_CLUSTER_NAME`` when all three are
+    set (e.g. on a local kind install). Otherwise the second value says why,
+    and the caller records the run as a setup failure, never as the model's.
     """
     if not any(p in prompt for p in _AGENT_CLUSTER_PLACEHOLDERS):
         return prompt, None
@@ -3738,17 +3756,25 @@ def expand_agent_cluster_placeholders(prompt: str, context: str | None) -> tuple
     match = _GKE_CONTEXT_PARTS.fullmatch(context)
     if match is None and context:
         match = _GKE_CONTEXT_PARTS.fullmatch(_kubeconfig_context_cluster(context) or "")
-    if match is None:
-        return prompt, (
-            "the case prompt names the agent's cluster ({{AGENT_CLUSTER_*}}), but "
-            f"AGENT_CLUSTER_CONTEXT is {'unset' if not context else repr(context)}, "
-            "neither a gke_<project>_<location>_<cluster> context nor one whose "
-            "kubeconfig cluster entry is"
-        )
+    if match is not None:
+        project, location, cluster = match["project"], match["location"], match["cluster"]
+    else:
+        project = (os.environ.get(AGENT_CLUSTER_PROJECT_ENV) or "").strip()
+        location = (os.environ.get(AGENT_CLUSTER_LOCATION_ENV) or "").strip()
+        cluster = (os.environ.get(AGENT_CLUSTER_NAME_ENV) or "").strip()
+        if not (project and location and cluster):
+            return prompt, (
+                "the case prompt names the agent's cluster ({{AGENT_CLUSTER_*}}), but "
+                f"AGENT_CLUSTER_CONTEXT is {'unset' if not context else repr(context)}, "
+                "neither a gke_<project>_<location>_<cluster> context nor one whose "
+                "kubeconfig cluster entry is, and "
+                f"{AGENT_CLUSTER_PROJECT_ENV}/{AGENT_CLUSTER_LOCATION_ENV}/{AGENT_CLUSTER_NAME_ENV} "
+                "are not all set"
+            )
     return (
-        prompt.replace(AGENT_CLUSTER_PROJECT_PLACEHOLDER, match["project"])
-        .replace(AGENT_CLUSTER_LOCATION_PLACEHOLDER, match["location"])
-        .replace(AGENT_CLUSTER_NAME_PLACEHOLDER, match["cluster"]),
+        prompt.replace(AGENT_CLUSTER_PROJECT_PLACEHOLDER, project)
+        .replace(AGENT_CLUSTER_LOCATION_PLACEHOLDER, location)
+        .replace(AGENT_CLUSTER_NAME_PLACEHOLDER, cluster),
         None,
     )
 
