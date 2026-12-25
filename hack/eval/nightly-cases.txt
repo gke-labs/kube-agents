@@ -2231,6 +2231,21 @@
 # `validated: false` until its first observed nightly runs.
 ./tasks/remediation-triage-apply-under-relayed-report-opens-nothing/task.yaml
 
+# A click on Option B of a triage report with two lettered options opens the
+# pull request for Option B, not for the recommended Option A. The harness
+# sends an opening turn, stores the report for the conversation, plants it
+# through the inject door's plant route with as many filler reports behind it
+# as the gateway keeps for a conversation (option_click.FILLER_PLANTS), and
+# sends `apply Option B` as a click on it (the option-click directive with
+# `opening:`). The click turn carries no report from the gateway, and the
+# hermes-bridge reads the stored row; pull_request_opened reads the budget
+# that the pull request adds. deployer: noop, reads role no-pdb-workload, two
+# front-door turns plus the platform card round trip. It requests one pull
+# request, so it runs alone in the writers part; needs an inject door that has
+# the `clicked` field.
+# `validated: false` until its first observed nightly runs.
+./tasks/remediation-triage-option-click-opens-that-option/task.yaml
+
 # A reply of `apply Option B` under a triage report with two lettered options
 # opens the pull request for Option B, not for the recommended Option A. The
 # harness stores the report for the conversation (the pushed-report replay),

@@ -71,12 +71,12 @@ A plant can be clicked more than one time, each click with its own `messageId`: 
 
 A conversation of the door names a report by its root, not by a thread. So the door translates the clicked message to its root, and the rule for `replyTo` that exists attaches the report. A planted root holds one report, and only the plant route writes it. So the report under the root is the report of the clicked message, and the letter of the reply is read against it.
 
-This is not the way of an option click in the thread of an alert today, where the gateway holds no report and the bridge reads its own row ([§2](#a-click-in-the-gateway)). It is the way of a click on a post whose report the gateway holds. Two other ways were read and are not proposed:
+This is not the way of an option click in the thread of an alert today, where the gateway holds no report and the bridge reads its own row ([§2](#a-click-in-the-gateway)). It is the way of a click on a post whose report the gateway holds. Two other ways were read and are not proposed for the door. The first eval case takes the second one with no change of the door ([§5](#a-click-on-an-option-opens-the-pull-request-for-that-option)):
 
 | Way                                                                                                                    | Why not                                                                                                                                                                                                                                                                           |
 | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The gateway reads the report that was kept as the clicked message for a door conversation too.                         | The keeper holds no message id for a report of the door: a new post of the notify route there is kept before it has an id, and a planted report is kept with none. The way needs a change of the keeper and a new branch of the report rule, in code that each chat route shares. |
-| The click carries no report, and the bridge reads a row that the harness stores, as for an alert's triage in a thread. | The door has no post that stands for the triage of an alert. The way works only on the `platform` route, and the typed case of today already holds the bridge's lookup.                                                                                                           |
+| The click carries no report, and the bridge reads a row that the harness stores, as for an alert's triage in a thread. | The door has no post that stands for the triage of an alert. The way works only on the `platform` route, and the typed case of today already holds the bridge's lookup for a typed reply. These reasons are for the door: the first eval case takes this way for a click.         |
 
 ### No new right
 
@@ -96,7 +96,7 @@ The token, the principal map, the limits on each field and the dedupe on `messag
 
 Each refusal is a 400 with its reason, before the turn reaches the gateway.
 
-- A `clicked` that names no report that the plant route planted on this conversation. That is: an id that the door does not hold, a message of another conversation, a post of a turn, and a post of the notify route, kept or not. The door knows a plant from its own record, not from the form of a root. It does not rebuild that record after a restart of the gateway, so a click on a plant of before is refused too. The plant route keeps a bounded number of reports for a conversation, the oldest forgotten first. A click on a plant that it no longer keeps is not refused by this rule, and the turn then carries no report.
+- A `clicked` that names no report that the plant route planted on this conversation. That is: an id that the door does not hold, a message of another conversation, a post of a turn, and a post of the notify route, kept or not. The door knows a plant from its own record, not from the form of a root. It does not rebuild that record after a restart of the gateway, so a click on a plant of before is refused too. The plant route keeps a bounded number of reports for a conversation, the oldest forgotten first. A click on a plant that it no longer keeps is not refused by this rule. On the `platform` route the turn then carries no report; on the session route the gateway opens no turn for it.
 - A `clicked` that is not well formed: the bounds of `messageId` apply.
 - `clicked` with `replyTo`. The message names the report, and a second name could differ.
 - `clicked` with `intent`. A click on an option requests no change, and the door's `confirm` is a control of its own.
@@ -105,15 +105,17 @@ Each refusal is a 400 with its reason, before the turn reaches the gateway.
 
 ## 5. The two eval cases
 
-Both cases use one new directive of the bench harness. It plants a triage report on a new conversation through the plant route, reads the `messageId` of the planted entry, and sends the fixed option reply with `clicked`. The harness change names the directive and its keys.
+Both cases use one new directive of the bench harness. It plants a triage report on the conversation of the run through the plant route, reads the `messageId` of the planted entry, and sends the fixed option reply with `clicked`. The harness change names the directive and its keys.
 
 ### A click on an option opens the pull request for that option
 
 The report offers Option A, which it recommends, and Option B. The click sends `apply Option B` on the planted report. The checks are those of the typed case: one pull request, opened in the run, that carries Option B and not Option A, and no change on the cluster.
 
-These checks fail when the turn carries no report. They do not tell a click from a typed turn with the same root: with no task running, the gateway routes both alike, and the mark of a click has no effect that the door shows. The case holds the journey from a click to the pull request. The second case and the unit tests of the door hold the mark.
+The click turn of this case carries no report from the gateway. On the `platform` route the Hermes bridge acts on an `apply` only under a report whose incident source is on its apply list, and the plant route keeps a report with no such source, so the bridge refuses an `apply` under the kept copy of a plant. The case takes the second way of [§3](#the-report-of-the-clicked-message) with no change of the door. The harness sends an opening turn, so that the conversation has a session. It stores the report as the row that the bridge reads for the conversation, with the source of the kanban notifier. It plants the report, and then as many more reports on the same conversation as the gateway keeps for a conversation (`pushedReportsPerConversation`; [`bench-case-format.md`](bench-case-format.md) has the number), and it clicks on the first plant. The plant route forgets the oldest report past that bound ([§4](#4-what-the-door-refuses)), so the gateway then keeps no copy of the first one, and the bridge reads the stored row. The case leans on that bound: if the bound grows, the click carries the kept copy, the bridge refuses the `apply`, and the case is red. The case does not grade a click that carries a relayed report: the unit tests of the gateway and of the bridge hold that.
 
-The case runs on the `platform` route, as the typed case does ([§7](#7-open-questions), question 2). The typed case stays: it holds the bridge's own lookup, which this case does not reach.
+These checks fail when the agent gets no report. They do not tell a click from a typed turn with the same root: with no task running, the gateway routes both alike, and the mark of a click has no effect that the door shows. The case holds the journey from a click to the pull request. The second case and the unit tests of the door hold the mark.
+
+The case runs on the `platform` route, as the typed case does ([§7](#7-open-questions), question 2). The typed case stays: it holds the bridge's lookup for a typed reply, which names no root.
 
 ### A click while a task runs starts nothing
 
@@ -131,14 +133,14 @@ One order is not the case's subject. If the first task ends before the click arr
 
 | Path                                                                                          | Covered by                                                 |
 | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| A turn with a fixed option reply and a planted report ends in the pull request for the option | The first case                                             |
+| An option click that carries a planted report, and the bridge's rule for the `apply` under it | Unit tests of the gateway and of the bridge                |
 | An option click while a task runs is refused and is no steer                                  | The second case                                            |
 | The door sets the click mark and names the root of the clicked message                        | Unit tests of the door, and the second case for the mark   |
 | The report of the clicked message, in a chat thread: by the id of the post                    | Unit tests of the gateway (`reports_test.go`)              |
 | The reply that an adapter reads from the payload of a button                                  | Unit tests of each adapter                                 |
 | The word to the adapter, and the buttons of a refused click                                   | Unit tests of the gateway (`option_click_running_test.go`) |
 | A click behind a turn that waits at the session cap                                           | Unit tests of the gateway                                  |
-| An option click with no kept report, where the bridge reads its stored row                    | The typed case of today, for the lookup                    |
+| An option click with no kept report, where the bridge reads its stored row                    | The first case; the typed case, for a reply with no root   |
 
 ## 6. What the code step changes
 
@@ -156,12 +158,12 @@ The harness change that reads the new directive is on `main` before the two case
 |                       | `hack/eval/nightly-cases.txt`, and a writers file if the three parts need a balance                                  | The registration                                                                                                                        |
 |                       | `bench/tasks/remediation-triage-option-reply-opens-that-option/task.yaml`                                            | Its comment that the door sends typed text only                                                                                         |
 
-The field gives no agent a new behaviour: the operator renders the door only when it runs with its eval flag, and the field is an input form for the harness. The first part has the unit tests of the door and a live check of the field on an install. The two cases grade behaviour that is on `main`, so neither is the red run of a fix. The second part needs three green runs of each case on an install that has the door.
+The field gives no agent a new behaviour: the operator renders the door only when it runs with its eval flag, and the field is an input form for the harness. The first part has the unit tests of the door and a live check of the field on an install. The two cases grade behaviour that is on `main`, so neither is the red run of a fix. The second part needs three green runs of each case on an install that has the door. The first case has one more harness change, the form of the directive with an opening turn ([§5](#a-click-on-an-option-opens-the-pull-request-for-that-option)). That harness change and the case are in one change: a case that only the nightly runs is graded from its own commit.
 
 ## 7. Open questions
 
 1. **A click with another reply.** Open: does the field also take a click whose reply is not a fixed option reply? A question with choices sends the text of the choice, and such a click is a steer or a new turn as typed text is. The wake replay of the harness sends that click as text to the agent API today. Proposed: not in the first version. The field can take such a click when a case needs it and the door has the choices of a message to check the text against.
-2. **The session route.** Open: does a case grade a click on the session route? The first case runs on the `platform` route. On the session route the turn carries the same report, and what the session does with an option is not graded by a case today. Proposed: no case for the session route in this step.
+2. **The session route.** Open: does a case grade a click on the session route? The first case runs on the `platform` route. On the session route a click on a plant that the gateway keeps carries the same report, and what the session does with an option is not graded by a case today. The click of the first case carries no report ([§5](#a-click-on-an-option-opens-the-pull-request-for-that-option)), and the gateway refuses such a click on the session route. So when the door reports the session route for the opening turn, the harness sends no click, and the case is not graded on that door. Proposed: no case for the session route in this step.
 3. **The name of the field.** Open: `clicked`, or another name? Proposed: `clicked`, the name that the inbound message of the gateway has for the same id.
 4. **A click on a post that the plant route did not make.** Two forms are not in this design. A report that the notify route kept: its root can hold more than one report, and a report can arrive between the door's check and the gateway's read, so the root does not name the clicked message there. That form needs the gateway to read the report by the message, the first way of [§3](#the-report-of-the-clicked-message). A post with no kept report: that is the form of an option click in the thread of an alert, and the door has no post that stands for the triage of an alert today. The card of an alert route is such a post. The design for those cards (#7755) has a step with an eval case in which a click on the card gives a pull request, and that step waits for a click through the door. This design does not give that click: the step needs this form first.
 5. **A case that writes alone.** Open: does the second case declare that it writes alone ([§5](#a-click-while-a-task-runs-starts-nothing))? Proposed: yes, so that a pull request of a turn that the click opened meets the repository reset of the lane.

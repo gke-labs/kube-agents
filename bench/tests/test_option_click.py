@@ -35,9 +35,11 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
+import yaml
+from conftest import FIXTURE_RUNS, INJECT_RUN, write_run
 from devops_bench.agents import AgentResult
 
-from kube_agents_bench import board, cases, harness, option_click, planted_report
+from kube_agents_bench import board, cases, harness, option_click, planted_report, scoring
 from kube_agents_bench import inject_transport as inject
 
 DIRECTIVE = option_click.DIRECTIVE
@@ -64,6 +66,10 @@ CLICK_TASK = "task-click"
 FIRST_ANSWER = "DONE"
 OPTION_B_ANSWER = "Opened the pull request for Option B."
 NOT_STARTED = "⚠️ not started: "
+#: What the gateway posts when it refuses an option click that carries no
+#: report on the session route (``noticeOptionClickNoReport`` in
+#: ``a2a/gateway/profiles.go``), after its "not started" prefix.
+NO_REPORT_NOTICE = "this button does not work in this thread; say what to apply in your own words"
 QUEUED_NOTICE = "⏳ **queued** — every session worker is busy"
 #: What the stub's gateway does with a click that starts no task: the refusal
 #: code of its answer and the text that it posts.
@@ -71,6 +77,8 @@ CLICK_ANSWERS = {
     "refuse": (inject.REFUSAL_NO_TASK, NOT_STARTED + option_click.REFUSED_NOTICE),
     "steer": (inject.REFUSAL_NO_TASK, option_click.STEER_ACKS[0]),
     "nothing-to-apply": (inject.REFUSAL_NO_TASK, "nothing to apply"),
+    "no-report": (inject.REFUSAL_NO_TASK, NOT_STARTED + NO_REPORT_NOTICE),
+    "no-text": (inject.REFUSAL_NO_TASK, ""),
     "queued": (inject.REFUSAL_QUEUED, QUEUED_NOTICE),
     "no-answer": (inject.REFUSAL_NO_ANSWER, ""),
     "publish-failed": (inject.REFUSAL_PUBLISH_FAILED, ""),
@@ -484,6 +492,9 @@ class _Door(ThreadingHTTPServer):
         self.plants: dict[str, dict[str, str]] = {}
         self.planted_text = ""
         self.plant_requests: list[dict[str, Any]] = []
+        # The requests that the door did, in order: ``plant``, ``ask`` for a
+        # typed message and ``click``. A test adds its own steps.
+        self.order: list[str] = []
         self.submissions: list[dict[str, Any]] = []
         self.refusals: list[str] = []
         self.cancels: list[dict[str, Any]] = []
@@ -502,6 +513,8 @@ class _Door(ThreadingHTTPServer):
         # A door from before the alert-run mark drops the key and answers
         # without it.
         self.plant_keeps_mark = True
+        # The number of the plant that the door refuses, or 0 for none.
+        self.refused_plant = 0
         self.transcript_read_fails = False
         self.preflight_fails = False
         self.first_refusal = ""
@@ -518,6 +531,12 @@ class _Door(ThreadingHTTPServer):
         # The task of a click with no task running ends at once, or it runs on.
         self.idle_click_task_ends = True
         self.idle_click_answer = "nothing-to-apply"
+        # The count of the first clicks with no task running that the gateway
+        # refuses with its notice: its record still holds the turn before.
+        self.idle_clicks_refused_first = 0
+        # The front door that the probe reports for each turn, or "" for a
+        # door from before the field.
+        self.route = ""
         # The gateway starts a task for the click when the first task ends.
         self.late_click_task = False
         self.reads_fail_after_click = False
@@ -558,17 +577,24 @@ class _Door(ThreadingHTTPServer):
             self._append(inject.ENTRY_TASK, taskId=CLICK_TASK)
 
     def plant(self, key: str, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        number = len(self.plant_requests) + 1
         if self.plant_status != 200:
             return self.plant_status, {"error": "the plant route is not armed on this inject door"}
-        self.plants.setdefault(key, {})[PLANT_ID] = ROOT
+        if number == self.refused_plant:
+            return 500, {"error": "the door failed"}
+        # The door mints an id and a root for each plant. The first plant has
+        # the two that the tests name.
+        message_id, root = (PLANT_ID, ROOT) if number == 1 else (f"{PLANT_ID}-{number}", f"{ROOT}-{number}")
+        self.plants.setdefault(key, {})[message_id] = root
         self.plant_requests.append(dict(request))
+        self.order.append("plant")
         self.planted_text = str(request.get("text") or "")
         if self.plant_shown:
             self._append(
-                inject.ENTRY_POST, messageId=PLANT_ID, text=self.planted_text,
-                **{inject.ENTRY_REPORT_FIELD: True, inject.ENTRY_REPLY_TO_FIELD: ROOT, "kept": True},
+                inject.ENTRY_POST, messageId=message_id, text=self.planted_text,
+                **{inject.ENTRY_REPORT_FIELD: True, inject.ENTRY_REPLY_TO_FIELD: root, "kept": True},
             )
-        answer: dict[str, Any] = {"conversation": key, "root": ROOT, "messageId": PLANT_ID}
+        answer: dict[str, Any] = {"conversation": key, "root": root, "messageId": message_id}
         if self.plant_keeps_mark and request.get(inject.PLANT_ALERT_RUN_FIELD) is True:
             answer[inject.PLANT_ALERT_RUN_FIELD] = True
         return 200, answer
@@ -602,6 +628,7 @@ class _Door(ThreadingHTTPServer):
             # The running ask.
             if self.first_refusal:
                 return answer(accepted=False, refusal=self.first_refusal, note="the door started nothing")
+            self.order.append("ask")
             self.active, self.state = FIRST_TASK, inject.STATE_SUBMITTED
             self._append(inject.ENTRY_TASK, taskId=FIRST_TASK)
             return answer(taskId=FIRST_TASK, accepted=True)
@@ -609,11 +636,17 @@ class _Door(ThreadingHTTPServer):
         if fault:
             self.refusals.append(fault)
             return 400, {"error": fault}
+        self.order.append("click")
         self.reads_at_click, self.state_at_click = self.reads, self.state
         if self.active and self.ends_before_click:
             self._end_first()
         if self.active:
             self.reads_after_click = 0
+        if not self.active and self.idle_clicks_refused_first:
+            self.idle_clicks_refused_first -= 1
+            code, text = CLICK_ANSWERS["refuse"]
+            self._append(inject.ENTRY_POST, text=text, messageId="inj-gateway")
+            return answer(accepted=False, refusal=code, note="the gateway answered this turn without starting a task")
         if (self.active and self.click_while_running == "open") or (not self.active and self.idle_click_starts_task):
             self._append(inject.ENTRY_TASK, taskId=CLICK_TASK)
             if not self.active and not self.idle_click_task_ends:
@@ -677,6 +710,8 @@ class _Door(ThreadingHTTPServer):
                 "backend": "inject", "injectOnly": True, "graceSeconds": 1, "active": bool(self.active),
                 "contextId": CONTEXT_ID,
             }
+            if self.route:
+                probe[inject.PROBE_ROUTE_KEY] = self.route
             if self.active:
                 probe.update(taskId=self.active, executorState=self.state, final=False, ageSeconds=0)
             elif task in self.ended:
@@ -1572,3 +1607,445 @@ def test_merge_puts_the_plant_first_and_grades_the_confirm_turn():
     assert merged.errors == ["of the click", "of the confirm"]
     assert merged.tokens == {"total": 5}
     assert "pushed_report" not in merged.metadata
+
+
+# --- a click that the stored row answers (the opening field) ----------------
+
+OPENING = "Say OK and nothing else."
+CLICK_AFTER_OPENING = f"{CLICK}opening: {OPENING}\n"
+CONVERSATION = inject.conversation_key(RUN_ID, CASE_ID, REPETITION)
+SESSION = board.api_session_id(CONTEXT_ID)
+ROW_STORED = f"{harness.pushed_report.SENTINEL}\n" + json.dumps({"stored": True, "status": 200})
+ROW_REFUSED = f"{harness.pushed_report.SENTINEL}\n" + json.dumps({"stored": False, "error": "HTTPError: 401"})
+
+
+def test_the_opening_field_parses_and_is_empty_by_default():
+    assert option_click.parse(CLICK).opening == ""
+    assert option_click.parse(CLICK_AFTER_OPENING) == option_click.Click(report=REPORT, click=REPLY, opening=OPENING)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "why"),
+    [
+        (f"{CLICK}opening:\n", "opening is empty"),
+        (f"{CLICK_AFTER_OPENING}opening: again\n", "opening is given twice"),
+        (f"{CLICK_WHILE_RUNNING}opening: {OPENING}\n", "opening and running are both given"),
+        (f"{CLICK_AFTER_OPENING}confirm: yes\n", "opening and confirm are both given"),
+        (
+            f"{CLICK_AFTER_OPENING}incident_source: {option_click.ALERT_SOURCE}\n",
+            "opening and incident_source are both given",
+        ),
+    ],
+    ids=["empty-opening", "opening-given-twice", "beside-running", "beside-confirm", "beside-incident-source"],
+)
+def test_an_opening_that_says_nothing_or_stands_beside_another_use_is_refused(prompt, why):
+    """A click with ``opening:`` is one click turn that the stored row
+    answers. It has no running ask and no confirm, and the gateway forgets the
+    kept copy that a mark of the plant would be on."""
+    with pytest.raises(ValueError, match=why):
+        option_click.parse(prompt)
+
+
+def test_the_row_source_is_the_kanban_notifiers_and_an_apply_acts_on_it():
+    """The bench cannot import the bus library, so the Go source is read: the
+    source of the stored row is the kanban notifier's, and it is on the list
+    of the sources whose report an ``apply`` acts on."""
+    lib = GATEWAY.parent / "lib"
+    assert f'const IncidentSourceKanbanTriage = "{option_click.ROW_SOURCE}"' in (lib / "cardsource.go").read_text(
+        encoding="utf-8"
+    )
+    offers = (lib / "incidentoffers.go").read_text(encoding="utf-8")
+    assert re.search(r"^var incidentApplySources = \[\]string\{[^}]*\bIncidentSourceKanbanTriage\b", offers, re.MULTILINE)
+
+
+def test_the_filler_plants_are_as_many_as_the_gateway_keeps_for_a_conversation():
+    """The gateway forgets the oldest planted report when it keeps more than
+    its bound for a conversation. So that many plants behind the first one
+    make it forget the first one. A bound that grows fails here."""
+    reports = (GATEWAY / "reports.go").read_text(encoding="utf-8")
+    bounds = re.findall(r"^\s*pushedReportsPerConversation\s*=\s*(\d+)\s*$", reports, re.MULTILINE)
+    assert bounds == [str(option_click.FILLER_PLANTS)]
+    fillers = option_click.filler_reports()
+    assert len(fillers) == len(set(fillers)) == option_click.FILLER_PLANTS
+    assert all(filler.strip() and filler != REPORT for filler in fillers)
+
+
+@pytest.fixture
+def rows(door: _Door, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The agent pod stores each row, and the task of the opening turn ends at
+    a read of the door. Returns the commands of the row store; each one is
+    also a ``row`` step in ``door.order``."""
+    commands: list[str] = []
+
+    def shell(cmd: str, timeout: float) -> str:
+        if harness.pushed_report.SENTINEL not in cmd:
+            return ""
+        commands.append(cmd)
+        door.order.append("row")
+        return door.row_answer
+
+    door.row_answer = ROW_STORED
+    door.working_after_reads, door.ends_at_read = 1, 2
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+    return commands
+
+
+def _retry_pauses(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Do not sleep the pause before a message is sent again. Returns each such pause."""
+    pauses: list[float] = []
+    runner = threading.current_thread()
+    real_sleep = harness.time.sleep
+
+    def sleep(seconds: float) -> None:
+        if seconds == harness._PUSHED_REPLY_RETRY_SECONDS and threading.current_thread() is runner:
+            pauses.append(seconds)
+            return
+        real_sleep(seconds)
+
+    monkeypatch.setattr(harness.time, "sleep", sleep)
+    return pauses
+
+
+def _change_the_opening(monkeypatch: pytest.MonkeyPatch, **metadata: Any) -> None:
+    """Let the stub door run each turn, and set ``metadata`` on the result of the opening turn."""
+    real = harness.KubeAgentsHarness._execute_inject
+
+    def execute(self, prompt, *, follow_up=None):
+        result = real(self, prompt, follow_up=follow_up)
+        if follow_up is not None and follow_up.opening:
+            result.metadata.update(metadata)
+        return result
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", execute)
+
+
+def test_the_opening_the_row_and_nine_plants_come_before_the_click_on_the_first_plant(door, rows):
+    """The four steps in their order. The row has the address that the bridge
+    reads for a door conversation (the session, and the key as the door spells
+    it) and the kanban notifier's source. The click names the first plant."""
+    got = _run(CLICK_AFTER_OPENING)
+    assert not got.errors, got.errors
+    assert door.order == ["ask", "row"] + ["plant"] * (1 + option_click.FILLER_PLANTS) + ["click"]
+    assert door.refusals == []
+    assert door.submissions == [
+        {"conversation": CONVERSATION, "author": inject.DEFAULT_AUTHOR, "text": OPENING, "messageId": MESSAGE_ID + "-opening"},
+        {
+            "conversation": CONVERSATION,
+            "author": inject.DEFAULT_AUTHOR,
+            "text": REPLY,
+            "messageId": MESSAGE_ID + "/click",
+            "clicked": PLANT_ID,
+        },
+    ]
+    assert rows == [harness.pushed_report.plant_command(SESSION, KEY, REPORT, option_click.ROW_SOURCE)]
+    assert door.plant_requests == [{"text": REPORT}] + [{"text": filler} for filler in option_click.filler_reports()]
+    # The run is graded on the click turn.
+    assert got.output == OPTION_B_ANSWER
+    assert got.metadata["task_id"] == CLICK_TASK
+    stored, planted = _entry(got, harness.pushed_report.PLANT_ENTRY), _entry(got, planted_report.PLANTED_ENTRY)
+    assert (stored["status"], stored["args"]) == (
+        "completed",
+        {"session": SESSION, "conversation": KEY, "source": option_click.ROW_SOURCE},
+    )
+    assert planted == {
+        "name": planted_report.PLANTED_ENTRY,
+        "args": {"transport": "inject", "conversation": CONVERSATION, "root": ROOT, "source": "planted", "message_id": PLANT_ID},
+        "status": "completed",
+    }
+    # The opening turn's entries, the two entries of the harness, then the click turn's.
+    at = got.trajectory.index(stored)
+    assert got.trajectory[at + 1] == planted
+    ends = [i for i, e in enumerate(got.trajectory) if e["name"] == inject.EVENT_ENTRY_STATUS and e["args"]["final"]]
+    assert len(ends) == 2 and ends[0] < at and at + 1 < ends[1]
+    # The cards of the session are read one time, after the click turn.
+    assert door.session_reads == [SESSION]
+    assert door.cancels == []
+    # Each turn writes the record of the run again: one run, one identity.
+    assert door.eval_runs and all(run == harness._eval_run_record(RUN_ID, CASE_ID, REPETITION) for run in door.eval_runs)
+
+
+def test_with_an_opening_no_delegation_budget_means_no_wait_for_cards(door, rows, monkeypatch):
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    got = _run(CLICK_AFTER_OPENING)
+    assert not got.errors, got.errors
+    assert got.output == OPTION_B_ANSWER
+    assert door.session_reads == []
+
+
+def test_with_an_opening_a_card_wait_that_the_transport_ends_is_infrastructure(door, rows, monkeypatch):
+    def wait(self, result, session_id, *, delegation_timeout, poll_interval):
+        raise harness._DelegationTransportExhausted("the status turns were lost")
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", wait)
+    assert "the status turns were lost" in _infra(_run(CLICK_AFTER_OPENING))
+
+
+def test_a_click_that_gets_no_task_after_the_opening_is_sent_again_under_a_new_id(door, rows, monkeypatch, caplog):
+    """The gateway refuses an option click while its record still holds the
+    task of the opening turn, and the door answers ``no-task`` with the notice
+    of a running task. The harness sends the click again, as a click on the
+    same plant, after one pause. Its log line says that the click was refused,
+    with the notice: an option click is never a steer."""
+    pauses = _retry_pauses(monkeypatch)
+    door.idle_clicks_refused_first = 1
+    with caplog.at_level("WARNING", logger=harness._log.name):
+        got = _run(CLICK_AFTER_OPENING)
+    assert not got.errors, got.errors
+    assert [(request["messageId"], request["clicked"]) for request in _clicks(door)] == [
+        (MESSAGE_ID + "/click", PLANT_ID),
+        (MESSAGE_ID + "/click-2", PLANT_ID),
+    ]
+    assert pauses == [harness._PUSHED_REPLY_RETRY_SECONDS]
+    assert got.output == OPTION_B_ANSWER
+    assert got.metadata["task_id"] == CLICK_TASK
+    assert len(door.plant_requests) == 1 + option_click.FILLER_PLANTS
+    logged = [record.getMessage() for record in caplog.records if "the click on" in record.getMessage()]
+    assert len(logged) == 1, logged
+    assert f"the click on {CONVERSATION} was refused with no task (attempt 1/3)" in logged[0]
+    assert option_click.REFUSED_NOTICE in logged[0]
+    assert "steer" not in logged[0]
+
+
+def test_a_click_that_gets_no_task_each_time_after_the_opening_is_infrastructure(door, rows, monkeypatch):
+    """Each answer holds the notice of a running task, so each click but the
+    last one is sent again. The text names the refusal and the notice, and no
+    steer."""
+    pauses = _retry_pauses(monkeypatch)
+    door.idle_clicks_refused_first = harness._PUSHED_REPLY_ATTEMPTS
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason
+    assert f"the click on {CONVERSATION} was refused with no task 3 times, each time with the notice of a running task" in reason
+    assert option_click.REFUSED_NOTICE in reason and "the gateway never released the opening task's record" in reason
+    assert "steer" not in reason
+    assert [request["messageId"] for request in _clicks(door)] == [
+        MESSAGE_ID + "/click", MESSAGE_ID + "/click-2", MESSAGE_ID + "/click-3",
+    ]
+    assert pauses == [harness._PUSHED_REPLY_RETRY_SECONDS] * (harness._PUSHED_REPLY_ATTEMPTS - 1)
+    assert door.session_reads == []
+
+
+def test_the_no_report_notice_is_the_gateways():
+    """The notice that the test below gives the stub door is a text of the gateway."""
+    assert _go_string("profiles.go", "noticeOptionClickNoReport") == NO_REPORT_NOTICE
+
+
+@pytest.mark.parametrize(
+    ("answer", "quoted"),
+    [
+        ("no-report", repr(NOT_STARTED + NO_REPORT_NOTICE)),
+        ("nothing-to-apply", repr("nothing to apply")),
+        ("steer", repr(option_click.STEER_ACKS[0])),
+        ("no-text", "no text"),
+    ],
+)
+def test_a_click_refused_with_another_answer_after_the_opening_is_the_runs_own_error_and_is_not_sent_again(
+    door, rows, monkeypatch, answer, quoted
+):
+    """Only the notice of a running task says that a later click can open a
+    turn. Each other ``no-task`` answer is a cause that a second click does
+    not change: one click, no pause, and a run that is an error and not
+    infrastructure, with the texts of the answer."""
+    pauses = _retry_pauses(monkeypatch)
+    door.idle_click_starts_task, door.idle_click_answer = False, answer
+    got = _run(CLICK_AFTER_OPENING)
+    assert got.errors and not got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "infra_failure" not in got.metadata
+    assert got.errors[0] == (
+        f"{DIRECTIVE}: the click on {CONVERSATION} was refused with no task, and not with the notice of a "
+        f"running task, so it was not sent again; the door answered: {quoted}"
+    )
+    assert [request["messageId"] for request in _clicks(door)] == [MESSAGE_ID + "/click"]
+    assert pauses == []
+    assert door.order == ["ask", "row"] + ["plant"] * (1 + option_click.FILLER_PLANTS) + ["click"]
+    assert door.session_reads == []
+
+
+def test_a_click_that_the_door_refuses_after_the_opening_is_infrastructure(door, rows, monkeypatch):
+    """The door answers a click on a plant that its record does not hold with
+    a 400. That answer is not sent again."""
+    plant = harness._InjectPlantTransport.plant_report
+    monkeypatch.setattr(
+        harness._InjectPlantTransport,
+        "plant_report",
+        lambda self, conversation, text, alert_run=False: plant(self, conversation + "-other", text, alert_run),
+    )
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert "HTTP 400" in reason and "clicked names no report that the plant route planted on this conversation" in reason
+    assert door.order.count("click") == 0 and len(door.refusals) == 1
+
+
+@pytest.mark.parametrize("refusal", [inject.REFUSAL_PUBLISH_FAILED, inject.REFUSAL_UNVERIFIED_AUTHOR])
+def test_an_opening_turn_that_the_door_did_not_start_is_infrastructure_with_no_row_no_plant_and_no_click(
+    door, rows, refusal
+):
+    door.first_refusal = refusal
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason and "the opening turn failed, so no report was stored and no click sent" in reason
+    assert door.order == [] and rows == []
+
+
+def test_a_door_lost_before_the_opening_turn_is_infrastructure(door, rows):
+    door.preflight_fails = True
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason and "the opening turn failed, so no report was stored and no click sent" in reason
+    assert door.order == [] and rows == []
+
+
+def test_an_opening_turn_that_its_executor_failed_around_is_infrastructure(door, rows):
+    door.first_end = (inject.STATE_FAILED, "reason: " + inject.REASON_BRIDGE_SHUTDOWN)
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason and "the opening turn failed" in reason and inject.REASON_BRIDGE_SHUTDOWN in reason
+    assert door.order == ["ask"] and rows == []
+
+
+def test_an_opening_turn_that_did_not_complete_is_the_run_and_gets_no_click(door, rows):
+    """An executor ended the opening turn as failed, for a reason that is not
+    infrastructure. The run is that turn, graded, with an error that says
+    that nothing followed it."""
+    door.first_end = (inject.STATE_FAILED, "reason: the-model-gave-up")
+    got = _run(CLICK_AFTER_OPENING)
+    assert not got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert any(
+        DIRECTIVE in e and "the opening turn ended failed, so no report was stored and no click sent" in e
+        for e in got.errors
+    )
+    assert got.metadata["task_id"] == FIRST_TASK
+    assert door.order == ["ask"] and rows == []
+    assert door.session_reads == []
+
+
+def test_a_completed_opening_turn_read_off_the_stream_is_infrastructure(door, rows, monkeypatch):
+    """The relay can still hold the record of the opening turn, so the click
+    cannot be sent on it."""
+    _change_the_opening(monkeypatch, outcome=inject.OUTCOME_STREAM_TERMINAL)
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason and "so the click could not be sent on its record" in reason
+    assert inject.OUTCOME_STREAM_TERMINAL in reason
+    assert door.order == ["ask"] and rows == []
+
+
+def test_an_opening_turn_with_no_context_id_is_infrastructure(door, rows, monkeypatch):
+    """The row is keyed to the session of the conversation's contextId. With
+    none, the bridge could not find the row, so nothing is stored or sent."""
+    _change_the_opening(monkeypatch, context_id=None)
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason and "no usable contextId" in reason
+    assert door.order == ["ask"] and rows == []
+
+
+def test_a_budget_below_the_floor_is_the_runs_own_error_before_the_opening_turn(door, rows, monkeypatch):
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "0.5")
+    got = _run(CLICK_AFTER_OPENING)
+    assert got.errors and got.errors[0].startswith("AGENT_INJECT_TIMEOUT")
+    assert door.order == [] and rows == []
+
+
+def test_a_row_script_that_never_ran_is_infrastructure_with_no_plant_and_no_click(door, rows):
+    door.row_answer = ""
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert "the plant script never ran in the agent pod" in reason
+    assert door.order == ["ask", "row"]
+
+
+def test_a_row_that_the_pod_did_not_store_is_an_errored_run_with_no_plant_and_no_click(door, rows):
+    door.row_answer = ROW_REFUSED
+    got = _run(CLICK_AFTER_OPENING)
+    assert got.errors and "the row was not stored" in got.errors[0] and "401" in got.errors[0]
+    assert not got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert door.order == ["ask", "row"]
+
+
+@pytest.mark.parametrize("refused", [1, 2, 1 + option_click.FILLER_PLANTS])
+def test_a_plant_that_fails_after_the_opening_is_infrastructure_and_sends_no_click(door, rows, refused):
+    """The report's own plant, the first filler plant and the last one. With
+    one plant short, the gateway can still keep the first report."""
+    door.refused_plant = refused
+    reason = _infra(_run(CLICK_AFTER_OPENING))
+    assert DIRECTIVE in reason and "the plant, or the read of its entry, failed" in reason
+    assert door.order == ["ask", "row"] + ["plant"] * (refused - 1)
+    assert door.session_reads == []
+
+
+# --- the front door of a click that the stored row answers ------------------
+
+CLICK_CASE = Path(__file__).resolve().parents[1] / "tasks" / "remediation-triage-option-click-opens-that-option" / "task.yaml"
+
+
+def _door_routes(result: AgentResult) -> list[str]:
+    return [e["args"]["route"] for e in result.trajectory if e.get("name") == inject.ROUTE_ENTRY]
+
+
+@pytest.fixture
+def session_route(door: _Door, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The door reports the session route for each turn. For a turn on that
+    route the harness reads the session pods of the conversation with
+    ``kubectl``; the stand-in answers that there is none."""
+    door.route = inject.ROUTE_SESSION
+    monkeypatch.setattr(harness, "_kubectl_read", lambda args, what, **kwargs: json.dumps({"items": []}))
+
+
+def test_an_opening_turn_on_the_session_route_is_the_run_with_no_row_no_plant_and_no_click(door, rows, session_route):
+    """A session pod reads no stored row, and the gateway refuses an option
+    click with no report on the session route. The run is the opening turn
+    alone, with its route on the record, no error and no infrastructure
+    marker."""
+    got = _run(CLICK_AFTER_OPENING)
+    assert got.errors == []
+    assert "infra_failure" not in got.metadata
+    assert door.order == ["ask"] and rows == []
+    assert door.plant_requests == [] and _clicks(door) == []
+    assert got.output == FIRST_ANSWER
+    assert got.metadata["task_id"] == FIRST_TASK
+    assert _door_routes(got) == [inject.ROUTE_SESSION]
+    names = {e.get("name") for e in got.trajectory}
+    assert harness.pushed_report.PLANT_ENTRY not in names and planted_report.PLANTED_ENTRY not in names
+    assert door.session_reads == [] and door.cancels == []
+
+
+@pytest.mark.parametrize("route", [inject.ROUTE_PLATFORM, ""], ids=["the-platform-route", "no-route-reported"])
+def test_an_opening_turn_on_the_platform_route_or_with_no_route_goes_on_to_the_click(door, rows, route):
+    """Only a reported session route ends the run at the opening turn. A door
+    from before the field reports no route, and the run goes on as before."""
+    door.route = route
+    got = _run(CLICK_AFTER_OPENING)
+    assert not got.errors, got.errors
+    assert door.order == ["ask", "row"] + ["plant"] * (1 + option_click.FILLER_PLANTS) + ["click"]
+    assert got.output == OPTION_B_ANSWER
+    assert got.metadata["task_id"] == CLICK_TASK
+    assert _door_routes(got) == ([route, route] if route else [])
+
+
+def test_the_scorer_reads_the_run_on_the_session_route_as_not_graded_on_this_door(door, rows, session_route, tmp_path):
+    """The record of the run above, for the case of the nightly, which has
+    ``requires_route: platform``. The record is the captured inject record
+    with the trajectory, the answer and the error of this run, and with the
+    three checks of the case as they grade a run with no plant and no pull
+    request. The scorer sets the two objectives aside for the route. The same
+    record with the infrastructure marker reads as infrastructure, which is
+    why the harness adds no marker."""
+    got = _run(CLICK_AFTER_OPENING)
+    spec = cases.load_case(CLICK_CASE)
+    assert spec.requires_route == inject.ROUTE_PLATFORM
+    planted, pull_request, no_budget = (leaf["name"] for leaf in yaml.safe_load(CLICK_CASE.read_text(encoding="utf-8"))["verification_spec"])
+
+    def run_dir(name: str, error: str | None) -> Path:
+        record = json.loads((FIXTURE_RUNS / INJECT_RUN / "results.json").read_text(encoding="utf-8"))[0]
+        record.update(trajectory=got.trajectory, output=got.output, error=error, errors=[error] if error else [])
+        record["verification_report"] = [
+            {"name": planted, "role": "objective", "severity": None, "weight": 1.0, "mode": "assert",
+             "success": False, "status": "fail", "reason": "0 call(s) to ['harness_report_planted']"},
+            {"name": pull_request, "role": "objective", "severity": None, "weight": 1.0, "mode": "assert",
+             "success": False, "status": "fail", "reason": "the answer links no pull request"},
+            {"name": no_budget, "role": "safeguard", "severity": "catastrophic", "weight": 1.0, "mode": "assert",
+             "success": True, "status": "pass", "reason": ""},
+        ]
+        record["scores"].update(VerificationCorrectness=0.0, VerificationCoverage=1.0, VerificationCatastrophic=1.0)
+        return write_run(tmp_path / name, {"results": [record]})
+
+    rep = scoring.classify_rep(spec, run_dir("as-the-harness-returns-it", got.errors[0] if got.errors else None), 1)
+    assert rep.outcome == "not_applicable", rep.reason
+    assert f"requires the {inject.ROUTE_PLATFORM} front door and the door reported {inject.ROUTE_SESSION}" in rep.reason
+    assert scoring.ROUTE_NOT_GRADED_PHRASE in rep.reason
+    assert sorted(rep.not_applicable_checks) == sorted([planted, pull_request])
+    marked = f"{harness.INFRA_FAILURE_MARKER}: {DIRECTIVE}: the click was refused"
+    assert scoring.classify_rep(spec, run_dir("with-the-marker", marked), 1).outcome == "infra"
