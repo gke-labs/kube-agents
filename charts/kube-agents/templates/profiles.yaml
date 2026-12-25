@@ -281,9 +281,12 @@ spec:
   {{- end }}
   delegates: {{ $fa.delegates }}
   {{- /* The persona's own parameters (agents/fleet-audit/persona/persona.yaml),
-  as for the cluster profile above: dry_run marks a shadow run. */}}
+  as for the cluster profile above: dry_run marks a shadow run, and report_only a live
+  built-in row's report-only finish (#11071), which the operator sets on such a row. */}}
   parameters:
     - name: dry_run
+      required: false
+    - name: report_only
       required: false
   lifecycle:
     activeDeadlineSeconds: {{ $fa.lifecycle.activeDeadlineSeconds }}

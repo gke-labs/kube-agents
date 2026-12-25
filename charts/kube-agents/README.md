@@ -2178,8 +2178,9 @@ the cluster's tasks; a specialist such as `tse` keeps the tasks addressed to it.
 `profiles.fleetAudit.enabled` (default `false`) renders `AgentProfile/fleet-audit`,
 the parent of the install's fleet-wide scheduled audits and of onboarding's first
 inventory. It takes no target: it reads no cluster itself, and each cluster's
-checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
-shadow run. Its persona is the `persona-fleet-audit`
+checks run as a delegated `cluster` task. Its parameter `dry_run` marks a
+shadow run, and `report_only` a live built-in row's report-only finish (the
+operator sets it on such a row; `dry_run` wins when both are set). Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
 `a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
@@ -2227,7 +2228,8 @@ no condition, and logs that once.
 ledger through the broker, is at the path the worker image puts that script
 (the same policy pins it), run by the `eod-event-watcher-daily-report-canary`
 built-in at 21:00 UTC on weekdays, the Hermes job's time, a shadow run that
-keeps its recap and posts nothing. The operator renders it on the same terms
+records its recap in the report store, as a ring entry and `latest` on its own
+stream marked `shadow`, and posts nothing. The operator renders it on the same terms
 as `sa-role-watch-canary`, and only where it sees the findings listener
 rendered, since the recap reads its events from it; this operator doesn't yet
 detect the listener, so it leaves the row out of its table and says nothing. It passes the recap the cluster name the
