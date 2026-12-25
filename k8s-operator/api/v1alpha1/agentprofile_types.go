@@ -296,6 +296,8 @@ type AgentProfileScript struct {
 
 	// TimeoutSeconds bounds one run of the script. It may not exceed
 	// spec.lifecycle.activeDeadlineSeconds, which bounds the whole task.
+	// The script sees when its run must end, this or the task's deadline if
+	// sooner, as KA_SCRIPT_DEADLINE (unix seconds).
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	TimeoutSeconds int32 `json:"timeoutSeconds"`

@@ -1191,7 +1191,7 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 	if timeout <= 0 {
 		return nil, "no time is left in the task's deadline to run the script"
 	}
-	return &scriptRun{name: sc.Name, path: path, env: env, timeout: timeout}, ""
+	return &scriptRun{name: sc.Name, path: path, env: env, timeout: timeout, end: time.Now().Add(taskDeadline)}, ""
 }
 
 // serveReadiness answers /readyz with 200 once the worker is listening, and
