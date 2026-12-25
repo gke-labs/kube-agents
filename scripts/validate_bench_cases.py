@@ -470,6 +470,14 @@ KNOWN_UNREGISTERED = {
         "the GHES lane runs pdb-remediation-pr against the proxy; a nightly registration "
         "would run this copy on github.com too; run by hand with the recipe in the case header"
     ),
+    # Targets the self-contained local kind in-cluster Gitea evalSet
+    # (`kind-kube-agents-gitea` in `.evals/list`), which runs with EVAL_FORGE=gitea
+    # and seeds `eval/fleet-gitops` and `demo-app/checkout-gateway`. Registering it
+    # in the GitHub nightly roster would run it against pool repos that lack both.
+    "gitops-pdb-pr-gitea": (
+        "targets the .evals/ kind-kube-agents-gitea evalSet (EVAL_FORGE=gitea); "
+        "a nightly registration would run it against github.com pool repos"
+    ),
     # The upgrade-failure catalogue's scenario cases enter
     # hack/eval/nightly-cases.txt in batches of five (decided 2026-10-15 on
     # the registration's review). The nightly's main part ran 370-401 minutes
