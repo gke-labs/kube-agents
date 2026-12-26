@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/bwmarrin/discordgo v0.29.0
-	github.com/go-steer/core-agent/v3 v3.3.1
+	github.com/go-steer/core-agent/v3 v3.3.2
 	github.com/go-steer/core-models v0.17.3
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
