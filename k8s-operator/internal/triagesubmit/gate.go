@@ -47,7 +47,7 @@ const (
 	EnvSubmit = "TRIAGE_SUBMIT"
 	// EnvBusTokenFile is the projected token for the a2a-bus-agent-api-auth
 	// audience, read at each connect and never logged.
-	EnvBusTokenFile = "A2A_BUS_TOKEN_FILE"
+	EnvBusTokenFile = "A2A_BUS_TOKEN_FILE" // #nosec G101 -- Environment variable name, not a credential
 	// EnvNATSURL and EnvNATSCAFile are the bus address and its CA.
 	EnvNATSURL    = "NATS_URL"
 	EnvNATSCAFile = "NATS_CA_FILE"
