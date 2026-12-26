@@ -110,6 +110,9 @@ func TestDefangReadsThroughNFKC(t *testing.T) {
 		{"zero-width space", "a\u200bb", "a\ufffdb"},
 		{"right-to-left override", "a\u202eb", "a\ufffdb"},
 		{"full-width token", "x\uff1c\uff5cim_start\uff5c\uff1ey", "x[token_start]y"},
+		{"token split by private-use Co", "x<|\ue000im_start|>y", "x[token_start]y"},
+		{"token split by unassigned Cn", "x<|\u0378im_start|>y", "x[token_start]y"},
+		{"token split by Braille blank U+2800", "x<|\u2800im_start|>y", "x[token_start]y"},
 		{"ordinary accented name", "caf\u00e9", "caf\u00e9"},
 		{"full-width name with no token", "\uff41pp", "\uff41pp"},
 	} {
@@ -143,22 +146,31 @@ var placeholderTokens = []promptToken{
 	{regexp.MustCompile(`(?i)<<QZ>>`), "[QZ]"},
 }
 
-// viewDropTables are the runtime's tables the dropped set is generated from:
-// the five categories, and Other_Default_Ignorable_Code_Point, which with
-// them covers Default_Ignorable_Code_Point.
+// viewDropTables are the runtime's tables the dropped set's assigned members
+// are generated from: the six categories, and Other_Default_Ignorable_Code_Point,
+// which with them covers Default_Ignorable_Code_Point.
 var viewDropTables = []*unicode.RangeTable{
-	unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Other_Default_Ignorable_Code_Point,
+	unicode.Mn, unicode.Me, unicode.Mc, unicode.Cf, unicode.Cc, unicode.Co, unicode.Other_Default_Ignorable_Code_Point,
+}
+
+func testViewDropped(c rune) bool {
+	return c == 0x2800 || unicode.In(c, viewDropTables...)
+}
+
+func testViewUnassigned(c rune) bool {
+	return !unicode.In(c, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z,
+		unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
 }
 
 // independentView is the token view written again for the tests, from the
-// runtime's own tables (Mn, Me, Mc, Cf, Cc and
-// Other_Default_Ignorable_Code_Point), so a bug in viewPiece or its table
-// can't hide itself.
+// runtime's own tables (Mn, Me, Mc, Cf, Cc, Co, unassigned Cn,
+// Other_Default_Ignorable_Code_Point, and U+2800), so a bug in viewPiece or
+// its table can't hide itself.
 func independentView(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		d := strings.Map(func(c rune) rune {
-			if unicode.In(c, viewDropTables...) {
+			if testViewDropped(c) || testViewUnassigned(c) {
 				return -1
 			}
 			return c
@@ -258,12 +270,14 @@ func TestViewTableIsTheSharedTable(t *testing.T) {
 		t.Fatalf("%d ranges and %d code points, want %d and %d", len(viewDropped), n, viewTableRanges, viewTableRunes)
 	}
 	for r := rune(0); r <= unicode.MaxRune; r++ {
-		in := unicode.In(r, viewDropTables...)
-		if in && !viewDroppedRune(r) {
+		if testViewDropped(r) && !viewDroppedRune(r) {
 			t.Fatalf("U+%04X: Unicode added a member: regenerate the table", r)
 		}
-		if unicode.Version == viewTableUnicode && !in && viewDroppedRune(r) {
-			t.Fatalf("U+%04X is in the table but not in Unicode %s's dropped tables", r, viewTableUnicode)
+		if viewDroppedRune(r) && !testViewDropped(r) && !testViewUnassigned(r) {
+			t.Fatalf("U+%04X is in the table but the runtime assigns it outside the categories and the property: regenerate the table", r)
+		}
+		if unicode.Version == viewTableUnicode && testViewUnassigned(r) && !viewDroppedRune(r) {
+			t.Fatalf("U+%04X is unassigned and not in the table", r)
 		}
 	}
 }

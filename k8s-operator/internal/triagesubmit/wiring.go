@@ -112,9 +112,9 @@ func viewDroppedRune(r rune) bool {
 func isPySpace(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) }
 
 // viewPiece is one character's part of the token view: its compatibility
-// decomposition with the dropped set (every Mn, Me, Mc, Cf and Cc code point
-// and every default-ignorable one, view_table.go) removed, composed again. A
-// dropped character's piece is empty.
+// decomposition with the dropped set (every Mn, Me, Mc, Cf, Cc and Co code
+// point, every unassigned code point, every default-ignorable one, and U+2800,
+// view_table.go) removed, composed again. A dropped character's piece is empty.
 func viewPiece(r rune) string {
 	d := strings.Map(func(c rune) rune {
 		if viewDroppedRune(c) {
