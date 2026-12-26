@@ -128,7 +128,7 @@ func TestModelsGetAndPost(t *testing.T) {
 	}
 
 	// 7. Bad request: empty model and empty reasoning
-	req = httptest.NewRequest(http.MethodPost, "/api/models", strings.NewReader(`{"model":"X-Kube-Agents-Console"}`))
+	req = httptest.NewRequest(http.MethodPost, "/api/models", strings.NewReader(`{"model":""}`))
 	rec = httptest.NewRecorder()
 	s.handleModelsPost(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -271,7 +271,7 @@ func TestModelsTestSendsTheGatewayNoAgentKey(t *testing.T) {
 		t.Fatalf("the alias fallback request never reached the gateway; models seen: %v", models)
 	}
 	for i, a := range auths {
-		if a != "X-Kube-Agents-Console" {
+		if a != "" {
 			t.Errorf("gateway request %d (%s) carried Authorization %q; want none", i, models[i], a)
 		}
 	}
@@ -398,11 +398,11 @@ func TestParseServedModels(t *testing.T) {
 		model, target string
 		want          bool
 	}{
-		{"gemini-4-hydrogen", "X-Kube-Agents-Console", true},
-		{"X-Kube-Agents-Console", "vertex_ai/gemini-3.8-flash", true},
-		{"fast", "X-Kube-Agents-Console", true},
+		{"gemini-4-hydrogen", "", true},
+		{"", "vertex_ai/gemini-3.8-flash", true},
+		{"fast", "", true},
 		{"gemini-3.5-pro", "vertex_ai/gemini-3.5-pro", false},
-		{"X-Kube-Agents-Console", "X-Kube-Agents-Console", false},
+		{"", "", false},
 	} {
 		if got := served.serves(c.model, c.target); got != c.want {
 			t.Errorf("serves(%q, %q) = %v, want %v", c.model, c.target, got, c.want)
@@ -873,7 +873,7 @@ func TestFailedPickReturnsHelmValuesAndRecordsNothing(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&res); err != nil {
 		t.Fatal(err)
 	}
-	if res.Error != "model_test_failed" || res.Model != "gemini-9-new" || res.Detail == "X-Kube-Agents-Console" {
+	if res.Error != "model_test_failed" || res.Model != "gemini-9-new" || res.Detail == "" {
 		t.Errorf("got %+v, want error model_test_failed for gemini-9-new with a detail", res)
 	}
 	if res.Target != "vertex_ai/gemini-9-new" || res.Reason != "HTTP 400: Invalid model name passed in" {
@@ -1272,7 +1272,7 @@ func TestHandleModelsTestAndPostAcceptGatewayVerifiedVertexModel(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models/test", strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Kube-Agents-Console", "1")
+	req.Header.Set("", "1")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verified":true`) {
@@ -1282,7 +1282,7 @@ func TestHandleModelsTestAndPostAcceptGatewayVerifiedVertexModel(t *testing.T) {
 	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models", strings.NewReader(body))
 	req2.RemoteAddr = "127.0.0.1:12345"
 	req2.Header.Set("Content-Type", "application/json")
-	req2.Header.Set("X-Kube-Agents-Console", "1")
+	req2.Header.Set("", "1")
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
