@@ -26,7 +26,7 @@ func TestAChildScriptRoundTripsOnAProxyCredential(t *testing.T) {
 	if got.ChildScript != "drift-record" {
 		t.Fatalf("child script = %q", got.ChildScript)
 	}
-	if got.ClaimsOnly() || got.ReportOnly() {
+	if got.ClaimsOnly(nil) || got.ReportOnly(nil) {
 		t.Fatal("a credential with a child script reads as claims-only or report-only")
 	}
 	// Mint omits it when empty, so a credential without one is the bytes it

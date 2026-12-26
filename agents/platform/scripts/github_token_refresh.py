@@ -63,16 +63,6 @@ TOKEN_BROKER_URL = os.getenv(
     "http://github-token-minter.kubeagents-system.svc.cluster.local:8080/token",
 )
 
-#: Shell convention for "command not found", reused so a missing binary stays
-#: distinguishable from a gh command that ran and failed.
-GH_MISSING_RC = 127
-
-#: The credential sidecar's own timeout (`_execute` in credential_proxy.py),
-#: surfaced through credential_proxy_client. Excluded from the retry because a
-#: command that ran for the full timeout may well have landed its write; see
-#: looks_like_auth_failure.
-GH_TIMEOUT_RC = 124
-
 #: Where this same script lands in the shell sandbox. deploy/sandbox/entrypoint.sh
 #: copies /opt/defaults/scripts into the machine home under /opt/data, so the path
 #: resolves there and is the one refresh_git_credentials forwards to.
@@ -106,6 +96,26 @@ SWEEP_FLAG = "--sweep"
 #: the same strings, kept in step by `test_credential_proxy.py`.
 PRINT_WRITE_FLAG = "--print-write-token"
 HOST_FLAG = "--host"
+
+#: The flag with which the broker asks for the exit codes below. Without it,
+#: every failure ends with 1, so the shell sandbox, the gateway's forward and
+#: every other caller see the status they saw before the codes existed.
+#: `credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG` is the same string, kept in
+#: step by `test_credential_proxy.py`.
+CLASS_EXIT_CODES_FLAG = "--class-exit-codes"
+
+#: With CLASS_EXIT_CODES_FLAG, the exit code of a mint that failed at a step
+#: the broker tells apart: no Google identity token, no HTTP answer from the
+#: token minter, a 4xx answer from it. The broker reads the step from the code
+#: and never from this script's text, which carries the minter's answer. Every
+#: other failure ends with 1, a 5xx answer after the retries included; 2 is
+#: argparse's. `credential_proxy.FORGE_HELPER_FAILURE_CLASSES` has the same
+#: numbers, kept in step by `test_credential_proxy.py`. A failure carries its
+#: code as the attribute `exit_code`; its type and its text stay as they were,
+#: because callers in this process log both.
+EXIT_NO_IDENTITY = 3
+EXIT_MINTER_UNREACHABLE = 4
+EXIT_MINTER_REFUSED = 5
 
 #: How long one Minty request may take, how long the CLI may take to install
 #: what Minty returned, and how long gcloud may take to print an identity token.
@@ -264,116 +274,6 @@ SIDECAR_REFRESH_TIMEOUT_SECONDS = (
 #: for the ssh connection.
 SANDBOX_HOP_MARGIN_SECONDS = 30
 SANDBOX_REFRESH_TIMEOUT_SECONDS = SIDECAR_REFRESH_TIMEOUT_SECONDS + SANDBOX_HOP_MARGIN_SECONDS
-
-# What `gh` prints when the credential is the problem, as opposed to the
-# repository, the network, or the rate limit. Matched case-insensitively
-# against stderr: the REST paths emit `HTTP 401: Bad credentials`, the GraphQL
-# ones `requires authentication`, and `auth status` (which is handled
-# separately, being the explicit question) `not logged in` / `token is invalid`.
-_GH_AUTH_FAILURE = re.compile(
-    r"HTTP 401"
-    r"|bad credentials"
-    r"|requires authentication"
-    r"|authentication failed"
-    r"|not logged in"
-    r"|token is invalid"
-    r"|invalid token",
-    re.IGNORECASE,
-)
-
-
-def looks_like_auth_failure(args: Sequence[str] | list, result: subprocess.CompletedProcess) -> bool:
-    """Does this failure look like one a fresh token would fix?
-
-    The retry exists for an expired installation token, and minting on anything
-    else spends a credential on a fault no credential can repair. `gh auth
-    status` passes whenever *any* host is authenticated, so a repository the
-    token cannot reach fails only at `issue list` with a 404 -- and gating the
-    retry on ``returncode != 0`` alone turned that permanent misconfiguration
-    into a mint on every ten-minute tick, indefinitely.
-    """
-    if result.returncode == 0:
-        return False
-    if result.returncode in (GH_MISSING_RC, GH_TIMEOUT_RC):
-        return False
-    if list(args)[:2] == ["auth", "status"]:
-        return True
-    return bool(_GH_AUTH_FAILURE.search(result.stderr or ""))
-
-
-_refresh_attempted = False
-_refresh_failed = False
-
-
-def is_refresh_failed() -> bool:
-    """True if a credential refresh was attempted during this process and failed."""
-    return _refresh_failed
-
-
-def reset_refresh_state() -> None:
-    """Reset the at-most-once refresh guard and failure state (primarily for tests)."""
-    global _refresh_attempted, _refresh_failed
-    _refresh_attempted = False
-    _refresh_failed = False
-
-
-def refresh_credentials_once(
-    args: Sequence[str] | None = None,
-    *,
-    repo: str | None = None,
-) -> bool:
-    """Mint a fresh token, at most once per process.
-
-    Returns True only when a new token actually landed -- i.e. when retrying
-    the gh command that just failed is worth doing.
-
-    The at-most-once guard is what bounds the cost. Each entry point runs as
-    its own invocation, so one invocation makes one mint however many gh calls
-    it makes, and a credential broken for a reason no token fixes cannot turn a
-    single poll into a mint per call.
-
-    Note: In multi-org deployments, if an un-scoped preflight check (e.g. `auth
-    status`) triggers token refresh, it mints for the first managed repository,
-    and the token covers that repository alone: each minter policy lists its
-    own repository, so no one token spans the managed list.
-    Subsequent 401s for a repository in a different organization within the same
-    process will not trigger a second mint due to the process-wide at-most-once
-    guard. Full multi-org refresh across different organizations requires lifting
-    the guard to once-per-organization.
-    """
-    global _refresh_attempted, _refresh_failed
-    if _refresh_attempted:
-        return False
-    _refresh_attempted = True
-
-    if not repo and args:
-        argv_list = list(args)
-        for flag in ("-R", "--repo"):
-            if flag in argv_list:
-                try:
-                    repo = argv_list[argv_list.index(flag) + 1]
-                    break
-                except (ValueError, IndexError):
-                    pass
-
-    if not repo:
-        try:
-            from gitops_workspace import get_managed_github_repos
-            managed = get_managed_github_repos()
-            repo = managed[0] if managed else None
-        except Exception:
-            repo = None
-
-    if not repo:
-        return False
-
-    try:
-        refresh_git_credentials(repo)
-    except Exception as exc:
-        log(f"GitHub credential refresh failed: {type(exc).__name__}: {exc}")
-        _refresh_failed = True
-        return False
-    return True
 
 
 def github_repo_from_remote(url: str) -> str | None:
@@ -597,20 +497,27 @@ def broker_oidc_token() -> str:
     external_account credential at all, so without it the co-located proxy can
     reach GCP but not GitHub. Then the metadata server directly, which is what
     every other placement runs on; gcloud last, for a host with neither.
+
+    A failure of any branch carries EXIT_NO_IDENTITY as its `exit_code`,
+    which `main` ends with when the broker asked for the class codes.
     """
-    oidc_token = wif_credentials.fetch_identity_token(TOKEN_BROKER_URL)
-    if oidc_token:
-        identity_note["minted"] = "through Workload Identity Federation"
-        log("Minted the broker OIDC token through Workload Identity Federation.")
-        return oidc_token
-    configured = next((name for name in CREDENTIAL_FILE_VARIABLES if os.environ.get(name)), "")
-    if configured:
-        # Whatever that file names is the identity, not the instance's; only
-        # gcloud reads it.
-        identity_note["fell_through"] = f"{configured} names a credential file"
-        log(f"{configured} names a credential file; asking gcloud for the identity token.")
-        return gcloud_identity_token(TOKEN_BROKER_URL)
-    return metadata_identity_token(TOKEN_BROKER_URL) or gcloud_identity_token(TOKEN_BROKER_URL)
+    try:
+        oidc_token = wif_credentials.fetch_identity_token(TOKEN_BROKER_URL)
+        if oidc_token:
+            identity_note["minted"] = "through Workload Identity Federation"
+            log("Minted the broker OIDC token through Workload Identity Federation.")
+            return oidc_token
+        configured = next((name for name in CREDENTIAL_FILE_VARIABLES if os.environ.get(name)), "")
+        if configured:
+            # Whatever that file names is the identity, not the instance's; only
+            # gcloud reads it.
+            identity_note["fell_through"] = f"{configured} names a credential file"
+            log(f"{configured} names a credential file; asking gcloud for the identity token.")
+            return gcloud_identity_token(TOKEN_BROKER_URL)
+        return metadata_identity_token(TOKEN_BROKER_URL) or gcloud_identity_token(TOKEN_BROKER_URL)
+    except Exception as exc:
+        exc.exit_code = EXIT_NO_IDENTITY
+        raise
 
 
 def request_minty_token(
@@ -682,9 +589,12 @@ def request_minty_token(
                     )
                     time.sleep(delay)
                     continue
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"Minty returned error (HTTP {e.code}): {error_body}"
-            ) from e
+            )
+            if http.HTTPStatus.BAD_REQUEST <= e.code < http.HTTPStatus.INTERNAL_SERVER_ERROR:
+                failure.exit_code = EXIT_MINTER_REFUSED
+            raise failure from e
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -699,9 +609,11 @@ def request_minty_token(
                 )
                 time.sleep(delay)
                 continue
-            raise RuntimeError(
+            failure = RuntimeError(
                 f"Failed to connect to Minty at {TOKEN_BROKER_URL}: {e}"
-            ) from e
+            )
+            failure.exit_code = EXIT_MINTER_UNREACHABLE
+            raise failure from e
         except Exception as e:
             raise RuntimeError(
                 f"Failed to connect to Minty at {TOKEN_BROKER_URL}: {e}"
@@ -1070,6 +982,13 @@ def main():
         "Enterprise Server host, as JSON, installing nothing; the broker keeps it in memory",
     )
     parser.add_argument(HOST_FLAG, default="", help="the GitHub Enterprise Server host to mint for")
+    parser.add_argument(
+        CLASS_EXIT_CODES_FLAG,
+        action="store_true",
+        help="end a failed mint with the exit code of the step that failed "
+        "(no identity token, no answer of the minter, a 4xx answer) instead of 1; "
+        "the broker passes it",
+    )
     args = parser.parse_args()
     try:
         if args.print_write_token:
@@ -1088,7 +1007,7 @@ def main():
                 print(r)
     except Exception as e:
         log(f"FATAL: Failed to refresh git credentials: {e}")
-        sys.exit(1)
+        sys.exit(getattr(e, "exit_code", 1) if args.class_exit_codes else 1)
 
 
 if __name__ == "__main__":

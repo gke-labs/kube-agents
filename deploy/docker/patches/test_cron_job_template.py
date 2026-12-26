@@ -22,6 +22,8 @@ from unittest import mock
 
 import cron_job_template
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 SESSION_KV_SERVER = Path(__file__).resolve().parents[3] / "agents" / "platform" / "scripts" / "session_kv_server.py"
 
 API_KEY = "test-session-kv-key"
@@ -85,7 +87,7 @@ class _FakeSessionKV:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
 
     def __enter__(self) -> Self:
         self.thread.start()

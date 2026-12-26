@@ -1,0 +1,34 @@
+{
+  "payload": {
+    "number": 42,
+    "limit": 10
+  },
+  "responses": [
+    {
+      "value": [
+        {
+          "id": "22222222-2222-3333-4444-555555555555",
+          "uniqueName": "example-maintainer",
+          "displayName": "Example Maintainer",
+          "vote": 10,
+          "isContainer": false
+        },
+        {
+          "id": "33333333-2222-3333-4444-555555555555",
+          "uniqueName": "security-reviewer",
+          "displayName": "Security Reviewer",
+          "vote": -5,
+          "isContainer": false
+        },
+        {
+          "id": "44444444-2222-3333-4444-555555555555",
+          "uniqueName": "idle-reviewer",
+          "displayName": "Idle Reviewer",
+          "vote": 0,
+          "isContainer": false
+        }
+      ],
+      "count": 3
+    }
+  ]
+}

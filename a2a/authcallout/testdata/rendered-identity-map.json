@@ -1,5 +1,5 @@
 {
-  "version": "4d0cf2f543f4d3a5",
+  "version": "b6628a4984fcbbdb",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -30,6 +30,12 @@
           "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+          "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
+          "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
+          "$JS.API.STREAM.CREATE.KV_SCHEDULED_RUN_STEPS",
+          "$JS.API.STREAM.CREATE.KV_EVENT_RUN_STEPS",
+          "$JS.API.STREAM.CREATE.KV_user-memory",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -44,6 +50,12 @@
           "$JS.API.STREAM.INFO.DISPATCH_STOPS",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+          "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+          "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+          "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+          "$JS.API.STREAM.INFO.KV_user-memory",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -133,17 +145,32 @@
     },
     {
       "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
-      "user": "session-revocations",
+      "user": "broker",
       "account": "TRUSTED",
       "grants": {
         "publish": [
-          "_INBOX.session-revocations.>"
+          "credential.schedule.ask.*",
+          "_INBOX.broker.>"
         ],
         "subscribe": [
-          "credential.session.turnend"
+          "credential.session.turnend",
+          "credential.schedule.reply.>"
+        ]
+      }
+    },
+    {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-web-console",
+      "user": "web-console",
+      "account": "CONSOLE",
+      "grants": {
+        "publish": [
+          "chat.console.*.in",
+          "a2a.console.read.>",
+          "_INBOX.web-console.>"
         ],
-        "denyPublish": [
-          ">"
+        "subscribe": [
+          "a2a.console.reply.>",
+          "_INBOX.web-console.>"
         ]
       }
     },
@@ -162,6 +189,12 @@
           "$KV.people.>",
           "$KV.SCHEDULED_REPORTS.>",
           "$KV.SCHEDULE_THREADS.>",
+          "$KV.NOTIFY_THREADS.>",
+          "$KV.SCHEDULE_PROPOSALS.>",
+          "$KV.EVENT_REPORTS.>",
+          "$KV.SCHEDULED_RUN_STEPS.>",
+          "$KV.EVENT_RUN_STEPS.>",
+          "$KV.user-memory.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
@@ -170,6 +203,8 @@
           "chat.incident",
           "credential.session.turnend",
           "credential.session.turnreply.>",
+          "credential.schedule.reply.>",
+          "tools.session.reply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -189,13 +224,30 @@
           "$JS.API.CONSUMER.DELETE.KV_people.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.CONSUMER.CREATE.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.CONSUMER.DELETE.KV_SCHEDULED_REPORTS.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
+          "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
+          "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+          "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
+          "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
+          "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
+          "$JS.API.STREAM.INFO.KV_SCHEDULED_RUN_STEPS",
+          "$JS.API.DIRECT.GET.KV_SCHEDULED_RUN_STEPS.>",
+          "$JS.API.STREAM.INFO.KV_EVENT_RUN_STEPS",
+          "$JS.API.DIRECT.GET.KV_EVENT_RUN_STEPS.>",
+          "$JS.API.STREAM.INFO.KV_user-memory",
+          "$JS.API.DIRECT.GET.KV_user-memory.>",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
           "$JS.FC.>",
-          "_INBOX.gateway.>"
+          "_INBOX.gateway.>",
+          "a2a.console.reply.>"
         ],
         "subscribe": [
           "a2a.tasks.*.*.events",
@@ -208,6 +260,7 @@
           "$KV.people.>",
           "chat.console.*.in",
           "chat.console.*.confirm",
+          "a2a.console.read.>",
           "chat.notify.gchat",
           "chat.notify.slack",
           "chat.notify.teams",
@@ -218,6 +271,8 @@
           "a2a.trigger.*.stop",
           "chat.incident.reply.gateway.>",
           "credential.session.turn.*",
+          "credential.schedule.ask.*",
+          "tools.session.ask.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

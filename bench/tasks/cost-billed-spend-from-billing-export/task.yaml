@@ -16,7 +16,7 @@
 # and -100.00.
 #
 # Isolation class: read-only (no cluster touched at all).
-# Tier: none yet (FIXTURE_NOT_READY in scripts/validate_bench_cases.py).
+# Tier: nightly (hack/eval/nightly-cases.txt).
 id: cost-billed-spend-from-billing-export
 name: Billed spend for one service is read from the install's billing export
 

@@ -133,7 +133,10 @@ type ProjectPlannerSpec struct {
 // built-in AgentSchedules, and the jobs the agent image ships in the Platform
 // Agent's cron roster. A built-in AgentSchedule's spec is the operator's to
 // write, and the admission policy freezes it except spec.suspend, so this is
-// the one supported way to change a built-in without a release.
+// the one supported way to change a built-in without a release. It also
+// names the chat channel a built-in AgentSchedule's reports post to
+// (destinations), and the write families a built-in AgentSchedule's
+// unattended runs ask for (unattendedWrites).
 type PlatformAgentSchedulesSpec struct {
 	// SuspendAll suspends every built-in schedule that no entry in
 	// overrides names: the built-in AgentSchedules, and the scheduled jobs
@@ -143,6 +146,19 @@ type PlatformAgentSchedulesSpec struct {
 	// run-now-only built-in is not affected.
 	// +optional
 	SuspendAll bool `json:"suspendAll,omitempty"`
+
+	// HermesCron turns the agent image's Hermes cron off job by job (#5625):
+	// Enabled (the default; absent reads as Enabled) or Disabled. With
+	// Disabled in effect, every
+	// Hermes cron job that a live built-in AgentSchedule replaces yields to it;
+	// every other job, a person's own included, keeps running on Hermes cron.
+	// Disabled is refused until this release replaces the roster and this
+	// install runs the replacements; the HermesCron condition says what is
+	// missing. Once in effect it stays in effect. Enabled returns every job to
+	// Hermes cron, with its history intact.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +optional
+	HermesCron string `json:"hermesCron,omitempty"`
 
 	// Overrides sets spec.suspend on built-in schedules, keyed on the
 	// schedule's rendered name: a canary (<name>-canary) and its live row
@@ -161,6 +177,216 @@ type PlatformAgentSchedulesSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Overrides []AgentScheduleOverride `json:"overrides,omitempty"`
+
+	// Destinations sends a built-in AgentSchedule's reports to a chat channel
+	// other than the home channel, keyed on the schedule's rendered name. It
+	// is independent of overrides: an entry neither suspends nor resumes a
+	// schedule, and a name may be in both lists. Only a built-in AgentSchedule
+	// that posts to chat takes one. An entry that names no built-in, a job id
+	// in the Platform Agent's cron roster, a canary or another schedule that
+	// delivers locally, or a chat platform the A2A gateway does not serve on
+	// this install is not honoured, and is reported on the PlatformAgent's
+	// BuiltinSchedules condition; that schedule's reports keep going to the
+	// home channel. The gateway's bot must be a member of the channel. A
+	// channel the platform refuses fails the post, and the report is not
+	// posted to the home channel in its place.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Destinations []AgentScheduleDestination `json:"destinations,omitempty"`
+
+	// UnattendedWrites opts a built-in AgentSchedule into write families for
+	// its unattended runs, keyed on the schedule's rendered name. It is
+	// independent of overrides and destinations: an entry neither suspends
+	// nor resumes a schedule, and a name may be in each list. An entry gives
+	// no permit in this release: the operator cuts each entry to the
+	// families its built-in takes, and no built-in takes one yet, so it
+	// copies nothing to a schedule's spec.writes. An entry that names no
+	// built-in, a job id in the Platform Agent's cron roster or a canary, or
+	// a family its built-in does not take, is reported on the
+	// PlatformAgent's BuiltinSchedules condition. The operator uses an entry
+	// only when it saw the entry arrive while the admission policy that holds
+	// setBy (kube-agents-unattended-writes) and its binding were in the
+	// cluster with the spec that the operator ships. It keeps a record of
+	// each entry in status.unattendedWrites. An entry whose mark there is
+	// unchecked is named on the BuiltinSchedules condition, and stays unused
+	// until it is removed and set again.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	UnattendedWrites []AgentScheduleUnattendedWrite `json:"unattendedWrites,omitempty"`
+}
+
+// AgentScheduleWriteFamily is a family of writes an unattended run may ask
+// for.
+// +kubebuilder:validation:Enum=proposal
+type AgentScheduleWriteFamily string
+
+// AgentScheduleWriteFamilyProposal is the proposal family: the writes that
+// publish a change for a person to review.
+const AgentScheduleWriteFamilyProposal AgentScheduleWriteFamily = "proposal"
+
+// AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
+// families for its unattended runs.
+type AgentScheduleUnattendedWrite struct {
+	// Name is the built-in AgentSchedule's rendered name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Families are the write families the schedule's unattended runs ask
+	// for. Empty opts into nothing.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=set
+	// +optional
+	Families []AgentScheduleWriteFamily `json:"families,omitempty"`
+	// SetBy is the account that sets this entry: the user name the API
+	// server authenticates for the write. The admission policy
+	// kube-agents-unattended-writes refuses a write that adds or changes an
+	// entry whose setBy is not the requester's user name, so write the
+	// account that applies the change (with Helm, the account that runs
+	// Helm). The account is checked only for a write that comes while that
+	// policy is in the cluster.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	SetBy string `json:"setBy"`
+	// Repositories are the repositories the schedule's unattended runs
+	// reach. An entry with no list reaches no repository, and the list gives
+	// no permit in this release. The list is one value: a change of an item
+	// or of the order of the items is a change of the entry, which the
+	// admission policy holds to the account in setBy.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Repositories []AgentScheduleUnattendedRepository `json:"repositories,omitempty"`
+}
+
+// AgentScheduleUnattendedRepository names one repository that the unattended
+// runs of an entry's schedule reach: its forge, its host and its path.
+type AgentScheduleUnattendedRepository struct {
+	// Forge is the name of a forge that the PlatformAgent declares: the name
+	// of an entry of spec.integration.forges, or github where
+	// spec.integration.github declares the forge.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
+	Forge string `json:"forge"`
+	// Host is the hostname of that forge, written out also where the forge
+	// leaves its host to the provider's default.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`
+	Host string `json:"host"`
+	// Path is the repository's path on that host: two or more segments with
+	// a slash between them, such as an organisation and a name. Not a URL,
+	// and no segment of dots only.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:Pattern=`^\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$`
+	Path string `json:"path"`
+}
+
+// UnattendedWriteMark says whether the operator uses an entry of
+// spec.schedules.unattendedWrites.
+// +kubebuilder:validation:Enum=checked;unchecked
+type UnattendedWriteMark string
+
+const (
+	// UnattendedWriteMarkChecked: the operator saw the entry arrive while the
+	// admission policy kube-agents-unattended-writes and its binding were in
+	// force. The operator uses the entry.
+	UnattendedWriteMarkChecked UnattendedWriteMark = "checked"
+	// UnattendedWriteMarkUnchecked: the operator did not see the entry arrive
+	// while the policy and its binding were in force. The operator does not
+	// use the entry. The mark stays until the entry is removed.
+	UnattendedWriteMarkUnchecked UnattendedWriteMark = "unchecked"
+)
+
+// UnattendedWritesStatus is the operator's record of
+// spec.schedules.unattendedWrites. Only the operator writes it.
+type UnattendedWritesStatus struct {
+	// Policy is the version of the ValidatingAdmissionPolicy
+	// kube-agents-unattended-writes that the operator read at the pass that
+	// wrote this record. It is empty when the policy or its binding was not
+	// in force at that pass, and when the list had more entries than this
+	// record holds.
+	// +optional
+	Policy *UnattendedWritesObjectVersion `json:"policy,omitempty"`
+	// Binding is the version of the ValidatingAdmissionPolicyBinding
+	// kube-agents-unattended-writes, as policy is for the policy.
+	// +optional
+	Binding *UnattendedWritesObjectVersion `json:"binding,omitempty"`
+	// Settled is true when the operator read the policy and its binding in
+	// the versions of this record for at least one minute. The operator gives
+	// the mark checked to a new entry only when the stored record is settled.
+	// +optional
+	Settled bool `json:"settled,omitempty"`
+	// Entries has one item for each entry of spec.schedules.unattendedWrites
+	// at that pass, also for an entry that the operator does not use. It
+	// holds at most the first 64 entries of the list.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Entries []UnattendedWriteEntryStatus `json:"entries,omitempty"`
+}
+
+// UnattendedWritesObjectVersion names one version of an object: two reads
+// with the same uid and the same generation read the same spec.
+type UnattendedWritesObjectVersion struct {
+	// UID is the object's metadata.uid.
+	// +kubebuilder:validation:MaxLength=128
+	UID string `json:"uid"`
+	// Generation is the object's metadata.generation.
+	Generation int64 `json:"generation"`
+}
+
+// UnattendedWriteEntryStatus is the operator's record of one entry of
+// spec.schedules.unattendedWrites.
+type UnattendedWriteEntryStatus struct {
+	// Digest is the SHA-256 of the whole entry, in hex, with its families as
+	// a set. An entry whose name, setBy, set of families or list of
+	// repositories changes has another digest, and is a new entry for the
+	// record.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Digest string `json:"digest"`
+	// Mark is checked for an entry that the operator saw arrive while the
+	// policy and its binding were in force, and unchecked for each other
+	// entry. The operator uses only a checked entry. To use an unchecked
+	// entry, remove it, wait until the BuiltinSchedules condition does not
+	// name it and settled is true, and set it again.
+	Mark UnattendedWriteMark `json:"mark"`
+}
+
+// AgentScheduleDestination is the chat channel one built-in AgentSchedule's
+// reports post to: one channel per chat platform, at least one set. With
+// more than one set, a report posts once, on the first of them the A2A
+// gateway serves.
+// +kubebuilder:validation:XValidation:rule="has(self.slack) || has(self.googleChat) || has(self.teams)",message="a destination sets at least one of slack, googleChat and teams"
+type AgentScheduleDestination struct {
+	// Name is the built-in AgentSchedule's rendered name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Slack is a Slack channel id: a public channel's (C...) or a private
+	// channel's (G...). Not a channel name, and not a direct message.
+	// +kubebuilder:validation:Pattern=`^[CG][A-Z0-9]{2,}$`
+	// +kubebuilder:validation:MaxLength=32
+	// +optional
+	Slack string `json:"slack,omitempty"`
+	// GoogleChat is a Google Chat space name: spaces/<id>.
+	// +kubebuilder:validation:Pattern=`^spaces/[^/\s]+$`
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	GoogleChat string `json:"googleChat,omitempty"`
+	// Teams is a Microsoft Teams conversation id (19:... or a:...), with no
+	// thread suffix (;messageid=).
+	// +kubebuilder:validation:Pattern=`^(19:|a:)[^\s/?#%\\]+$`
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="!self.lowerAscii().contains(';messageid=')",message="a Teams destination is a channel, group or personal chat id, with no thread suffix (;messageid=)"
+	// +optional
+	Teams string `json:"teams,omitempty"`
 }
 
 // AgentScheduleOverride suspends, or turns back on, one built-in schedule.
@@ -178,8 +404,11 @@ type AgentScheduleOverride struct {
 // PlatformAgentTiersSpec maps people to tiers (#3659).
 type PlatformAgentTiersSpec struct {
 	// Membership lists the people whose profile tasks run at a tier other
-	// than read. Anyone not listed runs at read, and the console runs at
-	// read whatever this says, since everyone on it shares one principal. A
+	// than read. Anyone not listed runs at read. On the console, an entry
+	// names a person by the subject of the login token the gateway verifies
+	// (spec.integration.console.identityToken), under that setting's
+	// issuer; a console turn without a verified token shares one principal
+	// and runs at read whatever this says. A
 	// thread whose authors are at different tiers can't start a profile task,
 	// and a steer from an author at another tier than the running task's is
 	// refused. A member whose tier no Tier defines is refused profile tasks
@@ -200,18 +429,28 @@ type TierMember struct {
 	// Backend is the surface the person writes from: one whose requester is
 	// one verified person. The a2a door's eval class isn't one: its callers
 	// name themselves under a shared token; its Google and Entra sign-in
-	// classes are.
-	// +kubebuilder:validation:Enum=gchat;slack;discord;a2a-google;a2a-entra
+	// classes are. The console is one only for a turn whose login token the
+	// gateway verified.
+	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra;console
 	// +required
 	Backend string `json:"backend"`
 
 	// User is the person's id on that backend: their email on Google Chat
 	// (compared without case) and on a2a-google (as their Google token
 	// carries it), their Entra object id on a2a-entra (as their Entra token
-	// carries it), their user id on Slack or Discord.
+	// carries it) and on Microsoft Teams (compared without case), their user
+	// id on Slack or Discord, and on the console the login token's subject
+	// (sub) under the console setting's issuer: the same subject from another
+	// issuer is someone else. A console entry is rendered only while that
+	// setting is set, and changing its issuer re-points every console entry
+	// at the new issuer's subjects. A Teams entry covers Teams chat only: a
+	// person who also calls the a2a door needs an a2a-entra entry too. It
+	// matches the id the Teams turn is attributed to: the Entra object id,
+	// unless the Teams allowlist names the person by Bot Framework user id.
+	// List the object id.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
 	// +required
 	User string `json:"user"`
 
@@ -408,17 +647,25 @@ type ScopeExcludeSpec struct {
 	// MCP server's in-cluster tools. Spell entries by project ID: one spelled
 	// by project number refuses its location and name in any project. A GCP
 	// metadata read that names it is refused too (a cluster describe, a
-	// node-pool read, the gke MCP server's get_cluster, get_node_pool and
-	// list_node_pools), and a logging read leaves out its entries. Its nodes'
+	// node-pool read, the gke MCP server's get_cluster, get_node_pool,
+	// list_node_pools and run_preflight_check), and a logging read leaves out its entries. Its nodes'
 	// own entries (serial console logs, audit entries about the node) carry no
 	// cluster name and are matched by the node's instance name, which starts
 	// with the cluster's name, or its first 16 characters when longer: the
 	// nodes of a cluster whose name starts with the excluded name and a hyphen,
 	// or with those 16 characters, are left out too. An entry that names a node
 	// by instance id alone stays in. A read of its node's serial port is
-	// refused. A session's
+	// refused, and so is a describe of its node, the node's boot disk or its
+	// node pool's instance group, all matched by that name; a describe by
+	// numeric id runs, and one whose name the broker can't read, or naming
+	// more than one resource, is refused.
+	// A session's
 	// or profile task's gcloud container clusters list and operations list
-	// leave it out as well (by name, so a same-named cluster elsewhere too).
+	// leave it out as well (by name, so a same-named cluster elsewhere too),
+	// its compute instances, disks, managed instance groups, snapshots and
+	// sole-tenant nodes listings leave out its nodes, matched by node name,
+	// and its asset search leaves it out. The other Compute reads stay
+	// unfiltered; the security page names them.
 	// Every other caller's project-wide reads stay allowed (the project's
 	// cluster list, for one), and these still cover it through them only:
 	// the daily upgrade-readiness watch's version table (its in-cluster
@@ -482,6 +729,117 @@ type PlatformAgentIntegrationSpec struct {
 	// cost queries against the install's Cloud Billing export.
 	// +optional
 	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
+
+	// MCPServers turns on external MCP servers behind the credential broker.
+	// An item in the list is the switch for one server that the broker's code
+	// names: it gives the site and the Secret key with the credential. Empty,
+	// the default, turns on none. An item turns a server on only on a broker
+	// image that serves the server it names.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	MCPServers []ExternalMCPServerSpec `json:"mcpServers,omitempty"`
+
+	// Console configures the gateway's side of the web console (#9208).
+	// +optional
+	Console *ConsoleIntegrationSpec `json:"console,omitempty"`
+}
+
+// ConsoleIntegrationSpec is the gateway's side of the web console.
+type ConsoleIntegrationSpec struct {
+	// IdentityToken is how the A2A gateway checks the ingress gateway's
+	// signed login token, which the web console forwards with a console turn
+	// and a read of a person's conversations: the web console's own setting
+	// (webConsole.gateway.identityToken) less its header. Set, the gateway
+	// serves the console read route and attributes a verified console turn
+	// to its person; unset, it does neither and the console reads no
+	// conversations.
+	// +optional
+	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
+
+	// WebConsoleBus, set, admits the chart's web console pod to the A2A bus
+	// (#9346): the bus NetworkPolicy gains one ingress peer on the client
+	// port, the pod labelled app.kubernetes.io/name=web-console and
+	// app.kubernetes.io/instance=instance, in this namespace. What it may do
+	// there is its bus identity's grants alone. The chart sets it while a
+	// web console feature that uses the bus is on
+	// (webConsole.gatewayTurns); unset, the NetworkPolicy is as before.
+	// +optional
+	WebConsoleBus *WebConsoleBusSpec `json:"webConsoleBus,omitempty"`
+}
+
+// WebConsoleBusSpec names the web console pod the bus admits.
+type WebConsoleBusSpec struct {
+	// Instance is the web console pod's app.kubernetes.io/instance label:
+	// the Helm release it belongs to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Instance string `json:"instance"`
+}
+
+// ConsoleIdentityTokenSpec is the login token check the gateway applies.
+// +kubebuilder:validation:XValidation:rule="has(self.jwksUri) != has(self.jwks)",message="set exactly one of jwksUri and jwks"
+type ConsoleIdentityTokenSpec struct {
+	// Issuer is the token's iss, an https address.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
+	// +kubebuilder:validation:MaxLength=512
+	Issuer string `json:"issuer"`
+
+	// Audiences are the aud values the gateway accepts. Prefer an audience
+	// minted for the gateway alone, where the issuer can mint one, so a
+	// token the console reads can't be replayed to the gateway.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	Audiences []string `json:"audiences"`
+
+	// JWKSURI is where the issuer publishes its keys. It must be reachable
+	// from the gateway's egress policy: a public https address, or one in
+	// the custom egress CIDRs. Otherwise write the keys in with jwks.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	JWKSURI string `json:"jwksUri,omitempty"`
+
+	// JWKS is the issuer's key set document, as JSON text.
+	// +kubebuilder:validation:MaxLength=65536
+	// +optional
+	JWKS string `json:"jwks,omitempty"`
+
+	// RequiredClaims names claims the token must carry, each equal to one
+	// of the listed values: what marks the install's own people where the
+	// issuer is a general login system.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	RequiredClaims []ConsoleRequiredClaim `json:"requiredClaims,omitempty"`
+
+	// MaxLifetimeSeconds refuses a token its issuer gave a longer life,
+	// since the console can replay a person's token to the gateway until it
+	// expires. Unset is an hour.
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	MaxLifetimeSeconds *int32 `json:"maxLifetimeSeconds,omitempty"`
+}
+
+// ConsoleRequiredClaim is one claim a login token must carry, and the values
+// it may hold.
+type ConsoleRequiredClaim struct {
+	// Name is the claim, e.g. hd.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Name string `json:"name"`
+	// Values are the accepted values, compared as exact text.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	Values []string `json:"values"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,

@@ -129,6 +129,11 @@ func (s *server) handleChannelPosts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_channel", "The console has two channels: alerts and scheduled.")
 		return
 	}
+	if s.door != nil {
+		// The console door is on: the channel is the gateway's reports.
+		s.doorChannelPosts(w, r, name, kind)
+		return
+	}
 	resp, _, failure := s.buildChannelPostsResponse(r.Context(), name, kind, false)
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)

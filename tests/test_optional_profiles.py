@@ -17,9 +17,27 @@ _HERE = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent
 _CHART = _REPO_ROOT / "charts" / "kube-agents"
 _ENTRYPOINT = _REPO_ROOT / "deploy" / "shared" / "docker-entrypoint.sh"
+_PROJECT_PLANNER_PERSONA = (
+    _REPO_ROOT / "agents" / "project-planner" / "persona" / "persona.yaml"
+)
+_A2A_PAYLOAD_GO = _REPO_ROOT / "a2a" / "lib" / "payload.go"
+_DELEGATE_TARGET_DESCRIPTION_MAX_RE = re.compile(
+    r"^\s*DelegateTargetDescriptionMax\s*=\s*(\d+)\b",
+    re.MULTILINE,
+)
 
 sys.path.insert(0, str(_HERE))
 from _lift_shell import lift_constant, lift_function  # noqa: E402
+
+
+def _delegate_target_description_max() -> int:
+    text = _A2A_PAYLOAD_GO.read_text(encoding="utf-8")
+    match = _DELEGATE_TARGET_DESCRIPTION_MAX_RE.search(text)
+    if match is None:
+        raise AssertionError(
+            f"DelegateTargetDescriptionMax not found in {_A2A_PAYLOAD_GO}"
+        )
+    return int(match.group(1))
 
 
 class EntrypointOptionalProfilesTest(unittest.TestCase):
@@ -462,9 +480,9 @@ class HelmClusterProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_parameters_are_the_personas(self):
-        # The design has the worker refuse a task when the CR's parameters and
-        # the persona's differ, so the chart's fixed list has to be the
-        # persona's own, in its order: nothing says the comparison ignores it.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this holds the chart's fixed list to the persona's own, in its
+        # order.
         persona = yaml.safe_load(_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertTrue(want, "the cluster persona declares no parameters")
@@ -533,6 +551,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_helpers_profile_guards_scripts(self):
+        # An older CRD would prune spec.scripts and the profile would run no
+        # scripts, so its built-in script rows would be refused; the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scripts"\) \}\}\n\s*scripts:\n',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)
@@ -586,12 +612,12 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_its_parameters_are_the_personas(self):
-        # The design has the worker refuse a task whose CR parameters and
-        # persona parameters differ; no code does that yet, so this test holds
-        # the chart's list to the persona's own (dry_run alone) until it does.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this test holds the chart's list to the persona's own (dry_run,
+        # and report_only, #11071).
         persona = yaml.safe_load(_FLEET_AUDIT_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
-        self.assertEqual(want, [("dry_run", False)])
+        self.assertEqual(want, [("dry_run", False), ("report_only", False)])
         spec = self._profile(self._render("--set", "profiles.fleetAudit.enabled=true").stdout)["spec"]
         got = [(p["name"], bool(p.get("required", False))) for p in spec["parameters"]]
         self.assertEqual(got, want)
@@ -720,7 +746,7 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(found, [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
-    def test_enabled_renders_the_persona_mirrored_at_unattended_with_no_scripts(self):
+    def test_enabled_renders_the_persona_mirrored_at_unattended_with_its_scripts(self):
         proc = self._render(
             "--set", "profiles.helpers.enabled=true",
             "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
@@ -731,17 +757,41 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
         # Unattended alone: a read tier would make it a chat session's delegate target.
         self.assertEqual(spec["allowedTiers"], ["unattended"])
-        # It ships with an empty allowlist, so a script run has nothing to run;
-        # each helper adds its entry with the schedule that runs it.
-        self.assertNotIn("scripts", spec)
+        # Its allowlist is each ported helper's entry, which a built-in
+        # schedule runs, at the path a2a/Dockerfile.worker copies it to
+        # (tests/test_worker_helper_scripts.py holds the copies of sa-role-watch
+        # and eod-event-watcher-daily-report and the admission policy's pins).
+        self.assertEqual(spec["scripts"], [
+            {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
+            {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
+            {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
+            {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
+        ])
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        for script in spec["scripts"]:
+            self.assertIn(f"COPY --chmod=0755 agents/platform/scripts/{pathlib.PurePosixPath(script['path']).name} {pathlib.PurePosixPath(script['path']).parent}/", dockerfile)
+            self.assertLessEqual(script["timeoutSeconds"], spec["lifecycle"]["activeDeadlineSeconds"])
         # No target, and the persona's non-target parameters, all optional, in
         # its order: the gateway refuses a parameter the card doesn't declare.
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": False} for p in persona["parameters"]])
         names = {p["name"] for p in spec["parameters"]}
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
+        # The weekday recap's canary passes cluster_name (platformagent_builtin_eod_report.go):
+        # undeclared, the gateway would refuse every run of it.
+        self.assertIn("cluster_name", names)
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+
+    def test_the_worker_image_ships_the_curator_client_for_bus_scripts(self):
+        # A helpers script whose entry opts in to the bus (spec.scripts[].bus,
+        # #9951) runs the curator client from the worker's PATH: the tools
+        # image's a2a/cmd/curator, built in the worker's build stage, copied
+        # root-owned, and covered by the image's license notices.
+        dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn('go build -trimpath -ldflags="-w -s" -o /out/curator ./cmd/curator', dockerfile)
+        self.assertIn("COPY --from=build /out/curator /usr/local/bin/curator\n", dockerfile)
+        self.assertRegex(dockerfile, r"notices\.sh save \. /out/licenses [^\n]*\./cmd/curator")
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_sets_scripts_only_and_no_value_turns_it_off(self):
@@ -760,13 +810,15 @@ class HelmHelpersProfileTest(unittest.TestCase):
     def test_the_design_values(self):
         # A script run is one exec with no model turn, bounded by the longest
         # helper script's run (leeway-watch, under 3000 s); each script's own
-        # timeoutSeconds bounds it below that. Pinned here so a change to these
+        # timeoutSeconds bounds it below that. Concurrency follows the
+        # dispatcher's default script share (2, #9351), which holds helper
+        # script runs outside the ceiling. Pinned here so a change to these
         # in both values.yaml and the template's defaults is a deliberate one.
         spec = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true").stdout)["spec"]
         self.assertEqual(spec["harness"]["maxTurns"], 1)
         self.assertEqual(spec["harness"]["model"], "model-default")
         self.assertEqual(spec["lifecycle"], {"activeDeadlineSeconds": 3000, "ttlSecondsAfterFinished": 600})
-        self.assertEqual(spec["concurrency"], 1)
+        self.assertEqual(spec["concurrency"], 2)
         self.assertEqual(spec["resources"], {
             "requests": {"cpu": "100m", "memory": "256Mi"},
             "limits": {"cpu": "500m", "memory": "512Mi"},
@@ -837,6 +889,42 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertEqual(_helpers_cluster_profiles(self._render().stdout), [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_the_limit_lets_the_kubectl_admission_take_an_unlisted_cluster_read(self):
+        # A helpers-cluster script reads its target through the worker's kubectl
+        # admission (deploy/sandbox/kubectl-admit.py, run by session-kubectl.sh),
+        # which refuses at once (exit 3) a cluster-wide read whose charge is over
+        # the memory guard's watermark less SHELL_FLOOR_BYTES. A kind the cost
+        # table doesn't list (any CRD) is charged the tier's `other` figure. The
+        # rendered limit must leave room for that charge on every tier, on gVisor
+        # with a working set of processes, or a script's CRD read is refused
+        # before it reaches the API server. The request is not what the guard
+        # reads, so it stays the shared helpers default.
+        import importlib.util
+        import json
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        sandbox = _REPO_ROOT / "deploy" / "sandbox"
+        guard = load("shell_memory_guard_for_limit", sandbox / "shell-memory-guard.py")
+        admit = load("kubectl_admit_for_limit", sandbox / "kubectl-admit.py")
+        table = json.loads((sandbox / "kubectl-costs.json").read_text(encoding="utf-8"))
+        found = _helpers_cluster_profiles(self._render("--set", "profiles.helpersCluster.enabled=true").stdout)
+        resources = found[0]["spec"]["resources"]
+        self.assertEqual(resources["requests"], {"cpu": "100m", "memory": "256Mi"})
+        limit = resources["limits"]["memory"]
+        self.assertRegex(limit, r"\A[0-9]+(Mi|Gi)\Z")
+        limit_bytes = int(limit[:-2]) * (1024 if limit.endswith("Gi") else 1) * admit.MIB
+        processes = 30  # a worker's adapter, the script, leeway or kubectl, and their children
+        cap = guard.effective_watermark(limit_bytes, True, processes) - admit.SHELL_FLOOR_BYTES
+        for tier, column in table["tiers"].items():
+            other = int(column["other"]["peak_mib"]) * admit.MIB
+            self.assertGreaterEqual(cap, other, f"tier {tier}: an unlisted cluster read is refused at {limit}")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_renders_a_scripts_only_read_profile_on_the_cluster_target(self):
         proc = self._render(
             "--set", "profiles.helpersCluster.enabled=true",
@@ -848,17 +936,28 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         spec = found[0]["spec"]
         self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-helpers-cluster:v2026.12.04")
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
-        # The read tier alone, and script runs alone: the gateway refuses a
+        # Read and unattended, and script runs alone: the gateway refuses a
         # prompt task on it, and no chat session sees it as a delegate target.
-        self.assertEqual(spec["allowedTiers"], ["read"])
+        # Unattended lets a scheduled run hand it a child; the CRD refuses
+        # that tier on it without scriptsOnly.
+        self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)
-        # The cluster target, all required, in the persona's order: the worker
-        # refuses a profile whose parameters differ from its persona's.
+        # The cluster target, all required, then the optional start_namespace,
+        # in the persona's order and with its required flags: nothing at run
+        # time compares the profile's parameters with its persona's.
         persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
-        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
-        self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])
+        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": p["required"]} for p in persona["parameters"]])
+        self.assertEqual(
+            spec["parameters"],
+            [
+                {"name": "project", "required": True},
+                {"name": "cluster", "required": True},
+                {"name": "location", "required": True},
+                {"name": "start_namespace", "required": False},
+            ],
+        )
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
         self.assertNotIn("tools", spec)
@@ -915,8 +1014,8 @@ class HelmHelpersClusterProfileReuseValuesTest(unittest.TestCase):
 
 
 class HelmProjectPlannerProfileTest(unittest.TestCase):
-    """The project planner's AgentProfile (#8279): read-only answers about the
-    install's own history, with repository reads and no cluster."""
+    """The project planner's AgentProfile (#8279): read-only repository and
+    reviewed decision/lesson history, with repository reads and no cluster."""
 
     def _render(self, *extra: str) -> subprocess.CompletedProcess:
         cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
@@ -976,6 +1075,29 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('the name "project-planner" is reserved', proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_description_fits_delegate_target_cap_and_matches_persona(self):
+        persona = yaml.safe_load(_PROJECT_PLANNER_PERSONA.read_text(encoding="utf-8"))
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        rendered = self._profile(
+            self._render("--set", "profiles.projectPlanner.enabled=true").stdout
+        )["spec"]["description"]
+
+        persona_desc = " ".join(persona["description"].split())
+        values_desc = " ".join(values["profiles"]["projectPlanner"]["description"].split())
+        rendered_desc = " ".join(rendered.split())
+
+        max_bytes = _delegate_target_description_max()
+        self.assertEqual(values_desc, persona_desc)
+        self.assertEqual(rendered_desc, persona_desc)
+        self.assertLessEqual(
+            len(rendered_desc.encode("utf-8")),
+            max_bytes,
+            f"project-planner description exceeds {max_bytes} bytes: {rendered_desc!r}",
+        )
+        for required in ("managed repositories'", "alert history", "onboarding", "fleet-audit reports"):
+            self.assertIn(required, rendered_desc)
 
 
 class HelmProjectPlannerProfileReuseValuesTest(unittest.TestCase):

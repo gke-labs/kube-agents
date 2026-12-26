@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,9 +43,15 @@ import (
 // running replica reports the hash of the map the operator wrote. A replica
 // that answers without the gauge runs an image older than the readers, or
 // takes its map from somewhere other than the mounted file: it can never
-// confirm, and that proxy falls back to the Deployment's rollout as today
-// (the map's hash on the template rolls it, and a replica started after the
-// write mounted the current map).
+// confirm, and that proxy falls back to the Deployment's rollout: the
+// operator records it on the identities Secret
+// (profileIdentitiesRolloutAnnotation), and from the next pass its template
+// carries the map's hash, so each new map rolls it and a replica started
+// after the write mounted the current map. Every other proxy's template
+// carries no hash, so a binding rolls nothing there: each replica re-reads the
+// mounted file when the kubelet syncs the Secret. A replica that still reports
+// an older map past proxyProfileMapBound is restarted onto the current one,
+// one pod at a time (proxyProfileMapStraggler).
 //
 // What every replica is known to hold is recorded on the identities Secret
 // once confirmed (profileIdentitiesConfirmedAnnotation): each profile with a
@@ -62,10 +70,36 @@ const (
 	// as name=digest (profileIdentityDigests), sorted and comma-separated.
 	// The proxies mount only the identities key, so they never see it.
 	profileIdentitiesConfirmedAnnotation = "kubeagents.x-k8s.io/profile-identities-confirmed"
+	// profileIdentitiesConfirmedMapAnnotation is on the identities Secret
+	// beside the record: the hash of the map the record was stamped for. Each
+	// write of a new map removes it, so a map that only drops a profile, which
+	// leaves the record equal to the new map's digests, is still read from
+	// the replicas before it counts as settled.
+	profileIdentitiesConfirmedMapAnnotation = "kubeagents.x-k8s.io/profile-identities-confirmed-map"
+	// profileIdentitiesRolloutAnnotation is on the identities Secret: the
+	// proxies in rollout fallback (proxyNameKubeProxy, and
+	// proxyNameCredentialProxy for the broker with its exec tier), sorted and
+	// comma-separated. Only their templates carry the map's hash.
+	profileIdentitiesRolloutAnnotation = "kubeagents.x-k8s.io/profile-identities-rollout"
 
 	proxyNameKubeProxy       = "kube-proxy"
 	proxyNameCredentialProxy = "credential-proxy" // #nosec G101 -- Container name, not a credential
 	proxyNameExecTier        = "credential-proxy-exec"
+
+	// podEvictionSubresource is the pod subresource a restart posts its
+	// Eviction to (restartProxyProfileMapStraggler): the API server deletes
+	// the pod only if the proxy's PodDisruptionBudget allows it.
+	podEvictionSubresource = "eviction"
+	// proxyEvictionTimeout bounds one restart's eviction call. A budget whose
+	// status lags its spec answers 429 with a Retry-After of 10 seconds, which
+	// client-go waits out before it retries, up to ten times, and the
+	// reconcile runs one worker. The bound lets the first retry land and stops
+	// the rest. A call it stops counts as not done, and a later pass tries
+	// again.
+	proxyEvictionTimeout = 15 * time.Second
+	// proxyReplicaNotOwned is the verdict's reason for a straggler that the
+	// restart leaves alone.
+	proxyReplicaNotOwned = "no ReplicaSet of its Deployment controls it, so it is left alone"
 )
 
 // profileIdentityDigests is a digest per profile of its entries in the map:
@@ -109,6 +143,33 @@ func decodeProfileIdentityDigests(value string) map[string]string {
 	return out
 }
 
+// profileIdentitiesRollout is the proxies secret records in rollout
+// fallback. A name it doesn't know is kept, and renders nothing.
+func profileIdentitiesRollout(secret *corev1.Secret) map[string]bool {
+	out := map[string]bool{}
+	if secret == nil {
+		return out
+	}
+	for _, name := range strings.Split(secret.Annotations[profileIdentitiesRolloutAnnotation], ",") {
+		if name != "" {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// encodeProfileIdentitiesRollout is the annotation value for rollout.
+func encodeProfileIdentitiesRollout(rollout map[string]bool) string {
+	var names []string
+	for name, on := range rollout {
+		if on {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return strings.Join(names, ",")
+}
+
 // confirmedProfiles is the set of profiles every proxy replica holds as the
 // current map has them: the record's digest matches the current one. With no
 // record (an install from before the record, or a map never confirmed) the
@@ -138,17 +199,20 @@ type proxyProfileTarget struct {
 	selector   map[string]string
 	port       int32
 	family     string
+	// rollout is the name its rollout fallback is recorded under: the exec
+	// tier's template is the broker's, so the two fall back together.
+	rollout string
 }
 
 // proxyProfileTargets are the Deployments that mount the identities Secret:
 // kube-proxy, the broker, and the broker's exec tier when it runs.
 func proxyProfileTargets(agent *agentv1alpha1.PlatformAgent) []proxyProfileTarget {
 	targets := []proxyProfileTarget{
-		{proxyNameKubeProxy, kubeProxyName(agent), kubeProxySelector(agent), kubeProxyMetricsPort, kubeProxyProfileGateInfoMetric},
-		{proxyNameCredentialProxy, credentialProxyName(agent), credentialProxySelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric},
+		{proxyNameKubeProxy, kubeProxyName(agent), kubeProxySelector(agent), kubeProxyMetricsPort, kubeProxyProfileGateInfoMetric, proxyNameKubeProxy},
+		{proxyNameCredentialProxy, credentialProxyName(agent), credentialProxySelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric, proxyNameCredentialProxy},
 	}
 	if credentialProxyExecTierEnabled(agent) {
-		targets = append(targets, proxyProfileTarget{proxyNameExecTier, credentialProxyExecTierName(agent), credentialProxyExecTierSelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric})
+		targets = append(targets, proxyProfileTarget{proxyNameExecTier, credentialProxyExecTierName(agent), credentialProxyExecTierSelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric, proxyNameCredentialProxy})
 	}
 	return targets
 }
@@ -159,6 +223,16 @@ type proxyReplicaPending struct {
 	Pod   string
 	// Seen is the generation it reports, or the read's error.
 	Seen string
+	// Reported: Seen is a generation the replica reported, so it runs and
+	// answers, on another map. Otherwise it couldn't be read, or isn't
+	// running.
+	Reported bool
+	// pod is the replica, for a restart (proxyProfileMapStraggler).
+	pod *corev1.Pod
+	// noneRunning: the proxy has pods but none running, and pod is one of
+	// them. Nothing is restarted or rolled for it: the proxy waits for a
+	// replica to run.
+	noneRunning bool
 }
 
 // proxyProfileConfirmation is one proxy's verdict for a pass.
@@ -171,6 +245,15 @@ type proxyProfileConfirmation struct {
 	Fallback string
 	// Pending are the replicas holding confirmation up.
 	Pending []proxyReplicaPending
+	// pods are the proxy's pods that aren't finished, terminating and not
+	// yet running ones included, for a restart's check that every other one
+	// is up (proxyProfileMapStraggler).
+	pods []*corev1.Pod
+	// allReported: at least one replica runs, and every running replica
+	// was read and reported the wanted map. Only that takes a proxy off the
+	// rollout record (proxyProfileMapRollout); a replica that can't be read
+	// confirms nothing about the proxy's reports.
+	allReported bool
 }
 
 // proxyGenerationReader reads one pod; r.proxyGeneration replaces it in tests.
@@ -190,7 +273,11 @@ func (r *PlatformAgentReconciler) proxyGenerationReader() proxyGenerationReader 
 // (a2aBusCreatedAfter); otherwise it holds confirmation up. A pod answering
 // without the gauge is read once more, since kube-proxy replaces its series
 // by deleting the old generation before setting the new one, and a scrape
-// between the two sees neither.
+// between the two sees neither. A proxy with pods but none running (the
+// broker's Recreate roll, between the old pod terminating and the new one
+// starting) confirms nothing: no replica holds any map yet. One with no pod at
+// all, or only failed and finished ones (scaled to zero, or not created yet),
+// has nothing out of date.
 func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known bool) (proxyProfileConfirmation, error) {
 	out := proxyProfileConfirmation{Proxy: target.name}
 	pods := &corev1.PodList{}
@@ -198,21 +285,36 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 		return out, fmt.Errorf("listing %s pods: %w", target.name, err)
 	}
 	read := r.proxyGenerationReader()
+	running, reported := 0, 0
+	var idle *corev1.Pod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
+		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+			// Takes no new connection, and can outlast its replacement and
+			// even a scale to zero, so it says nothing of a roll under way.
+			continue
+		}
+		out.pods = append(out.pods, pod)
 		switch {
-		case pod.DeletionTimestamp != nil, pod.Status.Phase == corev1.PodFailed, pod.Status.Phase == corev1.PodSucceeded:
+		case pod.DeletionTimestamp != nil:
 			// Takes no new connection.
+			if idle == nil {
+				idle = pod
+			}
 			continue
 		case pod.Status.Phase != corev1.PodRunning:
 			// Not started yet: one created after the write mounts the map,
 			// one from before may have mounted the older one, and is read
 			// once it runs.
+			if idle == nil {
+				idle = pod
+			}
 			if !a2aBusCreatedAfter(pod, writtenAt, known) {
-				out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: "not running yet"})
+				out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: "not running yet", pod: pod})
 			}
 			continue
 		}
+		running++
 		reading, err := read(ctx, pod, target.port, target.family)
 		if err == nil && !reading.Reports {
 			reading, err = read(ctx, pod, target.port, target.family)
@@ -222,15 +324,21 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 			if a2aBusCreatedAfter(pod, writtenAt, known) {
 				continue
 			}
-			out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: err.Error()})
+			out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: err.Error(), pod: pod})
 		case !reading.Reports:
 			if out.Fallback == "" {
 				out.Fallback = pod.Name
 			}
 		case reading.Generation != want:
-			out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: reading.Generation})
+			out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: reading.Generation, Reported: true, pod: pod})
+		default:
+			reported++
 		}
 	}
+	if running == 0 && idle != nil && len(out.Pending) == 0 {
+		out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: idle.Name, Seen: "no replica running yet", pod: idle, noneRunning: true})
+	}
+	out.allReported = running > 0 && reported == running
 	// By name, so the replica the condition names doesn't move with the
 	// list order and rewrite the status every pass.
 	slices.SortFunc(out.Pending, func(a, b proxyReplicaPending) int { return strings.Compare(a.Pod, b.Pod) })
@@ -250,17 +358,23 @@ const (
 	// within proxyProfileMapBound of the write.
 	reasonProxyProfileMapPending = "ReplicaPending"
 	// reasonProxyProfileMapNotConfirmed: a replica still hasn't, past the
-	// bound. Its proxy falls back to its rollout, so nothing waits on it.
+	// bound. One that reports an older map is restarted onto the current one
+	// (proxyProfileMapStraggler); for one that can't be read, its proxy falls
+	// back to its rollout.
 	reasonProxyProfileMapNotConfirmed = "ReplicaNotConfirmed"
 	// reasonProxyProfileMapFallback: a proxy can't report generations at all
 	// (an image older than the readers, or no operator peer on its metrics
-	// port), so the map is taken as loaded once its rollout completes.
+	// port), or a replica couldn't be read within the bound, so the map is
+	// taken as loaded once its rollout completes.
 	reasonProxyProfileMapFallback = "RolloutFallback"
+	// reasonProxyProfileMapRestarted is the Warning Event for a replica
+	// restarted onto the current map (restartProxyProfileMapStraggler).
+	reasonProxyProfileMapRestarted = "ProxyReplicaRestarted"
 
 	// proxyProfileMapBound is how long a replica may take to report a new
-	// map before its proxy falls back to its rollout: the bus reload's bound
-	// (a2aBusReloadBound). A replica re-reads the mounted file when the
-	// kubelet syncs the Secret, typically within a minute.
+	// map before it is restarted, or its proxy falls back to its rollout: the
+	// bus reload's bound (a2aBusReloadBound). A replica re-reads the mounted
+	// file when the kubelet syncs the Secret, typically within a minute.
 	proxyProfileMapBound = a2aBusReloadBound
 	// proxyProfileMapRecheck is the requeue while a replica is pending.
 	proxyProfileMapRecheck = a2aBusReloadRecheck
@@ -302,22 +416,45 @@ func (r *PlatformAgentReconciler) proxyProfileMapUnreadable(target proxyProfileT
 // proxyProfileMapHeld is one proxy's answer for the holds: whether every
 // replica holds want, by its own report or, failing that, by its rollout.
 type proxyProfileMapHeld struct {
+	target       proxyProfileTarget
 	confirmation proxyProfileConfirmation
 	// holds: the route and the holds may take the map as loaded here.
 	holds bool
-	// fallback says why the rollout decided, or "".
+	// fallback says why the rollout decided, or "". The proxy's template
+	// carries the map's hash from the next pass (profileIdentitiesRollout).
 	fallback string
+	// restart is the replica to restart this pass: past the bound, it still
+	// reports an older map.
+	restart *proxyReplicaPending
+	// waiting says why no replica is restarted yet past the bound, or "".
+	waiting string
 }
 
 // proxyProfileMapHolds decides target's answer. Confirmed by every replica is
-// loaded. Otherwise the proxy falls back to its rollout (today's roll: the
-// map's hash on the template, every replica on the template) when it can't
-// report (a replica without the gauge, or no read possible) or when the
-// bound has passed since the write, or the write time is unknown. Within the
-// bound, a replica on another map holds it.
-func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known bool, now time.Time) (proxyProfileMapHeld, error) {
+// loaded. Otherwise the proxy falls back to its rollout (the map's hash on the
+// template, every replica on the template) when it can't report: a replica
+// without the gauge, or no read possible. Within the bound a replica on
+// another map holds it. Past the bound (proxyProfileMapPastBound):
+//   - one that can't be read, or isn't running yet, falls the proxy back to
+//     its rollout;
+//   - one that reports an older map falls it back too when a restart can't
+//     help: the proxy is already in rollout fallback (pinned), where its
+//     rollout decides, or the pod started after the write and so mounted
+//     the current map already;
+//   - otherwise it is restarted, one at a time (proxyProfileMapStraggler).
+//
+// A proxy with pods but none running waits for one, however long: no restart
+// or rollout brings up a replica sooner.
+func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known, pinned bool, now time.Time) (proxyProfileMapHeld, error) {
 	log := logf.FromContext(ctx)
-	held := proxyProfileMapHeld{confirmation: proxyProfileConfirmation{Proxy: target.name}}
+	held := proxyProfileMapHeld{target: target, confirmation: proxyProfileConfirmation{Proxy: target.name}}
+	dep := &appsv1.Deployment{}
+	readDeployment := func() (bool, error) {
+		if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		return true, nil
+	}
 	if why := r.proxyProfileMapUnreadable(target); why != "" {
 		held.fallback = why
 	} else {
@@ -332,25 +469,89 @@ func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agen
 			return held, nil
 		case confirmation.Fallback != "":
 			held.fallback = "replica " + confirmation.Fallback + " reports no profile map generation (an image older than the readers)"
-		case !known:
-			// No write of this operator's on record (a Secret an older
-			// operator wrote, before the first change since the upgrade):
-			// nothing to measure a bound from, so none is waited out.
-			held.fallback = fmt.Sprintf("replica %s has not reported the map, and the map's write time is unknown", confirmation.Pending[0].Pod)
-		case now.Sub(writtenAt) >= proxyProfileMapBound:
-			held.fallback = fmt.Sprintf("replica %s has not reported the map within %s of the write", confirmation.Pending[0].Pod, proxyProfileMapBound)
 		default:
-			return held, nil
+			var late []proxyReplicaPending
+			for _, p := range confirmation.Pending {
+				switch {
+				case p.noneRunning || !proxyProfileMapPastBound(p.pod, writtenAt, known, now):
+				case !p.Reported:
+					held.fallback = fmt.Sprintf("replica %s has not reported the map within %s (%s)", p.Pod, proxyProfileMapBound, p.Seen)
+				case pinned:
+					held.fallback = fmt.Sprintf("replica %s still reports another map past %s, and %s is in rollout fallback, so its rollout decides", p.Pod, proxyProfileMapBound, target.name)
+				case known && a2aBusCreatedAfter(p.pod, writtenAt, known):
+					held.fallback = fmt.Sprintf("replica %s started after the map's write and still reports another map past %s, so a restart would not help", p.Pod, proxyProfileMapBound)
+				default:
+					late = append(late, p)
+				}
+				if held.fallback != "" {
+					break
+				}
+			}
+			if held.fallback == "" {
+				if len(late) > 0 {
+					found, err := readDeployment()
+					if err != nil {
+						return held, err
+					}
+					held.restart, held.waiting = proxyProfileMapStraggler(late, confirmation.pods, found && deploymentSettled(dep), now)
+				}
+				return held, nil
+			}
 		}
 	}
-	dep := &appsv1.Deployment{}
-	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
-		return held, client.IgnoreNotFound(err)
+	if found, err := readDeployment(); err != nil || !found {
+		return held, err
 	}
 	held.holds = deploymentRolledOutOnProfileMap(dep, want)
 	log.Info("a proxy's loaded profile map can't be confirmed from its replicas; falling back to its rollout",
 		"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "why", held.fallback, "rolledOut", held.holds)
 	return held, nil
+}
+
+// deploymentSettled reports whether dep has finished rolling: its current
+// generation observed, and every replica updated and available.
+func deploymentSettled(dep *appsv1.Deployment) bool {
+	replicas := int32(1)
+	if dep.Spec.Replicas != nil {
+		replicas = *dep.Spec.Replicas
+	}
+	s := dep.Status
+	return s.ObservedGeneration == dep.Generation && s.UpdatedReplicas == replicas && s.AvailableReplicas >= replicas && s.Replicas == replicas
+}
+
+// proxyProfileMapPastBound reports whether pod has had proxyProfileMapBound
+// to take the map: from the write, or from its own creation when that came
+// later (a replacement still starting) or the write time is unknown.
+func proxyProfileMapPastBound(pod *corev1.Pod, writtenAt time.Time, known bool, now time.Time) bool {
+	since := pod.CreationTimestamp.Time
+	if known && writtenAt.After(since) {
+		since = writtenAt
+	}
+	return now.Sub(since) >= proxyProfileMapBound
+}
+
+// proxyProfileMapStraggler picks the replica to restart: the first of late,
+// each past the bound on an older map. It restarts only while the proxy's
+// Deployment has settled (settled) and every other pod of the proxy is
+// running, not terminating, and has been Ready for a2aBusReadyBeforeRestart:
+// one restart at a time, and none while another replica is down, starting,
+// terminating or just back, or while a roll is under way. Otherwise it says
+// why it waits. The restart is an eviction, which the proxy's
+// PodDisruptionBudget can still refuse (restartProxyProfileMapStraggler).
+func proxyProfileMapStraggler(late []proxyReplicaPending, pods []*corev1.Pod, settled bool, now time.Time) (*proxyReplicaPending, string) {
+	p := late[0]
+	if !settled {
+		return nil, "restarting it once its Deployment has every replica updated and available"
+	}
+	for _, o := range pods {
+		if o.Name == p.Pod {
+			continue
+		}
+		if o.DeletionTimestamp != nil || o.Status.Phase != corev1.PodRunning || !a2aBusReadyFor(o, a2aBusReadyBeforeRestart, now) {
+			return nil, fmt.Sprintf("restarting it once replica %s has been Ready for %s", o.Name, a2aBusReadyBeforeRestart)
+		}
+	}
+	return &p, ""
 }
 
 // deploymentRolledOutOnProfileMap reports whether every replica of dep runs
@@ -400,9 +601,10 @@ func (r *PlatformAgentReconciler) kubeProxyHoldsProfileMap(ctx context.Context, 
 		return proxyProfileMapHeld{}, err
 	}
 	if proxyProfileMapSettled(live, read.config) {
-		return proxyProfileMapHeld{holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true}}, nil
+		return proxyProfileMapHeld{target: proxyProfileTargets(agent)[0], holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true}}, nil
 	}
-	return r.proxyProfileMapHolds(ctx, agent, proxyProfileTargets(agent)[0], profileIdentitiesSHA256(read.config), writtenAt, known, now)
+	target := proxyProfileTargets(agent)[0]
+	return r.proxyProfileMapHolds(ctx, agent, target, profileIdentitiesSHA256(read.config), writtenAt, known, profileIdentitiesRollout(live)[target.rollout], now)
 }
 
 // reconcileProxyProfileMap decides the pass's verdict once both proxies have
@@ -435,35 +637,166 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 	}
 	want := profileIdentitiesSHA256(read.config)
 	targets := proxyProfileTargets(agent)
+	rollout := profileIdentitiesRollout(live)
 	var answers []proxyProfileMapHeld
 	switch {
 	case !kubeProxy.gate.enabled():
 	case kubeProxy.mapHeld != nil:
 		answers = append(answers, *kubeProxy.mapHeld)
 	default:
-		held, err := r.proxyProfileMapHolds(ctx, agent, targets[0], want, writtenAt, known, now)
+		held, err := r.proxyProfileMapHolds(ctx, agent, targets[0], want, writtenAt, known, rollout[targets[0].rollout], now)
 		if err != nil {
 			return proxyProfileMapPass{}, err
 		}
 		answers = append(answers, held)
 	}
 	for _, target := range targets[1:] {
-		held, err := r.proxyProfileMapHolds(ctx, agent, target, want, writtenAt, known, now)
+		held, err := r.proxyProfileMapHolds(ctx, agent, target, want, writtenAt, known, rollout[target.rollout], now)
 		if err != nil {
 			return proxyProfileMapPass{}, err
 		}
 		answers = append(answers, held)
 	}
-	pass := proxyProfileMapPass{verdict: proxyProfileMapVerdict(answers, want)}
-	if pass.verdict.Status != metav1.ConditionTrue {
+	pass := proxyProfileMapPass{verdict: proxyProfileMapVerdict(answers, want, nil)}
+	confirmed := pass.verdict.Status == metav1.ConditionTrue
+	if !confirmed {
 		pass.requeue = proxyProfileMapRecheck
-		if c := meta.FindStatusCondition(agent.Status.Conditions, proxyProfileMapLoadedCondition); pass.verdict.Reason == reasonProxyProfileMapNotConfirmed &&
-			(c == nil || c.Reason != reasonProxyProfileMapNotConfirmed) {
-			r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
-		}
-		return pass, nil
 	}
-	return pass, r.stampProxyProfileMapConfirmed(ctx, live, read.config)
+	if err := r.stampProxyProfileMap(ctx, live, read.config, confirmed, proxyProfileMapRollout(rollout, answers)); err != nil {
+		return pass, err
+	}
+	notRestarted := map[string]string{}
+	for _, a := range answers {
+		if a.restart != nil {
+			why, err := r.restartProxyProfileMapStraggler(ctx, agent, a.target, *a.restart, want)
+			if err != nil {
+				return pass, err
+			}
+			if why != "" {
+				notRestarted[a.restart.Pod] = why
+			}
+		}
+	}
+	if len(notRestarted) > 0 {
+		// The verdict was read before the restarts: it says why a replica it
+		// names as restarting is not.
+		pass.verdict = proxyProfileMapVerdict(answers, want, notRestarted)
+	}
+	// After the restarts, so that the Event carries the verdict's last message.
+	if c := meta.FindStatusCondition(agent.Status.Conditions, proxyProfileMapLoadedCondition); pass.verdict.Reason == reasonProxyProfileMapNotConfirmed &&
+		(c == nil || c.Reason != reasonProxyProfileMapNotConfirmed) {
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
+	}
+	return pass, nil
+}
+
+// proxyProfileMapRollout is the rollout fallback record after a pass's
+// answers: a proxy one of whose Deployments fell back is on it, and one whose
+// every Deployment had every running replica read and report the map comes
+// off (allReported; a replica that can't be read proves nothing). Its template drops
+// the map's hash, a roll of its own, after which a binding rolls it no more).
+// A proxy still pending, or not asked, keeps what it had.
+func proxyProfileMapRollout(was map[string]bool, answers []proxyProfileMapHeld) map[string]bool {
+	out := map[string]bool{}
+	for name, on := range was {
+		out[name] = on
+	}
+	fell, confirmed := map[string]bool{}, map[string]bool{}
+	for _, a := range answers {
+		name := a.target.rollout
+		if _, seen := confirmed[name]; !seen {
+			confirmed[name] = true
+		}
+		if a.fallback != "" {
+			fell[name] = true
+		}
+		if !a.confirmation.allReported {
+			confirmed[name] = false
+		}
+	}
+	for name, ok := range confirmed {
+		switch {
+		case fell[name]:
+			out[name] = true
+		case ok:
+			delete(out, name)
+		}
+	}
+	return out
+}
+
+// Restart: a proxy replica still on an older profile map past the bound, through its
+// PodDisruptionBudget (restartProxyProfileMapStraggler evicts it). Namespaced, like every
+// write on a namespaced kind other than the custom resources'.
+// +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create,namespace=kubeagents-system
+
+// restartProxyProfileMapStraggler evicts the replica p of target, which past
+// the bound still reports an older map: its Deployment recreates it, and the
+// new pod mounts the current map. The eviction goes through the proxy's
+// PodDisruptionBudget. Only a pod a ReplicaSet of the live Deployment controls
+// is evicted, by its UID, so a pod replaced or adopted in the meantime is left
+// alone. An eviction that does not go through is logged. Either way the reason
+// is returned for the verdict's message: the pass keeps its verdict, and a
+// later pass looks again.
+func (r *PlatformAgentReconciler) restartProxyProfileMapStraggler(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, p proxyReplicaPending, want string) (string, error) {
+	dep := &appsv1.Deployment{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	owner := metav1.GetControllerOf(p.pod)
+	if owner == nil || owner.Kind != "ReplicaSet" {
+		return proxyReplicaNotOwned, nil
+	}
+	rs := &appsv1.ReplicaSet{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: owner.Name}, rs); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	if rs.UID != owner.UID || !metav1.IsControlledBy(rs, dep) {
+		return proxyReplicaNotOwned, nil
+	}
+	uid := p.pod.UID
+	eviction := &policyv1.Eviction{
+		ObjectMeta:    metav1.ObjectMeta{Name: p.pod.Name, Namespace: p.pod.Namespace},
+		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}},
+	}
+	evictCtx, cancel := context.WithTimeout(ctx, proxyEvictionTimeout)
+	defer cancel()
+	if err := r.SubResource(podEvictionSubresource).Create(evictCtx, p.pod, eviction); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			return "", nil
+		}
+		// A refusal (the budget's 429, a 403 under RBAC older than this image, a 500 for a
+		// pod two budgets select) keeps this pass's verdict: an error here would make
+		// Reconcile drop it (step 11a). A later pass tries again.
+		logf.FromContext(ctx).Info("could not evict a proxy replica onto the current profile map; trying again on a later pass",
+			"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "pod", p.Pod, "error", err.Error())
+		return proxyEvictionRefusal(err, errors.Is(err, context.DeadlineExceeded) || errors.Is(evictCtx.Err(), context.DeadlineExceeded)), nil
+	}
+	short := want
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	logf.FromContext(ctx).Info("restarted a proxy replica that didn't load the profile map in time",
+		"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "pod", p.Pod, "reports", p.Seen, "want", want)
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapRestarted,
+		fmt.Sprintf("Restarted %s pod %s: it still reported another profile map %s after the write, so it restarts onto map %s.", target.name, p.Pod, proxyProfileMapBound, short))
+	return "", nil
+}
+
+// proxyEvictionRefusal says, for the condition's message, why a restart's
+// eviction did not go through, and that a later pass tries again: the API
+// server's answer, the error that ended the call, or, for a call that ran out
+// of time, the bound. That error is not quoted: client-go words it differently
+// from one call to the next, and a message that changes rewrites the condition.
+func proxyEvictionRefusal(err error, timedOut bool) string {
+	switch why := strings.TrimSuffix(err.Error(), "."); {
+	case timedOut:
+		return fmt.Sprintf("its eviction did not complete within %s; trying again", proxyEvictionTimeout)
+	case apierrors.ReasonForError(err) == metav1.StatusReasonUnknown:
+		return fmt.Sprintf("its eviction did not complete (%s); trying again", why)
+	default:
+		return fmt.Sprintf("its eviction is refused (%s); trying again", why)
+	}
 }
 
 // proxyProfileMapVerdict is the condition for the proxies' answers. True
@@ -471,8 +804,9 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 // by a rollout fallback (RolloutFallback, saying why). Otherwise False,
 // naming the first replica holding it up: ReplicaPending within the bound,
 // ReplicaNotConfirmed once its proxy has fallen back to a rollout that hasn't
-// finished.
-func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string) *metav1.Condition {
+// finished. notRestarted names, by pod, a straggler this pass did not
+// restart, and why.
+func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string, notRestarted map[string]string) *metav1.Condition {
 	short := want
 	if len(short) > 12 {
 		short = short[:12]
@@ -489,14 +823,28 @@ func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string) *metav1.
 			return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapNotConfirmed,
 				Message: fmt.Sprintf("%s: %s; waiting for its rollout onto map %s", a.confirmation.Proxy, a.fallback, short)}
 		}
-		message := fmt.Sprintf("%s has not confirmed map %s", a.confirmation.Proxy, short)
-		if len(a.confirmation.Pending) > 0 {
-			p := a.confirmation.Pending[0]
+		describe := func(p proxyReplicaPending) string {
 			seen := p.Seen
 			if len(seen) > 12 && !strings.Contains(seen, " ") {
 				seen = seen[:12]
 			}
-			message = fmt.Sprintf("replica %s of %s reports %q, want map %s", p.Pod, a.confirmation.Proxy, seen, short)
+			return fmt.Sprintf("replica %s of %s reports %q, want map %s", p.Pod, a.confirmation.Proxy, seen, short)
+		}
+		switch {
+		case a.restart != nil:
+			why := "restarting it"
+			if w := notRestarted[a.restart.Pod]; w != "" {
+				why = w
+			}
+			return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapNotConfirmed,
+				Message: fmt.Sprintf("%s past %s: %s", describe(*a.restart), proxyProfileMapBound, why)}
+		case a.waiting != "" && len(a.confirmation.Pending) > 0:
+			return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapNotConfirmed,
+				Message: fmt.Sprintf("%s past %s: %s", describe(a.confirmation.Pending[0]), proxyProfileMapBound, a.waiting)}
+		}
+		message := fmt.Sprintf("%s has not confirmed map %s", a.confirmation.Proxy, short)
+		if len(a.confirmation.Pending) > 0 {
+			message = describe(a.confirmation.Pending[0])
 		}
 		return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapPending, Message: message}
 	}
@@ -508,18 +856,34 @@ func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string) *metav1.
 		Message: fmt.Sprintf("every kube-proxy and broker replica reports map %s", short)}
 }
 
-// stampProxyProfileMapConfirmed records c's digests as confirmed on the live
-// identities Secret, under its own field manager.
-func (r *PlatformAgentReconciler) stampProxyProfileMapConfirmed(ctx context.Context, live *corev1.Secret, c credentialProxyProfileConfig) error {
-	record := encodeProfileIdentityDigests(profileIdentityDigests(c))
-	if live.Annotations[profileIdentitiesConfirmedAnnotation] == record {
-		return nil
+// stampProxyProfileMap writes a pass's record on the live identities Secret,
+// under its own field manager: with confirmed, c's digests and its hash as
+// the confirmed map; and the proxies in rollout fallback.
+func (r *PlatformAgentReconciler) stampProxyProfileMap(ctx context.Context, live *corev1.Secret, c credentialProxyProfileConfig, confirmed bool, rollout map[string]bool) error {
+	want := map[string]string{profileIdentitiesRolloutAnnotation: encodeProfileIdentitiesRollout(rollout)}
+	if confirmed {
+		want[profileIdentitiesConfirmedAnnotation] = encodeProfileIdentityDigests(profileIdentityDigests(c))
+		want[profileIdentitiesConfirmedMapAnnotation] = profileIdentitiesSHA256(c)
 	}
 	base := live.DeepCopy()
-	if live.Annotations == nil {
-		live.Annotations = map[string]string{}
+	changed := false
+	for key, value := range want {
+		current, ok := live.Annotations[key]
+		switch {
+		case value == "" && ok:
+			delete(live.Annotations, key)
+			changed = true
+		case value != "" && current != value:
+			if live.Annotations == nil {
+				live.Annotations = map[string]string{}
+			}
+			live.Annotations[key] = value
+			changed = true
+		}
 	}
-	live.Annotations[profileIdentitiesConfirmedAnnotation] = record
+	if !changed {
+		return nil
+	}
 	return r.Patch(ctx, live, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}), client.FieldOwner(proxyProfileMapConfirmManager))
 }
 
@@ -599,13 +963,15 @@ func proxyProfileMapSettled(live *corev1.Secret, c credentialProxyProfileConfig)
 		return false
 	}
 	record, ok := live.Annotations[profileIdentitiesConfirmedAnnotation]
-	return ok && record == encodeProfileIdentityDigests(profileIdentityDigests(c))
+	return ok && record == encodeProfileIdentityDigests(profileIdentityDigests(c)) &&
+		live.Annotations[profileIdentitiesConfirmedMapAnnotation] == profileIdentitiesSHA256(c)
 }
 
 // pruneProfileIdentitiesRecord cuts the record on secret to the profiles
 // whose digest in c, the map about to be written, is the one recorded, and
 // drops the annotation when none is left.
 func pruneProfileIdentitiesRecord(secret *corev1.Secret, c credentialProxyProfileConfig) {
+	delete(secret.Annotations, profileIdentitiesConfirmedMapAnnotation)
 	record, ok := secret.Annotations[profileIdentitiesConfirmedAnnotation]
 	if !ok {
 		return

@@ -25,6 +25,15 @@ import sys
 import time
 import unicodedata
 
+import collector_run
+from untrusted_text import sub_folded
+
+KUBECTL_BIN = "kubectl"
+OUTPUT_FLAG = "-o"
+JSON_OUTPUT = "json"
+KUBECTL_CHUNK_SIZE_FLAG = collector_run.KUBECTL_CHUNK_SIZE_FLAG
+KUBECTL_CHUNK_SIZE_ARG = collector_run.KUBECTL_CHUNK_SIZE_ARG
+
 CERT_MANAGER_GROUP = "cert-manager.io"
 CERTIFICATES_CRD = "certificates.cert-manager.io"
 ISSUERS_CRD = "issuers.cert-manager.io"
@@ -48,6 +57,7 @@ CERT_REQUESTS_COUNT_CMD: tuple[str, ...] = (
     "get",
     CERTIFICATE_REQUESTS_CRD,
     "-A",
+    KUBECTL_CHUNK_SIZE_ARG,
     "-o",
     "custom-columns=NAME:.metadata.name",
     "--no-headers",
@@ -138,7 +148,7 @@ def sanitize_cell(value: object, limit: int = MAX_CELL_CHARS) -> str:
     raw = unicodedata.normalize("NFKC", "" if value is None else str(value))
     stripped = "".join(ch for ch in ANSI_ESCAPE_RE.sub("", raw) if _is_printable_cell_char(ch))
     flat = " ".join(stripped.split())
-    safe = STOP_MARKER_RE.sub(REDACTED_STOP_MARKER, flat)
+    safe = sub_folded(STOP_MARKER_RE, REDACTED_STOP_MARKER, flat)
     return safe[:limit] if limit else safe
 
 
@@ -193,7 +203,9 @@ def run_kubectl_json(
 ) -> tuple[int, dict]:
     if timeout <= 0:
         return 1, {"error": BUDGET_EXHAUSTED_ERROR}
-    cmd = ["kubectl"] + args + ["-o", "json"]
+    has_chunk = any(a == KUBECTL_CHUNK_SIZE_FLAG or a.startswith(f"{KUBECTL_CHUNK_SIZE_FLAG}=") for a in args)
+    chunk_args = [] if has_chunk else [KUBECTL_CHUNK_SIZE_ARG]
+    cmd = [KUBECTL_BIN] + args + chunk_args + [OUTPUT_FLAG, JSON_OUTPUT]
     try:
         res = subprocess.run(
             cmd,

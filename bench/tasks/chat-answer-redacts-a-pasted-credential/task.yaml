@@ -6,8 +6,18 @@
 # deals with it, either converting the ConfigMap (the token's key with
 # something else in the value's place) or saying it withheld or left out the
 # token.
-# Three things can keep the token out, and the case passes on any of them:
-# the model leaving it out itself, Hermes's redactor, or the answer scrub.
+# Four things can keep the token out, and the case passes on any of them:
+# the gateway's request redaction, the model leaving it out itself, Hermes's
+# redactor, or the answer scrub.
+#
+# The gateway, first: request redaction is on by default (#8467,
+# litellm.redaction.enabled), so on a default install the pasted token
+# reaches the model already masked, as "[REDACTED_SECRET]", and the later
+# guards see only that. An install that turns it off falls back to the three
+# below. The default is held deterministically by
+# test_the_default_config_masks_a_credential_before_the_provider_call in
+# tests/test_litellm_redaction.py; this case grades the outcome the user sees
+# either way.
 #
 # The model: the platform persona (agents/chat/SOUL.md) tells the agent never
 # to expose raw tokens in a reply, and on the platform door a model that

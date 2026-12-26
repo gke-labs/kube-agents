@@ -140,7 +140,7 @@ def due(prior: pathlib.Path, now: datetime) -> bool:
     return True
 
 
-def main(argv=None, runner=subprocess.run, opener=urllib.request.urlopen) -> int:
+def main(argv=None, runner=subprocess.run, opener=urllib.request.urlopen, now: datetime | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", type=pathlib.Path, required=True)
     parser.add_argument("--env", action="append", default=[], metavar="NAME=PROJECT")
@@ -148,7 +148,7 @@ def main(argv=None, runner=subprocess.run, opener=urllib.request.urlopen) -> int
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--token-command", default=DEFAULT_TOKEN_COMMAND)
     args = parser.parse_args(argv)
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     if not due(args.prior, now):
         return 0
     token = access_token(args.token_command, runner)

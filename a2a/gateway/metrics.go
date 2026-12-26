@@ -71,6 +71,28 @@ const (
 	teamsIngressLagName     = "teams_ingress_lag_seconds"
 	chatMessagesName        = "chat_messages_total"
 	notifyMarksDroppedName  = "notify_marks_dropped_total"
+	// runStepsWriteFailuresName counts the run steps records (#10231) the
+	// gateway could not write, by reason (run_steps.go).
+	runStepsWriteFailuresName = "run_steps_write_failures_total"
+	// childResultsScrubbedName counts the child results the gateway's own
+	// scrub changed on their way to a parent (#9807), by path.
+	childResultsScrubbedName = "child_results_scrubbed_total"
+	// scrubPathChildResult, scrubPathWake, scrubPathFanOut and
+	// scrubPathPrimer are the scrub counter's path label: a profile
+	// parent's .in (publishChildResult), a session parent's wake
+	// (wakeSession), a fan-out's wake (batchChildEnded) and a re-spawned
+	// parent's rehydration primer (buildRehydrationPrimer).
+	scrubPathChildResult = "child_result"
+	scrubPathWake        = "wake"
+	scrubPathFanOut      = "fanout"
+	scrubPathPrimer      = "primer"
+	// capEntriesSignedName is the gateway's own statement of how it mints
+	// capability entries (#9150 step 2): 1 when the capability signing seed
+	// is configured, so every mint is signed or fails and none is unsigned;
+	// 0 when it isn't, so mints are unsigned. The operator records the
+	// signed-since gate only while every gateway replica reports 1. A
+	// gateway older than this exports no such series.
+	capEntriesSignedName = "cap_entries_signed"
 	// messagesInboundName counts the chat messages the gateway accepted as
 	// turns, by platform: the next-mode half of status.usage's
 	// chatMessagesInboundTotal, which the chat_metrics plugin counts for the
@@ -91,6 +113,15 @@ const (
 	// session_store plugin's count for the Hermes-side ingress
 	// (docs/designs/usage-counters-producer.md).
 	sessionsName = "sessions_total"
+	// eventReportsName counts event trigger reports settled by the gateway, by
+	// trigger and status, at most once per settled outcome after this process
+	// wins its record write (a gateway that stops between the store write and
+	// the increment, or recovers a lost write ack via read-back, does not count
+	// that outcome, so totals can undercount slightly and never overcount);
+	// the operator's usage poller folds trigger="event-watcher/ccc-stockout"
+	// into status.usage's stockoutReportsPostedTotal and
+	// stockoutReportsStoredNoHomeTotal (docs/designs/usage-counters-producer.md).
+	eventReportsName = "event_reports_total"
 	// processStartTimeName is the gauge the operator's usage poller reads to
 	// tell a gateway that restarted in place from a counter that fell for
 	// another reason: the Go process collector's name, but captured once at
@@ -156,6 +187,16 @@ const (
 	labelKind     = "kind"
 	labelWindow   = "window"
 	labelMethod   = "method"
+	labelReason   = "reason"
+	labelTrigger  = "trigger"
+	labelStatus   = "status"
+	// The trigger label's closed allowlist on event_reports_total: the
+	// built-in watcher event triggers, never a cluster, ComputeClass,
+	// webhook sender or session value. Any other event trigger (including
+	// alert-webhook/<sender>) lands under metricsLabelOther.
+	eventTriggerCCCStockout = "event-watcher/ccc-stockout"
+	eventTriggerK8sEvent    = "event-watcher/k8s-event"
+	eventTriggerGitopsDrift = "drift-detector/gitops-drift"
 	// The Slack API outcomes: ok (a 2xx), rate_limited (a 429) and error
 	// (any other status, or no response at all). Slack answers most API
 	// errors 200 with ok false; those read ok here, as the call's latency
@@ -273,6 +314,16 @@ var (
 	metricsRatings         = []string{FeedbackUp, FeedbackDown}
 	metricsAnswers         = []string{answerReply, answerCard}
 	metricsPostKinds       = []string{postKindAlert, postKindReport}
+	metricsScrubPaths      = []string{scrubPathChildResult, scrubPathWake, scrubPathFanOut, scrubPathPrimer}
+	// metricsEventReportTriggers and metricsEventReportStatuses are the closed
+	// lists for event_reports_total. Every combination (other included) is
+	// initialized at zero; non-settled statuses (posting, scheduled_delivery)
+	// are never counted on this series.
+	metricsEventReportTriggers = []string{eventTriggerCCCStockout, eventTriggerK8sEvent, eventTriggerGitopsDrift}
+	metricsEventReportStatuses = []string{
+		scheduledPosted, scheduledLocal, scheduledStoredNoHome,
+		scheduledPostFailed, scheduledPostUnknown, scheduledSilent, scheduledNoDelivery,
+	}
 	// metricsRatedPlatforms are the backends that draw rating controls on
 	// the posts the agent makes on its own, each given a zero
 	// post_feedback_total series per rating and kind;
@@ -327,30 +378,37 @@ var (
 // asked for. A nil *Metrics is valid and counts nothing, so an adapter built
 // without one (a test, an embedder) needs no guard at each call.
 type Metrics struct {
-	registry            *prometheus.Registry
-	taskTerminals       *prometheus.CounterVec
-	gchatEventsReceived prometheus.Counter
-	gchatPulls          *prometheus.CounterVec
-	gchatAPIDuration    *prometheus.HistogramVec
-	gchatRateLimited    *prometheus.CounterVec
-	teamsEventsReceived prometheus.Counter
-	teamsPulls          *prometheus.CounterVec
-	teamsAPIDuration    *prometheus.HistogramVec
-	teamsRateLimited    *prometheus.CounterVec
-	teamsIngressLag     *prometheus.HistogramVec
-	chatMessages        *prometheus.CounterVec
-	notifyMarksDropped  prometheus.Counter
-	messagesInbound     *prometheus.CounterVec
-	answerFeedback      *prometheus.CounterVec
-	postFeedback        *prometheus.CounterVec
-	sessions            *prometheus.CounterVec
-	slackIngressLag     *prometheus.HistogramVec
-	slackAPIDuration    *prometheus.HistogramVec
-	slackFirstAckSecs   *prometheus.HistogramVec
-	slackRateLimited    *prometheus.CounterVec
+	registry             *prometheus.Registry
+	taskTerminals        *prometheus.CounterVec
+	gchatEventsReceived  prometheus.Counter
+	gchatPulls           *prometheus.CounterVec
+	gchatAPIDuration     *prometheus.HistogramVec
+	gchatRateLimited     *prometheus.CounterVec
+	teamsEventsReceived  prometheus.Counter
+	teamsPulls           *prometheus.CounterVec
+	teamsAPIDuration     *prometheus.HistogramVec
+	teamsRateLimited     *prometheus.CounterVec
+	teamsIngressLag      *prometheus.HistogramVec
+	chatMessages         *prometheus.CounterVec
+	notifyMarksDropped   prometheus.Counter
+	childResultsScrubbed *prometheus.CounterVec
+	runStepsFailures     *prometheus.CounterVec
+	messagesInbound      *prometheus.CounterVec
+	answerFeedback       *prometheus.CounterVec
+	postFeedback         *prometheus.CounterVec
+	sessions             *prometheus.CounterVec
+	eventReports         *prometheus.CounterVec
+	slackIngressLag      *prometheus.HistogramVec
+	slackAPIDuration     *prometheus.HistogramVec
+	slackFirstAckSecs    *prometheus.HistogramVec
+	slackRateLimited     *prometheus.CounterVec
 	// processStart is processStartTimeName, set once in NewMetrics and constant
 	// for the life of the process by construction.
 	processStart prometheus.Gauge
+	// capSigned is capEntriesSignedName's value plus one: 0 until New
+	// records it, so the series serves no sample before then rather than a
+	// false 0; 1 for unsigned mints; 2 for signed ones.
+	capSigned atomic.Int32
 	// peopleSource is the people desk's count, set once the count is on;
 	// unset, the people gauge serves no sample.
 	peopleSource atomic.Pointer[peopleCount]
@@ -576,6 +634,18 @@ func NewMetrics() *Metrics {
 			Name:      notifyMarksDroppedName,
 			Help:      "Conversation notify marks dropped because no chain could be named for them (the notify carried no update key bound to one) while a chain was running in the conversation.",
 		}),
+		childResultsScrubbed: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      childResultsScrubbedName,
+			Help:      "Times the gateway's scrub changed a child's text on its way to a parent, by path: child_result (a profile parent's .in), wake (a session parent's wake), fanout (a fan-out's wake) or primer (a re-spawned parent's rehydration primer). Each scrub counts, so a resend, a heal or a replay of the same text counts again; a non-zero rate means an executor's own scrub let something through, or the two sides disagree on a rule.",
+		}, []string{"path"}),
+		runStepsFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      runStepsWriteFailuresName,
+			Help:      "Finished unattended runs whose steps record (SCHEDULED_RUN_STEPS or EVENT_RUN_STEPS) the gateway could not write, by reason: tasks_read (TASKS did not give the run's events), missing_bucket, refused (the bus's nats.conf lacks the gateway's grant on the bucket, as when the gateway rolled ahead of the operator), full (the bucket is full), timeout, too_large, other. missing_bucket and refused both mean the operator that provisions the buckets and their grants has not rolled out yet. The run's report is written either way.",
+		}, []string{labelReason}),
 		messagesInbound: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -600,6 +670,12 @@ func NewMetrics() *Metrics {
 			Name:      sessionsName,
 			Help:      "Conversations the gateway minted a session for, by the platform of the first message (googlechat, slack, teams, discord, console, other); a conversation is counted once, and a door's are not chat and are not counted.",
 		}, []string{labelPlatform}),
+		eventReports: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      eventReportsName,
+			Help:      "Event trigger reports settled by the gateway, counted at most once per settled outcome after this process wins its record write (a stop between write and increment or a lost write ack can undercount slightly, never overcount), by trigger (event-watcher/ccc-stockout, event-watcher/k8s-event, drift-detector/gitops-drift, other) and status (posted, local, stored_no_home, post_failed, post_unknown, silent, no_delivery, other).",
+		}, []string{labelTrigger, labelStatus}),
 		slackIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -651,9 +727,20 @@ func NewMetrics() *Metrics {
 		namesLoaded: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileNamesLoadedName), profileNamesLoadedHelp, nil, nil),
 		drops:       prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, profileDropsName), profileDropsHelp, nil, nil),
 	}
-	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
+	capSigned := &capSignedCollector{
+		m:    m,
+		desc: prometheus.NewDesc(prometheus.BuildFQName(metricsNamespace, metricsSubsystem, capEntriesSignedName), "1 when every capability entry this gateway mints is signed (the capability signing seed is configured; a mint that can't sign fails), 0 when its mints are unsigned.", nil, nil),
+	}
+	m.registry.MustRegister(capSigned)
+	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.runStepsFailures, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.eventReports, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
+	}
+	for _, path := range metricsScrubPaths {
+		m.childResultsScrubbed.WithLabelValues(path)
+	}
+	for _, reason := range metricsRunStepsReasons {
+		m.runStepsFailures.WithLabelValues(reason)
 	}
 	for _, platform := range append(append([]string(nil), metricsPlatforms...), metricsLabelOther) {
 		m.messagesInbound.WithLabelValues(platform)
@@ -684,7 +771,45 @@ func NewMetrics() *Metrics {
 			}
 		}
 	}
+	for _, trigger := range append(append([]string(nil), metricsEventReportTriggers...), metricsLabelOther) {
+		for _, status := range append(append([]string(nil), metricsEventReportStatuses...), metricsLabelOther) {
+			m.eventReports.WithLabelValues(trigger, status)
+		}
+	}
 	return m
+}
+
+// capSignedCollector serves capEntriesSignedName once it is recorded.
+type capSignedCollector struct {
+	m    *Metrics
+	desc *prometheus.Desc
+}
+
+// Describe sends the series' one Desc.
+func (c *capSignedCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+// Collect emits the series once setCapEntriesSigned has run.
+func (c *capSignedCollector) Collect(ch chan<- prometheus.Metric) {
+	v := c.m.capSigned.Load()
+	if v == 0 {
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(v-1))
+}
+
+// setCapEntriesSigned records whether this gateway's capability mints are
+// signed.
+func (m *Metrics) setCapEntriesSigned(signed bool) {
+	if m == nil {
+		return
+	}
+	if signed {
+		m.capSigned.Store(2)
+		return
+	}
+	m.capSigned.Store(1)
 }
 
 // setPeopleSource makes fn the people gauge's source.
@@ -796,6 +921,24 @@ func (m *Metrics) notifyMarkDropped() {
 		return
 	}
 	m.notifyMarksDropped.Inc()
+}
+
+// runStepsWriteFailed counts one run steps record not written, under its
+// reason, one of metricsRunStepsReasons.
+func (m *Metrics) runStepsWriteFailed(reason string) {
+	if m == nil {
+		return
+	}
+	m.runStepsFailures.WithLabelValues(reason).Inc()
+}
+
+// childResultScrubbed counts one scrub that changed a child's text, under its
+// route: one of metricsScrubPaths.
+func (m *Metrics) childResultScrubbed(path string) {
+	if m == nil {
+		return
+	}
+	m.childResultsScrubbed.WithLabelValues(path).Inc()
 }
 
 // messageInbound counts one accepted chat message under its platform.
@@ -985,4 +1128,32 @@ func (m *Metrics) postRated(platform, rating, kind string) {
 		kind = metricsLabelOther
 	}
 	m.postFeedback.WithLabelValues(platform, rating, kind).Inc()
+}
+
+// eventReportSettled counts one event trigger report after this process wins
+// the store write for its settled outcome (at most once; a stop before the
+// increment or a lost write ack undercounts rather than overcounts). Both
+// labels come from closed lists; anything outside them lands under other so no
+// cluster, ComputeClass, sender or session value can become a label value.
+func (m *Metrics) eventReportSettled(trigger, status string) {
+	if m == nil {
+		return
+	}
+	m.eventReports.WithLabelValues(metricsEventReportTriggerLabel(trigger), metricsEventReportStatusLabel(status)).Inc()
+}
+
+// metricsEventReportTriggerLabel is trigger if the closed list has it, else other.
+func metricsEventReportTriggerLabel(trigger string) string {
+	if slices.Contains(metricsEventReportTriggers, trigger) {
+		return trigger
+	}
+	return metricsLabelOther
+}
+
+// metricsEventReportStatusLabel is status if the closed list has it, else other.
+func metricsEventReportStatusLabel(status string) string {
+	if slices.Contains(metricsEventReportStatuses, status) {
+		return status
+	}
+	return metricsLabelOther
 }

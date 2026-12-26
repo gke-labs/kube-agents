@@ -23,7 +23,10 @@ import (
 // the click into a text turn from
 // the clicker, as the Slack adapter does (slack_interactive.go): its text is
 // the choice's reply, handed to the gateway like a typed message, so it
-// passes the allowlist like one and carries no intent of its own. Once the
+// passes the allowlist like one and carries no intent of its own. An
+// incident option that an earlier release drew still sends its label ahead of
+// its fixed option reply; where the adapter has that label, the turn is the
+// reply alone (chattext.CutLedOptionReply). Once the
 // gateway says the clicker is verified (VerifiedObserver), the clicked
 // message is rewritten: its choice buttons go, its link buttons stay, and
 // "✓ <name>: <label>" is added under its text, the clicker named by their
@@ -416,13 +419,18 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		bound := a.clickConversationLocked(ev)
 		a.rememberUserLocked(click.User)
 		a.mu.Unlock()
+		// The clicker's user name travels beside the email, for the line a
+		// refused answer tells them alone (InboundMessage.Viewer), as a
+		// Stop press's does (gchat_stop.go).
 		return InboundMessage{
-			Conversation: bound,
-			Kind:         kind,
-			AuthorID:     click.User.Email,
-			MessageID:    id,
-			Text:         reply,
-			Click:        true,
+			Conversation:   bound,
+			Kind:           kind,
+			AuthorID:       click.User.Email,
+			MessageID:      id,
+			Text:           reply,
+			Click:          true,
+			GatewayPressOn: ev.Message.Name,
+			Viewer:         gatewayPressViewer(click.User.Name),
 		}, ""
 	}
 	if ux.answered[ev.Message.Name] {
@@ -458,6 +466,10 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 	// email from here, as after a typed message.
 	a.rememberUserLocked(click.User)
 	a.mu.Unlock()
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	// With no label found for the button, the reply stays as it came.
+	reply = chattext.CutLedOptionReply(reply, p.label)
 	return InboundMessage{
 		Conversation: bound,
 		Kind:         kind,
@@ -465,7 +477,24 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		MessageID:    id,
 		Text:         reply,
 		Click:        true,
+		Clicked:      ev.Message.Name,
+		// The mark of a card held to its thread's newest report is one of
+		// the clicked button's parameters (gchatChatParamNewestOnly), in
+		// either wire layout. The parameters are the event's, so this is
+		// never authority: the gateway holds the click to the stricter rule,
+		// or to the rule of each click when the mark is absent (routeTurn).
+		NewestOnly: click.Parameters[gchatChatParamNewestOnly] == gchatChatParamNewestOnlyValue,
 	}, ""
+}
+
+// gatewayPressViewer is a gateway-owned press's clicker as Chat addresses a
+// private message (InboundMessage.Viewer), as the Stop press reads it: a
+// name that is not a user's is no viewer.
+func gatewayPressViewer(name string) string {
+	if !strings.HasPrefix(name, gchatUsersToken) {
+		return ""
+	}
+	return name
 }
 
 // clickConversationLocked is the conversation a click on ev's message binds

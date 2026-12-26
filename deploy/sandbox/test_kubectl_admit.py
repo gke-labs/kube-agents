@@ -41,14 +41,14 @@ TABLE = {"tiers": {
     }, "other": {"peak_mib": 256}},
 }}
 # The one pin that may run ahead of the cost table, as (the image's KUBECTL_VERSION, the kubectl the
-# table may still be measured with), or None. The image moved to 1.36.7, then to the 1.36.8 patch
-# (no kubectl change in its changelog), while neither tier's reference cluster existed to measure
-# on, so the table keeps its v1.35.10 figures until
+# table may still be measured with), or None. The image moved to 1.36.7, to the 1.36.8 patch, and
+# then to 1.38.0 for its security corrections, while neither tier's reference cluster existed to
+# measure on, so the table keeps its v1.35.10 figures until
 # https://github.com/gke-labs/kube-agents/issues/8113 measures it again. It admits this pair only:
 # another pin, or another table version, fails as before, so a bump passes only by an edit of this
 # line that a reviewer sees, with its reason here. The re-profile sets this to None in the same
 # change; a table that matches the pin fails while it is set.
-PIN_AHEAD_OF_TABLE = ("1.36.8", "v1.35.10")
+PIN_AHEAD_OF_TABLE = ("1.38.0", "v1.35.10")
 # The images that install kubectl-costs.json beside their kubectl: the sandbox and the session worker.
 TABLE_IMAGE_DOCKERFILES = (
     Path(__file__).with_name("Dockerfile"),
@@ -142,6 +142,8 @@ class KeyTest(unittest.TestCase):
 
     def test_value_flags_before_the_verb_do_not_move_it(self):
         self.assertEqual(key("--vmodule", "x=2", "--kuberc", "f", "get", "pods", "-A"), "get pods cluster table")
+        # kubectl has --proxy-url as a global flag since 1.37: its value is not the verb.
+        self.assertEqual(key("--proxy-url", "http://x", "get", "pods", "-A"), "get pods cluster table")
 
     def test_the_later_spelling_of_a_flag_wins_as_in_kubectl(self):
         cases = [

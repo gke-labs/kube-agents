@@ -103,15 +103,9 @@ const (
 	stageDiagnosing       = "diagnosing"
 	stageOpeningPR        = "opening_pr"
 	stagePRReady          = "pr_ready"
-	stageMergedVerifying  = "merged_verifying"
-	stageVerifiedDeployed = "verified_deployed"
-	stageDeployFailed     = "deploy_failed"
 	stageAwaitingApproval = "awaiting_approval"
 	stageNoFixNeeded      = "no_fix_needed"
 	stageBlocked            = "blocked"
-	lifecycleStateMerged    = "merged"
-	lifecycleClosedUnmerged = "closed_unmerged"
-	prLifecyclePrefix       = "[pr-lifecycle]"
 
 	assigneePlatform      = "platform"
 	assigneePlatformAgent = "platform agent"
@@ -164,7 +158,6 @@ var (
 	kanbanResultPattern   = regexp.MustCompile(`(?ms)\n(?:Result|Reason):\s*(.+?)(?:\n\nThis is an automatic task-status notification|\z)`)
 	titleClusterPattern     = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
 	gkeLocationSuffix       = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
-	prLifecycleStatePattern = regexp.MustCompile(`^\[pr-lifecycle\]\s+state=([a-z_]+)`)
 
 	// summaryKinds are the kinds a channel reads content for.
 	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
@@ -617,8 +610,7 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 		}
 		prRefs = mergePullRequestRefs(prRefs, extractPullRequestRefs(*latest[i].Content)...)
 		trimmedReply := strings.TrimSpace(*latest[i].Content)
-		isNoiseReply := strings.EqualFold(trimmedReply, "[SILENT]") ||
-			strings.HasPrefix(trimmedReply, prLifecyclePrefix)
+		isNoiseReply := strings.EqualFold(trimmedReply, "[SILENT]")
 		if !sawKanban && postKanbanAssistant == "" && !isNoiseReply {
 			postKanbanAssistant = trimmedReply
 		}
@@ -685,7 +677,6 @@ func (s *server) derivePipelineAndTrace(
 	var unnamedDelegations []*pendingTask
 	var lastTerminalStatus string
 	var lastTerminalTS float64
-	var lastPRLifecycleState string
 	sawUserPrompt := headTruncated
 	msgTS := func(p *float64) float64 {
 		if p != nil {
@@ -696,45 +687,6 @@ func (s *server) derivePipelineAndTrace(
 
 	for _, m := range rows {
 		ts := msgTS(m.Timestamp)
-		if (m.Role == roleUser || m.Role == roleAssistant) && hasText(m) {
-			if lm := prLifecycleStatePattern.FindStringSubmatch(strings.TrimSpace(*m.Content)); lm != nil {
-				st := lm[1]
-				lastPRLifecycleState = st
-				detail := summaryLine(strings.TrimPrefix(strings.TrimSpace(*m.Content), prLifecyclePrefix))
-				if lines := strings.SplitN(strings.TrimSpace(*m.Content), "\n", 2); len(lines) == 2 && strings.TrimSpace(lines[1]) != "" {
-					detail = summaryLine(lines[1])
-				}
-				hopDir := hopModelToPR
-				hopState := traceStateDone
-				hopLabel := "PR lifecycle updated"
-				switch st {
-				case stageMergedVerifying:
-					hopLabel = "PR merged — verifying cluster deployment"
-					hopState = traceStateRunning
-				case stageVerifiedDeployed:
-					hopDir = hopModelToDashboard
-					hopLabel = "Verified deployed on cluster"
-					hopState = traceStateDone
-				case stageDeployFailed:
-					hopDir = hopModelToDashboard
-					hopLabel = "Post-merge deployment failed"
-					hopState = traceStateFailed
-				case lifecycleClosedUnmerged:
-					hopLabel = "PR closed without merging"
-				case lifecycleStateMerged:
-					hopLabel = "PR merged"
-				}
-				hops = append(hops, traceHop{
-					Direction: hopDir,
-					Actor:     "Deploy verifier",
-					Label:     hopLabel,
-					Detail:    detail,
-					State:     hopState,
-					Timestamp: ts,
-				})
-				continue
-			}
-		}
 		if m.Role == roleUser && hasText(m) {
 			if card, ok := s.parseKanbanCard(*m.Content); ok {
 				statusLower := strings.ToLower(strings.TrimSpace(card.Status))
@@ -951,15 +903,6 @@ func (s *server) derivePipelineAndTrace(
 	var active *activeWork
 	var stage string
 	switch {
-	case lastPRLifecycleState == stageVerifiedDeployed:
-		stage = stageVerifiedDeployed
-	case lastPRLifecycleState == stageDeployFailed:
-		stage = stageDeployFailed
-	case lastPRLifecycleState == stageMergedVerifying || lastPRLifecycleState == lifecycleStateMerged:
-		stage = stageMergedVerifying
-		active = &activeWork{Assignee: "Deploy verifier", Stage: stageMergedVerifying}
-	case lastPRLifecycleState == lifecycleClosedUnmerged:
-		stage = stageNoFixNeeded
 	case len(prRefs) > 0 && running == nil:
 		stage = stagePRReady
 	case running != nil:
@@ -1104,6 +1047,12 @@ func (s *server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	if !transcriptIDPattern.MatchString(sid) {
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID has characters a session ID does not use.")
+		return
+	}
+	if s.door != nil && sessionIDPattern.MatchString(sid) {
+		// The console door is on: the console's own thread is the
+		// gateway's conversation.
+		s.doorSessionTranscript(w, r, sid)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), transcriptTimeout)
@@ -1377,7 +1326,9 @@ var knownPlatformSkills = []string{
 	"gke-ai-troubleshooting-node-unresponsive-timeout",
 	"gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
 	"gke-ai-troubleshooting-tpu-metrics-monitoring",
+	"gke-ai-troubleshooting-tpu-mxla-hang",
 	"gke-ai-troubleshooting-tpu-partition-overlap",
+	"gke-ai-troubleshooting-tpu-performance-degradation",
 	"gke-ai-troubleshooting-tpu-reservation-stockout",
 	"gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
 	"gke-ai-troubleshooting-tpu-vbar-oom",
@@ -1389,6 +1340,7 @@ var knownPlatformSkills = []string{
 	"chat-delivery",
 	"cron-runs",
 	"fleet-upgrade-verification",
+	"upgrade-preflight-check",
 	"gce-compute-fleet-audit",
 	"gcp-networking-fabric-audit",
 	"gcp-config-connector",

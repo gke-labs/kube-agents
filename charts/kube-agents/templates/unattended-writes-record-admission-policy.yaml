@@ -1,0 +1,46 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/unattended-writes-record-policy.yaml — do not edit by hand; run `make chart-sync`.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-unattended-writes-record
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["platformagents/status"]
+  matchConditions:
+    - name: is-not-the-operator
+      expression: >-
+        !(request.userInfo.username in [
+          'system:serviceaccount:kubeagents-system:kubeagents-controller',
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'])
+  variables:
+    - name: newHasRecord
+      expression: "has(object.status) && has(object.status.unattendedWrites)"
+    - name: oldHasRecord
+      expression: "has(oldObject.status) && has(oldObject.status.unattendedWrites)"
+  validations:
+    - expression: >-
+        variables.newHasRecord == variables.oldHasRecord &&
+        (!variables.newHasRecord || object.status.unattendedWrites == oldObject.status.unattendedWrites)
+      message: "only the operator may add, change or remove status.unattendedWrites on a PlatformAgent"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-unattended-writes-record
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-unattended-writes-record
+  validationActions: ["Deny"]
+{{- end }}

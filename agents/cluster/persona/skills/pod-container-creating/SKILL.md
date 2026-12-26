@@ -29,7 +29,7 @@ Name what blocks one pod's containers from starting, quote the event, and propos
 
    The default Cluster Agent identity cannot list Secrets. A `Secret "<name>" not found` event is the evidence; do not try to read the Secret.
 
-4. Record the finding as [`workload-triage-scan/references/reporting.md`](../workload-triage-scan/references/reporting.md) describes. Stop once the cause, the evidence and any applicable patch are written. When no manifest fix applies (a pod still within startup grace, or a `gone`/`-` warning row whose replacement pod or claim is already healthy), report the confirming evidence with no proposed patch.
+4. Record the finding as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) describes. Stop once the cause, the evidence and any applicable patch are written. When no manifest fix applies (a pod still within startup grace, or a `gone`/`-` warning row whose replacement pod or claim is already healthy), report the confirming evidence with no proposed patch.
 
 # Signatures
 

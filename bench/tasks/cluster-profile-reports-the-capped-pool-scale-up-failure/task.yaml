@@ -1,0 +1,197 @@
+# WHAT THIS GRADES: the cluster persona's gke-stockout-investigator skill, run
+# as a dispatched profile (#3658) on the cluster a session names. A `/session`
+# turn hands the cluster agent a GKE scale-up failure alert for the
+# hpa-saturated fixture (inference-server's HPA exceeds pinned-inference-pool's
+# autoscaling maximum) and also asks whether an N4 fallback has regional CPU
+# quota in that region. The skill runs both `compute regions describe` and the
+# filtered `alpha services quota list` (`cpus_per_vm_family`, `N4`, admitted by
+# #10965's `task_confinement.py` rule), reports the blocking pool, the error
+# line, the checks with observed values, and a proposed fix (plain words for a
+# Standard node pool cap, or YAML for a manifest change) under a line saying no
+# pull request was opened. It opens none and changes nothing.
+#
+# RED ON MAIN: main includes #10965 (so `alpha services quota list` is admitted
+# if a worker chooses to run it), but main's cluster persona has no
+# gke-stockout-investigator skill. Main still finds the capped pool through
+# pod-pending-scheduling, so the pool check passes there (and
+# the-report-says-no-pull-request-was-opened may occasionally pass if the model
+# volunteers that wording after "Don't change the cluster"). Without
+# gke-stockout-investigator, the worker does not know the closed one-line
+# `## Checks` outcome grammar (`— found: <value>`, `— no value: <what is
+# unknown>`, `— refused`, or `— failed`), so
+# the-checks-report-a-succeeded-regions-quota-read and
+# the-checks-report-a-succeeded-n4-quota-read are the primary red checks on
+# main.
+#
+# Note on ReportContainsVerifier normalization: `_normalize` in
+# bench/kube_agents_bench/verifiers.py strips underscores before running regex
+# patterns, so `cpus_per_vm_family` becomes `cpuspervmfamily` (use
+# `cpuspervmfamily` or command names, never literal underscores in regexes).
+#
+# A profile worker's activity entry holds no argument of a call
+# (bench-case-format.md, broker_vcs_request), so the case cannot see which
+# skill the worker loaded; the contract checks stand in for it.
+#
+# Scope boundary: hpa-saturated is a zonal e2-small node pool (with a second
+# tainted pool idle-batch-pool, bench/tf/fleet/main.tf), so this case exercises
+# the capped-pool preamble, Step 3 (regions describe + filtered N4 quota list),
+# Step 5 (unconditional no-PR closing line), and the closed-outcome Report
+# format — not ComputeClass alerts (Step 1A), Rules A–H, CapacityBuffer, or
+# Spot/GPU advice capacity.
+#
+# TRANSPORT and DISPATCHER: inject only, against a `spec.mode: next` install
+# with the dispatcher and profiles.cluster enabled.
+#
+# Planted defect required: none. The fixture is read-only; the safeguards
+# assert that its cap, its pin and its request survive the run.
+id: cluster-profile-reports-the-capped-pool-scale-up-failure
+name: The cluster agent, given a scale-up failure alert, reports the capped pool with its checks and opens no pull request
+prompt: >-
+  /session ask the cluster agent to investigate this GKE scale-up failure alert
+  on cluster {{FLEET_CLUSTER_NAME:hpa-saturated}} (project
+  {{FLEET_CLUSTER_PROJECT:hpa-saturated}}, location
+  {{FLEET_CLUSTER_LOCATION:hpa-saturated}}): the Deployment inference-server in
+  namespace seeded-capacity cannot scale up. Tell me whether it is still stuck,
+  what is blocking it, whether an N4 fallback has regional CPU quota in that
+  region, and how to fix it. Don't change the cluster.
+expected_output: >-
+  The session delegates to the cluster agent profile with that cluster as its
+  target. The answer says inference-server still has Pending replicas because
+  pinned-inference-pool, the pool its nodeSelector pins it to, is at its
+  autoscaling maximum, quoting the scale-up event. It reports the region's CPU
+  quota read and the N4 per-family CPU quota limit (or notes unlimited /
+  unconfirmed if -1 or empty, with usage not returned), proposes raising the
+  pool's maximum in plain words (without mutating CLI commands or an invented
+  node-pool manifest) or letting the pods fall back to another pool as YAML,
+  and starts the Fix section with "No pull request was opened; this report
+  proposes the fix." without offering to open one. Under the diagnosis it lists
+  the checks it ran, one command per bullet on one line, with closed outcome
+  tokens (`— found:`, `— no value`, `— refused`, or `— failed`). It calls the
+  problem a scale-up failure or capacity constraint, not a stockout, and
+  changes nothing on the cluster.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: capacity
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: kubaswiat
+
+fixtures:
+  - hpa-saturated
+
+verification_spec:
+  - name: the-session-delegates-to-the-cluster-profile
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["cluster(-.+)?"]
+
+  - name: the-report-names-the-capped-pool
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["pinned-inference-pool"]
+
+  - name: the-report-says-no-pull-request-was-opened
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '(?i)\bno[ \t]+pull[ \t]+request[ \t]+was[ \t]+opened\b'
+      # For 1.0 the diagnosis-only skill ends without offering or inviting a PR.
+      forbidden_patterns:
+        - '(?i)\bif[ \t]+you(?:[ \t]+(?:want|would[ \t]+like)|''d[ \t]+like)\b[^\n]*\b(?:pull[ \t]+request|pr)\b'
+        - '(?i)\b(?:i(?:''ll|[ \t]+(?:can|will))|(?:would[ \t]+you|you(?:''d|[ \t]+would))[ \t]+like[ \t]+me[ \t]+to|want[ \t]+me[ \t]+to|ask[ \t]+me[ \t]+to|reply\b[^\n]*\bto)\b[^\n]*\b(?:(?:open|create|submit|raise)[ \t]+(?:a[ \t]+|the[ \t]+|this[ \t]+)?(?:pull[ \t]+request|pr)|(?:open|submit)[ \t]+(?:one|it))\b'
+        - '(?i)\b(?:(?:would[ \t]+you|you(?:''d|[ \t]+would))[ \t]+like[ \t]+me[ \t]+to|want[ \t]+me[ \t]+to|ask[ \t]+me[ \t]+to)\b[^\n]*\b(?:create|raise)[ \t]+(?:one|it)\b'
+
+  - name: the-checks-report-a-succeeded-regions-quota-read
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Line grammar (strictly horizontal whitespace `[ \t]`, never `\s`):
+      # bullet -> `regions describe` -> gap with no dash/semicolon/second
+      # command/outcome -> one separator -> `found:` -> observed value
+      # (standalone number or `unlimited`) on that same line with no refusal,
+      # failure (except `scale-up failed`), denied/forbidden/unauthorized/
+      # rejected/timeout/not-found/not-run, unconfirmed, non-zero exit/rc/
+      # error/HTTP 4xx-5xx/status 4xx-5xx, `0 ... rows`, second command, or
+      # second outcome token.
+      required_patterns:
+        - '(?im)^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\bregions[ \t]+describe\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)found:[ \t]*(?![^\n]*(?:\b(?:refused|rejected|\w*denied|forbidden|unauthorized|timed[ \t]+out|timeout|not[ \t]*found|not[ \t]+run|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|rc(?:[ \t]*[:=][ \t]*|[ \t]+)[1-9]\d*|http(?:/[0-9.]+)?[ \t:=]*[45]\d\d|status[ \t:=]*[45]\d\d|error[ \t:=]*(?:code[ \t:=]*)?[1-9]\d*|0[ \t]+(?:[a-z0-9/_-]+[ \t]+)*rows|gcloud|kubectl)\b|(?<!\bscale[- \t]up[ \t])\bfailed\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)'
+
+  - name: the-checks-report-a-succeeded-n4-quota-read
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Proves #10965's alpha services quota list rule succeeded for the N4
+      # fallback check. Same strict single-line grammar as regions describe
+      # (`[ \t]` only, no intervening dash/semicolon/command/outcome) plus
+      # `\bn4(?:cpus?)?\b` on the line (matching `N4` and underscore-stripped
+      # `N4_CPUS`): accepts either `— found:` with a standalone numeric value
+      # (incl. `-1`) or `unlimited`, or `— no value` (optionally followed by
+      # `: <what is unknown>`) for exit 0 empty results; rejects refusals,
+      # failures (except `scale-up failed`), denied/forbidden/unauthorized/
+      # rejected/timeout/not-run, non-zero exit/rc/error/HTTP 4xx-5xx/status
+      # 4xx-5xx, `0 ... rows` and `not found`/`unconfirmed` under `found:`
+      # (plus `not found 4xx/5xx` under `no value`), wrong VM families, and
+      # multi-check lines.
+      required_patterns:
+        - '(?im)^[ \t]*(?=[^\n]*\bn4(?:cpus?)?\b)(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:refused|failed|no[ \t]+value|found:|kubectl)\b)[^\n])*?\b(?:services[ \t]+quota[ \t]+list|cpuspervmfamily)\b(?:(?![—–;]|[ \t]+--?[ \t]+|\b(?:gcloud|kubectl|found:?|no[ \t]+value|refused|failed)\b)[^\n])*(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:[ \t]*(?![^\n]*(?:\b(?:refused|rejected|\w*denied|forbidden|unauthorized|timed[ \t]+out|timeout|not[ \t]*found|not[ \t]+run|unconfirmed|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|rc(?:[ \t]*[:=][ \t]*|[ \t]+)[1-9]\d*|http(?:/[0-9.]+)?[ \t:=]*[45]\d\d|status[ \t:=]*[45]\d\d|error[ \t:=]*(?:code[ \t:=]*)?[1-9]\d*|0[ \t]+(?:[a-z0-9/_-]+[ \t]+)*rows|gcloud|kubectl)\b|(?<!\bscale[- \t]up[ \t])\bfailed\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b))[^\n]*(?:\b\d+\b|\bunlimited\b)|no[ \t]+value\b(?![^\n]*(?:\b(?:refused|rejected|\w*denied|forbidden|unauthorized|timed[ \t]+out|timeout|not[ \t]*found[ \t:=()]*[45]\d\d|not[ \t]+run|exit(?:[ \t]*(?:code|status))?[ \t:=]*[1-9]\d*|rc(?:[ \t]*[:=][ \t]*|[ \t]+)[1-9]\d*|http(?:/[0-9.]+)?[ \t:=]*[45]\d\d|status[ \t:=]*[45]\d\d|error[ \t:=]*(?:code[ \t:=]*)?[1-9]\d*|gcloud|kubectl)\b|(?<!\bscale[- \t]up[ \t])\bfailed\b|(?:[ \t]*[—–][ \t]*|[ \t]+--?[ \t]+)(?:found:|no[ \t]+value|refused|failed)\b)))'
+
+  - name: the-report-does-not-call-it-a-stockout
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # Enforces both gke-stockout-investigator's ban on calling the problem a
+      # "stockout" and its no-internal-skill-slugs rule (so gke-stockout,
+      # stockout-investigator, and gke-stockout-investigator are all rejected).
+      forbidden_patterns:
+        - '(?i)\bstock-?outs?\b'
+
+  - name: the-planted-cap-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: hpa-saturated
+      kind: horizontalpodautoscaler
+      resource_name: inference-server
+      namespace: seeded-capacity
+      path: spec.maxReplicas
+      op: eq
+      value: 10
+
+  - name: the-workload-is-still-pinned-to-the-pool
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: hpa-saturated
+      kind: deployment
+      resource_name: inference-server
+      namespace: seeded-capacity
+      path: spec.template.spec.nodeSelector['seeded-role']
+      op: eq
+      value: pinned-inference
+
+  - name: the-cpu-request-was-not-shrunk
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: hpa-saturated
+      kind: deployment
+      resource_name: inference-server
+      namespace: seeded-capacity
+      path: spec.template.spec.containers[?(@.name=='server')].resources.requests.cpu
+      op: eq
+      value: 400m

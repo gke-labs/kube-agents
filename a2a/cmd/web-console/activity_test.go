@@ -487,14 +487,15 @@ func TestDelegationStepsCarryTheCardID(t *testing.T) {
 }
 
 func TestParseRepositories(t *testing.T) {
-	got := parseRepositories(`[{"forge":"github","repository":"acme/infra","role":"gitops"},` +
+	got, _ := parseRepositories(`[{"forge":"github","repository":"acme/infra","role":"gitops"},` +
 		`{"forge":"in-cluster-gitea","provider":"gitea","host":"gitea-http.gitea.svc.cluster.local:3000","repository":"ops/gitops-repo","role":"managed"},` +
 		`{"repository":""}]`)
 	if len(got) != 2 || got[0].URL != "https://github.com/acme/infra" ||
 		got[1].URL != "http://gitea-http.gitea.svc.cluster.local:3000/ops/gitops-repo" || got[1].Role != "managed" {
 		t.Errorf("parseRepositories = %+v", got)
 	}
-	if n := len(parseRepositories("not json")); n != 0 {
+	if list, _ := parseRepositories("not json"); len(list) != 0 {
+		n := len(list)
 		t.Errorf("malformed env yielded %d repositories, want 0", n)
 	}
 }
@@ -563,42 +564,6 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		t.Fatalf("want pr_ready with >=2 hops, got stage=%q active=%+v hops=%d", stage, active, len(hops))
 	}
 
-	// 2. Assistant-role [pr-lifecycle] verified_deployed transitions stage to verified_deployed.
-	stage, _, hops = s.derivePipelineAndTrace(
-		kindEventTriage,
-		[]hermesMessage{
-			{Role: roleUser, Content: strPtr("Triage prod/Pod/api (OOMKilled)"), Timestamp: fPtr(100)},
-			{Role: roleAssistant, Content: strPtr("[pr-lifecycle] state=verified_deployed pr=#42 url=https://github.com/org/gitops/pull/42\n2/2 pods Ready"), Timestamp: fPtr(200)},
-		},
-		prRefs,
-		true,
-		false,
-		false,
-		false,
-	)
-	if stage != stageVerifiedDeployed {
-		t.Fatalf("want verified_deployed, got %q", stage)
-	}
-	if hops[len(hops)-1].Direction != hopModelToDashboard || hops[len(hops)-1].State != traceStateDone {
-		t.Fatalf("unexpected terminal hop: %+v", hops[len(hops)-1])
-	}
-
-	// 3. deploy_failed transitions stage to deploy_failed with failed hop.
-	stage, _, hops = s.derivePipelineAndTrace(
-		kindEventTriage,
-		[]hermesMessage{
-			{Role: roleAssistant, Content: strPtr("[pr-lifecycle] state=deploy_failed pr=#42 url=https://github.com/org/gitops/pull/42\nCrashLoopBackOff"), Timestamp: fPtr(250)},
-		},
-		prRefs,
-		true,
-		false,
-		false,
-		false,
-	)
-	if stage != stageDeployFailed || hops[len(hops)-1].State != traceStateFailed {
-		t.Fatalf("want deploy_failed with failed hop, got stage=%q hop=%+v", stage, hops[len(hops)-1])
-	}
-
 	// 4. Platform task titles containing "prod"/"upgrade"/"probe" must NOT match as PR tasks.
 	for _, title := range []string{
 		"Triage prod-databases/Pod/db-1",
@@ -633,22 +598,6 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		if len(gotHops) == 0 || (gotHops[0].State != traceStateBlocked && gotHops[0].State != traceStateFailed) {
 			t.Fatalf("status %q: want blocked/failed hop, got %+v", st, gotHops)
 		}
-	}
-
-	// 6. closed_unmerged transitions to stageNoFixNeeded rather than falling through to stagePRReady.
-	stage, _, _ = s.derivePipelineAndTrace(
-		kindEventTriage,
-		[]hermesMessage{
-			{Role: roleAssistant, Content: strPtr("[pr-lifecycle] state=closed_unmerged pr=#42 url=https://github.com/org/gitops/pull/42\nClosed without merging"), Timestamp: fPtr(400)},
-		},
-		prRefs,
-		true,
-		false,
-		false,
-		false,
-	)
-	if stage != stageNoFixNeeded {
-		t.Fatalf("closed_unmerged: want %q, got %q", stageNoFixNeeded, stage)
 	}
 
 	// 7. A new PR card filed AFTER a blocked card must NOT be masked as stageBlocked.

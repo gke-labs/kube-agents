@@ -145,10 +145,10 @@ func TestVolumesDroppedNamesTheDroppedStorages(t *testing.T) {
 	if got := storageDroppedEntries(agent); !slices.Equal(got, want) {
 		t.Errorf("entries =\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 	}
-	if r := volumesDroppedReason(agent); r != storageDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != storageDroppedReason {
 		t.Errorf("reason = %q, want %q", r, storageDroppedReason)
 	}
-	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
 	for _, e := range want {
 		if !strings.Contains(msg, e) {
 			t.Errorf("message does not name %s: %q", e, msg)
@@ -157,14 +157,14 @@ func TestVolumesDroppedNamesTheDroppedStorages(t *testing.T) {
 
 	// An operator-volume entry beside them takes the reason.
 	agent.Spec.Deployment.ExtraVolumes = []corev1.Volume{{Name: tmpScratchVolumeName}}
-	if r := volumesDroppedReason(agent); r != gatewayVolumeDroppedReason {
+	if r := volumesDroppedReason(agent, noPluginVolumes); r != gatewayVolumeDroppedReason {
 		t.Errorf("with an operator-volume entry too, reason = %q, want %q", r, gatewayVolumeDroppedReason)
 	}
 
 	// No storage dropped, no part and no condition.
 	clean := a2aTestAgent()
 	clean.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Storages: []agentv1alpha1.StorageSpec{{Name: "cache", MountPath: "/s/cache"}}}
-	if msg := hostPathDroppedMessage(clean, rolloutNotKnownIncomplete); msg != "" {
+	if msg := hostPathDroppedMessage(clean, rolloutNotKnownIncomplete, noPluginVolumes); msg != "" {
 		t.Errorf("a clean storage list gives the message %q", msg)
 	}
 }

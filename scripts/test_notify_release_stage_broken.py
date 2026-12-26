@@ -15,6 +15,7 @@ is re-run or a run whose failed stage was skipped; leaving an issue open
 after the pipeline passes; and posting to Chat without an issue to cite.
 """
 
+import http.client
 import io
 import json
 import os
@@ -1567,6 +1568,23 @@ class MainTest(unittest.TestCase):
         with mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.assertEqual(notifier.main(["--sweep"], environ={}, api=github.api()), 1)
         self.assertIn("renamed?", err.getvalue())
+
+    def test_a_dropped_workflow_list_read_past_retries_warns_and_leaves_the_sweep_to_the_next_one(self):
+        for transient in (
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
+            with self.subTest(transient=type(transient).__name__):
+                github = FakeGitHub({})
+                github.opener = lambda request, err=transient: (_ for _ in ()).throw(err)
+                with mock.patch("time.sleep"), mock.patch("sys.stderr", new=io.StringIO()), mock.patch(
+                    "sys.stdout", new=io.StringIO()
+                ) as out:
+                    self.assertEqual(
+                        notifier.main(["--sweep"], environ={notifier.ANNOTATE_ENV: notifier.SWITCH_ON}, api=github.api()),
+                        0,
+                    )
+                self.assertIn("nothing reconciled this sweep, the next one retries", out.getvalue())
 
 
 class WorkflowContractTest(unittest.TestCase):

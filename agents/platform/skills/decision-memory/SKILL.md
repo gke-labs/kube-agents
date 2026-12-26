@@ -73,7 +73,7 @@ supersedes: []
 
 Escape literal dots inside YAML keys with a backslash: `spec.hard.requests\.memory`.
 
-Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that.
+Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that. A project repository may also carry plans (`knowledge/plan/PLN-YYYY-NNN.md`), which a person writes and merges; `validate --project` checks them as the project index does, and you never write one.
 
 ## Commands
 
@@ -89,6 +89,8 @@ python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo 
 python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> bootstrap --since 2y --write [--strict-block] [--extra-repo <read-only-adr-clone>]
 python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> index [--extra-repo <read-only-adr-clone>]
 ```
+
+When more than 50 repositories were searched, the lookup's JSON (and `decision_memory.py runbook`'s) lists in `searched_repos` only the repositories that need attention and counts the rest in `searched_repos_summary`; `--all-repositories` prints every row.
 
 Pass `--hindsight-url` (or set `HINDSIGHT_API_URL`) to query or update the `kube-agents-decisions` Hindsight bank over HTTP.
 Without Hindsight, `check`, `why`, `runbook`, and `dream` operate from git alone.

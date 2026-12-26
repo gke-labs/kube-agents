@@ -314,6 +314,28 @@ class GkeClusterRoutesTest(unittest.TestCase):
             for secret in (b"CERT", b"KEY", b"hunter2", b"masterAuth", b"endpoint", b"10.0.0.2"):
                 self.assertNotIn(secret, body)
 
+    def test_both_cluster_routes_declare_matching_upstream_fields(self):
+        self.assertEqual(
+            "clusters(name,location,status,id),missingZones",
+            api_policy.upstream_fields(api_policy.GKE_CLUSTER_LIST_RULE),
+        )
+        self.assertEqual(
+            "name,location,status,id",
+            api_policy.upstream_fields(api_policy.GKE_CLUSTER_GET_RULE),
+        )
+        self.assertIsNone(api_policy.upstream_fields("gcp.api.monitoring.timeseries-list"))
+        for bad in ("", "   ", ("name", "location")):
+            with self.subTest(bad=bad):
+                route = api_policy.ApiRoute(
+                    CONTAINER,
+                    api_policy.API_READ_METHOD,
+                    re.compile(r"^v1/projects/p/locations/-/clusters$"),
+                    "gcp.api.test.bad-fields",
+                    upstream_fields=bad,  # type: ignore[arg-type]
+                )
+                with self.assertRaises(ValueError):
+                    api_policy._validate_routes((route,))
+
     def test_a_projection_refuses_what_it_cannot_read(self):
         for raw in (b"not json", b"[]", b"7", b'"s"'):
             with self.subTest(raw=raw):

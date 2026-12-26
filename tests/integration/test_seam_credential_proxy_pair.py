@@ -34,6 +34,7 @@ from credential_proxy import (  # noqa: E402
     Policy,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 # Around each client call: the ambient KUBECONFIG is not the test's input, and
 # the shim refuses a file that names no current-context.
@@ -70,7 +71,7 @@ class CredentialProxyPairTest(unittest.TestCase):
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -127,7 +128,7 @@ class CredentialProxyPairTest(unittest.TestCase):
                 pass
 
         envoy = ThreadingHTTPServer(("127.0.0.1", 0), HtmlErrorHandler)
-        threading.Thread(target=envoy.serve_forever, daemon=True).start()
+        threading.Thread(target=envoy.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(envoy.server_close)
         self.addCleanup(envoy.shutdown)
 

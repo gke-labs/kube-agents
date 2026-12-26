@@ -45,6 +45,7 @@ func (p *recordingPoster) count() int {
 const notifyTestHome = "spaces/HOME"
 
 func TestTheNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -153,6 +154,7 @@ func TestTheNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
 // notifier answers on the shared reply namespace, and no other principal can
 // send a Slack notify or read the requests.
 func TestTheSlackNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -233,6 +235,7 @@ func TestTheSlackNotifyRouteWorksForTheAgentAndNobodyElse(t *testing.T) {
 // subscribe to it, and no other principal reaches it either. The operator's
 // TestInjectNotifyGrant* hold the render; this holds the server to it.
 func TestTheInjectNotifyRouteIsShutOnTheDefaultRender(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 
 	gw, gwViolations := connectStatic(t, h, "gateway", renderedGatewayPassword)

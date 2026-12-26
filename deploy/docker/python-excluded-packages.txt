@@ -1,0 +1,21 @@
+# Python packages Hermes requires that the agent image leaves out.
+#
+# deploy/docker/Dockerfile reads this file twice. agent-base's install passes
+# it to uv as `--excludes`, so that resolving `hermes-agent[...]` does not
+# install the package again: Hermes' metadata still requires it. And `gates`
+# of deploy/docker/patches/apply_python_overrides.py reads it against the
+# finished environment: no package of this file is installed, and `uv pip
+# check` reports each as a requirement of hermes-agent that is not installed,
+# which the build expects and fails without (drop the line then; a Hermes
+# bump that stops requiring the package is when that happens).
+#
+# The file does not remove anything. hermes-pruned's copy leaves the
+# package's files out, by name, and the checks beside that copy fail the build
+# if a file of it is anywhere in the image. A line here needs both.
+#
+# One name per line, in lower case with hyphens, as `uv pip freeze` prints it.
+#
+# pillow-heif: its wheel bundles libx265 (GPL-2.0-or-later) with libheif and
+# libde265 (LGPL-3.0-or-later). Hermes imports it in two places to decode
+# HEIC/HEIF images, each behind a guard, and goes without it.
+pillow-heif

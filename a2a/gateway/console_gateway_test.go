@@ -370,7 +370,7 @@ func TestAConsoleAnswerIsATerminalFrame(t *testing.T) {
 	}
 	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
 	got := r.adapter.terminalPosts()
-	want := fakeTerminal{"console:tab-9", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateCompleted, Text: answer}}
+	want := fakeTerminal{"console:tab-9", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateCompleted, Text: answer, InReplyTo: "m1"}}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("terminal frames = %+v, want exactly %+v", got, want)
 	}
@@ -402,8 +402,8 @@ func TestAConsoleTurnThatFiledCardsSaysSoOnItsFrame(t *testing.T) {
 	}
 	completeTask(t, exec, "checking the fleet.")
 	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
-	if got := r.adapter.terminalPosts()[0]; !got.CardsPending || got.TaskID != origin.TaskID {
-		t.Fatalf("terminal frame = %+v, want cardsPending for %s", got, origin.TaskID)
+	if got := r.adapter.terminalPosts(); len(got) != 1 || !got[0].CardsPending || got[0].TaskID != origin.TaskID || got[0].InReplyTo != "m1" {
+		t.Fatalf("terminal frames = %+v, want one, cardsPending for %s, answering m1", got, origin.TaskID)
 	}
 }
 
@@ -425,7 +425,7 @@ func TestAConsoleFailureIsATerminalFrame(t *testing.T) {
 	}
 	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
 	got := r.adapter.terminalPosts()
-	want := fakeTerminal{"console:tab-10", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateFailed, Text: "❌ the task failed"}}
+	want := fakeTerminal{"console:tab-10", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateFailed, Text: "❌ the task failed", InReplyTo: "m1"}}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("terminal frames = %+v, want exactly %+v", got, want)
 	}
@@ -485,7 +485,18 @@ func TestAConsoleDelegationChainEndsInOneFrame(t *testing.T) {
 	completeTask(t, r.execFor(t, wake, wakeSession), "the fleet is green, all three clusters")
 	waitFor(t, "the chain's frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
 	got := r.adapter.terminalPosts()
-	want := fakeTerminal{conv, ConsoleTerminal{TaskID: origin.TaskID, Addressee: session, State: lib.StateCompleted, Text: "the fleet is green, all three clusters"}}
+	// The one frame names the inbound frame that started the chain, as the
+	// gateway recorded it on the root (#9346): not the child's, not the
+	// wake's, which carry none.
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil || rec == nil {
+		t.Fatal(err)
+	}
+	root, _ := rec.TaskRefFor(origin.TaskID)
+	if root.AskMessageID == "" {
+		t.Fatal("the chain's root recorded no inbound frame")
+	}
+	want := fakeTerminal{conv, ConsoleTerminal{TaskID: origin.TaskID, Addressee: session, State: lib.StateCompleted, Text: "the fleet is green, all three clusters", InReplyTo: root.AskMessageID}}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("terminal frames = %+v, want exactly %+v", got, want)
 	}
@@ -609,12 +620,22 @@ func TestConsoleTurnsPastTheQueueCapAreDroppedWithOneNotice(t *testing.T) {
 	if got := adapter.postTexts(); len(got) != 0 {
 		t.Fatalf("posted before the cap was reached: %q", got)
 	}
-	g.enqueueInbound(turn("over-1"))
+	over := turn("over-1")
+	over.ConsoleReplySubject = lib.ConsoleTurnReplySubject(strings.Repeat("ab", lib.ConsoleTurnReplyTokenLen/2))
+	g.enqueueInbound(over)
 	g.enqueueInbound(turn("over-2"))
 
 	posts := adapter.postTexts()
 	if want := fmt.Sprintf(consoleQueueFullNotice, consoleQueueCap); len(posts) != 1 || posts[0] != want {
 		t.Fatalf("posts = %q, want exactly [%q]", posts, want)
+	}
+	// The notice goes to the refused frame's own reply subject, not to
+	// whichever turn holds the conversation's mirror.
+	adapter.mu.Lock()
+	subjects := append([]string(nil), adapter.refusalSubjects...)
+	adapter.mu.Unlock()
+	if len(subjects) != 1 || subjects[0] != over.ConsoleReplySubject {
+		t.Fatalf("queue-full refusal subjects = %q, want [%q]", subjects, over.ConsoleReplySubject)
 	}
 	if n := strings.Count(logs.String(), `reason="queue full"`); n != 1 {
 		t.Fatalf("queue-full log lines = %d, want 1:\n%s", n, logs.String())
