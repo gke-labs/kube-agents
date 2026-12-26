@@ -67,6 +67,7 @@ import mcp_external_transport
 import mcp_policy
 import proposal_listing
 import providers
+import release_broker
 import repo_ref
 import schedule_tool
 import tier_permissions
@@ -2092,6 +2093,9 @@ AUDIT_STATUS_ABANDONED = "abandoned"
 FEEDBACK_AUDIT_TOOL = "feedback"
 FEEDBACK_AUDIT_SUBCOMMAND = "submit"
 FEEDBACK_REASON_LOG_LENGTH = 200
+RELEASE_AUDIT_TOOL = "releases"
+RELEASE_AUDIT_SUBCOMMAND = "check"
+RELEASE_REASON_LOG_LENGTH = 200
 # The Cloud API relay's audit vocabulary. The tool is one fixed word, apart from
 # `gcloud`, so a record whose tool is `gcloud` still means a gcloud process ran.
 # The subcommand is the service word of a host the route table names (the host's
@@ -4808,6 +4812,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # kube-agents itself (feedback_broker.py). The shell alone: a session pod
     # files nothing on anyone's behalf.
     ("/v1/feedback/", (CALLER_ROLE_SHELL,)),
+    # Read-only upstream GitHub Releases lookup for `gke-labs/kube-agents`
+    # (`release_broker.py`). No credentials leave the broker and no caller-
+    # supplied URL or repository is accepted.
+    (release_broker.ROUTE_PREFIX, (CALLER_ROLE_SHELL,)),
     ("/v1/forge/", (CALLER_ROLE_SHELL,)),
     # The constant, not a literal: required_roles() answers () on a miss and
     # _role_permits then admits every role, so a prefix spelled twice is a
@@ -25873,6 +25881,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path == feedback_broker.ROUTE:
             self._handle_feedback_post()
             return
+        if self.path == release_broker.ROUTE:
+            self._handle_releases_post()
+            return
         if self.path == DIAL_PATH:
             self._handle_dial_post(principal)
             return
@@ -29160,6 +29171,120 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         LOGGER.info(
             "feedback submit %s request_id=%s title=%s",
             answer.get("status"), request_id, title, extra=audit(AUDIT_STATUS_COMPLETED),
+        )
+        self._json(HTTPStatus.OK, answer)
+
+    def _handle_releases_post(self) -> None:
+        """`POST /v1/releases/check`: read-only lookup of upstream kube-agents releases."""
+        request_id = str(uuid.uuid4())
+        principal = getattr(self, "principal", None)
+        principal_label = _sanitize_for_logging(
+            principal.describe() if principal is not None else "", max_length=PRINCIPAL_LOG_LENGTH
+        )
+
+        def audit(status: str) -> dict[str, Any]:
+            return {
+                AUDIT_EXTRA_KEY: _tool_audit(
+                    status,
+                    request_id,
+                    principal_label,
+                    RELEASE_AUDIT_TOOL,
+                    RELEASE_AUDIT_SUBCOMMAND,
+                    broker_tier=broker_tier_of(self.broker_role),
+                    klass=CLASS_INTERACTIVE,
+                )
+            }
+
+        try:
+            payload = self._read_json_body()
+        except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
+            msg = redact_credentials(str(exc))
+            LOGGER.info(
+                "release check bad request request_id=%s principal=%s: %s",
+                request_id,
+                principal_label,
+                _sanitize_for_logging(msg, max_length=RELEASE_REASON_LOG_LENGTH),
+                extra=audit(AUDIT_STATUS_FAILED),
+            )
+            self._json(HTTPStatus.BAD_REQUEST, release_broker.error_answer(msg))
+            return
+        retry_after_limit = release_broker.check_rate_limit()
+        if retry_after_limit is not None:
+            LOGGER.warning(
+                "release check rate-limited request_id=%s principal=%s retry_after=%s",
+                request_id,
+                principal_label,
+                retry_after_limit,
+                extra=audit(AUDIT_STATUS_FAILED),
+            )
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                release_broker.error_answer(
+                    "release check rate limit exceeded; retry later",
+                    retry_after=retry_after_limit,
+                ),
+            )
+            return
+        LOGGER.info(
+            "release check request_id=%s principal=%s",
+            request_id,
+            principal_label,
+            extra=audit(AUDIT_STATUS_STARTED),
+        )
+        try:
+            with self._request_slot():
+                slot_deadline = (
+                    self.executor.request_deadline()
+                    if getattr(self, "executor", None) is not None
+                    else None
+                )
+                answer = release_broker.check_releases(payload, deadline=slot_deadline)
+        except release_broker.ReleaseBrokerError as exc:
+            http_status = HTTPStatus.BAD_REQUEST if exc.bad_request else HTTPStatus.BAD_GATEWAY
+            safe_err = redact_credentials(str(exc))
+            LOGGER.info(
+                "release check failed request_id=%s status=%s: %s",
+                request_id,
+                int(http_status),
+                _sanitize_for_logging(safe_err, max_length=RELEASE_REASON_LOG_LENGTH),
+                extra=audit(AUDIT_STATUS_FAILED),
+            )
+            self._json(http_status, release_broker.error_answer(safe_err, retry_after=exc.retry_after))
+            return
+        except CallerHungUp as exc:
+            LOGGER.info(
+                "release check abandoned request_id=%s: %s",
+                request_id,
+                exc,
+                extra=audit(AUDIT_STATUS_ABANDONED),
+            )
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning(
+                "release check busy request_id=%s: %s",
+                request_id,
+                exc,
+                extra=audit(AUDIT_STATUS_BUSY),
+            )
+            self._busy(exc)
+            return
+        except Exception as exc:  # noqa: BLE001 -- return structured failure to caller
+            LOGGER.warning(
+                "release check error request_id=%s type=%s",
+                request_id,
+                type(exc).__name__,
+                extra=audit(AUDIT_STATUS_FAILED),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                release_broker.error_answer(f"unexpected release lookup error ({type(exc).__name__})"),
+            )
+            return
+        LOGGER.info(
+            "release check %s request_id=%s",
+            answer.get("status"),
+            request_id,
+            extra=audit(AUDIT_STATUS_COMPLETED),
         )
         self._json(HTTPStatus.OK, answer)
 

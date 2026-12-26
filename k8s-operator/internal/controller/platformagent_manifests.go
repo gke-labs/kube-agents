@@ -499,6 +499,7 @@ const (
 	sharedStateSetupOwner  = "owner"
 	sharedStateSetupSkip   = "skip"
 	envHermesOtelEnabled   = "HERMES_OTEL_ENABLED"
+	envAutoUpdateMode      = "KUBE_AGENTS_AUTO_UPDATE_MODE"
 )
 
 // Which Hermes profile the gateway runs as, when it is not the default one.
@@ -1026,6 +1027,14 @@ func renderManagedEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins
 	}
 	add(envIncidentTriageOpenPullRequest, incidentCount[envIncidentTriageOpenPullRequest])
 	add(envIncidentTriageMaxOpenPullRequests, incidentCount[envIncidentTriageMaxOpenPullRequests])
+
+	// Self-update mode, pinned unconditionally on every install to the literal value
+	// from spec.deployment.env, and empty when unset (self_update_watch.py resolves
+	// empty to notify). The watcher is a cron script that inherits the gateway
+	// environment after the PVC .env is loaded with override=True; without this pin,
+	// save_env_value could write KUBE_AGENTS_AUTO_UPDATE_MODE=on or off and override
+	// the operator's setting.
+	add(envAutoUpdateMode, autoUpdateModeEnv(agent))
 
 	// The Pub/Sub platform adapter's relay URL, on the same terms as the chat
 	// relays below: pinned so the agent cannot write its own and pull from
@@ -3635,8 +3644,11 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// The incident count's two settings are dropped as well
 		// (isIncidentCountEnv): the broker reads them too and gets no plugin
 		// env, so a plugin's value would have the session server and the
-		// broker disagree on whether the count runs. Only spec.deployment.env
-		// sets them, merged above.
+		// broker disagree on whether the count runs. envAutoUpdateMode is
+		// dropped for the same layer-isolation reason: it is pinned in the
+		// managed .env from spec.deployment.env alone, so an AgentPlugin must
+		// not inject a competing value into the container env. Only
+		// spec.deployment.env sets them, merged above.
 		// Drop any plugin env entry that references a forge credentialsRef
 		// Secret, matching the reconcile-time refusal in
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
@@ -3651,7 +3663,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			if e.Name == a2aNotifyPlatformEnvVar || e.Name == a2aNotifyConversationsEnvVar || e.Name == enabledProfilesEnvVar ||
 				e.Name == agentv1alpha1.GoogleCloudUniverseDomainEnv || e.Name == agentv1alpha1.CloudSDKUniverseDomainEnv ||
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) ||
-				isIncidentCountEnv(e.Name) {
+				isIncidentCountEnv(e.Name) || e.Name == envAutoUpdateMode {
 				continue
 			}
 			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
@@ -5998,10 +6010,18 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// mergeCredentialProxyEnv instead — a denylist, so an unreserved name
 		// passes through without being named anywhere. An entry here would copy
 		// the variable into a container that never reads it.
-		"EOD_EXCLUDE_NAMESPACES":      {},
-		"FEEDBACK_PROMPT_DELAY":       {},
-		"FEEDBACK_PROMPT_ENABLED":     {},
-		"KAGE_SLACK_UX":               {},
+		"EOD_EXCLUDE_NAMESPACES":  {},
+		"FEEDBACK_PROMPT_DELAY":   {},
+		"FEEDBACK_PROMPT_ENABLED": {},
+		"KAGE_SLACK_UX":           {},
+		// Controls `self_update_watch.py` (`on`, `notify`, or `off`; default
+		// `notify` when unset or empty). Unrecognized values fail closed to
+		// `notify`. Also pinned unconditionally in renderManagedEnvForPlugins
+		// (and dropped from AgentPlugin spec.env) so `$HERMES_HOME/.env` cannot
+		// override it. It selects only whether the daily release check
+		// opens/updates one GitOps bump PR, posts a chat notice alone, or stays
+		// idle; it names no URL, path, repository, or credential.
+		envAutoUpdateMode:             {},
 		envHermesOtelEnabled:          {},
 		"OTEL_EXPORTER_OTLP_ENDPOINT": {},
 		"OTEL_EXPORTER_OTLP_PROTOCOL": {},
@@ -6147,6 +6167,22 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		}
 	}
 	return result
+}
+
+// autoUpdateModeEnv returns the last literal KUBE_AGENTS_AUTO_UPDATE_MODE entry
+// forwarded by safeSandboxEnvOverrides from spec.deployment.env, or "" when
+// unset or backed by valueFrom.
+func autoUpdateModeEnv(agent *agentv1alpha1.PlatformAgent) string {
+	if agent == nil || agent.Spec.Deployment == nil {
+		return ""
+	}
+	var value string
+	for _, env := range safeSandboxEnvOverrides(agent.Spec.Deployment.Env) {
+		if env.Name == envAutoUpdateMode {
+			value = env.Value
+		}
+	}
+	return value
 }
 
 // isHermesOtelForced checks whether spec.deployment.env explicitly force-enables the hermes_otel plugin.

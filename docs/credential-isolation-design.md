@@ -128,6 +128,7 @@ roster count, the `CRON_IDLE_THROTTLE_DAYS` and `CRON_IDLE_HIBERNATE_DAYS` thres
 idle-install hold on model-run cron jobs, the `CRON_CATCH_UP_STAGGER_MINUTES` step of the
 catch-up policy on the same jobs, the `POST_MERGE_READS_PER_TICK` cap on the post-merge check's reads,
 the `PR_AGENT_SHARED_LISTING` switch of the pull-request sweep,
+the `KUBE_AGENTS_AUTO_UPDATE_MODE` switch (also pinned unconditionally in the managed `.env`, empty when unset, and dropped from `AgentPlugin` entries),
 and the `KAGE_SLACK_UX` flag — but only as literal values; all `valueFrom` sources
 are rejected. Two names go to the shell Pod
 instead: `KUBEAGENTS_AUDIT_AUTO_PROMOTE`, the fleet audits' auto-promotion switch, which the

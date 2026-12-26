@@ -4365,6 +4365,7 @@ def broker_route_paths() -> list[str]:
         credential_proxy.watcher_policy.WATCHER_K8S_PREFIX,
         credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
         credential_proxy.feedback_broker.ROUTE,
+        credential_proxy.release_broker.ROUTE,
     }
     paths |= {prefix for prefix, _ in credential_proxy.ROUTE_ROLES}
     # A prefix is walked with something under it, as a caller would send.

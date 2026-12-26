@@ -2475,7 +2475,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 admitted, replies = authenticated(path)
                 self.assertIs(principal, admitted, replies)
         for path in (
-            "/v1/forge/refresh", "/v1/github/refresh", "/v1/feedback/submit", cp.ADMISSION_PATH,
+            "/v1/forge/refresh", "/v1/github/refresh", "/v1/feedback/submit", "/v1/releases/check", cp.ADMISSION_PATH,
             cp.DIAL_PATH, "/v1/chat/api",
         ):
             with self.subTest(refused=path):
