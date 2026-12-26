@@ -951,6 +951,8 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			wantStderr: []string{
 				"max_consumers=64", "needs 332",
 				"stream configuration update can not change MaxConsumers",
+				"before 2.12",
+				"On a bus whose servers all run 2.12 or later the change is accepted, but provisioning",
 				"lower spec.harness.tuning.maxSessions to at most 10",
 				"delete the TASKS stream",
 				"recreates TASKS at 332",
@@ -973,13 +975,15 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			},
 			// What this refusal must never go back to naming. It
 			// used to prescribe `nats stream edit TASKS
-			// --max-consumers=N`, and nats-server refuses that:
-			// server/stream.go answers any update that moves
-			// MaxConsumers with "stream configuration update can
-			// not change MaxConsumers", in 2.10 and 2.11 alike,
-			// and the operator pins the bus to nats:2.11.17-alpine (by digest).
-			// An operator who followed it got an error and a
-			// stream no wider than before.
+			// --max-consumers=N`, which a nats-server before 2.12
+			// refuses ("stream configuration update can not change
+			// MaxConsumers"), and an operator who followed it got
+			// an error and a stream no wider than before. From
+			// 2.12 the server takes the change (bustest pins both,
+			// #9237), but an edit by hand needs bus credentials
+			// most installs don't hand out, and provisioning will
+			// make it itself (#9620). Nor the stale claim that the
+			// bus is pinned to nats:2.11.
 			//
 			// The flag and not the command, deliberately: the
 			// sibling max_msgs_per_subject report names a `nats
@@ -994,7 +998,7 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			// running by itself, with nothing to delete. An
 			// operator told otherwise deletes a Job that was
 			// about to be superseded anyway.
-			notStderr: []string{"--max-consumers=", "Neither way out clears this on its own"},
+			notStderr: []string{"--max-consumers=", "pinned to nats:2.11", "Neither way out clears this on its own"},
 		},
 		{
 			// Below the reserved block, where the first way out

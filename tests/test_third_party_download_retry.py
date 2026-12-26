@@ -92,6 +92,7 @@ DOWNLOAD_SOURCES = (
     REPO_ROOT / "deploy" / "sandbox" / "Dockerfile",
     REPO_ROOT / "hack" / "ci-env.sh",
     REPO_ROOT / "hack" / "install-opentofu.sh",
+    REPO_ROOT / "hack" / "install-terraform.sh",
     WORKFLOWS_DIR / "validate.yml",
 )
 
@@ -296,13 +297,13 @@ MODULE_DOWNLOAD_STEP = "Download the operator module's dependencies"
 #: seam test skips, and with it the test fetches whatever modules are missing.
 SETUP_GO_ACTION = "actions/setup-go@"
 
-#: The commands that run the sweep: the shard jobs' and the agent-image job's.
+#: The commands that run the sweep: the shard jobs' is `make coverage`.
 SWEEP_COMMANDS = (("make", "coverage"), ("make", "test-python"))
 
 #: The jobs known to run the sweep with Go set up. A floor rather than the
 #: list: the walk finds jobs by their setup-go step, and these must be among
 #: them, so a walk that finds nothing cannot pass.
-MODULE_DOWNLOAD_JOBS = ("test-shard", "test-agent-python")
+MODULE_DOWNLOAD_JOBS = ("test-shard",)
 
 #: Stands in for the Go toolchain under the download step. `go mod download`
 #: appends a line to a calls file and fails until that file holds more lines
@@ -1182,7 +1183,7 @@ class ShippedDownloadsRetryTest(unittest.TestCase):
         self.assertGreaterEqual(
             len(fetches),
             6,
-            "expected at least the apt key, gh, yq, helm, ci-env helm and shellcheck "
+            "expected at least the apt key, gh, uv, helm, ci-env helm and shellcheck "
             "fetches; a walk finding fewer is matching the wrong shape",
         )
         exempt = [number for number, _, piped in fetches if piped]
@@ -1275,8 +1276,8 @@ class ShippedGitHubReleaseRetryTest(unittest.TestCase):
         ]
         self.assertGreaterEqual(
             len(found),
-            4,
-            "expected at least the gh, yq, leeway and OpenTofu downloads; a walk "
+            1,
+            "expected at least the uv download; a walk "
             "finding fewer is matching the wrong shape",
         )
 

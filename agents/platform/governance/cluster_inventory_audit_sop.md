@@ -185,7 +185,8 @@ finding the report loses.
 
 `check` is a lowercase hyphenated slug naming the condition, stable across sweeps: with the project,
 cluster, namespace and workload it is the finding's identity in the findings queue. These are the
-audit streams' own slugs where a stream has one (`probes-startup`, `readonly-root-fs`, `no-resourcequota`, `static-sa-key` and `added-capabilities` have none yet); use one where it fits. Using them means the same
+audit streams' own slugs: the onboarding stream (`onboarding_audit_sop.md`) reports every check in
+the table below under the same slug, and some are other streams' too; use one where it fits. Using them means the same
 problem carries one identity whichever source found it, and a finding promoted out of the queue
 routes to the stream that owns the check.
 

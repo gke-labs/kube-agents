@@ -269,14 +269,15 @@ func TestParseTeamBindingsReadsKeysAsEncodingJSONDoes(t *testing.T) {
 // A person of a binding is found by the requester of their turn, as a member
 // of a tier is. For each backend that a member can name, the binding has the
 // key that the person's turn has (a Google Chat email case-blind, a door
-// caller for an a2a-google email and for an a2a-entra object id, the id as it
-// is on Slack and Discord), and that key is the key that buildTierMembers
-// gives the same person.
+// caller for an a2a-google email and for an a2a-entra object id, a Teams
+// object id case-blind, the id as it is on Slack and Discord), and that key
+// is the key that buildTierMembers gives the same person.
 func TestTeamBindingMembersAreKeyedAsTierMembers(t *testing.T) {
 	ps := teamBindingsPseudonymizer()
 	users := map[string]string{
 		gchatBackend:     "Alice@X.com",
 		slackBackend:     "U0ALICE",
+		teamsBackend:     strings.ToUpper(entraTestObjectID),
 		discordBackend:   "123456789",
 		a2aGoogleBackend: "alice@x.com",
 		a2aEntraBackend:  entraTestObjectID,
@@ -284,11 +285,12 @@ func TestTeamBindingMembersAreKeyedAsTierMembers(t *testing.T) {
 	turns := map[string]string{
 		gchatBackend:     "alice@x.com",
 		slackBackend:     "U0ALICE",
+		teamsBackend:     entraTestObjectID,
 		discordBackend:   "123456789",
 		a2aGoogleBackend: a2aGoogleCaller("alice@x.com"),
 		a2aEntraBackend:  a2aEntraCaller(entraTestObjectID),
 	}
-	for _, backend := range tierMemberBackends {
+	for _, backend := range teamBindingBackends {
 		user, ok := users[backend]
 		if !ok {
 			t.Fatalf("no test user for the member backend %s", backend)
@@ -304,7 +306,7 @@ func TestTeamBindingMembersAreKeyedAsTierMembers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", backend, err)
 		}
-		tier := buildTierMembers([]TierMember{{Backend: backend, User: user, Tier: "oncall"}}, ps)
+		tier := buildTierMembers([]TierMember{{Backend: backend, User: user, Tier: "oncall"}}, ps, "")
 		if len(tier) != 1 || len(binding.members) != 1 {
 			t.Fatalf("%s: %d tier keys and %d binding keys, want 1 and 1", backend, len(tier), len(binding.members))
 		}

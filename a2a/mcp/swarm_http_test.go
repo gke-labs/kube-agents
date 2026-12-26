@@ -82,6 +82,7 @@ const (
 // TASKS window and drain limit restored after the test.
 func swarmServer(t *testing.T) (http.Handler, jetstream.JetStream, *Conversations) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	url, js := testBus(t)
 	convs := NewConversations()
 	oldWindow, oldLimit := swarmTaskWindow, swarmTaskLimit
@@ -137,6 +138,7 @@ func hasNote(resp swarmResponse, sub string) bool {
 // The swarm route is behind exactly the /mcp checks: each of the /mcp cases
 // gets the same answer on both routes.
 func TestTheSwarmRouteRefusesWhatMCPRefuses(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	bus := dial(t, url)
 	for _, tc := range authCases() {
@@ -184,6 +186,7 @@ func TestTheSwarmRouteBoundsItsBody(t *testing.T) {
 
 // Without WithSwarm there is no swarm route.
 func TestTheSwarmRouteIsOptIn(t *testing.T) {
+	t.Parallel()
 	h := Handler(mustServer(t), writeToken(t, testToken), quietLog())
 	if rec := postSwarm(h, swarmAuth, `{}`); rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want 404", rec.Code)
@@ -254,6 +257,7 @@ func TestTheSwarmRouteIgnoresTheDeployment(t *testing.T) {
 // nothing delegated, and one older than the window are not. A second call
 // with the returned ledger posts nothing again.
 func TestTheSwarmRouteProjectsTheConversationsTasks(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	sh, _, js := swarmBus(t)
 	h := Handler(mustServer(t), writeToken(t, testToken), quietLog(), func(c *handlerConfig) { c.swarm = sh })
 	publishSubmission(t, js, "s-triage", "t-old", consoleConversationPrefix+convTriage, "old work", "")
@@ -474,6 +478,7 @@ func TestTheSwarmRouteTakesClientInputAsUntrusted(t *testing.T) {
 }
 
 func TestSwarmConversationParents(t *testing.T) {
+	t.Parallel()
 	entries := []swarmConversationEntry{
 		{Alias: "root", Token: "r", HostConversationID: "agy-root"},
 		{Alias: "by-parent-id", Token: "a", HostConversationID: "agy-a", ParentHostConversationID: "agy-root"},
@@ -494,6 +499,7 @@ func TestSwarmConversationParents(t *testing.T) {
 }
 
 func TestMergeSwarmConversations(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
 	server := []ConversationInfo{
 		{Alias: "srv", Token: "tok-srv", Description: "server's", LastUsed: t0},
@@ -528,6 +534,7 @@ func TestMergeSwarmConversations(t *testing.T) {
 // Past its limit, the read takes the newest messages and says the oldest
 // were dropped.
 func TestTheSwarmRouteReadsTheNewestTasks(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	h, js, _ := swarmServer(t)
 	for i := 0; i < 6; i++ {
 		id := fmt.Sprintf("t-%d", i)
@@ -636,6 +643,7 @@ func TestTheSwarmResponseIsTheBridges(t *testing.T) {
 // the TASKS window and drain limit restored after the test.
 func swarmBus(t *testing.T) (*swarmHandler, *NATSBus, jetstream.JetStream) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	url, js := testBus(t)
 	bus := dial(t, url)
 	oldWindow, oldLimit := swarmTaskWindow, swarmTaskLimit
@@ -729,6 +737,7 @@ func TestTheSwarmRouteSaysWhenTheReadersAreBusy(t *testing.T) {
 // shown, but the steer is not its submission: no prompt, and the time is the
 // submission's, which the read saw before the window.
 func TestASteerIsNotTheSubmission(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	sh, bus, js := swarmBus(t)
 	publishSubmission(t, js, "s-triage", "t-straddle", consoleConversationPrefix+convTriage, "original prompt", "")
 	time.Sleep(150 * time.Millisecond)
@@ -756,6 +765,7 @@ func TestASteerIsNotTheSubmission(t *testing.T) {
 // When the read starts after a task's submission (its oldest messages past
 // the limit), an .in after the task's events is a steer, not a submission.
 func TestAnInAfterTheTasksEventsIsNotItsPrompt(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	_, bus, js := swarmBus(t)
 	publishSubmission(t, js, "s-triage", "t-1", consoleConversationPrefix+convTriage, "original prompt", "")
 	publishRun(t, js, "s-triage", "t-1", "", false)
@@ -918,6 +928,7 @@ func TestTheSwarmRouteGivesSessionMembersTheirConversationID(t *testing.T) {
 // A task's record is bounded too: a prompt is capped at maxSwarmPromptRunes,
 // and an over-long conversation reference is not kept.
 func TestTheSwarmReadBoundsWhatATaskKeeps(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishSubmission(t, js, "s-triage", "t-long", consoleConversationPrefix+convTriage, strings.Repeat("p", maxSwarmPromptRunes+1000), "")
 	publishSubmission(t, js, "s-triage", "t-longref", consoleConversationPrefix+strings.Repeat("c", maxSwarmRefBytes), "q", "")
@@ -939,6 +950,7 @@ func TestTheSwarmReadBoundsWhatATaskKeeps(t *testing.T) {
 // sequence into the projection: the latest input-required message, text
 // only and capped.
 func TestTheSwarmReadCarriesATasksQuestion(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishSubmission(t, js, "s-triage", "t-ask", consoleConversationPrefix+convTriage, "turn", "")
 	ask := func(text string) {

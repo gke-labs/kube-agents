@@ -89,6 +89,15 @@ CURL_TIMEOUT_SECONDS = 10
 #: ``-f`` makes an HTTP error an exit code, so an error body is never read as data.
 CURL_FLAGS = "-sSf"
 CURL_FLAGS_FOLLOW = "-sSfL"
+#: The broker's metrics, read in the broker container. Python, not curl: the
+#: credential-proxy image has no curl. No proxy: the address is the loopback
+#: one, and the container can have the proxy variables of spec.proxy. An HTTP
+#: error is an exception, so an error body is never printed as data.
+BROKER_METRICS_PROGRAM = (
+    "import sys, urllib.request; "
+    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); "
+    "sys.stdout.write(opener.open(sys.argv[1], timeout=float(sys.argv[2])).read().decode())"
+)
 #: Why an optional source is missing, for the one stderr line.
 REASON_NO_POD = "no running gateway pod"
 REASON_NO_BROKER_POD = "no running credential-proxy pod"
@@ -1234,7 +1243,7 @@ def _broker_metrics(options: Options, broker_pod: Optional[str]) -> Optional[str
         return None
     raw = _optional(
         options, "exec", "-n", options.namespace, broker_pod, "-c", BROKER_CONTAINER, "--",
-        "sh", "-c", f"curl {CURL_FLAGS} -m {CURL_TIMEOUT_SECONDS} {BROKER_METRICS_URL}",
+        PYTHON, "-c", BROKER_METRICS_PROGRAM, BROKER_METRICS_URL, str(CURL_TIMEOUT_SECONDS),
         timeout=KUBECTL_TIMEOUT_SECONDS + CURL_TIMEOUT_SECONDS,
     )
     return raw if raw and raw.strip() else None

@@ -7,10 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -32,9 +34,9 @@ type turnEnds struct {
 	raw   [][]byte
 }
 
-func watchTurnEnds(t *testing.T, url string) *turnEnds {
+func watchTurnEnds(t *testing.T, url string, opts ...nats.Option) *turnEnds {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	nc, err := nats.Connect(url, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +206,7 @@ func TestSessionTurnEnd_ATrimmedCredentialedEntryIsPublished(t *testing.T) {
 	if len(held) != 2 {
 		t.Fatalf("held %+v, want the two credentialed entries", held)
 	}
-	if failed := c.g.publishTrimmedSessionTurnEnds(held, []string{"dropped-held", "dropped-none"}, time.Now()); failed != nil {
+	if failed := c.g.publishTrimmedSessionTurnEnds(held, nil, []string{"dropped-held", "dropped-none"}, time.Now()); failed != nil {
 		t.Fatalf("failed %v", failed)
 	}
 	waitFor(t, "the trimmed turn end", func() bool {
@@ -277,7 +279,7 @@ func TestSessionTurnEnd_ATrimmedEntryWhosePublishFailsIsKept(t *testing.T) {
 	rec := &SessionRecord{Tasks: append([]TaskRef(nil), untrimmed[3:]...)}
 	held := sessionCredentialsHeld(&SessionRecord{Tasks: untrimmed})
 	dropped := []string{"a", "b", "c"}
-	failed := g.publishTrimmedSessionTurnEnds(held, dropped, now)
+	failed := g.publishTrimmedSessionTurnEnds(held, nil, dropped, now)
 	if len(failed) != 1 || !failed["a"] {
 		t.Fatalf("failed %v, want only a", failed)
 	}
@@ -287,6 +289,91 @@ func TestSessionTurnEnd_ATrimmedEntryWhosePublishFailsIsKept(t *testing.T) {
 	}
 	if len(rec.Tasks) != 2 || rec.Tasks[0].ID != "a" || rec.Tasks[0].SessionCredential == nil || rec.Tasks[1].ID != "d" {
 		t.Fatalf("tasks %+v, want a (with its mark) then d", rec.Tasks)
+	}
+}
+
+// refusedGateway is a gateway whose bus user may not publish on
+// lib.SessionTurnEndSubject, its log, and a watcher on that subject.
+func refusedGateway(t *testing.T) (*Gateway, *lockedBuffer, *turnEnds) {
+	t.Helper()
+	srv, err := natsserver.NewServer(&natsserver.Options{
+		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+		Users: []*natsserver.User{
+			{Username: "gateway", Password: "gw", Permissions: &natsserver.Permissions{
+				Publish: &natsserver.SubjectPermission{Deny: []string{lib.SessionTurnEndSubject}},
+			}},
+			{Username: "watcher", Password: "w"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(serverReadyTimeout) {
+		t.Fatal("nats-server not ready")
+	}
+	t.Cleanup(srv.Shutdown)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	client, err := connectClientTest(ctx, srv.ClientURL(), lib.WithName("gateway-refused"),
+		lib.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))), lib.WithNATSOptions(nats.UserInfo("gateway", "gw")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	logs := &lockedBuffer{}
+	g := &Gateway{client: client, cfg: &Config{PodName: "gateway-7"}, log: slog.New(slog.NewTextHandler(logs, nil))}
+	return g, logs, watchTurnEnds(t, srv.ClientURL(), nats.UserInfo("watcher", "w"))
+}
+
+// A turn end the bus refuses keeps its mark and is logged as not published,
+// so a later path to the end publishes it.
+func TestSessionTurnEnd_ARefusedPublishKeepsTheMark(t *testing.T) {
+	t.Parallel()
+	g, logs, w := refusedGateway(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	rec := &SessionRecord{Tasks: []TaskRef{{ID: "t1", SessionCredential: &SessionCredentialRef{ID: "jti-1", Expires: exp}}}}
+	g.publishSessionTurnEnd(rec, "t1")
+	if rec.Tasks[0].SessionCredential == nil {
+		t.Fatal("the mark was cleared though the bus refused the publish")
+	}
+	out := logs.String()
+	if !strings.Contains(out, "session turn end not published") || !strings.Contains(out, "the bus refused the publish on "+lib.SessionTurnEndSubject) {
+		t.Fatalf("the refusal was not logged: %s", out)
+	}
+	if strings.Contains(out, `msg="session turn end published"`) {
+		t.Fatalf("a refused publish was logged as published: %s", out)
+	}
+	if recs, raw := w.all(); len(recs) != 0 || raw != 0 {
+		t.Fatalf("heard %d turn ends, %d records", len(recs), raw)
+	}
+}
+
+// The heartbeat loop warns, once, when the bus refuses its heartbeats.
+func TestSessionTurnEnd_TheHeartbeatLoopWarnsWhenTheBusRefuses(t *testing.T) {
+	t.Parallel()
+	g, logs, w := refusedGateway(t)
+	g.heartbeatEvery = 20 * time.Millisecond
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.sessionTurnEndHeartbeatLoop(ctx)
+	}()
+	const warning = "session turn end heartbeat not published"
+	waitFor(t, "the heartbeat warning", func() bool { return strings.Contains(logs.String(), warning) })
+	time.Sleep(5 * g.heartbeatEvery)
+	stop()
+	<-done
+	out := logs.String()
+	if n := strings.Count(out, warning); n != 1 {
+		t.Fatalf("%d heartbeat warnings, want 1: %s", n, out)
+	}
+	if !strings.Contains(out, "the bus refused the publish on "+lib.SessionTurnEndSubject) {
+		t.Fatalf("the warning does not name the refusal: %s", out)
+	}
+	if n := len(w.heartbeats()); n != 0 {
+		t.Fatalf("heard %d refused heartbeats", n)
 	}
 }
 

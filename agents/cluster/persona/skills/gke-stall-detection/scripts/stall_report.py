@@ -88,12 +88,13 @@ WARNING_PREFIX = "warning: "
 # output cap (CREDENTIAL_PROXY_MAX_OUTPUT_BYTES, 8 MiB as the operator deploys
 # it) bounds a page and never the kind. The table is the namespaced part of
 # the broker's own raw-path allowlist (command_policy.KUBECTL_RAW_COLLECTIONS,
-# less the resources a scan skips); a raw read of any other path is refused
-# there, so every other kind, a CRD or a Config Connector kind among them, is
-# read with one `kubectl get <kind> --all-namespaces --chunk-size=500`, where
-# kubectl pages its requests and prints one reply. That reply the broker can
-# cut, and a cut reply, or a failed read, sends the kind back to the
-# per-namespace path, so nothing is lost and a busy kind costs what it did.
+# less the resources a scan skips, and less the Config Connector groups the
+# policy admits by suffix, which a scan does not know until discovery); every
+# other kind, a CRD or a Config Connector kind among them, is read with one
+# `kubectl get <kind> --all-namespaces --chunk-size=500`, where kubectl pages
+# its requests and prints one reply. That reply the broker can cut, and a cut
+# reply, or a failed read, sends the kind back to the per-namespace path, so
+# nothing is lost and a busy kind costs what it did.
 # The raw API returns `managedFields` without being asked and no `kind` on
 # an item, so items are stamped from the table.
 ALL_NAMESPACES_FLAG = "--all-namespaces"
@@ -337,6 +338,21 @@ REFERENT_RESOURCES: dict[str, str] = {
     "PersistentVolumeClaim": "persistentvolumeclaims",
 }
 
+# --skip-secret-referents: a reader whose kubectl cannot list Secrets at all
+# (the credential broker refuses every Secret read) asks for none, rather
+# than one refused listing per namespace that holds a Secret reference.
+SKIP_SECRET_REFERENTS_FLAG = "--skip-secret-referents"
+_skip_secret_referents = False
+
+
+def referent_resource(kind: str) -> str | None:
+    """The resource a referent kind resolves through, or None when it is left
+    unchecked (not listed, or a Secret under --skip-secret-referents)."""
+    if _skip_secret_referents and kind == "Secret":
+        return None
+    return REFERENT_RESOURCES.get(kind)
+
+
 # Object kinds a scan never evaluates: Secrets are never fetched as objects
 # and Events are inputs to a heuristic rather than subjects of one.
 SKIPPED_OBJECT_KINDS = frozenset({"Secret", "Event"})
@@ -502,7 +518,7 @@ class NameResolver:
 
     def exists(self, kind: str, namespace: str, name: str) -> bool | None:
         """True/False when the kind is resolvable, None when it is not."""
-        resource = REFERENT_RESOURCES.get(kind)
+        resource = referent_resource(kind)
         if resource is None:
             return None
         key = (resource, namespace)
@@ -1178,7 +1194,7 @@ class ClusterNameResolver(NameResolver):
         self._unlistable: set[str] = set()
 
     def exists(self, kind: str, namespace: str, name: str) -> bool | None:
-        resource = REFERENT_RESOURCES.get(kind)
+        resource = referent_resource(kind)
         if resource is None:
             return None
         if resource not in self._names:
@@ -1278,7 +1294,14 @@ def main(argv: list[str] | None = None) -> int:
         f"{DEFAULT_STALL_MINUTES} and the per-kind table {STALL_MINUTES_BY_KIND}",
     )
     parser.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    parser.add_argument(
+        SKIP_SECRET_REFERENTS_FLAG,
+        action="store_true",
+        help="leave Secret references unchecked and list no Secret names (a reader whose kubectl refuses Secret reads)",
+    )
     args = parser.parse_args(argv)
+    global _skip_secret_referents
+    _skip_secret_referents = args.skip_secret_referents
 
     if args.namespaces is not None:
         if not args.json:

@@ -26,22 +26,13 @@ _SCRIPT = _REPO_ROOT / "hack" / "check-image-inventory.sh"
 # here loudly instead of silently shrinking what is tested.
 _LIFTED_FUNCTIONS = ("fail", "arg_default", "check_go_directive")
 
-# The call sites, asserted present because the lift below supplies its own:
-# a function that is defined and never called keeps every gate green.
-_CALL_SITES = (
-    "check_go_directive deploy/docker/Dockerfile GOLANG_VERSION",
-    "check_go_directive k8s-operator/Dockerfile GOLANG_VERSION",
-    "check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod",
-    "check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod",
-    "check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod",
-    "check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod",
-    "check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod",
-)
-
 # What the check requires of the builder stage besides the ARG default, and
 # the FROM line that opens that stage.
 _TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
 _BUILDER_FROM = "FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder"
+
+# The digest of a pin, after its tag: the version is read from the tag half.
+_DIGEST = "@sha256:" + "a" * 64
 
 # (builder tag, go directive, expected to pass, fragment the failure names).
 # Pass cases: equal major.minor, whatever the patch; a patch or pre-release
@@ -55,6 +46,11 @@ _CASES = (
     ("1.27.3-alpine", "1.27.3", True, ""),
     ("1.28rc1-alpine", "1.28rc1", True, ""),
     ("1.28-alpine", "1.28rc1", True, ""),
+    ("1.27.3-alpine" + _DIGEST, "1.27.3", True, ""),
+    ("1.27.3" + _DIGEST, "1.27.3", True, ""),
+    ("1.27-alpine" + _DIGEST, "1.27.3", True, ""),
+    ("1.27.0-alpine" + _DIGEST, "1.27.3", False, "below the 'go 1.27.3' floor"),
+    ("1.26-alpine" + _DIGEST, "1.27.0", False, "Move both together"),
     ("1.27-alpine", "1.28.0", False, "Move both together"),
     ("1.26-alpine", "1.27.0", False, "Move both together"),
     ("1.28.0-alpine", "1.27.0", False, "Move both together"),
@@ -157,8 +153,8 @@ class CheckGoDirectiveTest(unittest.TestCase):
 
     def test_script_calls_the_check_for_dockerfiles(self):
         text = _SCRIPT.read_text()
-        for call in _CALL_SITES:
-            self.assertIn(call, text)
+        self.assertIn("check_all_go_directives() {", text)
+        self.assertIn("\ncheck_all_go_directives\n", text)
 
     def test_custom_go_mod_path_respected(self):
         text = _SCRIPT.read_text()

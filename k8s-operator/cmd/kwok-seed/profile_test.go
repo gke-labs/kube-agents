@@ -71,6 +71,8 @@ func TestValidate(t *testing.T) {
 		{"negative events", profile{Nodes: 1, Pods: 10, Namespaces: 1, Services: 1, Events: -1}, "events must be greater than zero"},
 		{"zero namespaces", profile{Nodes: 1, Pods: 10, Services: 1, Events: 1}, "namespaces must be greater than zero"},
 		{"fewer pods than nodes", profile{Nodes: 20, Pods: 10, Namespaces: 1, Services: 1, Events: 1}, "pods (10) must be at least nodes (20)"},
+		{"the fake upstream's secrets", profile{Nodes: 1, Pods: 1, Namespaces: 1, Services: 1, Events: 1, Secrets: 5}, "secrets is set to 5, and kwok-seed creates no Secrets"},
+		{"the fake upstream's secret payload", profile{Nodes: 1, Pods: 1, Namespaces: 1, Services: 1, Events: 1, SecretPayloadBytes: 9}, "secret_payload_bytes is set to 9, and kwok-seed creates no Secrets"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -184,5 +186,15 @@ func TestPrintMarkdown(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// The fake upstream's Secret profile is read, key by key, and refused by
+// name: the seeder would otherwise seed a cluster without the Secrets the
+// profile asks for.
+func TestResolveProfileRefusesTheFakeUpstreamsSecretProfile(t *testing.T) {
+	_, err := resolveProfile("../../../tests/scale/kwok/profiles/fake/smoke-secrets.json", nil)
+	if err == nil || !strings.Contains(err.Error(), "secrets is set to 1000, and kwok-seed creates no Secrets") {
+		t.Fatalf("err = %v, want the profile refused for its secrets", err)
 	}
 }

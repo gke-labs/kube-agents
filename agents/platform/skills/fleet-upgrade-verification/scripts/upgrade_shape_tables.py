@@ -22,7 +22,6 @@ them, so a section with no reader in the tree yet is expected rather than stale.
 import json
 import pkgutil
 import re
-from pathlib import Path
 
 # ------------------------------------------------------------------ namespaces, kinds
 

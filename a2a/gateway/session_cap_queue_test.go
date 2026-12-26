@@ -814,7 +814,7 @@ func TestAHealsWakeAtTheCapDoesNotParkTheTurn(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-heal-wake-cap"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		completeTask(t, cexec, "fleet is green")

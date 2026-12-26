@@ -1,0 +1,510 @@
+{
+  "comment": [
+    "The replies incident_context._is_apply and the A2A gateway's IsIncidentApply",
+    "(a2a/lib/incidentapply.go) are both tested on: test_incident_context.py and",
+    "incidentapply_test.go read this one table, so the two copies cannot drift.",
+    "`hook` is the hook's answer; `gateway` is the Go matcher's where it differs,",
+    "which is only an option led by its label, a form the hook has no branch for."
+  ],
+  "reports": {
+    "options": "## Triage\nOOMKilled at 64Mi.\n\n**Option A: Raise the memory limit to 128Mi** (recommended)\n**Option B: Restore the secret**\n**Option C: Scale & wait**\n",
+    "buttons": "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- **Option A (Raise the memory limit to 128Mi):** edit the limit.\n- **Option B (Restore the secret):** restore it from the backup.\n- **Option C (Scale & wait):** scale to 4.\n- ✅ **Recommended: Option A**\n",
+    "proposed_fix": "## What's wrong\nThe secret was deleted.\n\n## What to do\n- **Proposed fix (Restore the secret):** restore it from the backup.\n",
+    "cherokee": "## Triage\n**Option A: ᎠᏍᎦᏯ**\n",
+    "long_titles": "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- **Option A (Raise the memory limit of the payments-api Deployment to 128Mi and roll it out):** edit the limit.\n- **Option B (Restore the secret the payments-api pods mount from the nightly backup in the vault):** restore it.\n- ✅ **Recommended: Option A**\n",
+    "decoys": "## What's wrong\nThe agent weighed this and refused it:\n- **Option A (Delete the namespace):** never.\n\n## What to do\n```\n- **Option B (Wipe the cluster):** no.\n```\n- **Option A (Raise the limit):** edit it.\n- **Option B (Restore the secret):** restore it.\n",
+    "fix_and_options": "## What to do\n- **Option A (Raise the limit):** edit it.\n- **Proposed fix (Restore the secret):** restore it.\n",
+    "two_sections": "## What to do\n- **Option A (Raise the limit):** edit it.\n\n## What to do next\n- **Option B (Restore the secret):** restore it.\n"
+  },
+  "cases": [
+    {
+      "text": "apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "Apply.",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply please",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "please apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "yes, apply Option B",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "ok apply b, thanks",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "<@U123> apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "@kube-agents apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "*apply*",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "`apply`",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "&gt; apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": ":+1: apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "~not that one~ apply Option B",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply Option B: Restore the secret",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply b: restore  the *secret*.",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply: Raise the memory limit to 128Mi",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply Option A: Raise the memory limit to 128Mi (recommended)",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply C: Scale &amp; wait",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "@bot apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "ok<@U1>apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "yes:+1: apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "yes — apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "ok — apply Option B",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": " — apply Option B",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply the change",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "can you apply option B?",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "do not apply",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "applying now",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "what would apply do?",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "I am not sure — apply",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "~apply~",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply: no wait",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply B: actually no, hold off",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply Option B:",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "Apply B: Restore the secret?",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply B: will it restart the pods?",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply: no wait, open a PR to bump the log level instead",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "\u001capply\u000b",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "applyOption B\u001d",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "@bot\u001fapply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply B",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply b: restore\u001ethe secret",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "~not\u001c~ apply",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "~\u001cnot~ apply",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply K",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply ſ",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply İ",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply optıon ı",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "<@Uİ> apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply b, thanKs",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply Bthanks",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply B,thanks",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply B thanks",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply Bé",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "apply Kthanks",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "ͅapply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": ":ͅ: apply",
+      "report": "options",
+      "hook": true
+    },
+    {
+      "text": "apply: ꭰꮝꭶꮿ",
+      "report": "cherokee",
+      "hook": true
+    },
+    {
+      "text": "Restore the secret — apply Option B",
+      "report": "buttons",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Raise the memory limit to 128Mi — apply Option A",
+      "report": "buttons",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Raise the memory limit of the payments-api Deployment to… — apply Option A",
+      "report": "long_titles",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Restore the secret the payments-api pods mount from the nightly backup in… — apply Option B",
+      "report": "long_titles",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Raise the limit — apply Option A",
+      "report": "decoys",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Restore the secret — apply Option B",
+      "report": "decoys",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Raise the memory limit to… — apply Option A",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "R… — apply Option B",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret the payments-api pods… — apply Option A",
+      "report": "long_titles",
+      "hook": false
+    },
+    {
+      "text": "Delete the namespace — apply Option A",
+      "report": "decoys",
+      "hook": false
+    },
+    {
+      "text": "Wipe the cluster — apply Option B",
+      "report": "decoys",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret — apply",
+      "report": "fix_and_options",
+      "hook": false
+    },
+    {
+      "text": "Raise the limit — apply Option A",
+      "report": "two_sections",
+      "hook": false
+    },
+    {
+      "text": "Scale & wait — apply Option C",
+      "report": "buttons",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Scale &amp; wait — apply Option C",
+      "report": "buttons",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Restore the secret — apply",
+      "report": "proposed_fix",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Restore the secret — apply Option A",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore — apply Option B",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret from the backup — apply Option B",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "wait — apply",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "wait — apply Option B",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret — apply",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret — apply Option A",
+      "report": "proposed_fix",
+      "hook": false
+    },
+    {
+      "text": "Delete the namespace — apply Option B",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret — apply Option B please",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret — apply Option B",
+      "report": "options",
+      "hook": false
+    },
+    {
+      "text": "yes — apply",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": " — apply Option B",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "I am not sure — apply",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "apply Option A",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "apply Option B",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "apply Option C",
+      "report": "buttons",
+      "hook": true
+    },
+    {
+      "text": "apply",
+      "report": "proposed_fix",
+      "hook": true
+    },
+    {
+      "text": "apply Option A",
+      "report": "long_titles",
+      "hook": true
+    },
+    {
+      "text": "apply Option B",
+      "report": "long_titles",
+      "hook": true
+    },
+    {
+      "text": "apply Option A",
+      "report": "decoys",
+      "hook": true
+    },
+    {
+      "text": "apply Option B",
+      "report": "decoys",
+      "hook": true
+    }
+  ]
+}

@@ -35,7 +35,7 @@ def line(prefix: str, **fields: Any) -> str:
 
 
 def ingress(task: str, t: int, conversation: str, addressee: str = "cluster") -> str:
-    return line(GW, time=at(t), msg="ingress", taskId=task, conversation=conversation, addressee=addressee)
+    return line(GW, time=at(t), msg="ingress", task=task, conversation=conversation, addressee=addressee)
 
 
 def minted(parent: str, child: str, t: int, conversation: str, addressee: str = "cluster") -> str:
@@ -63,7 +63,7 @@ GATEWAY_LOG = [
     minted("p1", "c2", 10, CONV_A),
     ingress("p2", 100, CONV_B, addressee="chat-lynx"),
     # c3's ingress names no conversation: attributed through its parent.
-    line(GW, time=at(110), msg="ingress", taskId="c3", addressee="cluster"),
+    line(GW, time=at(110), msg="ingress", task="c3", addressee="cluster"),
     minted("p2", "c3", 110, CONV_B),
     ingress("c4", 110, CONV_B),
     line(GW, time=at(900), msg="fan-out child ended", child="c4", parent="p2", conversation=CONV_B, state="canceled"),
@@ -109,6 +109,16 @@ def test_queue_time_is_ingress_to_confirm():
     assert q["n"] == 3
     assert (q["p50"], q["p90"], q["p95"], q["max"]) == (390.0, 890.0, 890.0, 890.0)
     assert q["over_600s"] == 1
+
+
+@pytest.mark.parametrize("key", ["task", "taskId"])
+def test_ingress_is_read_under_the_task_key_and_the_key_before_the_rename(key):
+    # The gateway names the task id ``task``; a recording of a release from
+    # before the rename has ``taskId``.
+    gateway = cqt.Gateway()
+    gateway.read(cqt.log_records([line(GW, time=at(7), msg="ingress", conversation=CONV_A, addressee="cluster", **{key: "c9"})]))
+    assert gateway.ingress == {"c9": cqt.parse_time(at(7))}
+    assert gateway.conversation == {"c9": CONV_A} and gateway.addressee == {"c9": "cluster"}
 
 
 def test_stats_on_nothing():
@@ -198,3 +208,16 @@ def test_a_timestamp_without_a_zone_is_utc():
     aware = cqt.parse_time("2026-11-24T02:05:30.025947Z")
     assert (aware - naive).total_seconds() == 1.0
 
+
+
+def test_a_holder_name_is_not_counted_as_a_cap_reason():
+    # The over-cap warning names its cap and its holders by kind; a script run
+    # holding the script share (#9351) is a holder, not a refusal by the share.
+    dispatcher = cqt.Dispatcher()
+    dispatcher.read(cqt.log_records([
+        line(DP, time=at(10), msg="admission stalled: submissions waiting over a cap with no admission",
+             caps={"profile-cluster-read-top": "install ceiling"}, holding={"script-share run": 2, "unattended": 2}),
+    ]))
+    report = cqt.analyse(cqt.Gateway(), dispatcher, "cluster", None)
+    assert report["binds"]["cap_reason_lines"]["install ceiling"] == 1
+    assert report["binds"]["cap_reason_lines"]["the script share"] == 0

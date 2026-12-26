@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -179,6 +180,13 @@ type SessionRecord struct {
 	// session-routed addressees rotate per incarnation. Bounded; the
 	// stream's retention is the real horizon.
 	Tasks []TaskRef `json:"tasks,omitempty"`
+	// Owner is the person a console conversation belongs to (#9208): the
+	// verified requester of its first turn, written once and never changed.
+	// Only the owner's turns are taken on it, and only the owner reads it
+	// through the console read route. Nil on every other conversation and
+	// on a console conversation opened without a verified login, which the
+	// read route lists to nobody.
+	Owner *TaskRequester `json:"owner,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),
@@ -196,6 +204,18 @@ type SessionRecord struct {
 	SessionAuthorsFor     string          `json:"sessionAuthorsFor,omitempty"`
 	SessionAuthorsUnknown bool            `json:"sessionAuthorsUnknown,omitempty"`
 	SessionAuthorsSince   time.Time       `json:"sessionAuthorsSince,omitzero"`
+	// SessionTier is what the incarnation named by SessionTierFor holds
+	// working state from, stamped while the tier-identity switch is on
+	// (Config.TierIdentity, #9693): a person's turn stamps its tier, or
+	// sessionTierUncredentialed for a turn without a session turn
+	// credential, and a wake keeps its parent's (startWake carries it to a
+	// fresh incarnation). A pod keeps its working state from one turn to
+	// the next, so a turn that would stamp anything else, or one on an
+	// unstamped incarnation, starts a fresh pod rather than reuse it
+	// (sessionPodTierFits). A turn while the switch is off clears it.
+	// Older gateways ignore both fields.
+	SessionTier    string `json:"sessionTier,omitempty"`
+	SessionTierFor string `json:"sessionTierFor,omitempty"`
 	// CardStop is the card-stop control in flight on this conversation, nil
 	// when there is none (cardstop.go). Not ActiveTask and not in Tasks: the
 	// control is the gateway's own errand for a stop, not a turn, so it
@@ -272,6 +292,11 @@ type TriggerRun struct {
 	// the field existed, which have no Request either and are not
 	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Delivery is the first submission's delivery, pinned like Trigger: a
+	// pending run is published again with it, whatever delivery the retry
+	// carries. Nil on runs recorded before the field existed, whose retry
+	// takes ingress's delivery checks and publishes its own.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
 	// Request is what the first submission asked for, and the route its
 	// grant was minted for, pinned like Trigger: a pending run is published
 	// again with them, so the task, and the record that holds its children
@@ -286,7 +311,9 @@ type TriggerRun struct {
 	// published again exactly as minted: the creator's tier it runs at, the
 	// creator as its requester, the schedule it belongs to (<ns>/<name>),
 	// and the run claims its grant binds, which its authority must equal.
-	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	// Empty on a built-in schedule's run at the built-in unattended tier; a
+	// built-in run at a Tier resource of the unattended mode (#9769) records
+	// that tier alone.
 	Tier         string              `json:"tier,omitempty"`
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
@@ -467,6 +494,24 @@ type TaskRef struct {
 	// on a run recorded by a gateway from before the field, which then asks
 	// for no script child.
 	TriggerScript string `json:"triggerScript,omitempty"`
+	// ScopeListingUnavailable records, on a scheduled run, that the
+	// scopeClusters page its delegate tool was given at submit
+	// (publishTriggerRun) listed no cluster and said it couldn't list them
+	// all (scopeListingUnavailable, #9652). A run that then stores no report
+	// is failed with scheduledCauseScopeListingUnavailable. False on every
+	// other task, and on a run recorded or rewritten by a gateway from before
+	// the field, which then keeps scheduledCauseNoStoredReport.
+	ScopeListingUnavailable bool `json:"scopeListingUnavailable,omitempty"`
+	// ScriptRounds is the delegation rounds a script run's parent was
+	// advertised and is held to (Gateway.roundsFor): ceil(listed clusters /
+	// width) under ScriptDelegationRoundsMax, from the scope sweep built when
+	// the run was published, so the cap and the list it sweeps are one
+	// snapshot. Zero on every other task.
+	ScriptRounds int `json:"scriptRounds,omitempty"`
+	// scriptLeftOut is what the run's sweep won't reach this run, carried
+	// from publishTriggerRun's one build of the scope (scriptSweepParts) to
+	// its delegateTargets part; it is never stored.
+	scriptLeftOut *lib.DelegateLeftOut
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -549,6 +594,16 @@ type TaskRef struct {
 	// older gateway drops it when it rewrites the record, and the pod's ask
 	// is then refused: the turn runs without a credential, as before.
 	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
+	// InjectEvalAttributed marks a human session turn admitted through an
+	// armed eval-only inject door with a verified eval: principal from
+	// A2A_INJECT_PRINCIPAL_MAP and a non-empty memoryScope so in-turn
+	// user-memory tool calls classify its scope identically to pre-turn recall
+	// without storing plaintext principals.
+	InjectEvalAttributed bool `json:"injectEvalAttributed,omitempty"`
+	// InjectMemoryPrincipal, when set beside InjectEvalAttributed, holds the
+	// HMAC'd scoped eval principal (g.ps.Hash(rawPrincipal + ":" + memoryScope))
+	// so in-turn tool calls hit the same isolated bucket as pre-turn recall.
+	InjectMemoryPrincipal string `json:"injectMemoryPrincipal,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the
@@ -647,6 +702,11 @@ type TaskRef struct {
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
+	// SessionLine marks a session turn that keeps its rolling line on a
+	// backend that shows task status itself (sessionTurnKeepsLine): the
+	// line shows the turn's state alone and ends on the end's glyph
+	// (fixedStatusLine). Recorded at start, so the relay never re-derives it.
+	SessionLine bool `json:"sessionLine,omitempty"`
 	// LineNote is the task's "(delegated to <addressee>)" note, kept on
 	// the entry so a batch child, an ending parent (relayTerminal), or a
 	// profile parent restored after its child ends (deliverChildResult)
@@ -715,13 +775,16 @@ type TaskRef struct {
 	// what bounds an older ask's hold on the Agent Session (sessionMark).
 	NotifyKeys []string  `json:"notifyKeys,omitempty"`
 	MarkedAt   time.Time `json:"markedAt,omitzero"`
-	// CardsPending, on a console chain's root entry, records that a task of
-	// the chain handed work to kanban cards (lib.ArtifactHandoff) and the
-	// chain's end has not been framed yet: the end's terminal frame tells the
-	// console client to wait for the cards' reports (consoleFrame), and
-	// takes the mark. On the record, beside CardsAnswer, so several children
-	// can set it, the chain's end takes it once, and a gateway restarted in
-	// between still frames the end with it. False otherwise.
+	// CardsPending, on the root entry of a console chain or of one whose
+	// backend takes the mark (HandOffObserver, the inject door), records
+	// that a task of the chain handed work to kanban cards
+	// (lib.ArtifactHandoff) and the chain's end has not been told yet: the
+	// console's terminal frame tells its client to wait for the cards'
+	// reports (consoleFrame), the inject door marks the terminal entry
+	// (observeTaskTerminal), and either takes the mark. On the record,
+	// beside CardsAnswer, so several children can set it, the chain's end
+	// takes it once, and a gateway restarted in between still tells the end
+	// with it. False otherwise.
 	CardsPending bool `json:"cardsPending,omitempty"`
 	// BatchSize, on a turn whose delegate request was a batch of two or
 	// more, is how many children the batch asked for. It is written in one
@@ -741,8 +804,8 @@ type TaskRef struct {
 	Target     string    `json:"target,omitempty"`
 	BatchEnd   *BatchEnd `json:"batchEnd,omitempty"`
 	// BatchRound is, on a profile parent's child (single or batch), the
-	// delegation round whose request minted it, from 1; 0 is read as 1 and
-	// is all a record holds while DelegationRoundsMax is one. Its ends carry
+	// delegation round whose request minted it, from 1; 0 is read as 1, and
+	// is all a record holds outside a script run's later rounds. Its ends carry
 	// it (lib.ChildResult.Round), and batchChildren reads a parent's current
 	// round's children by it.
 	BatchRound int `json:"batchRound,omitempty"`
@@ -758,10 +821,12 @@ type TaskRef struct {
 	// current round; a new round moves Children to EarlierChildren and
 	// clears the rest (startDelegationRound), so every batch path reads one
 	// round. EarlierChildren holds the finished rounds' children, at most
-	// DelegationRoundsMax x DelegationWidthMax ids, for the stop walks
-	// (taskChildren). While the cap is one, no record gets either field
-	// past its first request, so a rollback to a gateway before rounds
-	// loses nothing.
+	// roundsFor(parent) x widthFor(parent) ids, for the stop walks
+	// (taskChildren). Only a script run's parent (ScriptRounds) takes more
+	// than one round, so only its record carries either field past its
+	// first request. A gateway before rounds drops both on a rewrite: the
+	// run falls back to one round, and that gateway's stop walk no longer
+	// reaches the earlier rounds' children.
 	DelegationRound int      `json:"delegationRound,omitempty"`
 	EarlierChildren []string `json:"earlierChildren,omitempty"`
 	// WaitClosedRound is, on a profile parent, the latest delegation round
@@ -976,7 +1041,8 @@ func (ref *TaskRef) clearBatchText() {
 	ref.BatchEnd = &end
 }
 
-// markCardsPending marks a console chain's root (CardsPending).
+// markCardsPending marks a chain's root (CardsPending): a console chain's,
+// or one whose backend takes the mark (Gateway.observesHandOffs).
 func (rec *SessionRecord) markCardsPending(rootID string) {
 	for i := range rec.Tasks {
 		if rec.Tasks[i].ID == rootID {
@@ -1004,7 +1070,7 @@ func (rec *SessionRecord) takeCardsPending(rootID string) bool {
 // child's end and the root carries the chain's mark. Nor the active task's
 // entry, nor a stopped task not yet seen to end (CancelUnsent, or Canceled
 // with StopPending), which may still run. A history whose live nodes alone
-// pass the cap keeps them all; a batch holds at most lib.DelegateBatchMax
+// pass the cap keeps them all; a batch holds at most lib.DelegateBatchReadMax
 // children, so that is bounded. It returns the ids it dropped, whose door
 // task entries go with them (doorTaskPrefix).
 func (rec *SessionRecord) trimHistory() []string {
@@ -1015,6 +1081,23 @@ func (rec *SessionRecord) trimHistory() []string {
 	live := map[string]bool{}
 	if rec.ActiveTask != nil {
 		live[rec.ActiveTask.TaskID] = true
+		// The active task's ancestors too: a one-child round hands the active
+		// slot to the child, and its parent, which a script run's earlier
+		// rounds can leave as the oldest entry, takes the child's end back.
+		for id, seen := rec.ActiveTask.TaskID, 0; seen <= len(rec.Tasks); seen++ {
+			ref, ok := rec.TaskRefFor(id)
+			if !ok {
+				break
+			}
+			if ref.RootTaskID != "" {
+				live[ref.RootTaskID] = true
+			}
+			if ref.ParentTaskID == "" {
+				break
+			}
+			live[ref.ParentTaskID] = true
+			id = ref.ParentTaskID
+		}
 	}
 	for _, ref := range rec.Tasks {
 		// A stopped task not yet seen to end may still run: its cancel to
@@ -1069,6 +1152,60 @@ func (rec *SessionRecord) handOffEnd(taskID string, state lib.TaskState) (lib.Ta
 	}
 	return lib.StateFailed, ref.DelegationEnd, true
 }
+
+// handOffOnly reports whether a completed turn's result is only its hand-off
+// line, already said elsewhere in the room: the turn minted children, each
+// child has a status line in the room (which names the delegation, "(delegated
+// to platform)"), and the turn's text is what the worker writes when a turn
+// ends on a delegation ("delegated to <addressee>", or "delegated N tasks to
+// …" for a batch). The room doesn't get that line as an answer (#8908). A
+// turn that wrote anything else keeps its post, and so does one with a child
+// that has no line: a Lineless child (a backend that shows task status itself
+// gives it none) is minted with no line id, and so is one whose placeholder
+// post failed; there the hand-off line is the room's only sign of the
+// delegation.
+func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok || ref.Tier != "" || len(ref.Children) == 0 || !handOffLine.MatchString(strings.TrimSpace(result)) {
+		return false
+	}
+	for _, id := range ref.Children {
+		child, ok := rec.TaskRefFor(id)
+		if !ok {
+			return false
+		}
+		// The child's line id: the active task's for a single child, the
+		// child's own entry's for a batch child (started KeepActive, which
+		// never holds the active slot). None means its placeholder post failed
+		// or the child gave up the slot before this terminal, so the room may
+		// have seen nothing of it, and the hand-off line posts.
+		line := child.StatusMsgID
+		if rec.ActiveTask != nil && rec.ActiveTask.TaskID == id {
+			line = rec.ActiveTask.StatusMsgID
+		}
+		if line == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// refusedHandOff reports whether a completed turn ended on a request the
+// gateway refused: the turn minted no child and its entry carries the refusal
+// (refusedEnd). When its result is only the refused request's hand-off line
+// (heldRefusalLine), nothing was delegated, so the room doesn't get that line
+// as an answer; the refusal's notice is the turn's one post. A turn whose
+// request ended for any other reason keeps its post: it has no notice to post
+// in its place.
+func (rec *SessionRecord) refusedHandOff(taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.Tier == "" && len(ref.Children) == 0 &&
+		strings.HasPrefix(ref.DelegationEnd, refusedEnd(""))
+}
+
+// handOffLine is the worker's hand-off text exactly (worker-adapter
+// delegatedTo): one addressee, or a count and the distinct addressees.
+var handOffLine = regexp.MustCompile(`^delegated (?:to [A-Za-z0-9._-]+|[0-9]+ tasks to [A-Za-z0-9._-]+(?:, [A-Za-z0-9._-]+)*)$`)
 
 // markDelegationEnd records why the task's delegate request minted no child,
 // keeping the first reason recorded.
@@ -1196,6 +1333,31 @@ func (rec *SessionRecord) TaskRefFor(taskID string) (TaskRef, bool) {
 		}
 	}
 	return TaskRef{}, false
+}
+
+// correlationFor is the correlation id the record holds for taskID, for a
+// log line: the card-stop control's, the active task's or the history
+// entry's. It is "" for a task the record does not hold, and for an entry
+// written before the id was recorded. The value is the gateway's own, never
+// one an inbound envelope carried.
+func (rec *SessionRecord) correlationFor(taskID string) string {
+	if run := rec.CardStop; run != nil && run.TaskID == taskID {
+		return run.CorrelationID
+	}
+	if active := rec.ActiveTask; active != nil && active.TaskID == taskID {
+		return active.CorrelationID
+	}
+	return correlationIn(rec.Tasks, taskID)
+}
+
+// correlationIn is the correlation id entries holds for taskID, or "".
+func correlationIn(entries []TaskRef, taskID string) string {
+	for _, ref := range entries {
+		if ref.ID == taskID {
+			return ref.CorrelationID
+		}
+	}
+	return ""
 }
 
 // observedAs is the task id the adapter's observers know taskID by, and
@@ -2092,6 +2254,45 @@ func (r *Registry) DropWarmClaim(ctx context.Context, pod string) error {
 // Returning false halts the scan early without error.
 type SessionCallback func(rec *SessionRecord) (bool, error)
 
+// listSessionKeys reads every session record's key (listKeysDrained).
+func listSessionKeys(ctx context.Context, kv jetstream.KeyValue) ([]string, error) {
+	return listKeysDrained(ctx, func(lctx context.Context) (jetstream.KeyLister, error) {
+		return kv.ListKeysFiltered(lctx, sessionRecordKeys)
+	})
+}
+
+// listKeysDrained reads every key list starts listing. The listing runs under
+// a child context, cancelled when the read stops, and the channel is drained
+// to its close. The bucket's key lister checks the context before each send on
+// its buffered channel (256), but not during the send, so a read that stopped
+// with more keys to come than the channel holds would leave that goroutine
+// blocked on the send for the life of the process (#8810). Stop only
+// unsubscribes the watcher, so it does not free it. listReportKeys does the
+// same for the report prune's capped read.
+func listKeysDrained(ctx context.Context, list func(context.Context) (jetstream.KeyLister, error)) ([]string, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lister, err := list(lctx)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for key := range lister.Keys() {
+		if ctx.Err() != nil {
+			break
+		}
+		keys = append(keys, key)
+	}
+	cancel()
+	_ = lister.Stop()
+	for range lister.Keys() {
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 // ScanSessions streams session records via a callback, starting from the given cursor.
 // It supports cursor resumption across passes: keys are sorted lexicographically,
 // and when cursor is non-empty, records with keys <= cursor are skipped.
@@ -2103,20 +2304,12 @@ func (r *Registry) ScanSessions(ctx context.Context, cursor string, cb SessionCa
 	if err != nil {
 		return "", false, err
 	}
-	lister, err := kv.ListKeysFiltered(ctx, "sessions.>")
+	keys, err := listSessionKeys(ctx, kv)
 	if err != nil {
-		return "", false, err
-	}
-	defer func() {
-		_ = lister.Stop()
-	}()
-
-	var keys []string
-	for key := range lister.Keys() {
 		if ctx.Err() != nil {
 			return cursor, false, ctx.Err()
 		}
-		keys = append(keys, key)
+		return "", false, err
 	}
 	sort.Strings(keys)
 

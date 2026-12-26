@@ -50,7 +50,7 @@ func runSessionRevocations(args []string) error {
 	if tokenFile == "" {
 		tokenFile = lib.BusTokenPath
 	}
-	tokenOpts, err := lib.KSATokenNATSOptions(tokenFile, sessionrevoke.BusUser)
+	tokenOpts, err := lib.KSATokenNATSOptions(tokenFile, sessionrevoke.InboxOwner())
 	if err != nil {
 		return fmt.Errorf("session-revocations: %w", err)
 	}

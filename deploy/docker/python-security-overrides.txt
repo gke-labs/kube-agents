@@ -44,13 +44,13 @@ aiohttp==3.14.5
 anyio==4.16.0
 brotlicffi==1.2.1.0
 certifi==2026.11.20
-grpcio==1.86.0
-grpcio-status==1.86.0
-httpcore2==2.17.1
-httpx2==2.17.1
+grpcio==1.86.1
+grpcio-status==1.86.1
+httpcore2==2.18.1
+httpx2==2.18.1
 mcp==2.3.0
 mcp-types==2.3.0
-multidict==7.2.1
+multidict==7.3.0
 oauthlib==4.0.1
 opentelemetry-api==1.45.3
 opentelemetry-exporter-http-transport==0.66b3
@@ -65,5 +65,5 @@ pyasn1==0.6.5
 pyjwt==2.15.1
 tornado==6.6.2
 typing-extensions==4.16.0
-urllib3==2.8.0
+urllib3==2.8.1
 yarl==1.25.1

@@ -176,3 +176,22 @@ func TestATurnBuildsItsModelWithThePolicysWebSearch(t *testing.T) {
 		}
 	}
 }
+
+// TestARequestCarriesNoLabels: adk v2.9 adds the label adk_agent_name to
+// every request, and the Gemini Developer API rejects request labels. The
+// harness's client (core-models' Gemini dialect) strips them for that
+// backend, so the request the worker sends carries none. A guard on the
+// request path: a later core-models or adk change that let labels through
+// would fail here rather than at the API.
+func TestARequestCarriesNoLabels(t *testing.T) {
+	req := &adkmodel.LLMRequest{
+		Model:    "gemini-3-flash",
+		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "hi"}}}},
+		Config:   &genai.GenerateContentConfig{Labels: map[string]string{"adk_agent_name": "Worker_X"}},
+	}
+	for _, b := range requestBodies(t, context.Background(), "gemini-3-flash", false, req) {
+		if strings.Contains(b, `"labels"`) || strings.Contains(b, "adk_agent_name") {
+			t.Errorf("the request carries labels: %s", b)
+		}
+	}
+}

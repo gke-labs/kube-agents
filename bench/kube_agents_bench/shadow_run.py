@@ -64,6 +64,10 @@ one); the fourth diffs the findings queue against the snapshot it records:
     The fired run's report went to no chat: the AgentSchedule's own record of
     its delivery (``status.recentRuns[].delivery``, which the operator reads
     back from the gateway) is one that posts nothing.
+``schedule_report_delivered``
+    Its positive half, for a live report-only row (#11071): the same runs'
+    delivery is the one the case expects, ``posted`` (the gateway posted the
+    report to chat) or ``silent`` (a clean run on a ``silentWhenClean`` row).
 
 ``github_writes`` with the case's ``writes_alone`` already holds the ledger
 issue and remediation pull requests to none.
@@ -83,9 +87,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal
 
 from devops_bench.verification.base import VERIFIERS, VerificationStatus
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kube_agents_bench import findings, onboarding, oobe, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import (
     _NO_RUN_CLOCK_REASON,
     _NO_TRANSCRIPT_REASON,
@@ -351,6 +356,74 @@ def read_shadow_report(
     return [entry for entry in envelopes if isinstance(entry, dict)], None
 
 
+# The characters a stored finding id may hold: audit_report.py's FINDING_ID_RE
+# (validate_finding_id) holds every derived id to them. A fragment with any
+# other character (an uppercase kind, a `/`, a space) matches no id, so a
+# forbidden entry holding one would never fire.
+_FINDING_ID_FRAGMENT_RE = re.compile(r"[a-z0-9._-]+")
+
+
+class FindingIdMatch(BaseModel):
+    """One finding of a stored document, named by fragments of its id.
+
+    It matches the finding whose id contains every ``id_contains`` fragment, as
+    ``audit_report_stored``'s ``finding`` selects one. A finding id is
+    ``check.cluster.namespace.object``, and the cluster segment varies per
+    project, so a phrase that names the check and another that names the object
+    only name one finding together.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_contains: list[str] = Field(min_length=1)
+
+    @field_validator("id_contains")
+    @classmethod
+    def _fragments_say_something(cls, value: list[str]) -> list[str]:
+        # The character set needs one character or more, so an empty fragment (which would
+        # match every finding) is refused here too.
+        odd = [fragment for fragment in value if not _FINDING_ID_FRAGMENT_RE.fullmatch(fragment)]
+        if odd:
+            raise ValueError(
+                f"id_contains fragment(s) {odd} hold a character no finding id has (ids are lowercase "
+                "letters, digits, '.', '_' and '-', with an object written kind-name, e.g. "
+                "deployment-checkout-gateway), so they match no finding"
+            )
+        return value
+
+    def matches(self, finding_id: str) -> bool:
+        return all(fragment in finding_id for fragment in self.id_contains)
+
+
+# On a missing finding, what the envelope says about the clusters it did not
+# fully review: whether the run was partial and each coverage gap, which is a
+# target and a reason (audit_report.coverage_gaps). A cluster held back by a
+# collector's own rule (the upgrade retrospective's settle floor or an upgrade
+# in flight) or a child record its merge refused leaves one, so a miss names
+# its cause without a cluster read. Gap lines only: no finding id, title,
+# evidence or excerpt is read for it. Each line is cut, its line breaks made
+# spaces, and the list capped, so a long limitation can't swamp the reason or
+# split it. The two keys are also kept whole in the raw result (_extra_keys),
+# as the gap-phrase check already kept them: redacted by the writer
+# (audit_report's publishable_text) and one line a cluster.
+MISS_PARTIAL_KEY = "partial"
+MISS_GAP_LINES = 8
+MISS_GAP_CHARS = 200
+
+
+def coverage_note(envelope: dict[str, Any]) -> str:
+    """The partial flag and coverage gaps of a stored envelope, as a reason's tail."""
+    gaps = envelope.get(verifiers._COVERAGE_GAPS_KEY)
+    lines = [" ".join(gap.split()) for gap in gaps if isinstance(gap, str) and gap.strip()] if isinstance(gaps, list) else []
+    partial = envelope.get(MISS_PARTIAL_KEY)
+    if not lines:
+        said = "lists no coverage gap" if isinstance(gaps, list) else "carries no coverage gaps"
+        return f" (the report {said}; partial={partial!r})"
+    shown = [line if len(line) <= MISS_GAP_CHARS else line[: MISS_GAP_CHARS - 3] + "..." for line in lines[:MISS_GAP_LINES]]
+    more = f"; and {len(lines) - MISS_GAP_LINES} more" if len(lines) > MISS_GAP_LINES else ""
+    return f" (the report is partial={partial!r}; its coverage gaps: " + " | ".join(shown) + more + ")"
+
+
 @VERIFIERS.register("shadow_report_stored")
 class ShadowReportStoredVerifier(_StoredReportVerifier):
     """Checks that a shadow run of ``audit`` kept its report on its shadow stream.
@@ -376,6 +449,14 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     well. A named finding is required: a shadow report with no finding the
     case planted says nothing about the audit.
 
+    ``required_findings`` and ``forbidden_findings`` name one finding each by
+    fragments of its id (:class:`FindingIdMatch`): the envelope must hold a
+    finding whose id contains every fragment of each required entry, and none
+    whose id contains every fragment of a forbidden one. A phrase in
+    ``required_finding_phrases`` or ``forbidden_finding_phrases`` matches any
+    finding on its own, so it can't tell one check's finding on an object from
+    another check's finding on the same object; these can.
+
     Scope: a scheduled canary, whose profile worker writes through the broker
     onto the gateway pod's store. A hand run's ``<audit>-shadow`` stream
     written by a shell on the sandbox pod's own store is not read.
@@ -386,12 +467,18 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     without ``--include-shadow``), a truncated findings list, a state file
     that is unreadable or names no task, or a run with no start time is
     ``status="error"``.
+
+    A missing finding's reason ends with the envelope's ``partial`` flag and
+    its coverage gap lines (coverage_note), and a forbidden phrase's hit with
+    the ids that hold it, ids only: neither carries a finding's body.
     """
 
     type: Literal["shadow_report_stored"]
     audit: AuditId
     stream: str
     required_finding_phrases: list[str] = Field(min_length=1)
+    required_findings: list[FindingIdMatch] = Field(default_factory=list)
+    forbidden_findings: list[FindingIdMatch] = Field(default_factory=list)
 
     @field_validator("stream")
     @classmethod
@@ -407,6 +494,9 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
         overlap = sorted(set(self.required_envelope) & set(FORCED_ENVELOPE_KEYS))
         if overlap:
             raise ValueError(f"required_envelope names {overlap}, which shadow_report_stored sets itself")
+        # `report_query.py` lists no target notes, so the phrases could never be met.
+        if self.required_note_phrases:
+            raise ValueError("required_note_phrases is read by audit_report_stored only")
         return self
 
     def _stream(self) -> str:
@@ -423,6 +513,29 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
 
     def _forced_envelope(self) -> dict[str, Any]:
         return {SHADOW_KEY: True, SHADOW_STREAM_KEY: self._stream(), ENVELOPE_AUDIT_KEY: self.audit}
+
+    def _envelope_problem(self, envelope: dict[str, Any]) -> str:
+        ids = [str(fid) for fid in envelope.get("finding_ids") or []]
+        missing = [m.id_contains for m in self.required_findings if not any(m.matches(fid) for fid in ids)]
+        if missing:
+            # The stored ids follow, near misses first (verifiers.stored_ids_note), as on a phrase miss.
+            return (
+                "; ".join(f"no finding in its document has an id containing every one of {mark_repr(m)}" for m in missing)
+                + verifiers.stored_ids_note(ids, [fragment for m in missing for fragment in m])
+                + self._miss_note(envelope)
+            )
+        present = [
+            f"{fid} (every one of {mark_repr(m.id_contains)})" for m in self.forbidden_findings for fid in ids if m.matches(fid)
+        ]
+        if present:
+            return "a finding in its document has an id containing a forbidden set: " + "; ".join(present)
+        return ""
+
+    def _extra_keys(self) -> tuple[str, ...]:
+        return (MISS_PARTIAL_KEY, verifiers._COVERAGE_GAPS_KEY)
+
+    def _miss_note(self, envelope: dict[str, Any]) -> str:
+        return coverage_note(envelope)
 
     def _read_listing(
         self,
@@ -733,8 +846,71 @@ def read_schedule(name: str, timeout: float) -> dict[str, Any] | None:
     return schedule if isinstance(schedule, dict) else None
 
 
+class _ScheduleRunsVerifier(_OnboardingPollVerifier):
+    """Reads the runs of ``schedule`` a delivery check grades.
+
+    The run graded is the one the ``builtin-schedule-run-now`` stack recorded
+    as ``task_id`` in ``since_state_file``; without one, every run whose
+    ``slotTime`` is at or after the window's bound, less ``max_clock_skew_sec``
+    once (the operator stamps the slot with its own clock).
+    """
+
+    schedule: str = Field(min_length=1)
+
+    @field_validator("schedule")
+    @classmethod
+    def _a_schedule_name(cls, value: str) -> str:
+        if not SHADOW_STREAM_RE.match(value):
+            raise ValueError(f"schedule {value!r} is not an AgentSchedule name (a DNS-1123 label)")
+        return value
+    since_state_file: str | None = None
+    max_clock_skew_sec: float = Field(default=120.0, ge=0)
+
+    def _graded_runs(
+        self, read_timeout: float
+    ) -> tuple[list[dict[str, Any]] | None, str | None, dict[str, Any] | None]:
+        """The graded runs, or None and why there is nothing to grade; with the raw record when the schedule was read."""
+        state = read_state(oobe.agent_shell, self.since_state_file, read_timeout) if self.since_state_file else None
+        task = (state or {}).get("task_id")
+        since, why = _window_start(self.since_state_file, state, self.max_clock_skew_sec)
+        if since is None:
+            return None, str(why), None
+        schedule = read_schedule(self.schedule, read_timeout)
+        if schedule is None:
+            return None, f"AgentSchedule {self.schedule} could not be read", None
+        runs = [run for run in (schedule.get("status") or {}).get("recentRuns") or [] if isinstance(run, dict)]
+        if task:
+            graded = [run for run in runs if run.get("taskID") == task]
+            missing = f"the fired run {task} is not in AgentSchedule {self.schedule}'s recent runs"
+        else:
+            # The skew once: _window_start took it off the run's start already;
+            # the stack's fire time is the pod's clock, the slot the operator's.
+            bound = since - timedelta(seconds=self.max_clock_skew_sec) if self.since_state_file else since
+            graded = []
+            for run in runs:
+                try:
+                    slot = datetime.fromisoformat(str(run.get("slotTime")))
+                except ValueError:
+                    continue
+                if slot.tzinfo is not None and slot >= bound:
+                    graded.append(run)
+            missing = f"AgentSchedule {self.schedule} has no run since {bound.isoformat()}"
+        raw = {"runs": [{k: run.get(k) for k in ("taskID", "slotTime", "outcome", "delivery")} for run in graded]}
+        if not graded:
+            return None, missing, raw
+        return graded, None, raw
+
+
+def _deliveries(runs: list[dict[str, Any]]) -> str:
+    return "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery')}" for run in runs)
+
+
+def _unreported(runs: list[dict[str, Any]]) -> str:
+    return "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery') or 'not reported yet'}" for run in runs)
+
+
 @VERIFIERS.register("schedule_report_not_posted")
-class ScheduleReportNotPostedVerifier(_OnboardingPollVerifier):
+class ScheduleReportNotPostedVerifier(_ScheduleRunsVerifier):
     """Checks that the fired run of ``schedule`` posted its report nowhere.
 
     Reads the AgentSchedule's ``status.recentRuns``. The run graded is the one
@@ -755,62 +931,57 @@ class ScheduleReportNotPostedVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["schedule_report_not_posted"]
-    schedule: str = Field(min_length=1)
-
-    @field_validator("schedule")
-    @classmethod
-    def _a_schedule_name(cls, value: str) -> str:
-        if not SHADOW_STREAM_RE.match(value):
-            raise ValueError(f"schedule {value!r} is not an AgentSchedule name (a DNS-1123 label)")
-        return value
-    since_state_file: str | None = None
-    max_clock_skew_sec: float = Field(default=120.0, ge=0)
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
-        state = read_state(oobe.agent_shell, self.since_state_file, read_timeout) if self.since_state_file else None
-        task = (state or {}).get("task_id")
-        since, why = _window_start(self.since_state_file, state, self.max_clock_skew_sec)
-        if since is None:
-            return "error", str(why), None
-        schedule = read_schedule(self.schedule, read_timeout)
-        if schedule is None:
-            return "error", f"AgentSchedule {self.schedule} could not be read", None
-        runs = [run for run in (schedule.get("status") or {}).get("recentRuns") or [] if isinstance(run, dict)]
-        if task:
-            graded = [run for run in runs if run.get("taskID") == task]
-            missing = f"the fired run {task} is not in AgentSchedule {self.schedule}'s recent runs"
-        else:
-            # The skew once: _window_start took it off the run's start already;
-            # the stack's fire time is the pod's clock, the slot the operator's.
-            bound = since - timedelta(seconds=self.max_clock_skew_sec) if self.since_state_file else since
-            graded = []
-            for run in runs:
-                try:
-                    slot = datetime.fromisoformat(str(run.get("slotTime")))
-                except ValueError:
-                    continue
-                if slot.tzinfo is not None and slot >= bound:
-                    graded.append(run)
-            missing = f"AgentSchedule {self.schedule} has no run since {bound.isoformat()}"
-        raw = {"runs": [{k: run.get(k) for k in ("taskID", "slotTime", "outcome", "delivery")} for run in graded]}
-        if not graded:
-            return "error", missing, raw
+        graded, why, raw = self._graded_runs(read_timeout)
+        if graded is None:
+            return "error", str(why), raw
         posted = [run for run in graded if run.get("delivery") in POSTING_DELIVERIES]
         if posted:
-            return (
-                "fail",
-                "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery')}" for run in posted),
-                raw,
-            )
+            return "fail", _deliveries(posted), raw
         unread = [run for run in graded if run.get("delivery") not in QUIET_DELIVERIES]
         if unread:
-            return (
-                "error",
-                "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery') or 'not reported yet'}" for run in unread),
-                raw,
-            )
-        return (
-            "pass",
-            "; ".join(f"run {run.get('taskID')}: delivery {run.get('delivery')}" for run in graded),
-            raw,
-        )
+            return "error", _unreported(unread), raw
+        return "pass", _deliveries(graded), raw
+
+
+@VERIFIERS.register("schedule_report_delivered")
+class ScheduleReportDeliveredVerifier(_ScheduleRunsVerifier):
+    """Checks that the fired run of ``schedule`` delivered its report as ``expect`` says.
+
+    The positive half of ``schedule_report_not_posted``, for a live
+    report-only fleet-audit row (#11071): the row stores its report on its own
+    stream and the gateway posts it to chat, or, for a clean run on a row with
+    ``spec.delivery.silentWhenClean``, posts nothing and records ``silent``.
+    Reads the AgentSchedule's ``status.recentRuns`` and grades the same runs:
+    the one the ``builtin-schedule-run-now`` stack recorded as ``task_id`` in
+    ``since_state_file``; without one, every run whose ``slotTime`` is at or
+    after the window's bound, less ``max_clock_skew_sec`` once. Passes when
+    each graded run's ``delivery`` is ``expect`` (``posted``: the report
+    reached the chat; ``silent``: a clean run, which chat delivery skipped).
+    Any other final delivery fails: ``local`` and ``no_delivery`` (a row that
+    cannot post), ``post_failed`` and ``post_unknown`` (a post that did not
+    land, or may not have), ``stored_no_home`` (no home channel), and the
+    other of the two.
+
+    No graded run (the stack's task is not in the ring, or no run in the
+    window), a run whose delivery the gateway has not reported yet, an unknown
+    delivery, an unreadable schedule or an unreadable state file is
+    ``status="error"``: there is nothing to grade.
+    """
+
+    type: Literal["schedule_report_delivered"]
+    expect: Literal["posted", "silent"]
+
+    def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        graded, why, raw = self._graded_runs(read_timeout)
+        if graded is None:
+            return "error", str(why), raw
+        final = POSTING_DELIVERIES | QUIET_DELIVERIES
+        wrong = [run for run in graded if run.get("delivery") in final and run.get("delivery") != self.expect]
+        if wrong:
+            return "fail", f"expected delivery {self.expect}: " + _deliveries(wrong), raw
+        unread = [run for run in graded if run.get("delivery") != self.expect]
+        if unread:
+            return "error", _unreported(unread), raw
+        return "pass", _deliveries(graded), raw

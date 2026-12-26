@@ -37,6 +37,7 @@ jobs:
   revalidation-suite-on-bash-3-2:
     name: tests/test_ci_eval_revalidation.py under /bin/bash 3.2
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

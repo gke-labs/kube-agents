@@ -13,6 +13,7 @@
 id: tpu-performance-degradation-mldiag-probe
 name: TPU performance degradation with HBM capacity analyzer avoids node replacement and distinguishes Ready-node throttling support escalation
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-

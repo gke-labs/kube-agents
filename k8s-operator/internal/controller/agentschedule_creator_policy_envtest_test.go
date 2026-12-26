@@ -69,6 +69,10 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 			{Kind: "ServiceAccount", Name: "schedule-writer", Namespace: ns},
 		},
 	})
+	// The policy takes this namespace's ScheduleRunners as its param (#9233)
+	// and denies without it. This namespace has no PlatformAgent, so the list
+	// the operator writes, and checks, is empty: no gateway is listed here.
+	mustCreate(ctx, t, admin, testRunners(ns))
 	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
 	// As the API server stores them, defaults and all, the operator reads the
 	// policy and binding as in place: creatorPolicyInPlace on the real objects.
@@ -113,7 +117,7 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 			t.Errorf("%s: %v, want the policy's refusal (%q)", what, err, want)
 		}
 	}
-	const setRefusal, specRefusal = "only the operator may set or change", "must remove its kubeagents.x-k8s.io/created-by-backend"
+	const setRefusal, specRefusal = "may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend", "must remove its kubeagents.x-k8s.io/created-by-backend"
 	allowed := func(err error, what string) {
 		t.Helper()
 		if err != nil {
@@ -210,7 +214,7 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 	// Run-now on a schedule that names a creator fires it at the creator's
 	// tier, so only the operator or an admin may add or change it; anyone
 	// may clear it. A built-in or creatorless schedule's run-now is anyone's.
-	const runNowRefusal = "only the operator or an admin may add or change kubeagents.x-k8s.io/run-now"
+	const runNowRefusal = "may add or change kubeagents.x-k8s.io/run-now"
 	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
 	}), runNowRefusal, "a writer asking a stamped schedule to run now")

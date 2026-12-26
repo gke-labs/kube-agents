@@ -63,16 +63,17 @@ release candidate do not count. Five exceptions:
 - **Compatibility.** A pin held below the latest for a reason carries the reason in a comment beside
   the pin: what breaks above it, and what lifts the hold. Where the manifest takes no comment
   (`package.json`, `images.json`), the reason goes in the nearest file that does: the Dockerfile,
-  the test that holds the pin, or the `ignore` entry in `.github/dependabot.yml`. A hold that
-  Dependabot would undo also needs that `ignore` entry.
+  the test that holds the pin, or the `ignore` entry in `.github/dependabot.yml`. An `images.json`
+  entry that stays on its release line states the reason in its `lineHeld` field, which the weekly
+  pin report reads. A hold that Dependabot would undo also needs that `ignore` entry.
 - **Versions a resolver selected.** In a manifest that exists at the base, leave the indirect
   versions the resolver adds for your new requirement; the weekly grouped update moves them. The
   module of a `tool` directive you add is your pin, although Go marks it `// indirect`. Do not copy
   a lockfile or a `go.sum` from elsewhere: resolve in this tree.
 - **The `go` and `toolchain` lines of a new `go.mod`** match the other modules of the tree, not the
-  latest Go release. `make images-check` compares only the `go` line, and only with the Go builder
-  of a Dockerfile that has a `check_go_directive` call for that module in
-  `hack/check-image-inventory.sh`. `tests/test_go_toolchain_floor.py` holds every module to the same
+  latest Go release. `make images-check` compares only the `go` line, and only for modules built by
+  a Go-building Dockerfile (`check_all_go_directives` in `hack/check-image-inventory.sh`).
+  `tests/test_go_toolchain_floor.py` holds every module to the same
   selected Go (its `toolchain` line, or its `go` line where it has none), at or above the floor that
   test names, with no `toolchain` line older than its `go` line.
 - **A lower bound is not a pin.** A constraint that names the oldest version that works leaves the

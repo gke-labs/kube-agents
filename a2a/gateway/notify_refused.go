@@ -374,6 +374,11 @@ func (n *Notifier) Backend() string {
 	return n.backend
 }
 
+// setThreadRecorder sets the route's threadRecorder.
+func (n *Notifier) setThreadRecorder(record func(platform, chatID, thread string)) {
+	n.threadRecorder = record
+}
+
 // Subject is the chat.notify subject the route serves.
 func (n *Notifier) Subject() string {
 	return n.subject

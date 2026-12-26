@@ -22,6 +22,7 @@ from typing import Any, Mapping
 import repo_ref
 from workspace_paths import WorkspaceError
 
+from .azure_devops import AzureDevOpsForge
 from .base import Forge, ForgeUnsupported, StubForge
 from .bitbucket import BitbucketCloudForge
 from .bitbucket_datacenter import BitbucketDataCenterForge
@@ -29,7 +30,7 @@ from .gitea import GiteaForge
 from .github import GitHubForge
 from .gitlab import GitLabForge
 
-AVAILABLE: tuple[type[Forge], ...] = (GitHubForge, GitLabForge, GiteaForge, BitbucketCloudForge, BitbucketDataCenterForge)
+AVAILABLE: tuple[type[Forge], ...] = (GitHubForge, GitLabForge, GiteaForge, BitbucketCloudForge, BitbucketDataCenterForge, AzureDevOpsForge)
 
 
 # Hosts this design has a name and a shape for but no implementation of yet.

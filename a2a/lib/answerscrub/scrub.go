@@ -11,7 +11,6 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,9 +49,9 @@ import (
 const (
 	// Redacted is the marker a scrubbed value is replaced with.
 	Redacted = "[redacted]"
-	// ToolResultParseCap is the most of one tool result's text the JSON
-	// readers read: an executor's own cap on the result body it accepts,
-	// so a Secret list of any size it accepts is read whole.
+	// ToolResultParseCap is the most of one tool result's text the Secret
+	// readers (JSON and YAML) read: an executor's own cap on the result body
+	// it accepts, so a Secret list of any size it accepts is read whole.
 	ToolResultParseCap = 8 << 20
 )
 
@@ -79,16 +78,23 @@ const (
 	seenSecretResultBytes   = 256 << 10
 	seenShapeResultEntries  = 64
 	seenShapeResultBytes    = 96 << 10
-	// toolResultScanCap bounds how much of one result's text the regex
-	// readers (the shape rules, the YAML reader) scan.
+	// toolResultScanCap bounds how much of one result's text the shape
+	// rules scan, and, a second time over, how much of the values read out
+	// of its texts they scan (toolResultCollector.embeddedBudget).
 	toolResultScanCap = 1 << 20
-	// toolResultParseCap bounds the text the JSON readers (a whole parse,
-	// the scan of JSON cut short) read: ToolResultParseCap.
+	// toolResultParseCap bounds the text the Secret readers (a whole JSON
+	// parse, the scan of JSON cut short, the YAML reader) read:
+	// ToolResultParseCap.
 	toolResultParseCap = ToolResultParseCap
 	// toolResultNestDepth bounds how deep JSON text inside a result's
 	// strings is parsed (a terminal result is JSON whose output is
 	// kubectl's JSON).
 	toolResultNestDepth = 4
+	// redactShrinkCloneMinCap and redactShrinkCloneFactor release an
+	// oversized strings.Builder buffer when Redact shrinks text sharply
+	// (such as one large tracked value replaced by Redacted).
+	redactShrinkCloneMinCap = 1024
+	redactShrinkCloneFactor = 2
 )
 
 // seenSecretSkippedKeys are the Secret data keys whose values are a
@@ -139,6 +145,7 @@ type Seen struct {
 	secret  seenPool
 	shape   seenPool
 	charge  map[seenCharge]seenUse // each generation's use of each pool
+	trie    *valueTrie             // immutable cached radix trie over tracked values; nil when stale
 	nextGen uint64
 	refused int  // values refused because a pool was full of earlier results'
 	closed  bool // the task has finalized: a late delivery adds nothing
@@ -251,6 +258,7 @@ func (s *Seen) addSpareLocked(v string, gen uint64) {
 	p.bytes += len(v)
 	s.set[v] = true
 	s.charge[key] = seenUse{u.entries + 1, u.bytes + len(v)}
+	s.trie = nil
 }
 
 func seenSecretSized(v string) bool {
@@ -323,6 +331,7 @@ func (s *Seen) addLocked(v string, fromSecret bool, gen uint64) {
 	s.set[v] = fromSecret
 	u := s.charge[key]
 	s.charge[key] = seenUse{u.entries + 1, u.bytes + len(v)}
+	s.trie = nil
 }
 
 // holdsSpare says whether v is one of p's spares.
@@ -351,6 +360,7 @@ func (s *Seen) removeLocked(p *seenPool, fromSecret bool, match func(seenEntry) 
 		} else {
 			s.charge[key] = seenUse{u.entries - 1, u.bytes - len(e.v)}
 		}
+		s.trie = nil
 		return true
 	}
 	return false
@@ -374,15 +384,37 @@ func (s *Seen) Has(v string) bool {
 	return ok
 }
 
-// Values is every tracked value; for tests and Redact.
+// Values is every tracked value; for tests.
 func (s *Seen) Values() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.valuesLocked()
+}
+
+func (s *Seen) valuesLocked() []string {
 	out := make([]string, 0, len(s.secret.entries)+len(s.shape.entries))
-	for _, e := range append(append([]seenEntry(nil), s.secret.entries...), s.shape.entries...) {
+	for _, e := range s.secret.entries {
+		out = append(out, e.v)
+	}
+	for _, e := range s.shape.entries {
 		out = append(out, e.v)
 	}
 	return out
+}
+
+// cachedTrie returns an immutable radix trie over the tracked values, or nil
+// when none are tracked. Because a built valueTrie is never mutated, callers
+// may match against it after the lock is released.
+func (s *Seen) cachedTrie() *valueTrie {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.secret.entries)+len(s.shape.entries) == 0 {
+		return nil
+	}
+	if s.trie == nil {
+		s.trie = newValueTrie(s.valuesLocked())
+	}
+	return s.trie
 }
 
 // Clear forgets every value and takes no more: the task has finalized, so
@@ -395,33 +427,235 @@ func (s *Seen) Clear() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := s.refused
-	s.set, s.secret, s.shape, s.charge, s.refused, s.closed = nil, seenPool{}, seenPool{}, nil, 0, true
+	s.set, s.secret, s.shape, s.charge, s.trie, s.refused, s.closed = nil, seenPool{}, seenPool{}, nil, nil, 0, true
 	return n
 }
 
 // Redact replaces every tracked value in text with the marker, the longest
-// first where two overlap.
+// first where two overlap: read left to right, the longest tracked value
+// that starts at a position is replaced and the read resumes after it, as
+// strings.Replacer does with the values ordered longest first. A tracked
+// value whose run (wrappedRunBytes, read forward from the value's end) ends
+// in a joiner followed at once by a line break and a wrapped rest, by the
+// rule the wrap pass reads one with (wrappedRestEnd), is replaced with the
+// run's tail and the rest as one marker, as the wrap pass replaces the same
+// text when nothing is tracked.
 func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
 	}
-	vals := s.Values()
-	if len(vals) == 0 {
+	trie := s.cachedTrie()
+	if trie == nil {
 		return text
 	}
-	sort.SliceStable(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
-	pairs := make([]string, 0, 2*len(vals))
-	for _, v := range vals {
-		pairs = append(pairs, v, Redacted)
+	var sb strings.Builder
+	last, taken := 0, 0 // last: text before it is read; taken: text before it is written or replaced
+	matched := false
+	var runs runEnd
+	trie.eachMatch(text, func(start, end int) {
+		if !matched {
+			matched = true
+			sb.Grow(len(text))
+		}
+		if start > taken {
+			sb.WriteString(text[max(last, taken):start])
+		}
+		last = end
+		if start >= taken {
+			sb.WriteString(Redacted)
+		}
+		if end > taken {
+			taken = end
+			// The head is the value and the rest of its run: a value may
+			// be tracked without a trailing dot, or sit inside a longer
+			// token.
+			head := runs.end(text, end)
+			if rest := wrappedRestEnd(text, head); rest > head {
+				taken = rest
+			}
+		}
+	})
+	if !matched {
+		return text
 	}
-	return strings.NewReplacer(pairs...).Replace(text)
+	if len(text) > taken {
+		sb.WriteString(text[max(last, taken):])
+	}
+	return finishRedacted(sb.String(), sb.Cap())
+}
+
+// finishRedacted returns the constant Redacted when the whole result collapsed
+// to it, and clones out when it sits inside a much larger builder buffer so
+// callers do not retain an oversized backing array.
+func finishRedacted(out string, bufCap int) string {
+	if out == Redacted {
+		return Redacted
+	}
+	if bufCap > redactShrinkCloneMinCap && len(out)*redactShrinkCloneFactor < bufCap {
+		return strings.Clone(out)
+	}
+	return out
+}
+
+// valueTrie is a radix trie over a set of values: each node holds the bytes
+// its values share past its parent's edge, and an edge per next byte. It
+// has at most two nodes per value and refers to the values' own bytes, so
+// it costs memory in the number of values, and finding the longest value
+// at a position reads at most that value's length.
+type valueTrie struct{ nodes []trieNode }
+
+type trieNode struct {
+	prefix string // bytes after the parent's edge byte, common to the node's values
+	term   bool   // a value ends after prefix
+	edges  []byte // the next byte of each child, ascending
+	kids   []int  // the child at each edge
+}
+
+// newValueTrie builds the trie over vals; empty values are left out.
+func newValueTrie(vals []string) *valueTrie {
+	sorted := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if v != "" {
+			sorted = append(sorted, v)
+		}
+	}
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	t := &valueTrie{}
+	if len(sorted) > 0 {
+		t.build(sorted, 0)
+	}
+	return t
+}
+
+// build adds the node for vals (sorted, distinct, non-empty past depth
+// unless one ends there) whose first depth bytes are already read, and
+// returns its index.
+func (t *valueTrie) build(vals []string, depth int) int {
+	first, lastV := vals[0], vals[len(vals)-1]
+	cp := depth
+	for cp < len(first) && cp < len(lastV) && first[cp] == lastV[cp] {
+		cp++
+	}
+	id := len(t.nodes)
+	t.nodes = append(t.nodes, trieNode{prefix: first[depth:cp]})
+	if len(first) == cp {
+		t.nodes[id].term = true
+		vals = vals[1:]
+	}
+	for len(vals) > 0 {
+		c := vals[0][cp]
+		n := 1
+		for n < len(vals) && vals[n][cp] == c {
+			n++
+		}
+		kid := t.build(vals[:n], cp+1)
+		t.nodes[id].edges = append(t.nodes[id].edges, c)
+		t.nodes[id].kids = append(t.nodes[id].kids, kid)
+		vals = vals[n:]
+	}
+	return id
+}
+
+// longestAt is the end of the longest value that text[p:] starts with, or
+// -1.
+func (t *valueTrie) longestAt(text string, p int) int {
+	if len(t.nodes) == 0 {
+		return -1
+	}
+	best, n := -1, &t.nodes[0]
+	for {
+		if !strings.HasPrefix(text[p:], n.prefix) {
+			return best
+		}
+		p += len(n.prefix)
+		if n.term {
+			best = p
+		}
+		if p == len(text) {
+			return best
+		}
+		k, ok := slices.BinarySearch(n.edges, text[p])
+		if !ok {
+			return best
+		}
+		n = &t.nodes[n.kids[k]]
+		p++
+	}
+}
+
+// hasPrefix says whether some value starts with q.
+func (t *valueTrie) hasPrefix(q string) bool {
+	if len(t.nodes) == 0 {
+		return false
+	}
+	n := &t.nodes[0]
+	for {
+		if len(q) <= len(n.prefix) {
+			return strings.HasPrefix(n.prefix, q)
+		}
+		if !strings.HasPrefix(q, n.prefix) {
+			return false
+		}
+		q = q[len(n.prefix):]
+		k, ok := slices.BinarySearch(n.edges, q[0])
+		if !ok {
+			return false
+		}
+		n = &t.nodes[n.kids[k]]
+		q = q[1:]
+	}
+}
+
+// eachMatch calls fn with the start and end of each match in text, left to
+// right: at each position the longest value there, the read resuming after
+// it; no two matches overlap.
+func (t *valueTrie) eachMatch(text string, fn func(start, end int)) {
+	for p := 0; p < len(text); {
+		if end := t.longestAt(text, p); end > p {
+			fn(p, end)
+			p = end
+			continue
+		}
+		p++
+	}
+}
+
+// runEnd finds where the run of wrappedRunBytes starting at an offset of a
+// text ends, remembering the last run it read: matches in order inside one
+// long run then read it once, not once each.
+type runEnd struct{ from, to int }
+
+func (r *runEnd) end(text string, at int) int {
+	if r.to > 0 && at >= r.from && at <= r.to {
+		return r.to
+	}
+	to := at
+	for to < len(text) && wrappedRunByte[text[to]] {
+		to++
+	}
+	r.from, r.to = at, to
+	return to
 }
 
 // Scrub is what of an answer goes on TASKS: the task's seen
 // values exact-matched out, then the shape rules. seen may be nil (no
 // tool results read, or nothing seen).
 func Scrub(text string, seen *Seen) string {
-	return ScrubInline(seen.Redact(text))
+	// The scrub as it stands first: the seen pass, the rules, and the joined
+	// JWT parts' last step, those parts read from the text as given (the
+	// seen pass can take a JWT match's start before the rules see it). The
+	// glued Authorization step then adds to that whole output, its keys
+	// read from the text as given and as the seen pass leaves it (#9536).
+	redacted := seen.Redact(text)
+	out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
+	given, glued := gluedAuthorizationCredentials(text)
+	if redacted != text {
+		after, gluedAfter := gluedAuthorizationCredentials(redacted)
+		given = append(given, after...)
+		glued = glued || gluedAfter
+	}
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: given, gluedAuth: glued})
 }
 
 var (
@@ -448,7 +682,7 @@ func (s *Seen) CollectToolResult(raw json.RawMessage) {
 	if s == nil || len(raw) == 0 {
 		return
 	}
-	c := toolResultCollector{set: s, budget: toolResultScanCap, gen: s.newGen()}
+	c := toolResultCollector{set: s, budget: toolResultScanCap, embeddedBudget: toolResultScanCap, gen: s.newGen()}
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
 		c.text(string(raw), 0)
@@ -459,8 +693,13 @@ func (s *Seen) CollectToolResult(raw json.RawMessage) {
 
 type toolResultCollector struct {
 	set    *Seen
-	budget int    // bytes of text the shape rules may still read
-	gen    uint64 // this result's generation (Seen)
+	budget int // bytes of text the shape rules may still read
+	// embeddedBudget is the same for the values read out of the result's
+	// texts (embeddedJSON): a budget of its own, so a large value found in
+	// one string doesn't leave a later string without its shape scan.
+	embeddedBudget int
+	inEmbedded     bool   // reading embedded values: budget is theirs
+	gen            uint64 // this result's generation (Seen)
 }
 
 func (c *toolResultCollector) addSecret(v string)          { c.set.addPlain(v, true, c.gen) }
@@ -542,7 +781,8 @@ func (c *toolResultCollector) secretObject(m map[string]any) {
 
 // text reads one string of a result: as JSON when it is JSON text (read
 // whole, or scanned when cut short), as YAML when it holds a kind: Secret
-// line, and through the shape rules within the scan budget. JSON that
+// line (both within toolResultParseCap), and through the shape rules within
+// the scan budget. JSON that
 // parses is read as a structure, so the shape rules see each of its
 // strings unescaped, and then as text too, so the rules that need a key
 // and its value together see pairs that span fields or items (an env
@@ -577,15 +817,28 @@ func (c *toolResultCollector) text(t string, depth int) {
 		// Secret printed after a long log is still read.
 		embedded = true
 	}
-	if strings.Contains(scan, "Secret") && yamlAnySecretKindPattern.MatchString(scan) {
-		c.yamlSecrets(scan)
+	// YAML Secrets are read as far as JSON ones are, the parse cap, not
+	// only the shape scan's first part: a Secret printed after a long log is
+	// still read.
+	if strings.Contains(parse, "Secret") && yamlAnySecretKindPattern.MatchString(parse) {
+		c.yamlSecrets(parse)
 	}
 	c.shapeScan(scan)
 	// After the text's own shape scan: the values read here go through the
-	// shape rules too, and their reads must not use up the budget the text
-	// itself is scanned with.
+	// shape rules too, against a budget of their own (embeddedBudget), so they
+	// use up neither the budget the text itself is scanned with nor what is
+	// left of it for the result's later strings. A value nested inside one
+	// already being read draws from the same embedded budget.
 	if embedded {
-		c.embeddedJSON(parse, depth)
+		if c.inEmbedded {
+			c.embeddedJSON(parse, depth)
+		} else {
+			c.inEmbedded = true
+			c.budget, c.embeddedBudget = c.embeddedBudget, c.budget
+			c.embeddedJSON(parse, depth)
+			c.budget, c.embeddedBudget = c.embeddedBudget, c.budget
+			c.inEmbedded = false
+		}
 	}
 }
 
@@ -1070,7 +1323,22 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 // whose own kind is Secret: a document, and each list item at any depth
 // (kubectl's -o yaml of several Secrets is a List whose items are
 // indented), each item read only for its own lines.
-func (c *toolResultCollector) yamlSecrets(t string) {
+//
+// One pass over a document's lines keeps the list items still open, each at
+// the column its keys start, and marks the innermost one whose own kind line
+// is Secret: a line cut to that item's column that reads kind: Secret, as
+// yamlScope tests it. An outer item can't own a line indented past an inner
+// one. A second pass gives each line to the items that own it (below), so a
+// line is read for at most two items however the items nest or however many
+// blank lines run between them, and no Secret item is ever skipped. A Secret
+// nested in another's non-data field owns its own lines; an item nested in a
+// Secret that isn't one gives its lines to that Secret; and an item inside a
+// Secret's data or stringData block (a "- " line in a block scalar there)
+// gives them to that Secret, and, when it reads kind: Secret and is the
+// innermost such item, to itself as well. It returns the bytes the item reads took in all, blank lines
+// included (a test holds them to twice the document's size, and to its size
+// where no Secret sits in another's data).
+func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 	for _, doc := range yamlDocSeparatorPattern.Split(t, -1) {
 		if !yamlAnySecretKindPattern.MatchString(doc) {
 			continue
@@ -1080,27 +1348,123 @@ func (c *toolResultCollector) yamlSecrets(t string) {
 			lines[i] = strings.TrimRight(lines[i], "\r")
 		}
 		c.yamlScope(lines)
-		for i, line := range lines {
-			m := yamlListItemPattern.FindStringSubmatchIndex(line)
-			if m == nil {
+		type openItem struct{ col, start int }
+		var open []openItem
+		var secretItems []openItem
+		marked := -1 // the start of the item last marked, so an item is marked once
+		for k, line := range lines {
+			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+				continue // a blank or comment line, at any column, ends no item
+			}
+			indent := yamlIndent(line)
+			for len(open) > 0 && indent < open[len(open)-1].col {
+				open = open[:len(open)-1]
+			}
+			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
+				open = append(open, openItem{col: m[1] - 1, start: k})
+			}
+			if len(open) == 0 {
 				continue
 			}
-			col := m[1] - 1 // the item's own keys start here
-			item := []string{line[col:]}
-			for _, next := range lines[i+1:] {
-				// A blank or comment line, at any column, does not end it.
-				if t := strings.TrimSpace(next); t == "" || strings.HasPrefix(t, "#") {
-					item = append(item, "")
-					continue
-				}
-				if yamlIndent(next) < col {
-					break
-				}
-				item = append(item, next[col:])
+			top := open[len(open)-1]
+			if top.start != marked && indent <= top.col && yamlSecretKindPattern.MatchString(line[top.col:]) {
+				secretItems = append(secretItems, top)
+				marked = top.start
 			}
-			c.yamlScope(item)
+		}
+		marks := make(map[int]bool, len(secretItems))
+		for _, it := range secretItems {
+			marks[it.start] = true
+		}
+		// An item has up to two owners. Its owner is the innermost marked
+		// item open at it, unless it opened in a Secret's data or stringData
+		// block: there it is text of that Secret's value, even a "- " line
+		// reading kind: Secret, and that Secret is its owner. A "- kind:
+		// Secret" line there is a Secret's manifest embedded in the value too,
+		// so the innermost such item is also its second owner (sec), read
+		// with a scope of its own, as main read it. Both are found when the
+		// item opens, so a line's owners cost nothing however deep the items
+		// nest, and a line is read for at most two items.
+		type ownedItem struct {
+			col, owner, ownerCol int
+			self                 bool // its own owner, so inData is live for it
+			inData               bool // its owner's line is in its data or stringData block
+			sec, secCol          int  // the innermost Secret item opened in owner's data, if any
+		}
+		var order []int // the owners' starts, in the order first read
+		bodies := make(map[int][]string, len(secretItems))
+		read := func(owner, col int, line string) {
+			if _, ok := bodies[owner]; !ok {
+				order = append(order, owner)
+			}
+			bodies[owner] = append(bodies[owner], line[col:])
+			itemBytes += len(line) + 1
+		}
+		var stack []ownedItem
+		for k, line := range lines {
+			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+				// A blank or comment line, at any column, ends no item: it is
+				// counted to each owner it falls in and read by no one. The
+				// empty piece after a final newline is no line at all.
+				if len(stack) > 0 && k < len(lines)-1 {
+					top := stack[len(stack)-1]
+					if top.owner >= 0 {
+						itemBytes += len(line) + 1
+					}
+					if top.sec >= 0 {
+						itemBytes += len(line) + 1
+					}
+				}
+				continue
+			}
+			indent := yamlIndent(line)
+			for len(stack) > 0 && indent < stack[len(stack)-1].col {
+				stack = stack[:len(stack)-1]
+			}
+			pushed := false
+			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
+				item := ownedItem{col: m[1] - 1, owner: -1, sec: -1}
+				var parent ownedItem
+				hasParent := len(stack) > 0
+				if hasParent {
+					parent = stack[len(stack)-1]
+				}
+				switch {
+				case hasParent && parent.owner >= 0 && parent.inData:
+					item.owner, item.ownerCol, item.inData = parent.owner, parent.ownerCol, true
+					item.sec, item.secCol = parent.sec, parent.secCol
+					if marks[k] {
+						item.sec, item.secCol = k, item.col
+					}
+				case marks[k]:
+					item.owner, item.ownerCol, item.self = k, item.col, true
+				case hasParent:
+					item.owner, item.ownerCol, item.inData = parent.owner, parent.ownerCol, parent.inData
+					item.sec, item.secCol = parent.sec, parent.secCol
+				}
+				stack = append(stack, item)
+				pushed = true
+			}
+			if len(stack) == 0 {
+				continue
+			}
+			top := &stack[len(stack)-1]
+			if top.self && (pushed || indent == top.col) {
+				// One of the owner's own keys: it opens or closes a block.
+				top.inData = yamlTopBlockPattern.MatchString(line[top.col:])
+			}
+			if top.owner >= 0 {
+				read(top.owner, top.ownerCol, line)
+			}
+			if top.sec >= 0 {
+				read(top.sec, top.secCol, line)
+			}
+		}
+		for _, start := range order {
+			c.yamlScope(bodies[start])
 		}
 	}
+	return itemBytes
 }
 
 // yamlScope reads one scope's top-level data and stringData blocks when

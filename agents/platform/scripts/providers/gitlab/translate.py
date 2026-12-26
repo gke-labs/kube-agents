@@ -171,6 +171,51 @@ def issue(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _batch_number(node: dict[str, Any]) -> int | None:
+    """An `iid` as the GraphQL API gives it: a string of digits."""
+    raw = node.get("iid")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return int(raw) if isinstance(raw, str) and raw.isascii() and raw.isdigit() else None
+
+
+def _batch_labels(node: dict[str, Any]) -> list[str]:
+    titles = ((node.get("labels") or {}).get("nodes") or []) if isinstance(node.get("labels"), dict) else []
+    return [str(item.get("title")) for item in titles if isinstance(item, dict) and isinstance(item.get("title"), str)]
+
+
+def batch_issue(node: dict[str, Any]) -> dict[str, Any]:
+    """An issue of a batch listing, from the GraphQL API, in `issue`'s names."""
+    raw_state = str(node.get("state") or "")
+    return {
+        "number": _batch_number(node),
+        "title": node.get("title") or "",
+        "state": "open" if raw_state == "opened" else raw_state,
+        "labels": _batch_labels(node),
+        "updated": node.get("updatedAt") or "",
+    }
+
+
+def batch_proposal(node: dict[str, Any], repo: str, author: str) -> dict[str, Any]:
+    """An open merge request of a batch listing, from the GraphQL API, in `proposal`'s names.
+
+    `sourceRepo` is `repo` when the source and target project are the same,
+    and `""` for a fork, as in `proposal`. `author` is the login the listing
+    was filtered on.
+    """
+    same_project = (
+        node.get("sourceProjectId") is not None and node.get("sourceProjectId") == node.get("targetProjectId")
+    )
+    return {
+        "number": _batch_number(node),
+        "source": node.get("sourceBranch") or "",
+        "sourceRepo": repo if same_project else "",
+        "labels": _batch_labels(node),
+        "updated": node.get("updatedAt") or "",
+        "author": author,
+    }
+
+
 def comment(node: dict[str, Any]) -> dict[str, Any]:
     """A note as a comment.
 

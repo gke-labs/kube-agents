@@ -93,6 +93,12 @@ type DispatcherSubjects struct {
 // tier, in this order.
 var dispatcherSubmitKinds = []string{SubmitKindTop, SubmitKindChild}
 
+// DispatcherSubmitKinds returns a copy of dispatcherSubmitKinds, for a
+// caller that labels by kind (the dispatcher's task counter).
+func DispatcherSubmitKinds() []string {
+	return append([]string(nil), dispatcherSubmitKinds...)
+}
+
 // DispatcherGrants lists the per-profile subjects the dispatcher needs for
 // profiles, in the order given. For each admitted profile, each tier:
 //   - every durable (top and child): INFO, MSG.NEXT and ACK on PROFILE_SUBMITS.

@@ -205,6 +205,7 @@ func (a *TeamsAdapter) startTypingLocked(conversation string, t *teamsTyping) {
 		return
 	}
 	t.stop = make(chan struct{})
+	a.typingLoops.Add(1)
 	go a.keepTyping(conversation, t, t.stop)
 }
 
@@ -238,7 +239,10 @@ func (a *TeamsAdapter) CancelPublished(string, string) {}
 // t's deadline passes. At the deadline the loop ends and the ask stays
 // open, so a later task starts it again. While a task is running there, or
 // has ended within the last interval, the loop goes on and posts nothing.
+// A stop that arrives after the loop chose to post does not recall that
+// post: one more may land behind the stop.
 func (a *TeamsAdapter) keepTyping(conversation string, t *teamsTyping, stop chan struct{}) {
+	defer a.typingLoops.Done()
 	tick := time.NewTicker(a.typingInterval)
 	defer tick.Stop()
 	for {

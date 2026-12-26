@@ -36,11 +36,12 @@
 # it from gcloud unflagged.
 
 # Empty until asked, then 1 or 0. gcloud is slow to start and cannot grow a flag
-# mid-run. The agent image installs an unpinned google-cloud-cli so the answer is
-# always yes there, but these scripts also run on an operator's workstation where
-# gcloud is whatever they happen to have -- and an unrecognised flag is a hard
-# argparse failure, which would turn "we could have used a better endpoint" into
-# "the install stopped".
+# mid-run. The agent's gcloud is the credential proxy image's, which ARG
+# GCLOUD_VERSION in deploy/docker/Dockerfile pins to a release that has the flag,
+# so the answer is yes there, but these scripts also run on an operator's
+# workstation where gcloud is whatever they happen to have -- and an
+# unrecognised flag is a hard argparse failure, which would turn "we could have
+# used a better endpoint" into "the install stopped".
 _GKE_DNS_ENDPOINT_SUPPORTED=""
 
 gke_supports_dns_endpoint() {

@@ -42,6 +42,7 @@ func waitUntil(t *testing.T, what string, within time.Duration, cond func() bool
 // Deliveries arrive in stream order, with rising sequences, and stay held
 // after the handler returns until the caller settles them.
 func TestDeferredDeliveriesArriveInOrderAndAreSettledLater(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "relay")
 	var c deferredCollector
 	sub, err := worker.SubscribeDurableDeferred(h.ctx, h.cfg(), c.add)
@@ -77,6 +78,7 @@ func TestDeferredDeliveriesArriveInOrderAndAreSettledLater(t *testing.T) {
 
 // A Nak gives the delivery back, and it comes again with NumDelivered 2.
 func TestDeferredNakRedelivers(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "relay")
 	var c deferredCollector
 	sub, err := worker.SubscribeDurableDeferred(h.ctx, h.cfg(), c.add)
@@ -99,6 +101,7 @@ func TestDeferredNakRedelivers(t *testing.T) {
 // the durable gets them well inside AckWait, and one already settled stays
 // settled.
 func TestDeferredStopGivesUnsettledDeliveriesBack(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "relay")
 	var c1 deferredCollector
 	sub1, err := first.SubscribeDurableDeferred(h.ctx, h.cfg(), c1.add)
@@ -140,6 +143,7 @@ func TestDeferredStopGivesUnsettledDeliveriesBack(t *testing.T) {
 // A delivery settled after the subscription stopped is a no-op, not an error
 // that sends a second disposition.
 func TestDeferredSettleAfterStopIsQuiet(t *testing.T) {
+	t.Parallel()
 	h, worker := newHeldHarness(t, "relay")
 	var c deferredCollector
 	sub, err := worker.SubscribeDurableDeferred(h.ctx, h.cfg(), c.add)
@@ -177,6 +181,7 @@ func consumerInfo(t *testing.T, h *heldHarness) *jetstream.ConsumerInfo {
 // falls due gets every delivery back in stream order: the one the handler had
 // and the ones still buffered behind it.
 func TestDeferredDeliveriesArrivingDuringTheDrainComeBackInOrder(t *testing.T) {
+	t.Parallel()
 	h, first := newHeldHarness(t, "relay")
 	release := make(chan struct{})
 	var c1 deferredCollector
@@ -243,6 +248,7 @@ func taskIDs(ds []DeferredDelivery) []string {
 // the message after AckWait instead of a heartbeat renewing it for the life
 // of the subscription.
 func TestAFailedNakStillReleasesTheDelivery(t *testing.T) {
+	t.Parallel()
 	state := &deferredState{pending: map[*deferredDelivery]struct{}{}}
 	beatStopped := false
 	// No connection and no reply subject: the nak fails, as it does on a dead connection.
@@ -264,6 +270,7 @@ func TestAFailedNakStillReleasesTheDelivery(t *testing.T) {
 // release would have the server redeliver an event that may already have
 // rendered.
 func TestAFailedAckKeepsTheDeliveryHeld(t *testing.T) {
+	t.Parallel()
 	state := &deferredState{pending: map[*deferredDelivery]struct{}{}}
 	beatStopped := false
 	dd := &deferredDelivery{state: state, heldDelivery: &heldDelivery{c: &Client{}}, stopBeat: func() { beatStopped = true }}

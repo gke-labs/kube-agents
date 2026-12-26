@@ -91,7 +91,7 @@ func (a *GoogleChatAdapter) postStopLine(conversation, text, task string) (strin
 	if !errors.Is(gchatLayoutError(err, false), ErrLayoutRefused) {
 		return "", err
 	}
-	a.log.Warn("gchat: the Stop button was refused; posting the line without it", "conversation", conversation, "err", err)
+	a.log.Warn("gchat: the Stop button was refused; posting the line without it", "conversation", conversation, taskAttr(task), "err", err)
 	return a.Post(conversation, text)
 }
 

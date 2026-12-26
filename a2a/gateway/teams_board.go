@@ -335,7 +335,7 @@ func (a *TeamsAdapter) runBoardPress(actor BoardActor, conversation, message, ke
 				a.mu.Unlock()
 				return
 			}
-			a.log.Warn("teams: drawing a pressed board row failed; posting its line in the conversation", "conversation", conversation, "err", err)
+			a.log.Warn("teams: drawing a pressed board row failed; posting its line in the conversation", "conversation", conversation, "tasks", strings.Join(tasks, teamsBoardTaskSeparator), "err", err)
 		}
 	}
 	// A line posted on its own names its task: no card above it says which.
@@ -343,7 +343,7 @@ func (a *TeamsAdapter) runBoardPress(actor BoardActor, conversation, message, ke
 		line = fmt.Sprintf(teamsBoardPostedLine, label, line)
 	}
 	if _, err := a.Post(conversation, line); err != nil {
-		a.log.Warn("teams: posting a board press's line failed", "conversation", conversation, "err", err)
+		a.log.Warn("teams: posting a board press's line failed", "conversation", conversation, "tasks", strings.Join(tasks, teamsBoardTaskSeparator), "err", err)
 	}
 }
 

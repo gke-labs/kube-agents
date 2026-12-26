@@ -103,7 +103,7 @@ var untrustedMemoryTokens = []struct {
 	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*untrusted_report\b[^>]*>`), "[untrusted_report_tag]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*/` + pySpace + `*untrusted_report\b[^>]*>`), "[/untrusted_report_tag]"},
-	{regexp.MustCompile(`(?i)\[SECURITY` + pySpace + `+NOTICE:`), "[SECURITY_NOTICE_TEXT:"},
+	{regexp.MustCompile(`(?i)\[` + pySpace + `*SECURITY` + pySpace + `+NOTICE` + pySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*untrusted_memory_data\b[^>]*>`), "[untrusted_memory_data_tag]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*/` + pySpace + `*untrusted_memory_data\b[^>]*>`), "[/untrusted_memory_data_tag]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*untrusted_memory_data`), "[untrusted_memory_data_tag"},
@@ -387,6 +387,21 @@ func (c *Curator) markSeenLocked(envelopeID string) bool {
 	return false
 }
 
+// respondInReplyNamespace answers a request on a shared memory subject only
+// when its reply subject is in the memory reply namespace
+// (SubjectMemoryReplyPrefix), the one the curator's publish grant names.
+// The server refuses a reply anywhere else today, through the curator's
+// publish grants, which name the memory reply namespace and the project
+// query's server-minted replies. This check doesn't lean on that list
+// staying narrow: without it, a requester could aim a shared-subject reply at
+// any subject a later grant opens.
+func respondInReplyNamespace(msg *nats.Msg, raw []byte) {
+	if msg == nil || !strings.HasPrefix(msg.Reply, SubjectMemoryReplyPrefix) || len(msg.Reply) == len(SubjectMemoryReplyPrefix) {
+		return
+	}
+	_ = msg.Respond(raw)
+}
+
 func isRedirectedJetStreamDelivery(msg *nats.Msg) bool {
 	if msg == nil {
 		return true
@@ -429,8 +444,10 @@ func (c *Curator) Start(ctx context.Context) error {
 	c.sub = sub
 
 	// Subscribe to the dedicated Curator outcome subject (a2a.topics.agent.platform.curator-outcomes,
-	// reserved to the agent principal by NATS auth callout so worker/session pods
-	// cannot forge approved, resolved-merged, modified-merged, or refused outcomes).
+	// granted by the NATS auth callout to the agent principal and, while the
+	// curator is rendered, to helpers-profile pods on the unattended tier; no
+	// other profile or session pod can send approved, resolved-merged,
+	// modified-merged, or refused outcomes, and this handler does not check the sender).
 	outcomeSubjects := []string{SubjectCuratorOutcomes}
 	if extraOut := strings.TrimSpace(os.Getenv("CURATOR_OUTCOMES_SUBJECT")); extraOut != "" && extraOut != SubjectCuratorOutcomes {
 		outcomeSubjects = append(outcomeSubjects, extraOut)
@@ -465,6 +482,23 @@ func (c *Curator) Start(ctx context.Context) error {
 			return fmt.Errorf("curator subscribe %s: %w", expectedSubj, qErr)
 		}
 		c.querySubs = append(c.querySubs, qSub)
+	}
+
+	// The project memory query (SubjectProjectQuery), only once the
+	// operator says the curator may answer it (projectQueryEnabled): the
+	// answer goes to a reply subject the server mints in APP (_R_.), which
+	// the curator may publish only once the operator renders that grant,
+	// with the switch. Without it the subscription would take requests it
+	// can't answer.
+	if projectQueryEnabled() {
+		pSub, pErr := c.cfg.Client.SubscribeCore(SubjectProjectQuery, func(msg *nats.Msg) {
+			c.handleProjectQueryMsg(context.Background(), msg)
+		})
+		if pErr != nil {
+			c.Stop()
+			return fmt.Errorf("curator subscribe %s: %w", SubjectProjectQuery, pErr)
+		}
+		c.querySubs = append(c.querySubs, pSub)
 	}
 
 	// Catch up with the latest entry on TOPICS-JOURNAL if present and not yet processed.
@@ -645,7 +679,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 						Schema: MemoryQueryReplySchema,
 						Error:  fmt.Sprintf("invalid index request: %v", err),
 					})
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 				return
 			}
@@ -657,7 +691,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 			resp := c.IndexRepo(idxCtx, idxReq)
 			if msg.Reply != "" {
 				if raw, mErr := json.Marshal(resp); mErr == nil {
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 			}
 			return
@@ -669,7 +703,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 						Schema: MemoryQueryReplySchema,
 						Error:  fmt.Sprintf("invalid dream request: %v", err),
 					})
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 				return
 			}
@@ -681,7 +715,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 			resp := c.HandleDream(dreamCtx, dreamReq)
 			if msg.Reply != "" {
 				if raw, mErr := json.Marshal(resp); mErr == nil {
-					_ = msg.Respond(raw)
+					respondInReplyNamespace(msg, raw)
 				}
 			}
 			return
@@ -729,7 +763,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 				Schema: MemoryQueryReplySchema,
 				Error:  err.Error(),
 			})
-			_ = msg.Respond(raw)
+			respondInReplyNamespace(msg, raw)
 		}
 		return
 	}
@@ -746,7 +780,7 @@ func (c *Curator) handleCuratorOutcomeMsg(ctx context.Context, msg *nats.Msg, ex
 			Bank:    DefaultBankID,
 			Outcome: &res,
 		})
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 	}
 }
 
@@ -1146,6 +1180,66 @@ func isAllowedVerifiedArchivePath(rawName string) (string, bool) {
 	return "", false
 }
 
+// snapshotPlanDirs gives the plan directories of a snapshot, from its own
+// .kube-agents/intent.yaml (the last such entry, as unpacking writes the
+// last), so the unpacked tree holds the plans LoadPlanRecords reads there.
+func snapshotPlanDirs(tarBytes []byte) map[string]bool {
+	var intent []byte
+	tr := tar.NewReader(bytes.NewReader(tarBytes))
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA) || hdr.Linkname != "" || hdr.Size < 0 || hdr.Size > maxRecordFileBytes {
+			continue
+		}
+		if rel, ok := isAllowedVerifiedArchivePath(hdr.Name); !ok || rel != ".kube-agents/intent.yaml" {
+			continue
+		}
+		data, rErr := io.ReadAll(io.LimitReader(tr, maxRecordFileBytes+1))
+		if rErr != nil || int64(len(data)) > maxRecordFileBytes {
+			continue
+		}
+		intent = data
+	}
+	roots := []string{"knowledge"}
+	if intent != nil {
+		roots = intentRootsFromYAML(intent)
+	}
+	dirs := map[string]bool{}
+	for _, d := range planRecordDirs(roots) {
+		dirs[d] = true
+	}
+	return dirs
+}
+
+// isAllowedVerifiedPlanPath admits a .md file directly in one of the
+// snapshot's plan directories, which may sit outside knowledge/.
+func isAllowedVerifiedPlanPath(rawName string, planDirs map[string]bool) (string, bool) {
+	rawSlash := filepath.ToSlash(strings.TrimLeft(rawName, "/"))
+	for _, seg := range strings.Split(rawSlash, "/") {
+		if seg == ".." || seg == ".git" {
+			return "", false
+		}
+	}
+	rel := filepath.ToSlash(filepath.Clean(rawSlash))
+	if hasDotSegment(rel) || strings.ToLower(filepath.Ext(rel)) != ".md" || !planDirs[filepath.ToSlash(filepath.Dir(rel))] {
+		return "", false
+	}
+	return rel, true
+}
+
+// hasDotSegment reports a slash path with a segment starting with a dot.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []byte, writeRepoID bool) error {
 	if vDir == "" {
 		return nil
@@ -1192,6 +1286,7 @@ func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []
 	}
 	var totalBytes int64
 	if len(tarBytes) > 0 {
+		planDirs := snapshotPlanDirs(tarBytes)
 		tr := tar.NewReader(bytes.NewReader(tarBytes))
 		for {
 			hdr, tErr := tr.Next()
@@ -1209,6 +1304,9 @@ func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []
 				continue
 			}
 			rel, ok := isAllowedVerifiedArchivePath(hdr.Name)
+			if !ok {
+				rel, ok = isAllowedVerifiedPlanPath(hdr.Name, planDirs)
+			}
 			if !ok {
 				continue
 			}
@@ -2819,7 +2917,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 			Error:  fmt.Sprintf("invalid query payload: %v", err),
 		}
 		raw, _ := json.Marshal(resp)
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 		return
 	}
 	if strings.EqualFold(strings.TrimSpace(req.Action), "index") || strings.EqualFold(strings.TrimSpace(req.Action), "dream") {
@@ -2828,16 +2926,16 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 			Error:  fmt.Sprintf("action %q is restricted to %s", req.Action, SubjectCuratorOutcomes),
 		}
 		raw, _ := json.Marshal(resp)
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 		return
 	}
-	if (req.Action == "propose" || req.Action == "resolve") && expectedSubj != SubjectMemoryQuery {
+	if act := strings.ToLower(strings.TrimSpace(req.Action)); (act == "propose" || act == "resolve") && expectedSubj != SubjectMemoryQuery {
 		resp := MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
 			Error:  fmt.Sprintf("action %q is restricted to %s", req.Action, SubjectMemoryQuery),
 		}
 		raw, _ := json.Marshal(resp)
-		_ = msg.Respond(raw)
+		respondInReplyNamespace(msg, raw)
 		return
 	}
 	qCtx, cancel := context.WithTimeout(ctx, queryHandlerTimeout)
@@ -2847,7 +2945,7 @@ func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSub
 	if err != nil {
 		return
 	}
-	_ = msg.Respond(raw)
+	respondInReplyNamespace(msg, raw)
 }
 
 // HandleQuery answers a MemoryQueryRequest against the configured semantic
@@ -2988,29 +3086,7 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 	var results []HindsightRecallResult
 	var hsErr error
 
-	c.mu.Lock()
-	scopedRecords := c.collectQueryRecordsLocked()
-	c.mu.Unlock()
-
-	byID := make(map[string]Record, len(scopedRecords))
-	byDocID := make(map[string]Record, len(scopedRecords))
-	for _, entry := range scopedRecords {
-		rec := entry.rec
-		if strings.TrimSpace(rec.Meta.Repo) == "" && strings.TrimSpace(entry.repoID) != "" {
-			rec.Meta.Repo = strings.TrimSpace(entry.repoID)
-		}
-		docID := rec.DocumentID(entry.repoID)
-		byDocID[docID] = rec
-		if canonRepo := CanonicalRepoID(entry.repoID); canonRepo != "" {
-			byDocID[rec.DocumentID(canonRepo)] = rec
-		}
-		isPrimary := strings.TrimSpace(entry.repoID) == "" || SameRepoSlug(entry.repoID, c.cfg.RepoID)
-		if isPrimary {
-			byID[rec.Meta.ID] = rec
-		} else if _, exists := byID[rec.Meta.ID]; !exists && strings.TrimSpace(c.cfg.RepoID) == "" {
-			byID[rec.Meta.ID] = rec
-		}
-	}
+	scopedRecords, byID, byDocID := c.queryRecordIndex()
 
 	type scoredMatch struct {
 		score  int
@@ -3177,6 +3253,37 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 	c.queryCache[cacheKey] = resp
 	c.mu.Unlock()
 	return resp
+}
+
+// queryRecordIndex returns the curator's own records and the two maps a
+// recall's passes look a hit up in (lookupRecordForRecallResult): the records
+// by id and by document id. It takes c.mu for the read of the records alone,
+// so the caller must not hold it.
+func (c *Curator) queryRecordIndex() ([]repoScopedRecord, map[string]Record, map[string]Record) {
+	c.mu.Lock()
+	scopedRecords := c.collectQueryRecordsLocked()
+	c.mu.Unlock()
+
+	byID := make(map[string]Record, len(scopedRecords))
+	byDocID := make(map[string]Record, len(scopedRecords))
+	for _, entry := range scopedRecords {
+		rec := entry.rec
+		if strings.TrimSpace(rec.Meta.Repo) == "" && strings.TrimSpace(entry.repoID) != "" {
+			rec.Meta.Repo = strings.TrimSpace(entry.repoID)
+		}
+		docID := rec.DocumentID(entry.repoID)
+		byDocID[docID] = rec
+		if canonRepo := CanonicalRepoID(entry.repoID); canonRepo != "" {
+			byDocID[rec.DocumentID(canonRepo)] = rec
+		}
+		isPrimary := strings.TrimSpace(entry.repoID) == "" || SameRepoSlug(entry.repoID, c.cfg.RepoID)
+		if isPrimary {
+			byID[rec.Meta.ID] = rec
+		} else if _, exists := byID[rec.Meta.ID]; !exists && strings.TrimSpace(c.cfg.RepoID) == "" {
+			byID[rec.Meta.ID] = rec
+		}
+	}
+	return scopedRecords, byID, byDocID
 }
 
 // InvalidateCache clears the Curator's in-memory query cache.
@@ -4232,33 +4339,48 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	// like any other, and one that isn't (an ADR, a runbook, a record
 	// missing a field) is not a valid record, so it is dropped too. Each
 	// refusal is logged by id.
-	var loaded, valid []Record
+	kept, loaded, err := projectRecords(vDir, cleanRepo, func(id, refusal string) {
+		c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", id, "refusal", refusal)
+	})
+	if err != nil {
+		resp := refuse("the project snapshot could not be read")
+		resp.Revision = rev
+		return resp
+	}
+	// Plans are read from their own directories, and only here: a plan is
+	// a project record and nothing else loads one. A plan is checked after
+	// it takes the project role, which ValidateRecord requires of it, so its
+	// sources are checked there too. A file there that isn't a plan, or
+	// doesn't parse, is refused like an invalid record, by id alone.
+	var plans []Record
+	unparsed := 0
 	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
-		loaded, err = LoadRecords(vDir)
+		plans, unparsed, err = LoadPlanRecords(vDir)
 		if err != nil {
 			resp := refuse("the project snapshot could not be read")
 			resp.Revision = rev
 			return resp
 		}
-		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
-			loaded = append(loaded, ext...)
-		}
-		for _, r := range loaded {
-			if len(ValidateRecord(r)) != 0 {
-				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
-				continue
-			}
-			valid = append(valid, r)
+		for range unparsed {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", "", "refusal", "the record is not valid")
 		}
 	}
-	kept := make([]Record, 0, len(valid))
-	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {
-		if why := SourcesRefusal(r.Meta.Sources); why != "" {
-			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", why)
+	planIDs := map[string]bool{}
+	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, plans) {
+		if r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
 			continue
 		}
+		// Two files with one plan id: the first by path is kept, as
+		// decision_memory.py validate refuses the second.
+		if planIDs[r.Meta.ID] {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", "the plan id repeats an earlier file")
+			continue
+		}
+		planIDs[r.Meta.ID] = true
 		kept = append(kept, r)
 	}
+	read := loaded + len(plans) + unparsed
 	upserted, deleted, err := SyncProjectRecordsToHindsight(ctx, c.cfg.Hindsight, cleanRepo, kept)
 	if err != nil {
 		c.log.Warn("curator: project bank sync failed", "repo", cleanRepo, "upserted", len(upserted))
@@ -4266,7 +4388,7 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		resp.Revision = rev
 		return resp
 	}
-	c.log.Info("curator: project repository indexed", "repo", cleanRepo, "records", len(upserted), "deleted", len(deleted), "dropped", len(loaded)-len(kept))
+	c.log.Info("curator: project repository indexed", "repo", cleanRepo, "records", len(upserted), "deleted", len(deleted), "dropped", read-len(kept))
 	return MemoryQueryResponse{
 		Schema:   MemoryQueryReplySchema,
 		OK:       true,
@@ -4279,10 +4401,47 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	}
 }
 
-// loggableRecordID is r's id when it is a well-formed record id, and empty
+// projectRecords loads the records a project snapshot unpacked at vDir
+// indexes, plans aside: the knowledge records and external docs that pass
+// ValidateRecord and, as project records, SourcesRefusal. It also returns how
+// many files it loaded. logf hears each refusal by id. The project review's
+// planner_state.py reads the same set (tests/data/project_record_set.json).
+func projectRecords(vDir, cleanRepo string, logf func(id, refusal string)) ([]Record, int, error) {
+	var loaded, valid []Record
+	var err error
+	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
+		loaded, err = LoadRecords(vDir)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
+			loaded = append(loaded, ext...)
+		}
+		for _, r := range loaded {
+			// A plan is read from a plan directory alone (below), so one
+			// found anywhere else is refused, role: project or not.
+			if r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {
+				logf(loggableRecordID(r), "the record is not valid")
+				continue
+			}
+			valid = append(valid, r)
+		}
+	}
+	kept := make([]Record, 0, len(valid))
+	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {
+		if why := SourcesRefusal(r.Meta.Sources); why != "" {
+			logf(r.Meta.ID, why)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	return kept, len(loaded), nil
+}
+
+// loggableRecordID is r's id when it is a well-formed record or plan id, and empty
 // otherwise, so a refused file's free-text id never reaches a log.
 func loggableRecordID(r Record) string {
-	if reRecordID.MatchString(r.Meta.ID) {
+	if isRecordOrPlanID(r.Meta.ID) {
 		return r.Meta.ID
 	}
 	return ""

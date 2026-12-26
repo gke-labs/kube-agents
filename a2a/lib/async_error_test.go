@@ -27,6 +27,7 @@ func permissionedServerOpts(allowSub []string) *natsserver.Options {
 // subscription, and a fresh one receives, which is why a caller that hears
 // the refusal subscribes again (the gateway's trigger ingress, #5617).
 func TestARefusedSubscriptionIsHeardOnlyByOnAsyncError(t *testing.T) {
+	t.Parallel()
 	opts := permissionedServerOpts([]string{"_INBOX.>"})
 	s, err := natsserver.NewServer(opts)
 	if err != nil {

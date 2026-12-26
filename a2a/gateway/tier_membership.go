@@ -34,11 +34,23 @@ const (
 )
 
 // tierMemberBackends are the backends membership can name: the ones whose
-// requester is one verified person. Not the console, whose principal
-// everyone on it shares (#5557); not inject, the eval transport; and not the
-// a2a door's eval class, whose caller names itself under a shared token. The
-// door's two sign-in classes count: each verifies one person.
-var tierMemberBackends = []string{gchatBackend, slackBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
+// requester is one verified person. The console counts only for a turn whose
+// ingress login token the gateway verified (#9346): an entry names that
+// person by the token's subject, keyed under the one issuer the gateway's
+// check accepts (consolePersonID), and the console's shared
+// principal, which everyone on it without a verified token shares (#5557),
+// can never match one. Not inject, the eval transport; and not the a2a
+// door's eval class, whose caller names itself under a shared token. The
+// door's two sign-in classes count: each verifies one person. A Teams entry
+// matches the id the turn is attributed to (authorForLocked): the Entra
+// object id, unless the Teams allowlist names the person by Bot Framework
+// user id.
+var tierMemberBackends = append(slices.Clone(teamBindingBackends), consoleBackend)
+
+// teamBindingBackends are the backends a team binding's member can name:
+// tierMemberBackends less the console, which #9346 doesn't extend to team
+// bindings.
+var teamBindingBackends = []string{gchatBackend, slackBackend, teamsBackend, discordBackend, a2aGoogleBackend, a2aEntraBackend}
 
 // parseTierMembership reads A2A_TIER_MEMBERSHIP. An entry that isn't
 // backend:user=tier, names an unknown backend or a tier that isn't a subject
@@ -63,11 +75,19 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 		if !lib.ValidSubjectToken(tier) {
 			return nil, fmt.Errorf("%s: entry %q names tier %q, which isn't a subject token", EnvTierMembership, entry, tier)
 		}
+		// A console subject is held to the login check's own rule
+		// (consoleSubjectUsable), so an entry no verified token could
+		// match fails here, at boot, instead of leaving its person at
+		// read.
+		if backend == consoleBackend && !consoleSubjectUsable(user) {
+			return nil, fmt.Errorf("%s: entry %q names a console person as %q; want the login token's subject", EnvTierMembership, entry, user)
+		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id
-		// is case-blind, and so is an Entra object id (a GUID), so two
-		// spellings of one person are a repeat.
+		// is case-blind, and so is an Entra object id (a GUID), on Teams as
+		// on the door's Entra class, so two spellings of one person are a
+		// repeat.
 		key := backend + ":" + strings.TrimSpace(user)
-		if backend == gchatBackend || backend == a2aEntraBackend {
+		if backend == gchatBackend || backend == teamsBackend || backend == a2aEntraBackend {
 			key = strings.ToLower(key)
 		}
 		if seen[key] {
@@ -79,9 +99,25 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 	return out, nil
 }
 
+// countConsoleMembers is how many entries name a console person.
+func countConsoleMembers(members []TierMember) int {
+	n := 0
+	for _, m := range members {
+		if m.Backend == consoleBackend {
+			n++
+		}
+	}
+	return n
+}
+
 // buildTierMembers keys the membership by requester: the backend and the
 // HMAC'd subject a turn carries (requesterSubject).
-func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester]capability.Tier {
+//
+// A console member is keyed under consoleIssuer, the issuer of the gateway's
+// console login check, as consolePersonID: a subject is unique only within
+// its issuer. With no check (consoleIssuer ""), no console turn is verified
+// as anyone, so console members are left out.
+func buildTierMembers(members []TierMember, ps *Pseudonymizer, consoleIssuer string) map[TaskRequester]capability.Tier {
 	out := make(map[TaskRequester]capability.Tier, len(members))
 	for _, m := range members {
 		id := m.User
@@ -92,6 +128,12 @@ func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester
 		case a2aEntraBackend:
 			// The door's caller for a verified object id, as its turns carry it.
 			id = a2aEntraCaller(strings.TrimSpace(id))
+		case consoleBackend:
+			// The author a verified console turn carries (ConsoleAdapter).
+			if consoleIssuer == "" {
+				continue
+			}
+			id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))
 		}
 		if subject := requesterSubject(ps, m.Backend, id); subject != "" {
 			out[TaskRequester{Backend: m.Backend, Subject: subject}] = m.Tier
@@ -100,13 +142,11 @@ func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester
 	return out
 }
 
-// tierOf is one requester's tier: the membership's, else read. The console's
-// shared principal is read whatever the membership says: it can't tell its
-// users apart (#5557).
+// tierOf is one requester's tier: the membership's, else read. On the console
+// only a verified person can be listed (consolePersonID): the shared
+// principal, which can't tell its users apart (#5557), is read whatever the
+// membership says, since no entry can name its id.
 func (g *Gateway) tierOf(r TaskRequester) capability.Tier {
-	if r.Backend == consoleBackend {
-		return capability.TierRead
-	}
 	if t, ok := g.tierMembers[r]; ok {
 		return t
 	}
@@ -161,4 +201,98 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 		return "", refused(noticeProfileTierCeiling, tier)
 	}
 	return tier, nil
+}
+
+// sessionPodTierFits reports whether a person's own turn by requester may
+// reuse the conversation's live pod, as far as tiers go: with the
+// tier-identity switch on, only when the incarnation is stamped with
+// exactly the tier the turn would run at (SessionRecord.SessionTier). A pod
+// keeps its working state from one turn to the next, so after a demotion
+// it holds a higher tier's state, and after a promotion a lower tier's
+// leftovers would run under the higher one; an unstamped incarnation's
+// tier isn't known. Either way the turn starts a fresh pod. A turn that
+// carries no session turn credential is handed no tier-scoped access, so
+// it has no tier to match: it stands as sessionTierUncredentialed, so it
+// doesn't run on a pod a tier's turns left state on, and a tier's turn
+// doesn't run on a pod it left state on.
+func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester) bool {
+	if !g.cfg.TierIdentity {
+		return true
+	}
+	return rec.BusSession != "" && rec.SessionTierFor == rec.BusSession &&
+		rec.SessionTier == g.sessionTurnStamp(requester, g.credentialsSessionTurn(taskStart{Requester: requester}, true))
+}
+
+// sessionTierUncredentialed is the stamp a turn without a session turn
+// credential leaves: not a tier name (tier names are DNS labels), so no
+// tier's turn matches it.
+const sessionTierUncredentialed = "(uncredentialed)" // #nosec G101 -- a pod-reuse stamp value, not a credential
+
+// sessionTurnStamp is what a person's turn by requester stamps: its tier
+// when it is credentialed, sessionTierUncredentialed otherwise.
+func (g *Gateway) sessionTurnStamp(requester TaskRequester, credentialed bool) string {
+	if !credentialed {
+		return sessionTierUncredentialed
+	}
+	return string(g.tierOf(requester))
+}
+
+// stampSessionTier records, for a person's own turn starting on the
+// conversation's own session pod, the tier the pod now holds state from:
+// with the switch on, every person's turn stamps (sessionTurnStamp); with
+// it off, every turn clears the stamp, since turns then share one identity
+// whatever their tier and the pod's state is no longer one tier's.
+func (g *Gateway) stampSessionTier(rec *SessionRecord, requester TaskRequester, credentialed bool) {
+	if !g.cfg.TierIdentity {
+		rec.SessionTier, rec.SessionTierFor = "", ""
+		return
+	}
+	rec.SessionTier, rec.SessionTierFor = g.sessionTurnStamp(requester, credentialed), rec.BusSession
+}
+
+// sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,
+// asked before the route moves, for the pod the turn will run on: the live
+// pod's own authors when it is reused, and, for a fresh pod, every author
+// still on the record, as delegateAuthors reads them once a new incarnation
+// has replaced the current one. It changes nothing.
+func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequester, fresh bool) string {
+	if fresh {
+		next := *rec
+		next.BusSession = ""
+		rec = &next
+	}
+	return g.sessionTierRefusal(rec, taskStart{Requester: requester}, true)
+}
+
+// sessionTierRefusal is the notice that refuses a person's own turn on a
+// session pod whose thread's authors (delegateAuthors) are at different
+// tiers, or "" to let it run. Only with the tier-identity switch on
+// (Config.TierIdentity): each tier then has its own ServiceAccount, and a
+// session pod keeps its working state (files, a kubeconfig, a clone) from
+// one turn to the next, so a thread that mixed tiers would let a lower
+// tier's turn read what a higher tier's turn left. The rule is a profile
+// task's (tierFor), with its notice, which names the way out (a new thread;
+// /new also starts the authors over). Off, each turn carries its own
+// author's tier, as before. Only a turn that carries a session turn
+// credential is held to it (mintsSessionTurnCredential): a turn without
+// one is handed no tier-scoped access.
+func (g *Gateway) sessionTierRefusal(rec *SessionRecord, ts taskStart, ownSession bool) string {
+	if !g.cfg.TierIdentity || !g.mintsSessionTurnCredential(ts, ownSession) {
+		return ""
+	}
+	authors, unknown, _ := delegateAuthors(rec, ts.Requester)
+	if unknown && len(g.tierMembers) > 0 {
+		return noticeProfileAuthorsUnknown
+	}
+	var tiers []string
+	for _, a := range authors {
+		if t := string(g.tierOf(a)); !slices.Contains(tiers, t) {
+			tiers = append(tiers, t)
+		}
+	}
+	if len(tiers) > 1 {
+		slices.Sort(tiers)
+		return fmt.Sprintf(noticeProfileTiersDiffer, strings.Join(tiers, ", "))
+	}
+	return ""
 }

@@ -362,7 +362,7 @@ found behind, two cron jobs on the Platform Agent's roster run the whole report 
 ```bash
 /opt/data/profiles/platform/skills/fleet-upgrade-verification/scripts/api_deprecation_scan.py \
   --versions <the path the version report printed on its Wrote line> --target-version <version> \
-  [--repo <owner/name | host/path>]... [--manifests-dir <path>] --output /opt/data/scratch/api_deprecations_$(date +%s)_$$.json
+  [--repo <owner/name | host/path>]... [--manifests-dir <path>] [--all-repositories] --output /opt/data/scratch/api_deprecations_$(date +%s)_$$.json
 ```
 
 A scan for a second target names the target as well as the run
@@ -406,6 +406,14 @@ not read; a clean section with either is clean for what it read, so say that. A 
 `not scanned` means this run did not read that repository: report it as not read, with the error
 the section gives, and never answer for it from a scan file this run did not write or from another
 card's result.
+
+When the scan read more than 50 sources, the report opens with a `## Sources` paragraph in place
+of the clean sections: how many sources were scanned, how many need attention, and how many were
+scanned and clean. Every source with a hit, a failed read, no Kubernetes document read, or a skipped,
+partial or unread line still has its own section; only a source that was read whole, with a
+Kubernetes document and nothing found, is counted without one. The scan read every source, and the
+`--output` file names each with the commit it was read at (`sources`). Add `--all-repositories`
+to print a section for every source, only when the reader needs every repository's line.
 
 The scan reads Git only; live usage is in GKE Deprecation Insights (footer link or
 `gcloud recommender insights list --insight-type=google.container.DiagnosisInsight`), cached by
@@ -456,6 +464,10 @@ Say what the operator has to change before the upgrade can proceed; do not chang
 propose deleting an exclusion. When the question is a target version's readiness, paste each
 repository's deprecation section too, with its source line copied word for word
 (`repo manifests as of <sha>`, not a rewording such as "at commit <sha>"), and state the floor
-and target the scan used. Recommend the upgrade path and the manifest migrations; do not run either. Cite no CVE
+and target the scan used. When the scan printed a `## Sources` count of clean sources, paste every
+section it did print and restate the counts in your own words: how many sources were scanned, how
+many need attention, and how many were clean. Do not paste the paragraph itself: it names a flag
+and a file for you, not for the reader. Say that the commit read for each clean source is on
+record from this scan and that you can list them on request. Recommend the upgrade path and the manifest migrations; do not run either. Cite no CVE
 identifiers: there is no vulnerability feed here, and every finding is version currency,
 readiness or a declared API version.

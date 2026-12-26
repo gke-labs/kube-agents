@@ -17,5 +17,11 @@ parameters:
       "true" for a shadow run beside the job it may replace: finish writes
       nothing outside the run's own report, and runs no remediation.
     required: false
+  - name: report_only
+    description: >-
+      "true" for a live built-in schedule's run: finish publishes on the
+      schedule's own stream but writes only the report (no ledger, labels or
+      pull requests), and runs no remediation. dry_run wins when both are set.
+    required: false
 requires:
   commands: [python3]
