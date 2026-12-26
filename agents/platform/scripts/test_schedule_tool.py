@@ -29,14 +29,19 @@ from test_credential_proxy_profile import (
     CASES,
     CLAIMS_ONLY,
     DOC,
+    FORGED_BODY_KEYS,
     POD,
     POD_UID,
     PROFILE_SA,
     REPORT,
+    SCHEDULED,
     VALID,
     _RecordingExecutor,
     _StubAuthenticator,
     broker_route_paths,
+    expected_task_keys,
+    forged_request,
+    task_keys_of,
 )
 import test_credential_proxy_session_credential as session_fixtures
 
@@ -102,7 +107,19 @@ class ScheduleToolReplyTest(unittest.TestCase):
         self.assertEqual(list(schedule_tool.VERBS), schema["properties"]["action"]["enum"])
         self.assertFalse(schema["additionalProperties"])
         for tool in tools:
-            self.assertIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
+            # The model is told what the tool does now: the actions it serves,
+            # that create and update go through the person's confirm, and that
+            # run asks for one run now.
+            for word in ("list", "pause", "resume", "delete", "create", "confirm", "run", "still going"):
+                self.assertIn(word, tool["description"])
+            self.assertNotIn(schedule_tool.SCHEDULE_NOT_AVAILABLE, tool["description"])
+
+    def test_the_name_is_asked_for_every_action_but_list(self):
+        # create takes its name from the call (the gateway refuses one with
+        # none), so the schema never tells the model to leave it out.
+        description = schedule_tool.INPUT_SCHEMA["properties"]["name"]["description"]
+        self.assertEqual("The schedule's name, for every action but list.", description)
+        self.assertNotIn("create", description)
 
     def test_initialize_and_ping_are_answered(self):
         _, reply = schedule_tool.reply({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -240,6 +257,19 @@ class _ScheduleRouteBase(unittest.TestCase):
         self.assertEqual(200, status, body)
         self.assertEqual(schedule_tool.not_available(request_id), body)
 
+    def audited(self, send):
+        """What ``send`` returns, and the message and the mapping of each tool-execution audit record it left.
+
+        The route writes its line before its answer, so each is here when ``send`` returns.
+        """
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            answer = send()
+        pairs = [(record.getMessage(), getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None)) for record in logs.records]
+        return answer, [
+            (message, audit) for message, audit in pairs
+            if audit and audit.get("event_type") == credential_proxy.TOOL_EXECUTION_AUDIT_EVENT
+        ]
+
 
 class ProfileScheduleRouteTest(_ScheduleRouteBase):
     """A profile worker on the schedule route, with each kind of credential."""
@@ -284,7 +314,13 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
                 self.seen.clear()
                 self.now = case["now"]
                 claims = self.verified(case)
-                self.assert_not_available(*self.call(tools_call("cronjob", "list"), token=case["token"]))
+                status, body = self.call(tools_call("cronjob", "list"), token=case["token"])
+                if interactive:
+                    # A targeted credential (a turn that names a cluster) gets
+                    # the broker's own refusal, never relayed.
+                    self.assertEqual((200, schedule_tool.targeted(1)), (status, body))
+                else:
+                    self.assert_not_available(status, body)
                 self.assertEqual(
                     [credential_proxy.ScheduleClaims(requester=claims.requester, interactive=interactive)], self.seen
                 )
@@ -387,8 +423,8 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
         self.assertEqual(
             (200, {"jsonrpc": "2.0", "id": 9, "result": {"isError": True, "content": [{
                 "type": "text",
-                "text": "SCHEDULE_NOT_AVAILABLE: The schedule tool is not available yet. No action reads or "
-                        "changes a schedule in this release, and nothing was changed.",
+                "text": "SCHEDULE_NOT_AVAILABLE: The schedule tool is not available on this install right now, "
+                        "and nothing was changed.",
             }]}}),
             without,
         )
@@ -421,6 +457,134 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
             with self.subTest(path=path):
                 self.assertEqual(credential_proxy.required_roles(mcp_policy.MCP_RELAY_PREFIX + "x"),
                                  credential_proxy.required_roles(path))
+
+    # -- the audit record (#6674) ------------------------------------------------
+
+    def raw(self, content_length):
+        """A request whose Content-Length is the text given, with the body `{}`; the status."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.putrequest("POST", ROUTE)
+        connection.putheader("Content-Length", content_length)
+        connection.endheaders()
+        connection.send(b"{}")
+        response = connection.getresponse()
+        response.read()
+        return response.status
+
+    def test_each_answer_writes_one_audit_record(self):
+        for name, message, http_status, word, rule, subcommand in (
+            ("a verb", tools_call("schedule", "create"), 200, "blocked", schedule_tool.RULE_NOT_AVAILABLE, "create"),
+            ("the alias", tools_call("cronjob", "list"), 200, "blocked", schedule_tool.RULE_NOT_AVAILABLE, "list"),
+            ("an action outside the verbs", tools_call("schedule", "a-forged-action"), 200, "blocked",
+             schedule_tool.RULE_NOT_AVAILABLE, "other"),
+            ("another tool", tools_call("a-forged-tool", "list"), 200, "blocked", schedule_tool.RULE_TOOL, "other"),
+            ("another method", {"jsonrpc": "2.0", "id": 1, "method": "resources/list"}, 200, "blocked",
+             schedule_tool.RULE_METHOD, "other"),
+            ("a refused notification", {"jsonrpc": "2.0", "method": "notifications/cancelled"}, 403, "blocked",
+             schedule_tool.RULE_METHOD, "other"),
+            ("no message", [], 200, "blocked", schedule_tool.RULE_UNREADABLE, "other"),
+            ("initialize", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, 200, "completed", None, "other"),
+            ("ping", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, 200, "completed", None, "other"),
+            ("tools/list", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, 200, "completed", None, "other"),
+            ("the notification", {"jsonrpc": "2.0", "method": "notifications/initialized"}, 202, "completed", None, "other"),
+        ):
+            with self.subTest(name):
+                (status, _), audits = self.audited(lambda: self.call(message))
+                self.assertEqual(http_status, status)
+                ((text, audit),) = audits
+                self.assertEqual(
+                    ("tool_execution_audit", "schedule", subcommand, word, rule),
+                    (audit["event_type"], audit["tool"], audit["subcommand"], audit["status"], audit.get("rule")),
+                )
+                self.assertTrue(audit["request_id"])
+                self.assertEqual(POD, audit["pod"])
+                self.assertNotIn("forged", json.dumps(audit))
+                # The line's text is as it was.
+                self.assertTrue(text.startswith(f"schedule request_id={audit['request_id']} principal={PROFILE_SA} rule="), text)
+        for name, content_length, http_status in (("no number", "abc", 400), ("over the cap", str(2 << 20), 413)):
+            with self.subTest(name):
+                status, audits = self.audited(lambda: self.raw(content_length))
+                self.assertEqual(http_status, status)
+                ((text, audit),) = audits
+                self.assertEqual(("schedule", "other", "rejected"), (audit["tool"], audit["subcommand"], audit["status"]))
+                self.assertEqual(f"schedule rejected request_id={audit['request_id']} reason=content-length", text)
+        self.assert_no_call_left_the_broker()
+
+    def test_the_refusal_rules_are_the_rules_of_the_tool(self):
+        # Every rule of the tool is a refusal but the gateway's own relayed
+        # answer, which is a completed call.
+        rules = {value for name, value in vars(schedule_tool).items() if name.startswith("RULE_")}
+        self.assertIn(schedule_tool.RULE_RELAYED, rules)
+        self.assertEqual(rules - {schedule_tool.RULE_RELAYED}, set(credential_proxy.SCHEDULE_AUDIT_REFUSAL_RULES))
+        self.assertEqual("schedule", credential_proxy.SCHEDULE_AUDIT_TOOL)
+
+    def test_the_subcommand_is_a_verb_of_the_tool_or_the_fixed_word(self):
+        for tool in schedule_tool.TOOL_NAMES:
+            for verb in schedule_tool.VERBS:
+                self.assertEqual(verb, credential_proxy.schedule_audit_subcommand(tools_call(tool, verb)))
+        for message in (
+            None, [], "text", {}, {"method": "tools/list"}, {"method": "tools/call"}, {"method": "tools/call", "params": []},
+            {"method": "tools/call", "params": {"name": ["schedule"]}},
+            {"method": "tools/call", "params": {"name": "schedule"}},
+            {"method": "tools/call", "params": {"name": "schedule", "arguments": "list"}},
+            {"method": "tools/call", "params": {"name": "schedule", "arguments": {"action": ["list"]}}},
+            {"method": "tools/call", "params": {"name": "schedule", "arguments": {"action": "List"}}},
+            {"method": "ping", "params": {"name": "schedule", "arguments": {"action": "list"}}},
+            tools_call("a-forged-tool", "list"),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(credential_proxy.LABEL_OTHER, credential_proxy.schedule_audit_subcommand(message))
+
+    def test_the_record_has_the_task_keys_of_the_callers_credential(self):
+        self.now = SCHEDULED["now"]
+        for name, token, expected in (
+            ("a builtin schedule trigger", SCHEDULED["token"], {
+                "task": "task-1", "jti": expected_task_keys(SCHEDULED)["jti"], "profile": "auditor", "tier": "read",
+                "trigger": "schedule/compliance-audit", "triggerOrigin": "builtin",
+            }),
+            ("no trigger", VALID["token"], {
+                "task": "task-1", "jti": expected_task_keys(VALID)["jti"], "profile": "auditor", "tier": "read",
+            }),
+            ("no credential", None, {}),
+            # The gate admits a claims-only credential as no task, so it gives no key.
+            ("a claims-only credential", CLAIMS_ONLY["token"], {}),
+        ):
+            # On, the verb fails closed; off, the route answers the relay's refusal: a blocked record each.
+            for enabled in (True, False):
+                with self.subTest(name, enabled=enabled):
+                    CredentialProxyHandler.schedule_tool_enabled = enabled
+                    _, audits = self.audited(lambda: self.call(tools_call("schedule", "list"), token=token))
+                    ((_, audit),) = audits
+                    self.assertEqual(expected, task_keys_of(audit))
+                    self.assertEqual(("schedule", "list", "blocked"), (audit["tool"], audit["subcommand"], audit["status"]))
+                    self.assertTrue(audit["rule"])
+        self.assertTrue(expected_task_keys(SCHEDULED)["jti"])
+
+    def test_the_task_keys_never_come_from_the_request(self):
+        self.now = SCHEDULED["now"]
+        message = tools_call("schedule", "list", **FORGED_BODY_KEYS)
+        for token, expected in ((SCHEDULED["token"], expected_task_keys(SCHEDULED)), (None, {})):
+            with self.subTest(token=token is not None):
+                status, audits = self.audited(
+                    lambda: forged_request(self.server.server_port, "POST", ROUTE, token, message)
+                )
+                self.assertEqual(200, status)
+                ((text, audit),) = audits
+                self.assertEqual(expected, task_keys_of(audit))
+                self.assertNotIn("forged", (text + json.dumps(audit)).lower())
+
+    def test_a_credential_that_fails_its_checks_leaves_no_audit_record(self):
+        for case in (TAMPERED, UNTRUSTED):
+            with self.subTest(case=case["name"]):
+                self.now = case["now"]
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, body = self.call(tools_call("schedule", "list", **FORGED_BODY_KEYS), token=case["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual(1, sum(r.getMessage().startswith("refused a task credential ") for r in logs.records))
+                self.assertEqual([], [r for r in logs.records if getattr(r, credential_proxy.AUDIT_EXTRA_KEY, None)])
+                self.assertNotIn("forged", "\n".join(r.getMessage() for r in logs.records).lower())
+        self.assertEqual([], self.seen)
 
 
 class SessionScheduleRouteTest(_ScheduleRouteBase):
@@ -502,6 +666,23 @@ class SessionScheduleRouteTest(_ScheduleRouteBase):
         gate = CredentialProxyHandler.session_gate
         self.assertIs(self.principal, gate.admit(self.principal, session_fixtures.SESSION["token"]))
 
+    def test_a_session_callers_audit_record_has_no_task_key(self):
+        # The session gate gives a caller no task, with its credential or with none.
+        for token in (None, session_fixtures.SESSION["token"]):
+            with self.subTest(token=token is not None):
+                (status, _), audits = self.audited(lambda: self.call(tools_call("schedule", "list"), token=token))
+                self.assertEqual(200, status)
+                ((_, audit),) = audits
+                self.assertEqual({}, task_keys_of(audit))
+                # With its credential, a session caller's own turn is relayed,
+                # and this fixture runs no relay, so the call goes unanswered;
+                # with none, the tool refuses it. Both are refusals.
+                rule = schedule_tool.RULE_UNANSWERED if token is not None else schedule_tool.RULE_NOT_AVAILABLE
+                self.assertEqual(
+                    ("schedule", "list", "blocked", rule, session_fixtures.SESSION_POD),
+                    (audit["tool"], audit["subcommand"], audit["status"], audit["rule"], audit["pod"]),
+                )
+
 
 class RouteSourceTest(unittest.TestCase):
     def test_the_schedule_route_is_dispatched_before_the_mcp_relay(self):
@@ -512,6 +693,284 @@ class RouteSourceTest(unittest.TestCase):
         (body,) = [part for part in bodies if "self._handle_mcp_relay()" in part]
         self.assertLess(body.index("schedule_tool.is_route(self.path)"), body.index("self._handle_mcp_relay()"))
         self.assertTrue(re.search(r"schedule_tool_enabled = schedule_tool\.enabled\(os\.environ\)", source))
+
+
+
+
+class _StubRelay:
+    """The revocation process's POST /schedule on a unix socket: records each request, answers as told."""
+
+    def __init__(self, test, status=200, body=b'{"code":"ok","text":"done","result":{"name":"daily"}}'):
+        import socketserver
+        import tempfile
+        from http.server import BaseHTTPRequestHandler
+
+        import shutil
+
+        directory = tempfile.mkdtemp(dir=__import__("os").environ.get("TMPDIR") or None)
+        # Cleanups run last-added first, so the directory and its socket go
+        # after the server has shut down and closed.
+        test.addCleanup(shutil.rmtree, directory, True)
+        self.path = directory + "/relay.sock"
+        self.requests = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                stub.requests.append((self.path, json.loads(self.rfile.read(length))))
+                self.send_response(stub.status)
+                self.send_header("Content-Length", str(len(stub.body)))
+                self.end_headers()
+                self.wfile.write(stub.body)
+
+            def log_message(self, *args):
+                pass
+
+            def address_string(self):
+                return "relay"
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        self.status, self.body = status, body
+        self.server = Server(self.path, Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+
+
+class RelayedScheduleRouteTest(ProfileScheduleRouteTest):
+    """A person's own turn's call is relayed to the gateway; anything else is not."""
+
+    ATTRIBUTES = _ScheduleRouteBase.ATTRIBUTES + ("schedule_relay_socket",)
+
+    def relay(self, **kwargs):
+        stub = _StubRelay(self, **kwargs)
+        CredentialProxyHandler.schedule_relay_socket = stub.path
+        return stub
+
+    def test_a_claims_only_call_is_relayed_with_the_pod_and_the_credential(self):
+        stub = self.relay()
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        self.assertFalse(body["result"]["isError"], body)
+        self.assertEqual("done", body["result"]["content"][0]["text"])
+        self.assertIn('"daily"', body["result"]["content"][1]["text"])
+        self.assertEqual(1, len(stub.requests))
+        path, request = stub.requests[0]
+        self.assertEqual("/schedule", path)
+        self.assertEqual(POD, request["pod"])
+        self.assertEqual(CLAIMS_ONLY["token"], request["ask"]["credential"])
+        self.assertEqual("run", request["ask"]["action"])
+        self.assertEqual("daily", request["ask"]["arguments"]["name"])
+        self.assert_no_call_left_the_broker()
+
+    def test_a_refusal_is_an_error_result_naming_its_code(self):
+        self.relay(body=b'{"code":"confirm_not_available","text":"needs your confirm"}')
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "create", name="daily"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        self.assertTrue(body["result"]["isError"])
+        self.assertEqual("confirm_not_available: needs your confirm", body["result"]["content"][0]["text"])
+
+    def test_no_answer_from_the_relay_is_not_available(self):
+        for kwargs in ({"status": 503, "body": b'{"ok":false}'}, {"body": b"not json"}, {"body": b'{"code":1}'}):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                self.relay(**kwargs)
+                self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), token=CLAIMS_ONLY["token"]))
+
+    def test_a_malformed_call_is_the_callers_input_not_the_tool_being_unavailable(self):
+        # The relay's 400 (too large, or an ask it can't parse) is the
+        # caller's malformed call, answered as such, never as the tool
+        # being unavailable.
+        self.relay(status=400, body=b'{"ok":false,"error":"the request is unreadable or too large"}')
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(schedule_tool.malformed(1), body)
+        self.assertTrue(body["result"]["content"][0]["text"].startswith(schedule_tool.SCHEDULE_INVALID + ":"), body)
+        # Arguments that aren't plain JSON are refused here, never sent.
+        stub = self.relay()
+        status, body = self.call(
+            tools_call(schedule_tool.TOOL_SCHEDULE, "create", name="daily", parameters={"n": float("nan")}),
+            token=CLAIMS_ONLY["token"],
+        )
+        self.assertEqual(200, status, body)
+        self.assertEqual(schedule_tool.malformed(1), body)
+        self.assertEqual([], stub.requests)
+
+    def test_only_a_persons_own_turn_is_relayed(self):
+        stub = self.relay()
+        for token in (None, REQUESTER_ALONE["token"]):
+            with self.subTest(token=token is not None):
+                self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=token))
+        # An action that isn't one of the verbs, or a call of another shape.
+        self.assert_not_available(*self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "explode", name="daily"), token=CLAIMS_ONLY["token"]))
+        self.assertEqual([], stub.requests)
+
+    def test_a_targeted_credential_is_refused_here_and_never_relayed(self):
+        # A person's turn that names a cluster carries a targeted, interactive
+        # credential with a requester. The gateway serves claims-only ones
+        # alone, so the broker says so itself and sends nothing over the bus.
+        stub = self.relay()
+        self.now = INTERACTIVE_TASK["now"]
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "pause", name="daily"), token=INTERACTIVE_TASK["token"])
+        self.assertEqual(200, status, body)
+        self.assertTrue(body["result"]["isError"])
+        self.assertTrue(body["result"]["content"][0]["text"].startswith(schedule_tool.SCHEDULE_REFUSED + ":"), body)
+        self.assertIn("names no cluster", body["result"]["content"][0]["text"])
+        self.assertEqual([], stub.requests)
+
+
+    def audit_rule(self, message, token):
+        """The rule the broker's schedule audit line names for one call.
+
+        Also holds the line to one tool-execution audit record whose status
+        is blocked for a refusal and completed for the gateway's own answer.
+        """
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            self.call(message, token=token)
+        rules = [line.split("rule=", 1)[1] for line in logs.output if "schedule request_id=" in line]
+        self.assertEqual(1, len(rules), logs.output)
+        audits = [
+            getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None) for record in logs.records
+            if "schedule request_id=" in record.getMessage()
+        ]
+        self.assertEqual(1, len(audits), logs.output)
+        expected = "completed" if rules[0] == schedule_tool.RULE_RELAYED else "blocked"
+        self.assertEqual(expected, audits[0]["status"])
+        if expected == "blocked":
+            self.assertEqual(rules[0], audits[0]["rule"])
+        return rules[0]
+
+    def test_the_audit_line_says_who_answered(self):
+        # The gateway's answer, a targeted credential refused here, and no
+        # answer from the relay each get their own audit rule, so a relay
+        # outage that failed closed never reads as a call the gateway answered.
+        self.relay()
+        self.assertEqual(
+            schedule_tool.RULE_RELAYED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
+        )
+        self.now = INTERACTIVE_TASK["now"]
+        self.assertEqual(
+            schedule_tool.RULE_TARGETED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "pause", name="daily"), INTERACTIVE_TASK["token"]),
+        )
+        self.now = CLAIMS_ONLY["now"]
+        self.relay(status=503, body=b'{"ok":false}')
+        self.assertEqual(
+            schedule_tool.RULE_UNANSWERED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
+        )
+        self.relay(status=400, body=b'{"ok":false}')
+        self.assertEqual(
+            schedule_tool.RULE_MALFORMED,
+            self.audit_rule(tools_call(schedule_tool.TOOL_SCHEDULE, "list"), CLAIMS_ONLY["token"]),
+        )
+
+    def test_the_audit_rules_are_distinct(self):
+        rules = (
+            schedule_tool.RULE_RELAYED, schedule_tool.RULE_TARGETED, schedule_tool.RULE_UNANSWERED,
+            schedule_tool.RULE_MALFORMED,
+        )
+        self.assertEqual(len(rules), len(set(rules)))
+
+
+class ScheduleAnswerShapeTest(unittest.TestCase):
+    def test_call_arguments_reads_only_a_call_of_the_tool_with_a_verb(self):
+        self.assertEqual(("run", {"action": "run", "name": "x"}), schedule_tool.call_arguments(tools_call("schedule", "run", name="x")))
+        self.assertEqual("list", schedule_tool.call_arguments(tools_call("cronjob", "list"))[0])
+        for message in (
+            tools_call("schedule", "nope"),
+            tools_call("other", "run"),
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "schedule", "arguments": {"action": "run"}}},
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "schedule", "arguments": "run"}},
+            None,
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(schedule_tool.call_arguments(message))
+
+    def test_answer_is_an_error_unless_ok(self):
+        ok = schedule_tool.answer(7, {"code": "ok", "text": "fine", "result": [1]})
+        self.assertEqual(7, ok["id"])
+        self.assertFalse(ok["result"]["isError"])
+        refused = schedule_tool.answer(7, {"code": "refused", "text": "no", "result": [1]})
+        self.assertTrue(refused["result"]["isError"])
+        self.assertEqual([{"type": "text", "text": "refused: no"}], refused["result"]["content"])
+
+
+class ScheduleSwitchDefaultTest(unittest.TestCase):
+    """The tool is dark unless the operator renders the switch exactly "true"."""
+
+    def test_a_fresh_broker_is_off(self):
+        import subprocess
+        import sys
+
+        out = subprocess.run(
+            [sys.executable, "-c", "import credential_proxy as c; print(c.CredentialProxyHandler.schedule_tool_enabled)"],
+            cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.assertEqual("False", out)
+
+    def test_only_exactly_true_turns_it_on(self):
+        for environ, want in (
+            ({}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: ""}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: "TRUE"}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: "1"}, False),
+            ({schedule_tool.SCHEDULE_TOOL_ENV: "true"}, True),
+        ):
+            with self.subTest(environ=environ):
+                self.assertIs(want, schedule_tool.enabled(environ))
+
+
+class ProfileBindingRefusalTest(ProfileScheduleRouteTest):
+    """A credential bound to another pod, UID, profile or tier is refused before any claim is returned."""
+
+    def assert_refused_before_the_handler(self):
+        status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"), token=CLAIMS_ONLY["token"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertEqual([], self.seen, "the handler saw claims from a credential bound elsewhere")
+
+    def test_another_pod_or_uid(self):
+        for change in ({"pod": "another-pod"}, {"pod_uid": "another-uid"}):
+            with self.subTest(**change):
+                self.seen.clear()
+                fields = {"workload": PROFILE_SA, "uid": "sa-uid", "role": credential_proxy.CALLER_ROLE_PROFILE,
+                          "pod": POD, "pod_uid": POD_UID, **change}
+                CredentialProxyHandler.authenticator = _StubAuthenticator(credential_proxy.Principal(**fields))
+                self.assert_refused_before_the_handler()
+
+    def test_another_profile_or_tier(self):
+        for identity in (task_credential.ProfileIdentity("another-profile", "read"),
+                         task_credential.ProfileIdentity("auditor", "unattended")):
+            with self.subTest(identity=identity):
+                self.seen.clear()
+                CredentialProxyHandler.profile_gate = credential_proxy.ProfileTaskGate(
+                    trusted=tuple(DOC["trusted"]), identities={PROFILE_SA: identity},
+                    max_lifetime_raw=f"{DOC['max_lifetime_seconds']}s", clock=lambda: self.now,
+                )
+                self.assert_refused_before_the_handler()
+
+
+class SessionBindingRefusalTest(SessionScheduleRouteTest):
+    """A session credential bound to another pod or UID is refused before any claim is returned."""
+
+    def test_another_pod_or_uid(self):
+        for change in ({"pod": "another-pod"}, {"pod_uid": "another-uid"}):
+            with self.subTest(**change):
+                self.seen.clear()
+                fields = {"workload": session_fixtures.SESSION_SA, "uid": "sa-uid",
+                          "role": credential_proxy.CALLER_ROLE_SESSION, "pod": session_fixtures.SESSION_POD,
+                          "pod_uid": session_fixtures.POD_UID, **change}
+                CredentialProxyHandler.authenticator = _StubAuthenticator(credential_proxy.Principal(**fields))
+                status, body = self.call(tools_call(schedule_tool.TOOL_SCHEDULE, "run", name="daily"),
+                                         token=session_fixtures.SESSION["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+                self.assertEqual([], self.seen)
 
 
 if __name__ == "__main__":

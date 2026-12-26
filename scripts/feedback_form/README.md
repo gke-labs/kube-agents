@@ -4,7 +4,7 @@ A public Google Form that files each submission as an issue on `gke-labs/kube-ag
 labelled `external-feedback`. `Code.gs` is the Google Apps Script behind it; it runs in
 Apps Script, not in this repository, and this file is the record of how it is set up.
 
-The link to publish is <https://gke-labs.github.io/kube-agents/feedback>. It is a redirect
+The link to publish is <https://kubeagents.dev/feedback>. It is a redirect
 the docs site serves to the form's own URL, and `FEEDBACK_FORM_URL` in
 `docs/site/astro.config.mjs` is the one place that URL is recorded. If the form is ever
 recreated, change it there.

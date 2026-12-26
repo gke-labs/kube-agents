@@ -22,6 +22,14 @@ moves one side only fails here and the images and CI do not build on two Go
 patches. A tag that names a minor (`1.27-alpine`) gives the newest patch and is
 not compared.
 
+This file reads the tag with or without the digest of its pin. Two checks hold
+that the tag has the digest: `test_every_held_entry_of_the_inventory_names_a_tag_and_a_digest`
+in tests/test_check_image_inventory_digest_pins.py, which reads the tag of each
+build-time or third-party entry of images.json that has one, and check 0b of
+hack/check-image-inventory.sh. The tests of the pin report on the real tree
+(`RealTreeTest` in scripts/test_tool_pin_report.py) also fail on a tag with no
+digest, and on a tag that names a minor.
+
 Run:
   python3 -m unittest discover -s tests -p 'test_go_toolchain_floor.py' -v
 """
@@ -47,9 +55,10 @@ RELEASE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 IMAGE_INVENTORY = "images.json"
 # The inventory entry of the Go builder image that every Go builder stage starts from.
 GO_BUILDER_IMAGE = "golang"
-# The Go of a builder tag that names a patch (`1.27.5-alpine`, `1.27.5`); a tag
+# The Go of a builder tag that names a patch (`1.27.5-alpine`, `1.27.5`), with
+# or without the digest of the pin after it (`1.27.5-alpine@sha256:...`); a tag
 # that names a minor (`1.27-alpine`) does not match.
-BUILDER_PATCH_TAG = re.compile(r"^(\d+\.\d+\.\d+)(?:-\S+)?$")
+BUILDER_PATCH_TAG = re.compile(r"^(\d+\.\d+\.\d+)(?:[-@]\S+)?$")
 
 
 def _go_mods() -> list[str]:
@@ -159,6 +168,10 @@ class GoToolchainFloorTest(unittest.TestCase):
     def test_a_builder_tag_is_read_as_a_patch_or_not_at_all(self):
         self.assertEqual(_builder_patch("1.27.5-alpine"), "1.27.5")
         self.assertEqual(_builder_patch("1.27.10"), "1.27.10")
+        digest = "@sha256:" + "a" * 64
+        self.assertEqual(_builder_patch("1.27.5-alpine" + digest), "1.27.5")
+        self.assertEqual(_builder_patch("1.27.5" + digest), "1.27.5")
+        self.assertEqual(_builder_patch("1.27-alpine" + digest), "")
         self.assertEqual(_builder_patch("1.27-alpine"), "")
         self.assertEqual(_builder_patch("1.28rc1-alpine"), "")
         self.assertEqual(_builder_patch("alpine"), "")

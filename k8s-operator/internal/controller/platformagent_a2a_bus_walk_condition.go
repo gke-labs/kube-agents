@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -87,6 +88,7 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 // forgetA2ABusWalk drops a deleted PlatformAgent's walk memory.
 func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
 	r.busWalkProgress.Delete(agent.UID)
+	r.busHopsIgnoredWarned.Delete(agent.UID)
 	r.busServersSeen.Delete(agent.UID)
 	r.busServersSettled.Delete(agent.UID)
 	prefix := string(agent.UID) + "/"
@@ -118,7 +120,9 @@ func (r *PlatformAgentReconciler) a2aBusWalkDone(agent *agentv1alpha1.PlatformAg
 // edited into the StatefulSet isn't kept), else the operator's image when hop
 // is its version, else the hop table's. A version neither has (an older pin
 // the walk starts from) keeps the running image at that version from any
-// repository, since nothing else can render it. "" when none has it.
+// repository, since nothing else can render it. "" when none has it. While
+// A2A_NATS_HOP_IMAGES is ignored, walkA2ABusOn also keeps a live step image
+// from the list's or the operator's registry path (a2aBusIgnoredListMayKeep).
 func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusHop) string {
 	own := ""
 	if v, ok := a2aBusImageVersion(target); ok && v == hop {
@@ -142,6 +146,67 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 	return own
 }
 
+// a2aBusIgnoredListMayKeep reports whether live, the StatefulSet's image,
+// comes from a repository the ignored A2A_NATS_HOP_IMAGES names (read as
+// version=image pairs, whatever made the list fail), or from the operator's
+// own registry path (directly under want's repository without its last
+// segment, where a mirror's hop images sit).
+func a2aBusIgnoredListMayKeep(live, want string) bool {
+	repo := a2aBusImageRepository(live)
+	for _, entry := range strings.Split(os.Getenv(a2aNATSHopImagesEnvVar), ",") {
+		if _, image, ok := strings.Cut(strings.TrimSpace(entry), "="); ok && image != "" && a2aBusImageRepository(strings.TrimSpace(image)) == repo {
+			return true
+		}
+	}
+	own := a2aBusImageRepository(want)
+	dir := own[:strings.LastIndex(own, "/")+1]
+	// Directly under that path only, as hop images are mirrored there; a
+	// repository nested deeper isn't the operator's.
+	return strings.HasPrefix(repo, dir) && !strings.Contains(strings.TrimPrefix(repo, dir), "/")
+}
+
+// a2aBusHopEntry is the hop table's image for hop, below target; "" for the
+// operator's own version or one the table doesn't list.
+func a2aBusHopEntry(hop, target a2aBusServerVersion, hops []a2aBusHop) string {
+	if hop == target {
+		return ""
+	}
+	for _, h := range hops {
+		if h.Version == hop {
+			return h.Image
+		}
+	}
+	return ""
+}
+
+// a2aBusImageNeverStarted reports whether at least one bus pod names image
+// for its server container and none of them has started it
+// (a2aBusContainerStarted). Pods that can't be listed count as started.
+func (r *PlatformAgentReconciler) a2aBusImageNeverStarted(ctx context.Context, agent *agentv1alpha1.PlatformAgent, image string) bool {
+	pods := &corev1.PodList{}
+	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": a2aNATSName(agent)}); err != nil {
+		return false
+	}
+	n := 0
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		named := false
+		for _, c := range p.Spec.Containers {
+			if c.Name == a2aNATSServerContainer && c.Image == image {
+				named = true
+			}
+		}
+		if !named {
+			continue
+		}
+		if a2aBusContainerStarted(p) {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 // a2aBusWalkStep is what the walk renders this reconcile.
 type a2aBusWalkStep struct {
 	decision a2aBusImageDecision
@@ -161,10 +226,32 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // and never while a bus migration holds provisioning. The next step's
 // version is recorded before it is rendered, as the guard does. At target
 // the gate is read until it holds, and the walk is done.
+// While A2A_NATS_HOP_IMAGES is ignored, the condition says so and why.
 func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers) a2aBusWalkStep {
-	hops := a2aBusHops()
+	hops, ignored := a2aBusHopsRead()
+	step := r.walkA2ABusOn(ctx, agent, sts, start, seeded, target, want, live, configRolls, srv, hops, ignored == nil)
+	// Hop images apply below the operator's own version only.
+	if ignored != nil && start != target && (step.version.reason == a2aBusVersionReasonStepping || step.version.reason == a2aBusVersionReasonHopStuck) {
+		step.version.message += " " + a2aBusHopsIgnoredNote(ignored)
+	}
+	return step
+}
+
+// hopsSet is whether hops is the list A2A_NATS_HOP_IMAGES gave, not the
+// operator's own hops in its place.
+func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop, hopsSet bool) a2aBusWalkStep {
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
+	// While A2A_NATS_HOP_IMAGES is ignored, hops is the operator's own, which
+	// an install that mirrors its images may not reach: the image the
+	// StatefulSet names for a step below the operator's version is kept, so
+	// servers that run aren't rolled onto them, when the ignored list or the
+	// operator's own registry path names its repository. An image edited in
+	// from elsewhere is replaced, as with a list that reads. A step the
+	// StatefulSet doesn't name yet takes the operator's hop.
+	if v, ok := a2aBusImageVersion(live); !hopsSet && ok && v == hop && hop != target && a2aBusIgnoredListMayKeep(live, want) {
+		keep = live
+	}
 	next, more := nextA2ABusStep(hop, target, want, hops)
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
@@ -213,6 +300,18 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusSteppingState(hop, target, next.Version, "rolls its new config at that version before the next step")
 		return stay
 	}
+	// A step's image that no server has started is replaced by the step's
+	// entry when that differs (a corrected tag or digest, or a mirror):
+	// nothing runs it, so there's no running server to respell. It is judged
+	// per pod, so a pod that ran the image and was replaced by one that can't
+	// pull it counts as never started; the entry is the same version, so the
+	// stores are safe either way. Only a list someone set counts as entries
+	// (an ignored one leaves the operator's own hops, which a mirrored install
+	// may not reach), and the operator's own image, the last step, is left to
+	// the guard. It waits, like a step, for a migration or a config roll.
+	if own := a2aBusHopEntry(hop, target, hops); hopsSet && live != "" && keep == live && own != "" && own != live && r.a2aBusImageNeverStarted(ctx, agent, live) {
+		stay.decision.Image = own
+	}
 	if progress.StepAt.IsZero() {
 		progress.StepAt = now
 	}
@@ -257,8 +356,8 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
-			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there, and has to be deleted only if the image is changed instead.",
-				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop),
+			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there. To use another reference instead, change the step's entry in a2aBus.hopImages (%s) to an image of the same version: the operator renders it while no server has started the image the step renders. Once the StatefulSet names it, delete the pod stuck on the old image, which an OrderedReady StatefulSet doesn't replace while it was never Ready: it comes back on the new reference unless a partition above its ordinal is set. If a server has started on the old image, the operator keeps it; a tag or digest corrected in the same repository then goes on the StatefulSet's nats container by hand. That isn't the %s fix-up for a pinned image that never pulled: the step's version stays the same, so it needs no partition step and no image set back.",
+				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop, a2aNATSHopImagesEnvVar, a2aBusImageHeldConditionType),
 		}
 		return stay
 	}

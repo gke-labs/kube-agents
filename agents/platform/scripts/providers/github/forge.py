@@ -17,7 +17,8 @@ A GitHub Enterprise Server instance is the same class at the host the install
 declares, with the in-process HTTP transport at `https://<host>/api/v3` and a
 write token minted into memory rather than into the CLI's store. The calls are
 the same calls: the instance serves the REST API github.com serves, under that
-prefix.
+prefix. One read is no REST call and is made on github.com only: the merge
+queue state of a pull request, a fixed GraphQL document (`MERGE_QUEUE_QUERY`).
 """
 
 from __future__ import annotations
@@ -28,15 +29,30 @@ from urllib.parse import quote
 import repo_ref
 
 from ..base import (
+    BATCH_COMBINED_SHAPES,
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUES_UPDATED,
+    BATCH_PROPOSALS_OPEN,
     COLLABORATION_VERBS,
     Forge,
+    ProposalStateUnread,
     QUOTA_RESOURCE_CORE,
     QuotaReading,
+    RepositoryNameDiffers,
     WorkspaceError,
+    batch_answer,
+    empty_repository,
     listing,
     quota_reading,
     TALLY_TOTAL,
     tally_with_open,
+    MAX_STATUS_ROWS,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    commit_status_answer,
+    combined_status_rows,
+    commit_status_unread,
 )
 from ..credentials import (
     BrokeredCredential,
@@ -45,11 +61,13 @@ from ..credentials import (
     MintedWriteCredential,
     NoCredential,
 )
+from ..errors import UNRECOGNISED
 from ..validate import (
     MAX_CONVERSATION_SIZE,
     MAX_PAGE_SIZE,
     MAX_STATUS_DESCRIPTION,
     repo_segments,
+    short_branch,
     validate_branch,
     validate_comment_limit,
     validate_labels,
@@ -75,6 +93,18 @@ DIFF_MEDIA_TYPE = "application/vnd.github.v3.diff"
 # GitHub mixes in. Enough for a label a few hundred proposals share; bounded
 # so a repository that is nearly all proposals cannot make one call unbounded.
 MAX_ISSUE_PAGES = 10
+
+# The `issue-list` field that asks for one `/issues` request and no more:
+# `truncated` then says whether that page came back full, pull requests counted.
+ONE_PAGE_FIELD = "onePage"
+
+# GitHub's commit-status states as the broker's: `error` is not green.
+STATUS_STATES = {
+    STATUS_SUCCESS: STATUS_SUCCESS,
+    STATUS_PENDING: STATUS_PENDING,
+    STATUS_FAILURE: STATUS_FAILURE,
+    "error": STATUS_FAILURE,
+}
 
 # `repos/{r}/collaborators/{login}/permission` values that mean "may write".
 WRITE_PERMISSIONS = frozenset({"admin", "write", "maintain"})
@@ -112,6 +142,15 @@ COMMIT_CAP = 250
 SEARCH_PATH = "search/issues"
 AUTHORED_SORT = "updated"
 AUTHORED_ORDER = "desc"
+ISSUE_SEARCH_SORT = "created"
+ISSUE_SEARCH_ORDER = "desc"
+ISSUE_STATE_ALL = "all"
+ISSUE_TYPE_QUALIFIER = "is:issue"
+TOTAL_COUNT_KEY = "total_count"
+SEARCH_UNQUOTABLE_LABEL_CHARS = ('"', "\\")
+# The order a batch listing asks the issue and pull request listings in: most
+# recently updated first.
+BATCH_ORDER = {"sort": "updated", "direction": "desc"}
 # The search answer's flag for a query that timed out before it matched
 # everything: its items and its count may both be short.
 INCOMPLETE_RESULTS = "incomplete_results"
@@ -144,6 +183,47 @@ BYPASS_ALLOWANCE_KEYS = ("users", "teams", "apps")
 HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
 MAX_RULESET_LOOKUPS = 10
+
+# The list of the proposals of a branch, on the transport that follows a
+# redirect of the forge: before the list, the adapter reads the repository and
+# compares the name that the forge answers for with the name that the install
+# has. The other transport refuses each redirect itself.
+TRANSPORT_THAT_FOLLOWS_A_REDIRECT = "cli"
+# The field of the answer of `GET repos/{repo}` with the name of the
+# repository that the forge answers for. When the two names differ, the
+# refusal is `RepositoryNameDiffers`.
+REPOSITORY_NAME_FIELD = "full_name"
+# The reads of the proposal rule of an unattended write (`branch_proposals`,
+# `proposal_armed_states`).
+#
+# What `branch_proposals` asks of the pull request list beside the head: each
+# state in one walk, so that a pull request that changes its state during the
+# read is not between two lists. The order is fixed, oldest first: a pull
+# request keeps its place when its state changes, and a new one comes at the
+# end of the walk.
+BRANCH_PROPOSALS_QUERY = {"state": "all", "sort": "created", "direction": "asc"}
+# What each read names when it raises `ProposalStateUnread`, in the words of
+# that refusal: "github cannot read <this>". The strict translations have
+# their own names in `translate`.
+UNREAD_BRANCH_PROPOSALS = "the list of the proposals of a branch"
+UNREAD_BRANCH_PROPOSALS_CUT = "the whole list of the proposals of a branch"
+UNREAD_PROPOSAL = "the proposal"
+UNREAD_REVIEWS = "the reviews of a proposal"
+UNREAD_REVIEWS_CUT = "the whole list of the reviews of a proposal"
+UNREAD_MERGE_QUEUE = translate.UNREAD_MERGE_QUEUE
+# The one GraphQL document of this module: whether one pull request is in
+# GitHub's merge queue. The text is fixed: a call gives the owner, the name
+# and the number as variables and no part of the document. It asks the number
+# back, so that the answer can be held to the pull request that was asked for.
+MERGE_QUEUE_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) {"
+    " pullRequest(number: $number) { number isInMergeQueue } } }"
+)
+# The transport that reaches GitHub's GraphQL endpoint through the route
+# `graphql`: the CLI of github.com. A GitHub Enterprise Server host has the
+# HTTP transport, and the merge queue is not read there.
+MERGE_QUEUE_TRANSPORT = "cli"
 
 
 #: The hosts the github.com forge resolves: github.com and the spelling of it a
@@ -222,6 +302,10 @@ class GitHubForge(Forge):
     labels = True
     commit_statuses = True
     search_routes = frozenset({SEARCH_PATH})
+    # GitHub uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+    codeowners_paths = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
     COMMIT_CAP = COMMIT_CAP
 
     @staticmethod
@@ -591,12 +675,18 @@ class GitHubForge(Forge):
             # name is also accepted here and matches the same branch on every
             # fork, which would let a fork's proposal answer for ours; a
             # published branch always lives on the repository itself.
+            branch = validate_branch(source, "source")
             owner = repo.split("/")[0]
-            params["head"] = f"{owner}:{validate_branch(source, 'source')}"
+            params["head"] = f"{owner}:{branch}"
         target = payload.get("target")
         if target is not None:
             params["base"] = validate_branch(target, "target")
         labels = validate_labels(payload.get("labels"))
+        if source is not None:
+            # Behind each check of the request, so that a request of another
+            # form is refused before a call is made.
+            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+                self._require_the_named_repository(api, repo)
         if labels and "head" in params:
             # The branch is the narrower question, and `/pulls` answers it
             # exactly; the label filter below reads only the label's newest
@@ -635,6 +725,21 @@ class GitHubForge(Forge):
             return self._proposals_labelled(api, repo, params, labels)
         nodes = api("GET", f"repos/{repo}/pulls", params=params)
         return listing([translate.proposal(node) for node in nodes], limit, "proposals")
+
+    def _require_the_named_repository(self, api: Callable, repo: str) -> None:
+        """Refuse when the forge answers for another repository than `repo`.
+
+        One read of the repository by the name that the install has. The two
+        names compare without letter case, as the list of the install's
+        repositories compares a name. An answer with no name is a forge call
+        that did not answer.
+        """
+        node = api("GET", f"repos/{repo}")
+        name = node.get(REPOSITORY_NAME_FIELD) if isinstance(node, dict) else None
+        if not isinstance(name, str):
+            raise WorkspaceError(UNRECOGNISED.text, status=UNRECOGNISED.status, code=UNRECOGNISED.code)
+        if name.lower() != repo.lower():
+            raise RepositoryNameDiffers()
 
     def _proposals_labelled(
         self, api: Callable, repo: str, params: dict[str, Any], labels: list[str]
@@ -844,6 +949,40 @@ class GitHubForge(Forge):
             answer["incomplete"] = True
         return answer
 
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape in BATCH_COMBINED_SHAPES:
+            # Answered by a combined request alone, and this forge has none.
+            return super().batch_rows(api, repo, query)
+        if shape == BATCH_HEAD_REVISION:
+            # The commit listing starts at the head of the default branch. An
+            # empty repository is refused, not answered with no row.
+            try:
+                nodes = api("GET", f"repos/{repo}/commits", params={"per_page": 1}) or []
+            except WorkspaceError as refused:
+                if not empty_repository(refused):
+                    raise
+                nodes = []
+            head = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+            return {"revision": str(head.get("sha") or "")}
+        rows = query["rows"]
+        params: dict[str, Any] = {**BATCH_ORDER, "per_page": rows}
+        if shape == BATCH_PROPOSALS_OPEN:
+            # This listing takes no author filter: the broker compares the author.
+            nodes = api("GET", f"repos/{repo}/pulls", params={**params, "state": "open"}) or []
+            return batch_answer(shape, [translate.proposal(node) for node in nodes], rows)
+        if shape == BATCH_ISSUES_UPDATED:
+            params.update({"state": "all", "since": query["since"]})
+        else:
+            params.update({"state": "open", "labels": query["label"]})
+        nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+        # The issue listing carries pull requests too. `complete` is judged on
+        # what GitHub sent, as `listing` judges `truncated`.
+        issues = [translate.issue(node) for node in nodes if "pull_request" not in node]
+        return batch_answer(shape, issues, rows, returned=len(nodes))
+
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         query = self._author_query(repo, payload)
         tally: dict[str, Any] = {}
@@ -945,45 +1084,91 @@ class GitHubForge(Forge):
         excluded = validate_labels(payload.get("excludeLabels"))
         query = validate_text(payload.get("query"), "query", required=False).strip()
         if query or excluded:
-            # The search API, whose query grammar is GitHub's own: the neutral
-            # request is text plus the same state and labels, and this is where
-            # they become `repo:`, `is:issue`, `label:` and `-label:`
-            # qualifiers. The result envelope is `{items}`, unlike `/issues`.
-            terms = ([query] if query else []) + [f"repo:{repo}", "is:issue"]
-            if params["state"] != "all":
-                terms.append(f"is:{params['state']}")
-            terms += [f'label:"{name}"' for name in labels]
-            terms += [f'-label:"{name}"' for name in excluded]
-            found = api(
-                "GET",
-                "search/issues",
-                # Newest first, explicitly. Unsorted, this endpoint answers in
-                # relevance order, which is not an order the caller can predict
-                # and not the one `/repos/{repo}/issues` uses -- so the same
-                # verb with and without a filter returned differently ordered
-                # pages, and `truncated` meant a different thing in each. A
-                # caller that pages, or that ranks the page it got, needs the
-                # window to be a window rather than a sample.
-                params={
-                    "q": " ".join(terms),
-                    "per_page": limit,
-                    "sort": "created",
-                    "order": "desc",
-                },
+            issues, truncated = self._issue_search(
+                api, repo, params["state"], labels, excluded, query, limit
             )
-            nodes = (found or {}).get("items") or []
+        elif payload.get(ONE_PAGE_FIELD) is True:
+            # One request. A full page may hide issues behind the pull requests
+            # in it, so it is reported truncated and the caller asks again.
+            nodes = api("GET", f"repos/{repo}/issues", params=params) or []
             issues = [node for node in nodes if "pull_request" not in node]
             truncated = len(nodes) >= limit
         else:
-            issues, truncated = self._issue_pages(api, repo, params, limit)
+            issues, truncated, starved_by_proposals = self._issue_pages(api, repo, params, limit)
+            can_search_labels = not any(
+                ch in name for name in labels for ch in SEARCH_UNQUOTABLE_LABEL_CHARS
+            )
+            if starved_by_proposals and can_search_labels:
+                # `/repos/{repo}/issues` mixes pull requests in newest-first order;
+                # once MAX_ISSUE_PAGES pages fill with PRs, an older open issue
+                # (such as a long-lived audit ledger) disappears behind them. Fall
+                # back to the Search API's `is:issue` filter, keeping any freshly
+                # created issues `/issues` already proved exist ahead of search
+                # results so search-index lag never hides a brand-new issue.
+                search_issues, search_truncated = self._issue_search(
+                    api, repo, params["state"], labels, excluded, query, limit
+                )
+                seen_numbers = {
+                    num for node in issues if (num := _item_number(node)) is not None
+                }
+                merged = list(issues)
+                for node in search_issues:
+                    num = _item_number(node)
+                    if num is not None and num in seen_numbers:
+                        continue
+                    if num is not None:
+                        seen_numbers.add(num)
+                    merged.append(node)
+                issues = merged
+                truncated = search_truncated or len(issues) > limit
         kept = [translate.issue(node) for node in issues[:limit]]
         return {"issues": kept, "count": len(kept), "truncated": truncated}
 
     @staticmethod
+    def _issue_search(
+        api: Callable,
+        repo: str,
+        state: str,
+        labels: list[str],
+        excluded: list[str],
+        query: str,
+        limit: int,
+    ) -> tuple[list[dict], bool]:
+        """List issues via GitHub's Search API (`is:issue`), newest first."""
+        terms = ([query] if query else []) + [f"repo:{repo}", ISSUE_TYPE_QUALIFIER]
+        if state != ISSUE_STATE_ALL:
+            terms.append(f"is:{state}")
+        terms += [f'label:"{name}"' for name in labels]
+        terms += [f'-label:"{name}"' for name in excluded]
+        found = api(
+            "GET",
+            SEARCH_PATH,
+            params={
+                "q": " ".join(terms),
+                "per_page": limit,
+                "sort": ISSUE_SEARCH_SORT,
+                "order": ISSUE_SEARCH_ORDER,
+            },
+        )
+        body = found if isinstance(found, dict) else {}
+        nodes = body.get("items") or []
+        issues = [node for node in nodes if "pull_request" not in node]
+        total = body.get(TOTAL_COUNT_KEY)
+        has_more_total = (
+            isinstance(total, int) and not isinstance(total, bool) and total > len(nodes)
+        )
+        truncated = (
+            len(nodes) >= limit
+            or body.get(INCOMPLETE_RESULTS) is True
+            or has_more_total
+        )
+        return issues, truncated
+
+    @staticmethod
     def _issue_pages(
         api: Callable, repo: str, params: dict[str, Any], limit: int
-    ) -> tuple[list[dict], bool]:
-        """Up to `limit` issues from `/issues`, and whether the forge held more back.
+    ) -> tuple[list[dict], bool, bool]:
+        """Up to `limit` issues from `/issues`, whether more remain, and whether PRs starved the walk.
 
         GitHub's issues endpoint returns pull requests too -- a PR *is* an
         issue there. Nowhere else models it that way, and a caller that asked
@@ -1002,13 +1187,20 @@ class GitHubForge(Forge):
         """
         issues: list[dict] = []
         query = {**params, "per_page": MAX_PAGE_SIZE}
+        full = False
+        saw_proposals = False
         for page in range(1, MAX_ISSUE_PAGES + 1):
             nodes = api("GET", f"repos/{repo}/issues", params={**query, "page": page}) or []
-            issues += [node for node in nodes if "pull_request" not in node]
+            for node in nodes:
+                if "pull_request" in node:
+                    saw_proposals = True
+                else:
+                    issues.append(node)
             full = len(nodes) >= MAX_PAGE_SIZE
             if len(issues) >= limit or not full:
                 break
-        return issues, full or len(issues) > limit
+        starved = len(issues) < limit and full and saw_proposals
+        return issues, full or len(issues) > limit, starved
 
     def issue_view(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         number = validate_number(payload.get("number"))
@@ -1113,6 +1305,27 @@ class GitHubForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """From the combined status, which holds each context's newest status once."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        for page in range(1, MAX_STATUS_ROWS // MAX_PAGE_SIZE + 1):
+            answer = api(
+                "GET",
+                f"repos/{repo}/commits/{revision}/status",
+                params={"per_page": MAX_PAGE_SIZE, "page": page},
+            )
+            rows = combined_status_rows(self.name, revision, answer)
+            for node in rows:
+                if isinstance(node, dict) and node.get("context") == context:
+                    return commit_status_answer(
+                        revision, context, node.get("state"), STATUS_STATES, node.get("description")
+                    )
+            # Counted as the forge sent them: a row dropped here is still a row of a full page.
+            if len(rows) < MAX_PAGE_SIZE:
+                return {"status": None}
+        raise commit_status_unread(self.name, revision)
 
     def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """Read branch protection, active rulesets, and repository auto-merge setting."""
@@ -1222,3 +1435,147 @@ class GitHubForge(Forge):
                 "rulesetsReason": rulesets_reason,
             },
         }
+
+    # -- the reads of the proposal rule of an unattended write -------------------
+    #
+    # Not verbs: no route serves them (see `Forge.branch_proposals`). Each read
+    # is strict. An answer that is not in the expected form raises
+    # `ProposalStateUnread`, and no state has a default. A forge call that
+    # fails is not caught: its error passes with the status of the forge. The
+    # read of the repository before the list of a branch keeps its own two
+    # errors (`_require_the_named_repository`).
+
+    def branch_proposals(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """The proposals of `repo` whose head is `payload["branch"]`.
+
+        `proposals`: each open pull request and each closed one that is not
+        merged, as `number` and `state`, oldest first. One list with each
+        state is read to its end. The head filter carries the owner of this
+        repository, as in `proposal_list`: a pull request from a fork of
+        another owner is not asked for, and a row of a fork of the same owner
+        raises. A branch name in the `refs/heads/` form is read as its short
+        name. On the transport that follows a redirect, the repository is
+        read before the list, as in `proposal_list`: a forge that answers for
+        another name raises `RepositoryNameDiffers`, and no list is read.
+        """
+        # The short name is validated again: `refs/heads/` alone leaves none.
+        branch = validate_branch(short_branch(validate_branch(payload.get("branch"), "branch")), "branch")
+        # Behind the check of the branch, so that a request of another form
+        # is refused before a call is made.
+        if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+            self._require_the_named_repository(api, repo)
+        owner = repo.split("/")[0]
+        proposals: list[dict[str, Any]] = []
+        numbers: set[int] = set()
+        for node in self._branch_proposal_rows(api, repo, f"{owner}:{branch}"):
+            proposal = translate.strict_branch_proposal(node, branch, repo)
+            # A number that comes two times: the pages are not one list.
+            if proposal["number"] in numbers:
+                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS_CUT)
+            numbers.add(proposal["number"])
+            if proposal["state"] != translate.STRICT_STATE_MERGED:
+                proposals.append(proposal)
+        return {"proposals": proposals}
+
+    def _branch_proposal_rows(self, api: Callable, repo: str, head: str) -> list:
+        """Each row of the pull request list of one head, read to its end.
+
+        It raises for a page that is no list: an empty answer is not an empty
+        list. It raises for a list that is cut: its rows reach
+        `MAX_CONVERSATION_SIZE` and no page was short, so GitHub can hold more.
+        The limit counts the merged rows too.
+        """
+        rows: list = []
+        page = 1
+        while True:
+            batch = api(
+                "GET",
+                f"repos/{repo}/pulls",
+                params={**BRANCH_PROPOSALS_QUERY, "head": head, "per_page": MAX_PAGE_SIZE, "page": page},
+            )
+            if not isinstance(batch, list):
+                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS)
+            rows += batch
+            if len(batch) < MAX_PAGE_SIZE:
+                return rows
+            if len(rows) >= MAX_CONVERSATION_SIZE:
+                raise ProposalStateUnread(self.name, UNREAD_BRANCH_PROPOSALS_CUT)
+            page += 1
+
+    def proposal_armed_states(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Four states of proposal `payload["number"]`, each read from GitHub.
+
+        The pull request gives its labels and its auto-merge request. Its
+        reviews give `approvingReview`. The read of the merge queue comes
+        last, behind the three other reads. On a GitHub Enterprise Server
+        host that read is not built, so there this method raises on each
+        call.
+        """
+        number = validate_number(payload.get("number"))
+        node = api("GET", f"repos/{repo}/pulls/{number}")
+        # The answer must be the pull request that was asked for. A boolean is
+        # an `int` to Python, so the type is compared exactly.
+        found = node.get("number") if isinstance(node, dict) else None
+        if type(found) is not int or found != number:
+            raise ProposalStateUnread(self.name, UNREAD_PROPOSAL)
+        labels = translate.strict_label_names(node)
+        auto_merge = translate.strict_auto_merge(node)
+        approving_review = self._approving_review(api, repo, number)
+        return {
+            "labels": labels,
+            "approvingReview": approving_review,
+            "autoMerge": auto_merge,
+            "mergeQueue": self._merge_queue(api, repo, number),
+        }
+
+    def _approving_review(self, api: Callable, repo: str, number: int) -> bool:
+        """Whether one review of the full list of a pull request is an approval.
+
+        Each page and each review is read strictly, also behind an approval.
+        It raises for a page that is no list, and for a list with more than
+        `MAX_CONVERSATION_SIZE` reviews. The head that a review was made on is
+        not compared: an approval of an older head counts.
+        """
+        reviews: list = []
+        page = 1
+        while True:
+            batch = api(
+                "GET",
+                f"repos/{repo}/pulls/{number}/reviews",
+                params={"per_page": MAX_PAGE_SIZE, "page": page},
+            )
+            if not isinstance(batch, list):
+                raise ProposalStateUnread(self.name, UNREAD_REVIEWS)
+            reviews += batch
+            if len(reviews) > MAX_CONVERSATION_SIZE:
+                raise ProposalStateUnread(self.name, UNREAD_REVIEWS_CUT)
+            if len(batch) < MAX_PAGE_SIZE:
+                break
+            page += 1
+        # A list first, and `any` behind it: `any` over the reviews themselves
+        # would stop at the first approval and leave the rest not read.
+        approvals = [translate.strict_review_approves(node) for node in reviews]
+        return any(approvals)
+
+    def _merge_queue(self, api: Callable, repo: str, number: int) -> bool:
+        """Whether a pull request is in GitHub's merge queue.
+
+        One GraphQL query with a fixed text, `MERGE_QUEUE_QUERY`: the one
+        GraphQL call that this adapter makes through `api`. It is a POST to
+        the route `graphql`,
+        and it changes nothing on GitHub. The answer is read strictly
+        (`translate.strict_merge_queue`). On a GitHub Enterprise Server host
+        the read is not built: it raises and makes no call. No state is a
+        constant, so that is no plain "no".
+        """
+        if self.transport != MERGE_QUEUE_TRANSPORT:
+            raise ProposalStateUnread(self.name, UNREAD_MERGE_QUEUE)
+        owner, name = repo.split("/", 1)
+        # The path is a literal: the conformance row that reads each write
+        # call of the adapters reads a fixed path here. It is `GRAPHQL_ROUTE`.
+        answer = api(
+            "POST",
+            "graphql",
+            body={"query": MERGE_QUEUE_QUERY, "variables": {"owner": owner, "name": name, "number": number}},
+        )
+        return translate.strict_merge_queue(answer, number)

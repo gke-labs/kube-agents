@@ -407,7 +407,7 @@ func TestTheProjectQueryRendersWholeWithTheCurator(t *testing.T) {
 // project query. With it off the list is exactly the base list, so a
 // curator-off install's rendered bus config, and so its bus, doesn't change.
 func TestNoBrowserReadsAMemorySubject(t *testing.T) {
-	base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}
+	base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}
 	subjects := []string{
 		a2aMemoryQuerySubject,
 		"a2a.memory.reply.agent.x",

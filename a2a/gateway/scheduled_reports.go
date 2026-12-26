@@ -58,6 +58,9 @@ const (
 )
 
 const (
+	// alertTriggerPrefix opens the name of an alert route's trigger,
+	// alert-webhook/<sender> (docs/designs/inbound-alert-webhook.md, section 7).
+	alertTriggerPrefix = "alert-webhook/"
 	// scheduledSilentMarker is the whole report of a run that found nothing.
 	scheduledSilentMarker = "[SILENT]"
 	// scheduledPostAttempts bounds the posts one run makes: a failed post
@@ -135,8 +138,26 @@ const (
 	// reason, when the run's schedule stores its report (expectsStoredReport),
 	// the run completed, and the report store holds no envelope that run
 	// wrote (storedReportFor's miss).
-	// It fits the AgentSchedule's run reason pattern.
+	// It fits the AgentSchedule's run reason pattern. The operator warns on
+	// both causes by name (#9934), so they are held, as its constants are, to
+	// a2a/lib/testdata/schedule-run-causes.json.
 	scheduledCauseNoStoredReport = "no-stored-report"
+	// scheduledCauseNoClusterInScope is the Cause in scheduledCauseNoStoredReport's
+	// place when the install's scope, as the gateway resolves it for the run's
+	// parent, holds no cluster at all (scopeHoldsNoCluster): there was nothing
+	// to audit, and the findings document refuses an empty cluster scope, so
+	// the run could store nothing (#9372). Decided from the scope, never from
+	// what the run said. It fits the same run reason pattern.
+	scheduledCauseNoClusterInScope = "no-cluster-in-scope"
+	// scheduledCauseScopeListingUnavailable is the Cause in
+	// scheduledCauseNoStoredReport's place when the scope is not known to be
+	// empty but the run's cluster listing was unavailable: the page of
+	// clusters its delegate tool was given at submit listed none, and said it
+	// couldn't list them all (TaskRef.ScopeListingUnavailable, #9652): the
+	// tool listed no cluster for the run to delegate to. Decided from that
+	// page, never from what the run said. It fits the same run reason
+	// pattern.
+	scheduledCauseScopeListingUnavailable = "scope-listing-unavailable"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
 	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
 	// error, if any, is not why this one's outcome is unknown.
@@ -161,7 +182,9 @@ type ScheduledReport struct {
 	// run's result.
 	Source string `json:"source,omitempty"`
 	// Cause is why a run that completed is failed all the same:
-	// scheduledCauseNoStoredReport, or empty. The task's own terminal stays
+	// scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope when the
+	// install's scope holds no cluster, scheduledCauseScopeListingUnavailable
+	// when the run's cluster listing was unavailable, or empty. The task's own terminal stays
 	// completed; the trigger status reply answers failed with Cause as its
 	// reason (handleTriggerStatus). A gateway from before the field ignores
 	// it.
@@ -183,6 +206,35 @@ type ScheduledReport struct {
 	// and cleared with its outcome: a record still posting with one older
 	// than scheduledPostStale lost its outcome, and is post_unknown.
 	PostStartedAt time.Time `json:"postStartedAt,omitzero"`
+	// Origin, Creator and Tier say whose run it was, for the readers that
+	// decide who may see it (#9345): Origin is the trigger's origin,
+	// lib.TriggerOriginBuiltin, lib.TriggerOriginMigrated or
+	// lib.TriggerOriginUser, and a user
+	// schedule's run (TaskRef.ScheduledRun) carries its creator, the
+	// pseudonymous requester its turn ran as, and the creator's tier, both
+	// as pinned on its entry at mint. Empty on a record from before the
+	// fields, which the console's report read shows to no one: without its
+	// origin it can't be told from a user schedule's. A gateway from before
+	// the fields ignores them.
+	Origin  string         `json:"origin,omitempty"`
+	Creator *TaskRequester `json:"creator,omitempty"`
+	Tier    string         `json:"tier,omitempty"`
+}
+
+// setRunOwner fills the record's Origin, Creator and Tier from the run's
+// entry: a user schedule's run is user origin with its creator and tier;
+// any other trigger run takes its trigger's origin and names no creator.
+func (r *ScheduledReport) setRunOwner(ref TaskRef) {
+	if ref.ScheduledRun != "" {
+		r.Origin = lib.TriggerOriginUser
+		if ref.Requester != nil {
+			c := *ref.Requester
+			r.Creator = &c
+		}
+		r.Tier = ref.Tier
+		return
+	}
+	r.Origin = ref.TriggerOrigin
 }
 
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
@@ -238,7 +290,8 @@ func isScheduleConversation(key string) bool {
 
 // deliversRunReport reports whether a top-level run's terminal goes through
 // the scheduled delivery (deliverScheduledReport): every run of a schedule
-// trigger, and an event trigger's run that named a thread delivery, whose
+// trigger, an event trigger's run that named a thread delivery, and an alert
+// route's run that named a chat delivery (alertChatRun). An event run's
 // conversation is its own (trigger:<source>/<kind>/<token>) and posts
 // nothing by the ordinary paths (unpostableTrigger).
 func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
@@ -252,7 +305,26 @@ func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
 	if d == nil {
 		d = rec.Delivery
 	}
-	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+	return (d != nil && d.Mode == lib.ScheduleDeliveryThread) || alertChatRun(rec, ref)
+}
+
+// alertChatRun reports whether ref is an alert route's run that named a chat
+// delivery (docs/designs/alert-route-chat-cards.md, "The thread of an
+// incident"): a run on an event trigger's own conversation whose trigger, as
+// the ingress recorded it on the run's entry, is alert-webhook/<sender>, and
+// whose delivery mode is chat. The run of another event kind with a chat
+// delivery is recorded and posts nothing, as before. The post is the text
+// of the result, in one thread for the job key (deliverScheduledReport),
+// and the delivery's record is kept in EVENT_REPORTS (deliveryStore).
+func alertChatRun(rec *SessionRecord, ref TaskRef) bool {
+	if !isEventConversation(rec.Key) || !strings.HasPrefix(scheduledRunTriggerName(ref), alertTriggerPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryChat
 }
 
 // scheduledStatusFor is a new record's status for delivery d and whether the
@@ -301,10 +373,13 @@ type homePost struct {
 // chat.notify route (Notifier): homeChannel is the channel a home post goes
 // to now, "" for none (the route's notifyNoHome), and postHomeReport posts
 // text there. thread is "" for a new message, or the schedule's thread for
-// the UTC day (postScheduledReport, schedule_threads.go).
+// the UTC day (postScheduledReport, schedule_threads.go). incidentSource is
+// the incident source of the run that posted the report, which the post is
+// kept with for the reply under it (lib.PushedReport.IncidentSource): "" for
+// each post that is not an alert route's run.
 type homeReporter interface {
 	homeChannel() string
-	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
+	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error)
 	// Backend is the route's platform, lib's NotifyPlatform name.
 	Backend() string
 }
@@ -387,6 +462,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		State: s.Status.State, Silent: silent, Text: truncateReport(text),
 	}
 	report.TriggerName = scheduledRunTriggerName(ref)
+	report.setRunOwner(ref)
 	// The run's own delivery, recorded on its entry at submit; the
 	// conversation's is the newest submission's, read only for an entry
 	// from before the field.
@@ -399,12 +475,13 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
 	key := scheduledReportKey(report.JobKey, taskID)
-	logArgs := []any{"jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key}
-	store := g.scheduledStore(ctx)
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key}
+	isEvent := isEventConversation(rec.Key)
+	store := g.deliveryStore(ctx, rec, ref)
 
 	have, rev, err := store.get(key)
 	if err != nil {
-		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
 	}
 	if have != nil && have.settled() {
 		// A redelivered terminal whose run is already settled: posted,
@@ -422,8 +499,10 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			}
 			report.Status, report.PostStartedAt = scheduledPostUnknown, time.Time{}
 			report.LastError, report.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
-			if _, err := store.put(key, report, rev); err != nil {
+			if _, created, err := store.putChecked(key, report, rev); err != nil {
 				g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
+			} else if isEvent && created {
+				g.metrics.eventReportSettled(report.TriggerName, report.Status)
 			}
 			g.log.Warn("scheduled report post outcome unknown; not posting again", logArgs...)
 			return false
@@ -450,7 +529,14 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			report.Text, report.Silent, report.Chat, report.Source = truncateStoredReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
 			report.Status = scheduledStatusFor(d, stored.Silent)
 		case miss != "" && g.expectsStoredReport(rec, ref):
-			report.Cause = scheduledCauseNoStoredReport
+			switch {
+			case g.scopeHoldsNoCluster():
+				report.Cause = scheduledCauseNoClusterInScope
+			case ref.ScopeListingUnavailable:
+				report.Cause = scheduledCauseScopeListingUnavailable
+			default:
+				report.Cause = scheduledCauseNoStoredReport
+			}
 			g.log.Warn("scheduled run ended without its report", append(logArgs, "cause", report.Cause, "why", miss)...)
 		}
 	}
@@ -471,8 +557,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		}
 	}
 	if report.Status != scheduledPosting {
-		if _, err := store.put(key, report, rev); err != nil {
-			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		_, created, err := store.putChecked(key, report, rev)
+		if err != nil {
+			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
+		}
+		if isEvent && created {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 		g.log.Info("scheduled report recorded", append(logArgs, "status", report.Status)...)
 		return false
@@ -491,15 +581,19 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			report.Status, report.LastError, report.DeliveryReason = scheduledPostFailed, scheduledNoTimeToPost, lib.ScheduleReportNoTime
 			g.log.Warn("scheduled report not posted: "+scheduledNoTimeToPost, logArgs...)
 		}
-		if _, err := store.put(key, report, rev); err != nil {
-			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		_, created, err := store.putChecked(key, report, rev)
+		if err != nil {
+			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
+		}
+		if isEvent && !try.redeliverable && created {
+			g.metrics.eventReportSettled(report.TriggerName, report.Status)
 		}
 		return try.redeliverable
 	}
 	// The record first, saying a post is starting.
 	report.PostStartedAt = g.scheduleClock().UTC()
 	if rev, err = store.put(key, report, rev); err != nil {
-		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
+		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status, isEvent)
 	}
 
 	// Into the schedule's thread for the UTC day, or a new one
@@ -509,10 +603,16 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var post homePost
 	var postErr error
 	if d.Mode == lib.ScheduleDeliveryThread {
-		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report)
+		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report, ref.CorrelationID)
 	} else {
 		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-		post, postErr = g.postScheduledReport(postCtx, route, report, canWait)
+		threadKey := route.threadKey(report.JobKey, report.FinishedAt)
+		if alertChatRun(rec, ref) {
+			// An alert route's chat delivery: one thread for the job key
+			// alone, with no date, so the posts of one incident share it.
+			threadKey = report.JobKey
+		}
+		post, postErr = g.postScheduledReport(postCtx, route, threadKey, report, ref.CorrelationID, canWait)
 	}
 	cancel()
 	report.Attempts++
@@ -536,13 +636,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		g.log.Info("scheduled report post failed; the terminal goes back for another try",
 			append(logArgs, "attempts", report.Attempts, "err", postErr)...)
 	}
-	if _, err := store.put(key, report, rev); err != nil {
+	_, created, err := store.putChecked(key, report, rev)
+	if err != nil {
 		// The record still says a post started. The terminal goes back
 		// when it can, and its redelivery reads the record as post_unknown
 		// once scheduledPostStale has passed, posting nothing; without
 		// one, the status reader does the same (scheduledReportStatus).
 		g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
 		return try.redeliverable
+	}
+	if isEvent && !redeliver && created {
+		g.metrics.eventReportSettled(report.TriggerName, report.Status)
 	}
 	if report.Status == scheduledPosted {
 		g.log.Info("scheduled report posted", append(logArgs, "platform", report.Platform, "chatId", report.ChatID, "threadId", report.ThreadID)...)
@@ -556,7 +660,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 // them it is given up on, logged, with a best-effort post_failed on a record
 // left posting. A run with no delivery has nothing to post and is not
 // handed back.
-func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try terminalTry, err error, logArgs []any, status string) bool {
+func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try terminalTry, err error, logArgs []any, status string, isEvent bool) bool {
 	if status != scheduledNoDelivery && try.redeliverable && try.delivery < scheduledRecordAttempts {
 		g.log.Warn("scheduled report record unavailable; the terminal goes back for another try", append(logArgs, "delivery", try.delivery, "err", err)...)
 		return true
@@ -569,7 +673,9 @@ func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try te
 			have.Status, have.PostStartedAt = scheduledPostUnknown, time.Time{}
 			have.LastError, have.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 		}
-		_, _ = store.put(key, *have, rev)
+		if _, created, perr := store.putChecked(key, *have, rev); perr == nil && created && isEvent {
+			g.metrics.eventReportSettled(have.TriggerName, have.Status)
+		}
 	}
 	return false
 }
@@ -583,15 +689,35 @@ type scheduledStore struct {
 	g      *Gateway
 	ctx    context.Context
 	bucket string
+	// once makes each operation a single try: the event records' store,
+	// whose writes nothing waits on (eventStore).
+	once bool
 }
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 	return scheduledStore{g: g, ctx: context.WithoutCancel(ctx), bucket: lib.ScheduledReportsBucket}
 }
 
+// deliveryStore is the store of a run's delivery record: SCHEDULED_REPORTS,
+// or, for an alert route's chat delivery (alertChatRun), EVENT_REPORTS with
+// the same retries. An alert run so takes no room in the schedules' bucket
+// and no place in the scan of the console's #scheduled page, and its
+// delivery record is its event record (recordsEventRun).
+func (g *Gateway) deliveryStore(ctx context.Context, rec *SessionRecord, ref TaskRef) scheduledStore {
+	store := g.scheduledStore(ctx)
+	if alertChatRun(rec, ref) {
+		store.bucket = lib.EventReportsBucket
+	}
+	return store
+}
+
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
 	var err error
-	for attempt := 0; attempt < kvRetryAttempts; attempt++ {
+	attempts := kvRetryAttempts
+	if st.once {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			// withRetry's linear backoff, cut short by the store's own
 			// deadline when it has one.
@@ -602,7 +728,7 @@ func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) e
 			}
 		}
 		if st.g.scheduledKVHook != nil {
-			st.g.scheduledKVHook(st.bucket)
+			st.g.scheduledKVHook(st.ctx, st.bucket)
 		}
 		ctx, cancel := context.WithTimeout(st.ctx, scheduledKVTimeout)
 		var kv jetstream.KeyValue
@@ -633,22 +759,37 @@ func (st scheduledStore) get(key string) (r *ScheduledReport, rev uint64, err er
 	return r, rev, err
 }
 
-// put writes r at key over revision rev (0: a create). A write that meets
-// an existing key or a moved revision may be its own earlier try that
-// landed with its answer lost: the record is read back, and when it holds
-// the exact bytes sent, the write is taken as landed at the stored revision.
+// put writes r at key over revision rev (0: a create). For a retrying store
+// (once == false), a write that meets an existing key or a moved revision may
+// be its own earlier try that landed with its answer lost: the record is read
+// back, and when it holds the exact bytes sent, the write is taken as landed at
+// the stored revision. A single-try store (once == true, eventStore) skips the
+// read-back so a redelivered terminal always sees ErrKeyExists.
 func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next uint64, err error) {
+	next, _, err = st.putChecked(key, r, rev)
+	return next, err
+}
+
+// putChecked is put, plus whether this call's own write won the revision
+// (created == true). A write recovered via the identical-bytes read-back
+// returns (rev, false, nil): delivery callers keep their idempotent success
+// semantics, while settled-outcome counters increment only when created is
+// true so two replicas racing on the same revision never both count it.
+func (st scheduledStore) putChecked(key string, r ScheduledReport, rev uint64) (next uint64, created bool, err error) {
 	data, err := encodeScheduledReport(r)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	err = st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
 		var e error
 		next, e = writeScheduledReport(ctx, kv, key, data, rev)
 		return e
 	})
-	if !errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err) {
-		return next, err
+	if err == nil {
+		return next, true, nil
+	}
+	if st.once || (!errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err)) {
+		return 0, false, err
 	}
 	var stored jetstream.KeyValueEntry
 	if rerr := st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
@@ -656,9 +797,9 @@ func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next ui
 		stored, e = kv.Get(ctx, key)
 		return e
 	}); rerr == nil && bytes.Equal(stored.Value(), data) {
-		return stored.Revision(), nil
+		return stored.Revision(), false, nil
 	}
-	return 0, err
+	return 0, false, err
 }
 
 // getScheduledReport reads key's record and its revision, nil when there is
@@ -727,9 +868,10 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 // Cause.
 type scheduledRunView struct {
 	Status, Reason, Cause string
-	// Undecided is a record a try wrote before it read the store: posting,
-	// no attempt made and no post started, as a try that went back for
-	// want of time leaves it. Its Cause is not yet the run's.
+	// Undecided is a record a try that went back for want of time left:
+	// posting, no attempt made and no post started. That try read the
+	// store, and its Cause may already be set, but the next try reads the
+	// store again and may change it, so the Cause is not yet the run's.
 	Undecided bool
 }
 
@@ -903,6 +1045,118 @@ func (g *Gateway) expectsStoredReport(rec *SessionRecord, ref TaskRef) bool {
 	return ok && sched.Builtin && sched.StoredReportRequired
 }
 
+// scopeHoldsNoCluster reports whether the install's scope definitely holds
+// no cluster (#9372): the scope names projects only, every one has been
+// listed, and none holds a cluster. A scope naming a folder, organization,
+// Shared VPC host or Metrics Scope never does: the publisher can leave a
+// selector's members out (a container over the cap is skipped whole) or fail
+// to resolve one source while another answers, and its document says neither,
+// so an empty listing there isn't an empty scope. It asks what the scope holds, not what a delegation would accept
+// (profileScopeClusters' page, which leaves a refused project out unseen), so
+// the run's own scope plays no part. Anything less than certain is false and
+// keeps scheduledCauseNoStoredReport: a scope file that doesn't read or
+// declares no boundary; a resolved document that is missing, not ok, not
+// current for the declaration or older than its bound; a member row whose
+// outcome isn't ok or whose confirmation is stale; a carried member that is
+// not otherwise a project in scope (a Metrics Scope number no run named); a
+// count of projects that reaches the cap, where the publisher may have left
+// over-cap members out; no cluster listing; a project in scope the listing
+// doesn't carry or carries from a listing older than the bound; or any
+// listed cluster in a project in scope that exclude.clusters doesn't name.
+// The management project is in scope whatever exclude.projects says
+// (checkTargetScope), so an exclusion never skips it.
+func (g *Gateway) scopeHoldsNoCluster() bool {
+	decl, err := loadScope(g.cfg.ScopeFile)
+	if err != nil || decl == nil || !decl.Present {
+		return false
+	}
+	if len(decl.Folders)+len(decl.Organizations)+len(decl.SharedVpcHosts)+len(decl.MetricsScopes) > 0 {
+		return false
+	}
+	doc, err := g.loadResolvedScope()
+	if err != nil || doc == nil || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+		return false
+	}
+	now := time.Now()
+	idx := newResolvedIndex(doc, decl)
+	if !idx.current || !freshWithin(doc.ResolvedAt, now, idx.bound) {
+		return false
+	}
+	listing, known, _ := g.resolvedClusters(doc)
+	if !known {
+		return false
+	}
+	candidates := slices.Clone(decl.Projects)
+	if g.cfg.ManagementProject != "" {
+		candidates = append(candidates, g.cfg.ManagementProject)
+	}
+	for _, r := range doc.Projects {
+		if r.Outcome != resolvedOutcomeOK || !freshWithin(r.ConfirmedAt, now, idx.bound) {
+			return false
+		}
+		candidates = append(candidates, r.ID)
+	}
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+	if len(doc.Carried) > 0 {
+		var carried []struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(doc.Carried, &carried) != nil {
+			return false
+		}
+		for _, c := range carried {
+			if _, found := slices.BinarySearch(candidates, c.ID); !found {
+				return false
+			}
+		}
+	}
+	// Explicit projects past the cap are dropped without a trace too; with no
+	// management project named its slot is still reserved.
+	counted := len(candidates)
+	if g.cfg.ManagementProject == "" {
+		counted++
+	}
+	if counted >= scopeMaxProjects(decl) {
+		return false
+	}
+	for _, project := range candidates {
+		excluded, err := projectExcluded(project, decl.Exclude.Projects)
+		if err != nil {
+			return false
+		}
+		if project != g.cfg.ManagementProject && (excluded || idx.excluded[project]) {
+			continue
+		}
+		entry, listed := listing[project]
+		if !listed || !freshWithin(entry.At, now, idx.bound) {
+			return false
+		}
+		for _, pair := range entry.Clusters {
+			if len(pair) != 2 || !clusterExcluded(decl, clusterTarget{Project: project, Location: pair[0], Cluster: pair[1]}) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// scopeListingUnavailable reports whether a scopeClusters page says its
+// listing was unavailable (#9652): it lists no cluster, and it is Unknown (no
+// resolved document, one with no cluster listing served, as when the
+// publisher wrote none or it couldn't be read (#10680), or a scope that
+// declares no boundary, which no listing can cover) or names projects in
+// scope as unlisted (an empty map among them). With no cluster counted a page is Truncated only when it is
+// Unknown, so Truncated needs no test of its own. A page with any cluster is
+// not this: the run had a target. Nor is a page that is known and empty with
+// nothing unlisted (a parent scoped to a cluster out of scope, or a scope
+// file that doesn't read). publishTriggerRun records it for the page a run's
+// delegate tool is given (TaskRef.ScopeListingUnavailable); a scope known to
+// be empty (scopeHoldsNoCluster) is still that, whatever its page said.
+func scopeListingUnavailable(page lib.ScopeClusters) bool {
+	return page.Count == 0 && (page.Unknown || page.UnlistedCount > 0)
+}
+
 // scheduleNameOfConversation is the AgentSchedule a schedule trigger's
 // conversation key names (triggerConversationKey), when it is one in
 // namespace.
@@ -939,15 +1193,16 @@ func (n *Notifier) homeChannel() string {
 // lands, with where it landed, or with why it did not. Queued behind the
 // route's other requests rather than posted here, since the worker alone
 // owns the route's state.
-func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
-	return n.postReport(ctx, home, thread, text, chat, false)
+func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
+	return n.postReport(ctx, home, thread, text, chat, incidentSource, false)
 }
 
 // postReport is postHomeReport for home, or, with destination set, for a
 // schedule's destination, which the worker checks with the platform before
 // it posts (checkDestination). Either way the thread is held to the channel
-// being posted to.
-func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, destination bool) (homePost, error) {
+// being posted to, and the post that lands is kept with incidentSource
+// (keepHomeReport).
+func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string, destination bool) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
 	// A thread is held to the channel being posted to and put in the form the
 	// poster takes, as validate does for a chat.notify request's.
@@ -983,7 +1238,7 @@ func (n *Notifier) postReport(ctx context.Context, home, thread, text string, ch
 			}
 			return homePost{}, &homePostError{text: r.Error, cause: cause}
 		}
-		n.keepHomeReport(home, r, text)
+		n.keepHomeReport(home, r, text, incidentSource)
 		return homePost{Platform: n.backend, ChatID: home, ThreadID: r.ThreadID, MessageID: r.MessageID}, nil
 	case <-ctx.Done():
 		return homePost{}, fmt.Errorf("%w: %w", errPostOutcomeUnknown, ctx.Err())
@@ -1027,7 +1282,9 @@ var errNotifyRouteUnavailable = errors.New("the notify route did not take the po
 // to carry once as a pushedReport part. A reply in the thread names no task, so
 // the thread's key is what finds it. Which executor reads the part is the
 // route's business (the hermes-bridge frames it; spec-chatops-gateway.md).
-func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
+// incidentSource is the incident source of the run that posted the report,
+// which the part then carries (lib.PushedReport.IncidentSource).
+func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text, incidentSource string) {
 	if r.MessageID == "" {
 		return
 	}
@@ -1036,7 +1293,7 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 		return
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, "", r.MessageID, text)
+		keeper.KeepReport(conversation, "", r.MessageID, text, incidentSource)
 	}
 }
 

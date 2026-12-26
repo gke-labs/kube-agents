@@ -505,13 +505,13 @@ locals {
 # A warning rather than a precondition: setting image_registry without
 # third_party_image_registry is a valid configuration if the operator only
 # intends to mirror first-party images. But third-party images (cert-manager,
-# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight)
+# LiteLLM, fluent-bit, the NATS bus and Hindsight)
 # will remain on upstream public registries. On restricted or air-gapped clusters,
 # operators must be informed so deployments do not fail on ImagePullBackOff.
 check "unmirrored_third_party_images" {
   assert {
     condition     = trimsuffix(var.image_registry, "/") == "" || local.third_party_registry != ""
-    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus and Hindsight) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
   }
 }
 
@@ -1020,7 +1020,8 @@ module "github_minter" {
 
 # Stockout Investigator Pub/Sub Infrastructure (Topic, Subscription, Logging Sink, IAM).
 # Declaratively provisioned by the composition when enable_stockout_investigator = true.
-# Matches the resource names and filter configuration created imperatively by
+# Matches the resource names and, unless stockout_pubsub_sink_test_log_only
+# narrows it, the filter configuration created imperatively by
 # agentplugins/gke-stockout-investigator/install.sh, and orders the sink after
 # its publish grant (and a destroy-time drain wait) so Cloud Logging never
 # exports to an ungranted or deleted topic.
@@ -1043,6 +1044,9 @@ locals {
   stockout_service_agent_domain          = length(split(":", var.project_id)) == 2 && !strcontains(split(":", var.project_id)[0], ".") ? "${split(":", var.project_id)[0]}-system.iam.gserviceaccount.com" : "iam.gserviceaccount.com"
   derived_stockout_sink_writer_identity  = var.enable_stockout_investigator ? "serviceAccount:service-${data.google_project.stockout[0].number}@gcp-sa-logging.${local.stockout_service_agent_domain}" : null
   expected_stockout_sink_writer_identity = var.enable_stockout_investigator ? coalesce(var.stockout_pubsub_sink_writer_identity_override, local.derived_stockout_sink_writer_identity) : null
+  # The logs the sink exports: the synthetic test-stockout log and the cluster autoscaler's visibility log, as
+  # install.sh of the plugin has them, or the test log alone (stockout_pubsub_sink_test_log_only).
+  stockout_sink_log_clause = var.stockout_pubsub_sink_test_log_only ? "log_id(\"test-stockout\")" : "(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\"))"
 }
 
 resource "google_project_service_identity" "stockout_logging" {
@@ -1117,7 +1121,7 @@ resource "google_logging_project_sink" "stockout_alerts" {
   project     = var.project_id
   name        = var.stockout_pubsub_sink
   destination = "pubsub.googleapis.com/${google_pubsub_topic.stockout_alerts[0].id}"
-  filter      = "(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\")) AND (resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\" OR jsonPayload.resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\") AND (jsonPayload.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\") OR jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\"))"
+  filter      = "${local.stockout_sink_log_clause} AND (resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\" OR jsonPayload.resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\") AND (jsonPayload.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\") OR jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\"))"
 
   unique_writer_identity = true
 
@@ -1145,6 +1149,37 @@ resource "google_pubsub_subscription_iam_member" "stockout_agent_viewer" {
   subscription = google_pubsub_subscription.stockout_alerts[0].id
   role         = "roles/pubsub.viewer"
   member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"
+}
+
+# The skill calls of profile tasks, counted from the worker adapter's log: the
+# start line of a tool call names the skill on a call of the harness's skill
+# tool, as a skill of the task's persona or "other". The count is the worker's
+# own word: a process in the worker can omit or forge a line, so no alert and
+# no gate reads this metric. The filter's message and key are the adapter's
+# constants, and its container and namespace suffix the operator's;
+# tests/test_profile_skill_metric_filter.py holds this text to them.
+resource "google_logging_metric" "profile_skill_calls" {
+  count       = var.enable_profile_skill_metric ? 1 : 0
+  project     = var.project_id
+  name        = "${var.cluster_name}-profile-worker-reported-skill-calls"
+  description = "Skill calls that profile tasks started, by skill, as the worker's own log line reports them. This is the worker's own word: a process in the worker can omit or forge a line. For trends only; no alert and no gate reads it."
+  filter      = "resource.type=\"k8s_container\" AND resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\" AND resource.labels.namespace_name=\"${var.namespace}-profiles\" AND resource.labels.container_name=\"worker\" AND jsonPayload.msg=\"tool call started\" AND jsonPayload.skill:*"
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+
+    labels {
+      key         = "skill"
+      value_type  = "STRING"
+      description = "The skill the call named: a skill of the task's persona, or other."
+    }
+  }
+
+  label_extractors = {
+    skill = "EXTRACT(jsonPayload.skill)"
+  }
 }
 
 # cert-manager's values, rendered once for helm_release.cert_manager and for

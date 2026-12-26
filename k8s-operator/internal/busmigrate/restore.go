@@ -29,7 +29,16 @@ const (
 	consumerInfoSubject  = "$JS.API.CONSUMER.INFO.%s.%s"
 	streamDeleteSubject  = "$JS.API.STREAM.DELETE.%s"
 
-	restoreOutsidePolicyWrapFmt = "stream %s: %w: %w"
+	restoreOutsidePolicyWrapFmt       = "stream %s: %w: %w"
+	errLostRestoredStateMsg           = "restored stream lost its sequence state"
+	waitRestoredLostStateFmt          = "%w: last sequence is %d, snapshot had %d"
+	waitRestoredLostConsumerStateFmt  = "%w: consumer %s ack_floor.stream=%d (want>=%d) delivered.stream=%d (want>=%d)"
+	waitRestoredNoAnswerYet           = "no answer yet"
+	waitRestoredTimeoutFmt            = "not at R%d with its consumers after %s: %s"
+	waitRestoredFollowerNotCurrentFmt = "a follower is not current (leader=%s last_seq=%d want>=%d followers=[%s])"
+	waitRestoredLaggingPeerFmt        = "%s(offline=%t,lag=%d)"
+	waitRestoredNilPeer               = "<nil>"
+	waitRestoredPeerSep               = ", "
 )
 
 // snapshotChunkSize is the chunk the server is asked to send a snapshot in.
@@ -65,6 +74,12 @@ var listAssigned = consumerNames
 // answering server does not hold.
 const jsConsumerNotFound = 10014
 
+// ErrLostRestoredState is a restored stream whose elected leader reports a
+// last sequence below the snapshot's, or a restored durable consumer whose
+// raised leader reports stream progress below its pre-raise state, as happens
+// when an empty peer wins leadership during the replica raise.
+var ErrLostRestoredState = errors.New(errLostRestoredStateMsg)
+
 // Metadata is what a snapshot records beside its data: the stream's config
 // and state as the server reported them when the snapshot began.
 type Metadata struct {
@@ -72,8 +87,12 @@ type Metadata struct {
 	State  nats.StreamState  `json:"state"`
 	// TakenAt is when the snapshot pod took the snapshot, by its clock: the
 	// moment State describes, which the restore measures the oldest
-	// message's age from. Pinned with the rest of the file by the
-	// operator's digest. Absent in a snapshot taken before the field.
+	// message's age from. It is stamped when the snapshot request returns,
+	// and the server answers that request before any data moves, so it is
+	// late by one round trip whatever the stream's size
+	// (TestASnapshotAnswersBeforeItsDataMoves). Pinned with the rest of the
+	// file by the operator's digest. Absent in a snapshot taken before the
+	// field.
 	TakenAt time.Time `json:"takenAt,omitzero"`
 }
 
@@ -155,8 +174,9 @@ var ErrOutsidePolicy = errors.New("config is outside the operator's policy")
 
 // ErrOverRenderedLimits is a snapshot that does not fit the limits the
 // operator renders for its stream: more bytes than the rendered max_bytes, or
-// an oldest message older than the rendered max_age. The restore refuses it
-// rather than let the server trim the stream to fit, and the run turns back.
+// an oldest message older than the rendered max_age by more than MaxAgeSlack.
+// The restore refuses it rather than let the server trim the stream to fit,
+// and the run turns back.
 var ErrOverRenderedLimits = errors.New("snapshot does not fit the operator's rendered limits")
 
 // withRenderedLimits is cfg with the limits the operator renders, which the
@@ -201,18 +221,44 @@ func widenedMaxAge(snapshot, rendered time.Duration, keepWider bool) time.Durati
 	return max(snapshot, rendered)
 }
 
+// MaxAgeSlack is how far past a stream's max_age its oldest message may be
+// before a migration's fit checks call it over the age: this one, at the
+// restore, and the operator's before the write freeze. nats-server expires a
+// message after its max_age, not at it: its age timer fires no sooner than
+// 250ms apart and reads a clock that ticks every 100ms, so a stream with
+// steady writes holds an oldest message up to about 350ms past its max_age
+// (measured on the shipped server and each upgrade hop), and a fallback path
+// waits 2s. The checks also compare the server's timestamp with another
+// pod's clock. 10s is well above all of that and well below the shortest
+// max_age the operator renders (an hour), so a stream an earlier install
+// kept longer is still refused.
+const MaxAgeSlack = 10 * time.Second
+
+// OlderThanMaxAge says whether a stream whose oldest message is from first
+// is over maxAge at now, allowing MaxAgeSlack. A maxAge of zero or less is
+// no age.
+func OlderThanMaxAge(first, now time.Time, maxAge time.Duration) bool {
+	// Slack off the measured age rather than onto maxAge, and only off an age
+	// above it: now.Sub saturates at both ends, so maxAge+MaxAgeSlack would
+	// wrap near the largest age and age-MaxAgeSlack near the smallest (a
+	// first far after now).
+	age := now.Sub(first)
+	return maxAge > 0 && !first.IsZero() && age > MaxAgeSlack && age-MaxAgeSlack > maxAge
+}
+
 // fitsRenderedLimits refuses a snapshot whose state, as its pinned metadata
 // records it, does not fit the rendered limits at now: the moment the
 // snapshot was taken. Measured then, a stream the live bus already trims to
 // the rendered max_age fits, though its oldest message ages past it during
 // the freeze (the restored stream's own max_age trims that); one an earlier
-// install kept longer does not. A limit of zero or less is no limit.
+// install kept longer does not. The age allows MaxAgeSlack, the server's
+// lateness in trimming. A limit of zero or less is no limit.
 func fitsRenderedLimits(name string, state nats.StreamState, policy StreamPolicy, now time.Time) error {
 	if policy.MaxBytes > 0 && state.Bytes > uint64(policy.MaxBytes) {
 		return fmt.Errorf("stream %s: %w: the snapshot holds %d bytes, over the rendered max_bytes of %d", name, ErrOverRenderedLimits, state.Bytes, policy.MaxBytes)
 	}
-	if policy.MaxAge > 0 && state.Msgs > 0 && !state.FirstTime.IsZero() && now.Sub(state.FirstTime) > policy.MaxAge {
-		return fmt.Errorf("stream %s: %w: its oldest message, from %s, is older than the rendered max_age of %s", name, ErrOverRenderedLimits, state.FirstTime.UTC().Format(time.RFC3339), policy.MaxAge)
+	if state.Msgs > 0 && OlderThanMaxAge(state.FirstTime, now, policy.MaxAge) {
+		return fmt.Errorf("stream %s: %w: its oldest message, from %s, is older than the rendered max_age of %s by more than %s", name, ErrOverRenderedLimits, state.FirstTime.UTC().Format(time.RFC3339), policy.MaxAge, MaxAgeSlack)
 	}
 	return nil
 }
@@ -477,16 +523,27 @@ func sendChunk(ctx context.Context, nc *nats.Conn, subject string, chunk []byte)
 }
 
 // DurableSpec is a restored durable consumer the settle wait reads, with
-// the replica count the raise gives it (ExpectedConsumerReplicas).
+// the replica count the raise gives it (ExpectedConsumerReplicas) and its
+// pre-raise stream progress.
 type DurableSpec struct {
-	Name     string
-	Replicas int
+	Name            string
+	Replicas        int
+	AckFloorStream  uint64
+	DeliveredStream uint64
 }
 
 // WaitRestored waits until a restored stream raised to replicas has settled:
 // its config reads replicas, it has a leader, every other replica is current,
-// and every durable in durables (AssignedDurables, before the raise) answers
-// from its own leader with its expected replicas, all current.
+// its last sequence is at least lastSeq (the snapshot's, which max_age and
+// max_bytes trimming preserve), and every durable in durables
+// (AssignedDurables, before the raise) answers from its own leader with its
+// expected replicas, all current, and at least its pre-raise ack floor and
+// delivered stream sequence. If an elected stream leader at replicas reports a
+// last sequence below lastSeq, or a durable's elected leader at its expected
+// replica count reports AckFloor.Stream or Delivered.Stream below its pre-raise
+// progress, an empty peer won leadership during the raise and wiped the
+// restored state, so WaitRestored returns ErrLostRestoredState at once without
+// waiting for followers to catch up.
 // RaiseReplicas only updates the config; the new replicas catch up, and the
 // restored consumers reappear on their leaders, some time after (#6174
 // measured more than 2 s on CI runners), so a run that moved on at once could
@@ -503,9 +560,9 @@ type DurableSpec struct {
 // with an inactivity threshold, idle), so it is not waited for. It returns
 // how long the wait took, or an error naming what was still short when ctx
 // ended.
-func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, durables []DurableSpec) (time.Duration, error) {
+func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int, lastSeq uint64, durables []DurableSpec) (time.Duration, error) {
 	start := time.Now()
-	short := "no answer yet"
+	short := waitRestoredNoAnswerYet
 	pending := slices.Clone(durables)
 	for {
 		why := ""
@@ -517,24 +574,36 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 			why = fmt.Sprintf("config reads %d replicas", info.Config.Replicas)
 		case info.Cluster == nil || info.Cluster.Leader == "":
 			why = "no stream leader"
+		case info.State.LastSeq < lastSeq:
+			return time.Since(start), fmt.Errorf(waitRestoredLostStateFmt, ErrLostRestoredState, info.State.LastSeq, lastSeq)
 		case len(info.Cluster.Replicas) != replicas-1:
+			if cerr := consumersLostProgress(ctx, nc, name, pending); cerr != nil {
+				return time.Since(start), cerr
+			}
 			why = fmt.Sprintf("%d of %d followers known", len(info.Cluster.Replicas), replicas-1)
 		case !allCurrent(info.Cluster.Replicas):
-			why = "a follower is not current"
+			if cerr := consumersLostProgress(ctx, nc, name, pending); cerr != nil {
+				return time.Since(start), cerr
+			}
+			why = notCurrentFollowersReason(info.Cluster.Leader, info.State.LastSeq, lastSeq, info.Cluster.Replicas)
 		default:
-			pending, why = consumersNotSettled(ctx, nc, name, pending)
+			var cerr error
+			pending, why, cerr = consumersNotSettled(ctx, nc, name, pending)
+			if cerr != nil {
+				return time.Since(start), cerr
+			}
 			if len(pending) == 0 {
 				return time.Since(start), nil
 			}
 		}
 		// A request cut off by ctx's end says only that; keep what was
 		// short before it.
-		if ctx.Err() == nil || short == "no answer yet" {
+		if ctx.Err() == nil || short == waitRestoredNoAnswerYet {
 			short = why
 		}
 		select {
 		case <-ctx.Done():
-			return time.Since(start), fmt.Errorf("not at R%d with its consumers after %s: %s", replicas, time.Since(start).Round(time.Second), short)
+			return time.Since(start), fmt.Errorf(waitRestoredTimeoutFmt, replicas, time.Since(start).Round(time.Second), short)
 		case <-time.After(restoreSettlePoll):
 		}
 	}
@@ -542,8 +611,53 @@ func WaitRestored(ctx context.Context, nc *nats.Conn, name string, replicas int,
 
 // consumersNotSettled reads each pending durable and returns those not yet
 // up on their leader with their expected replicas all current, and what the
-// first one is short of.
-func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) ([]DurableSpec, string) {
+// first one is short of. If a durable's elected leader at its expected replica
+// count reports stream progress below its pre-raise state, it returns an error
+// wrapping ErrLostRestoredState at once.
+func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) ([]DurableSpec, string, error) {
+	left, short, _, err := probeConsumers(ctx, nc, stream, pending, consumerProbeOptions{
+		requireCurrent: true,
+		listMissing:    true,
+	})
+	return left, short, err
+}
+
+// consumersLostProgress checks durables with pre-raise progress for a raised
+// leader that lost it, returning an error wrapping ErrLostRestoredState at once
+// without waiting for stream or consumer followers to catch up.
+func consumersLostProgress(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec) error {
+	withProgress := durablesWithProgress(pending)
+	if len(withProgress) == 0 {
+		return nil
+	}
+	_, _, _, err := probeConsumers(ctx, nc, stream, withProgress, consumerProbeOptions{})
+	return err
+}
+
+func durablesWithProgress(durables []DurableSpec) []DurableSpec {
+	var out []DurableSpec
+	for _, d := range durables {
+		if d.AckFloorStream > 0 || d.DeliveredStream > 0 {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+type consumerProbeOptions struct {
+	requireCurrent bool
+	listMissing    bool
+}
+
+// probeConsumers reads each durable in pending once and returns those still
+// waiting, the first reason, whether the stream itself is gone, or an error
+// wrapping ErrLostRestoredState as soon as a raised durable leader reports
+// stream progress below its pre-raise state. When opts.requireCurrent is false,
+// a raised durable leader with intact progress is settled without waiting for
+// its followers to catch up. When opts.listMissing is false, a 10014 response
+// skips CONSUMER.NAMES because callers that only inspect err do not distinguish
+// deleted durables from unplaced ones.
+func probeConsumers(ctx context.Context, nc *nats.Conn, stream string, pending []DurableSpec, opts consumerProbeOptions) ([]DurableSpec, string, bool, error) {
 	var listed []string
 	read := false
 	var left []DurableSpec
@@ -552,7 +666,13 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 		info, err := consumerInfo(ctx, nc, stream, d.Name)
 		why := ""
 		switch {
+		case isStreamNotFound(err):
+			return pending, fmt.Sprintf("consumer %s: %v", d.Name, err), true, nil
 		case isConsumerNotFound(err):
+			if !opts.listMissing {
+				why = fmt.Sprintf("consumer %s not found on its leader", d.Name)
+				break
+			}
 			if !read {
 				names, lerr := consumerNames(ctx, nc, stream)
 				if lerr != nil {
@@ -573,7 +693,9 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 			// An R1 answer (no replicas) before the raise's remap reaches
 			// the consumer is not settled at three.
 			why = fmt.Sprintf("consumer %s has %d of %d followers", d.Name, len(info.Cluster.Replicas), d.Replicas-1)
-		case !allCurrent(info.Cluster.Replicas):
+		case consumerLostProgress(info, d):
+			return nil, "", false, fmt.Errorf(waitRestoredLostConsumerStateFmt, ErrLostRestoredState, d.Name, info.AckFloor.Stream, d.AckFloorStream, info.Delivered.Stream, d.DeliveredStream)
+		case opts.requireCurrent && !allCurrent(info.Cluster.Replicas):
 			why = fmt.Sprintf("consumer %s has a replica not current", d.Name)
 		default:
 			continue
@@ -583,7 +705,11 @@ func consumersNotSettled(ctx context.Context, nc *nats.Conn, stream string, pend
 			short = why
 		}
 	}
-	return left, short
+	return left, short, false, nil
+}
+
+func consumerLostProgress(info *nats.ConsumerInfo, d DurableSpec) bool {
+	return info.AckFloor.Stream < d.AckFloorStream || info.Delivered.Stream < d.DeliveredStream
 }
 
 // ExpectedConsumerReplicas is the replica count a consumer has once its
@@ -638,7 +764,12 @@ func AssignedDurables(ctx context.Context, nc *nats.Conn, stream string, restore
 							why = fmt.Sprintf("consumer %s: %v", n, err)
 						}
 					case info.Config.Durable != "":
-						specs = append(specs, DurableSpec{Name: n, Replicas: ExpectedConsumerReplicas(info.Config, cfg, replicas)})
+						specs = append(specs, DurableSpec{
+							Name:            n,
+							Replicas:        ExpectedConsumerReplicas(info.Config, cfg, replicas),
+							AckFloorStream:  info.AckFloor.Stream,
+							DeliveredStream: info.Delivered.Stream,
+						})
 					}
 				}
 				if why == "" {
@@ -699,6 +830,20 @@ func allCurrent(peers []*nats.PeerInfo) bool {
 		}
 	}
 	return true
+}
+
+func notCurrentFollowersReason(leader string, gotLastSeq, wantLastSeq uint64, peers []*nats.PeerInfo) string {
+	var lagging []string
+	for _, p := range peers {
+		if p == nil {
+			lagging = append(lagging, waitRestoredNilPeer)
+			continue
+		}
+		if !p.Current {
+			lagging = append(lagging, fmt.Sprintf(waitRestoredLaggingPeerFmt, p.Name, p.Offline, p.Lag))
+		}
+	}
+	return fmt.Sprintf(waitRestoredFollowerNotCurrentFmt, leader, gotLastSeq, wantLastSeq, strings.Join(lagging, waitRestoredPeerSep))
 }
 
 // RaiseReplicas sets a restored stream to n replicas through an update that

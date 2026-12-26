@@ -3,7 +3,7 @@ name: Installer Cross-OS Validation Matrix
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-    paths:
+    paths: &installer-matrix-paths
       - "install.sh"
       - "uninstall.sh"
       - "upgrade.sh"
@@ -13,9 +13,11 @@ on:
       - "scripts/installer/installer_common.sh"
       - "scripts/installer/min_versions.sh"
       - "scripts/installer/gke_dns_endpoint.sh"
+      - "terraform/examples/full-install/lifecycle.sh"
       - ".github/workflows/installer-matrix-test.yml"
   push:
     branches: [main]
+    paths: *installer-matrix-paths
 
 permissions:
   contents: read
@@ -34,6 +36,7 @@ jobs:
   validate-installer:
     name: Validate Host OS (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -139,9 +142,8 @@ jobs:
           EOF
           chmod +x "$RUNNER_TEMP/kube-agents-test-bin/terraform"
 
-      # The stub PATH is scoped to the dry-run steps only: exporting it via
-      # $GITHUB_PATH would shadow the real kubectl in the Kind validation
-      # steps below and turn them into no-ops.
+      # The stub PATH is scoped to each dry-run step rather than exported via
+      # $GITHUB_PATH so stubs do not leak to the rest of the job.
       - name: Validate Dry-Run Installer (Non-Interactive)
         run: |
           PATH="$RUNNER_TEMP/kube-agents-test-bin:$PATH" ./install.sh --dry-run -y --gcp-project-id="ci-test-project" --gke-cluster-name="ci-test-cluster" --gcp-region="us-central1" --image-tag="$GITHUB_SHA"
@@ -269,15 +271,3 @@ jobs:
             echo "--dry-run created install.env, which describes an install that was never made" >&2
             exit 1
           fi
-
-      - name: Create Ephemeral Kind Kubernetes Cluster (Linux)
-        if: runner.os == 'Linux'
-        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
-        with:
-          cluster_name: kube-agents-ci
-
-      - name: Validate Live Kind Kubernetes API Context
-        if: runner.os == 'Linux'
-        run: |
-          kubectl get nodes
-          kubectl cluster-info

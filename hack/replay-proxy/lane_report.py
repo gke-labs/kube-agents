@@ -322,12 +322,13 @@ def write_report(keep_dir: str, verdicts_dir: str, nightly_runs_path: str, out_d
     nightly_runs = RA.read_json(nightly_runs_path) if nightly_runs_path else None
     if not isinstance(nightly_runs, dict):
         nightly_runs = {}
-    lines = analyze_replay.load(lane_segments(keep_dir))
+    lines, undated = analyze_replay.load_counted(lane_segments(keep_dir))
     # Only what was asked once replay began: the live arm misses by design.
     replayed_from = read_arms(verdicts_dir).get(ARMS_REPLAYED_FROM)
     if isinstance(replayed_from, (int, float)):
         lines = [line for line in lines if line.ts >= replayed_from]
-    replay = analyze_replay.summarize(lines)
+    # An undated line has no ts to compare with replayed_from, so every one is counted.
+    replay = analyze_replay.summarize(lines, undated=undated)
     newest_builds = night_builds(newest_night_path, commit)
     report = verdicts(keep_dir, verdicts_dir, nightly_runs, newest_builds)
     report[REPORT_NIGHT] = {"builds": newest_builds or []}

@@ -16,6 +16,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	"github.com/go-steer/core-agent/v3/pkg/tools"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
@@ -40,8 +41,10 @@ const toolPolicyPluginName = "kube-agents-tool-policy"
 //     its result).
 //
 // mcp carries each server's granted tools; core-agent names them
-// <server>_<tool>.
-func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir string) (tools.BuiltinTools, permissions.Options, []*plugin.Plugin, error) {
+// <server>_<tool>. remote carries gateway-backed session tools declared in the
+// envelope; each is validated and refused on collision with any built-in, MCP,
+// or skill tool.
+func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir string, remote ...lib.SessionToolDecl) (tools.BuiltinTools, permissions.Options, []*plugin.Plugin, error) {
 	var b tools.BuiltinTools
 	permitted := map[string]bool{}
 	for _, name := range p.Tools {
@@ -70,6 +73,21 @@ func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir 
 	for _, t := range toolgrant.CoreAgentSkillTools {
 		permitted[t] = true
 	}
+	if len(remote) > 0 {
+		reserved := make(map[string]bool, len(permitted)+len(toolgrant.CoreAgentReservedToolNames()))
+		for _, name := range toolgrant.CoreAgentReservedToolNames() {
+			reserved[name] = true
+		}
+		for name := range permitted {
+			reserved[name] = true
+		}
+		if err := validateRemoteTools(remote, reserved); err != nil {
+			return tools.BuiltinTools{}, permissions.Options{}, nil, err
+		}
+		for _, t := range remote {
+			permitted[t.Name] = true
+		}
+	}
 	policy, err := permissions.NewPolicy(p.Allow, p.Deny)
 	if err != nil {
 		return tools.BuiltinTools{}, permissions.Options{}, nil, fmt.Errorf("permission patterns: %w", err)
@@ -90,7 +108,9 @@ func policySetup(p coreagentwire.Policy, mcp []coreagentwire.MCPServer, workdir 
 		// agent's one gate. So such a turn runs in the mode that doesn't
 		// refuse an unmatched call. What still holds: registration (only
 		// the policy's built-ins), this plugin (only the policy's tools),
-		// deny rules, core-agent's built-in shell denylist, and two of its
+		// deny rules, core-agent's built-in shell denylist, its control-plane
+		// check (since v3.3.1 a bash command that writes .git/**, AGENTS.md,
+		// .agents/ or mcp.json is refused in this mode too), and two of its
 		// gate's checks left at their defaults, each a best-effort narrowing
 		// and neither a boundary: a scan of a command's visible write
 		// targets (a top-level redirection, or a cp, mv, mkdir, tee and the
@@ -254,6 +274,12 @@ func logRefusal(w io.Writer, tool, callID string, err error) {
 		reason = "needs an approval no one can give"
 	case errors.Is(err, permissions.ErrSandboxDenied), errors.Is(err, permissions.ErrCredentialFile):
 		reason = "the sandbox"
+	case errors.Is(err, permissions.ErrControlPlaneWrite):
+		// core-agent refuses, in every mode, a write to a control-plane file
+		// (.git/**, AGENTS.md, .agents/, mcp.json and the like) with no
+		// prompter to approve it: a file tool's, and since v3.3.1 a bash
+		// command's.
+		reason = "writes a control-plane file"
 	default:
 		for _, r := range refusalReasons {
 			if strings.Contains(err.Error(), r.phrase) {

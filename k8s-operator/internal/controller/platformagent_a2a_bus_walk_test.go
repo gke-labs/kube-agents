@@ -41,7 +41,7 @@ func TestABadHopEnvIsRefused(t *testing.T) {
 		"2.12.15=b,2.12.15=c",  // a version twice
 		"v2.12.15-rc.1=b",      // not the plain form
 		"2.12.15=b c",          // a space inside an image
-		"2.12.15=b,,2.14.10=c", // an empty entry
+		"2.12.15=b,,2.14.11=c", // an empty entry
 	} {
 		if hops, err := parseA2ABusHops(s); err == nil {
 			t.Errorf("%q parsed as %+v, want an error", s, hops)
@@ -56,7 +56,7 @@ func TestABadHopEnvFallsBackToTheDefaults(t *testing.T) {
 			t.Errorf("%s=%q: hops = %+v, want the compiled defaults", a2aNATSHopImagesEnvVar, s, got)
 		}
 	}
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.11=mirror.example/x/nats-hop-2-14-11:2.14.11-alpine")
 	if got := a2aBusHops(); len(got) != 3 || got[1].Image != "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine" {
 		t.Errorf("a valid env value is not used: %+v", got)
 	}
@@ -81,13 +81,15 @@ func TestTheWalkVisitsEveryHopBelowTheTarget(t *testing.T) {
 		{"2.11.20", hopImage("2.12.15")},
 		{"2.12.15", defaultA2ANATSImage},
 		{"2.14.9", defaultA2ANATSImage},
+		// The pin before this one: one step, straight to the pin.
+		{"2.14.10", defaultA2ANATSImage},
 	} {
 		got, ok := nextA2ABusStep(mustBusVersion(t, c.rec), target, defaultA2ANATSImage, defaultA2ANATSHopImages)
 		if !ok || got.Image != c.want {
 			t.Errorf("after %s: next = %+v (%v), want %s", c.rec, got, ok, c.want)
 		}
 	}
-	for _, rec := range []string{"2.14.10", "2.15.0"} {
+	for _, rec := range []string{"2.14.11", "2.15.0"} {
 		if got, ok := nextA2ABusStep(mustBusVersion(t, rec), target, defaultA2ANATSImage, defaultA2ANATSHopImages); ok {
 			t.Errorf("after %s: next = %+v, want none", rec, got)
 		}
@@ -153,7 +155,8 @@ func TestAnOverriddenImageIsPinned(t *testing.T) {
 		pinned, versioned bool
 	}{
 		{defaultA2ANATSImage, false, true},
-		{"mirror.example/x/nats:2.14.10-alpine", false, true},
+		{"mirror.example/x/nats:2.14.11-alpine", false, true},
+		{"mirror.example/x/nats:2.14.10-alpine", true, true},
 		{"nats:2.12.15-alpine", true, true},
 		{"nats:latest", true, false},
 	} {

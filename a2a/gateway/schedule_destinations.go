@@ -85,10 +85,10 @@ var scheduleDestinationShapes = map[string]struct {
 
 // destinationReporter is a route that also posts to a schedule's
 // destination: its Backend names it for the table, and postDestinationReport posts text to channel after the platform's check
-// of it, which fails closed.
+// of it, which fails closed. incidentSource is as postHomeReport's.
 type destinationReporter interface {
 	homeReporter
-	postDestinationReport(ctx context.Context, channel, thread, text string, chat json.RawMessage) (homePost, error)
+	postDestinationReport(ctx context.Context, channel, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error)
 }
 
 // reportRoute is where one scheduled report posts: the route and the channel,
@@ -104,12 +104,17 @@ type reportRoute struct {
 // none reports a route that posts nowhere.
 func (rt reportRoute) none() bool { return rt.reporter == nil && rt.destination == nil }
 
-// post posts text to the route's channel: thread is "" for a new message.
-func (rt reportRoute) post(ctx context.Context, thread, text string, chat json.RawMessage) (homePost, error) {
+// post posts report's text to the route's channel: thread is "" for a new
+// message. The post is kept for the reply under it with the incident source
+// of the run that posted report (postedIncidentSource), whatever source the
+// thread's record names: the relay's row has no writer to replace by source,
+// as the stored incident row has (threadIncidentSource).
+func (rt reportRoute) post(ctx context.Context, thread string, report ScheduledReport) (homePost, error) {
+	source := postedIncidentSource(report)
 	if rt.destination != nil {
-		return rt.destination.postDestinationReport(ctx, rt.channel, thread, text, chat)
+		return rt.destination.postDestinationReport(ctx, rt.channel, thread, report.Text, report.Chat, source)
 	}
-	return rt.reporter.postHomeReport(ctx, rt.channel, thread, text, chat)
+	return rt.reporter.postHomeReport(ctx, rt.channel, thread, report.Text, report.Chat, source)
 }
 
 // threadKey is the day's thread key for a report of jobKey that finished at
@@ -218,8 +223,8 @@ func (g *Gateway) reportRoute(rec *SessionRecord, ref TaskRef, logArgs []any) re
 // postDestinationReport posts text to a schedule's destination through the
 // route's worker, as postHomeReport posts to the home channel, after the
 // platform's check of the channel (checkDestination).
-func (n *Notifier) postDestinationReport(ctx context.Context, channel, thread, text string, chat json.RawMessage) (homePost, error) {
-	return n.postReport(ctx, channel, thread, text, chat, true)
+func (n *Notifier) postDestinationReport(ctx context.Context, channel, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
+	return n.postReport(ctx, channel, thread, text, chat, incidentSource, true)
 }
 
 // SetDestinationVerifier installs the check a schedule's destination passes

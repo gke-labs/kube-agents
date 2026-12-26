@@ -51,6 +51,9 @@ const (
 	// warmStatusReadHeaderTimeout bounds a request's headers on the warm
 	// status endpoint.
 	warmStatusReadHeaderTimeout = 5 * time.Second
+	// warmStatusNetwork is the network warm status listeners bind when
+	// WarmStatusListener is nil.
+	warmStatusNetwork = "tcp"
 )
 
 // errWatcherConnRenewed marks an idle pull canceled because the raw bus
@@ -150,9 +153,10 @@ func runWarm(ctx context.Context, cfg Config, b *busConns) (Result, error) {
 		}
 		return Result{}, fmt.Errorf("waiting for the first task: %w", err)
 	}
-	log.Info("first task taken by a warm pod", "task", origin.TaskID, "seq", seq)
 	turn := cfg
 	turn.TaskID = origin.TaskID
+	turn.Logger = withEnvelopeKeys(withTaskKey(log, origin.TaskID), origin)
+	turn.Logger.Info("first task taken by a warm pod", "seq", seq)
 	out := newTaskAdapter(turn, b).execute(ctx, origin, seq, turnPlan{primer: cfg.Primer})
 	out.task = origin.TaskID
 	return sessionLoop(ctx, cfg, b, w, out)
@@ -164,13 +168,17 @@ func runWarm(ctx context.Context, cfg Config, b *busConns) (Result, error) {
 // the gateway never claims it and its pool replaces it: a pod that is never
 // handed a task is the safe failure.
 func serveWarmStatus(ctx context.Context, cfg Config) {
-	if cfg.WarmStatusAddr == "" {
-		return
-	}
-	ln, err := net.Listen("tcp", cfg.WarmStatusAddr)
-	if err != nil {
-		cfg.Logger.Error("could not serve this warm pod's status; it will not be claimed", "addr", cfg.WarmStatusAddr, "err", err)
-		return
+	ln := cfg.WarmStatusListener
+	if ln == nil {
+		if cfg.WarmStatusAddr == "" {
+			return
+		}
+		var err error
+		ln, err = net.Listen(warmStatusNetwork, cfg.WarmStatusAddr)
+		if err != nil {
+			cfg.Logger.Error("could not serve this warm pod's status; it will not be claimed", "addr", cfg.WarmStatusAddr, "err", err)
+			return
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(lib.SessionWarmReadyPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -180,7 +188,7 @@ func serveWarmStatus(ctx context.Context, cfg Config) {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	cfg.Logger.Info("warm pod ready: its task watcher is live", "addr", cfg.WarmStatusAddr)
+	cfg.Logger.Info("warm pod ready: its task watcher is live", "addr", ln.Addr().String())
 }
 
 // sessionLoop is runSessionLoop's body over a watcher already positioned,
@@ -208,7 +216,7 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 				// completed on a process a later one replaced
 				// (turnCommitted) added that turn, and resumes below.
 				log.Warn("no turn of the task was kept, and this harness keeps only completed turns; the next run starts from the conversation as it was",
-					"task", out.lastTask(cfg), "resume", resume != "", "state", out.res.State)
+					lib.LogKeyTask, out.lastTask(cfg), "resume", resume != "", "state", out.res.State)
 			case out.harnessSession != "":
 				// The primer went into a harness session that said it
 				// exists, so every later run resumes it instead. So did
@@ -224,16 +232,16 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 				}
 			case resume != "" && out.res.State == lib.StateCanceled:
 				log.Warn("the turn was stopped before the harness reported its session; keeping the one it was resuming",
-					"task", out.lastTask(cfg), "session", resume)
+					lib.LogKeyTask, out.lastTask(cfg), "session", resume)
 			default:
 				log.Warn("the harness reported no session to resume; exiting so the next turn starts cold with the conversation so far",
-					"task", out.lastTask(cfg))
+					lib.LogKeyTask, out.lastTask(cfg))
 				return out.res, out.err
 			}
 		}
 		if out.podBroken {
 			log.Warn("the turn was refused before its harness ran; exiting so the next turn starts on a fresh pod",
-				"task", out.lastTask(cfg))
+				lib.LogKeyTask, out.lastTask(cfg))
 			return out.res, out.err
 		}
 		if out.err != nil || out.res.Evicted || ctx.Err() != nil {
@@ -247,10 +255,13 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 			}
 			return Result{}, fmt.Errorf("waiting for the next task: %w", err)
 		}
-		log.Info("next task taken from the session's own subjects", "task", origin.TaskID, "seq", seq,
-			"resume", resume != "")
+		// A new logger for each task, from the pod's: no key of the task
+		// before stays on it.
 		turn := cfg
 		turn.TaskID = origin.TaskID
+		turn.Logger = withEnvelopeKeys(withTaskKey(log, origin.TaskID), origin)
+		turn.Logger.Info("next task taken from the session's own subjects", "seq", seq,
+			"resume", resume != "")
 		out = newTaskAdapter(turn, b).execute(ctx, origin, seq,
 			turnPlan{primer: primer, resume: resume, framed: framed})
 		out.task = origin.TaskID
@@ -538,12 +549,13 @@ func (w *taskWatcher) take(msg jetstream.Msg) (*lib.Envelope, uint64, bool, erro
 	// the gateway can publish here, so this is a protocol error, surfaced
 	// and skipped, like a to/addressee mismatch.
 	if msg.Subject() != lib.TaskInSubject(w.addr, env.TaskID) {
-		w.log.Error("task watcher skipping a submission whose task id disagrees with its subject",
-			"subject", msg.Subject(), "taskId", env.TaskID)
+		w.subjectLog(msg.Subject()).Error("task watcher skipping a submission whose task id disagrees with its subject",
+			"subject", msg.Subject(), logKeyOtherTask, env.TaskID)
 		return nil, 0, false, nil
 	}
 	if env.To != nil && env.To.Session != w.addr {
-		w.log.Error("task watcher skipping a to/addressee mismatch", "subject", msg.Subject(), "to", env.To.Session)
+		// The envelope's task id is the subject's here.
+		withEnvelopeKeys(w.subjectLog(msg.Subject()), env).Error("task watcher skipping a to/addressee mismatch", "subject", msg.Subject(), "to", env.To.Session)
 		return nil, 0, false, nil
 	}
 	w.handled[env.TaskID] = true
@@ -554,6 +566,17 @@ func (w *taskWatcher) take(msg jetstream.Msg) (*lib.Envelope, uint64, bool, erro
 	return env, seq, true, nil
 }
 
+// subjectLog is the watcher's logger with the id of the task that subject
+// names, for a line about one message on that subject. The watcher holds no
+// envelope that it can trust there, so the logger has no key of one. A
+// subject that names no task gives the watcher's own logger.
+func (w *taskWatcher) subjectLog(subject string) *slog.Logger {
+	if _, taskID, _, ok := lib.ParseTaskSubject(subject); ok {
+		return withTaskKey(w.log, taskID)
+	}
+	return w.log
+}
+
 // unreadable decides a message take cannot read. On a task this pod has run
 // it is a late steer or cancel, skipped. Otherwise it may be a new task's
 // submission, and the next message on its subject could be a steer that
@@ -562,7 +585,7 @@ func (w *taskWatcher) take(msg jetstream.Msg) (*lib.Envelope, uint64, bool, erro
 func (w *taskWatcher) unreadable(subject, what string, cause error) error {
 	_, taskID, _, ok := lib.ParseTaskSubject(subject)
 	if ok && w.handled[taskID] {
-		w.log.Error("task watcher skipping "+what+" for a task it has run", "subject", subject, "err", cause)
+		w.subjectLog(subject).Error("task watcher skipping "+what+" for a task it has run", "subject", subject, "err", cause)
 		return nil
 	}
 	if ok {

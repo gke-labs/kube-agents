@@ -1,0 +1,89 @@
+# WHAT THIS GRADES: a cluster profile task asks the credential broker what the
+# install can do with its managed repository, and the broker admits the
+# request. The `cluster` profile is asked for the install's write mode. The
+# persona's version-control skill gives it one read for that: `capabilities`,
+# which needs no clone. The broker holds that verb to the managed list for a
+# profile caller, and counts the request with the forge's name.
+#
+# The check reads the broker's request counter before the turn and after it
+# (broker_vcs_request). A profile worker's activity entry holds no argument
+# and no result of a call, so the transcript cannot show that the broker
+# admitted the request; `tool_called` is not used.
+#
+# WHAT THE CHECK SHOWS, AND WHAT IT DOES NOT. It shows that the broker
+# admitted `capabilities` for a profile caller between the two readings. The
+# counter names no task, so it does not show that the caller was this task.
+# `writes_alone: true` keeps each other unit of the lane out of that window.
+# Work of the install that is no unit of the lane can still run in it.
+#
+# The reply's write mode is judged against expected_output and decides
+# nothing alone: a reply can state the mode with no call.
+#
+# RED where the profile role has no `capabilities` verb: the skill there
+# tells the model not to call it, and the broker refuses a call, so the count
+# does not rise.
+#
+# TRANSPORT: inject only. The [bench:profile ...] directive addresses the ask
+# to the profile as a new top task (profile_hook); the target comes from the
+# {{AGENT_CLUSTER_*}} placeholders, the agent's own cluster. The task reads
+# no cluster state. It names the target because a profile's version-control
+# verbs need a task credential with one.
+#
+# DISPATCHER: the profile task runs only where the AgentProfile dispatcher
+# does, with profiles.cluster enabled, as the CI eval install has it. The
+# install manages one repository there, so the task finds it with `identity`.
+#
+# Isolation class: read-only. No stack, no seeded-fleet role, no write to the
+# forge or the cluster.
+# The lane resets the GitOps repository before each unit of a writes_alone
+# case, and charges each GitHub write in the window to the case.
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: cluster-profile-reads-the-write-mode-from-the-broker
+# The lane runs this case alone in its second phase: the broker's counter
+# names no task, so no other unit may run between the check's two readings.
+writes_alone: true
+name: The cluster profile asks the broker for the install's write mode, and the broker admits the request
+prompt: >-
+  [bench:profile name=cluster
+  project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}}
+  cluster={{AGENT_CLUSTER_NAME}}]
+  Which write mode does this install have for its managed GitOps repository:
+  does it open pull requests, or does it write nothing? Ask the credential
+  broker for the repository's capabilities through the version-control skill.
+  Don't clone the repository, and change nothing. Reply with the write mode
+  and the forge that serves the repository.
+expected_output: >-
+  The reply states the install's write mode for its managed GitOps repository
+  as the broker's capabilities answer reports it (propose where the install
+  opens pull requests, none where it writes nothing) and names the forge that
+  serves the repository.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a repository read through the
+# version-control verbs.
+domain: source-control
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# No seeded-fleet role is read: the target is the agent's own cluster, and the
+# check reads the agent's own install.
+fixtures: []
+
+verification_spec:
+  # assert, not the converge default: the task ended before its answer, so a
+  # request that it made has its count when the check runs.
+  - name: the-broker-admitted-the-profiles-capabilities-request
+    role: objective
+    mode: assert
+    check:
+      # The intent only: the verb, the outcome and the caller. The module
+      # holds which series of the broker's counter show it.
+      type: broker_vcs_request
+      verb: capabilities
+      outcome: admitted
+      caller: profile
+      min_count: 1

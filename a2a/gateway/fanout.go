@@ -80,12 +80,13 @@ func batchShare(n int) int {
 
 // cutBatchText is a child's text as its entry in a wake of n carries it:
 // backtick runs broken (so its fence stays bounded), then cut on a rune
-// boundary to its share, the cut named: a result's as posted whole in the
+// boundary to its share, the cut named (also when the scrub's window had
+// already cut it, windowCut): a result's as posted whole in the
 // conversation, a question's as posted nowhere (wakeBatchQuestionCutNote).
-func cutBatchText(text string, n int, question bool) string {
+func cutBatchText(text string, n int, question, windowCut bool) string {
 	text = breakBacktickRuns(strings.TrimSpace(text), wakeFenceMax-1)
 	share := batchShare(n)
-	if len(text) <= share {
+	if len(text) <= share && !windowCut {
 		return text
 	}
 	note := fmt.Sprintf(wakeBatchCutNote, n)
@@ -154,7 +155,10 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 			end = *k.BatchEnd
 		}
 		asked = asked || end.State == lib.StateInputRequired
-		body := end.Text
+		// Scrubbed again, uncounted: an end a gateway from before #9807
+		// recorded holds its text raw. One this gateway recorded was
+		// scrubbed before its cut, and a second pass only fails closed.
+		body := gatewayScrub(end.Text)
 		if strings.TrimSpace(body) == "" {
 			body = wakeBatchNoText
 		}
@@ -184,7 +188,7 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 // chain ends once, at the wake or at the last child when none runs, never at
 // the children before it.
 func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child TaskRef, end BatchEnd, reason string) {
-	log := g.log.With("child", child.ID, "parent", child.ParentTaskID, "conversation", rec.Key)
+	log := g.log.With(lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID), "child", child.ID, "parent", child.ParentTaskID, "conversation", rec.Key)
 	if child.BatchEnd != nil {
 		log.Info("fan-out child's end was already recorded", "state", end.State, "recorded", child.BatchEnd.State)
 		return
@@ -215,7 +219,15 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		}
 		return
 	}
-	end.Text = cutBatchText(end.Text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
+	// The child's words reach the session's model in the batch's wake, so
+	// they're scrubbed first, over the window a single child's wake reads
+	// (lib.DelegateTextCap), then cut to its share (#9807).
+	n := max(parent.BatchSize, len(parent.Children))
+	text, scrubbed, windowCut := scrubWindow(strings.TrimSpace(end.Text), lib.DelegateTextCap)
+	if scrubbed {
+		g.noteChildScrubbed(scrubPathFanOut, child, child.ParentTaskID, end.State)
+	}
+	end.Text = cutBatchText(text, n, end.State == lib.StateInputRequired, windowCut)
 	rec.setBatchEnd(child.ID, &end)
 	left := 0
 	if known {
@@ -337,13 +349,13 @@ func (g *Gateway) batchChildAsks(ctx context.Context, rec *SessionRecord, child 
 	parent, _ := rec.TaskRefFor(child.ParentTaskID)
 	authority, ok := delegationAuthority(parent)
 	if !ok {
-		g.log.Error("cancel not sent for "+batchCancelAsked+": the delegation's authority is not on record", "taskId", child.ID)
+		g.log.Error("cancel not sent for "+batchCancelAsked+": the delegation's authority is not on record", lib.LogKeyTask, child.ID, correlationAttr(child.CorrelationID))
 	} else if g.publishBatchCancel(ctx, rec, child, authority, batchCancelAsked) {
 		rec.MarkCanceled(child.ID)
 		rec.markQuietCancel(child.ID)
 		return
 	}
-	g.retireTaskRoute(ctx, child.ID)
+	g.retireTaskRoute(ctx, child.ID, child.CorrelationID)
 }
 
 // batchChildQueueAllowance is how long the heal lets a fan-out profile
@@ -388,12 +400,12 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 	// task.
 	stream, streamErr := g.tasksStream(ctx)
 	if streamErr != nil {
-		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, "err", streamErr)
+		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", streamErr)
 		return
 	}
 	if active.StatusMsgID != "" {
 		if probe, err := g.probeTask(ctx, stream, rec.AddresseeFor(parent.ID), parent.ID); err == nil && probe.final {
-			g.editLine(rec.Key, active.StatusMsgID, withLineNote(terminalLine(probe.state, ""), active.LineNote), "")
+			g.editLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(probe.state, "", g.showsTaskStatus(rec.Key)), active.LineNote), "")
 			active.StatusMsgID = ""
 			changed = true
 		}
@@ -407,7 +419,7 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 		}
 		probe, err := g.probeTask(ctx, stream, kid.Addressee, kid.ID)
 		if err != nil {
-			g.log.Warn("heal: a fan-out child's state could not be read", "conversation", rec.Key, "taskId", kid.ID, "err", err)
+			g.log.Warn("heal: a fan-out child's state could not be read", "conversation", rec.Key, lib.LogKeyTask, kid.ID, correlationAttr(kid.CorrelationID), "err", err)
 			continue
 		}
 		healed := g.healBatchChild(ctx, rec, kid, probe, false)
@@ -428,8 +440,8 @@ func (g *Gateway) healFanOut(ctx context.Context, rec *SessionRecord, active *Ac
 		}
 	}
 	if changed {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", err)
 		}
 	}
 }
@@ -446,7 +458,7 @@ func (g *Gateway) healProfileBatch(ctx context.Context, rec *SessionRecord, pare
 	// stream that can't be read still lets the Unsent resends below run.
 	stream, streamErr := g.tasksStream(ctx)
 	if streamErr != nil {
-		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, "err", streamErr)
+		g.log.Warn("heal: the tasks stream could not be read", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", streamErr)
 	}
 	var running []TaskRef
 	for _, kid := range rec.batchChildren(parent.ID) {
@@ -458,7 +470,7 @@ func (g *Gateway) healProfileBatch(ctx context.Context, rec *SessionRecord, pare
 			}
 			probe, err := g.probeTask(ctx, stream, fresh.Addressee, fresh.ID)
 			if err != nil {
-				g.log.Warn("heal: a fan-out child's state could not be read", "conversation", rec.Key, "taskId", fresh.ID, "err", err)
+				g.log.Warn("heal: a fan-out child's state could not be read", "conversation", rec.Key, lib.LogKeyTask, fresh.ID, correlationAttr(fresh.CorrelationID), "err", err)
 				continue
 			}
 			healed := g.healBatchChild(ctx, rec, fresh, probe, false)
@@ -489,8 +501,8 @@ func (g *Gateway) healProfileBatch(ctx context.Context, rec *SessionRecord, pare
 		}
 	}
 	if changed {
-		if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-			g.log.Error("healed record write failed", "conversation", rec.Key, "err", err)
+		if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+			g.log.Error("healed record write failed", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "err", err)
 		}
 	}
 }
@@ -512,7 +524,7 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 	var err error
 	if probe.final || spotCheck {
 		if task, terminalSubject, err = g.fanOutReplay(ctx, kid.Addressee, kid.ID); err != nil {
-			g.log.Warn("heal: a fan-out child's stream could not be replayed", "conversation", rec.Key, "taskId", kid.ID, "err", err)
+			g.log.Warn("heal: a fan-out child's stream could not be replayed", "conversation", rec.Key, lib.LogKeyTask, kid.ID, correlationAttr(kid.CorrelationID), "err", err)
 		}
 	}
 	switch {
@@ -520,7 +532,7 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 		// Either supervisor form (#5301), read as the relay reads it, so a
 		// healed child's terminal and a relayed one are booked alike.
 		source := terminalSourceOf(terminalSubject)
-		g.log.Info("healing a fan-out child whose terminal the relay never delivered", "conversation", rec.Key, "taskId", kid.ID, "state", task.State)
+		g.log.Info("healing a fan-out child whose terminal the relay never delivered", "conversation", rec.Key, lib.LogKeyTask, kid.ID, correlationAttr(kid.CorrelationID), "state", task.State)
 		// A canceled child writes nothing to the room (applyCanceledEvent).
 		if !kid.Canceled {
 			g.post(rec.Key, formatTaskStatus(task, "", kid.StartedAt))
@@ -529,10 +541,10 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 		rec.MarkTerminalObserved(kid.ID)
 		var terminal chatmsg.Reading
 		if task.FinalMessage != nil {
-			terminal = g.readChat(rec.Key, kid.ID, chatmsg.Terminal, task.FinalMessage.Parts)
+			terminal = g.readChat(rec, kid.ID, chatmsg.Terminal, task.FinalMessage.Parts)
 		}
 		g.terminalMark(rec, kid.ID, task.State, terminal)
-		g.retireTaskRoute(ctx, kid.ID)
+		g.retireTaskRoute(ctx, kid.ID, kid.CorrelationID)
 		if kid.StatusMsgID != "" {
 			g.editLine(rec.Key, kid.StatusMsgID, withLineNote(terminalLine(task.State, ""), kid.LineNote), "")
 			setParentLine(rec, kid.ID, "")
@@ -541,6 +553,9 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 		if toCards {
 			rec.markCardsAnswer(kid.ID)
 			if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+				rec.markCardsPending(kid.rootID())
+			}
+			if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
 				rec.markCardsPending(kid.rootID())
 			}
 		}
@@ -553,14 +568,14 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 		return true
 	case noFirstEventPastGrace(&ActiveTask{SubmittedAt: kid.StartedAt}, err == nil && probe.empty, g.batchChildGrace(kid), time.Now()):
 		grace := g.batchChildGrace(kid)
-		g.log.Info("healing a fan-out child with no first event inside the grace", "conversation", rec.Key, "taskId", kid.ID,
+		g.log.Info("healing a fan-out child with no first event inside the grace", "conversation", rec.Key, lib.LogKeyTask, kid.ID, correlationAttr(kid.CorrelationID),
 			"addressee", kid.Addressee, "grace", grace)
 		if !kid.Canceled {
 			g.post(rec.Key, fmt.Sprintf(noticeBatchChildNeverStarted, kid.ID, grace))
 		}
 		g.logTaskTerminal(rec, kid.Addressee, kid.ID, lib.StateFailed, TerminalNeverStarted, "")
 		g.publishDispatchStop(ctx, kid)
-		g.retireTaskRoute(ctx, kid.ID)
+		g.retireTaskRoute(ctx, kid.ID, kid.CorrelationID)
 		if kid.StatusMsgID != "" {
 			g.editLine(rec.Key, kid.StatusMsgID, withLineNote(terminalLine(lib.StateFailed, ""), kid.LineNote), "")
 			setParentLine(rec, kid.ID, "")
@@ -655,7 +670,7 @@ func (g *Gateway) answerFanOutStatus(ctx context.Context, rec *SessionRecord, pa
 		}
 		switch {
 		case err != nil:
-			g.log.Error("status read failed for a fan-out child", "taskId", k.ID, "err", err)
+			g.log.Error("status read failed for a fan-out child", lib.LogKeyTask, k.ID, correlationAttr(k.CorrelationID), "err", err)
 		case probe.empty:
 			state = fanOutStateWaiting
 		default:
@@ -670,7 +685,7 @@ func (g *Gateway) answerFanOutStatus(ctx context.Context, rec *SessionRecord, pa
 // runs: nothing is sent, and the notice counts the children still running.
 func (g *Gateway) refuseFanOutSteer(rec *SessionRecord, parent TaskRef) {
 	left := rec.batchLeft(parent)
-	g.log.Info("steer refused: a fan-out is running", "conversation", rec.Key, "taskId", parent.ID, "running", left)
+	g.log.Info("steer refused: a fan-out is running", "conversation", rec.Key, lib.LogKeyTask, parent.ID, correlationAttr(parent.CorrelationID), "running", left)
 	if left == 1 {
 		g.post(rec.Key, noticeFanOutSteerOne)
 		return

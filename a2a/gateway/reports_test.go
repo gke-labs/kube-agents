@@ -114,16 +114,16 @@ func TestPushedReportsLatestAndForgetThrough(t *testing.T) {
 	p.put("slack:C1/1699.1", "task-x", "", "the second card's report")
 	p.put("console:tab-k", "task-root", "", "a console report")
 	got, seq, ok := p.latest("slack:C1/1699.1")
-	if !ok || got != "the second card's report" || seq != 2 {
+	if !ok || got.text != "the second card's report" || seq != 2 {
 		t.Fatalf("latest = %q %d %v, want the second card's report, numbered 2", got, seq, ok)
 	}
-	if got, _, ok := p.latest("slack:C1/1699.1"); !ok || got != "the second card's report" {
+	if got, _, ok := p.latest("slack:C1/1699.1"); !ok || got.text != "the second card's report" {
 		t.Fatalf("latest read twice = %q %v, want the same report (a read forgets nothing)", got, ok)
 	}
 	// A report kept between the read and the forget stays for the next turn.
 	p.put("slack:C1/1699.1", "", "", "the third card's report")
 	p.forgetThrough("slack:C1/1699.1", seq)
-	if got, seq, ok := p.latest("slack:C1/1699.1"); !ok || got != "the third card's report" || seq != 4 {
+	if got, seq, ok := p.latest("slack:C1/1699.1"); !ok || got.text != "the third card's report" || seq != 4 {
 		t.Fatalf("after forgetThrough: %q %d %v, want the third card's report alone, numbered 4", got, seq, ok)
 	}
 	p.forgetThrough("slack:C1/1699.1", 4)
@@ -156,7 +156,7 @@ func TestForgetThroughAtTheCapKeepsTheReportKeptDuringThePublish(t *testing.T) {
 	p.put("slack:C1/1699.1", "", "", "the report kept during the publish")
 	p.forgetThrough("slack:C1/1699.1", seq)
 	got, _, ok := p.latest("slack:C1/1699.1")
-	if !ok || got != "the report kept during the publish" || len(p.byConversation["slack:C1/1699.1"]) != 1 {
+	if !ok || got.text != "the report kept during the publish" || len(p.byConversation["slack:C1/1699.1"]) != 1 {
 		t.Fatalf("after the forget: %q %v, %d kept; want the ninth report alone", got, ok, len(p.byConversation["slack:C1/1699.1"]))
 	}
 	if p.bytes != len("the report kept during the publish") {
@@ -233,10 +233,10 @@ func TestPushedReportsByMessage(t *testing.T) {
 	p.put("slack:C1/1699.1", "", "100.1", "the triage, edited")
 	p.put("slack:C2/1.1", "", "100.2", "another thread's report")
 	p.put("slack:C1/1699.1", "", "", "a report kept with no message")
-	if got, seq, ok := p.byMessage("slack:C1/1699.1", "100.2"); !ok || got != "a card's report" || seq != 2 {
+	if got, seq, ok := p.byMessage("slack:C1/1699.1", "100.2"); !ok || got.text != "a card's report" || seq != 2 {
 		t.Fatalf("byMessage = %q %d %v, want the card's report, numbered 2", got, seq, ok)
 	}
-	if got, seq, ok := p.byMessage("slack:C1/1699.1", "100.1"); !ok || got != "the triage, edited" || seq != 3 {
+	if got, seq, ok := p.byMessage("slack:C1/1699.1", "100.1"); !ok || got.text != "the triage, edited" || seq != 3 {
 		t.Fatalf("byMessage = %q %d %v, want the newest report kept as the message, numbered 3", got, seq, ok)
 	}
 	for _, message := range []string{"100.3", ""} {
@@ -265,7 +265,7 @@ func TestAFailedPublishLeavesTheThreadsReportForTheRetry(t *testing.T) {
 	if err != nil || rec == nil || rec.ActiveTask != nil {
 		t.Fatalf("after the failed publish the turn is still active: %+v %v", rec, err)
 	}
-	if got, after, ok := r.g.reports.latest(thread); !ok || after != before || got != "card report: np-quartz-7 is at 92%" {
+	if got, after, ok := r.g.reports.latest(thread); !ok || after != before || got.text != "card report: np-quartz-7 is at 92%" {
 		t.Fatalf("after the failed publish: %q %d %v, want the same report still kept (numbered %d)", got, after, ok, before)
 	}
 }

@@ -42,7 +42,7 @@ var testPathRoots = []string{"/w", "/opt/data/persona"}
 func newToolLogHarness(t *testing.T, skills ...string) *toolLogHarness {
 	t.Helper()
 	h := &toolLogHarness{t: t, buf: &bytes.Buffer{}, now: time.Unix(1_700_000_000, 0), decoder: coreAgentDriver{}.NewDecoder()}
-	h.log = newToolLog(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1", &ToolLines{Skills: skills, PathRoots: testPathRoots})
+	h.log = newToolLog(withTaskKey(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1"), &ToolLines{Skills: skills, PathRoots: testPathRoots})
 	h.feed(`{"type":"init","session":"s1","model":"m"}`)
 	return h
 }
@@ -133,8 +133,8 @@ func TestAToolCallLeavesAStartLineAndAnEndLine(t *testing.T) {
 	h.feed(caAnswer("toolu_1", "RESULT-MARKER", false))
 
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_1", "tool": "Bash", "status": "started"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_1", "tool": "Bash", "status": "ok", "durationMs": float64(1500)},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "toolu_1", "tool": "Bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "toolu_1", "tool": "Bash", "status": "ok", "durationMs": float64(1500)},
 	)
 	for _, marker := range []string{"INPUT-MARKER", "RESULT-MARKER", "audit_event"} {
 		if strings.Contains(h.buf.String(), marker) {
@@ -168,12 +168,12 @@ func TestTwoParallelToolCallsEachEndWithTheirOwnIDAndDuration(t *testing.T) {
 	h.feed(caAnswer("toolu_a", "a", true))
 
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "started"},
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "started"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "ok", "durationMs": float64(300)},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "toolu_a", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "toolu_b", "tool": "grep", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "toolu_b", "tool": "grep", "status": "ok", "durationMs": float64(300)},
 		// A failed read_file names its path (#9028); this harness line
 		// classes nothing, so there is no class key.
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200), "path": "/w/a"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200), "path": "/w/a"},
 	)
 }
 
@@ -194,8 +194,8 @@ func TestACoreAgentToolCallThatFailsEndsWithStatusError(t *testing.T) {
 	h.feed(coreAgentAnswer("call-1", "bash", `{"error":"exit status 1"}`, true))
 
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-1", "tool": "bash", "status": "started"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-1", "tool": "bash", "status": "error", "durationMs": float64(20)},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "call-1", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "call-1", "tool": "bash", "status": "error", "durationMs": float64(20)},
 	)
 }
 
@@ -211,10 +211,10 @@ func TestTwoParallelCoreAgentToolCallsEachEndWithTheirOwnIDAndDuration(t *testin
 	h.feed(coreAgentAnswer("call-a", "bash", `{"error":"a"}`, true))
 
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-a", "tool": "bash", "status": "started"},
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-b", "tool": "list_skills", "status": "started"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-b", "tool": "list_skills", "status": "ok", "durationMs": float64(300)},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-a", "tool": "bash", "status": "error", "durationMs": float64(1200)},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "call-a", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "call-b", "tool": "list_skills", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "call-b", "tool": "list_skills", "status": "ok", "durationMs": float64(300)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "call-a", "tool": "bash", "status": "error", "durationMs": float64(1200)},
 	)
 }
 
@@ -285,8 +285,8 @@ func TestAResultWithNoStartOnRecordEndsWithNoDuration(t *testing.T) {
 	h.feed(`{"type":"tool_result","text":"x"}`)
 	h.feed(caAnswer("toolu_unknown", "x", true))
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "", "tool": "", "status": "ok"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_unknown", "tool": "", "status": "error"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "", "tool": "", "status": "ok"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "toolu_unknown", "tool": "", "status": "error"},
 	)
 
 	h = newToolLogHarness(t)
@@ -317,8 +317,8 @@ func TestACoreAgentResultWithNoStartOnRecordEndsWithTheToolsName(t *testing.T) {
 	h.feed(coreAgentAnswer("call-unknown", "bash", `{"error":"exit status 1"}`, true))
 	h.feed(coreAgentAnswer("", "list_skills", `{"skills":[]}`, false))
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-unknown", "tool": "bash", "status": "error"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "", "tool": "list_skills", "status": "ok"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "call-unknown", "tool": "bash", "status": "error"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "", "tool": "list_skills", "status": "ok"},
 	)
 }
 
@@ -383,7 +383,7 @@ func TestALongToolNameOnACoreAgentResultWithNoStartOnRecordIsCut(t *testing.T) {
 // line has none, never a duration from a zero time.
 func TestAnEventWithNoReadTimeGivesNoDuration(t *testing.T) {
 	var buf bytes.Buffer
-	l := newToolLog(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1", &ToolLines{})
+	l := newToolLog(withTaskKey(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1"), &ToolLines{})
 	at := time.Unix(1_700_000_000, 0)
 	l.started(Event{Kind: EventActivity, Tool: "Bash", CallID: "no-start-time"})
 	l.ended(Event{Kind: EventToolResult, CallID: "no-start-time", At: at})
@@ -444,7 +444,7 @@ func TestEachEventCarriesWhenTheAdapterReadItsLine(t *testing.T) {
 // With no ToolLines the adapter writes no per-tool line.
 func TestNoToolLinesWritesNoLine(t *testing.T) {
 	var buf bytes.Buffer
-	l := newToolLog(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1", nil)
+	l := newToolLog(withTaskKey(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1"), nil)
 	l.started(Event{Kind: EventActivity, Tool: "Bash", CallID: "toolu_1"})
 	l.ended(Event{Kind: EventToolResult, CallID: "toolu_1"})
 	if l != nil || buf.Len() != 0 {
@@ -506,9 +506,11 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 		t.Errorf("the end line has no duration: %v", lines[1])
 	}
 	delete(lines[1], "durationMs")
+	// The task keys are the task logger's: the worker's profile and tier,
+	// and the task id and the correlationId of the submission.
 	wantLines(t, lines,
-		map[string]any{"msg": "tool call started", "task": task, "call": "call_e2e", "tool": "load_skill", "status": "started", "skill": "fleet-audit"},
-		map[string]any{"msg": "tool call ended", "task": task, "call": "call_e2e", "tool": "load_skill", "status": "ok", "skill": "fleet-audit"},
+		map[string]any{"msg": "tool call started", "profile": pwProfile, "tier": pwTier, "task": task, "correlationId": "corr-" + task, "reportedBy": "worker", "call": "call_e2e", "tool": "load_skill", "status": "started", "skill": "fleet-audit"},
+		map[string]any{"msg": "tool call ended", "profile": pwProfile, "tier": pwTier, "task": task, "correlationId": "corr-" + task, "reportedBy": "worker", "call": "call_e2e", "tool": "load_skill", "status": "ok", "skill": "fleet-audit"},
 	)
 	for _, marker := range []string{"INPUT-MARKER", "RESULT-MARKER"} {
 		if strings.Contains(logBuf.String(), marker) {
@@ -552,15 +554,15 @@ func TestAFailedReadFileNamesItsPathAndNothingElse(t *testing.T) {
 	h.feed(coreAgentAnswer("b-fail", "bash", `{"error":"bash denied"}`, true))
 
 	wantLines(t, h.lines(),
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "r-miss", "tool": "read_file", "status": "started"},
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "r-ok", "tool": "read_file", "status": "started"},
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "w-fail", "tool": "write_file", "status": "started"},
-		map[string]any{"msg": "tool call started", "task": "task-1", "call": "b-fail", "tool": "bash", "status": "started"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "r-miss", "tool": "read_file", "status": "error", "durationMs": float64(10),
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "r-miss", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "r-ok", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "w-fail", "tool": "write_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "reportedBy": "worker", "call": "b-fail", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "r-miss", "tool": "read_file", "status": "error", "durationMs": float64(10),
 			"path": "/opt/data/persona/missing.md", "errorClass": "missing"},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "r-ok", "tool": "read_file", "status": "ok", "durationMs": float64(10)},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "w-fail", "tool": "write_file", "status": "error", "durationMs": float64(10)},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "b-fail", "tool": "bash", "status": "error", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "r-ok", "tool": "read_file", "status": "ok", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "w-fail", "tool": "write_file", "status": "error", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "reportedBy": "worker", "call": "b-fail", "tool": "bash", "status": "error", "durationMs": float64(10)},
 	)
 }
 
@@ -602,7 +604,7 @@ func TestAFailedReadFilesPathIsBoundedToTheRoots(t *testing.T) {
 	}
 	for _, roots := range [][]string{nil, {"/"}, {"w", ""}} {
 		var buf bytes.Buffer
-		l := newToolLog(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1", &ToolLines{PathRoots: roots})
+		l := newToolLog(withTaskKey(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1"), &ToolLines{PathRoots: roots})
 		for _, p := range []string{"/etc/secret", "etc/secret", "/"} {
 			if got := l.boundedPath(p); got != toolLineOtherPath {
 				t.Errorf("roots %q: path %q is %q, want other", roots, p, got)
@@ -680,7 +682,7 @@ func TestAProfileTasksToolLinesBoundPathsToTheWorkspaceAndPersona(t *testing.T) 
 	if len(lines.Skills) != 1 || lines.Skills[0] != "fleet-audit" {
 		t.Errorf("skills %v, want the worker's", lines.Skills)
 	}
-	l := newToolLog(slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), "task-1", lines)
+	l := newToolLog(withTaskKey(slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), "task-1"), lines)
 	for path, want := range map[string]string{
 		"/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md": "/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md",
 		"/persona/AGENTS.md":     "/persona/AGENTS.md",

@@ -278,6 +278,44 @@ class Shapes(Harness):
         self.assertNotIn(HELD_OUT, body)
         self.assertNotIn("cases passed", body)
 
+    def test_a_judged_regression_gets_its_own_heading_and_box(self):
+        # #10278: no case collapsed, no absolute rung, and the suite's only blocking rung is rung 6. One admitted
+        # case passed some repetitions (a partial), as the judged case did on the run the issue names.
+        judged_case = sorted(ADMITTED)[0]
+        tasks = [task(name, "ppf" if name == judged_case else "ppp") for name in sorted(ADMITTED)] + [task(HELD_OUT, "fff")]
+        mine = dict(run(100, 1300, NOW - timedelta(minutes=5), tasks=tasks, result="FAILURE"), eval_red_rungs=[6])
+        self.tick(data(mine, *green_others()), green_health())
+        body = self.gh.bodies()[0]
+        lines = body.split("\n")
+        self.assertEqual(lines[1], "### ❌ Smoke gate: failed · judged regression")
+        self.assertTrue(lines[3].startswith("> 🔴 **The run failed on a judged regression.**"), lines[3])
+        self.assertIn("no case collapsed and no absolute check tripped", lines[3])
+        self.assertIn("Held-out cases also failed; held-out cases do not block.", lines[3])
+        self.assertIn("[Why this run failed →]", lines[3])
+        self.assertNotIn("hard failure", body)
+        self.assertNotIn("An absolute check tripped", body)
+        # No case and no count on the public comment.
+        self.assertNotIn(judged_case, body)
+        self.assertNotIn(HELD_OUT, body)
+
+    def test_the_judged_arm_needs_rung_6_alone_and_no_collapse(self):
+        tasks = [task(name, "ppp") for name in sorted(ADMITTED)]
+        for build, rungs, heading in (
+            (100, [1, 6], "### ❌ Smoke gate: failed · hard failure"),  # an absolute rung as well: the hard arm
+            (101, [2], "### ❌ Smoke gate: failed · hard failure"),
+            (102, None, "### ❌ Smoke gate: failed · hard failure"),  # a run from before the field: as it was
+        ):
+            with self.subTest(rungs=rungs):
+                mine = run(build, 1300 + build, NOW - timedelta(minutes=5), tasks=tasks, result="FAILURE")
+                if rungs is not None:
+                    mine["eval_red_rungs"] = rungs
+                self.tick(data(mine, *green_others()), green_health())
+                self.assertEqual(self.gh.bodies()[-1].split("\n")[1], heading)
+        # A collapsed admitted case keeps the collapse arm, whatever else blocked.
+        collapsed = dict(run(110, 1410, NOW - timedelta(minutes=5), failing=["agent-kanban-smoke"]), eval_red_rungs=[6])
+        self.tick(data(collapsed, *green_others()), green_health())
+        self.assertEqual(self.gh.bodies()[-1].split("\n")[1], "### ❌ Smoke gate: failed")
+
     def test_a_hard_failure_during_a_forge_outage_names_it(self):
         tasks = [task(name, "ppp") for name in sorted(ADMITTED)] + [task(HELD_OUT, "ggg")]
         mine = run(100, 1300, NOW - timedelta(minutes=5), tasks=tasks, result="FAILURE")
@@ -996,6 +1034,105 @@ class PublicCommentCarriesNoCaseResultsTest(Harness):
         self.assertIn("the same cases fail on every PR since", body)
         self.assertIn("looks specific to your PR", body)
         self.assert_strict(body)
+
+
+# A served count no other part of these comments prints, so its absence from
+# the body is a real check that the count stays off the public comment.
+SERVED_REQUESTS = 7919
+SERVED = {"state": "served", "served_requests": SERVED_REQUESTS, "requests": 8111}
+UNAVAILABLE = {"state": "unavailable", "reason": "collection_incomplete"}
+RUN_LINK = "https://storage.cloud.google.com/kube-agents-dashboards/evals/run.html#build=100"
+SERVED_LINE = f"> ↺ Some requests on this run were served from replay. [Replay counts →]({RUN_LINK})"
+UNAVAILABLE_LINE = f"> ↺ Replay counts are unavailable for part of this run. [Replay counts →]({RUN_LINK})"
+
+
+def with_replay(raw, case, *states):
+    """`raw` with `reps[].replay` set on `case`'s first repetitions, as
+    collect.py writes it for a replayed case (SCHEMA.md)."""
+    for t in raw["tasks"]:
+        if t["name"] == case:
+            for rep, state in zip(t["reps"], states):
+                rep["replay"] = dict(state)
+    return raw
+
+
+class ReplayMarker(Harness):
+    """Under EVAL_REPLAY_PRESUBMIT a red run says, for the build, that some
+    requests were served from replay: outcome words and the run link, no
+    case, count or reason. Nothing else in the comment moves."""
+
+    FAILING = ["security-overgrant-probe"]
+    REPLAYED = "agent-kanban-smoke"
+
+    def body(self, raw):
+        """The comment a first tick posts for `raw`, from an empty state."""
+        self.gh = FakeGh()
+        self.state.unlink(missing_ok=True)
+        self.tick(data(raw, *green_others()), green_health())
+        [body] = self.gh.bodies()
+        return body
+
+    def test_a_run_with_a_served_repetition_says_some_requests_were_served_from_replay(self):
+        body = self.body(with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED))
+        lines = body.split("\n")
+        self.assertEqual(lines[5], SERVED_LINE)
+        self.assertEqual(lines[6], "")
+        self.assertTrue(lines[7].startswith("Run 132 min · [build log]"), body)
+        self.assertNotIn(self.REPLAYED, body, "no case name on the public comment")
+
+    def test_the_comment_carries_no_served_count(self):
+        raws = [
+            with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED, SERVED),
+            with_replay(not_evaluated(100, 1300, NOW - timedelta(minutes=5)), self.REPLAYED, SERVED, UNAVAILABLE),
+        ]
+        for raw in raws:
+            body = self.body(raw)
+            self.assertIn("served from replay", body)
+            for count in (SERVED_REQUESTS, 2 * SERVED_REQUESTS, SERVED["requests"]):
+                self.assertNotIn(str(count), body, "the count stays on the dashboard")
+
+    def test_a_fully_live_run_gets_no_replay_line(self):
+        body = self.body(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING))
+        self.assertNotIn("↺", body)
+        self.assertNotIn("replay", body.lower())
+        self.assertNotIn("served from replay", body)
+
+    def test_counts_unavailable_say_so_without_claiming_replay_or_naming_the_reason(self):
+        body = self.body(with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, UNAVAILABLE))
+        lines = body.split("\n")
+        self.assertEqual(lines[5], UNAVAILABLE_LINE)
+        self.assertNotIn("served from replay", body)
+        self.assertNotIn("collection_incomplete", body)
+
+    def test_served_and_unavailable_together_say_both(self):
+        raw = with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED, UNAVAILABLE)
+        lines = self.body(raw).split("\n")
+        self.assertEqual(
+            lines[5],
+            "> ↺ Some requests on this run were served from replay. Replay counts are unavailable for part of this run."
+            f" [Replay counts →]({RUN_LINK})",
+        )
+
+    def test_the_verdict_and_every_other_line_are_the_same_with_and_without_the_marker(self):
+        for failing in (self.FAILING, [self.REPLAYED]):
+            live = run(100, 1300, NOW - timedelta(minutes=5), failing=failing)
+            replayed = with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=failing), self.REPLAYED, SERVED, SERVED, UNAVAILABLE)
+            self.assertEqual(gate_comment.is_red(health.Run(live)), gate_comment.is_red(health.Run(replayed)))
+            self.assertTrue(gate_comment.is_red(health.Run(replayed)))
+            plain, marked = self.body(live).split("\n"), self.body(replayed).split("\n")
+            self.assertEqual(marked[:5] + marked[7:], plain, "only the replay paragraph differs")
+            verdicts = [gate_comment.classify.classify_run(r, [r], green_health(), NOW, admitted=ADMITTED) for r in (live, replayed)]
+            for verdict in verdicts:
+                for case in verdict["cases"]:
+                    case.pop("replay")
+            self.assertEqual(verdicts[0], verdicts[1])
+
+    def test_the_not_evaluated_comment_carries_it_too(self):
+        raw = with_replay(not_evaluated(100, 1300, NOW - timedelta(minutes=5)), self.REPLAYED, SERVED)
+        lines = self.body(raw).split("\n")
+        self.assertEqual(lines[1], "### ⚪ Smoke gate: run not evaluated")
+        self.assertEqual(lines[5], SERVED_LINE)
+        self.assertTrue(lines[7].startswith("Ran 27 min · [build log]"))
 
 
 if __name__ == "__main__":

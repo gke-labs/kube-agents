@@ -227,8 +227,8 @@ OPTION_VALUE = re.compile(r"apply(?: Option ([A-Z]))?")
 
 #: The value of an incident option button drawn before the value named the option alone (and
 #: its shown text too, on an alert edited before the button showed only the title), and the
-#: form a typed reply may take: the reply, its capital letter if it has one, then ``: `` and
-#: the option's own text.
+#: form a typed reply may take and an offer in the alert's text has: the reply, its capital
+#: letter if it has one, then ``: `` and the option's own text.
 BUTTON_FORM = re.compile(r"apply(?: Option ([A-Z]))?: (.+)", re.DOTALL)
 
 #: The turn an incident click runs, by the letter its button's value names: copies of
@@ -654,12 +654,42 @@ def _option_text(text: str) -> str:
     return folded
 
 
+def _as_typed(text: str) -> str:
+    """``text`` with each link Slack made of a url or hostname as it was typed (``SLACK_LINK``)."""
+    return SLACK_LINK.sub(lambda link: link.group(2) or link.group(1), text)
+
+
+def _offered_titles(text: str) -> dict[str, str]:
+    """The titles an alert's ``text`` offers whole, by letter (``""`` for the single fix).
+
+    Read from the fallback's "Reply with one of:" line, the last line of the text's first
+    paragraph (``slack_presenter.fallback_text``); the same words further down are the report's
+    own. A button clips a long title, and this line has all of it, a link in it as Slack sends
+    one. A part between two separators that is not an offer belongs to the title before it,
+    which had the separator in it."""
+    line = _as_typed(text.partition("\n\n")[0].split("\n")[-1])
+    if not line.startswith(_presenter.CHOICES_LEAD):
+        return {}
+    titles: dict[str, str] = {}
+    letter = None
+    for part in line.removeprefix(_presenter.CHOICES_LEAD).split(_presenter.CHOICE_SEPARATOR):
+        offer = BUTTON_FORM.fullmatch(part)
+        if offer:
+            letter = offer.group(1) or ""
+            titles[letter] = offer.group(2)
+        elif letter is not None:
+            titles[letter] += _presenter.CHOICE_SEPARATOR + part
+    return titles
+
+
 def _option_texts(message: dict) -> frozenset[tuple[str, str]]:
     """The incident option buttons on ``message``, each as its letter (``""`` for the single
     button's ``apply``) and its own text: as the button shows it, which may be clipped, with
-    and without the clip's ellipsis and the recommended suffix, and whole, from the value of a
-    button drawn before the value named the option alone."""
+    and without the clip's ellipsis and the recommended suffix, and whole: from the value of a
+    button drawn before the value named the option alone, or, for a button that clips its title,
+    from the offer of its letter in the message's text, when that offer starts as the button does."""
     found = set()
+    offered = _offered_titles(str(message.get("text") or ""))
     for block in message.get("blocks") or ():
         if not isinstance(block, dict) or block.get("type") != "actions":
             continue
@@ -683,8 +713,13 @@ def _option_texts(message: dict) -> frozenset[tuple[str, str]]:
             # A value that names the option alone always shows a title, also one that reads like a reply.
             if value_form and (named or not BUTTON_FORM.match(shown)):
                 title = shown.removesuffix(INCIDENT_RECOMMENDED_SUFFIX)
+                letter = value_form.group(1) or ""
                 for text in (shown, title, title.removesuffix(CLIPPED_END)):
-                    found.add((value_form.group(1) or "", _option_text(text)))
+                    found.add((letter, _option_text(text)))
+                whole = _option_text(offered.get(letter, ""))
+                stem = _option_text(title.removesuffix(CLIPPED_END))
+                if title.endswith(CLIPPED_END) and stem and whole.startswith(stem):
+                    found.add((letter, whole))
     return frozenset(found)
 
 
@@ -693,7 +728,8 @@ def _typed_apply(text: str, options: frozenset[tuple[str, str]]) -> bool:
     after the colon is that option's own in ``options``. A guess at what the agent applies.
 
     A button that clips its title shows a stem and an ellipsis, while the alert's text offers the
-    title whole, so text after the colon that starts with such a stem is that option's too.
+    title whole: ``options`` holds both (:func:`_option_texts`), and the text after the colon is
+    one of them to its end. Other words after the title make it another reply.
     """
     text = TYPED_STRUCK.sub("", text).translate(TYPED_MARKUP)
     typed = TYPED_APPLY.match(text, TYPED_LEAD.match(text).end())
@@ -704,16 +740,7 @@ def _typed_apply(text: str, options: frozenset[tuple[str, str]]) -> bool:
         # option read: any letter counts, since the agent may apply the one fix anyway.
         letters = {letter for letter, _ in options if letter}
         return not (typed.group(1) and letters) or typed.group(1).upper() in letters
-    tail = SLACK_LINK.sub(lambda link: link.group(2) or link.group(1), text[typed.end():])
-    letter, typed_text = (typed.group(1) or "").upper(), _option_text(tail)
-    if (letter, typed_text) in options:
-        return True
-    # ``options`` holds a clipped button's text with its ellipsis and without: the pair marks a stem.
-    return any(
-        typed_text.startswith(stem)
-        for stem_letter, stem in options
-        if stem and stem_letter == letter and (letter, stem + CLIPPED_END) in options
-    )
+    return ((typed.group(1) or "").upper(), _option_text(_as_typed(text[typed.end():]))) in options
 
 
 def _mention_text(adapter: Any, reply: dict) -> str:

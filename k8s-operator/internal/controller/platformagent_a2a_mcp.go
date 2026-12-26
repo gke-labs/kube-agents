@@ -77,7 +77,6 @@ const (
 	a2aMCPContainer    = "mcp"
 	a2aMCPNameSuffix   = "-a2a-mcp"
 	a2aMCPNetpolSuffix = "-a2a-mcp-netpol"
-	a2aMCPAccessSuffix = "-a2a-mcp-token"
 	// a2aMCPNetpolComponent labels the MCP pod's deny-all NetworkPolicy.
 	a2aMCPNetpolComponent = a2aMCPComponent + "-netpol"
 
@@ -196,7 +195,7 @@ func a2aMCPNetpolName(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func a2aMCPAccessName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + a2aMCPAccessSuffix
+	return agentv1alpha1.A2AMCPTokenSecretName(agent.Name)
 }
 
 // a2aMCPNATSPeers is the MCP pod as a 4222 peer of the bus fence, under the

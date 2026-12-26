@@ -146,8 +146,91 @@ func TestTheBrokerReadsOneCombinedFileItCannotWrite(t *testing.T) {
 			t.Errorf("broker: %s = %q, want %s", name, env[name], file)
 		}
 	}
+	if _, ok := env["CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"]; ok {
+		t.Error("broker has CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE when trustCABundleForCloudAPIRelay is unset")
+	}
 	if _, ok := env["SSL_CERT_DIR"]; ok {
 		t.Error("broker has SSL_CERT_DIR; its clients read the combined file")
+	}
+}
+
+// The Cloud API relay opts into the proxy CA bundle only when
+// spec.proxy.trustCABundleForCloudAPIRelay is true; both the broker and its
+// exec tier carry the variable then, and spec.deployment.env cannot set or
+// override it in either state.
+func TestCloudAPIRelayCAOptIn(t *testing.T) {
+	const file = "/etc/kube-agents/outbound-ca-trust/ca-bundle.pem"
+	const envName = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
+
+	optedIn := withOutboundCA(execTierTestAgent(ptr.To(int32(2))))
+	optedIn.Spec.Proxy.TrustCABundleForCloudAPIRelay = true
+	broker := buildCredentialProxyDeployment(optedIn, brokerTestPolicyHash)
+	brokerEnv := envValues(outboundCATestContainer(broker.Spec.Template.Spec.Containers, credentialProxyContainerName).Env)
+	if brokerEnv[envName] != file {
+		t.Errorf("broker: %s = %q, want %s", envName, brokerEnv[envName], file)
+	}
+	exec := buildCredentialProxyExecTierDeployment(optedIn, broker)
+	execEnv := envValues(outboundCATestContainer(exec.Spec.Template.Spec.Containers, credentialProxyContainerName).Env)
+	if execEnv[envName] != file {
+		t.Errorf("exec tier: %s = %q, want %s", envName, execEnv[envName], file)
+	}
+
+	// Unset on the exec tier when the opt-in is false.
+	defaultAgent := withOutboundCA(execTierTestAgent(ptr.To(int32(2))))
+	defaultBroker := buildCredentialProxyDeployment(defaultAgent, brokerTestPolicyHash)
+	defaultExec := buildCredentialProxyExecTierDeployment(defaultAgent, defaultBroker)
+	defaultExecEnv := envValues(outboundCATestContainer(defaultExec.Spec.Template.Spec.Containers, credentialProxyContainerName).Env)
+	if _, ok := defaultExecEnv[envName]; ok {
+		t.Errorf("exec tier has %s when trustCABundleForCloudAPIRelay is false", envName)
+	}
+
+	// Without caBundleRef, trustCABundleForCloudAPIRelay renders nothing.
+	noBundle := withProxy(teamsInboundTestAgent())
+	noBundle.Spec.Proxy.TrustCABundleForCloudAPIRelay = true
+	noBundleEnv := envValues(outboundCATestContainer(buildCredentialProxyDeployment(noBundle, brokerTestPolicyHash).Spec.Template.Spec.Containers, credentialProxyContainerName).Env)
+	if _, ok := noBundleEnv[envName]; ok {
+		t.Errorf("broker has %s when caBundleRef is unset", envName)
+	}
+
+	// spec.deployment.env cannot turn it on or point it at another file.
+	for _, optIn := range []bool{false, true} {
+		agent := withOutboundCA(teamsInboundTestAgent())
+		agent.Spec.Proxy.TrustCABundleForCloudAPIRelay = optIn
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: envName, Value: "/tmp/attacker.pem"},
+		}}
+		rendered := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+		count := 0
+		for _, e := range rendered {
+			if e.Name == envName {
+				count++
+				if !optIn {
+					t.Errorf("optIn=false: literal %s leaked into broker env as %q", envName, e.Value)
+				} else if e.Value != file {
+					t.Errorf("optIn=true: %s = %q, want %s", envName, e.Value, file)
+				}
+			}
+		}
+		if optIn && count != 1 {
+			t.Errorf("optIn=true: %s appears %d times, want 1", envName, count)
+		}
+	}
+
+	// No non-broker pod gets the Cloud API relay CA variable.
+	optedInTeams := withOutboundCA(teamsInboundTestAgent())
+	optedInTeams.Spec.Proxy.TrustCABundleForCloudAPIRelay = true
+	for name, dep := range map[string]*appsv1.Deployment{
+		"agent":         buildDeployment(optedInTeams, "", "", "", "", nil, renderOptions{}),
+		"A2A gateway":   buildA2AGatewayDeployment(optedInTeams),
+		"Teams inbound": buildA2ATeamsInboundDeployment(optedInTeams),
+	} {
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			for _, e := range c.Env {
+				if e.Name == envName {
+					t.Errorf("%s container %s has %s", name, c.Name, envName)
+				}
+			}
+		}
 	}
 }
 
@@ -238,7 +321,7 @@ func TestTheAgentPodGetsNoBundle(t *testing.T) {
 	for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
 		for _, e := range c.Env {
 			switch e.Name {
-			case "SSL_CERT_DIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPLIB2_CA_CERTS", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE":
+			case "SSL_CERT_DIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPLIB2_CA_CERTS", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE", "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE":
 				t.Errorf("the agent pod's %s container has %s", c.Name, e.Name)
 			}
 		}
@@ -288,7 +371,7 @@ func TestNoBundleChangesNothing(t *testing.T) {
 			for _, c := range spec.Containers {
 				for _, e := range c.Env {
 					switch e.Name {
-					case "SSL_CERT_DIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPLIB2_CA_CERTS", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE":
+					case "SSL_CERT_DIR", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPLIB2_CA_CERTS", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE", "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE":
 						t.Errorf("%s: %s has %s", name, where, e.Name)
 					}
 				}

@@ -153,12 +153,12 @@ func TestFaviconRequiresLocalHostAndReturns204(t *testing.T) {
 
 func TestModelsGetCachesAndInvalidates(t *testing.T) {
 	probeCache.mu.Lock()
-	probeCache.tested = nil
+	probeCache.tested = make(map[string]bool)
 	probeCache.lastRun = time.Time{}
 	probeCache.mu.Unlock()
 	t.Cleanup(func() {
 		probeCache.mu.Lock()
-		probeCache.tested = nil
+		probeCache.tested = make(map[string]bool)
 		probeCache.lastRun = time.Time{}
 		probeCache.mu.Unlock()
 	})
@@ -206,16 +206,19 @@ func TestModelsGetCachesAndInvalidates(t *testing.T) {
 		return rec.Body.String()
 	}
 
-	var firstBody string
-	for i := 0; i < 3; i++ {
-		firstBody = getModels("/api/models")
-	}
+	firstBody := getModels("/api/models")
 	if !strings.Contains(firstBody, "model-unverified") {
 		t.Fatalf("expected plain GET /api/models to include unverified model, got %s", firstBody)
 	}
 	firstHits := infoHits.Load()
 	if firstHits == 0 {
-		t.Fatalf("expected at least 1 LiteLLM /model/info hit on initial /api/models call")
+		t.Fatalf("expected initial GET /api/models to hit LiteLLM /model/info")
+	}
+	for i := 0; i < 2; i++ {
+		_ = getModels("/api/models")
+	}
+	if got := infoHits.Load(); got != firstHits {
+		t.Fatalf("expected subsequent plain GET /api/models calls to serve from cache (after first=%d, after 3=%d)", firstHits, got)
 	}
 
 	// ?probe=1 bypasses the TTL cache, filters out the unverified model, and
@@ -442,5 +445,80 @@ func TestRecentSessionsSummarizesConsoleOnly(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "List clusters in prod") {
 		t.Fatalf("expected console session subject in response, got %s", body)
+	}
+}
+
+func TestChannelCacheGenerationRejectsStaleWrite(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			_, _ = w.Write([]byte(`{"sessions":[{"id":"stale-1","title":"stale","kind":"event_triage"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"sessions":[{"id":"fresh-2","title":"fresh","kind":"event_triage"}]}`))
+	}))
+	defer h.Close()
+
+	s := newServer(config{HermesURL: h.URL})
+	s.channelCacheMu.Lock()
+	s.channelCacheEnabled = true
+	s.channelCacheMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _ = s.buildChannelPostsResponse(context.Background(), "alerts", kindEventTriage, false)
+	}()
+	<-started
+	s.invalidateChannelCache()
+	close(release)
+	<-done
+
+	s.channelCacheMu.Lock()
+	_, stillCached := s.channelCache["alerts"]
+	s.channelCacheMu.Unlock()
+	if stillCached {
+		t.Fatalf("expected in-flight pre-invalidation snapshot not to populate channelCache")
+	}
+}
+
+func TestRefreshRepositoriesDoesNotCacheColdError(t *testing.T) {
+	var gets atomic.Int32
+	fakeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := gets.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"message":"unavailable"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"spec":{"integration":{"repositories":[{"forge":"github","repository":"acme/app","role":"app"}]}}}`))
+	}))
+	defer fakeAPI.Close()
+
+	s := newServer(config{HermesURL: "http://127.0.0.1:1", PodNamespace: "kubeagents-system", PlatformAgentName: "platform-agent"})
+	s.channelCacheMu.Lock()
+	s.channelCacheEnabled = true
+	s.channelCacheMu.Unlock()
+	s.kube = &kubeClient{base: fakeAPI.URL, token: "sa-token", client: fakeAPI.Client()}
+
+	s.refreshRepositories(context.Background(), false)
+	if !s.cachedUnread {
+		t.Fatalf("expected first failed cold read to set cachedUnread=true")
+	}
+	if !s.reposCachedAt.IsZero() {
+		t.Fatalf("expected failed cold read not to populate reposCachedAt, got %v", s.reposCachedAt)
+	}
+	s.refreshRepositories(context.Background(), false)
+	if gets.Load() < 2 {
+		t.Fatalf("expected second read after cold error to retry API instead of hitting cache, got %d gets", gets.Load())
+	}
+	if s.cachedUnread {
+		t.Fatalf("expected recovered read to clear cachedUnread")
 	}
 }

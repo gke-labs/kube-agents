@@ -120,7 +120,12 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	     console server's principal, #9208): no new key, but a callout from
 //	     before it refuses the whole map, so the callout must roll with it
 //	     even where its image reference doesn't change
-const a2aIdentityMapSchema = "10"
+//	11 -> adds audience (an entry for an extra token audience, keyed on
+//	     (serviceAccount, audience): the agent-api-auth container's
+//	     triage-watchers, rendered only with
+//	     spec.harness.tuning.triage.watcherSubmit on); a callout from
+//	     before it refuses an entry that carries it
+const a2aIdentityMapSchema = "11"
 
 const (
 	// Release surface, resolved by a2aReleaseImage like the gateway and the
@@ -366,9 +371,11 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 // a2aBusCredentialVolumeNames is the set of user-authored volumes, on both of
 // the CR's volume lists, whose SOURCE would deliver the bus credential to
 // whichever container mounts them: a projected serviceAccountToken for the
-// bus audience under any name, or one of the Secrets the operator renders
-// with bus credentials in them (agentv1alpha1.BusCredentialRoutes has the two
-// routes, the three Secrets, and why env is not among them). It is
+// bus audience under any name, or a Secret with the name of one that the
+// operator writes for its own workloads: the bus credentials and the
+// inference gateway's caller keys, by the form of the name
+// (agentv1alpha1.BusCredentialRoutes has the two routes, the name rule, and
+// why env is not among them). It is
 // what the mount strips below key on, and it is empty for a CR that carries
 // neither, in which case every strip below returns its input unchanged. A
 // pure function of the CR, so buildBaseContainers recomputes it rather than
@@ -376,15 +383,19 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 //
 // This is a guard against a misconfiguration by the CR's author, who is the
 // platform operator, and not a boundary against a hostile sidecar: KSA tokens
-// are pod-scoped and the callout cannot tell which container presented one.
+// are pod-scoped and the callout cannot tell which container presented a
+// bus-audience one.
 // Reading the reservation as stronger than that was the defect in the
 // name-only version above (gke-labs#1667).
 //
 // Silent, like a2aStripBusTokenVolume: the webhook's field.Forbidden is what
 // tells the author why, and this is what holds when admission did not run.
-func a2aHasBusCredentialRoute(v corev1.Volume, agentName string) bool {
-	for _, route := range agentv1alpha1.BusCredentialRoutes(v, agentName) {
-		if route.Kind == agentv1alpha1.BusCredentialRouteAudience || route.Kind == agentv1alpha1.BusCredentialRouteSecret {
+// A volume with the name of an inference key Secret is also named by the
+// VolumesDropped condition (InferenceKeySources).
+func a2aHasBusCredentialRoute(v corev1.Volume) bool {
+	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
+		switch route.Kind {
+		case agentv1alpha1.BusCredentialRouteAudience, agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience, agentv1alpha1.BusCredentialRouteSecret:
 			return true
 		}
 	}
@@ -398,7 +409,7 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 	var names map[string]bool
 	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.SidecarVolumes, agent.Spec.Deployment.ExtraVolumes} {
 		for _, v := range list {
-			if !a2aHasBusCredentialRoute(v, agent.Name) {
+			if !a2aHasBusCredentialRoute(v) {
 				continue
 			}
 			if names == nil {
@@ -415,10 +426,8 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 // never passes through here -- buildPodTemplateSpec appends
 // a2aBusTokenVolumeSource to the pod separately -- so the only volumes this
 // can drop are the author's.
-func a2aStripBusCredentialSources(volumes []corev1.Volume, agentName string) []corev1.Volume {
-	return stripMatching(volumes, func(v corev1.Volume) bool {
-		return a2aHasBusCredentialRoute(v, agentName)
-	})
+func a2aStripBusCredentialSources(volumes []corev1.Volume) []corev1.Volume {
+	return stripMatching(volumes, a2aHasBusCredentialRoute)
 }
 
 // The two mount strips that used to live here -- one over a bare mount list,
@@ -810,7 +819,11 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 						// callout writes nothing - it needs to enter its cwd,
 						// not write to it.
 						WorkingDir: "/",
-						Env: []corev1.EnvVar{
+						// The agent-api-auth audience is last, and only with
+						// spec.harness.tuning.triage.watcherSubmit on
+						// (triageWatchersCalloutEnv), so an install that
+						// leaves it off renders the callout it had.
+						Env: append([]corev1.EnvVar{
 							{Name: "NATS_URL", Value: a2aNATSClientURL(agent)},
 							a2aNATSCAFileEnvVar(),
 							{Name: "NATS_USER", Value: a2aCalloutConfUser},
@@ -867,7 +880,7 @@ func buildA2ACalloutDeployment(agent *agentv1alpha1.PlatformAgent, taskSigningPu
 								LocalObjectReference: corev1.LocalObjectReference{Name: a2aCalloutKeysName(agent)},
 								Key:                  a2aCalloutXKeySeedKey,
 							}}},
-						},
+						}, triageWatchersCalloutEnv(agent)...),
 						VolumeMounts: []corev1.VolumeMount{a2aNATSCABundleMount()},
 						// The operator GETs /status on this port by pod IP, from
 						// every Ready replica, for A2AIdentityMapApplied (#4487):

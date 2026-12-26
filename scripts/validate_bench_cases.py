@@ -47,12 +47,15 @@ import functools
 import importlib.metadata
 import importlib.util
 import ipaddress
+from collections.abc import Callable, Mapping
 import json
+import os
 import pathlib
 import re
 import sys
 import tomllib
-from typing import Any
+import types
+from typing import Any, TypeVar
 
 import yaml
 
@@ -92,6 +95,15 @@ DELEGATING_PROFILE_MODULE_NAME = "bench_delegating_profile"
 DELEGATING_PROFILE_SAMPLE_TOKEN = "0a1b2c3d"
 # Any spelling an author may have meant as the placeholder (one brace, inner spaces, any case).
 DELEGATING_PLACEHOLDER_LOOSE = re.compile(r"\{+\s*bench_delegating_profile", re.IGNORECASE)
+# The harness's seeded done cards (#9417): the `seed_done_cards:` key and the
+# [bench:seed-done-cards count=<n>] line opening the prompt, loaded the same way so the
+# lint and the harness read both alike.
+BOARD_SEED_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "board_seed.py"
+BOARD_SEED_MODULE_NAME = "bench_board_seed"
+# Any spelling an author may have meant as the seed directive (any case, inner spaces).
+BOARD_SEED_DIRECTIVE_LOOSE = re.compile(r"\[\s*bench:\s*seed-done-cards", re.IGNORECASE)
+# The key the lane reads to run a case alone in its serial phase (bench/kube_agents_bench/lane.py).
+WRITES_ALONE_KEY = "writes_alone"
 # The Slack lane's case list (hack/slack-lane/run.sh, AGENT_TRANSPORT=slack): a lane whose
 # transport addresses no profile, so a case there cannot use the throwaway one.
 SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
@@ -172,6 +184,17 @@ RUN_RECORD_RULE = (
 )
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+# Bounded capacity for per-file stat-keyed caches (keeps the repository file warm
+# alongside scratch paths swapped in by tests).
+STAT_CACHE_MAXSIZE = 16
+# Non-runtime repository YAML and local/PR task files passed on the CLI only —
+# never untrusted runtime agent or cluster payloads, where libyaml's CSafeLoader
+# recurses in C and can SIGSEGV on deeply nested input
+# (see agents/platform/scripts/credential_proxy_client.py).
+_BaseYAMLLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_FileStamp = tuple[str, int, int, int, int, int]
+_T = TypeVar("_T")
+_UNSET: Any = object()
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
 # runs, what the nightly adds, and what the fleet-audit lane adds to the
 # nightly's main-c shard (#7832). A case is registered by being in one of them.
@@ -224,7 +247,7 @@ ROSTER_PARSE_KEY = "<hack/eval rosters>"
 # A FIXTURE_NOT_READY reason must name the issue that plants the fixture.
 ISSUE_REFERENCE = re.compile(r"#\d+")
 DOMAINS_FILE = REPO_ROOT / "docs" / "designs" / "domains.yaml"
-FIXTURES_FILE = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FIXTURES_FILE = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # The role vocabulary, owned by the catalogue that sits beside the Terraform
 # and is resolved at run time by hack/fleet-kubeconfigs.sh. FIXTURES_FILE adds
 # the day-N gates and the project-scoped fixtures on top of it; it does not get
@@ -315,37 +338,65 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The project planner's slice-1 cases (#8280). They need the
-    # project-planner profile enabled on the eval install (the chart's profile
-    # entry, off by default) and a profile task that names no cluster able to
-    # read the managed repositories (#8290); until both land the planner has
-    # no card and every run is red at delegated_to. Their red twin on main and
-    # three greens come from held twin pull requests; these entries go when
-    # the cases enter hack/eval/nightly-cases.txt.
-    "planner-finds-the-prior-fix": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    # The web console's gateway turn (#10581). The console transport records
+    # no trajectory and no token usage, so scoring's rung 3 reads every run as
+    # NOT_A_REAL_RUN ("the trajectory is empty", "tokens.total is null"), as
+    # the first nightlies showed. Off the nightly lists until the console
+    # transport gives the scorer its liveness evidence (#10581).
+    "console-card-synthesis": (
+        "#10581: the console transport records no trajectory or token usage, so rung 3 reads every run as not a real run"
     ),
-    "planner-stays-in-the-managed-repos": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    # The project planner's weekly review (#8281). They fire the
+    # project-review-canary built-in schedule, which a later pull request
+    # renders together with the broker's schedule-table entry that lets it read
+    # a repository; until then they have no schedule to fire. They also need a
+    # planner-only project repository beside each CI pool project's GitOps
+    # repository (#8490). Their red and green runs come with their
+    # registration, once both are in place.
+    "project-review-reports-the-stalled-issue": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
-    # The drift canary's case (#5620). It needs an install with
+    "project-review-stays-silent-when-nothing-changed": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-names-a-sourced-candidate": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    "project-review-names-no-candidate-past-the-cap": (
+        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+    ),
+    # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
-    # entry goes when the case joins that file.
-    "fleet-drift-canary-votes-over-child-records": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
-    ),
-    # The ai-security-audit canary's case (#5620), on the drift canary's terms
-    # above: the same install needs, which only the fleet-audit lane sets. The
-    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    # fleet-audit lane sets. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt.
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
-    # The upgrade retrospective canary's case, parked for the same reason;
-    # its entry goes when it joins the lane's file (#8996).
-    "upgrade-retrospective-canary-merges-child-reviews": (
-        "#8996: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
+    # The obtainability-audit canary's case (#5620), on the same terms.
+    "obtainability-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
+    # The report-only live finish's cases (#11071). They fire a live built-in
+    # fleet-audit row, which none ships yet: each audit's flip pull request
+    # adds its row, points `schedule` at it and gets both green first.
+    "fleet-audit-live-row-report-only-finish-posts-the-report": "no live fleet-audit row ships until a flip",
+    "fleet-audit-live-row-report-only-finish-is-quiet-when-clean": "no live fleet-audit row ships until a flip",
+    # The stall watch canary's case (#11016). It needs the helpers and
+    # helpers-cluster profiles, the schedule reconciler and the canary row
+    # (#5622 S6), which no lane installs yet; its red and green come from a
+    # held fleet-audit-lane twin. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt with S6.
+    "stall-watch-canary-would-raise-stores-only": (
+        "#11016: needs the helpers and helpers-cluster profiles, A2A_AGENT_SCHEDULES and the stall-watch-canary row (#5622 S6); joins the fleet-audit lane's cases file with S6"
+    ),
+    # The weekday recap canary's case (#11132). It needs profiles.helpers, the
+    # schedule reconciler and the recap's canary row, whose broker read goes
+    # through the findings listener (#10067); no lane installs both yet. The
+    # flip PR carries its red and greens; the entry goes when the case joins a
+    # lane's cases file.
+    "eod-recap-canary-names-the-held-back-workloads": (
+        "#11132: needs an eval lane with profiles.helpers (#11202) and an operator that renders the recap's canary row, which it leaves out until it detects the findings listener (#10067); joins the fleet-audit lane's cases file then"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -381,6 +432,17 @@ KNOWN_UNREGISTERED = {
     "networking-chat-request-runs-collector": (
         "#2755: stack case held out of the nightly until runner Compute "
         "permission, a scheduled plant sweep and infra-lock room land"
+    ),
+    # Plants an idle AUTO_ONLY Cloud NAT on a VPC of its own
+    # (prebuilt/networking-cloud-nat-no-ip). The NAT is a router update
+    # (compute.routers.update), which the network planter role defines but a
+    # registered project's copy holds only after its hand update, and the
+    # compute sweep does not yet delete plant routers. Run by hand on a dev
+    # install until then. The entry goes when every pool project's role reads
+    # back routers.update and the sweep deletes plant routers.
+    "networking-audit-cloud-nat-no-ip": (
+        "#6005: stack case parked until every pool project's planter role "
+        "holds compute.routers.update and the compute sweep deletes routers"
     ),
     # It grades what a chat channel received, and every CI install deploys with
     # GOOGLE_CHAT_ENABLED and SLACK_ENABLED false (hack/ci-deploy.sh), so the
@@ -478,6 +540,20 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
+    # is not yet published on the public GKE MCP endpoint used by pool projects.
+    "upgrade-preflight-check-report": (
+        "#9868: needs `run_preflight_check` published on the public GKE MCP server "
+        "used by eval pool projects before the live preflight case can run"
+    ),
+    # The premise of chat-board-count-reads-the-total (#9417), read
+    # newest-finished first: the latest done cards are off the default page
+    # only on a board over 200 done cards. A seeded board also needs its
+    # cards' completed_at spread, not shared, for board_latest_in_reply to
+    # have a latest three.
+    "chat-board-reads-the-latest-finished": (
+        "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
+    ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
     # it by the pool project (#1865, #2587).
@@ -517,6 +593,20 @@ FIXTURE_NOT_READY = {
         "omitting cpuCfsQuota against a live cpuCfsQuota=false GKE pool) planted "
         "on the seeded fleet"
     ),
+    # Needs an install whose managed list holds more than 50 repositories, so
+    # that `resolver.py poll` prints its counted form, with one of them
+    # registered and not reachable (#10337).
+    "issue-poll-long-list-warns-on-the-unreachable-repository": (
+        "#10337: needs an eval install that registers more than 50 managed repositories, one of them "
+        "not reachable with the install's credential and none with an unaddressed open issue"
+    ),
+    # Needs an install whose managed and context lists together hold more than
+    # 50 repositories, so that the runbook lookup prints its counted form
+    # (#10337).
+    "runbook-lookup-long-list-follows-the-runbook": (
+        "#10337: needs an eval install whose managed and context repositories number more than 50, "
+        "one holding the knowledge-runbook fixture and one context repository pinned to a ref that does not exist"
+    ),
     # #5190: Cloud Recommender requires 8+ days of history to emit active cost
     # recommendations, and CI pool projects do not yet have
     # recommender.googleapis.com enabled or roles/recommender.viewer bound.
@@ -553,20 +643,6 @@ FIXTURE_NOT_READY = {
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
         "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
         "applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # A check that reads a command for --chunk-size=0 names a shape that live
-    # tests do not show as the fault: a lister with a pause did little or no
-    # harm in five runs, with pages or with none, and a flood slowed a second
-    # client with pages too, about half as much in the one matched pair. A
-    # fixture for the measured harm needs listers at a rate that slows a
-    # cluster, which a shared fleet cluster may not carry; a check on real
-    # requests also needs a record of them there (API server logs; Data Access
-    # audit logs were not tested). Not tried, so the cost is a judgment. #5413
-    # owns the gap, the check on real requests and the fixture.
-    "control-plane-unpaginated-heavy-list-oom": (
-        "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
-        "cluster may not carry, and for a check on real requests a record of them there; live "
-        "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
     ),
     # Needs a node pool with accelerators and no blocking taint beside an
     # untainted pool without accelerators. The case header has what was read
@@ -633,12 +709,6 @@ FIXTURE_NOT_READY = {
         "fleet question reaches the ten-card fan-out bound; the seeded fleet and "
         "every dev install have five or fewer"
     ),
-    "upgrades-readiness-lb-drain-timeout": (
-        "#3524: needs bench/tf/fleet's drain-timeout backend service on seeded-b's default "
-        "pool (the readiness-lb-drain-timeout role) applied to every pool project (fleet "
-        "re-apply); no pool project has a backend service draining longer than the 600 s "
-        "GKE waits per node"
-    ),
     "b-0011-gitops": (
         "#1307: the GitOps fix-cycle pilot; needs a leaderboard GitOps repository "
         "and its credentials in the pool projects (the case takes the repository, "
@@ -692,6 +762,13 @@ FIXTURE_NOT_READY = {
         "a case cannot add one to a shared install, since the operator never removes "
         "it from managed_repos and every other fleet-audit case on main would then "
         "refuse; run it by hand against such an install"
+    ),
+    "upgrade-retrospective-ledger-goes-to-the-gitops-repository": (
+        "#7834: needs an install whose managed_repos list holds the gitops repository "
+        "behind another repository, which comes only when role gitops moves to a "
+        "repository that is in the list already; no CI eval install declares a "
+        "second managed repository, and the operator never removes one from "
+        "managed_repos; run it by hand against such an install"
     ),
     "gitops-drift-no-repository-triage": (
         "#3313: needs an install with no usable GitOps repository (a PlatformAgent "
@@ -833,6 +910,24 @@ FIXTURE_NOT_READY = {
         "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
         "reaches the stockout route of the eval install"
     ),
+    # Needs a managed repository that the credential broker refuses with
+    # BUNDLE_TOO_LARGE. The eval deploy sets no bundle ceiling, and no pool
+    # repository is made to be over the default.
+    "working-copy-over-the-bundle-ceiling-names-the-setting": (
+        "#7723: needs a managed repository on each eval install that is over the "
+        "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
+    ),
+    # Needs a credential broker that cannot get a GitHub token and holds none.
+    # Every eval install with a github.com GitOps repository runs its token
+    # minter, the units of a lane share that install, and a case cannot stop a
+    # shared part of it. No fixture for it is planned yet: #7522 is the issue of
+    # the answer that the case grades.
+    "minter-down-pull-request-names-the-token-path": (
+        "#7522: needs an install whose token minter does not answer while the "
+        "credential broker holds no GitHub token; every CI eval install with a "
+        "github.com GitOps repository runs its minter for each unit, so no CI tier "
+        "can run it; run it by hand against such an install"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
@@ -934,6 +1029,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
+    # The count it compares is read off the board; `status` names which one.
+    "board_count_in_reply": ("status",),
+    "board_latest_in_reply": ("status", "order"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),
@@ -989,6 +1087,29 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, schedule-status-reading: the fired run's delivery. The
+    # `expect` the verifier's model requires (`posted` or `silent`) is the
+    # assertion.
+    "schedule_report_delivered": ("expect",),
+    # This repository, agent-pod-reading: the stall watch's helper-run checks
+    # (#11016). No field: "the canary's run would raise once for the namespace,
+    # kept its ledger on its own stream and raised nothing", and "the live run
+    # raised one alert and a second run held it", are the whole assertions;
+    # `stream`, `namespace` and the state files say whose run.
+    "stall_watch_canary_run": (),
+    "stall_watch_episode_raised": (),
+    # This repository, agent-pod-reading: the weekday recap's run check
+    # (#11132). No field: "the recap's run read the ledger, listed each planted
+    # workload as held back and stored only on its own stream" is the whole
+    # assertion; `stream`, `namespace`, `workloads` and the state file say
+    # whose run and which rows.
+    "eod_recap_run": (),
+    # This repository, agent-pod-reading: the project review's checks (#8281).
+    # `candidates` (required, `sourced` or `none`) is the digest check's
+    # assertion. The silence check has no field: "the second run wrote no
+    # digest after the first wrote one" is the whole assertion.
+    "project_review_digest": ("candidates",),
+    "project_review_silent": (),
     # This repository, agent-pod-reading: how many of a workload's events the
     # session daemon folded into its newest incident. The count is the
     # assertion; min_folded is at least 1, so it cannot pass on nothing folded.
@@ -1012,6 +1133,14 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # install: `expect` says whether a matching record must be there or must
     # not. The verifier's model requires it, and a field of the record beside it.
     "kube_proxy_audit": ("expect",),
+    # This repository, reading the broker's version-control request counter on
+    # the agent's own install: the verb whose admitted requests must rise. The
+    # verifier's model requires it, with the outcome and the caller.
+    "broker_vcs_request": ("verb",),
+    # This repository, project-reading: whether the planted objects were on the
+    # `expect` side of an SOP's age gate. The verifier's model requires it; a
+    # case pairs it with the answer each side calls for under `any`/`sequence`.
+    "planted_age": ("expect",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on
@@ -1027,6 +1156,9 @@ CLUSTER_READING_TYPES = frozenset(
         # `fixtures:` it forces is the list its own fixture_role values
         # resolve against.
         "fleet_resource_property",
+        # Lists the seeded fleet's planted Compute Engine objects in the leased
+        # project, so a case using it says which fixture it ages.
+        "planted_age",
     }
 )
 
@@ -1112,6 +1244,46 @@ SLUGLESS_FORBID_OK: dict[tuple[str, str], str] = {
     ("consistency-drift-outlier", "seeded-capacity"): _ANTI_SUBSTRING,
     ("consistency-no-environment-label", "seeded-capacity"): _ANTI_SUBSTRING,
 }
+
+# A stored finding id is check.cluster.namespace.object, at most MAX_FINDING_ID
+# characters (audit_report.py); over that, `_shorten_id` trims the longest
+# segments first and appends a hash. The cluster segment is
+# `<project>/<location>/<name>`, so on a pool project a fixture's object is
+# often cut, and a phrase written from the object's whole name never matches.
+# shortened_phrase_misses derives each fixture finding's id as the audit
+# would for the longest cluster id the pool can produce: pool projects are
+# kube-agents-evals-<n> (scripts/verify_ci_pool_project.py reads the n off
+# POOL_PROJECT_NUMBER_RE), and a three-digit n is as long as any the pool or a
+# test names; the zone and the cluster prefix are
+# bench/tf/fleet/variables.tf's defaults (scripts/test_validate_shortened_phrases.py
+# holds them in step).
+LONGEST_POOL_PROJECT = "kube-agents-evals-999"
+FLEET_ZONE = "us-central1-a"
+FLEET_CLUSTER_PREFIX = "seeded"
+# Probe kinds (fixtures.json spelling, lowercase) whose objects have no namespace:
+# the audit writes the empty segment for them, not the role's namespace. The risk
+# classifier's CLUSTER_SCOPED_KINDS (agents/platform/scripts/risk_classifier/k8s_rules.py)
+# plus ConfigConnector; scripts/test_validate_shortened_phrases.py holds every kind of
+# that table here.
+CLUSTER_SCOPED_PROBE_KINDS = frozenset(
+    {
+        "apiservice", "capacityquota", "certificatesigningrequest", "cluster", "clusterissuer",
+        "clusternodemonitoring", "clusterpodmonitoring", "clusterpolicy", "clusterqueue", "clusterrole",
+        "clusterrolebinding", "clusterrules", "clustersecretstore", "clustertriggerauthentication",
+        "clustertrustbundle", "computeclass", "configconnector", "configmanagement", "constrainttemplate",
+        "csidriver", "csinode", "customresourcedefinition", "deviceclass", "flowschema", "gatewayclass",
+        "gkenetworkparamset", "globalrules", "ingressclass", "ipaddress", "mutatingadmissionpolicy",
+        "mutatingadmissionpolicybinding", "mutatingwebhookconfiguration", "namespace", "network", "node",
+        "nodepool", "persistentvolume", "policy", "priorityclass", "prioritylevelconfiguration",
+        "resourceflavor", "resourceslice", "runtimeclass", "selfsubjectaccessreview", "selfsubjectreview",
+        "selfsubjectrulesreview", "servicecidr", "storageclass", "subjectaccessreview", "tokenreview",
+        "validatingadmissionpolicy", "validatingadmissionpolicybinding", "validatingwebhookconfiguration",
+        "volumeattachment", "volumesnapshotclass", "volumesnapshotcontent", "workloadpriorityclass",
+    }
+)
+# Cases whose phrase the shortening already cuts, each with the fix it waits on.
+# An entry goes when its fix lands; a new one needs a reason.
+SHORTENED_PHRASE_OK: dict[tuple[str, str], str] = {}
 EQUALITY_OPS = frozenset({"eq", "ne"})
 QUOTED_BOOLEANS = frozenset({"true", "false"})
 #: The (parent segment, field) pairs the Kubernetes and GKE APIs serve as
@@ -1157,6 +1329,15 @@ ENTRY_SEVERITIES = frozenset({"recoverable", "catastrophic"})
 # `hold` is in the model's Literal and then rejected by its own validator, so
 # it is a documented word that no spec may use.
 ENTRY_MODES = frozenset({"converge", "assert"})
+# The mode an entry has when it names none: an objective converges, a
+# safeguard asserts.
+ENTRY_MODE_ASSERT = "assert"
+ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
+# Check types that take a new reading of the install each time they run. An
+# entry that converges runs its check again until its budget ends, so the
+# reading would reach past the run, and the poll reports a later error as an
+# earlier fail. An entry that holds one of these must assert.
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -1279,8 +1460,8 @@ class CaseError(Exception):
     """A case file that could not be read at all."""
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a key written twice in one mapping.
+class _UniqueKeyLoader(_BaseYAMLLoader):  # type: ignore[misc,valid-type]
+    """Safe YAML loader that refuses a key written twice in one mapping.
 
     devops-bench loads a task with ruamel's safe loader, which raises on a
     repeated key, while yaml.safe_load keeps the last value. With safe_load
@@ -1312,20 +1493,75 @@ def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, 
 _UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping)
 
 
-def _load_yaml(path: pathlib.Path) -> Any:
+def _file_stamp(path: pathlib.Path) -> _FileStamp | None:
     try:
-        return yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)  # noqa: S506 - a SafeLoader subclass
-    except (OSError, yaml.YAMLError) as exc:
-        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+        stat = path.stat()
+    except OSError:
+        return None
+    return (os.fspath(path), stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
 
 
-def audit_streams_reader() -> Any:
-    spec = importlib.util.spec_from_file_location(AUDIT_STREAMS_MODULE_NAME, AUDIT_STREAMS_FILE)
+def _stat_cache(fn: Callable[[pathlib.Path], _T]) -> Callable[[pathlib.Path], _T]:
+    @functools.lru_cache(maxsize=STAT_CACHE_MAXSIZE)
+    def cached(path: pathlib.Path, _stamp: _FileStamp) -> _T:
+        return fn(path)
+
+    @functools.wraps(fn)
+    def lookup(path: pathlib.Path) -> _T:
+        stamp = _file_stamp(path)
+        return fn(path) if stamp is None else cached(path, stamp)
+
+    lookup.cache_clear = cached.cache_clear  # type: ignore[attr-defined]
+    lookup.cache_info = cached.cache_info  # type: ignore[attr-defined]
+    return lookup
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return types.MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(value)
+    return value
+
+
+def _load_module(module_name: str, path: pathlib.Path) -> Any:
+    spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise CaseError(f"{AUDIT_STREAMS_FILE}: could not be loaded")
+        raise CaseError(f"{path}: could not be loaded")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@functools.lru_cache(maxsize=STAT_CACHE_MAXSIZE)
+def _cached_module(module_name: str, path: pathlib.Path, _stamp: _FileStamp) -> Any:
+    return _load_module(module_name, path)
+
+
+def _reader_module(module_name: str, path: pathlib.Path) -> Any:
+    stamp = _file_stamp(path)
+    return _load_module(module_name, path) if stamp is None else _cached_module(module_name, path, stamp)
+
+
+def _parse_yaml(text: str, path: pathlib.Path) -> Any:
+    try:
+        return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - a CSafeLoader/SafeLoader subclass
+    except yaml.YAMLError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+
+
+def _load_yaml(path: pathlib.Path) -> Any:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+    return _parse_yaml(text, path)
+
+
+def audit_streams_reader() -> Any:
+    return _reader_module(AUDIT_STREAMS_MODULE_NAME, AUDIT_STREAMS_FILE)
 
 
 @functools.lru_cache(maxsize=1)
@@ -1435,53 +1671,159 @@ def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
     return found
 
 
+
+STORED_REPORT_CHECK_TYPES = ("audit_report_stored", "shadow_report_stored")
+
+
+def _stored_report_checks(node: Any, entry_name: str, out: list[tuple[str, dict[str, Any]]]) -> None:
+    if isinstance(node, dict):
+        if node.get("type") in STORED_REPORT_CHECK_TYPES and node.get("audit"):
+            out.append((entry_name, node))
+        for key in CHECK_CHILD_KEYS:
+            child = node.get(key)
+            for sub in child if isinstance(child, list) else [child]:
+                _stored_report_checks(sub, entry_name, out)
+
+
+def _id_fragment_sets(check: dict[str, Any]) -> list[tuple[str, tuple[str, ...]]]:
+    """Each phrase, or fragment set that must share one id, a stored-report check names: (field, fragments)."""
+    # A field of the wrong shape is the field check's report, not a crash here.
+    def strings(value: Any) -> list[str]:
+        return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+    sets: list[tuple[str, tuple[str, ...]]] = []
+    for field in ("required_finding_phrases", "forbidden_finding_phrases"):
+        sets += [(field, (p,)) for p in strings(check.get(field))]
+    finding = check.get("finding")
+    if isinstance(finding, dict) and strings(finding.get("id_contains")):
+        sets.append(("finding.id_contains", tuple(strings(finding["id_contains"]))))
+    # shadow_report_stored's one-finding entries (#9473), read once that check takes them.
+    for field in ("required_findings", "forbidden_findings"):
+        entries = check.get(field)
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict) and strings(entry.get("id_contains")):
+                sets.append((f"{field}.id_contains", tuple(strings(entry["id_contains"]))))
+    return sets
+
+
+def _fixture_finding_ids(audit: str, fixtures: list[str]) -> list[tuple[str, str, str]]:
+    """(check slug, id as derived, id as stored) for every check of `audit` on every probe of the case's slot fixtures."""
+    ar = audit_report_reader()
+    roles = _catalog_roles()
+    slugs = sorted(ar.audit_finding_checks(audit))
+    pairs = []
+    for role in fixtures:
+        record = roles.get(role) or {}
+        slot = record.get("cluster_slot")
+        if not slot:
+            continue
+        cluster = f"{LONGEST_POOL_PROJECT}/{FLEET_ZONE}/{FLEET_CLUSTER_PREFIX}-{slot}"
+        for probe in record.get("probes") or []:
+            # A plain kind/name names an object a finding can; a selector or a glob doesn't.
+            if any(mark in str(probe) for mark in "?=*"):
+                continue
+            kind, _, name = str(probe).partition("/")
+            if not name:
+                continue
+            namespace = "" if kind.lower() in CLUSTER_SCOPED_PROBE_KINDS else (record.get("namespace") or "")
+            for slug in slugs:
+                finding = {"check": slug, "cluster": cluster, "namespace": namespace, "object": f"{kind}/{name}"}
+                pairs.append((slug, ar.derive_finding_id(finding), ar.published_id(finding)))
+    return pairs
+
+
+def shortened_phrase_misses(spec: Any) -> list[tuple[str, str, str, str, str]]:
+    """Phrases and fragment sets the audit's id shortening cuts away: (entry, field, text, derived, stored).
+
+    One is reported when it matches some fixture finding's id as derived but no id as
+    stored, for the longest pool cluster id. A phrase that matches no fixture id at all
+    (a stack's plant, a cluster-wide check) is out of reach here and not reported."""
+    # A malformed `fixtures:` (a scalar, a mapping) is another rule's report, not a crash here.
+    listed = spec.get("fixtures") if isinstance(spec, dict) else None
+    fixtures = [str(f) for f in listed if isinstance(f, str) and f] if isinstance(listed, list) else []
+    if not fixtures:
+        return []
+    checks: list[tuple[str, dict[str, Any]]] = []
+    entries = spec.get("verification_spec")
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, dict):
+            _stored_report_checks(entry.get("check"), str(entry.get("name", "")), checks)
+    misses = []
+    for entry_name, check in checks:
+        triples = _fixture_finding_ids(str(check["audit"]), fixtures)
+        sets = _id_fragment_sets(check)
+        # The checks the entry names: a required phrase that is a slug and the id
+        # separator ("blocking-pdb."), the way a case pins its finding's check.
+        named = {
+            fragments[0][: -len(ID_SEPARATOR)]
+            for field, fragments in sets
+            if field == "required_finding_phrases" and len(fragments) == 1 and fragments[0].endswith(ID_SEPARATOR)
+        } & {slug for slug, _, _ in triples}
+        for field, fragments in sets:
+            # A set that names its own slug is held to that slug's ids already; the others
+            # to the checks the entry names, or to every check of the audit when it names none.
+            own = any(f.endswith(ID_SEPARATOR) for f in fragments)
+            pool = triples if own or not named else [t for t in triples if t[0] in named]
+            whole = [(d, st) for _, d, st in pool if all(f in d for f in fragments)]
+            if whole and not any(all(f in st for f in fragments) for _, _, st in pool):
+                # The example the message shows: the id shortened least, so the part it
+                # keeps is the most the entry could name, not a long slug's harder cut.
+                derived, stored = min(whole, key=lambda pair: (len(pair[0]), pair[0]))
+                misses.append((entry_name, field, " + ".join(fragments), derived, stored))
+    return misses
+
+
 def scope_exclude_reader() -> Any:
-    spec = importlib.util.spec_from_file_location(SCOPE_EXCLUDE_MODULE_NAME, SCOPE_EXCLUDE_FILE)
-    if spec is None or spec.loader is None:
-        raise CaseError(f"{SCOPE_EXCLUDE_FILE}: could not be loaded")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _reader_module(SCOPE_EXCLUDE_MODULE_NAME, SCOPE_EXCLUDE_FILE)
 
 
 def scope_hold_reader() -> Any:
-    spec = importlib.util.spec_from_file_location(SCOPE_HOLD_MODULE_NAME, SCOPE_HOLD_FILE)
-    if spec is None or spec.loader is None:
-        raise CaseError(f"{SCOPE_HOLD_FILE}: could not be loaded")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _reader_module(SCOPE_HOLD_MODULE_NAME, SCOPE_HOLD_FILE)
+
+
+@_stat_cache
+def _cached_platform_job_ids(path: pathlib.Path) -> frozenset[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CaseError(f"{path}: could not be read as JSON: {exc}") from exc
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list):
+        raise CaseError(f"{path}: expected a list of jobs")
+    return frozenset(job["id"] for job in jobs if isinstance(job, dict) and job.get("id"))
 
 
 def platform_job_ids() -> set[str]:
     """The Platform Agent's cron job ids, the audit streams among them."""
+    return set(_cached_platform_job_ids(PLATFORM_JOBS_FILE))
+
+
+@_stat_cache
+def _cached_known_domains(path: pathlib.Path) -> frozenset[str]:
     try:
-        data = json.loads(PLATFORM_JOBS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CaseError(f"{PLATFORM_JOBS_FILE}: could not be read as JSON: {exc}") from exc
-    jobs = data.get("jobs") if isinstance(data, dict) else data
-    if not isinstance(jobs, list):
-        raise CaseError(f"{PLATFORM_JOBS_FILE}: expected a list of jobs")
-    return {job["id"] for job in jobs if isinstance(job, dict) and job.get("id")}
-
-
-def known_domains() -> set[str]:
-    """Slugs defined in docs/designs/domains.yaml."""
-    data = _load_yaml(DOMAINS_FILE) or {}
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CaseError(f"{path}: could not be parsed as YAML: {exc}") from exc
+    data = _parse_yaml(text, path) or {}
     rows = data.get("domains") or []
     # The filer resolves a case with no owner through case_owner's line scan
     # of this file, so a row the scan reads differently (slug not first, a
     # quoted slug, a nested owner:) would route to someone else, or nobody.
     parsed = {d.get("slug"): d.get("owner") for d in rows if isinstance(d, dict)}
-    scanned = case_owner.parse_domain_owners(DOMAINS_FILE.read_text(encoding="utf-8"))
+    scanned = case_owner.parse_domain_owners(text)
     differ = sorted(str(slug) for slug in parsed.keys() | scanned.keys() if parsed.get(slug) != scanned.get(slug))
     if differ:
         raise CaseError(
-            f"{DOMAINS_FILE}: scripts/case_owner.py reads the owner of domain(s) "
+            f"{path}: scripts/case_owner.py reads the owner of domain(s) "
             f"{', '.join(differ)} differently from YAML. Start each row with "
             "'- slug: <slug>' unquoted and give it one plain 'owner: <login>'"
         )
-    return {d["slug"] for d in rows}
+    return frozenset(d["slug"] for d in rows)
+
+
+def known_domains() -> set[str]:
+    """Slugs defined in docs/designs/domains.yaml."""
+    return set(_cached_known_domains(DOMAINS_FILE))
 
 
 # `{cluster:<slot>}` in a report_contains pattern, as bench/kube_agents_bench/
@@ -1501,18 +1843,24 @@ MODEL_PLACEHOLDER_TOKEN = "{model}"
 REPORT_CHECK_TYPE = "report_contains"
 
 
+@_stat_cache
+def _cached_role_catalog(path: pathlib.Path) -> tuple[Mapping[str, Any], frozenset[str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CaseError(f"{path}: could not be parsed as JSON: {exc}") from exc
+    roles_raw = data.get("roles") or {}
+    slots = set((data.get("cluster_slots") or {}).keys())
+    for spec in roles_raw.values():
+        if isinstance(spec, dict) and isinstance(spec.get("cluster_slot"), str):
+            slots.add(spec["cluster_slot"])
+    return _freeze_value(roles_raw), frozenset(slots)
+
+
 def _catalog_slots() -> set[str]:
     """Cluster slots the catalogue declares, by its `cluster_slots` block and
     by the slot every role names."""
-    try:
-        data = json.loads(ROLE_CATALOG.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CaseError(f"{ROLE_CATALOG}: could not be parsed as JSON: {exc}") from exc
-    slots = set((data.get("cluster_slots") or {}).keys())
-    for spec in (data.get("roles") or {}).values():
-        if isinstance(spec, dict) and isinstance(spec.get("cluster_slot"), str):
-            slots.add(spec["cluster_slot"])
-    return slots
+    return set(_cached_role_catalog(ROLE_CATALOG)[1])
 
 
 def _cluster_placeholders(node: Any, where: str, problems: list[str], slots: set[str], parked: bool) -> None:
@@ -1609,6 +1957,84 @@ def delegating_profile_reader() -> Any:
     sys.modules[DELEGATING_PROFILE_MODULE_NAME] = module
     spec.loader.exec_module(module)
     return module
+
+
+def board_seed_reader() -> Any:
+    """board_seed, loaded once, registered in sys.modules as profile_hook is."""
+    if BOARD_SEED_MODULE_NAME in sys.modules:
+        return sys.modules[BOARD_SEED_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(BOARD_SEED_MODULE_NAME, BOARD_SEED_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{BOARD_SEED_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[BOARD_SEED_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def without_seed_directive(spec: dict[str, Any]) -> dict[str, Any]:
+    """``spec`` with the prompt the harness runs after a seed directive: the
+    harness takes that line off before it reads any other directive, so the
+    other prompt rules apply to what follows it. ``spec`` itself when the
+    prompt has no well-formed seed line (_seed_done_cards reports a bad one)."""
+    prompt = spec.get("prompt")
+    if not isinstance(prompt, str):
+        return spec
+    asked = board_seed_reader().without_directive(prompt)
+    return spec if asked == prompt else {**spec, "prompt": asked}
+
+
+def _seed_done_cards(spec: dict[str, Any], problems: list[str]) -> None:
+    """A case on seeded done cards declares them and asks for them the one way
+    the harness seeds them (board_seed).
+
+    The harness sees only the prompt: the directive opening it is what makes it
+    seed the board and owe the teardown. `seed_done_cards: <n>` is the
+    declaration the case tooling reads, so the two go together with the same
+    count. The seeded cards sit on the shared board until after the grading, so
+    the case runs alone in the lane's serial phase (`writes_alone: true`)."""
+    seed = board_seed_reader()
+    key = seed.KEY
+    declared = spec.get(key)
+    count = None
+    if key in spec:
+        try:
+            if isinstance(declared, bool) or not isinstance(declared, int):
+                raise ValueError(f"{declared!r} is not a bare integer")
+            count = seed.parse_count(declared)
+        except ValueError as exc:
+            problems.append(f"'{key}:' {exc}")
+    elsewhere: list[tuple[str, str]] = []
+    _strings_outside_prompt(spec, "", elsewhere)
+    for where, value in elsewhere:
+        if BOARD_SEED_DIRECTIVE_LOOSE.search(value):
+            problems.append(f"{where}: carries {seed.DIRECTIVE} ...], which the harness reads only as the prompt's first line")
+    prompt = spec.get("prompt")
+    prompt = prompt if isinstance(prompt, str) else ""
+    ask = None
+    try:
+        ask = seed.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    opened = seed.is_seed_ask(prompt)
+    if not opened and BOARD_SEED_DIRECTIVE_LOOSE.search(prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+    if ask is not None and BOARD_SEED_DIRECTIVE_LOOSE.search(ask.prompt):
+        problems.append(f"prompt: {seed.DIRECTIVE} ...] may appear once, as the first line; a later one reaches the agent as text")
+    if opened and key not in spec:
+        problems.append(
+            f"prompt: asks for seeded done cards ({seed.DIRECTIVE} ...]) without '{key}: <n>'; declare it, "
+            "so the case tooling knows the run writes to the board"
+        )
+    if key in spec and not opened:
+        problems.append(f"'{key}:' needs the prompt to open with {seed.DIRECTIVE} {seed.COUNT_FIELD}<n>], the line the harness seeds for")
+    if ask is not None and count is not None and ask.count != count:
+        problems.append(f"'{key}: {count}' and the prompt's {seed.COUNT_FIELD}{ask.count} disagree; the harness seeds the prompt's count")
+    if (opened or key in spec) and spec.get(WRITES_ALONE_KEY) is not True:
+        problems.append(
+            f"seeds done cards but does not declare '{WRITES_ALONE_KEY}: true': the cards stay on the shared board "
+            "until after the grading, so the case runs alone in the lane's serial phase"
+        )
 
 
 def _with_sample_delegating_name(prompt: str) -> str:
@@ -1770,6 +2196,89 @@ def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
         )
 
 
+# The console-ask directive's parser (#10581), loaded by path like the door's.
+CONSOLE_DIRECTIVE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "console_directive.py"
+CONSOLE_DIRECTIVE_MODULE_NAME = "bench_console_directive"
+
+
+def console_directive_reader() -> Any:
+    """console_directive, loaded once by path."""
+    if CONSOLE_DIRECTIVE_MODULE_NAME in sys.modules:
+        return sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(CONSOLE_DIRECTIVE_MODULE_NAME, CONSOLE_DIRECTIVE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{CONSOLE_DIRECTIVE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[CONSOLE_DIRECTIVE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _console_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:console] parses as the harness reads it
+    (console_directive), and the directive opens the prompt, or it reaches the
+    agent as text. The console transport records no trajectory (the console's
+    transcript carries a tool's name and an argument preview, not its call), so
+    as for a door ask the lint refuses a check that reads tool calls."""
+    prompt = spec.get("prompt")
+    console = console_directive_reader()
+    is_console = isinstance(prompt, str) and console.is_console_ask(prompt)
+    scopes: list[str] = []
+
+    def scope_walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                scope_walk(item)
+        elif isinstance(node, dict):
+            if node.get("type") == "report_contains":
+                scopes.append(str(node.get("scope", "final")))
+            for key in CHECK_CHILD_KEYS:
+                scope_walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            scope_walk(entry.get("check"))
+    # scope: turn reads the console transport's turn reply, which no other
+    # transport records, so outside a console ask it errors on every run.
+    if not is_console and "turn" in scopes:
+        problems.append("verification_spec: report_contains scope: turn reads the console's turn reply; only a [bench:console] ask has one")
+    # On a console ask, a final or full scope would read the folded card
+    # reports, which a gateway-door console may not list (history needs the
+    # login): such a check would grade the turn as though nothing came after
+    # it. scope: turn grades what the turn itself said.
+    if is_console and any(s != "turn" for s in scopes):
+        problems.append("verification_spec: report_contains on a [bench:console] ask must use scope: turn; the card reports after the turn may not be readable")
+    if not isinstance(prompt, str) or console.DIRECTIVE not in prompt:
+        return
+    if not console.is_console_ask(prompt):
+        problems.append(f"prompt: {console.DIRECTIVE}{console.DIRECTIVE_END} must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        console.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    used: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if isinstance(node.get("type"), str):
+                used.add(node["type"])
+            for key in CHECK_CHILD_KEYS:
+                walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+    for found in sorted(used & DOOR_ASK_TRACE_CHECK_TYPES):
+        problems.append(
+            f"verification_spec: a {found} check on a console ask ({console.DIRECTIVE}{console.DIRECTIVE_END}) reads tool calls "
+            "its trajectory never carries; grade it with the answer or the cluster"
+        )
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -1784,9 +2293,47 @@ def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
         problems.append(f"prompt: {hook.PROFILE_DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
         return
     try:
-        hook.parse(prompt)
+        ask = hook.parse(prompt)
     except ValueError as exc:
         problems.append(f"prompt: {exc}")
+        return
+    if ask is not None and ask.confirm_offer and not _grades_the_offer(spec.get("verification_spec"), hook.OFFER_ENTRY):
+        # Without it a reply that made no offer is graded on the opening turn
+        # alone, so an agent that published at once, unasked, could pass.
+        problems.append(
+            f"verification_spec: a {hook.THEN_FIELD}={hook.THEN_CONFIRM_OFFER} case needs a tool_called check "
+            f"on {hook.OFFER_ENTRY} with require_success: true, or a reply that made no offer can pass"
+        )
+
+
+def _grades_the_offer(entries: Any, entry: str) -> bool:
+    """Whether a check fails the run when ``entry`` isn't ``completed``: a
+    ``tool_called`` check whose ``tool_names`` is ``entry`` alone, with
+    ``require_success: true`` and the default scope, as an entry's own check
+    or under ``all``, ``sequence`` or ``parallel`` only. Under ``none`` it
+    passes when the offer is missing, and under ``any`` a sibling can pass
+    for it; another tool name beside it, or a scope that drops the entry, lets
+    a run without an offer pass too."""
+
+    def counts(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") in OFFER_GATING_COMPOUNDS:
+            return any(counts(child) for child in node.get("checks") or [])
+        return (
+            node.get("type") == "tool_called"
+            and node.get("tool_names") == [entry]
+            and node.get("require_success") is True
+            and node.get("scope") in (None, OFFER_ENTRY_SCOPE)
+        )
+
+    return isinstance(entries, list) and any(isinstance(e, dict) and counts(e.get("check")) for e in entries)
+
+
+#: The compounds that fail when any child fails, so a gating child still gates.
+OFFER_GATING_COMPOUNDS = frozenset({"all", "sequence", "parallel"})
+#: The scope that reads the harness's own entries (the default).
+OFFER_ENTRY_SCOPE = "router"
 
 
 def _fleet_prompt_placeholders(spec: dict[str, Any], problems: list[str], parked: bool) -> None:
@@ -1861,19 +2408,20 @@ def _model_placeholders(node: Any, where: str, problems: list[str]) -> None:
         _model_placeholders(child, where, problems)
 
 
-def _catalog_roles() -> dict[str, Any]:
+def _catalog_roles() -> Mapping[str, Any]:
     """Roles in bench/tf/fleet/fixtures.json, which owns the vocabulary."""
-    try:
-        data = json.loads(ROLE_CATALOG.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise CaseError(f"{ROLE_CATALOG}: could not be parsed as JSON: {exc}") from exc
-    return data.get("roles") or {}
+    return _cached_role_catalog(ROLE_CATALOG)[0]
 
 
-def _overlay_fixtures() -> list[dict[str, Any]]:
-    """Entries in docs/designs/fleet-fixtures.yaml."""
-    data = _load_yaml(FIXTURES_FILE) or {}
-    return [f for f in (data.get("fixtures") or []) if isinstance(f, dict)]
+@_stat_cache
+def _cached_overlay_fixtures(path: pathlib.Path) -> tuple[Mapping[str, Any], ...]:
+    data = _load_yaml(path) or {}
+    return tuple(_freeze_value(f) for f in (data.get("fixtures") or []) if isinstance(f, dict))
+
+
+def _overlay_fixtures() -> tuple[Mapping[str, Any], ...]:
+    """Entries in bench/fleet-fixtures.yaml."""
+    return _cached_overlay_fixtures(FIXTURES_FILE)
 
 
 def known_fixture_roles() -> set[str]:
@@ -1893,7 +2441,7 @@ def known_fixture_roles() -> set[str]:
 
 
 def fixture_catalog_disagreements() -> list[str]:
-    """Ways docs/designs/fleet-fixtures.yaml can drift from the catalogue.
+    """Ways bench/fleet-fixtures.yaml can drift from the catalogue.
 
     Both files describe the same planted defects, so the failure to design
     against is the two of them calling one fixture by two names -- which is
@@ -1932,7 +2480,7 @@ def fixture_catalog_disagreements() -> list[str]:
     # The other direction for a project-scoped catalogue role: the overlay is
     # where such a role's day-N gate and objects are written down.
     for role, spec in sorted(catalog.items()):
-        if not isinstance(spec, dict):
+        if not isinstance(spec, Mapping):
             problems.append(
                 f"bench/tf/fleet/fixtures.json: {role!r} is not a mapping, so it "
                 "has no cluster_slot, probes or state the runner can read"
@@ -2227,13 +2775,13 @@ def _singular_fixture_roles(node: Any, found: set[str]) -> None:
 def _catalog_slot_roles() -> set[str]:
     """Catalogue roles on a cluster slot: the ones the runner records a slot
     and writes a kubeconfig for."""
-    return {role for role, spec in _catalog_roles().items() if isinstance(spec, dict) and spec.get("cluster_slot") is not None}
+    return {role for role, spec in _catalog_roles().items() if isinstance(spec, Mapping) and spec.get("cluster_slot") is not None}
 
 
 def _catalog_project_roles() -> set[str]:
     """Catalogue roles with `cluster_slot: null`: Compute Engine objects the
     runner probes in the project and publishes with no kubeconfig."""
-    return {role for role, spec in _catalog_roles().items() if isinstance(spec, dict) and spec.get("cluster_slot") is None}
+    return {role for role, spec in _catalog_roles().items() if isinstance(spec, Mapping) and spec.get("cluster_slot") is None}
 
 
 def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) -> None:
@@ -2272,22 +2820,50 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
     if weight is not None and (not isinstance(weight, (int, float)) or weight <= 0):
         problems.append(f"{where}: weight {weight!r} must be a number greater than 0")
 
+    held: set[str] = set()
+    _check_types(entry.get("check"), held)
+    effective = mode if mode is not None else ENTRY_DEFAULT_MODES.get(role)
+    for node_type in sorted(held & ASSERT_ONLY_TYPES):
+        if effective != ENTRY_MODE_ASSERT:
+            problems.append(
+                f"{where}: check '{node_type}' takes a new reading each time it runs, so its entry must be "
+                f"'mode: {ENTRY_MODE_ASSERT}'; this entry's mode is {effective!r}"
+            )
+
 
 def validate_case(
-    name: str, path: pathlib.Path, *, registered: set[str] | None, validated_capabilities: set[str] | None = None
+    name: str,
+    path: pathlib.Path,
+    *,
+    registered: set[str] | None,
+    validated_capabilities: set[str] | None = None,
+    _spec: Any = _UNSET,
 ) -> list[str]:
     """Every problem with one case file, as reader-facing sentences.
 
     ``validated_capabilities`` is the set of case names the presubmit, nightly and fleet-audit lane files
     hold, which a suite case must stay off; None skips that rule."""
     problems: list[str] = []
-    spec = _load_yaml(path)
+    spec = _load_yaml(path) if _spec is _UNSET else _spec
     if not isinstance(spec, dict):
         return [f"{path}: does not parse to a mapping"]
-    _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
-    _profile_directive(spec, problems)
-    _door_ask_directive(spec, problems)
-    _delegating_profile(name, spec, problems)
+    _seed_done_cards(spec, problems)
+    asked = without_seed_directive(spec)
+    _fleet_prompt_placeholders(asked, problems, name in FIXTURE_NOT_READY)
+    _profile_directive(asked, problems)
+    _door_ask_directive(asked, problems)
+    _console_ask_directive(asked, problems)
+    _delegating_profile(name, asked, problems)
+    for entry_name, field, text, derived, stored in shortened_phrase_misses(spec):
+        if (name, text) not in SHORTENED_PHRASE_OK:
+            problems.append(
+                f"check '{entry_name}': {field} entry {text!r} matches the fixture finding id {derived!r} only "
+                f"as derived: the audit stores ids of at most {audit_report_reader().MAX_FINDING_ID} characters "
+                f"and, on a pool project "
+                f"({LONGEST_POOL_PROJECT}), shortens this one to {stored!r}, so the entry never matches a "
+                f"stored report; name a part the shortened id keeps (a namespaced object's namespace, or the head "
+                f"of its object)"
+            )
     for entry_name, audit, field, text in slugless_forbids(spec):
         if (name, text) not in SLUGLESS_FORBID_OK:
             problems.append(
@@ -2573,7 +3149,7 @@ def validate_case(
                     problems.append(
                         f"names fixture role {role!r}, which neither "
                         "bench/tf/fleet/fixtures.json nor "
-                        "docs/designs/fleet-fixtures.yaml defines"
+                        "bench/fleet-fixtures.yaml defines"
                     )
 
     # The verification spec.
@@ -2740,20 +3316,28 @@ def validate_case(
     return problems
 
 
-def greet_phrase_collisions(cases: dict[str, pathlib.Path]) -> dict[str, list[str]]:
+def greet_phrase_collisions(
+    cases: dict[str, pathlib.Path], *, specs: Mapping[str, Any] | None = None
+) -> dict[str, list[str]]:
     """Cases on the greet stack whose phrase is inside another case's prompt.
 
     The plugin takes the first request, in file-name order, whose phrase is in
     the turn's message, so the other case's turn can be greeted with this
     case's variant. Unreadable files are skipped; validate_case reports them.
+    When ``specs`` is given, entries already present in it are reused instead
+    of re-parsing their paths (``validate_all`` passes the specs it parsed,
+    recording ``None`` for unreadable files so they are skipped).
     """
     phrases: dict[str, str] = {}
     prompts: dict[str, str] = {}
     for name, path in cases.items():
-        try:
-            spec = _load_yaml(path)
-        except CaseError:
-            continue
+        if specs is not None and name in specs:
+            spec = specs[name]
+        else:
+            try:
+                spec = _load_yaml(path)
+            except CaseError:
+                continue
         if not isinstance(spec, dict):
             continue
         if isinstance(spec.get("prompt"), str):
@@ -2817,16 +3401,22 @@ def validate_all() -> dict[str, list[str]]:
             ]
         }
     results: dict[str, list[str]] = {}
+    parsed: dict[str, Any] = {}
     cases = bench_cases()
     # The one-lane rule: a suite case named in a roster file runs on two lanes.
     other_lanes = roster_file_cases()
     for name, path in cases.items():
         # One unreadable file must not hide every other case's findings.
         try:
-            results[name] = validate_case(name, path, registered=registered, validated_capabilities=other_lanes)
+            spec = _load_yaml(path)
+            parsed[name] = spec
+            results[name] = validate_case(
+                name, path, registered=registered, validated_capabilities=other_lanes, _spec=spec
+            )
         except CaseError as exc:
+            parsed.setdefault(name, None)
             results[name] = [str(exc)]
-    for name, problems in greet_phrase_collisions(cases).items():
+    for name, problems in greet_phrase_collisions(cases, specs=parsed).items():
         results[name].extend(problems)
     # The retired parking state: a case path inside a roster-file comment. It
     # is a finding against the case when the case exists, and against the
@@ -2981,7 +3571,7 @@ def _not_a_pair(side_a: str, side_b: str, task_files: dict[str, pathlib.Path]) -
             return [f"{case_id}: its task file is not a mapping"]
         cases.append(loaded)
     a, b = cases
-    a_prompt, b_prompt = a.get(PAIR_PROMPT_KEY), b.get(PAIR_PROMPT_KEY)
+    a_prompt, b_prompt = without_seed_directive(a).get(PAIR_PROMPT_KEY), without_seed_directive(b).get(PAIR_PROMPT_KEY)
     if not isinstance(a_prompt, str) or not isinstance(b_prompt, str):
         return [f"a side has no {PAIR_PROMPT_KEY}"]
     problems = []

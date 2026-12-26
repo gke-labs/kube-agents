@@ -24,12 +24,19 @@ func fill(t *testing.T, d *Dispatcher, snap lib.DispatchConfig, profile, tier, k
 	fillChain(t, d, snap, profile, tier, kind, false, n)
 }
 
-// fillChain is fill, saying whether a child is an unattended chain's (#8864).
+// fillChain is fill, saying whether a child is an unattended chain's (#8864);
+// a child is at depth 1.
 func fillChain(t *testing.T, d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool, n int) {
+	t.Helper()
+	fillDepth(t, d, snap, profile, tier, kind, unattendedChain, 1, n)
+}
+
+// fillDepth is fillChain at a given delegation depth (#9355).
+func fillDepth(t *testing.T, d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool, depth, n int) {
 	t.Helper()
 	p, _ := profileOf(snap, profile)
 	for i := 0; i < n; i++ {
-		if h, why := d.reserve(snap, p, tier, kind, fmt.Sprintf("%s-%s-%s-%d-%d", profile, tier, kind, i, len(d.active)), false, unattendedChain); h == nil {
+		if h, why := d.reserve(snap, p, tier, kind, fmt.Sprintf("%s-%s-%s-%d-%d", profile, tier, kind, i, len(d.active)), false, unattendedChain, false, depth); h == nil {
 			t.Fatalf("reserve %s/%s/%s #%d refused: %s", profile, tier, kind, i, why)
 		}
 	}
@@ -40,8 +47,13 @@ func refused(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string)
 }
 
 func refusedChain(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool) string {
+	return refusedDepth(d, snap, profile, tier, kind, unattendedChain, 1)
+}
+
+// refusedDepth is refusedChain at a given delegation depth (#9355).
+func refusedDepth(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool, depth int) string {
 	p, _ := profileOf(snap, profile)
-	h, why := d.reserve(snap, p, tier, kind, "probe", false, unattendedChain)
+	h, why := d.reserve(snap, p, tier, kind, "probe", false, unattendedChain, false, depth)
 	if h != nil {
 		d.release(h, false)
 		return ""
@@ -50,7 +62,8 @@ func refusedChain(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind st
 }
 
 func TestTheTestReservesMatchTheOperatorsExamples(t *testing.T) {
-	for _, tc := range []struct{ ceiling, child, interactive int }{{1, 0, 0}, {2, 1, 0}, {3, 1, 1}, {6, 2, 2}} {
+	t.Parallel()
+	for _, tc := range []struct{ ceiling, child, interactive int }{{1, 0, 0}, {2, 1, 0}, {3, 1, 1}, {6, 2, 2}, {7, 3, 2}, {10, 4, 3}} {
 		c := capsSnapshot(tc.ceiling)
 		if c.ChildReserve != tc.child || c.InteractiveReserve != tc.interactive {
 			t.Errorf("ceiling %d: child %d interactive %d, want %d and %d", tc.ceiling, c.ChildReserve, c.InteractiveReserve, tc.child, tc.interactive)
@@ -65,6 +78,7 @@ func TestTheTestReservesMatchTheOperatorsExamples(t *testing.T) {
 // shared slots and no more; interactive work still gets its 2 reserved, and
 // children their 2.
 func TestCeilingSixKeepsEachReserve(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 2)
@@ -82,27 +96,117 @@ func TestCeilingSixKeepsEachReserve(t *testing.T) {
 }
 
 // Ceiling 6, an unattended chain's children first: they fill the child
-// reserve, then the shared slots, but never the interactive reserve.
+// reserve, then the shared slots but the last (#9355), and never the
+// interactive reserve. The last shared slot stays for a top-level run.
 func TestUnattendedChainChildrenOverflowIntoSharedNotInteractive(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
-	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 4)
-	if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why == "" {
-		t.Fatal("a fifth unattended chain's child took the interactive reserve")
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 3)
+	if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why != "the free slots are reserved for other kinds" {
+		t.Fatalf("a fourth unattended chain's child took the last shared slot or the interactive reserve: %q", why)
 	}
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
 	if why := refused(d, snap, "chat", "unattended", lib.SubmitKindTop); why == "" {
-		t.Fatal("unattended work found a shared slot the children hold")
+		t.Fatal("unattended work found a shared slot past the ceiling's share")
 	}
 	fill(t, d, snap, "chat", "read", lib.SubmitKindTop, 2)
 }
 
-// The CUJ demo (#8864), ceiling 6: a scheduled run's children hold the
-// child reserve and the shared slots; a person's session then delegates a
-// child, which takes the interactive reserve rather than waiting for them.
-func TestAnInteractiveChainsChildIsNotStarvedByAScheduledChain(t *testing.T) {
+// One scheduled run fanning out (#9355), ceiling 6 (child 2, interactive 2,
+// shared 2): the run takes a shared slot, its first two children the child
+// reserve, and its third waits rather than take the last shared slot, which
+// another scheduled run then gets. At shared 1 the children never take the
+// shared slot; at shared 3 they take all but one.
+func TestOneFanOutLeavesASharedSlotForAnotherScheduledRun(t *testing.T) {
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
-	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 4)
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 2)
+	if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why == "" {
+		t.Fatal("a third child took the last shared slot")
+	}
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
+
+	for _, tc := range []struct{ ceiling, children int }{{3, 1}, {9, 3 + 2}} {
+		d := bareDispatcher()
+		snap := capsSnapshot(tc.ceiling)
+		shared := snap.Ceiling - snap.ChildReserve - snap.InteractiveReserve
+		fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, tc.children)
+		if got := tc.children - snap.ChildReserve; got != max(0, shared-1) {
+			t.Fatalf("ceiling %d: the fan-out holds %d shared slots, want %d", tc.ceiling, got, max(0, shared-1))
+		}
+		if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why == "" {
+			t.Fatalf("ceiling %d: a child took the last shared slot", tc.ceiling)
+		}
+		fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
+	}
+}
+
+// A depth-2 scheduled chain at ceiling 6 (#9355) completes. The run holds a
+// shared slot and fans out three children: two in the child reserve, and the
+// third queues, since a child never takes the last shared slot. Each child
+// then delegates one grandchild, which may take that slot, so the chain
+// drains one grandchild at a time instead of waiting out the queue timeout.
+func TestADepthTwoScheduledChainAtCeilingSixDoesNotWedge(t *testing.T) {
+	d := bareDispatcher()
+	snap := capsSnapshot(6)
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 2)
+	if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why == "" {
+		t.Fatal("a third child took the last shared slot")
+	}
+	p, _ := profileOf(snap, "chat")
+	for i := range 2 {
+		g, why := d.reserve(snap, p, "read", lib.SubmitKindChild, fmt.Sprintf("grandchild-%d", i), false, true, false, 2)
+		if g == nil {
+			t.Fatalf("grandchild %d waits behind its own parent: %s", i, why)
+		}
+		if why := refusedDepth(d, snap, "chat", "read", lib.SubmitKindChild, true, 2); why == "" {
+			t.Fatalf("grandchild %d: a second grandchild fit past the ceiling's shares", i)
+		}
+		d.release(g, true)
+	}
+}
+
+// Rule A stands for a depth-1 child, and for a child whose submission names
+// no depth, which reads as 1 (an older gateway's, #9355): neither takes the
+// last shared slot. Only a stamped depth of 2 or more does, and never past
+// the shared slots or the ceiling.
+func TestOnlyAGrandchildTakesTheLastSharedSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		depth int
+		fits  bool
+	}{{"depth 1", 1, false}, {"no depth (older gateway)", chainDepth(&lib.Envelope{Authority: []byte(`{"requester":{"backend":"trigger"}}`)}), false},
+		{"depth 2", 2, true}, {"depth 3", 3, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := bareDispatcher()
+			snap := capsSnapshot(6)
+			fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
+			fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 2)
+			why := refusedDepth(d, snap, "chat", "read", lib.SubmitKindChild, true, tc.depth)
+			if (why == "") != tc.fits {
+				t.Fatalf("the last shared slot: refusal %q, want fits=%v", why, tc.fits)
+			}
+			fillDepth(t, d, snap, "chat", "unattended", lib.SubmitKindTop, false, 1, 1)
+			if why := refusedDepth(d, snap, "chat", "read", lib.SubmitKindChild, true, 5); why == "" {
+				t.Fatal("a grandchild took a slot past the shared ones")
+			}
+		})
+	}
+}
+
+// The CUJ demo (#8864), ceiling 6: a scheduled run's children hold the
+// child reserve and a shared slot, another scheduled run the last shared
+// slot (#9355); a person's session then delegates a child, which takes the
+// interactive reserve rather than waiting for them.
+func TestAnInteractiveChainsChildIsNotStarvedByAScheduledChain(t *testing.T) {
+	t.Parallel()
+	d := bareDispatcher()
+	snap := capsSnapshot(6)
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 3)
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 1)
 	fill(t, d, snap, "tse", "read", lib.SubmitKindChild, 1)
 	// A second person's top-level ask still finds the interactive reserve's other slot.
 	fill(t, d, snap, "chat", "read", lib.SubmitKindTop, 1)
@@ -116,6 +220,7 @@ func TestAnInteractiveChainsChildIsNotStarvedByAScheduledChain(t *testing.T) {
 // does; unattended work never takes what they leave in the interactive
 // reserve.
 func TestInteractiveChainChildrenUseTheInteractiveReserve(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 3)
@@ -134,6 +239,7 @@ func TestInteractiveChainChildrenUseTheInteractiveReserve(t *testing.T) {
 // the interactive reserve, not to the shared slots an unattended child
 // would otherwise have had to take.
 func TestUnattendedChainChildrenAreCountedInTheChildReserveFirst(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 2)
@@ -148,6 +254,7 @@ func TestUnattendedChainChildrenAreCountedInTheChildReserveFirst(t *testing.T) {
 // Ceiling 2 (child 1, interactive 0, shared 1): one top-level task of
 // either side, and its child still runs.
 func TestCeilingTwoLeavesAChildSlot(t *testing.T) {
+	t.Parallel()
 	for _, tier := range []string{"read", "unattended"} {
 		d := bareDispatcher()
 		snap := capsSnapshot(2)
@@ -162,6 +269,7 @@ func TestCeilingTwoLeavesAChildSlot(t *testing.T) {
 // Ceiling 1 (no reserves, one shared slot): one task of any kind, so a
 // parent there can't start a child.
 func TestCeilingOneRunsOneTaskOfAnyKind(t *testing.T) {
+	t.Parallel()
 	for _, tier := range []string{"read", "unattended"} {
 		d := bareDispatcher()
 		snap := capsSnapshot(1)
@@ -177,6 +285,7 @@ func TestCeilingOneRunsOneTaskOfAnyKind(t *testing.T) {
 // A profile's concurrency caps its top-level tasks and, separately, its
 // children.
 func TestProfileConcurrencyCapsEachKind(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(20)
 	fill(t, d, snap, "tse", "read", lib.SubmitKindTop, 2)
@@ -191,6 +300,7 @@ func TestProfileConcurrencyCapsEachKind(t *testing.T) {
 
 // Caps follow the config per decision: raising the ceiling admits at once.
 func TestCapsFollowTheConfig(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(3)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindTop, 2)
@@ -205,6 +315,7 @@ func TestCapsFollowTheConfig(t *testing.T) {
 // Over a cap the task waits: no terminal, not offered, still queued; it runs
 // when a slot frees. Never failed for the cap.
 func TestOverCapStaysQueuedAndRunsLater(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 4, 0, "read")
 	w0 := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)
@@ -236,6 +347,7 @@ func TestOverCapStaysQueuedAndRunsLater(t *testing.T) {
 // the same task id are two entries, each under its own durable with its own
 // reason, and clearing or offering one leaves the other.
 func TestWaitingIsKeptPerDurableForASharedTaskID(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	a := holdKey{"tse", "read", lib.SubmitKindTop, "task-1"}
 	b := holdKey{"tse2", "read", lib.SubmitKindTop, "task-1"}

@@ -3,7 +3,7 @@
 
 WARNING: global.imageRegistry is set ({{ include "kube-agents.imageRegistry" . }}),
 but global.thirdPartyImageRegistry is empty. Third-party images (LiteLLM,
-fluent-bit, the NATS bus, the GitHub token minter and Hindsight)
+fluent-bit, the NATS bus and Hindsight)
 will still be pulled from their upstream public registries. If this cluster
 is restricted or air-gapped, set global.thirdPartyImageRegistry (commonly the
 same prefix) to pull them from your mirror too — see the chart README.
@@ -22,7 +22,7 @@ hindsight.api.networkPolicy.enabled=false or name the gateway in
 hindsight.api.networkPolicy.additionalEgress, and leave this one on.
 {{- end }}
 {{- $releaseDigests := (.Files.Get "release-digests.yaml" | fromYaml) | default dict }}
-{{- if and .Values.platformAgent.enabled $releaseDigests.images }}
+{{- if and .Values.platformAgent.enabled (kindIs "map" $releaseDigests.images) $releaseDigests.images }}
 {{- $defaultWorkerImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/a2a-worker" "tag" "" "name" "a2a-worker") | fromJson }}
 
 {{- if $defaultWorkerImage.pinned }}
@@ -108,7 +108,8 @@ the first model call.{{ else }}; none is named, so the gateway has no credential
 model-provider key (ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY).{{ end }}
 {{- if .Values.platformAgent.credentials.create }}
 This release created it from platformAgent.credentials.data, generating
-SESSION_KV_API_KEY and SESSION_KV_SALT (preserved across upgrades).
+API_SERVER_KEY, SESSION_KV_API_KEY and SESSION_KV_SALT where data has none
+(preserved across upgrades).
 {{- else }}
 Two further keys are read from the same Secret: SESSION_KV_API_KEY and
 SESSION_KV_SALT. Without them the agent still starts, but the in-pod

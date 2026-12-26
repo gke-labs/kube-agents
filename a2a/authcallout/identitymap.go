@@ -93,6 +93,17 @@ type Identity struct {
 	// ServiceAccount is the full TokenReview username this entry matches.
 	ServiceAccount string `json:"serviceAccount"`
 
+	// Audience is the extra token audience this entry matches, and empty for
+	// the primary (bus) audience, which is what every entry meant before
+	// audiences keyed the map. The map is keyed on (ServiceAccount,
+	// Audience): one ServiceAccount may hold an entry per audience, so a
+	// container that alone mounts a token for an extra audience is a
+	// principal of its own beside the pod's (see NewTokenValidator). An entry
+	// for an extra audience narrows on nothing: narrowing derives the user
+	// from the pod or the task, which the pod's primary entry already does,
+	// and two entries deriving one user would share its inbox.
+	Audience string `json:"audience,omitempty"`
+
 	// User is the NATS user name issued for this identity. It is not
 	// decoration: the grant lists carry a per-user inbox prefix
 	// (_INBOX.<user>.>), and a client must set a matching custom inbox
@@ -233,26 +244,31 @@ func (m *IdentityMap) validate() error {
 
 // validateIdentities checks every entry and the set: once per shard at parse,
 // and once more over the joined shards at assembly, since two shards can each
-// be sound and still name one ServiceAccount between them.
+// be sound and still name one (ServiceAccount, audience) between them.
 func validateIdentities(identities []Identity) error {
-	seenSA := make(map[string]bool, len(identities))
+	type saAudience struct{ serviceAccount, audience string }
+	seenSA := make(map[saAudience]bool, len(identities))
 	seenUser := make(map[string]bool, len(identities))
 	for i, id := range identities {
 		if err := id.validate(); err != nil {
 			return fmt.Errorf("identity %d: %w", i, err)
 		}
-		// Two entries for one ServiceAccount would make the grant set a
+		// Two entries for one (ServiceAccount, audience) would make the grant set a
 		// function of map order, and two ServiceAccounts sharing a NATS
 		// user would silently re-create the shared-credential problem
 		// the callout exists to end — the second one also collides on
 		// the first one's inbox prefix.
-		if seenSA[id.ServiceAccount] {
+		key := saAudience{id.ServiceAccount, id.Audience}
+		if seenSA[key] {
+			if id.Audience != "" {
+				return fmt.Errorf("identity %d: duplicate serviceAccount %q for audience %q", i, id.ServiceAccount, id.Audience)
+			}
 			return fmt.Errorf("identity %d: duplicate serviceAccount %q", i, id.ServiceAccount)
 		}
 		if seenUser[id.User] {
 			return fmt.Errorf("identity %d: duplicate user %q", i, id.User)
 		}
-		seenSA[id.ServiceAccount] = true
+		seenSA[key] = true
 		seenUser[id.User] = true
 	}
 	// A dispatcher's bucket connections take the users <user>-b<n>, each with
@@ -299,6 +315,14 @@ func (id Identity) validate() error {
 	}
 	if id.User == "" {
 		return fmt.Errorf("serviceAccount %q has no user", id.ServiceAccount)
+	}
+	if id.Audience != "" {
+		if strings.TrimSpace(id.Audience) != id.Audience {
+			return fmt.Errorf("serviceAccount %q names audience %q, which is padded", id.ServiceAccount, id.Audience)
+		}
+		if id.Narrowing != "" {
+			return fmt.Errorf("serviceAccount %q names audience %q and narrowing %q; an extra audience's entry narrows on nothing", id.ServiceAccount, id.Audience, id.Narrowing)
+		}
 	}
 	// The user becomes the `_INBOX.<user>.>` prefix, and reservedAs compares
 	// pod names against it byte for byte. A dotted user `a.b` would sit inside
@@ -453,13 +477,16 @@ func AssembleIdentityMap(shards []*IdentityMap) (*IdentityMap, error) {
 	return m, nil
 }
 
-// Lookup returns the identity mapped to a TokenReview username. The bool
+// Lookup returns the identity mapped to a TokenReview username and the extra
+// audience its token was bound to (Attested.Audience: empty for the primary
+// one). An entry for another audience of the same ServiceAccount is not a
+// match: that is the whole of what keying on the audience buys. The bool
 // result distinguishes an unmapped identity — which the callout refuses
 // outright — from a mapped one, and callers must not treat a zero Identity as
 // a usable grant set.
-func (m *IdentityMap) Lookup(serviceAccount string) (Identity, bool) {
+func (m *IdentityMap) Lookup(serviceAccount, audience string) (Identity, bool) {
 	for _, id := range m.Identities {
-		if id.ServiceAccount == serviceAccount {
+		if id.ServiceAccount == serviceAccount && id.Audience == audience {
 			return id, true
 		}
 	}

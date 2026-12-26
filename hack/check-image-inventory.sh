@@ -56,8 +56,15 @@ readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
 # of the manifest the tag named when the pin was written. A tag alone is
 # whatever the registry serves under it on the day of the pull: an upstream
 # that rebuilds a tag in place, or one that loses control of it, changes what
-# an install runs with no change in this repository.
-readonly DIGEST_PINNED_ORIGINS="third-party"
+# an install runs with no change in this repository. A build-time entry is a
+# base or a builder of the images this repository builds, so its tag alone
+# changes what a release ships in the same way. A digest also holds an entry
+# to the packages of the day it was read: the weekly pin report
+# (scripts/image_pin_report.py) marks a pin whose tag has another digest now,
+# and the refresh moves it (docs/pull-request-workflow.md, "Refresh cadence").
+# Such a build-time pin is due at once; a third-party one when it is older
+# than the cadence.
+readonly DIGEST_PINNED_ORIGINS="third-party build-time"
 readonly DIGEST_PIN_RE='^[^@:]+@sha256:[0-9a-f]{64}$'
 # What the jq program of check 0b prints for a field the entry does not have,
 # an empty name included: `read` folds two tabs in a row into one and drops a
@@ -143,7 +150,7 @@ fail() {
   status=1
 }
 
-for tool in jq helm; do
+for tool in jq helm git; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "ERROR: $tool is required to check the image inventory." >&2
     exit 1
@@ -206,8 +213,8 @@ unknown_origins="$(jq -r '.images[].origin | select(. != "first-party" and . != 
 #     `tag@sha256:<digest>`: its own `tag`, or the value its `tagFrom` points
 #     at. The checks below hold each copy to the inventory byte for byte, so a
 #     digest that is in the inventory is in the chart value, the compiled
-#     constant and the example manifest too. First-party images are not here:
-#     the release sets their tag.
+#     constant, the example manifest and the Dockerfile ARG default too.
+#     First-party images are not here: the release sets their tag.
 # ---------------------------------------------------------------------------
 check_digest_pins() {
   local name origin pin file key
@@ -230,78 +237,15 @@ check_digest_pins() {
 check_digest_pins
 
 # ---------------------------------------------------------------------------
-# 1. Build-time base images: the ARG defaults are what a plain `docker build`
-#    pulls, so they are the pins the inventory must mirror.
+# 1. Build-time base images: scripts/check_dockerfile_sources.py (run beside
+#    this script by `make images-check`) parses every tracked Dockerfile and
+#    holds every FROM against images.json's build-time pins. Plugin and
+#    persona Dockerfiles also carry a fixed three-line crane contract below.
 # ---------------------------------------------------------------------------
-check_base_image() {
-  local name=$1 dockerfile=$2 image_arg=$3 version_arg=$4
-  local want_repo want_tag got_repo got_tag
-  want_repo="$(normalise "$(repo_of "$name")")"
-  want_tag="$(pin_of "$name")"
-  got_repo="$(normalise "$(arg_default "$dockerfile" "$image_arg")")"
-  got_tag="$(arg_default "$dockerfile" "$version_arg")"
-
-  [ "$got_repo" = "$want_repo" ] ||
-    fail "$dockerfile: ARG $image_arg defaults to '${got_repo:-<unset>}', but $INVENTORY has '$want_repo' for '$name'."
-  [ "$got_tag" = "$want_tag" ] ||
-    fail "$dockerfile: ARG $version_arg defaults to '${got_tag:-<unset>}', but $INVENTORY pins '$name' at '$want_tag'."
-}
-
-check_base_image envoy deploy/docker/Dockerfile ENVOY_IMAGE ENVOY_VERSION
-check_base_image golang deploy/docker/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image golang deploy/kube-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static deploy/kube-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-# The stock proxy image is built and published but no install pulls it, so it has
-# no first-party inventory entry (nothing should mirror it); its bases are held here.
-check_base_image golang deploy/k8s-api-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static deploy/k8s-api-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-# The sandbox's yq-builder stage compiles yq from its upstream Go module with the
-# same builder. No check_go_directive call follows for it: the module is not of
-# this repository, and tests/test_sandbox_yq_from_source.py holds the stage's
-# GOTOOLCHAIN line and its Go floor.
-check_base_image golang deploy/sandbox/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-# The a2a images. All parameterize their builder bases: the auth callout and
-# the gateway already did, the worker arrived with #1334, and the capability
-# verifier is added here, and the AgentProfile dispatcher and the tools image
-# beside them.
-check_base_image golang a2a/Dockerfile.authcallout GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.authcallout DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.gateway GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.gateway DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.verifier GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.verifier DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.dispatcher GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.dispatcher DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
-check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
-check_base_image golang a2a/Dockerfile.tools GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.tools DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.teams-inbound DISTROLESS_IMAGE DISTROLESS_VERSION
-# The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge): the bridge binary
-# on the distroless base, like the a2a images above. The image itself is a
-# first-party inventory entry (hermes-bridge), published by the release
-# workflow beside the A2A images, and the operator renders it under next
-# (check 2 holds its compiled name).
-check_base_image golang a2a/Dockerfile.hermes-bridge GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE DISTROLESS_VERSION
-# The GHES proxy, an eval fixture (hack/ghes-proxy/README.md): built and
-# deployed by hand or by an eval lane, never by an install.
-check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-# The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
-# built by hand or by an eval lane, never by an install.
-check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
-# rather than an ARG pair, so the ARG check above never reaches them. This
+# rather than an ARG pair, so the ARG check in scripts/check_dockerfile_sources.py
+# skips them. This
 # fence does not parse Dockerfiles and carries no grammar of its own: a plugin
 # Dockerfile is exactly `FROM <ref>`, the upgrade line DEBIAN_UPGRADE_RUN and
 # `COPY <src> /`, so once comment and blank lines are dropped the remainder
@@ -376,6 +320,7 @@ check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/
+check_literal_from debian a2a/Dockerfile.persona-triage . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -441,32 +386,33 @@ check_go_directive() {
     fail "$dockerfile: ARG $version_arg defaults to '$builder_tag' (Go $builder_ver), below the 'go $directive' floor in $go_mod, so the image build fails under $GOTOOLCHAIN_PIN."
 }
 
-check_go_directive deploy/docker/Dockerfile GOLANG_VERSION
-check_go_directive deploy/docker/Dockerfile GOLANG_VERSION hack/licenses/go.mod
-check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION kube-proxy/go.mod
-check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION hack/licenses/go.mod
-check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION k8s-api-proxy/go.mod
-check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION hack/licenses/go.mod
-check_go_directive k8s-operator/Dockerfile GOLANG_VERSION
-check_go_directive a2a/Dockerfile.authcallout GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.verifier GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.dispatcher GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
-# The worker's build stage also builds go-licenses from this module.
-check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
-check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
-check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
-check_go_directive a2a/Dockerfile.web-console GOLANG_VERSION a2a/go.mod
+# Every tracked Dockerfile declaring ARG GOLANG_VERSION is checked against its
+# sibling go.mod if present, else GO_MOD; every tracked go.mod is also checked
+# against k8s-operator/Dockerfile so modules without a co-located Dockerfile
+# (such as kube-proxy, k8s-api-proxy, and hack/licenses) stay tied to the
+# Go builder major.minor.
+check_all_go_directives() {
+  local df go_mod checked=0
+  while IFS= read -r df; do
+    [ -n "$df" ] || continue
+    go_mod="$(dirname "$df")/go.mod"
+    [ -f "$go_mod" ] || go_mod="$GO_MOD"
+    check_go_directive "$df" GOLANG_VERSION "$go_mod"
+    checked=$((checked + 1))
+  done < <(git grep -l -E -e '^ARG GOLANG_VERSION(=|$)' -- '*Dockerfile*' ':(glob)**/Containerfile' ':!*.dockerignore')
+  [ "$checked" -gt 0 ] ||
+    fail "check_all_go_directives found no Dockerfile declaring ARG GOLANG_VERSION."
+  while IFS= read -r go_mod; do
+    [ -n "$go_mod" ] || continue
+    check_go_directive k8s-operator/Dockerfile GOLANG_VERSION "$go_mod"
+  done < <(git ls-files -- ':(glob)**/go.mod')
+}
+check_all_go_directives
 
 # hermes-agent is the one base image whose tag lives outside the Dockerfile —
 # the release workflows read tags.env — so the inventory points at that file
-# rather than copying the value. Check the pointer still resolves.
-hermes_repo="$(normalise "$(arg_default deploy/docker/Dockerfile HERMES_AGENT_IMAGE)")"
-[ "$hermes_repo" = "$(normalise "$(repo_of hermes-agent)")" ] ||
-  fail "deploy/docker/Dockerfile: ARG HERMES_AGENT_IMAGE defaults to '$hermes_repo', but $INVENTORY has '$(repo_of hermes-agent)'."
+# rather than copying the value. Check the pointer still resolves (its
+# HERMES_AGENT_IMAGE FROM reference is checked by scripts/check_dockerfile_sources.py).
 
 jq -r '.images[] | select(.tagFrom) | "\(.name)\t\(.tagFrom.file)\t\(.tagFrom.key)"' "$INVENTORY" |
   while IFS=$'\t' read -r name file key; do
@@ -644,8 +590,9 @@ bus_image_env_refs() {
 # Every third-party reference reaches that branch (check 0b): the `image:`
 # fields and the *_IMAGE env vars of the default render carry their digests,
 # and the mirrored render drops them, since `make mirror-images` pushes by tag.
-# The GitHub token minter and the Hindsight pair reach it through their
-# toggles' default renders, and the NATS hops through A2A_NATS_HOP_IMAGES,
+# The Hindsight pair reaches it through its toggle's default render (the
+# GitHub token minter, behind its own toggle, is a first-party image with no
+# pin), and the NATS hops through A2A_NATS_HOP_IMAGES,
 # which check 3e holds to their pins. The cert-manager entries are in no
 # render of this chart: check 6 holds them.
 split_ref() {

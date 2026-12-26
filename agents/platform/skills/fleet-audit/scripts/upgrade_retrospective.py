@@ -314,6 +314,12 @@ LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or s
 EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
 EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
+EXPORT_DIFFERS_TEXT = (
+    "{stream}'s seed in the audit-report store isn't this file store's: {records}. A seed is written once, so "
+    "nothing written; export from the file store the stored seed came from, or leave it"
+)
+EXPORT_DIFFERS_RECORD_TEXT = "{run} sha256 {stored} stored, {local} here"
+EXPORT_SUPERSEDED_TEXT = "{stream} has had a completed scheduled run, so the audit-report store no longer takes or serves its seed; nothing written"
 REPORT_IS_LINK_TEXT = "--report must not be named {name}: that is the link a full run points at the newest report"
 LOCK_HELD_TEXT = "another retrospective run holds {path} since {since}; waited {minutes} min for it; nothing written"
 # `--probe-lock`, the SOP's probe before `start`: a non-blocking flock attempt
@@ -1372,6 +1378,19 @@ NO_OPERATION_LINE = "no upgrade operation in the window"
 # and its cluster's settled operations wait with it, so one review covers
 # the whole upgrade.
 AFTER_UPGRADE_SETTLE = timedelta(minutes=15)
+# Profile work: each cluster child records the second it selected on
+# (`clock`), and the merge selects that cluster on it, so an operation whose
+# end the settle floor or `since`'s start passes between the child's second
+# and the parent's sits on the same side of that edge for both. The parent's
+# task deadline is pinned below this age by a test. A record's clock may run this far
+# ahead of the parent's (two pods' clocks) and be this much older (the
+# parent's task deadline, 3600 s on the canary row, with room); outside that,
+# the record is that cluster's gap.
+CHILD_CLOCK_AHEAD_TOLERANCE = timedelta(minutes=5)
+CHILD_CLOCK_MAX_AGE = timedelta(hours=2)
+CHILD_CLOCK_UNREADABLE_TEXT = "the review's clock is not a timestamp"
+CHILD_CLOCK_AHEAD_TEXT = "the review's clock {clock} is ahead of the parent's {now}"
+CHILD_CLOCK_STALE_TEXT = "the review's clock {clock} is older than this run could have delegated it ({now})"
 AFTER_UPGRADE_WITH_FULL_TEXT = "--after-upgrade is a scoped run and cannot be combined with --full"
 AFTER_UPGRADE_WITH_CLUSTER_TEXT = "--after-upgrade finds its clusters from the operations listing and the ledger and cannot be combined with --cluster"
 # The route selects by the reviewed-operations record, which a full run prunes
@@ -1421,12 +1440,17 @@ MONITORING_PAGES_MAX = 10
 HTTP_OK = 200
 LOG_BYTES_METRIC = "logging.googleapis.com/byte_count"
 LOG_BYTES_RESOURCE_TYPE = "k8s_container"
-LOG_VOLUME_FILTER_FORMAT = 'metric.type="{metric}" AND resource.type="{resource}" AND resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
+LOG_VOLUME_FILTER_FORMAT = 'metric.type="{metric}" AND resource.type="{resource}" AND resource.labels.project_id="{project}" AND resource.labels.cluster_name="{cluster}" AND resource.labels.location="{location}"'
 LOG_VOLUME_WINDOW = timedelta(days=7)
 LOG_VOLUME_ALIGNMENT = f"{int(LOG_VOLUME_WINDOW.total_seconds())}s"
 LOG_VOLUME_ALIGNER = "ALIGN_SUM"
 LOG_VOLUME_REDUCER = "REDUCE_SUM"
-LOG_VOLUME_GROUP_BY = ("resource.labels.namespace_name", "resource.labels.container_name")
+# The three cluster labels too: while the install excludes a cluster, the
+# broker passes a series only when its labels name the task's cluster.
+LOG_VOLUME_GROUP_BY = (
+    "resource.labels.namespace_name", "resource.labels.container_name",
+    "resource.labels.project_id", "resource.labels.location", "resource.labels.cluster_name",
+)
 LOG_VOLUME_NAMESPACE_LABEL = "namespace_name"
 LOG_VOLUME_CONTAINER_LABEL = "container_name"
 # Both must hold for a breach: at least this many times the week before, and
@@ -1929,8 +1953,12 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     `report-seed`, which a profile run reads until a run of its own saves a
     record. The file store is read as a run reads it: under the lock, and
     refused where a run would refuse it (a crash record, guards absent beside
-    a ledger, a reset pending its baseline). Safe to retry: each record the
-    store lacks is written, and one already there is left as it is.
+    a ledger, a reset pending its baseline). Safe to retry from the same
+    files: each record the store lacks is written, and one already there with
+    these bytes is left as it is. A stored seed with other bytes (the files
+    moved on since, or another store) stops the export with both digests and
+    nothing written (#10820), and once one of the stream's scheduled runs has
+    completed the store takes no seed at all.
     """
     _sibling_scripts()
     import audit_report  # noqa: PLC0415
@@ -1961,11 +1989,28 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
         store = report_status.BrokerReportStore(os.environ.get(report_status.BROKER_URL_ENV, ""))
         repo = audit_report.shadow_store_repo(AUDIT_ID)
         records = run_records(report_status.SEED_RUN, ledger, guards, markdown, index)
+        # Every stored seed is compared before anything is written (#10820): a
+        # retry whose files moved on since would otherwise report the seed as
+        # done while the store holds another one, and write half of a pair.
+        stored = {prefix: store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) for prefix, _ in records}
+        differs = [
+            EXPORT_DIFFERS_RECORD_TEXT.format(
+                run=f"{prefix}{report_status.SEED_RUN}",
+                stored=hashlib.sha256(stored[prefix]).hexdigest(),
+                local=hashlib.sha256(data).hexdigest(),
+            )
+            for prefix, data in records
+            if stored[prefix] is not None and stored[prefix] != data
+        ]
+        if differs:
+            return EXIT_USAGE, EXPORT_DIFFERS_TEXT.format(stream=stream, records="; ".join(differs))
         written = []
         for prefix, data in records:
-            if store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) is None:
+            if stored[prefix] is None:
                 store.write_run_record(prefix, stream, repo, report_status.SEED_RUN, data)
                 written.append(prefix)
+    except report_status.SeedSuperseded:
+        return EXIT_USAGE, EXPORT_SUPERSEDED_TEXT.format(stream=stream)
     except (StateUnreadable, PermissionError, OSError, ValueError, report_status.ReportStoreError) as exc:
         return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
     except Exception as exc:  # noqa: BLE001 -- the install's key unreadable: one line, never a traceback
@@ -2360,23 +2405,27 @@ class Selection(NamedTuple):
     operations: list[dict]
 
 
-def select_clusters(clusters: list[dict], ledger: dict, operations: list[dict], *, since: datetime, forced: set[str], widen: bool = False, after_upgrade: bool = False, now: datetime | None = None) -> tuple[list[Selection], list[dict], list[dict]]:
+def select_clusters(clusters: list[dict], ledger: dict, operations: list[dict], *, since: datetime, forced: set[str], widen: bool = False, after_upgrade: bool = False, now: datetime | None = None, clocks: Mapping[str, tuple[datetime, datetime]] | None = None) -> tuple[list[Selection], list[dict], list[dict]]:
     """Which clusters this run reviews, and why; the rest as unchanged rows;
     and the clusters an operation still in flight, or one that reached DONE
     inside the settle floor, holds back until the next run. Only an operation
     that ended, inside the window, counts, and the floor applies on every
     route. The after-upgrade route selects by operations alone: one that
     reached DONE at least `AFTER_UPGRADE_SETTLE` before the run and that the
-    ledger does not list as reviewed."""
+    ledger does not list as reviewed. `clocks` gives a cluster its own
+    (now, since): the parent's merge selects each cluster on the second its
+    child selected on, so the settle floor and the window agree with it."""
     by_target: dict[tuple[str, str, str], list[dict]] = {}
     for op in operations:
         target = parse_target_link(op.get("targetLink", ""))
         if target and op.get("operationType") in UPGRADE_OPERATION_TYPES:
             by_target.setdefault((op.get("project") or "", target[0], target[1]), []).append(op)
-    settle_floor = (now or now_utc()) - AFTER_UPGRADE_SETTLE
+    run_now = now or now_utc()
     selected, unchanged, upgrading = [], [], []
     for cluster in clusters:
         key = cluster_key(cluster["project"], cluster["location"], cluster["name"])
+        cluster_now, cluster_since = (clocks or {}).get(key, (run_now, since))
+        settle_floor = cluster_now - AFTER_UPGRADE_SETTLE
         cluster_ops = by_target.get((cluster["project"], cluster["location"], cluster["name"]), [])
         in_flight = [op for op in cluster_ops if _op_in_flight(op)]
         if in_flight:
@@ -2389,11 +2438,11 @@ def select_clusters(clusters: list[dict], ledger: dict, operations: list[dict], 
         entry = record if record.get("last_run") else None
         current = versions_of(cluster)
         reasons: list[str] = []
-        window_start = since
-        last_run = since
+        window_start = cluster_since
+        last_run = cluster_since
         if entry is not None:
-            last_run = parse_ts(entry.get("last_run")) or since
-            window_start = min(last_run, since) if (key in forced or widen) else last_run
+            last_run = parse_ts(entry.get("last_run")) or cluster_since
+            window_start = min(last_run, cluster_since) if (key in forced or widen) else last_run
         ops = sorted(
             (op for op in cluster_ops if (op.get("status") or "") == OPERATION_TERMINAL_STATUS and _op_end(op) and _op_end(op) >= window_start),
             key=lambda op: op.get("startTime") or "",
@@ -5236,11 +5285,11 @@ def bytes_text(count: float | int) -> str:
     return f"{int(value)} {unit}" if unit == BYTES_UNITS[0] else f"{value:.1f} {unit}"
 
 
-def log_volume_params(cluster_name: str, location: str, start: datetime, end: datetime) -> dict:
+def log_volume_params(project: str, cluster_name: str, location: str, start: datetime, end: datetime) -> dict:
     """The timeSeries.list query for one week of ingestion bytes per
     namespace and container: one point per series over the whole interval."""
     return {
-        "filter": LOG_VOLUME_FILTER_FORMAT.format(metric=LOG_BYTES_METRIC, resource=LOG_BYTES_RESOURCE_TYPE, cluster=cluster_name, location=location),
+        "filter": LOG_VOLUME_FILTER_FORMAT.format(metric=LOG_BYTES_METRIC, resource=LOG_BYTES_RESOURCE_TYPE, project=project, cluster=cluster_name, location=location),
         "interval.startTime": fmt_ts(start),
         "interval.endTime": fmt_ts(end),
         "aggregation.alignmentPeriod": LOG_VOLUME_ALIGNMENT,
@@ -5303,8 +5352,8 @@ def fetch_log_volume(session: SessionFn | None, project: str, cluster_name: str,
     once now has passed its end. `error` is set when either read failed."""
     after_end = last_end + LOG_VOLUME_WINDOW
     complete = now >= after_end
-    before_params = log_volume_params(cluster_name, location, first_start - LOG_VOLUME_WINDOW, first_start)
-    after_params = log_volume_params(cluster_name, location, last_end, min(after_end, now))
+    before_params = log_volume_params(project, cluster_name, location, first_start - LOG_VOLUME_WINDOW, first_start)
+    after_params = log_volume_params(project, cluster_name, location, last_end, min(after_end, now))
     out = {"before_start": fmt_ts(first_start - LOG_VOLUME_WINDOW), "first_start": fmt_ts(first_start), "last_end": fmt_ts(last_end), "after_end": fmt_ts(after_end), "after_complete": complete, "before_total": 0, "after_total": 0, "rows": [], "error": None, "requests": [before_params, after_params]}
     if session is None:
         out["error"] = NO_MONITORING_SESSION_TEXT
@@ -6714,7 +6763,7 @@ def _skews_first_seen(previous: dict | None, symptoms: list[str] | None, seen_at
     return {key: previous.get(key) or seen_at for key in (symptoms or []) if marker in key}
 
 
-def ledger_after(ledger: dict, reviews: list[dict], clusters: list[dict], seen_at: str, operations: dict[str, list[dict]] | None = None, removed: set[str] | None = None, skip: set[str] | None = None, refreshed: dict[str, list[str]] | None = None, advance: bool = True, attempted: set[str] | None = None, route: str = ROUTE_FULL, since: datetime | None = None, outside: set[str] | None = None) -> dict:
+def ledger_after(ledger: dict, reviews: list[dict], clusters: list[dict], seen_at: str, operations: dict[str, list[dict]] | None = None, removed: set[str] | None = None, skip: set[str] | None = None, refreshed: dict[str, list[str]] | None = None, advance: bool = True, attempted: set[str] | None = None, route: str = ROUTE_FULL, since: datetime | None = None, outside: set[str] | None = None, sinces: Mapping[str, datetime] | None = None) -> dict:
     """Every enumerated cluster's current versions; `last_run` moves only for
     a cluster this run reviewed in full, so a failed or partial read is
     retried next time (`partial_read` records the attempt and re-selects
@@ -6731,8 +6780,11 @@ def ledger_after(ledger: dict, reviews: list[dict], clusters: list[dict], seen_a
     recorded_in_full = reviewed - (outside or set())
 
     def floor_of(key: str) -> datetime | None:
+        # A merged cluster's window hangs off its child's clock (`sinces`),
+        # as its selection did, so what the child reviewed stays recorded.
+        start = (sinces or {}).get(key, since)
         last = parse_ts((entries.get(key) or {}).get("last_run"))
-        return min(since, last) if since and last else since
+        return min(start, last) if start and last else start
 
     partial = {r["cluster"] for r in reviews if r["partial"] and not r["reviewed"]} - (skip or set()) - (outside or set())
     # The gate of every cluster reviewed with an operation in the window,
@@ -6820,6 +6872,10 @@ class Reads(NamedTuple):
     # with the reason, so the manifest names that cluster even when no
     # ledger entry or listing carries it.
     refused: Mapping[str, str] = MappingProxyType({})
+    # The parent's replay alone: the second each accepted record's child
+    # selected on (its `clock`), which `select_clusters` selects that
+    # cluster on.
+    clocks: Mapping[str, datetime] = MappingProxyType({})
 
 
 def live_reads() -> Reads:
@@ -7027,7 +7083,10 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
                 # run, so the manifest carries the cluster gate-failed with it.
                 failed_reads.append(LISTING_FAILED_TEXT.format(cluster=key, error=_listing_error(project, failed_reads)))
 
-    selected, unchanged, upgrading = select_clusters(clusters, ledger, operations, since=since, forced=forced, widen=bool(args.since), after_upgrade=after_upgrade, now=now)
+    # The parent's merge selects each cluster on its child's second, and
+    # `since` from it; a run that reads has no clocks and uses its own.
+    clocks = {key: (clock, parse_since(args.since, clock)) for key, clock in reads.clocks.items()}
+    selected, unchanged, upgrading = select_clusters(clusters, ledger, operations, since=since, forced=forced, widen=bool(args.since), after_upgrade=after_upgrade, now=now, clocks=clocks)
     # Reviews in a fixed order, the cluster reviewed longest ago first (one
     # never reviewed before any other), so the tail the deadline cuts rotates.
     selected.sort(key=lambda s: ((((ledger.get("clusters") or {}).get(s.key) or {}).get("last_run")) or "", s.key))
@@ -7313,7 +7372,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             errors.append(listing_errors.get(project) or f"{OPERATIONS_READ} list failed")
         if errors:
             row["limitations"] = "reads that failed: " + "; ".join(errors)
-    new_ledger = ledger_after(ledger, reviews, clusters, seen_at, {s.key: s.operations for s in read}, removed, {row["cluster"] for row in upgrading} | set(deferred), refreshed_baselines, advance=not scoped, attempted={s.key for s in read}, route=route, since=since, outside=outside)
+    new_ledger = ledger_after(ledger, reviews, clusters, seen_at, {s.key: s.operations for s in read}, removed, {row["cluster"] for row in upgrading} | set(deferred), refreshed_baselines, advance=not scoped, attempted={s.key for s in read}, route=route, since=since, outside=outside, sinces={key: cluster_since for key, (_, cluster_since) in clocks.items()})
     new_ledger[LEDGER_PROJECTS_KEY] = sorted(new_fleet)
     # A pending gate on an unchanged cluster is read again from its ledger
     # anchors on a full run, inside the budget; the verdict and the family
@@ -7732,8 +7791,9 @@ def reset_ledger(store: Path, now: datetime, ledger_path: Path | None = None, gu
 
 CLUSTER_REVIEW_KIND = "upgrade-retrospective-cluster-review"
 # Version 2 carries the reads compressed (`_encode_calls`): a live lane
-# cluster's reads came to 66 KB as JSON, over the cap below.
-CLUSTER_REVIEW_VERSION = 2
+# cluster's reads came to 66 KB as JSON, over the cap below. Version 3
+# carries the child's `clock` (CHILD_CLOCK_MAX_AGE).
+CLUSTER_REVIEW_VERSION = 3
 CLUSTER_REVIEW_PREFIX = "UPGRADE_RETROSPECTIVE_REVIEW "
 STATE_SLICE_KIND = "upgrade-retrospective-state-slice"
 STATE_SLICE_PREFIX = "UPGRADE_RETROSPECTIVE_SLICE "
@@ -7754,9 +7814,85 @@ MERGE_FAILED_TEXT = "the merge could not use the children's reviews ({error}); n
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
+# Printed after the slice lines: the step the parent takes next, so it is the
+# last thing in the parent's context when it chooses its next tool call.
+SLICES_NEXT_STEP_PREFIX = "NEXT STEP:"
+SLICES_NEXT_STEP_FORMAT = (
+    SLICES_NEXT_STEP_PREFIX + " delegate now, before you open any skill reference or read any file. "
+    "Call the delegate tool once, with {count} cluster task(s), one for each slice line above, "
+    "each task's text the cluster-review command your instructions give with that cluster's slice line exactly as printed. "
+    "Read nothing and run nothing else until every result is in; the findings-document reference is for after the merge."
+)
+# Task files: on a worker whose delegate tool takes text_file, each child's
+# whole task text goes to a file in the worker's delegate task directory, and
+# the parent's delegate call names the file instead of carrying the slice
+# (#8843, #9058). The worker adapter names the directory in
+# DELEGATE_TASK_DIR_ENV on a delegating turn, and that is the sign: the
+# adapter and this collector ship in one image, so with it set the tool
+# reads text_file, and without it (an older adapter, or no delegate tool)
+# --slices prints slice lines as before. The prompt names both forms and
+# passes no flag, so any operator works with either image. The worker's
+# delegate tool reads the file and sends its text as the task's, so the child
+# gets the same task; the parent's call shrinks from kilobytes per cluster,
+# which it would otherwise copy token by token, to a path. The directory and
+# its rules are the worker adapter's (a2a/worker-adapter/delegatetaskfile.go):
+# only a file directly inside the directory DELEGATE_TASK_DIR_ENV names
+# (DELEGATE_TASK_DIR_DEFAULT, the adapter's default, on a pod that runs one
+# task; a sibling of it per turn on a reused pod), named by
+# DELEGATE_TASK_FILE_NAME, owned by the worker and at most DELEGATE_TEXT_CAP
+# bytes, is read.
+DELEGATE_TASK_DIR_ENV = "A2A_DELEGATE_TASK_DIR"
+DELEGATE_TASK_DIR_DEFAULT = "/scratch/delegate-tasks"
+DELEGATE_TASK_FILE_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.task\Z")
+DELEGATE_TEXT_CAP = 16 * 1024  # lib.DelegateTextCap
+# The collector's path on the worker image, as the child runs it: the canary
+# prompt's upgradeRetroCollector.
+INSTALLED_COLLECTOR = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
+CHILD_TASK_FORMAT = (
+    "Run this command, exactly as written, with the slice line below it and the closing SLICE line:\n\n"
+    "python3 {collector} --scope-projects {project} --cluster-review {target} --slice-file - <<'SLICE'\n"
+    "{line}\n"
+    "SLICE\n\n"
+    "Return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line."
+)
+TASK_FILES_NEXT_STEP_FORMAT = (
+    SLICES_NEXT_STEP_PREFIX + " delegate now, before you open any skill reference or read any file. "
+    "Call the delegate tool once, with {count} cluster task(s), one for each line above: each task's text_file the path on that line, exactly as printed, "
+    "with no text, and its project, location and cluster parameters that line's cluster's. "
+    "Read nothing and run nothing else until every result is in; the findings-document reference is for after the merge."
+)
+# The most tasks one delegate call can carry on any install: the gateway's
+# A2A_DELEGATION_WIDTH_MAX accepts at most 10 (a2a/gateway/config.go,
+# delegationWidthBuiltMax), and a batch over the conversation's width is
+# refused whole. A run over it can't delegate in one call, so its next step
+# splits the tasks into calls of at most this many, one after another; at or
+# under it the step stays the single call.
+DELEGATE_WIDTH_BUILT_MAX = 10
+NEXT_STEP_ONE_CALL = "Call the delegate tool once, with {count} cluster task(s), "
+NEXT_STEP_SPLIT_CALLS = (
+    "Call the delegate tool {calls} times, one call after another, each waiting for its results before the next, "
+    "with at most {width} of the {count} cluster tasks in each (one call refuses more; if the tool's description "
+    "names a lower limit, use that and make more calls), in the order of the lines above, "
+)
+
+
+def next_step_text(fmt: str, count: int) -> str:
+    """The NEXT STEP line for count tasks: fmt as it is when one call can
+    carry them all, and with its single call replaced by consecutive calls
+    of at most DELEGATE_WIDTH_BUILT_MAX when it can't."""
+    text = fmt.format(count=count)
+    if count <= DELEGATE_WIDTH_BUILT_MAX:
+        return text
+    calls = -(-count // DELEGATE_WIDTH_BUILT_MAX)
+    return text.replace(NEXT_STEP_ONE_CALL.format(count=count),
+                        NEXT_STEP_SPLIT_CALLS.format(calls=calls, width=DELEGATE_WIDTH_BUILT_MAX, count=count), 1)
+
+
+TASK_TEXT_OVER_CAP_TEXT = "{target}: its task text is {size} bytes, over the delegation cap of {cap}; no task file was written for any cluster"
+TASK_DIR_UNUSABLE_TEXT = "the delegate task directory {dir} can't be used: {error}"
 REVIEW_TARGET = re.compile(r"\A[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
 REVIEW_CALLS = ("enumerate", "operations", "server_config", "review", "recheck", "reread_gate")
-REVIEW_KEYS = frozenset({"kind", "version", "checks_revision", "target", "slice_digest", "calls", "error"})
+REVIEW_KEYS = frozenset({"kind", "version", "checks_revision", "target", "slice_digest", "clock", "calls", "error"})
 # The parts of a cluster's listing entry the record leaves out: none of them
 # is read by this collector, and the CA certificate alone is kilobytes.
 RECORD_DROPPED_CLUSTER_FIELDS = ("masterAuth", "selfLink", "instanceGroupUrls", "conditions")
@@ -7804,18 +7940,36 @@ def parse_slice(text: str, target: str) -> dict:
     lines = [line.strip()[len(STATE_SLICE_PREFIX):] for line in text.splitlines() if line.strip().startswith(STATE_SLICE_PREFIX)]
     if len(lines) != 1:
         raise ValueError(f"the slice text holds {len(lines)} slices, not one")
-    state = json.loads(lines[0])
+    try:
+        state = json.loads(lines[0])
+    except RecursionError:
+        raise ValueError("the slice is nested too deeply to read") from None
     if not isinstance(state, dict) or set(state) != {"kind", "target", "ledger", "guards", "flags"} or state["kind"] != STATE_SLICE_KIND:
         raise ValueError("the slice is not a state slice")
     if state["target"] != target:
         raise ValueError(f"the slice is for {state['target']}, not {target}")
-    clusters = (state["ledger"] or {}).get("clusters")
+    # The collector writes both as objects (state_slice); the child's run
+    # reads them as such, so anything else is refused here, not there.
+    ledger = state["ledger"]
+    if not isinstance(ledger, dict):
+        raise ValueError("the slice's ledger is not a ledger")
+    clusters = ledger.get("clusters")
     if not isinstance(clusters, dict) or set(clusters) - {target}:
         raise ValueError("the slice's ledger names another cluster")
-    if any(g.get("cluster") != target for g in (state["guards"] or {}).get("guards") or []):
+    guards = state["guards"]
+    if not isinstance(guards, dict):
+        raise ValueError("the slice's guards are not a guard file")
+    entries = guards.get("guards")
+    if not isinstance(entries, list) or not all(isinstance(g, dict) for g in entries):
+        raise ValueError("the slice's guards are not a list of guards")
+    if any(g.get("cluster") != target for g in entries):
         raise ValueError("the slice's guards name another cluster")
     if not isinstance(state["flags"], dict) or set(state["flags"]) != {"full", "since"}:
         raise ValueError("the slice's flags are not a run's")
+    try:
+        _canonical(state)  # the child digests what it accepts
+    except RecursionError:
+        raise ValueError("the slice is nested too deeply to read") from None
     return state
 
 
@@ -7880,8 +8034,12 @@ def _recording_reads(target: str, calls: dict) -> Reads:
 def cluster_review(target: str, slice_text: str, *, run: RunFn | None = None, now: datetime | None = None, session_factory: Callable[[], SessionFn] | None = None) -> dict:
     """A cluster child's record: this collector run on `target` alone over
     the parent's slice, with every read it made. Its `error` says why there
-    is no review to merge; the parent counts such a record as a gap."""
-    body: dict = {"kind": CLUSTER_REVIEW_KIND, "version": CLUSTER_REVIEW_VERSION, "checks_revision": CHECKS_REVISION, "target": target, "slice_digest": "", "calls": {}, "error": None}
+    is no review to merge; the parent counts such a record as a gap. Its
+    `clock` is the second the review selected on, which the parent's merge
+    selects this cluster on too (`merge_reviews`). The review runs on the
+    whole second it records, so the parent's selection is exactly its own."""
+    now = (now or now_utc()).replace(microsecond=0)
+    body: dict = {"kind": CLUSTER_REVIEW_KIND, "version": CLUSTER_REVIEW_VERSION, "checks_revision": CHECKS_REVISION, "target": target, "slice_digest": "", "clock": fmt_ts(now), "calls": {}, "error": None}
     try:
         state = parse_slice(slice_text, target)
     except ValueError as exc:
@@ -7970,17 +8128,19 @@ def seal_review(body: dict) -> str:
     return _sealed_line({**body, "calls": {}, "error": f"the review is {len(line.encode())} bytes, over the {CLUSTER_REVIEW_MAX_BYTES}-byte cap a child's result carries"})
 
 
-def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | None, str]:
+def parse_review(text: str, target: str, expected_slice: str, *, now: datetime | None = None) -> tuple[dict | None, str]:
     """A child's result's record for `target`, or why it is refused. Nothing a
     result carries raises out of here: a shape the checks below didn't
-    foresee refuses the record, never the merge."""
+    foresee refuses the record, never the merge. `now` is the parent's
+    second, which bounds the record's `clock` (CHILD_CLOCK_MAX_AGE); the
+    merge always passes it."""
     try:
-        return _parse_review(text, target, expected_slice)
+        return _parse_review(text, target, expected_slice, now)
     except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
         return None, f"the review could not be read ({type(exc).__name__})"
 
 
-def _parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | None, str]:
+def _parse_review(text: str, target: str, expected_slice: str, now: datetime | None) -> tuple[dict | None, str]:
     lines = [line.strip()[len(CLUSTER_REVIEW_PREFIX):] for line in text.splitlines() if line.strip().startswith(CLUSTER_REVIEW_PREFIX)]
     if not lines:
         return None, "the child's result carried no review"
@@ -7992,10 +8152,12 @@ def _parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | N
         body = json.loads(lines[0])
     except (ValueError, RecursionError):
         return None, "the review is not JSON (cut short on the way?)"
-    if not isinstance(body, dict) or set(body) != REVIEW_KEYS | {"digest"}:
-        return None, "the review's keys are not a cluster review's"
-    if body["kind"] != CLUSTER_REVIEW_KIND or body["version"] != CLUSTER_REVIEW_VERSION:
+    # Kind and version before the key set: each version has its own keys, so
+    # a record from another release is named as that, not as a malformed one.
+    if not isinstance(body, dict) or body.get("kind") != CLUSTER_REVIEW_KIND or body.get("version") != CLUSTER_REVIEW_VERSION:
         return None, f"the review is not a version-{CLUSTER_REVIEW_VERSION} cluster review"
+    if set(body) != REVIEW_KEYS | {"digest"}:
+        return None, "the review's keys are not a cluster review's"
     # Decoded before the digest, which covers the decoded record
     # (`_sealed_line`); the decode is bounded, so an unchecked record costs
     # the parent at most REVIEW_CALLS_DECODED_MAX_BYTES.
@@ -8019,6 +8181,14 @@ def _parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | N
         return None, str(body["error"])[:ERROR_EXCERPT_CHARS]
     if body["slice_digest"] != expected_slice:
         return None, "the review was made over another state slice than this run's"
+    # After the slice: a record from another run is named as that first.
+    clock = parse_ts(body["clock"]) if isinstance(body["clock"], str) else None
+    if clock is None:
+        return None, CHILD_CLOCK_UNREADABLE_TEXT
+    if now is not None and clock > now + CHILD_CLOCK_AHEAD_TOLERANCE:
+        return None, CHILD_CLOCK_AHEAD_TEXT.format(clock=fmt_ts(clock), now=fmt_ts(now))
+    if now is not None and clock < now - CHILD_CLOCK_MAX_AGE:
+        return None, CHILD_CLOCK_STALE_TEXT.format(clock=fmt_ts(clock), now=fmt_ts(now))
     problem = _review_shape_problem(body["calls"], target)
     if problem:
         return None, problem
@@ -8085,7 +8255,7 @@ class _ChildReviewMissing(Exception):
     pass
 
 
-def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "", projects: set[str] | None = None) -> tuple[Reads, dict[str, str]]:
+def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "", projects: set[str] | None = None, *, now: datetime | None = None) -> tuple[Reads, dict[str, str]]:
     """The reads answered from the children's records, and each refused
     cluster with its reason. With `refuse_all`, every record is refused for
     that reason: the merge's safety net. With `projects`, a record for a
@@ -8110,7 +8280,7 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
             refused[target] = OUTSIDE_MERGE_SCOPE_TEXT
             continue
         own = state_slice(target, ledger, guards, flags)
-        body, reason = parse_review(text, target, slice_digest(own))
+        body, reason = parse_review(text, target, slice_digest(own), now=now)
         if body is None:
             refused[target] = reason
             continue
@@ -8222,7 +8392,8 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
         recorded = (good.get(key) or {}).get("calls", {}).get("reread_gate")
         return _replay_session if recorded and recorded.get("session") else None
 
-    return Reads(enumerate_, operations, server_config, review, recheck, gate, gate_session, MappingProxyType(refused)), refused
+    clocks = {t: parse_ts(body["clock"]) for t, body in good.items()}
+    return Reads(enumerate_, operations, server_config, review, recheck, gate, gate_session, MappingProxyType(refused), MappingProxyType(clocks)), refused
 
 
 def _no_parent_reads(argv: list[str], **_k) -> Run:
@@ -8240,6 +8411,8 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
     refused_out: dict[str, str] = {}
     refuse_all = ""
     writing: list[bool] = []
+    # One second for the parent's stamps and for bounding the records' clocks.
+    now = now or now_utc()
 
     # The projects the run sweeps, resolved as `main` resolves them: a
     # record for a cluster of any other project is refused, not dropped.
@@ -8249,7 +8422,7 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
     swept = set(discovery[0]) | {c.split(CLUSTER_KEY_SEPARATOR)[0] for c in forced_clusters(args)}
 
     def reads_for(ledger: dict, guards: dict) -> Reads:
-        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all, swept)
+        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all, swept, now=now)
         refused_out.update(refused)
         return reads
 
@@ -8306,6 +8479,82 @@ def _load_state(args: argparse.Namespace) -> tuple[dict, dict]:
             load_json(guards_path, empty_guards(), version=GUARDS_VERSION, move_aside=False))
 
 
+def child_task_text(target: str, line: str) -> str:
+    """The whole text of target's child task, carrying its slice line: what a
+    task file holds, and what the canary prompt has the parent compose from a
+    slice line otherwise."""
+    return CHILD_TASK_FORMAT.format(collector=INSTALLED_COLLECTOR, project=target.split("/", 1)[0], target=target, line=line)
+
+
+def open_private_dir(path: str, create: bool) -> int:
+    """A descriptor on path, a clean absolute directory, reached without
+    following a symlink at any component; the last is made 0700 when absent
+    and create is set. It must be this user's and grant nothing to group or
+    others. The worker adapter's openPrivateDir, in Python, refusing what its
+    filepath.Clean and unicode.IsControl checks refuse: POSIX normpath keeps a
+    leading "//", which Clean doesn't, and a control character is refused."""
+    if (not os.path.isabs(path) or os.path.normpath(path) != path or path == "/"
+            or path.startswith("//") or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path)):
+        raise OSError(errno.EINVAL, f"{path!r} is not a clean absolute path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    parts = path.strip("/").split("/")
+    try:
+        for i, name in enumerate(parts):
+            try:
+                nxt = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not (create and i == len(parts) - 1):
+                    raise
+                with contextlib.suppress(FileExistsError):  # another run made it first: checked below
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                nxt = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise OSError(errno.EPERM, f"{path} is not this user's own private directory")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def write_task_files(texts: list[tuple[str, str]], task_dir: str) -> list[str]:
+    """Write each (target, task text) to a fresh private file in task_dir and
+    return the paths, in order. Every text is checked against the cap before
+    any file is written; a file is created O_EXCL and O_NOFOLLOW, under a name
+    no earlier batch used, so nothing already there is followed or replaced."""
+    for target, text in texts:
+        size = len(text.encode())
+        if size > DELEGATE_TEXT_CAP:
+            raise ValueError(TASK_TEXT_OVER_CAP_TEXT.format(target=target, size=size, cap=DELEGATE_TEXT_CAP))
+    try:
+        dirfd = open_private_dir(task_dir, create=True)
+    except OSError as exc:
+        raise ValueError(TASK_DIR_UNUSABLE_TEXT.format(dir=task_dir, error=exc.strerror or exc)) from exc
+    names: list[str] = []
+    try:
+        for target, text in texts:
+            name = f"{target.replace('/', '_')}-{os.urandom(4).hex()}.task"
+            if not DELEGATE_TASK_FILE_NAME.match(name):
+                raise ValueError(f"{target}: no task file name fits it")
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400, dir_fd=dirfd)
+            names.append(name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+    except BaseException:
+        # A batch is whole or not written: no file is left for a line that
+        # was never printed.
+        for name in names:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dirfd)
+        raise
+    finally:
+        os.close(dirfd)
+    return [os.path.join(task_dir, name) for name in names]
+
+
 def _main_slices(args: argparse.Namespace) -> int:
     for target in args.slices:
         if not REVIEW_TARGET.match(target):
@@ -8316,11 +8565,35 @@ def _main_slices(args: argparse.Namespace) -> int:
     except (StateUnreadable, PermissionError, OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE
+    task_dir = os.environ.get(DELEGATE_TASK_DIR_ENV)
+    if task_dir:
+        return _print_task_files(args, ledger, guards, task_dir)
     for target in args.slices:
         line = seal_slice(state_slice(target, ledger, guards, run_flags(args)))
         if len(line.encode()) > STATE_SLICE_MAX_BYTES:
             log(f"WARNING: {target}: the slice is {len(line.encode())} bytes, over {STATE_SLICE_MAX_BYTES}; its child can't be handed it")
         print(f"{target} {line}")
+    # The parent's next step, last in its context (#8843): a parent that
+    # read the prompt's order turns ago still opened a skill reference here
+    # instead of delegating.
+    print(next_step_text(SLICES_NEXT_STEP_FORMAT, len(args.slices)))
+    return 0
+
+
+def _print_task_files(args: argparse.Namespace, ledger: dict, guards: dict, task_dir: str) -> int:
+    """--slices on a worker whose delegate tool takes text_file: write each
+    cluster's task text to its file in task_dir and print the cluster and the
+    path, then the next step. On any refusal it prints nothing on stdout, so
+    the parent has no line to delegate from."""
+    texts = [(target, child_task_text(target, seal_slice(state_slice(target, ledger, guards, run_flags(args))))) for target in args.slices]
+    try:
+        paths = write_task_files(texts, task_dir)
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    for (target, _), path in zip(texts, paths):
+        print(f"{target} {path}")
+    print(next_step_text(TASK_FILES_NEXT_STEP_FORMAT, len(paths)))
     return 0
 
 

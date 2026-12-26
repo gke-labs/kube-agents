@@ -18,6 +18,7 @@ const goodMap = `{
 }`
 
 func TestParseIdentityMapAcceptsARenderedMap(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(goodMap))
 	if err != nil {
 		t.Fatalf("ParseIdentityMap: %v", err)
@@ -25,7 +26,7 @@ func TestParseIdentityMapAcceptsARenderedMap(t *testing.T) {
 	if m.Version != "v1" {
 		t.Errorf("version = %q, want v1", m.Version)
 	}
-	id, ok := m.Lookup("system:serviceaccount:kubeagents-system:agent-a2a-gateway")
+	id, ok := m.Lookup("system:serviceaccount:kubeagents-system:agent-a2a-gateway", "")
 	if !ok {
 		t.Fatal("gateway ServiceAccount not found")
 	}
@@ -35,6 +36,7 @@ func TestParseIdentityMapAcceptsARenderedMap(t *testing.T) {
 }
 
 func TestLookupReportsAnUnmappedServiceAccount(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(goodMap))
 	if err != nil {
 		t.Fatalf("ParseIdentityMap: %v", err)
@@ -42,12 +44,13 @@ func TestLookupReportsAnUnmappedServiceAccount(t *testing.T) {
 	// The refusal path the DoD asserts against a live server starts here:
 	// an identity the cluster will happily vouch for, that this deployment
 	// has no entry for, must be distinguishable from a mapped one.
-	if _, ok := m.Lookup("system:serviceaccount:kubeagents-system:some-other-sa"); ok {
+	if _, ok := m.Lookup("system:serviceaccount:kubeagents-system:some-other-sa", ""); ok {
 		t.Error("an unmapped ServiceAccount was found in the map")
 	}
 }
 
 func TestParseIdentityMapRejectsMapsItCannotServe(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string
@@ -176,6 +179,7 @@ func TestParseIdentityMapRejectsMapsItCannotServe(t *testing.T) {
 }
 
 func TestUsersReportsWhatTheMapServes(t *testing.T) {
+	t.Parallel()
 	raw := `{"version":"v1","identities":[
 	  {"serviceAccount":"system:serviceaccount:ns:z","user":"zed","account":"APP","grants":{"publish":["x.>"],"subscribe":["s.>"]}},
 	  {"serviceAccount":"system:serviceaccount:ns:a","user":"alpha","account":"APP","grants":{"publish":["y.>"],"subscribe":["s.>"]}}]}`
@@ -195,6 +199,7 @@ func TestUsersReportsWhatTheMapServes(t *testing.T) {
 // held to. Without this the operator cannot render the session principal at
 // all, and the fail-closed shape above would be unreachable.
 func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrants(t *testing.T) {
+	t.Parallel()
 	raw := `{"version":"v1","identities":[
 		{"serviceAccount":"system:serviceaccount:ns:gw","user":"gateway","account":"APP","grants":{"publish":["a2a.tasks.>"],"subscribe":["_INBOX.gateway.>"]}},
 		{"serviceAccount":"system:serviceaccount:ns:session","user":"session","account":"APP","narrowing":"pod","grants":{"publish":[],"subscribe":[]}}
@@ -203,7 +208,7 @@ func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseIdentityMap refused a narrowed entry with no grants: %v", err)
 	}
-	id, ok := m.Lookup("system:serviceaccount:ns:session")
+	id, ok := m.Lookup("system:serviceaccount:ns:session", "")
 	if !ok {
 		t.Fatal("the narrowed entry is not in the parsed map")
 	}
@@ -215,6 +220,7 @@ func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrants(t *testing.T) {
 // An entry with the grants field absent entirely, which is what the operator
 // renders when it emits no grant lists at all.
 func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrantsField(t *testing.T) {
+	t.Parallel()
 	raw := `{"version":"v1","identities":[
 		{"serviceAccount":"system:serviceaccount:ns:session","user":"session","account":"APP","narrowing":"pod"}
 	]}`

@@ -957,17 +957,47 @@ store refuses, or one over its 1 MiB cap, is a skipped target in the manifest. S
 publishes the run as partial, never as clean. `--latest-report` reads the newest full report in either place: the records on profile work, the
 files in the shell. `--export-state`, run once from the shell before its
 volume retires, seeds the live stream's `state-seed` and `report-seed` from the files above, under
-the lock. The seed is never pruned. A stream whose runs published without saving a record, and
+the lock. It's the only stream the shell may seed (#10820). A seed the store holds already is compared
+before anything is written: if either record isn't the bytes these files make, the export exits non-zero,
+naming each differing record's stored and local sha256, and writes nothing, not even the half the store
+lacks. No store route removes a seed, so a half-written seed whose files have moved on since stays as it is:
+the export can't finish it, and only the operator's step below clears it. Once one of the stream's scheduled runs has completed, the store takes no seed at all. On a
+mismatch, the operator decides which file store the stream should start from (#11097). If the stored seed
+is the one they meant, nothing needs doing. If it's this export's, and none of the stream's scheduled runs
+has completed yet: stop the gateway's store listener, move `seed.json` out of the stream's two directories
+under the listener's reports root (`/opt/data/fleet-audit/reports` by default:
+`_state/upgrade-retrospective/<owner>/<name>/` and the same under `_report/`, with the owner and name as
+the store keeps them, lowercased) to a copy off the volume, and nothing else, start the listener, and run
+`--export-state` again. Keep the copy: it may be the only record of the file store it came from. Once a run has completed, the store takes
+no seed, the export says so, and the stream runs on its own records. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
+Once one of the stream's scheduled runs has completed, publishing its ring entry and saving its
+record, the store refuses the seed (#10820). A stream with no scheduled run's record reachable from
+`latest` or the ring then stops the same way, with nothing written and a line naming the stream,
+rather than starting from the seed. A run that published and failed its save, or saved its record
+and died before publishing, didn't complete, so the run after it starts from the seed as before.
+Recovery is an operator's, never automatic: with the gateway's store listener stopped, remove the
+stream's `had-builtin-run` file from its store directory, and nothing else. The seed and the
+records stay where they are. That lets one run read the seed (or start as a first run, if there is
+no seed), and that run's completion leaves the file again.
 
 On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
 the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no
-state. The parent prints each cluster's slice of the state (`--slices`). Each `cluster` child
+state. The parent prints each cluster's slice of the state (`--slices`). On a worker
+whose delegate tool takes a task's text from a file (the adapter names its delegate task
+directory to a delegating turn), the collector writes each child's whole task text, its command
+and the slice, to a private file there and prints the file's path instead; the
+parent's delegate call names the file (`text_file`), and the worker's delegate tool reads it and
+sends its text as the task's, so the parent never copies a slice into its call (#9058). Each `cluster` child
 reviews its cluster over its slice and prints one sealed record (`--cluster-review`). The parent
 then runs over the whole state with every read answered from the records (`--merge-reviews`),
 reading no cluster. A record line is at most 60 KiB; its reads, compressed in the record, decode to
 at most 1 MiB and nest at most 64 levels; its digest covers the decoded record; and its
-`checks_revision` must be this collector's. A record that is missing, refused or from another
+`checks_revision` must be this collector's. It also carries the second its child selected on
+(`clock`), and the merge selects that cluster on the same second: an operation whose end the
+settle floor or `--since`'s start passes between the child's second and the parent's sits on the
+same side of that edge for both. A record whose clock is more than five minutes ahead of the parent's,
+or more than two hours older, is refused. A record that is missing, refused or from another
 revision holds its cluster: its state is kept and the cluster is named as not reviewed. A held
 cluster also leaves its project's listing and operations read incomplete, so nothing in that
 project is pruned and its operation guards are held that week. A record reaches the merge only

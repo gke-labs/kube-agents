@@ -29,6 +29,7 @@ import credential_proxy
 import config_connector_metadata
 import credential_proxy_client
 import feedback_broker
+import container_metadata
 import instance_metadata
 import no_live_kubectl
 from credential_proxy import (
@@ -40,6 +41,13 @@ from credential_proxy_test_support import (
     _BODY_LARGER_THAN_SOCKET_BUFFERS,
     _SHORT_IDLE_SECONDS,
 )
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+# The command timeout of the executors that these tests share. It exists to end
+# a hang: no test here gets its result from it, and a test of a timeout sets a
+# shorter one itself. At 5 seconds a stub that a busy runner held back ran past
+# it, and the test failed on the empty output.
+EXECUTOR_HANG_DEADLINE_SECONDS = 60
 
 
 def setUpModule():
@@ -66,14 +74,14 @@ class _ExecRouteServer(unittest.TestCase):
         )
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -272,7 +280,7 @@ class ResourcePressureRouteTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(root / "state"),
             scoped_pool=None,
@@ -303,7 +311,7 @@ class ResourcePressureRouteTest(unittest.TestCase):
         self.addCleanup(setattr, CredentialProxyHandler, "metrics", CredentialProxyHandler.metrics)
         CredentialProxyHandler.metrics = self.metrics
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -516,14 +524,14 @@ class ExecRouteTruncationReplyTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
         )
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -597,7 +605,7 @@ class ExecOutputRedactionTest(unittest.TestCase):
         policy_path.write_text(json.dumps({"blockedMessage": "blocked", "rules": []}), encoding="utf-8")
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=_REDACT_OUTPUT_CAP,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -614,8 +622,15 @@ class ExecOutputRedactionTest(unittest.TestCase):
         )
         roles.start()
         self.addCleanup(roles.stop)
+        # A profile task's stub otherwise runs at BACKGROUND_NICE, which makes
+        # it slower against the sweep's other workers and nearer the
+        # executor's timeout. What these classes test is the output;
+        # ClassAdmissionTest covers the priority.
+        priority = mock.patch.object(credential_proxy, "_lower_priority")
+        priority.start()
+        self.addCleanup(priority.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -787,8 +802,22 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                     status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
                 self.assertEqual(200, status, body)
                 self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-script-value-of-forty-chars"):
+            instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": value}]}}
+            self.gcloud_that(f"printf '%s' '{json.dumps(instance)}'")
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_SESSION,
+                                        ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
 
     def test_a_callers_format_never_reaches_gcloud(self):
         # Whatever format the caller asks for, gcloud runs with --format=json
@@ -803,6 +832,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                     status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", *extra])
                     self.assertEqual(200, status, body)
                     self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                     self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                     ran = args_file.read_text(encoding="utf-8").split("\n")
                     self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
@@ -829,6 +859,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 )
                 self.assertEqual(200, status, body)
                 self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 ran = args_file.read_text(encoding="utf-8").split("\n")
                 self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
@@ -907,9 +938,68 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertFalse(ran.exists())
 
 
+class ExecNodeMetadataTest(unittest.TestCase):
+    """A GKE cluster or node-pool read's node metadata values never come back,
+    for any caller (container_metadata). A stub gcloud prints a cluster with a
+    value in a node config's metadata."""
+
+    setUp = ExecOutputRedactionTest.setUp
+    gcloud_that = ExecInstanceMetadataTest.gcloud_that
+    exec_as = ExecInstanceMetadataTest.exec_as
+
+    VALUE = "bm9kZS1tZXRhZGF0YQ"
+    CLUSTER = {"name": "c", "nodePools": [{"name": "p", "config": {"metadata": {"k": VALUE}}}]}
+    ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
+
+    def test_every_callers_describe_comes_back_without_node_metadata_values(self):
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            for extra in ([], ["--format=json"], ["--format=yaml(name,nodePools)"]):
+                with self.subTest(role=role, extra=extra):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        status, body = self.exec_as(
+                            role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", *extra]
+                        )
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
+                    self.assertEqual(["k"], list(json.loads(body["stdout"])["nodePools"][0]["config"]["metadata"]))
+                    self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+                    ran = args_file.read_text(encoding="utf-8")
+                    self.assertIn("--format=json", ran)
+                    self.assertNotIn("yaml", ran)
+
+    def test_a_format_reaching_node_metadata_is_refused_for_every_caller(self):
+        self.gcloud_that(f"printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", "--format=value(nodePools)"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+        # A filter with a quote or backslash, as the caller wrote it.
+        for role in self.ROLES:
+            with self.subTest(role=role, filter="quoted"):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "list", "--format=json",
+                           "--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+
+    def test_stderr_carrying_the_answer_is_withheld(self):
+        self.gcloud_that(f"printf '%s' 'ERROR: gcloud crashed: {self.VALUE}' >&2; exit 1")
+        status, body = self.exec_as(
+            credential_proxy.CALLER_ROLE_SESSION, ["gcloud", "container", "node-pools", "list", "--cluster=c", "--location=l"]
+        )
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stderr"])
+
 class ExecConfigConnectorTest(unittest.TestCase):
-    """A kubectl read of Config Connector clusters or node pools never brings
-    back a node metadata value, for any caller that runs kubectl on the broker
+    """A kubectl read of the Config Connector kinds that carry VM metadata never
+    brings back a metadata value, for any caller that runs kubectl on the broker
     (config_connector_metadata). A stub kubectl records its argv and prints
     what the real one would."""
 
@@ -1046,6 +1136,84 @@ class ExecConfigConnectorTest(unittest.TestCase):
                                         ["kubectl", "describe", "containercluster", "c"], principal=principal)
             self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
 
+
+    def as_profile(self, argv):
+        """The route's answer to a profile task's argv: the role that runs kubectl on /v1/exec."""
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        kubeconfig = Path(self.temp_dir.name) / "kubeconfig"
+        kubeconfig.write_text("", encoding="utf-8")
+        with mock.patch.object(CommandExecutor, "_resolve_kubeconfig", return_value=kubeconfig):
+            return self.exec_as(credential_proxy.CALLER_ROLE_PROFILE, argv, principal=principal)
+
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-planted-value-of-forty-chars"):
+            self.recorded(self.CLUSTER.replace(self.VALUE, value))
+            status, body = self.as_profile(["kubectl", "get", "containercluster", "c", "-o", "yaml"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
+    def test_a_profile_tasks_refused_format_in_the_confined_spelling_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containerclusters", "--output=jsonpath={.spec}"],
+                     ["kubectl", "get", "computeinstances", "-A", "--output=custom-columns=M:.spec.metadata"]):
+            with self.subTest(argv=argv):
+                status, body = self.as_profile(argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
+    def test_the_kcc_audits_reads_run_for_a_profile_task(self):
+        import kcc_fleet_audit
+
+        page = json.dumps({
+            "apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList", "metadata": {},
+            "items": [{"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                       "metadata": {"name": "vm", "namespace": "infra"},
+                       "spec": {"metadata": [{"key": "startup-script", "value": self.VALUE}]}}],
+        })
+        self.recorded(page)
+        raw = kcc_fleet_audit._build_raw_page_cmd(
+            "computeinstances.compute.cnrm.cloud.google.com", kcc_fleet_audit.CRD_SCOPE_NAMESPACED, "v1beta1",
+            None, kcc_fleet_audit.RAW_PAGE_LIMIT, "eyJ0b2tlbiI6MX0=",
+        )
+        status, body = self.as_profile(raw)
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stdout"])
+        self.assertFalse(body["timedOut"], "the stub ran past the executor's timeout")
+        code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
+        self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
+        args = self.recorded("")
+        batch = kcc_fleet_audit._build_get_cmd(
+            ["computedisks.compute.cnrm.cloud.google.com", "computenetworks.compute.cnrm.cloud.google.com",
+             "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com"],
+            kcc_fleet_audit.CRD_SCOPE_NAMESPACED, None,
+        )
+        status, body = self.as_profile(batch)
+        self.assertEqual(200, status, body)
+        self.assertIn(kcc_fleet_audit.KCC_OBJECT_JSONPATH, args.read_text(encoding="utf-8"))
+        for word in ("infra", "gcp"):
+            with self.subTest(namespace=word):
+                self.recorded(f"namespace/{word}\n")
+                status, body = self.as_profile(
+                    ["kubectl", "get", "namespace", word, "-o", kcc_fleet_audit.NAMESPACE_CHECK_OUTPUT])
+                self.assertEqual((200, f"namespace/{word}\n"), (status, body["stdout"]), body)
+
+    def test_a_namespace_named_like_a_kind_word_is_not_a_kind(self):
+        rows = "web-1   1/1   Running   0   1d\n"
+        args = self.recorded(rows)
+        status, body = self.as_profile(["kubectl", "get", "pods", "-n", "gcp", "--no-headers"])
+        self.assertEqual((200, rows), (status, body["stdout"]), body)
+        ran = args.read_text(encoding="utf-8").split("\n")
+        self.assertIn("--no-headers", ran)
+        self.assertNotIn("--show-kind", ran)
 
 class ExecResponseRedactionTest(unittest.TestCase):
     """`exec_response` and `redact_tool_output`, without a command behind them."""
@@ -1369,7 +1537,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         )
         CredentialProxyHandler.policy = Policy.load(str(policy_path))
         CredentialProxyHandler.executor = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "state"),
             scoped_pool=None,
@@ -1382,7 +1550,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         CredentialProxyHandler.executor.executables["kubectl"] = str(stub)
         CredentialProxyHandler.max_request_bytes = 65536
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -1580,7 +1748,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         # by design.
         executor = CredentialProxyHandler.executor
         single = CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=4096,
             state_dir=str(Path(self.temp_dir.name) / "single"),
             scoped_pool=None,
@@ -1591,7 +1759,7 @@ class ExecRouteCapacityTest(unittest.TestCase):
         unix_server = credential_proxy.ThreadingUnixHTTPServer(
             str(socket_path), CredentialProxyHandler
         )
-        threading.Thread(target=unix_server.serve_forever, daemon=True).start()
+        threading.Thread(target=unix_server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(unix_server.server_close)
         self.addCleanup(unix_server.shutdown)
         held = threading.Event()
@@ -1820,7 +1988,7 @@ class ClassAdmissionTest(unittest.TestCase):
 
     def executor(self, memory_limit_bytes=None, metrics=None):
         return CommandExecutor(
-            timeout_seconds=5,
+            timeout_seconds=EXECUTOR_HANG_DEADLINE_SECONDS,
             max_output_bytes=1024,
             state_dir=self.temp_dir.name,
             scoped_pool=None,
@@ -2103,7 +2271,7 @@ class SessionSlotCapTest(unittest.TestCase):
         CredentialProxyHandler.session_slots = credential_proxy.SessionSlots(1)
         self.addCleanup(setattr, CredentialProxyHandler, "session_slots", None)
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 

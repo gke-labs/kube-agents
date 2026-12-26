@@ -26,6 +26,24 @@ STREAM = "stream"
 NORMALIZER_VERSION = "normalizer_version"
 LITELLM_CONFIG_CHECKSUM = "litellm_config_checksum"
 LITELLM_IMAGE = "litellm_image"
+# What the key holds of LiteLLM in their place under the answer key
+# (litellm_key.py); None under the full key. litellm_redaction is `none` while
+# the redaction hook is off, else the hash of its whole input.
+LITELLM_ANSWER_CONFIG = "litellm_answer_config"
+LITELLM_IMAGE_TAG = "litellm_image_tag"
+LITELLM_REDACTION = "litellm_redaction"
+# The start line's account of how the key was chosen: the mode in force
+# (`answer` or `full`), why it fell back to `full` (None when it did not), the
+# neutral settings and files found, the known keyed files found, the neutral
+# files keyed because their bytes are not the pinned ones, and how many files
+# were never classified. Names and counts only, never anything read from the
+# ConfigMap.
+LITELLM_KEY = "litellm_key"
+LITELLM_KEY_FALLBACK = "litellm_key_fallback"
+LITELLM_KEY_NEUTRAL = "litellm_key_neutral"
+LITELLM_KEY_FILES = "litellm_key_files"
+LITELLM_KEY_UNPINNED = "litellm_key_unpinned"
+LITELLM_KEY_UNKNOWN_FILES = "litellm_key_unknown_files"
 STATUS = "status"
 LATENCY_MS = "latency_ms"
 CLIENT_DISCONNECTED = "client_disconnected"
@@ -107,8 +125,13 @@ UNSTORABLE_NO_ANSWER = "no_answer"
 # The response names a finish_reason other than `stop` or `tool_calls`
 # (replay_proxy.STORABLE_FINISH_REASONS): cut off at the token limit
 # (`length`), filtered (`content_filter`), a reply the model did not finish.
-# A response naming none is stored, served as `stop`.
+# A response that was not streamed naming none is stored, served as `stop`.
 UNSTORABLE_UNFINISHED = "unfinished_reply"
+# A stream that carried an error event (LiteLLM ends a stream it cannot finish
+# with one, after the deltas it had sent), and a stream that ended naming no
+# finish_reason: either way the model did not finish the answer.
+UNSTORABLE_STREAM_ERROR = "stream_error"
+UNSTORABLE_STREAM_UNFINISHED = "stream_without_finish_reason"
 UNSTORABLE_NO_MODEL_GROUP = "no_model_group_header"
 UNSTORABLE_OTHER_MODEL_GROUP = "answered_by_other_model_group"
 UNSTORABLE_FALLBACK = "fallback_attempted"
@@ -155,6 +178,10 @@ MODE = "mode"
 SERVED = "served"
 # On a served line: the job that recorded the answer (its `job` block).
 SERVED_FROM = "served_from"
+# A served line's: the config checksum and image its answer was recorded
+# under, None for an entry saved before entries carried them.
+SERVED_LITELLM_CONFIG_CHECKSUM = "served_litellm_config_checksum"
+SERVED_LITELLM_IMAGE = "served_litellm_image"
 # How a served answer matched: the exact key, or the answer-slot key.
 SERVED_VIA = "served_via"
 # On every request line: the eval run, case and repetition the request serves

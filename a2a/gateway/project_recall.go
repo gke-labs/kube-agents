@@ -49,10 +49,11 @@ const projectRecallMaxRecords = 10
 
 // The identity rule's refusals (projectRecallRefusal).
 const (
-	projectRecallNoPlanner    = "no-planner-configured"
-	projectRecallNoProfile    = "no-profile"
-	projectRecallNotPlanner   = "not-the-planner"
-	projectRecallNoCredential = "no-task-credential" // #nosec G101 -- a refusal reason's name, not a credential
+	projectRecallNoPlanner     = "no-planner-configured"
+	projectRecallNoProfile     = "no-profile"
+	projectRecallNotPlanner    = "not-the-planner"
+	projectRecallNoCredential  = "no-task-credential" // #nosec G101 -- a refusal reason's name, not a credential
+	projectRecallBelowSchedule = "child-below-a-schedule"
 )
 
 // The source check's refusals beyond the ones a source's own grammar names
@@ -60,6 +61,7 @@ const (
 const (
 	projectSourceRepoNotListed      = "repo-not-listed"
 	projectSourceRepoListUnreadable = "repo-list-unreadable"
+	projectSourceRepoAmbiguous      = "repo-ambiguous"
 	projectSourceClusterNotInScope  = "cluster-not-in-scope"
 	projectSourceScopeUnavailable   = "scope-unavailable"
 	projectRecallUntrustedBlockName = "project-memory"
@@ -69,8 +71,12 @@ const (
 // does. The recall runs only for a task the gateway itself dispatched to the
 // configured planner, exactly (planner is A2A_PROJECT_PLANNER_PROFILE,
 // stripped; profile is the route the gateway resolved), carrying the grant
-// the gateway minted for it. Every other case refuses, the default included.
-func projectRecallRefusal(planner, profile string, credential bool) string {
+// the gateway minted for it, and never for a child delegated below a
+// schedule (scheduledChild, taskStart.scheduledChild): a scheduled parent
+// gets no records through a planner child. The planner's own scheduled run
+// is the root of its chain, not a child, and recalls. Every other case
+// refuses, the default included.
+func projectRecallRefusal(planner, profile string, credential, scheduledChild bool) string {
 	planner = strings.TrimSpace(planner)
 	switch {
 	case planner == "":
@@ -81,6 +87,8 @@ func projectRecallRefusal(planner, profile string, credential bool) string {
 		return projectRecallNotPlanner
 	case !credential:
 		return projectRecallNoCredential
+	case scheduledChild:
+		return projectRecallBelowSchedule
 	}
 	return ""
 }
@@ -89,16 +97,22 @@ func projectRecallRefusal(planner, profile string, credential bool) string {
 // inputs and never the curator's reply: the install's managed and project
 // repositories and the resolved scope's clusters.
 type projectAsker struct {
-	// managed is the managed list's canonical keys and project the project
-	// list's: the named planner, the only asker, reads both (a project
-	// repository on the broker's read-only credential). managedOK and
-	// projectOK are false when that list couldn't be read; a repository on
-	// neither readable list is then refused as repo-list-unreadable, since
-	// the unread list might have named it.
+	// managed and project are the two lists' entries keyed as the broker
+	// keys them, "<type>:<host>/<path>" (memory.ConfiguredManagedRepos; a
+	// project entry is a github.com one): the named planner, the only asker,
+	// reads both (a project repository on the broker's read-only
+	// credential). managedOK and projectOK are false when that list couldn't
+	// be read; every pr or issue source is then refused as
+	// repo-list-unreadable, since the unread list might name its repository,
+	// or a second repository with its path on another forge.
 	managed   []string
 	managedOK bool
 	project   []string
 	projectOK bool
+	// shadows is where every entry of both lists may point, counted or not
+	// (memory.ConfiguredRepoShadows): a second repository with a ref's path
+	// that the gateway leaves out still makes the ref ambiguous.
+	shadows []memory.RepoShadow
 	// inScope says whether a cluster is one the asking task may read: the
 	// gateway's own scope verdict (the declaration, then the resolved scope
 	// for a target only a folder, organization or selector reaches), the
@@ -139,14 +153,21 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	switch strings.TrimSpace(src.Type) {
 	case memory.SourceTypePR, memory.SourceTypeIssue:
 		repo, _, _ := strings.Cut(ref, "#")
-		key := memory.CanonicalRepoID(repo)
-		if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {
-			return ""
-		}
 		if !a.managedOK || !a.projectOK {
 			return projectSourceRepoListUnreadable
 		}
-		return projectSourceRepoNotListed
+		// A ref names no host, so it counts only when exactly one listed
+		// repository, on any forge, has its path: two (a GitHub and a GitLab
+		// repository both acme/app, say) leave it unknown which the record
+		// cites.
+		switch a.repoMatches(memory.CanonicalRepoID(repo)) {
+		case 0:
+			return projectSourceRepoNotListed
+		case 1:
+			return ""
+		default:
+			return projectSourceRepoAmbiguous
+		}
 	case memory.SourceTypeIncident:
 		if !a.scopeOK || a.inScope == nil {
 			return projectSourceScopeUnavailable
@@ -165,30 +186,61 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	}
 }
 
+// repoMatches is how many distinct listed repositories, across both lists,
+// have path as their path. A repository on both lists counts once.
+func (a projectAsker) repoMatches(path string) int {
+	if path == "" {
+		return 0
+	}
+	var seen []string
+	for _, key := range append(slices.Clone(a.managed), a.project...) {
+		if memory.RepoKeyPath(key) == path && !slices.Contains(seen, key) {
+			seen = append(seen, key)
+		}
+	}
+	// One counted repository is still ambiguous beside an entry left out
+	// that may be a second one with this path: one at another host, or one
+	// whose host can't be told.
+	if len(seen) == 1 {
+		host := memory.RepoKeyHost(seen[0])
+		for _, s := range a.shadows {
+			if s.Matches(path) && !s.SameHost(host) {
+				return 2
+			}
+		}
+	}
+	return len(seen)
+}
+
 // projectRecallAsker reads what a task at taskScope could already see: the
-// managed and project lists (a repository on neither readable list is
-// refused while either can't be read) and the clusters
+// managed and project lists (while either can't be read, every pr and issue
+// source is refused, listed or not) and the clusters
 // the gateway's scope check accepts for a target, held to the task's grant
 // scope, as the scope-clusters page decides them (a declaration or a
 // published resolved scope that can't be read refuses every incident; none
 // published yet counts as no document).
 func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope, tier capability.Tier) projectAsker {
 	var a projectAsker
-	if entries, err := g.managedRepos(); err == nil {
+	if keys, err := g.managedRepos(); err == nil {
 		a.managedOK = true
-		for _, entry := range entries {
-			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.managed, key) {
-				a.managed = append(a.managed, key)
-			}
-		}
+		a.managed = keys
 	}
-	if entries, err := g.projectRepos(); err == nil {
+	if slugs, err := g.projectRepos(); err == nil {
 		a.projectOK = true
-		for _, entry := range entries {
-			if key := memory.CanonicalRepoID(entry); key != "" && !slices.Contains(a.project, key) {
+		// Each entry is already the broker's lower-cased owner/name: keyed
+		// as it is, never canonicalised again, which could strip a second
+		// .git and count a repository the broker keys under another name.
+		for _, slug := range slugs {
+			if key := memory.GitHubRepoKey(slug); !slices.Contains(a.project, key) {
 				a.project = append(a.project, key)
 			}
 		}
+	}
+	// A shadow list that can't be read is a list that can't be read.
+	if shadows, err := g.repoShadows(); err == nil {
+		a.shadows = shadows
+	} else {
+		a.managedOK, a.projectOK = false, false
 	}
 	decl, err := loadScope(g.cfg.ScopeFile)
 	if err != nil {
@@ -215,12 +267,21 @@ func (g *Gateway) projectRecallAsker(profile string, taskScope capability.Scope,
 	return a
 }
 
-// managedRepos is the install's managed repository list.
+// managedRepos is the install's managed repository list, keyed as the
+// broker keys it.
 func (g *Gateway) managedRepos() ([]string, error) {
 	if g.managedReposFn != nil {
 		return g.managedReposFn()
 	}
 	return memory.ConfiguredManagedRepos()
+}
+
+// repoShadows is where every entry of both lists may point.
+func (g *Gateway) repoShadows() ([]memory.RepoShadow, error) {
+	if g.repoShadowsFn != nil {
+		return g.repoShadowsFn()
+	}
+	return memory.ConfiguredRepoShadows()
 }
 
 // projectRepos is the install's project repository list.
@@ -246,12 +307,12 @@ func (g *Gateway) projectRecallQuery(ctx context.Context, req memory.ProjectQuer
 // profile at taskScope and tier with the question text, or nothing. credential says
 // the gateway minted the task's grant. It never fails the task: every refusal, error
 // and empty answer returns no part, logged by name and count alone.
-func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string, taskScope capability.Scope, tier capability.Tier, text string, credential bool) []lib.Part {
-	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential); why != "" {
+func (g *Gateway) projectRecallParts(ctx context.Context, taskID, correlationID, profile string, taskScope capability.Scope, tier capability.Tier, text string, credential, scheduledChild bool) []lib.Part {
+	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential, scheduledChild); why != "" {
 		// The common case, every task to any other profile, logs nothing;
 		// only a planner task refused for another reason is worth a line.
 		if why != projectRecallNoPlanner && why != projectRecallNotPlanner {
-			g.log.Info("project recall refused", "taskId", taskID, "reason", why)
+			g.log.Info("project recall refused", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", why)
 		}
 		return nil
 	}
@@ -260,7 +321,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		return nil
 	}
 	if until := g.projectRecallPausedUntil.Load(); until != 0 && time.Now().UnixNano() < until {
-		g.log.Info("project recall skipped; the curator missed its last deadline", "taskId", taskID)
+		g.log.Info("project recall skipped; the curator missed its last deadline", lib.LogKeyTask, taskID, correlationAttr(correlationID))
 		return nil
 	}
 	query = fitProjectQuery(query)
@@ -275,10 +336,10 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 		if reason == "timeout" || reason == "no-responders" {
 			g.projectRecallPausedUntil.Store(time.Now().Add(projectRecallCooldown).UnixNano())
 		}
-		g.log.Warn("project recall failed; the task starts without it", "taskId", taskID, "reason", reason)
+		g.log.Warn("project recall failed; the task starts without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", reason)
 		return nil
 	case resp.Error != "":
-		g.log.Warn("project recall failed; the task starts without it", "taskId", taskID, "reason", "error-reply")
+		g.log.Warn("project recall failed; the task starts without it", lib.LogKeyTask, taskID, correlationAttr(correlationID), "reason", "error-reply")
 		return nil
 	case resp.Backend != "hindsight":
 		return nil
@@ -300,7 +361,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string
 	// managed and project are the lists' lengths, so an install whose lists
 	// are missing or unmounted reads as zero, not as every repository refused
 	// at random.
-	logArgs := []any{"taskId", taskID, "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed), "project", len(asker.project)}
+	logArgs := []any{lib.LogKeyTask, taskID, correlationAttr(correlationID), "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed), "project", len(asker.project)}
 	for _, name := range slices.Sorted(maps.Keys(refused)) {
 		logArgs = append(logArgs, "refused."+name, refused[name])
 	}

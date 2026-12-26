@@ -838,3 +838,71 @@ func TestACarriedGatewayMarkIsRefusedOnTheWire(t *testing.T) {
 		t.Errorf("ReadNotify = %+v, want the message refused for its gateway mark", r)
 	}
 }
+
+// TestACarriedNewestOnlyMarkIsRefused: the mark of a card held to its
+// thread's newest report is set by the gateway alone. A carried message
+// that sets it is refused on each carrier, also when one choice of several
+// has it; Parse keeps the key, so the refusal holds on the wire too, on the
+// notify route, and the renderer gets no message and posts the text. The
+// flag has its own key and is left out when unset, so a message with no
+// mark encodes as it did before the flag existed. Catches: an executor that
+// marks its own card, and so chooses which rule its buttons take; a key
+// that Parse drops before Validate sees it.
+func TestACarriedNewestOnlyMarkIsRefused(t *testing.T) {
+	for _, c := range []Carrier{Result, Turn, Progress, Notice, Question, Notify} {
+		m := full()
+		m.Choices = []Choice{{Text: "Restore the secret", Reply: "apply Option B", NewestOnly: true}}
+		if layout, _ := Validate(m, c); ruleField(layout) != "choices[0].newestOnly" {
+			t.Errorf("%s: Validate = %v, want a choices[0].newestOnly refusal", c, layout)
+		}
+		m.Choices = []Choice{{Text: "Roll back"}, {Text: "Restore the secret", NewestOnly: true}}
+		if layout, _ := Validate(m, c); ruleField(layout) != "choices[1].newestOnly" {
+			t.Errorf("%s: Validate of one marked choice of two = %v, want a choices[1].newestOnly refusal", c, layout)
+		}
+	}
+	m := full()
+	m.Choices = []Choice{{Text: "Restore the secret", NewestOnly: true}}
+	raw, err := json.Marshal(m)
+	if err != nil || !strings.Contains(string(raw), `"newestOnly":true`) {
+		t.Fatalf("encoded = %s, %v", raw, err)
+	}
+	if parsed, err := Parse(raw); err != nil || len(parsed.Choices) != 1 || !parsed.Choices[0].NewestOnly {
+		t.Fatalf("Parse dropped the newestOnly key: %+v, %v", parsed, err)
+	}
+	r := ReadNotify("the fallback", raw)
+	if r.Message != nil || len(r.Problems) == 0 || !strings.Contains(fmt.Sprint(r.Problems), "newestOnly") {
+		t.Errorf("ReadNotify = %+v, want the message refused for its newestOnly mark", r)
+	}
+	if raw, _ := json.Marshal(Choice{Text: "A"}); strings.Contains(string(raw), "newestOnly") {
+		t.Errorf("an unset flag is encoded: %s", raw)
+	}
+}
+
+// TestACarriedChoiceMayNotLookLikeAProposalAnswer: a choice whose text or
+// reply reads as a confirm card's answer is refused on a carried message, so
+// no model-drawn button can stand in for the gateway's.
+func TestACarriedChoiceMayNotLookLikeAProposalAnswer(t *testing.T) {
+	for _, ch := range []Choice{
+		{Text: "Continue", Reply: "Continue: confirm proposal schedule-0a1b"},
+		{Text: "Confirm proposal schedule-0a1b"},
+		{Text: "Yes", Reply: "  CANCEL proposal schedule-0a1b"},
+		{Text: "Confirm proposal"},
+	} {
+		m := full()
+		m.Choices = []Choice{ch}
+		layout, _ := Validate(m, Result)
+		if ch.Reply != "" && !IsProposalReply(ch.Reply) {
+			if layout != nil {
+				t.Errorf("%+v: Validate = %v, want it allowed", ch, layout)
+			}
+			continue
+		}
+		want := "choices[0].reply"
+		if IsProposalReply(ch.Text) {
+			want = "choices[0].text"
+		}
+		if ruleField(layout) != want {
+			t.Errorf("%+v: Validate = %v, want a %s refusal", ch, layout, want)
+		}
+	}
+}

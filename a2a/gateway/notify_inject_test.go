@@ -79,14 +79,15 @@ type stagedTestConversations struct {
 	reports pushedReports
 }
 
-func (s *stagedTestConversations) KeepReportMemory(conversation, root, message, text string) (func(), func()) {
-	s.fakeConversations.KeepReport(conversation, root, message, text)
-	store, rollback := s.reports.keepMemory(conversation, root, message, text)
+func (s *stagedTestConversations) KeepReportMemory(conversation, root, message, text, incidentSource string) (func(), func()) {
+	s.fakeConversations.KeepReport(conversation, root, message, text, incidentSource)
+	store, rollback := s.reports.keepMemoryAs(conversation, root, message, text, incidentSource)
 	return store, func() {
 		s.fakeConversations.mu.Lock()
 		if n := len(s.fakeConversations.kept); n > 0 {
 			s.fakeConversations.kept = s.fakeConversations.kept[:n-1]
 			s.fakeConversations.keptMessages = s.fakeConversations.keptMessages[:n-1]
+			s.fakeConversations.keptSources = s.fakeConversations.keptSources[:n-1]
 		}
 		s.fakeConversations.mu.Unlock()
 		if rollback != nil {
@@ -125,7 +126,7 @@ func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
 	store := &fakeReports{}
 	conv := &stagedTestConversations{
 		fakeConversations: &fakeConversations{contexts: map[string]string{
-			testInjectConversation: testInjectContext,
+			testInjectConversation:  testInjectContext,
 			testConsoleConversation: testConsoleContext,
 			"slack:C1/1699.1":       "ctx-slack-1",
 		}},
@@ -263,8 +264,10 @@ func TestTheInjectNotifierKeepsTheReportBeforeAnswering(t *testing.T) {
 		},
 		answer: func(r lib.NotifyReply) {
 			answered = r
-			threadKeptAtAnswer, _, _ = conv.reports.latest("slack:C1/1699.1")
-			threadKeptByMessageAtAnswer, _, _ = conv.reports.byMessage("slack:C1/1699.1", r.MessageID)
+			newest, _, _ := conv.reports.latest("slack:C1/1699.1")
+			threadKeptAtAnswer = newest.text
+			posted, _, _ := conv.reports.byMessage("slack:C1/1699.1", r.MessageID)
+			threadKeptByMessageAtAnswer = posted.text
 			threadStoredAtAnswer = len(store.rows)
 		},
 	})

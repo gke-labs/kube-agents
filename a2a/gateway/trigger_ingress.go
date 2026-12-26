@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -78,7 +79,23 @@ const (
 	// triggerTaskIDHex is the hex width of a task id derived from an
 	// idempotency key, the width lib.NewTaskID mints.
 	triggerTaskIDHex = 16
+
+	// triageProfileName is the AgentProfile the event watcher's and the
+	// drift detector's own triage runs go to: rendered by the chart only
+	// with spec.harness.tuning.triage.watcherSubmit on
+	// (charts/kube-agents/templates/profiles.yaml), and a name the chart
+	// refuses in profiles.custom. The rule below holds for any profile of
+	// this name, whoever applied it.
+	triageProfileName = "triage"
 )
+
+// triageProfileTriggers are the only triggers a run on triageProfileName is
+// taken from: each watcher's source with its own kinds, as the operator
+// admits them (A2A_TRIGGER_EVENT_KINDS, platformagent_triage_watchers.go).
+// An AgentProfile has no field that says which triggers it takes, so this is
+// the one profile the ingress holds to a list: a schedule, an alert route or
+// any other event source naming it is refused, whatever its card's tiers say.
+var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}
 
 // startTriggerIngress subscribes the elected gateway to every source's
 // submission subject, retrying a failed subscribe as the directory does, for
@@ -115,7 +132,7 @@ func (g *Gateway) startTriggerIngress(ctx context.Context) {
 				reply := g.handleTriggerSubmit(ctx, m.Subject, m.Data)
 				if data, err := json.Marshal(reply); err == nil {
 					if err := m.Respond(data); err != nil {
-						g.log.Warn("trigger submission reply failed", "subject", m.Subject, "err", err)
+						g.log.Warn("trigger submission reply failed", "subject", m.Subject, taskAttr(reply.TaskID), "err", err)
 					}
 				}
 			})
@@ -246,7 +263,7 @@ func (g *Gateway) startTriggerStop(ctx context.Context) {
 
 // triggerRefused is a refusal reply, logged with the trigger it was for.
 func (g *Gateway) triggerRefused(trigger, reason, detail string) lib.TriggerSubmitReply {
-	g.log.Info("trigger submission refused", "trigger", trigger, "reason", reason, "detail", detail)
+	g.log.Info("trigger submission refused", lib.LogKeyTrigger, trigger, "reason", reason, "detail", detail)
 	return lib.TriggerSubmitReply{Refused: &lib.TriggerRefusal{Reason: reason, Detail: detail}}
 }
 
@@ -280,6 +297,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "event trigger "+s.Trigger.Name+" is not one this install admits")
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
+	}
+	// The triage profile takes its two watchers' runs and nothing else,
+	// whoever applied a profile of that name. Checked before the key's
+	// record is read: a retry of a run admitted before this rule (on a
+	// hand-made profile named triage) is refused too, not answered.
+	if s.Profile == triageProfileName && !slices.Contains(triageProfileTriggers, s.Trigger.Name) {
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+strconv.Quote(s.Trigger.Name)+" from source "+strconv.Quote(source)+" may not run on profile "+triageProfileName+", which takes runs only from the "+strings.Join(triageProfileTriggers, ", ")+" triggers")
 	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key
@@ -321,7 +345,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// names (schedule_check.go): it exists, its origin is the submission's,
 	// it says everything the operator builds the submission from (profile,
 	// script, prompt, skills, parameters, delivery, deadline, turn cap and
-	// a user schedule's creator), and a slot isn't the suspended schedule's. A run already published is
+	// a user schedule's creator, or a migrated schedule's marks, its lack of
+	// a creator and Accepted), and a slot isn't the suspended schedule's. A run already published is
 	// answered above, so a schedule deleted since still gets its task back.
 	if !event && g.cfg.ScheduleCheck {
 		if reason, detail := scheduleCheck(g.schedules, s, time.Now()); reason != "" {
@@ -365,16 +390,35 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
+		// The triage source is held to the standard of one an apply acts
+		// on (lib.IncidentApplySources, once it is added), so only a
+		// triage trigger may name it (triageIncidentRefusal checks it again where
+		// the row is written).
+		if s.Delivery.IncidentSource == lib.IncidentSourceTriage && !lib.TriageIncidentTrigger(s.Trigger.Name) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "trigger "+s.Trigger.Name+" may not name incident source "+lib.IncidentSourceTriage)
+		}
 	}
-	// The tier the run goes at: unattended for a built-in schedule or an
-	// event, and for a user schedule (#5624) its creator's, resolved now by
-	// the lookup that person's own turn takes (tierFor), never unattended.
+	// The tier the run goes at: for a built-in schedule or an event, the
+	// unattended-mode tier the profile's card lists (the built-in unattended,
+	// or a Tier resource of that mode, #9769), set below once the card is
+	// read; for a migrated schedule (#9880) the built-in unattended alone;
+	// for a user schedule (#5624) its creator's, resolved now by the lookup
+	// that person's own turn takes (tierFor), never unattended.
 	// A creator with no identity the install still accepts
 	// (creatorAccepted) is refused, and not retried; nothing falls back to
 	// a wider tier.
 	tier := capability.TierUnattended
 	var creator *TaskRequester
 	user := s.Trigger.Origin == lib.TriggerOriginUser
+	// A migrated schedule's run (#9880) goes at unattended, as a built-in's
+	// does, with its own trigger and no run claims: the schedule check held
+	// it to an accepted, creatorless schedule with both provenance marks, and
+	// the PlatformAgent must say the provenance policy is in place now.
+	if s.Trigger.Origin == lib.TriggerOriginMigrated {
+		if reason, detail := g.migratedRunRefusal(ctx); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	if user {
 		// A user run carries its run claims, the scheduledRun marker the
 		// broker's scheduled-work rule reads above all, or it doesn't run:
@@ -399,6 +443,17 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if !ok {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedProfileUnknown, "no profile "+s.Profile+" in the directory")
 	}
+	// A migrated run stays at the built-in unattended tier, the only tier
+	// its credential is carried at (taskcred), so a profile whose
+	// unattended mode is a Tier resource refuses it below rather than
+	// minting a credential every reader refuses.
+	if !user && s.Trigger.Origin != lib.TriggerOriginMigrated {
+		// A profile that lists no unattended-mode tier is refused below as
+		// it always was, at the built-in tier's name.
+		if t := cardUnattendedTier(card); t != "" {
+			tier = t
+		}
+	}
 	if !cardAllowsTier(card, tier) {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "profile "+s.Profile+" does not allow the "+string(tier)+" tier")
 	}
@@ -417,7 +472,10 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// A schedule or a trigger is no person, so its run is routed for no
 	// author (profile-namespace-bound.md, "Decisions"); a user schedule's
 	// creator sets the run's tier above, and is no author of the run either.
-	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{})
+	// A project-shaped profile's target resolves for a built-in schedule's
+	// own run alone (#6667, row 4): a user schedule's run and an event
+	// trigger are refused it.
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{BuiltinScheduleRun: builtinScheduleRun(s.Trigger)})
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}
@@ -429,6 +487,25 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	}
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
+	}
+	// A run naming no cluster gets a report credential. The dispatcher mints
+	// it at any unattended-mode tier and the broker checks that mode from its
+	// tiers file, so a run at a Tier resource of that mode may name none. A
+	// script run is the exception: the worker re-verifies its credential with
+	// no tier table, so it takes one at the built-in tier alone, and a script
+	// run at a Tier resource names a cluster or is refused here.
+	if !user && tier != capability.TierUnattended && script != "" {
+		if _, ok := scopeCluster(route.Scope); !ok {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a script run at tier "+string(tier)+" must name a cluster; a script run that names none runs only at the built-in unattended tier")
+		}
+	}
+	// A migrated run (#9880) gets no report credential, so with no cluster
+	// the dispatcher refuses it at admission. It is refused here instead,
+	// before a grant is minted or a task published that can only fail.
+	if s.Trigger.Origin == lib.TriggerOriginMigrated {
+		if _, ok := scopeCluster(route.Scope); !ok {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a migrated schedule's run must name a cluster: it gets no report credential")
+		}
 	}
 
 	// A run recorded but not yet published (its publish failed, or the
@@ -442,11 +519,18 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		// now; if that isn't the tier recorded (their membership changed
 		// between attempts), the run is refused, never sent at the tier it
 		// held before. Nor is a run minted for one origin sent for another.
-		if user != (run.Creator != nil) {
+		if user != (run.Creator != nil) || (run.Trigger != nil && run.Trigger.Origin != s.Trigger.Origin) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run was minted for another origin")
 		}
 		if user && (run.Tier != string(tier) || *run.Creator != *creator) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator or their tier changed since this run was minted")
+		}
+		// A built-in run is held the same way to the unattended-mode tier
+		// its grant was minted at (#9769), an empty record being the
+		// built-in tier: the checks above ran at the card's tier now, and
+		// the run is published at the recorded one.
+		if recorded := cmp.Or(run.Tier, string(capability.TierUnattended)); !user && recorded != string(tier) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the profile's unattended-mode tier changed since this run was minted")
 		}
 		// The route, resolved again from the pinned request, is the one the
 		// grant was minted for, or the run isn't sent: the task's record
@@ -506,14 +590,14 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	var run TriggerRun
 	for {
 		if attempt >= triggerMintAttempts {
-			g.log.Error("trigger run out of mint attempts", "trigger", s.Trigger.Name, "idempotencyKey", s.IdempotencyKey, "attempts", attempt)
+			g.log.Error("trigger run out of mint attempts", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, "idempotencyKey", s.IdempotencyKey, "attempts", attempt)
 			return refuse(lib.TriggerRefusedUnavailable, "the run's task grants could not be minted")
 		}
 		taskID := triggerTaskID(s.IdempotencyKey, attempt)
 		if p, ok := rec.TriggerPending[s.IdempotencyKey]; !ok || p.Attempt != attempt {
 			rec.setTriggerPending(s.IdempotencyKey, TriggerPendingRun{Attempt: attempt, Task: taskID})
 			if err := g.reg.Put(ctx, rec); err != nil {
-				g.log.Error("trigger attempt write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+				g.log.Error("trigger attempt write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, "err", err)
 				return refuse(lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 			}
 		}
@@ -531,22 +615,27 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Delivery: &delivery, Request: triggerRunRequest(s, route)}
 			if user {
 				run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)
+			} else if tier != capability.TierUnattended {
+				// A built-in run at a Tier resource of the unattended mode
+				// (#9769) is published again at the tier its grant names.
+				// At the built-in tier the record stays as before.
+				run.Tier = string(tier)
 			}
 			break
 		}
 		if isMintedAlready(err) {
 			// The next attempt is recorded before anything else, so a retry
 			// never mints this one again, even once the cap is reached.
-			g.log.Warn("trigger task grant already minted by an unrecorded attempt; minting the next", "trigger", s.Trigger.Name, "taskId", taskID)
+			g.log.Warn("trigger task grant already minted by an unrecorded attempt; minting the next", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID)
 			attempt++
 			rec.setTriggerPending(s.IdempotencyKey, TriggerPendingRun{Attempt: attempt, Task: triggerTaskID(s.IdempotencyKey, attempt)})
 			if err := g.reg.Put(ctx, rec); err != nil {
-				g.log.Error("trigger attempt write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+				g.log.Error("trigger attempt write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, "err", err)
 				return refuse(lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 			}
 			continue
 		}
-		g.log.Error("trigger task capability mint failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
+		g.log.Error("trigger task capability mint failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, "err", err)
 		return refuse(lib.TriggerRefusedUnavailable, "the task's grant could not be minted")
 	}
 
@@ -564,7 +653,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		// A write that failed but landed refunds a token it used: the retry
 		// republishes the recorded run without spending one. That lets one
 		// run past the cap per such failure, never a second task for the key.
-		g.log.Error("trigger record write failed", "conversation", rec.Key, "taskId", run.Task, "err", err)
+		g.log.Error("trigger record write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, run.Task, correlationAttr(run.CorrelationID), "err", err)
 		return refuse(lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 	}
 	return g.publishTriggerRun(ctx, rec, s, route, run)
@@ -633,10 +722,23 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
-	extra := g.profileTargetsParts(rec, entry, taskID)
+	// A script run's sweep first: it records the rounds the run is held to
+	// and what it leaves out, which the targets part then advertises.
+	sweepParts := g.scriptSweepParts(&entry, taskID)
+	extra, page := g.profileTargetsPartsWithPage(rec, entry, taskID)
+	// What the run's own page said of its listing, kept for the cause of a
+	// run that stores no report: that page, not one built later.
+	entry.ScopeListingUnavailable = page != nil && scopeListingUnavailable(*page)
+	extra = append(extra, sweepParts...)
 	// A run of the project planner (its tick) carries the project records
-	// its prompt recalls, as a turn's task does (project_recall.go).
-	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)...)
+	// its prompt recalls, as a turn's task does (project_recall.go). The run
+	// is its chain's root; a planner child delegated below it gets none.
+	extra = append(extra, g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)...)
+	// A script run carries its built-in row's install settings (#10787),
+	// which its script and every script child read from one file.
+	if entry.TriggerScript != "" {
+		extra = append(extra, g.scheduleSettingsParts(rec, taskID, run.CorrelationID)...)
+	}
 	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
@@ -668,7 +770,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	rec.LastActivity = now.UTC()
 	rec.LastTaskActivity = now.UTC()
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("trigger record write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+		g.log.Error("trigger record write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedUnavailable, "the trigger's record could not be written")
 	}
 	g.mu.Lock()
@@ -676,10 +778,13 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	g.relays[taskID] = &relayState{local: true}
 	g.mu.Unlock()
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
-		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
+		g.log.Error("trigger task index write failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend()); err != nil {
-		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
+	pubCtx, submitSpan := startSubmitSpan(ctx, env, route.Profile, string(tier), lib.SubmitKindTop, trigger)
+	_, err = g.client.PublishSeq(pubCtx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend())
+	endSubmitSpan(submitSpan, err)
+	if err != nil {
+		g.log.Error("trigger task publish failed", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
 		delete(g.relays, taskID)
@@ -687,7 +792,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		// The run stays recorded, pending, for the retry to publish.
 		rec.ActiveTask, rec.Tasks, rec.Delivery = prevActive, prevTasks, prevDelivery
 		if err := g.reg.Put(ctx, rec); err != nil {
-			g.log.Error("trigger record restore failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+			g.log.Error("trigger record restore failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 		}
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedUnavailable, "the task could not be published")
 	}
@@ -697,10 +802,10 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// window; the task id still goes back, so the reconciler holds it.
 	rec.markTriggerRunPublished(run.Key)
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("trigger run write failed", "conversation", rec.Key, "taskId", taskID, "err", err)
+		g.log.Error("trigger run write failed", "conversation", rec.Key, lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	g.log.Info("trigger task started", "trigger", s.Trigger.Name, "taskId", taskID, "profile", route.Profile,
-		"idempotencyKey", s.IdempotencyKey)
+	g.log.Info("trigger task started", lib.LogKeyTrigger, s.Trigger.Name, lib.LogKeyTriggerOrigin, s.Trigger.Origin, lib.LogKeyTask, taskID, correlationAttr(run.CorrelationID),
+		lib.LogKeyProfile, route.Profile, lib.LogKeyTier, string(tier), "idempotencyKey", s.IdempotencyKey)
 	return lib.TriggerSubmitReply{TaskID: taskID}
 }
 
@@ -780,19 +885,23 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 	// can't be read, so the reconciler asks again.
 	view, err := g.scheduledRunStatus(ctx, rec, q.TaskID)
 	if err != nil {
-		g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
+		g.log.Warn("scheduled report status unreadable; the status reply omits it", lib.LogKeyTask, q.TaskID, correlationAttr(run.CorrelationID), "err", err)
 	}
-	expects := task.State == lib.StateCompleted && g.expectsStoredReport(rec, *ref)
+	// A run the gateway stopped (ref.Canceled) writes no record (relayTerminal:
+	// its stop is its record), so there is nothing to wait for: it answers at
+	// once, as any run did before the hold (#9145).
+	expects := task.State == lib.StateCompleted && !ref.Canceled && g.expectsStoredReport(rec, *ref)
 	if expects && (view == nil || view.Undecided) && g.triggerStatusHolds(endedAt) {
 		// The operator settles a run's outcome on the first terminal
 		// answer, and the relay's handling of the same terminal, which can
 		// come later, decides whether the record fails it: a record not
-		// yet written, or one a try wrote before it read the store (it
-		// went back untried with no time left), has not decided. So a run
-		// whose schedule stores its report answers not yet terminal until
-		// its record has decided, for triggerStatusHoldMax from the
-		// terminal at most; past that it answers as any run does, so a
-		// record that never decides still settles the run.
+		// yet written, or one a try that went back for want of time left
+		// (it read the store, but the next try reads it again), has not
+		// decided. So a run whose schedule stores its report answers not
+		// yet terminal until its record has decided, for
+		// triggerStatusHoldMax from the terminal at most; past that it
+		// answers as any run does, so a record that never decides still
+		// settles the run.
 		return lib.TriggerStatusReply{Found: true, State: lib.StateWorking}
 	}
 	if view != nil {
@@ -927,7 +1036,7 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 		lib.WithTo(lib.Party{Session: ref.Addressee}),
 		lib.WithAuthority(authority.Render(run.Capability)))
 	if err != nil {
-		g.log.Error("trigger stop envelope build failed", "taskId", q.TaskID, "err", err)
+		g.log.Error("trigger stop envelope build failed", lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), "err", err)
 		return refuse(lib.TriggerRefusedInvalid, "the cancel could not be built")
 	}
 	// The stop record first: the dispatcher reads that, not the cancel, for
@@ -941,19 +1050,19 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 		err := g.client.PublishDispatchStop(stopCtx, ref.Addressee, ref.ID)
 		cancel()
 		if err != nil {
-			g.log.Error("trigger stop record publish failed", "taskId", q.TaskID, "profile", ref.Addressee, "err", err)
+			g.log.Error("trigger stop record publish failed", lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), lib.LogKeyProfile, ref.Addressee, "err", err)
 			return refuse(lib.TriggerRefusedUnavailable, "the stop record could not be published")
 		}
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(ref.Addressee, q.TaskID), env); err != nil {
-		g.log.Error("trigger stop cancel publish failed", "taskId", q.TaskID, "err", err)
+		g.log.Error("trigger stop cancel publish failed", lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), "err", err)
 		return refuse(lib.TriggerRefusedUnavailable, "the cancel could not be published")
 	}
 	rec.MarkCanceled(q.TaskID)
 	if err := g.reg.Put(ctx, rec); err != nil {
-		g.log.Error("trigger stop record write failed", "conversation", rec.Key, "taskId", q.TaskID, "err", err)
+		g.log.Error("trigger stop record write failed", "conversation", rec.Key, lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), "err", err)
 	}
-	g.log.Info("trigger task stopped", "conversation", rec.Key, "taskId", q.TaskID, "profile", ref.Addressee)
+	g.log.Info("trigger task stopped", "conversation", rec.Key, lib.LogKeyTrigger, triggerName, lib.LogKeyTriggerOrigin, ref.TriggerOrigin, lib.LogKeyTask, q.TaskID, correlationAttr(correlation), lib.LogKeyProfile, ref.Addressee)
 	return lib.TriggerStopReply{Result: lib.TriggerStopStopped}
 }
 
@@ -1030,7 +1139,7 @@ func (g *Gateway) mintTriggerGrant(ctx context.Context, taskID string, e capabil
 	if g.triggerMint != nil {
 		return g.triggerMint(ctx, taskID, e)
 	}
-	return capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)
+	return g.capMinter().Mint(ctx, taskID, e)
 }
 
 // setTriggerPending records key's mint attempt.
@@ -1188,6 +1297,23 @@ func cardAllowsTier(card lib.AgentCard, tier capability.Tier) bool {
 	return false
 }
 
+// cardUnattendedTier is the tier of the unattended mode a profile's card
+// lists, "" for none (#9769): the built-in unattended, or a Tier resource of
+// that mode, read from the tier table, since the card carries names alone.
+// The operator renders at most one live (decideTiers refuses a second).
+func cardUnattendedTier(card lib.AgentCard) capability.Tier {
+	for _, t := range card.Tiers {
+		if capability.IsUnattendedProfileTier(capability.Tier(t)) {
+			return capability.Tier(t)
+		}
+	}
+	return ""
+}
+
+// cardListsUnattendedMode reports whether a profile's card lists a tier of
+// the unattended mode.
+func cardListsUnattendedMode(card lib.AgentCard) bool { return cardUnattendedTier(card) != "" }
+
 // triggerLimiter is the gateway's per-trigger rate cap, made on first use.
 func (g *Gateway) triggerLimiter() *triggerRateLimiter {
 	g.triggerLimiterOnce.Do(func() {
@@ -1279,4 +1405,12 @@ func (l *triggerRateLimiter) dropFullLocked(now time.Time) {
 			delete(l.buckets, name)
 		}
 	}
+}
+
+// builtinScheduleRun reports a built-in schedule's own run: a builtin trigger
+// whose source is a schedule, the one route a project target resolves for
+// (#6667, row 4; this release mints the top task's alone, and a child below
+// it follows). A user schedule's run and an event trigger are not.
+func builtinScheduleRun(t lib.TriggerClaim) bool {
+	return t.Origin == lib.TriggerOriginBuiltin && strings.HasPrefix(t.Name, lib.TriggerSourceSchedule+"/")
 }

@@ -824,6 +824,7 @@ func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
 		ev := gchatClickEvent(t)
 		ev.click.Parameters[gchatChatParamGateway] = gchatChatParamGatewayValue
 		ev.click.User.Email = email
+		ev.click.User.Name = "users/" + strings.Split(email, "@")[0]
 		msg, reason := a.classify(ev)
 		if reason != "" {
 			t.Fatalf("click by %s dropped: %s", email, reason)
@@ -831,6 +832,9 @@ func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
 		return msg
 	}
 	bystander := click("bystander@example.com")
+	if bystander.Viewer != "users/bystander" || bystander.GatewayPressOn != "spaces/_c2fixtureAA/messages/BOT1.BOT1" {
+		t.Errorf("bystander's press names viewer %q on %q; want the clicker and the card", bystander.Viewer, bystander.GatewayPressOn)
+	}
 	if bystander.AuthorID != "bystander@example.com" || bystander.Text != "Look at the first one: prod-eu" || !bystander.Click ||
 		bystander.Conversation != "gchat:dm/spaces/_c2fixtureAA" {
 		t.Errorf("bystander's click turn = %+v", bystander)

@@ -72,6 +72,9 @@ var channelKinds = map[string]string{
 }
 
 func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind string, allowCache bool) (map[string]any, []recentSession, *upstreamFailure) {
+	s.channelCacheMu.Lock()
+	gen := s.channelCacheGen
+	s.channelCacheMu.Unlock()
 	if allowCache {
 		s.channelCacheMu.Lock()
 		if s.channelCache != nil {
@@ -142,10 +145,12 @@ func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind strin
 	resp := map[string]any{"channel": name, "posts": posts}
 	if ctx.Err() == nil {
 		s.channelCacheMu.Lock()
-		if s.channelCache == nil {
-			s.channelCache = map[string]channelSnapshotEntry{}
+		if s.channelCacheGen == gen {
+			if s.channelCache == nil {
+				s.channelCache = map[string]channelSnapshotEntry{}
+			}
+			s.channelCache[name] = channelSnapshotEntry{at: cachedAt, resp: resp, posts: posts}
 		}
-		s.channelCache[name] = channelSnapshotEntry{at: cachedAt, resp: resp, posts: posts}
 		s.channelCacheMu.Unlock()
 	}
 	return resp, posts, nil
@@ -153,6 +158,7 @@ func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind strin
 
 func (s *server) invalidateChannelCache() {
 	s.channelCacheMu.Lock()
+	s.channelCacheGen++
 	clear(s.channelCache)
 	s.channelCacheMu.Unlock()
 }
@@ -195,6 +201,11 @@ func (s *server) handleChannelPosts(w http.ResponseWriter, r *http.Request) {
 	kind, ok := channelKinds[name]
 	if !ok {
 		writeError(w, http.StatusNotFound, "unknown_channel", "The console has two channels: alerts and scheduled.")
+		return
+	}
+	if s.door != nil {
+		// The console door is on: the channel is the gateway's reports.
+		s.doorChannelPosts(w, r, name, kind)
 		return
 	}
 	s.channelCacheMu.Lock()

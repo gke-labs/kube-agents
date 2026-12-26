@@ -38,7 +38,8 @@ pair's line. The lint's finding says so. The first pair uses an existing side B
 
 The route differs between the sides by design, and so does the structured confirm of a side B
 that writes (`intent=confirm`; side A is a typed message). That difference is what the pair
-measures.
+measures. A side B with `then=confirm-offer` doesn't pair: its checks must grade the
+`harness_offer_recorded` entry, which only that directive writes, so side A would always fail.
 
 ## The compare
 

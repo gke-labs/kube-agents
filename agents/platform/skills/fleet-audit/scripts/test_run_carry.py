@@ -233,6 +233,26 @@ class TestSave(CarryCase):
             audit_report._restore_carry(AUDIT)
         self.assertEqual([], store.writes)
 
+    def test_an_unreachable_carry_saves_nothing_and_says_so(self):
+        # A carry an earlier run saved and none reachable (#10820): no write over
+        # it with projects dropped, and a warning naming the stream.
+        store = FakeStore()
+        self.on_profile(store)
+        logged = []
+
+        def superseded(*args):
+            raise report_status.SeedSuperseded(f"{AUDIT}: one of this stream's scheduled runs completed", 409)
+
+        path = self.last_run_path("proj-alpha")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"a/1": "2026-12-09T10:00:00Z"}))
+        with mock.patch.object(report_status, "current_run_record", superseded), \
+                mock.patch.object(audit_report, "log", lambda message, *a, **k: logged.append(message)):
+            audit_report._restore_carry(AUDIT)
+            audit_report._save_carry(AUDIT, self.published())
+        self.assertEqual([], store.writes)
+        self.assertTrue(any(line.startswith("WARNING: ") and AUDIT in line and "saves none" in line for line in logged), logged)
+
     def test_a_project_not_served_for_sixty_days_is_dropped(self):
         store = FakeStore()
         self.on_profile(store)

@@ -46,12 +46,15 @@ from credential_proxy import (
 from credential_proxy_test_support import (
     _BODY_LARGER_THAN_SOCKET_BUFFERS,
     _CLOSE_WAIT_SECONDS,
+    _DRIP_INTERVAL_SECONDS,
     _DRIPPED_HEAD_BYTES,
     _RESET_SETTLE_SECONDS,
     _SHORT_IDLE_SECONDS,
     _UNREAD_RESPONSE_BYTES,
     _drip,
 )
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 # A drain deadline short enough to expire inside a test. The handler reads this
 # from the module at call time, so patching it reaches the same timeout branch a
@@ -62,6 +65,12 @@ _SHORT_DRAIN_TIMEOUT_SECONDS = 0.25
 # over _SHORT_DRAIN_TIMEOUT_SECONDS and under the shipped deadline, so a handler
 # that ignored the patch runs out of read budget here instead of passing.
 _STALLED_CLIENT_READ_TIMEOUT_SECONDS = 5
+
+# Anti-hang timeouts for the FIFO scope test: worker.join expires strictly
+# before urlopen so a regression that blocks on open() trips the join check
+# rather than racing with urllib's socket timeout.
+_FIFO_JOIN_TIMEOUT_SECONDS = 20
+_FIFO_HTTP_TIMEOUT_SECONDS = 30
 
 # Profile directories the descriptor test seeds, each with its own state.db.
 # Handles held open across a streamed turn would show here as hundreds of
@@ -139,13 +148,13 @@ class AgentAPIProxyTest(unittest.TestCase):
 
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
-                if length:
-                    self.rfile.read(length)
+                owner.received_bodies.append(self.rfile.read(length) if length else b"")
                 self.do_GET()
 
             def log_message(self, _message, *_args):
                 return
 
+        self.received_bodies = []
         self.release_second_chunk = threading.Event()
         self.second_chunk_released = False
         self.workspace_dir = tempfile.TemporaryDirectory()
@@ -156,7 +165,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         AgentAPIProxyHandler.workspace_root = self.workspace_dir.name
         self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
         for server in (self.upstream, self.proxy):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def tearDown(self):
         self.proxy.shutdown()
@@ -174,7 +183,7 @@ class AgentAPIProxyTest(unittest.TestCase):
         # and must do so while the silent one is still inside its window.
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
             door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
+            threading.Thread(target=door.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
             silent = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
@@ -201,29 +210,48 @@ class AgentAPIProxyTest(unittest.TestCase):
         # door for every other pod in the namespace.
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _DOOR_IDLE_SECONDS):
             door = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler, max_threads=1)
-            threading.Thread(target=door.serve_forever, daemon=True).start()
+            threading.Thread(target=door.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
-            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
+            # The close is waited for, not timed: the bound only has to tell the
+            # window from its absence. With no whole-head window the per-read
+            # timeout never trips on a byte every _DRIP_INTERVAL_SECONDS, and
+            # the connection is held until the drip ends, so half the drip's
+            # length is a bound a loaded runner can't reach by stalling and a
+            # missing window can't meet (#9467).
+            head = b"GET /" + b"a" * _DRIPPED_HEAD_BYTES
+            close_bound = len(head) * _DRIP_INTERVAL_SECONDS / 2
+            self.assertGreater(close_bound, 5 * _DOOR_IDLE_SECONDS, "the drip must far outlast the window")
+            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=close_bound)
             self.addCleanup(dripping.close)
             stop = threading.Event()
             self.addCleanup(stop.set)
-            _drip(dripping, b"GET /" + b"a" * _DRIPPED_HEAD_BYTES, stop)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # Inside the window the one slot is held: the next connection is refused.
-            with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
-                response = http.client.HTTPResponse(refused)
-                response.begin()
-                self.assertEqual(503, response.status)
-            # At the window the dripping connection is closed, still dripping
-            # (EOF, or a reset for the bytes the close left unread), and the
-            # slot is back.
-            started = time.monotonic()
-            try:
-                self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
-            except ConnectionResetError:
-                pass
-            self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                _drip(dripping, head, stop)
+                time.sleep(_RESET_SETTLE_SECONDS)
+                # Inside the window the one slot is held: the next connection is refused.
+                with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
+                    response = http.client.HTTPResponse(refused)
+                    response.begin()
+                    self.assertEqual(503, response.status)
+                # At the window the dripping connection is closed, still dripping
+                # (EOF, or a reset for the bytes the close left unread), and the
+                # slot is back.
+                started = time.monotonic()
+                try:
+                    self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
+                except ConnectionResetError:
+                    pass
+                except TimeoutError:
+                    self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                self.assertLess(time.monotonic() - started, close_bound)
+            # The server says why it closed: the request stalled part-way, with
+            # only some of the head read, so the window cut it, not the drip's end.
+            stalled = [re.search(r"received_bytes=(\d+)", line) for line in logs.output
+                       if "request stalled before its response" in line]
+            self.assertEqual(1, len(stalled), logs.output)
+            self.assertIsNotNone(stalled[0], logs.output)
+            self.assertTrue(0 < int(stalled[0].group(1)) < len(head), logs.output)
             time.sleep(_RESET_SETTLE_SECONDS)
             connection = http.client.HTTPConnection("127.0.0.1", door.server_port, timeout=_CLOSE_WAIT_SECONDS)
             self.addCleanup(connection.close)
@@ -797,6 +825,98 @@ class AgentAPIProxyTest(unittest.TestCase):
         self.assertIn(b"401", status)
         self.assertEqual("", self.received_authorization)
 
+    def _post_and_end(self, sent, announced, framing=None):
+        """POST the bytes `sent` with the external key under a Content-Length of `announced`, then end the send side.
+
+        `framing` gives the header lines for the body in place of that one Content-Length.
+        Returns (status, reply body).
+        """
+        lines = framing or (f"Content-Length: {announced}",)
+        request = (
+            b"POST /v1/responses HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Authorization: Bearer external-secret\r\n"
+            b"Content-Type: application/json\r\n"
+            + "\r\n".join(lines).encode("ascii") + b"\r\n\r\n"
+        ) + sent
+        with socket.create_connection(("127.0.0.1", self.proxy.server_port), timeout=10) as client:
+            client.sendall(request)
+            client.shutdown(socket.SHUT_WR)
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response.status, response.read()
+
+    def test_a_body_shorter_than_its_content_length_is_400_and_is_not_forwarded(self):
+        for name, sent in (
+            ("no bytes", b""),
+            ("bytes that are no JSON object", b'{"input": '),
+            ("a complete JSON object", b'{"input": "hello"}'),
+        ):
+            with self.subTest(name):
+                with mock.patch.object(
+                    AgentAPIProxyHandler,
+                    "_bridge_session_body_candidates",
+                    wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+                ) as body_candidates:
+                    status, _ = self._post_and_end(sent, len(sent) + 100)
+                body_candidates.assert_not_called()
+                self.assertEqual(400, status)
+                self.assertEqual("", self.received_authorization)
+                self.assertEqual([], self.received_bodies)
+
+    def test_a_body_of_its_whole_content_length_is_forwarded_as_before(self):
+        whole = b'{"input": "hello"}'
+        with mock.patch.object(
+            AgentAPIProxyHandler,
+            "_bridge_session_body_candidates",
+            wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+        ) as body_candidates:
+            status, body = self._post_and_end(whole, len(whole))
+        body_candidates.assert_called_once_with(whole)
+        self.assertEqual(200, status)
+        self.assertEqual(b"proxied", body)
+        self.assertEqual("Bearer internal-sentinel", self.received_authorization)
+        self.assertEqual([whole], self.received_bodies)
+
+    def test_content_length_values_that_are_not_one_number_are_400_and_are_not_forwarded(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        for name, framing in (
+            ("two values that disagree", (length, f"Content-Length: {len(whole) + 100}")),
+            ("a later value that is no number", (length, "Content-Length: abc")),
+        ):
+            with self.subTest(name):
+                with mock.patch.object(
+                    AgentAPIProxyHandler,
+                    "_bridge_session_body_candidates",
+                    wraps=AgentAPIProxyHandler._bridge_session_body_candidates,
+                ) as body_candidates:
+                    status, _ = self._post_and_end(whole, None, framing=framing)
+                body_candidates.assert_not_called()
+                self.assertEqual(400, status)
+                self.assertEqual("", self.received_authorization)
+                self.assertEqual([], self.received_bodies)
+
+    def test_the_same_content_length_two_times_is_forwarded_as_before(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        status, body = self._post_and_end(whole, None, framing=(length, length))
+        self.assertEqual(200, status)
+        self.assertEqual(b"proxied", body)
+        self.assertEqual([whole], self.received_bodies)
+
+    def test_a_first_content_length_that_was_refused_before_keeps_its_answer_with_a_second_one(self):
+        whole = b'{"input": "hello"}'
+        length = f"Content-Length: {len(whole)}"
+        for name, first, expected_status in (
+            ("no number", "Content-Length: abc", 400),
+            ("a negative number", "Content-Length: -1", 413),
+        ):
+            with self.subTest(name):
+                status, _ = self._post_and_end(whole, None, framing=(first, length))
+                self.assertEqual(expected_status, status)
+                self.assertEqual([], self.received_bodies)
+
     def test_rejection_reaches_a_client_that_closed_mid_body(self):
         # Announce a body, send a fraction of it, then half-close. The drain
         # reads to EOF and stops rather than blocking on bytes that will never
@@ -1066,7 +1186,7 @@ class AgentAPIProxyTest(unittest.TestCase):
                 return
 
         metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=metrics_srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(metrics_srv.server_close)
         self.addCleanup(metrics_srv.shutdown)
 
@@ -1300,7 +1420,7 @@ class AgentAPIProxyTest(unittest.TestCase):
                 return
 
         metrics_srv = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=metrics_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=metrics_srv.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(metrics_srv.server_close)
         self.addCleanup(metrics_srv.shutdown)
 
@@ -1357,18 +1477,24 @@ class AgentAPIProxyTest(unittest.TestCase):
         blocked = root / "profiles" / "cluster-proj-host-blocked-us-east1"
         blocked.mkdir(parents=True)
         blocked_cfg = blocked / "config.yaml"
-        blocked_cfg.write_text("cluster_identity:\n  project: proj-host\n", encoding="utf-8")
+        blocked_cfg.write_text(
+            "cluster_identity:\n  project: proj-host\n  cluster: blocked\n  location: us-east1\n",
+            encoding="utf-8",
+        )
 
-        orig_is_file = Path.is_file
+        orig_open = os.open
+        flaky_hits = 0
 
-        def flaky_is_file(self_path):
-            if self_path == blocked_cfg:
+        def flaky_open(path, flags, *args, **kwargs):
+            nonlocal flaky_hits
+            if path == blocked.name:
+                flaky_hits += 1
                 raise PermissionError("simulated EACCES on profile directory")
-            return orig_is_file(self_path)
+            return orig_open(path, flags, *args, **kwargs)
 
         with (
             mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
-            mock.patch.object(Path, "is_file", flaky_is_file),
+            mock.patch.object(os, "open", flaky_open),
         ):
             request = urllib.request.Request(
                 f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
@@ -1377,6 +1503,7 @@ class AgentAPIProxyTest(unittest.TestCase):
             with urllib.request.urlopen(request) as response:
                 data = json.loads(response.read())
 
+        self.assertGreaterEqual(flaky_hits, 1)
         self.assertEqual(0, data["max_projects"])
         self.assertEqual(["cluster-proj-host-good-us-central1"], [p["profile"] for p in data["profile_identities"]])
 
@@ -1449,6 +1576,551 @@ class AgentAPIProxyTest(unittest.TestCase):
             ["cluster-proj-good-us-central1"],
             [p["profile"] for p in data["profile_identities"]],
         )
+
+    def test_scope_route_rejects_oversized_fleet_scope_and_profile_config(self):
+        root = Path(self.workspace_dir.name)
+        scope_cap = credential_proxy.AGENT_API_FLEET_SCOPE_MAX_BYTES
+        cfg_cap = credential_proxy.AGENT_API_PROFILE_CONFIG_MAX_BYTES
+
+        # Oversized fleet_scope.json (1 byte past cap) must be skipped without reading its body.
+        prefix = '{"projects":[{"id":"proj-oversized","via":["explicit"],"outcome":"ok","state":"in-scope"}],"pad":"'
+        suffix = '"}'
+        oversized_scope = prefix + ("a" * (scope_cap + 1 - len(prefix) - len(suffix))) + suffix
+        self.assertEqual(scope_cap + 1, len(oversized_scope.encode("utf-8")))
+        scope_path = root / "fleet_scope.json"
+        scope_path.write_text(oversized_scope, encoding="utf-8")
+        self.addCleanup(lambda: scope_path.unlink(missing_ok=True))
+
+        profiles_dir = root / "profiles"
+        # Profile config at exact cap must be accepted.
+        at_limit_dir = profiles_dir / "cluster-proj-limit-us-central1"
+        at_limit_dir.mkdir(parents=True)
+        at_limit_head = "cluster_identity:\n  project: proj-limit\n  cluster: at-limit\n  location: us-central1\n#"
+        at_limit_text = at_limit_head + ("x" * (cfg_cap - len(at_limit_head)))
+        self.assertEqual(cfg_cap, len(at_limit_text.encode("utf-8")))
+        (at_limit_dir / "config.yaml").write_text(at_limit_text, encoding="utf-8")
+        (at_limit_dir / "profile.yaml").write_text("name: at-limit\n", encoding="utf-8")
+        (at_limit_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        # Profile config 1 byte past cap must be rejected without reading its body.
+        over_dir = profiles_dir / "cluster-proj-over-us-east1"
+        over_dir.mkdir(parents=True)
+        over_head = "cluster_identity:\n  project: proj-over\n  cluster: oversized\n  location: us-east1\n#"
+        over_text = over_head + ("y" * (cfg_cap + 1 - len(over_head)))
+        self.assertEqual(cfg_cap + 1, len(over_text.encode("utf-8")))
+        over_cfg = over_dir / "config.yaml"
+        over_cfg.write_text(over_text, encoding="utf-8")
+        (over_dir / "profile.yaml").write_text("name: oversized\n", encoding="utf-8")
+        (over_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        oversized_inodes = {
+            (st.st_dev, st.st_ino) for st in (scope_path.stat(), over_cfg.stat())
+        }
+        bytes_read_from_oversized = 0
+        orig_os_read = os.read
+
+        def counting_read(fd, n):
+            nonlocal bytes_read_from_oversized
+            chunk = orig_os_read(fd, n)
+            try:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) in oversized_inodes:
+                    bytes_read_from_oversized += len(chunk)
+            except OSError:
+                pass
+            return chunk
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(os, "read", counting_read),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(200, response.status)
+                data = json.loads(response.read())
+
+        self.assertEqual([], data["projects"])
+        self.assertEqual(
+            ["cluster-proj-limit-us-central1"],
+            [p["profile"] for p in data["profile_identities"]],
+        )
+        self.assertEqual(0, bytes_read_from_oversized)
+
+    def test_scope_route_bounds_read_when_file_grows_past_reported_st_size(self):
+        root = Path(self.workspace_dir.name)
+        small_cap = 256
+        chunk_bytes = 64
+
+        # Valid JSON and YAML payloads larger than small_cap (1024 bytes each).
+        scope_prefix = '{"projects":[{"id":"proj-grow","via":["explicit"],"outcome":"ok","state":"in-scope"}],"pad":"'
+        scope_suffix = '"}'
+        scope_path = root / "fleet_scope.json"
+        scope_path.write_text(
+            scope_prefix + ("a" * (1024 - len(scope_prefix) - len(scope_suffix))) + scope_suffix,
+            encoding="utf-8",
+        )
+        # Also test exact-cap acceptance for fleet_scope.json below.
+        prof_dir = root / "profiles" / "cluster-proj-grow-us-central1"
+        prof_dir.mkdir(parents=True)
+        cfg_head = "cluster_identity:\n  project: proj-grow\n  cluster: grow\n  location: us-central1\n#"
+        cfg_path = prof_dir / "config.yaml"
+        cfg_path.write_text(cfg_head + ("b" * (1024 - len(cfg_head))), encoding="utf-8")
+
+        watched_inodes = {
+            (st.st_dev, st.st_ino): name
+            for name, st in (("scope", scope_path.stat()), ("cfg", cfg_path.stat()))
+        }
+        bytes_read = {"scope": 0, "cfg": 0}
+        orig_fstat = os.fstat
+        orig_read = os.read
+
+        def lying_fstat(fd):
+            st = orig_fstat(fd)
+            if (st.st_dev, st.st_ino) in watched_inodes:
+                fields = list(st)
+                fields[6] = 10  # st_size reports 10 bytes even though the file holds 1024 bytes
+                return os.stat_result(fields)
+            return st
+
+        def counting_read(fd, n):
+            chunk = orig_read(fd, n)
+            try:
+                st = orig_fstat(fd)
+                label = watched_inodes.get((st.st_dev, st.st_ino))
+                if label is not None:
+                    bytes_read[label] += len(chunk)
+            except OSError:
+                pass
+            return chunk
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(credential_proxy, "AGENT_API_FLEET_SCOPE_MAX_BYTES", small_cap),
+            mock.patch.object(credential_proxy, "AGENT_API_PROFILE_CONFIG_MAX_BYTES", small_cap),
+            mock.patch.object(credential_proxy, "AGENT_API_FILE_READ_CHUNK_BYTES", chunk_bytes),
+            mock.patch.object(os, "fstat", lying_fstat),
+            mock.patch.object(os, "read", counting_read),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(200, response.status)
+                data = json.loads(response.read())
+
+        self.assertEqual([], data["projects"])
+        self.assertEqual([], data["profile_identities"])
+        self.assertEqual(small_cap + 1, bytes_read["scope"])
+        self.assertEqual(small_cap + 1, bytes_read["cfg"])
+
+        # Exact-cap fleet_scope.json is still accepted.
+        exact_scope = scope_prefix + ("c" * (small_cap - len(scope_prefix) - len(scope_suffix))) + scope_suffix
+        self.assertEqual(small_cap, len(exact_scope.encode("utf-8")))
+        scope_path.write_text(exact_scope, encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False),
+            mock.patch.object(credential_proxy, "AGENT_API_FLEET_SCOPE_MAX_BYTES", small_cap),
+        ):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                exact_data = json.loads(response.read())
+        self.assertEqual(["proj-grow"], [p["id"] for p in exact_data["projects"]])
+
+    def test_scope_route_rejects_symlinks_on_fleet_scope_profiles_dir_and_profile_entry(self):
+        root = Path(self.workspace_dir.name)
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(outside, ignore_errors=True))
+
+        outside_scope = outside / "outside-scope.json"
+        outside_scope.write_text(
+            json.dumps({"projects": [{"id": "proj-outside", "via": ["explicit"], "outcome": "ok", "state": "in-scope"}]}),
+            encoding="utf-8",
+        )
+        inside_scope = root / "inside-scope.json"
+        inside_scope.write_text(
+            json.dumps({"projects": [{"id": "proj-inside", "via": ["explicit"], "outcome": "ok", "state": "in-scope"}]}),
+            encoding="utf-8",
+        )
+
+        # Symlinked fleet_scope.json pointing outside or inside workspace_root must be rejected.
+        scope_link = root / "fleet_scope.json"
+        for target in (outside_scope, inside_scope):
+            scope_link.unlink(missing_ok=True)
+            scope_link.symlink_to(target)
+            with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                    headers={"Authorization": "Bearer external-secret"},
+                )
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(200, response.status)
+                    data = json.loads(response.read())
+            self.assertEqual([], data["projects"], f"symlink to {target} should be rejected")
+
+        # Regular profile alongside symlinked profile dir (outside) and symlinked config (inside).
+        profiles_dir = root / "profiles"
+        good_dir = profiles_dir / "cluster-proj-good-us-central1"
+        good_dir.mkdir(parents=True)
+        (good_dir / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-good\n  cluster: good\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        (good_dir / "profile.yaml").write_text("name: good\n", encoding="utf-8")
+        (good_dir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        outside_prof = outside / "cluster-proj-outside-dir"
+        outside_prof.mkdir(parents=True)
+        (outside_prof / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-outside\n  cluster: escaped-dir\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        (profiles_dir / "cluster-proj-symlink-dir").symlink_to(outside_prof)
+
+        inside_sym_cfg_dir = profiles_dir / "cluster-proj-symlink-cfg"
+        inside_sym_cfg_dir.mkdir(parents=True)
+        (inside_sym_cfg_dir / "config.yaml").symlink_to(good_dir / "config.yaml")
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request) as response:
+                data = json.loads(response.read())
+        self.assertEqual(
+            ["cluster-proj-good-us-central1"],
+            [p["profile"] for p in data["profile_identities"]],
+        )
+
+        # Symlinked profiles/ directory pointing outside workspace_root must be rejected entirely.
+        shutil.rmtree(profiles_dir)
+        outside_profiles = outside / "outside-profiles"
+        leaked_prof = outside_profiles / "cluster-proj-leaked-us-west1"
+        leaked_prof.mkdir(parents=True)
+        (leaked_prof / "config.yaml").write_text(
+            "cluster_identity:\n  project: proj-leaked\n  cluster: leaked\n  location: us-west1\n",
+            encoding="utf-8",
+        )
+        profiles_dir.symlink_to(outside_profiles)
+
+        entries, present, unreadable = AgentAPIProxyHandler._inspect_profiles(root)
+        self.assertEqual([], entries)
+        self.assertEqual(set(), present)
+        self.assertTrue(unreadable)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX mkfifo")
+    def test_scope_route_skips_fifo_and_directory_without_blocking(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        fifo_scope = root / "fleet_scope.json"
+        os.mkfifo(fifo_scope)
+        fifo_prof = root / "profiles" / "cluster-proj-fifo-us-central1"
+        fifo_prof.mkdir(parents=True)
+        fifo_cfg = fifo_prof / "config.yaml"
+        os.mkfifo(fifo_cfg)
+
+        dir_prof = root / "profiles" / "cluster-proj-dircfg-us-central1"
+        (dir_prof / "config.yaml").mkdir(parents=True)
+
+        result: dict[str, object] = {}
+
+        def exercise():
+            try:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                    headers={"Authorization": "Bearer external-secret"},
+                )
+                with urllib.request.urlopen(request, timeout=_FIFO_HTTP_TIMEOUT_SECONDS) as response:
+                    result["status"] = response.status
+                    result["data"] = json.loads(response.read())
+                result["direct"] = AgentAPIProxyHandler._parse_cluster_identity(fifo_cfg, yaml)
+            except BaseException as exc:  # noqa: BLE001
+                result["error"] = exc
+
+        def unblock_fifos():
+            for path in (fifo_scope, fifo_cfg):
+                with contextlib.suppress(OSError):
+                    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+                    os.close(fd)
+
+        try:
+            with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+                worker = threading.Thread(target=exercise, daemon=True)
+                worker.start()
+                worker.join(timeout=_FIFO_JOIN_TIMEOUT_SECONDS)
+                if worker.is_alive():
+                    self.fail("GET /api/scope or _parse_cluster_identity blocked on a FIFO")
+        finally:
+            unblock_fifos()
+
+        if "error" in result:
+            raise result["error"]
+        self.assertEqual(200, result["status"])
+        self.assertEqual([], result["data"]["projects"])
+        self.assertEqual([], result["data"]["profile_identities"])
+        self.assertIsNone(result["direct"])
+
+        # Directory at fleet_scope.json must also be skipped cleanly.
+        fifo_scope.unlink()
+        fifo_scope.mkdir()
+        with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                headers={"Authorization": "Bearer external-secret"},
+            )
+            with urllib.request.urlopen(request, timeout=_FIFO_HTTP_TIMEOUT_SECONDS) as response:
+                dir_data = json.loads(response.read())
+        self.assertEqual([], dir_data["projects"])
+
+    def test_parse_cluster_identity_rejects_yaml_alias_bomb_merge_bomb_and_non_string_fields(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+
+        # 10-level YAML alias bomb targeting project (would expand str(...) to >1 GiB).
+        alias_bomb_lines = ['a: &a ["x","x","x","x","x","x","x","x","x"]']
+        for idx in range(1, 10):
+            prev = "a" if idx == 1 else f"n{idx - 1}"
+            alias_bomb_lines.append(f"n{idx}: &n{idx} [" + ",".join([f"*{prev}"] * 9) + "]")
+        alias_in_project = "\n".join(alias_bomb_lines) + "\ncluster_identity:\n  project: *n9\n  cluster: c1\n  location: us-central1\n"
+        alias_in_extra = "\n".join(alias_bomb_lines) + "\nextra: *n9\ncluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n"
+
+        # 22-level nested <<: merge-key bomb (would stall SafeLoader CPU for >10s).
+        merge_bomb_lines = ["a: &a {k1: 1, k2: 2}"]
+        for idx in range(1, 23):
+            prev = "a" if idx == 1 else f"m{idx - 1}"
+            merge_bomb_lines.append(f"m{idx}: &m{idx} {{<<: [*{prev}, *{prev}]}}")
+        merge_bomb = "\n".join(merge_bomb_lines) + "\ncluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n"
+
+        cases = (
+            ("alias-bomb-in-project", alias_in_project),
+            ("alias-bomb-in-extra", alias_in_extra),
+            ("merge-key-bomb", merge_bomb),
+            ("plain-merge-key", "cluster_identity:\n  <<: {project: p1, cluster: c1, location: us-central1}\n"),
+            ("explicit-merge-tag", "a:\n  !!merge foo: {x: 1}\ncluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n"),
+            ("int-project", "cluster_identity:\n  project: 12345\n  cluster: c1\n  location: us-central1\n"),
+            ("list-cluster", "cluster_identity:\n  project: p1\n  cluster: [c1]\n  location: us-central1\n"),
+            ("dict-location", "cluster_identity:\n  project: p1\n  cluster: c1\n  location: {zone: us-central1}\n"),
+            ("bool-project", "cluster_identity:\n  project: true\n  cluster: c1\n  location: us-central1\n"),
+        )
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        for label, doc in cases:
+            with self.subTest(label):
+                cfg = root / f"{label}.yaml"
+                cfg.write_text(doc, encoding="utf-8")
+                self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml))
+
+        # Benign '*' globs in string values and quoted "<<" keys remain accepted.
+        benign_cfg = root / "benign-star-and-quoted-merge.yaml"
+        benign_cfg.write_text(
+            'allow: ["ns-*/*"]\nquoted:\n  "<<": "literal"\n'
+            "cluster_identity:\n  project: p1\n  cluster: c1\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            {"project": "p1", "cluster": "c1", "location": "us-central1"},
+            AgentAPIProxyHandler._parse_cluster_identity(benign_cfg, yaml),
+        )
+
+        # Pure-Python SafeLoader fallback (when CSafeLoader is absent) rejects bombs identically.
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+        with mock.patch.object(yaml, "CSafeLoader", None):
+            for label in ("alias-bomb-in-project", "merge-key-bomb", "plain-merge-key"):
+                with self.subTest(fallback=label):
+                    self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(root / f"{label}.yaml", yaml))
+            self.assertEqual(
+                {"project": "p1", "cluster": "c1", "location": "us-central1"},
+                AgentAPIProxyHandler._parse_cluster_identity(benign_cfg, yaml),
+            )
+
+    def test_scope_route_rejects_overlong_identity_fields_and_caps_profile_entries(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        max_chars = credential_proxy.AGENT_API_IDENTITY_FIELD_MAX_CHARS
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        # Exact max_chars length is accepted.
+        at_limit_cfg = root / "at-limit-fields.yaml"
+        at_limit_cfg.write_text(
+            f"cluster_identity:\n  project: {'p' * max_chars}\n  cluster: {'c' * max_chars}\n  location: {'l' * max_chars}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            {"project": "p" * max_chars, "cluster": "c" * max_chars, "location": "l" * max_chars},
+            AgentAPIProxyHandler._parse_cluster_identity(at_limit_cfg, yaml),
+        )
+
+        # Any field 1 char over max_chars is rejected.
+        for field in ("project", "cluster", "location"):
+            with self.subTest(overlong=field):
+                vals = {"project": "p1", "cluster": "c1", "location": "us-central1"}
+                vals[field] = "x" * (max_chars + 1)
+                cfg = root / f"overlong-{field}.yaml"
+                cfg.write_text(
+                    f"cluster_identity:\n  project: {vals['project']}\n  cluster: {vals['cluster']}\n  location: {vals['location']}\n",
+                    encoding="utf-8",
+                )
+                self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(cfg, yaml))
+
+        # Directory entry count cap on profiles/: at-limit succeeds, over-limit marks unreadable and returns [].
+        profiles_dir = root / "profiles"
+        for idx in range(3):
+            pdir = profiles_dir / f"cluster-proj-p{idx}-us-central1"
+            pdir.mkdir(parents=True)
+            (pdir / "config.yaml").write_text(
+                f"cluster_identity:\n  project: proj\n  cluster: p{idx}\n  location: us-central1\n",
+                encoding="utf-8",
+            )
+            (pdir / "profile.yaml").write_text(f"name: p{idx}\n", encoding="utf-8")
+            (pdir / "USER.md").write_text("# user\n", encoding="utf-8")
+
+        with mock.patch.object(credential_proxy, "AGENT_API_MAX_PROFILE_ENTRIES", 3):
+            entries, present, unreadable = AgentAPIProxyHandler._inspect_profiles(root)
+            self.assertEqual(3, len(entries))
+            self.assertEqual(3, len(present))
+            self.assertFalse(unreadable)
+
+            # Adding a 4th entry crosses the cap.
+            extra_dir = profiles_dir / "cluster-proj-p3-us-central1"
+            extra_dir.mkdir(parents=True)
+            (extra_dir / "config.yaml").write_text(
+                "cluster_identity:\n  project: proj\n  cluster: p3\n  location: us-central1\n",
+                encoding="utf-8",
+            )
+            entries_over, present_over, unreadable_over = AgentAPIProxyHandler._inspect_profiles(root)
+            self.assertEqual([], entries_over)
+            self.assertEqual(set(), present_over)
+            self.assertTrue(unreadable_over)
+
+            with mock.patch.dict(os.environ, {"EVENT_WATCHER_ENABLED": "false"}, clear=False):
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{self.proxy.server_port}/api/scope",
+                    headers={"Authorization": "Bearer external-secret"},
+                )
+                with urllib.request.urlopen(request) as response:
+                    self.assertEqual(200, response.status)
+                    data = json.loads(response.read())
+            self.assertEqual([], data["profile_identities"])
+
+    def test_open_regular_under_multicomponent_prefix_escape_and_incap_growth_uncached(self):
+        import yaml
+
+        root = Path(self.workspace_dir.name)
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(outside, ignore_errors=True))
+
+        # Multi-component regular traversal in _open_regular_under succeeds.
+        nested_file = root / "nested" / "sub" / "config.yaml"
+        nested_file.parent.mkdir(parents=True)
+        nested_file.write_text("ok", encoding="utf-8")
+        opened = credential_proxy._open_regular_under(root, ("nested", "sub", "config.yaml"))
+        self.assertIsNotNone(opened)
+        fd, st = opened
+        try:
+            self.assertEqual(b"ok", credential_proxy._read_fd_bounded(fd, st, 64))
+        finally:
+            os.close(fd)
+
+        # Intermediate symlink component inside multi-component traversal is rejected.
+        outside_sub = outside / "sub"
+        outside_sub.mkdir(parents=True)
+        (outside_sub / "config.yaml").write_text("leaked", encoding="utf-8")
+        (root / "sym_mid").symlink_to(outside)
+        self.assertIsNone(credential_proxy._open_regular_under(root, ("sym_mid", "sub", "config.yaml")))
+
+        # Direct _parse_cluster_identity(..., profiles_dir=...) accepts valid nested paths and rejects escapes.
+        profiles_dir = root / "profiles"
+        valid_cfg = profiles_dir / "cluster-a" / "config.yaml"
+        valid_cfg.parent.mkdir(parents=True)
+        valid_cfg.write_text(
+            "cluster_identity:\n  project: proj-direct\n  cluster: c-direct\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        # Sibling directory sharing the "profiles" string prefix must be rejected by base_prefix guard.
+        prefix_evil_cfg = root / "profiles-evil" / "cluster-a" / "config.yaml"
+        prefix_evil_cfg.parent.mkdir(parents=True)
+        prefix_evil_cfg.write_text(
+            "cluster_identity:\n  project: proj-evil\n  cluster: evil\n  location: us-east1\n",
+            encoding="utf-8",
+        )
+        dotdot_cfg = profiles_dir / ".." / "profiles-evil" / "cluster-a" / "config.yaml"
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        self.assertEqual(
+            {"project": "proj-direct", "cluster": "c-direct", "location": "us-central1"},
+            AgentAPIProxyHandler._parse_cluster_identity(valid_cfg, yaml, profiles_dir=profiles_dir),
+        )
+        self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(prefix_evil_cfg, yaml, profiles_dir=profiles_dir))
+        self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(dotdot_cfg, yaml, profiles_dir=profiles_dir))
+
+        # Direct _parse_cluster_identity also refuses symlinks inside or outside profiles_dir.
+        sym_inside_dir = profiles_dir / "cluster-sym-file"
+        sym_inside_dir.mkdir(parents=True)
+        sym_inside_cfg = sym_inside_dir / "config.yaml"
+        sym_inside_cfg.symlink_to(valid_cfg)
+        sym_dir_inside = profiles_dir / "cluster-sym-dir-inside"
+        sym_dir_inside.symlink_to(valid_cfg.parent)
+        self.assertIsNone(AgentAPIProxyHandler._parse_cluster_identity(sym_inside_cfg, yaml, profiles_dir=profiles_dir))
+        self.assertIsNone(
+            AgentAPIProxyHandler._parse_cluster_identity(sym_dir_inside / "config.yaml", yaml, profiles_dir=profiles_dir)
+        )
+
+        # In-cap growth (len(raw) != stat_res.st_size): returns parsed identity without caching stale st_size.
+        growth_cfg = root / "in-cap-growth.yaml"
+        growth_cfg.write_text(
+            "cluster_identity:\n  project: proj-grow-ok\n  cluster: c-grow\n  location: us-central1\n",
+            encoding="utf-8",
+        )
+        growth_inode = (growth_cfg.stat().st_dev, growth_cfg.stat().st_ino)
+        orig_fstat = os.fstat
+
+        def shorter_fstat(target_fd):
+            res = orig_fstat(target_fd)
+            if (res.st_dev, res.st_ino) == growth_inode:
+                fields = list(res)
+                fields[6] = 10  # smaller than actual file length, still within max_bytes
+                return os.stat_result(fields)
+            return res
+
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            credential_proxy._PROFILE_IDENTITY_CACHE.clear()
+
+        with (
+            mock.patch.object(os, "fstat", shorter_fstat),
+            mock.patch.object(yaml, "load", wraps=yaml.load) as spy_load,
+        ):
+            first = AgentAPIProxyHandler._parse_cluster_identity(growth_cfg, yaml)
+            second = AgentAPIProxyHandler._parse_cluster_identity(growth_cfg, yaml)
+        self.assertEqual({"project": "proj-grow-ok", "cluster": "c-grow", "location": "us-central1"}, first)
+        self.assertEqual(first, second)
+        self.assertEqual(2, spy_load.call_count)
+        with credential_proxy._PROFILE_IDENTITY_CACHE_LOCK:
+            self.assertEqual({}, credential_proxy._PROFILE_IDENTITY_CACHE)
 
 
 # The idle timeout the door's slot test arms. That test connects a second peer
@@ -1539,7 +2211,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
                 return
 
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.upstream.server_close)
         self.addCleanup(self.upstream.shutdown)
 
@@ -1605,7 +2277,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = authenticator
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -1812,6 +2484,15 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, len(self.upstream_requests))
         path, _ = self.upstream_requests[0]
         self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
+        # Behind leading byte order marks (api_relay_query_key), and in the `$` spelling.
+        status, _, _ = self._request(
+            f"{self.ALLOWED}?pageSize=5&%EF%BB%BFkey=AIzaFAKE&$access_token=x;%EF%BB%BF%EF%BB%BFOAUTH_TOKEN=y"
+            "&%EF%BB%BF%24bearer_token=z&%EF%BB%BFfilter=a"
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(2, len(self.upstream_requests))
+        path, _ = self.upstream_requests[1]
+        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&%EF%BB%BFfilter=a", path)
 
     def test_the_upstream_status_and_body_come_back_unchanged(self):
         for status, content_type, body in (
@@ -1924,7 +2605,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     # -- who may call ----------------------------------------------------
 
-    def test_the_route_demands_the_shell_role(self):
+    def test_the_route_demands_the_shell_or_the_profile_role(self):
         # Through the constant as well as the literal path: required_roles()
         # answers () on a miss and the role check then admits everyone, so
         # the table entry has to be spelled from the same constant the
@@ -1932,7 +2613,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         for path in (self.ALLOWED, credential_proxy.API_RELAY_PREFIX + "x"):
             with self.subTest(path=path):
                 self.assertEqual(
-                    (credential_proxy.CALLER_ROLE_SHELL,),
+                    (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE),
                     credential_proxy.required_roles(path),
                 )
         self.assertEqual("/v1/gcp/", credential_proxy.API_RELAY_PREFIX)
@@ -2360,9 +3041,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("application/jsonX-Injected: 1Set-Cookie: a=b", headers["Content-Type"])
 
     def test_the_tls_context_is_built_once_per_relay(self):
-        relay = credential_proxy.GoogleApiRelay()
-        first = relay.connection("monitoring.googleapis.com")
-        second = relay.connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            relay = credential_proxy.GoogleApiRelay()
+            first = relay.connection("monitoring.googleapis.com")
+            second = relay.connection("monitoring.googleapis.com")
         self.assertIs(first._context, second._context)
 
     def test_a_credential_the_broker_cannot_obtain_is_503_and_names_only_the_type(self):
@@ -3175,7 +3857,8 @@ class GoogleApiRelayCredentialTest(unittest.TestCase):
                 relay.authorization_header()
 
     def test_the_upstream_connection_is_tls_on_443_with_a_bounded_connect(self):
-        connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
         self.assertIsInstance(connection, http.client.HTTPSConnection)
         self.assertEqual("monitoring.googleapis.com", connection.host)
         self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_PORT, connection.port)
@@ -3234,6 +3917,41 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
                 self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
                 self.assertEqual("filter=x", strip(f"filter=x&{key}"))
 
+    def test_a_key_is_removed_in_its_dollar_spelling(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in (
+            "$key", "$access_token", "$oauth_token", "$bearer_token", "%24key", "$KEY", "$Access_Token",
+            "%24oauth_token", "$bearer_tok%65n",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
+                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
+                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
+                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
+        # A `$` in front of another key stays with its key.
+        query = "$keyed=1&$pageSize=5&$my_access_token=2"
+        self.assertEqual(query, strip(query))
+
+    def test_a_key_is_removed_behind_leading_byte_order_marks(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "k%65y", "$key", "%24access_token"):
+            for marks in ("%EF%BB%BF", "%ef%bb%bf", "%EF%BB%BF%EF%BB%BF"):
+                with self.subTest(key=key, marks=marks):
+                    self.assertEqual("filter=x", strip(f"filter=x&{marks}{key}=a"))
+                    self.assertEqual("filter=x", strip(f"{marks}{key}=a&filter=x"))
+                    self.assertEqual("filter=x", strip(f"filter=x&{marks}{key}"))
+                    self.assertEqual("filter=x", strip(f"filter=x;{marks}{key}=a"))
+
+    def test_a_piece_that_stays_keeps_its_byte_order_marks(self):
+        # The reader removes the marks for the compare only: a piece that
+        # stays is forwarded as written.
+        for query in (
+            "%EF%BB%BFpageSize=5", "filter=x&%EF%BB%BFkeyed=1", "pageSize=5;%EF%BB%BF%EF%BB%BFview=FULL",
+            "filter=%EF%BB%BFkey", "%EF%BB%BF=x",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
+
     def test_a_key_after_a_semicolon_is_removed(self):
         # A front end that takes `;` as a separator must not see a key that the
         # strip did not see. The pieces that stay keep their own separator.
@@ -3261,16 +3979,21 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
         # with a stripped key; each piece of it is a piece of the query, in
         # the same order; and a second strip changes nothing.
         strip = credential_proxy.strip_credential_query_keys
-        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
+        stripped_keys = {
+            "key", "access_token", "oauth_token", "bearer_token",
+            "$key", "$access_token", "$oauth_token", "$bearer_token",
+        }
 
         def pieces(query):
             return re.split("[&;]", query) if query else []
 
         def has_stripped_key(piece):
-            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
+            return urllib.parse.unquote_plus(piece.partition("=")[0]).lstrip("\ufeff").lower() in stripped_keys
 
         for length in range(6):
-            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
+            for tokens in itertools.product(
+                ("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B", "$", "%EF%BB%BF"), repeat=length,
+            ):
                 query = "".join(tokens)
                 result = strip(query)
                 wrong = None
@@ -3319,6 +4042,7 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
             "$FIELDS=*",
             "%EF%BB%BFfields=*",
             "%EF%BB%BF$fields=*",
+            "%EF%BB%BF%EF%BB%BFFIELDS=*",
             "fields",
             "fields=a&fields=b",
         ):

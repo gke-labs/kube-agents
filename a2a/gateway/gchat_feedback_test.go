@@ -1206,7 +1206,7 @@ func TestGchatNoteJoinsTheRatingAndCollapsesTheCard(t *testing.T) {
 		t.Errorf("notes = %q\nwant [%q]", got, want)
 	}
 	text := checkNotePatch(t, f, 0, gchatNoteCardMessage)
-	if text != gchatNoteThanks() || !strings.Contains(text, `<a href="https://gke-labs.github.io/kube-agents/feedback">`) ||
+	if text != gchatNoteThanks() || !strings.Contains(text, `<a href="https://kubeagents.dev/feedback">`) ||
 		!strings.Contains(text, "public issue") {
 		t.Errorf("collapsed line = %q", text)
 	}

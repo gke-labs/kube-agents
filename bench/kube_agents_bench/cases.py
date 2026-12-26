@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import burst_reads, delegating_profile, idle_reply, inject_transport, planted_report, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
+from kube_agents_bench import board_seed, burst_reads, delegating_profile, idle_reply, inject_transport, multi_conversation, option_click, planted_report, profile_hook, pushed_report, scope_exclude, scope_hold, session_cap, session_tools, session_trajectory, stop_hook, templated_reply, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -75,7 +75,9 @@ __all__ = [
 #   ``tool_calls_optional``, ``audit_streams``, ``scope_exclude`` (read by
 #   ``scope_exclude.py``), ``scope_hold`` (read by ``scope_hold.py``),
 #   ``delegating_profile`` (the throwaway delegating profile the harness makes
-#   for the run, ``delegating_profile.py``), ``writes_alone`` and ``requested_pull_requests``
+#   for the run, ``delegating_profile.py``), ``seed_done_cards`` (the done cards
+#   the harness seeds on the board for the run, ``board_seed.py``), ``writes_alone``
+#   and ``requested_pull_requests``
 #   (read by ``lane.py`` and by ``load_case``), ``suite``
 #   (``validated-capabilities``: the case runs on the validated-capabilities lane only; the
 #   lane and scripts/validate_bench_cases.py read the bare line from the task
@@ -94,7 +96,7 @@ REPOSITORY_CASE_KEYS = frozenset(
     {
         "domain", "fixtures", "owner", "expected_fail", "tool_calls_optional",
         "audit_streams", scope_exclude.KEY, scope_hold.KEY, "task_version", "writes_alone", "suite",
-        "suite_part", delegating_profile.KEY,
+        "suite_part", delegating_profile.KEY, board_seed.KEY,
         _REQUESTED_KEY, "requires_route",
     }
 )
@@ -155,7 +157,7 @@ TRACE_GRADABLE_CHECK_TYPES = frozenset({"tool_called"})
 WORKER_BLIND_CHECK_TYPES = frozenset({"worker_commands", "worker_agents", "worker_budget", "report_times_in_window"})
 TRANSPORT_BLIND_CHECK_TYPES = TRACE_GRADABLE_CHECK_TYPES | WORKER_BLIND_CHECK_TYPES
 # Entries the harness writes on the trajectory itself (``stop_hook.py``,
-# ``pushed_report.py``, ``planted_report.py``, ``idle_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
+# ``pushed_report.py``, ``profile_hook.py``, ``planted_report.py``, ``option_click.py``, ``idle_reply.py``, ``templated_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``, ``session_trajectory.py``), not calls read off the door's trace, so a lossy
 # trace says nothing about them: a ``tool_called`` leaf naming only these is
 # graded on every record.
 HARNESS_WRITTEN_ENTRIES = frozenset(
@@ -164,16 +166,24 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         stop_hook.CARDS_STOPPED_ENTRY,
         stop_hook.CANCEL_REPORTED_ENTRY,
         pushed_report.PLANT_ENTRY,
+        pushed_report.CONFIRM_ENTRY,
+        profile_hook.OFFER_ENTRY,
         idle_reply.WAIT_ENTRY,
         idle_reply.HOP_ENTRY,
+        templated_reply.ENTRY,
+        multi_conversation.ENTRY_NAME,
         session_cap.QUEUED_ENTRY,
         burst_reads.ENTRY,
         planted_report.PLANTED_ENTRY,
         planted_report.REPLY_ENTRY,
         planted_report.RESTARTED_ENTRY,
+        option_click.REFUSED_ENTRY,
+        option_click.NO_TASK_ENTRY,
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
         inject_transport.ROUTE_ENTRY,
+        inject_transport.ANSWERED_WITHOUT_TASK_ENTRY,
+        session_trajectory.OPENING_ENTRY,
     }
 )
 _TOOL_CALLED_NAMES_KEY = "tool_names"
@@ -208,6 +218,11 @@ ARGUMENTS_MIXED = "mixed"
 # The keys a check subtree nests children under: compound nodes carry
 # ``checks``; a single wrapped child would be ``check``.
 _CHECK_CHILD_KEYS = ("checks", "check")
+# A check's type key, and the type of the check that names harness entries.
+_CHECK_TYPE_KEY = "type"
+_TOOL_CALLED_TYPE = "tool_called"
+# The task keys a prompt is read from, in order.
+_PROMPT_KEYS = ("prompt", "goal", "input")
 
 
 class CaseSpecError(ValueError):
@@ -654,6 +669,29 @@ def _coerce_bool(value: Any, *, field: str, path: Path) -> bool:
     )
 
 
+def _names_entry(spec: Any, entry: str) -> bool:
+    """Whether some ``tool_called`` check in ``spec``, at any depth, names
+    ``entry``. A lint only: what fails a run that sent no reply is the
+    harness's marker, which ``scoring.classify_rep`` fails whatever the
+    case's checks say."""
+    if isinstance(spec, dict):
+        names = spec.get(_TOOL_CALLED_NAMES_KEY)
+        if spec.get(_CHECK_TYPE_KEY) == _TOOL_CALLED_TYPE and isinstance(names, list) and entry in names:
+            return True
+        return any(_names_entry(value, entry) for value in spec.values())
+    if isinstance(spec, list):
+        return any(_names_entry(value, entry) for value in spec)
+    return False
+
+
+def _as_run(prompt: str) -> str:
+    """``prompt`` as the harness reads a templated-reply directive: after a
+    leading seed line (``board_seed.without_directive``). A profile directive
+    needs no step here: ``profile_hook.parse`` refuses any directive after it,
+    so such a prompt never runs as a templated reply."""
+    return board_seed.without_directive(prompt)
+
+
 def load_case(task_yaml: str | Path) -> CaseSpec:
     """Parse one ``task.yaml`` into a :class:`CaseSpec`.
 
@@ -713,6 +751,15 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         )
 
     spec = doc.get("verification_spec")
+    prompt_text = next((doc.get(key) for key in _PROMPT_KEYS if isinstance(doc.get(key), str)), "")
+    if templated_reply.is_templated_reply(_as_run(prompt_text)) and not _names_entry(spec, templated_reply.ENTRY):
+        # A lint: the run's failure doesn't depend on it (scoring fails the
+        # harness's marker), but a case that never names the entry shows no
+        # line saying whether the reply was sent.
+        raise CaseSpecError(
+            f"{path}: a {templated_reply.DIRECTIVE} case must name `{templated_reply.ENTRY}` in a "
+            "tool_called check, so its report shows whether the reply was sent"
+        )
     # An empty list is not a declaration. `verification_spec: []` produces no
     # checks, so treating it as "declares a spec" would trip rung 2 on every
     # run of a task that deliberately has none yet.

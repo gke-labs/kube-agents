@@ -292,7 +292,7 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
 
     def test_only_inject_record_false_skips_the_record(self):
         """gitops-drift-client-side-replicas-revert-cost plants without a
-        record; the other two cases on the stack must still send one, so the
+        record; the other cases on the stack must still send one, so the
         default is true and the skip sits after the plant's assertions and
         before the record is minted."""
         stack = PREBUILT / "gitops-drift-client-side"
@@ -310,6 +310,7 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
         tasks = REPO_ROOT / "bench" / "tasks"
         for case, sends in (
             ("gitops-drift-client-side-apply-triage", True),
+            ("gitops-drift-ambiguous-manager-triage", True),
             ("gitops-drift-client-side-replicas-triage", True),
             ("gitops-drift-client-side-replicas-revert-cost", False),
         ):

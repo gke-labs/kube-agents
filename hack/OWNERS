@@ -15,8 +15,10 @@
 # requirements backfill enables APIs and binds roles to the agent under test
 # on every registered pool project, from the lists in
 # scripts/pool_requirements.py (scripts/OWNERS), so whoever changes it
-# controls what that backfill grants. What the fleet stack itself declares
-# under bench/tf/fleet/ is not fenced here. Everything else under hack/ --
+# controls what that backfill grants. pool_install_reconcile.py joins them
+# because it applies install resources on every registered pool project and
+# holds the plan guard that decides what a plan may change. What the fleet
+# stack itself declares under bench/tf/fleet/ is not fenced here. Everything else under hack/ --
 # hack/eval/nightly-cases.txt, ci-eval-pr.sh and the scripts it runs, the
 # subprocess helpers that reset the
 # environment or mint tokens -- matches no filter and falls through to the
@@ -38,6 +40,9 @@ filters:
     approvers:
     - eval-crew
   '^fleet_reconcile\.py$':
+    approvers:
+    - eval-crew
+  '^pool_install_reconcile\.py$':
     approvers:
     - eval-crew
   # A flaky security or conformance test is fixed, not skipped, unless a

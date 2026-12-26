@@ -30,10 +30,10 @@ metadata:
   {{- $_ := set $annotations $litellmPolicyKey "false" }}
   {{- end }}
   {{- $collectorNamespaceKey := "kubeagents.x-k8s.io/otlp-collector-namespace" }}
-  {{- with .Values.telemetry.collectorNamespace }}
+  {{- with (.Values.telemetry | default dict).collectorNamespace }}
   {{- with get $annotations $collectorNamespaceKey }}
-  {{- if ne (toString .) $.Values.telemetry.collectorNamespace }}
-  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) $.Values.telemetry.collectorNamespace) }}
+  {{- if ne (toString .) ($.Values.telemetry | default dict).collectorNamespace }}
+  {{- fail (printf "platformAgent.annotations[%q]=%q contradicts telemetry.collectorNamespace=%q. Set telemetry.collectorNamespace alone; the chart stamps the annotation from it." $collectorNamespaceKey (toString .) ($.Values.telemetry | default dict).collectorNamespace) }}
   {{- end }}
   {{- end }}
   {{- $_ := set $annotations $collectorNamespaceKey . }}
@@ -275,7 +275,10 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- /* Only true writes the triage field: false is the field's default, and writing it
+      would need a CRD that has the field (crdFieldGuard) for no change in behavior. */}}
+    {{- $triageOn := eq ((($tuning.triage | default dict).watcherSubmit) | toString) "true" }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission $triageOn }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -420,8 +423,23 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $tuning.profiles }}
+      {{- if hasKey . "scriptReserve" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.profiles.scriptReserve" "path" (list "harness" "tuning" "profiles") "field" "scriptReserve") }}
+      {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /*
+        The watchers' own triage submissions (spec.harness.tuning.triage.watcherSubmit).
+        The same value renders the triage AgentProfile (templates/profiles.yaml), so
+        the profile and the principal that submits to it come and go together. A CRD
+        that predates the field fails the render (crdFieldGuard) when the chart can read it, and
+        prunes the field on write when it can't (helm template with no cluster).
+      */}}
+      {{- if $triageOn }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.triage.watcherSubmit" "path" (list "harness" "tuning" "triage") "field" "watcherSubmit") }}
+      triage:
+        watcherSubmit: true
       {{- end }}
       {{- with $tuning.admission }}
       {{- $defaultBudgetMiB := 4096 -}}
@@ -775,6 +793,62 @@ spec:
     {{- $redaction := (.Values.litellm | default dict).redaction | default dict }}
     {{- /* On unless set false (#8467); hasKey, as in litellm.yaml. */}}
     {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled (ternary $redaction.enabled true (hasKey $redaction "enabled")) }}
+    {{- /*
+      CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 turns on the broker's sa-role-watch
+      routes (#5622), which trust the helpers profile's script entry. It is set
+      under kube-agents.helpersScriptPinShips, the guard the
+      kube-agents-helpers-script-paths admission policy renders under, so the
+      routes are on exactly where that policy pins the profile. deployment.env
+      may not name it: the render fails rather than let a value decide it.
+    */}}
+    {{- $saRoleWatchRoutesName := "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $saRoleWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $saRoleWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES=1 turns on the broker's
+      upgrade-readiness watch routes (#5622) the same way and under the same
+      guard: they trust the helpers profile's upgrade-readiness-watch entry,
+      which the same admission policy pins.
+      CREDENTIAL_PROXY_EOD_REPORT_ROUTES=1 turns on the broker's weekday recap
+      read (#10605) the same way and under the same guard: it trusts the
+      helpers profile's eod-event-watcher-daily-report entry, which the same
+      admission policy pins.
+    */}}
+    {{- $upgradeReadinessWatchRoutesName := "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $upgradeReadinessWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $upgradeReadinessWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES=1 turns on the broker's
+      listing-none watch route (#5622, I-1030) the same way and under the same
+      guard: it trusts the helpers profile's listing-none-watch entry, which
+      the same admission policy pins.
+    */}}
+    {{- $listingNoneWatchRoutesName := "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $listingNoneWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $listingNoneWatchRoutesName) }}
+    {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS is the broker's table of streams
+      for findings writes. The operator renders it on the broker from its own
+      built-in schedule rows and reserves the name; no value may set it, so the
+      render fails rather than drop the entry quietly.
+    */}}
+    {{- $findingsWriteStreamsName := "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS" }}
+    {{- if hasKey $userEnvNames $findingsWriteStreamsName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The operator renders it on the broker from its built-in schedule rows. Remove the entry." $findingsWriteStreamsName) }}
+    {{- end }}
+    {{- $eodReportRoutesName := "CREDENTIAL_PROXY_EOD_REPORT_ROUTES" }}
+    {{- if hasKey $userEnvNames $eodReportRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $eodReportRoutesName) }}
+    {{- end }}
+    {{- if include "kube-agents.helpersScriptPinShips" . }}
+    {{- $env = append $env (dict "name" $saRoleWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $upgradeReadinessWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $listingNoneWatchRoutesName "value" "1") }}
+    {{- $env = append $env (dict "name" $eodReportRoutesName "value" "1") }}
+    {{- end }}
     {{- with concat $env $userEnv }}
     env:
       {{- /*
@@ -1050,6 +1124,12 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.disallowSecretsRead" "path" (list "security") "field" "disallowSecretsRead") }}
     disallowSecretsRead: {{ .Values.platformAgent.security.disallowSecretsRead }}
     {{- end }}
+    {{- /* The per-tier identity switch (#9522): rendered only when Enabled, so a
+    default render carries no field. */}}
+    {{- if eq (.Values.platformAgent.security.tierIdentity | default "Disabled" | toString) "Enabled" }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.tierIdentity" "path" (list "security") "field" "tierIdentity") }}
+    tierIdentity: Enabled
+    {{- end }}
   {{- /*
     Rendered whenever the install carries the value, empty lists included, and never
     through compactFields or `with`, which would drop an emptied block: the reconcile
@@ -1100,9 +1180,9 @@ spec:
     a decision the chart made.
   */}}
   {{- $peopleSeenOff := eq (toString (.Values.platformAgent.telemetry | default dict).peopleSeen) "false" }}
-  {{- if or .Values.telemetry.otlpEndpoint $peopleSeenOff }}
+  {{- if or (.Values.telemetry | default dict).otlpEndpoint $peopleSeenOff }}
   telemetry:
-    {{- with .Values.telemetry.otlpEndpoint }}
+    {{- with (.Values.telemetry | default dict).otlpEndpoint }}
     otlpEndpoint: {{ . | quote }}
     {{- end }}
     {{- if $peopleSeenOff }}
@@ -1137,6 +1217,12 @@ spec:
   {{- end }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.caBundleRef" "path" (list "proxy") "field" "caBundleRef") }}
   {{- end }}
+  {{- if $proxy.trustCABundleForCloudAPIRelay }}
+  {{- if not $proxy.caBundleRef }}
+  {{- fail "platformAgent.proxy.trustCABundleForCloudAPIRelay is true but platformAgent.proxy.caBundleRef is not set: there is no proxy CA bundle to trust. Set caBundleRef, or leave trustCABundleForCloudAPIRelay false" }}
+  {{- end }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.trustCABundleForCloudAPIRelay" "path" (list "proxy") "field" "trustCABundleForCloudAPIRelay") }}
+  {{- end }}
   {{- with $proxy }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy" "path" (list) "field" "proxy") }}
   proxy:
@@ -1146,6 +1232,36 @@ spec:
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules" "path" (list) "field" "schedules") }}
   {{- if hasKey . "suspendAll" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" "path" (list "schedules") "field" "suspendAll") }}
+  {{- end }}
+  {{- if hasKey . "destinations" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
+  {{- if hasKey . "unattendedWrites" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.unattendedWrites" "path" (list "schedules") "field" "unattendedWrites") }}
+  {{- /*
+  repositories of an entry is newer than the list. A CRD that has the list
+  and not the key would prune it and leave the entry with no repository,
+  with nothing to say so. The shared guard reads no key of a list item, so
+  this one reads the installed CRD itself. `lookup` sees nothing under
+  `helm template`.
+  */}}
+  {{- $withRepositories := false }}
+  {{- range .unattendedWrites }}
+  {{- if and (kindIs "map" .) (hasKey . "repositories") }}
+  {{- $withRepositories = true }}
+  {{- end }}
+  {{- end }}
+  {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+  {{- if and $withRepositories $crd }}
+  {{- range $crd.spec.versions }}
+  {{- if and .storage (not (hasKey (dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "schedules" "properties" "unattendedWrites" "items" "properties" (dict) .) "repositories")) }}
+  {{- fail "platformAgent.schedules.unattendedWrites[].repositories needs a PlatformAgent CRD that has the field, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if hasKey . "hermesCron" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.hermesCron" "path" (list "schedules") "field" "hermesCron") }}
   {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
@@ -1161,10 +1277,21 @@ spec:
     profile: project-planner
   {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
+  {{- /* The web console's login token setting, given to the gateway as
+         spec.integration.console.identityToken (#9208), on the same terms
+         the console renders it: the console on, behind listed hosts. */}}
+  {{- $consoleToken := dict }}
+  {{- if and .Values.webConsole.enabled (dig "gateway" "hosts" list .Values.webConsole) }}
+  {{- $consoleToken = dig "gateway" "identityToken" dict .Values.webConsole }}
+  {{- end }}
+  {{- /* The web console on the bus (#9346): its pod, by its release's
+         instance label, admitted to the bus's client port. */}}
+  {{- $consoleBus := and .Values.webConsole.enabled (.Values.webConsole.gatewayTurns | default false) }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
   {{- $repos := $integ.repositories | default list }}
+  {{- $mcpServers := $integ.mcpServers | default list }}
   {{- /* `gitRepo: None` alone still renders, as it does without forges. */}}
   {{- $githubSet := and $integ.github (or $integ.github.org $integ.github.gitRepo) }}
   {{- /*
@@ -1266,7 +1393,7 @@ spec:
   {{- if and (has "gitea" (splitList "," $providers)) (not (has "gitea" $enum)) }}
   {{- fail "platformAgent.integration.forges declares a gitea forge, but the installed PlatformAgent CRD does not accept provider gitea, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
   {{- end }}
-  {{- range (list "bitbucket" "bitbucket-datacenter") }}
+  {{- range (list "bitbucket" "bitbucket-datacenter" "azure-devops") }}
   {{- if and (has . (splitList "," $providers)) (not (has . $enum)) }}
   {{- fail (printf "platformAgent.integration.forges declares a %s forge, but the installed PlatformAgent CRD does not accept provider %s, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" . .) }}
   {{- end }}
@@ -1304,7 +1431,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken $consoleBus }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1371,6 +1498,17 @@ spec:
       {{- end }}
       {{- if $integ.github.gitRepo }}
       gitRepo: {{ $integ.github.gitRepo | quote }}
+      {{- end }}
+    {{- end }}
+    {{- with $mcpServers }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.mcpServers" "path" (list "integration") "field" "mcpServers") }}
+    mcpServers:
+      {{- range . }}
+      - name: {{ .name | quote }}
+        site: {{ .site | quote }}
+        credentialsRef:
+          name: {{ .credentialsRef.name | quote }}
+          key: {{ .credentialsRef.key | quote }}
       {{- end }}
     {{- end }}
     {{- if $integ.googleChat.enabled }}
@@ -1502,6 +1640,37 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.billingExport" "path" (list "integration") "field" "billingExport") }}
     billingExport:
       {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if or $consoleToken $consoleBus }}
+    console:
+    {{- end }}
+    {{- if $consoleBus }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration") "field" "console") }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration" "console") "field" "webConsoleBus") }}
+      webConsoleBus:
+        instance: {{ $.Release.Name | quote }}
+    {{- end }}
+    {{- with $consoleToken }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gateway.identityToken" "path" (list "integration") "field" "console") }}
+      identityToken:
+        issuer: {{ .issuer | quote }}
+        audiences: {{ toJson (.gatewayAudiences | default .audiences) }}
+        {{- with .jwksUri }}
+        jwksUri: {{ . | quote }}
+        {{- end }}
+        {{- with .jwks }}
+        jwks: {{ . | quote }}
+        {{- end }}
+        {{- with .requiredClaims }}
+        requiredClaims:
+          {{- range $claim := keys . | sortAlpha }}
+          - name: {{ $claim | quote }}
+            values: {{ toJson (get $.Values.webConsole.gateway.identityToken.requiredClaims $claim) }}
+          {{- end }}
+        {{- end }}
+        {{- with .maxLifetimeSeconds }}
+        maxLifetimeSeconds: {{ . | int }}
+        {{- end }}
     {{- end }}
   {{- end }}
 {{- end }}
