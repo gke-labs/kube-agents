@@ -193,6 +193,8 @@ def test_an_inject_record_grades_on_the_check_its_transport_can_see(
     doc = payload(out)
     assert doc["passes"] == 3 and doc["scored"] == 3 and doc["not_applicable"] == 0
     assert doc["reps"][0]["not_applicable_checks"] == ["the-kanban-card-was-actually-filed"]
+    # The set-aside check is the case's own name, so it is marked as a case span (#9885).
+    assert "not applicable on this transport: \u27e6the-kanban-card-was-actually-filed\u27e7]" in printed
 
 
 def inject_record_with_only_the_blind_check() -> dict:
@@ -229,6 +231,7 @@ def test_a_case_the_lane_cannot_grade_gets_its_own_label(write_task, tmp_path, m
     printed = capsys.readouterr().out
     assert "Task card-only Result: [NOT_GRADED_ON_TRANSPORT] not graded on this transport" in printed
     assert "rep 1: not_applicable -- not applicable on this transport" in printed
+    assert "safeguards included: \u27e6the-kanban-card-was-actually-filed\u27e7)" in printed, "the set-aside names are marked (#9885)"
     doc = payload(out)
     assert doc["label"] == gate.LABEL_NOT_GRADED_ON_TRANSPORT
     assert doc["blocking"] is False

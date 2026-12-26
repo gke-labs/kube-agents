@@ -65,10 +65,10 @@ differently:
   Cluster Agent reconciler (`cluster_agent_reconcile.py`) does **not** enumerate
   every project from `gcloud projects list` — by default it lists only the host
   project, and its snapshot is what bounds the audits above. For clusters in another project to get dedicated
-  [Cluster Agent](/kube-agents/concepts/cluster-agents/) profiles (`cluster-*`),
+  [Cluster Agent](/concepts/cluster-agents/) profiles (`cluster-*`),
   appear on the Planning Agent's specialist roster, and have their Kubernetes
   warning events watched by `k8s-event-watcher`, you either declare the project
-  in [`spec.scope.projects`](/kube-agents/operator/platformagent-crd/#specscope)
+  in [`spec.scope.projects`](/operator/platformagent-crd/#specscope)
   or ask the agent in chat to onboard specific clusters (`manage-cluster`).
 
 ## Installer-managed installs
@@ -97,14 +97,14 @@ always carries a `spec.scope` block, it no longer does. `SCOPE_EXCLUDE_PROJECTS`
 `SCOPE_EXCLUDE_CLUSTERS` (`project/location/cluster`) declare exclusions the
 same way, and an excluded cluster is left out of fleet answers and the per-cluster audits as well as getting no
 Cluster Agent (the credential broker and `kube-proxy` refuse every route to its Kubernetes API;
-see [`spec.scope`](/kube-agents/operator/platformagent-crd/#specscope)); a project a `SCOPE_EXCLUDE_PROJECTS` entry names, or a glob there
+see [`spec.scope`](/operator/platformagent-crd/#specscope)); a project a `SCOPE_EXCLUDE_PROJECTS` entry names, or a glob there
 matches, gets no drift sink. To keep a project in the scope and out of the
 export, add
 `TF_VAR_drift_pubsub_source_exclude_projects=<project id>` to `install.env`: the
 lever for a project where the applying identity cannot mint the Logging service
 agent or create the sink, which otherwise stops the apply at that project's
 resources. The field and every key that sets it are described under
-[`spec.scope`](/kube-agents/operator/platformagent-crd/#specscope).
+[`spec.scope`](/operator/platformagent-crd/#specscope).
 
 ## Setup
 
@@ -131,7 +131,7 @@ gcloud iam service-accounts list \
 ### 2. Grant read-only IAM roles (choose one approach)
 
 The agent needs the read roles listed under
-[`spec.scope` in the `PlatformAgent` CRD reference](/kube-agents/operator/platformagent-crd/#specscope),
+[`spec.scope` in the `PlatformAgent` CRD reference](/operator/platformagent-crd/#specscope),
 which is the canonical list. Set them once:
 
 ```bash
@@ -192,13 +192,13 @@ Enable `recommender.googleapis.com` as well if you want the cost and upgrade-rea
 Granting IAM access in Step 2 is sufficient for Platform Agent CLI queries;
 scheduled governance audits follow `spec.scope` when one is declared (see above),
 and reach the project once it is declared, which Option A also does. To also create per-cluster
-[Cluster Agent](/kube-agents/concepts/cluster-agents/) profiles and enable
+[Cluster Agent](/concepts/cluster-agents/) profiles and enable
 real-time Kubernetes event watching on clusters in another project, choose one
 of the following approaches:
 
 #### Option A: Automatically discover all clusters in the project (`spec.scope.projects`)
 
-Declare the target project in [`spec.scope.projects`](/kube-agents/operator/platformagent-crd/#specscope)
+Declare the target project in [`spec.scope.projects`](/operator/platformagent-crd/#specscope)
 so the hourly reconciler automatically creates and maintains a
 `cluster-<project>-<cluster>-<location>` profile for every GKE cluster in it.
 On an install made with `install.sh`, do this through `SCOPE_PROJECTS`
@@ -226,7 +226,7 @@ the Terraform composition creates one, so on such an install changes made by han
 on the project's clusters are not reported.
 
 You can also exclude specific project globs or individual clusters under
-`spec.scope.exclude`; see [`spec.scope` in the `PlatformAgent` CRD reference](/kube-agents/operator/platformagent-crd/#specscope).
+`spec.scope.exclude`; see [`spec.scope` in the `PlatformAgent` CRD reference](/operator/platformagent-crd/#specscope).
 An install that declares no project, folder or selector still adopts every cluster in its
 own project; the `PlatformAgent`'s `ScopeUndeclared` condition names the ones beyond the
 host cluster, and clears once you name the project in `spec.scope.projects` or exclude them.
@@ -307,7 +307,7 @@ On an install you manage with Helm or `kubectl` directly:
    `helm upgrade`, because the chart renders the field and a hand edit of the
    CR is overwritten at the next upgrade; on a hand-applied `PlatformAgent`,
    add it to
-   [`spec.scope.exclude.clusters`](/kube-agents/operator/platformagent-crd/#specscope)
+   [`spec.scope.exclude.clusters`](/operator/platformagent-crd/#specscope)
    (`projectId`, `location`, `clusterName`). A profile the scope never
    produced is kept (listed under `unmanaged` in `fleet_scope.json`), so
    dropping the project alone leaves it in place; an excluded cluster loses its

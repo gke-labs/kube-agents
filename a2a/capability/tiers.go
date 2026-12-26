@@ -287,6 +287,19 @@ func IsInteractiveProfileTier(tier Tier) bool {
 	return t.profile[tier] && t.verbs[tier].has(VerbTaskExecute)
 }
 
+// IsUnattendedProfileTier reports whether tier is a profile tier of the
+// unattended mode in the table in force: the built-in unattended, or a Tier
+// resource of that mode (#9769). A tier the table doesn't hold is neither
+// mode.
+func IsUnattendedProfileTier(tier Tier) bool { return tiers().unattendedProfile(tier) }
+
+// unattendedProfile is IsUnattendedProfileTier on one view of the table: a
+// profile tier whose verbs are profile.run without task.execute, the set the
+// unattended mode gives.
+func (t *tierTable) unattendedProfile(tier Tier) bool {
+	return t.profile[tier] && t.verbs[tier].has(VerbProfileRun) && !t.verbs[tier].has(VerbTaskExecute)
+}
+
 // OutsideCeiling is the verbs tier carries, profile.run aside, that ceiling
 // doesn't, sorted; empty when tier fits under it. The ceiling is the
 // gateway's install-wide AuthorityTier, a legacy tier that no profile tier

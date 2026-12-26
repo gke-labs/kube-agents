@@ -45,7 +45,8 @@ a **harness**, with the model chosen through LiteLLM (`harness.model`). Models g
 LiteLLM only (#2922).
 
 **Harness-agnostic.** Nothing may require one harness's specific functionality. Claude Code
-is the design center. Antigravity is the alternative and has to keep working.
+is the design center. Antigravity is experimental and internal only, off unless its
+existing gates are set.
 
 ### Persona format
 
@@ -53,7 +54,8 @@ The persona is built into the profile's `persona.image` and mounted read-only at
 
 ```
 persona.yaml            apiVersion, name, description, model hint,
-                        declared task parameters, tool allowlist, harness hints
+                        declared task parameters, tool allowlist, harness hints,
+                        an optional answer contract (answer.opensWith)
 instructions.md         the profile's instructions; plain markdown, AGENTS.md-compatible
 skills/<name>/SKILL.md  one directory per skill, Agent Skills format
                         (frontmatter name + description, body, optional scripts/)
@@ -64,8 +66,8 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under. Claude Code and Antigravity get the first
-two adapters. An adapter only maps: anything a harness can't express is dropped with a
+under. Antigravity, which is experimental and internal only, has no
+adapter. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
@@ -88,7 +90,7 @@ changes nothing that outlives the task.
 built on the standard harness. But tools baked into a harness image have to be rebuilt for
 every harness. So `AgentProfile` has a **`tools`** list of OCI images (shipped in #3694; the
 field's doc comment is authoritative): each is mounted read-only at `/opt/tools/<name>` with
-its `bin/` on `PATH` in list order, so one tools image serves every harness, and
+its `bin/` at the end of `PATH` in list order, so one tools image serves every harness, and
 `harness.image` stays the escape hatch. Where image volumes aren't available (Autopilot, or
 Kubernetes below 1.35), tools are staged by an init container. The requirement this spec adds
 for warm pools: the staged copy is read-only to the worker and re-staged whenever the
@@ -335,12 +337,12 @@ paths:
   failure; a task that never started is dispatched normally.
 - **Caps:** `spec.concurrency` is the profile's own ceiling. The sizing budget, once it exists,
   sets the effective value, which never exceeds `spec.concurrency`. An install-wide ceiling on
-  the PlatformAgent caps the total across profiles, and reserves `max(1, ceil(ceiling / 3))`
-  slots for interactive tiers, so unattended work cannot starve users. Caps must be dynamic,
+  the PlatformAgent caps the total across profiles, and reserves ~~`max(1, ceil(ceiling / 3))`~~
+  about a third of its slots (amended 12/11, below) for interactive tiers, so unattended work cannot starve users. Caps must be dynamic,
   from 10 clusters to 10,000. Amended 10/28 (#3655): a child reserve keeps waiting parents
   from holding every slot; the reserves are disjoint, filled child first, and leave at least
-  one slot for top-level unattended work, so at a ceiling that can't fit both (1, 2 and 4
-  with the default reserves) not every reserve is honoured in full, and the PlatformAgent
+  one slot for top-level unattended work, so at a ceiling that can't fit both (~~1, 2 and 4~~
+  1 and 2 with the default reserves since 12/11) not every reserve is honoured in full, and the PlatformAgent
   carries a `ProfileReservesShort` warning saying which and the smallest ceiling that does.
   At a ceiling of 2 there is a child reserve and no interactive one. At a ceiling of 1 there
   is neither: every task runs alone, so a parent can never start a child.
@@ -350,8 +352,29 @@ paths:
   dispatcher tells them apart by the submission's requester: the trigger ingress writes
   `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
   restart counts as an unattended chain's until it ends. So a trigger's run and its children
-  never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). Amended 12/11 (#9355): a child below an unattended trigger's run never takes the last
+  free shared slot, which stays for a top-level run, so one fan-out (or several) can't hold
+  every shared slot. A grandchild or deeper may take it, since its parent is waiting on it. That
+  helps only while the slot is free: a second top-level run can take it first, and then two
+  fanned-out chains can each wait on the other until the queue timeout, as before this change.
+  The gateway stamps the depth onto the submission's authority block from its own record of
+  the chain, never from anything the submitting task sends, and a submission without one (an
+  older gateway's) reads as depth 1. A user schedule's chain counts too: its run's block, like
+  every trigger run's, names the `trigger` backend. Amended 12/11 (#9351): a script share (`scriptReserve`) sits outside the ceiling, for top-level script runs only (a
+  trigger naming a profile script, which runs no model). While it is above 0 a script run waits
+  for the share and never takes a ceiling slot, and no other task takes the share; a script
+  child is a child, placed on the ceiling. It defaults to 2 when a bound profile declares
+  `spec.scripts`, and 0 otherwise, which keeps script runs on the shared slots as before. A
+  script run the dispatcher re-adopts after a restart goes back into the share when its lease
+  record says it held a slot there; a record from an older dispatcher puts it on the ceiling.
+  Under Job mode the profile namespace's Job pod quota is twice the ceiling and the share
+  together. When admission stalls over a cap, the
   dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
+  Amended 12/11 (#9356): the interactive reserve is `max(1, ceiling / 3)` rounded to the
+  nearest, not up. Rounded up, both reserves took a slot at ceilings 7, 10, 13 and so on, so
+  raising the ceiling from 6 to 7 cut the shared slots from 2 to 1. Rounded, the shared slots
+  never fall as the ceiling rises, and with the default child reserve only ceilings 1 and 2
+  leave a reserve short.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
   their allowance (64, so 16 profiles with both tiers). They take no TASKS slot.
@@ -363,7 +386,7 @@ leave open:
 
 - **Settings.** The operator renders a dispatch ConfigMap, `<agent>-a2a-dispatch`, from
   `spec.harness.tuning.profiles` and the bound profiles, every value resolved, and the
-  dispatcher watches it. It carries the ceiling and both reserves, each profile's tiers,
+  dispatcher watches it. It carries the ceiling, both reserves and the script share, each profile's tiers,
   concurrency, queue timeout and deadline (the dispatcher derives each profile's durables from
   its tiers and draining tiers, and the config is written compact; #5479), and four intervals: `leaseSeconds`
   (default 90), `renewSeconds` (20; a lease is at least three renewals),
@@ -386,6 +409,9 @@ leave open:
   write, so it expires a lease after that like any record. A renewal from the pod its key
   names has the dispatcher, the bucket's one writer, write it back readable. Answers a pod
   sends for tasks it doesn't hold are held to a small budget per pod.
+  An accept can carry `restartsAfterTask`: a worker that ends after each task that reached its
+  start, so that the kubelet starts its container again, sets it in each answer, each other
+  worker leaves it out, and no reader uses it yet.
 - **Task credentials.** With a task-signing key (a cluster seed, read from the file
   `A2A_TASK_SIGNING_SEED_FILE` names), the confirm carries two credentials the dispatcher
   mints for the pod that accepted, before the lease record is written (contract addendum 8, #3889).
@@ -412,11 +438,23 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  no `proxyToken`, except a task a `builtin` trigger started at an unattended-mode tier (and a claims-only or
   repository-read one, below): it gets a report credential, a
-  `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
-  the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
-  only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
+  `proxyToken` with no cluster that carries the trigger. A migrated schedule's run (#9880) is no
+  report run: with no cluster the dispatcher refuses it at admission (`parameters-invalid`), and
+  with one it gets a `proxyToken` for that cluster carrying its trigger. The broker admits a report credential to
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are six exceptions. The
+  first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
+  profile; the table lists the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`), the obtainability audit, the security-patch audit (`security-patch-orchestrator`) and the stockout audit (`stockout-prevention`), each on the fleet-audit profile, ahead of its
+  flip. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
+  built-in run of that script on the `helpers` profile while `CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES` is on (#5622). The third
+  is the upgrade-readiness watch's two reads under `/v1/helpers/upgrade-readiness-watch/`, for a built-in run of that script on
+  the same profile while `CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES` is on, and the listing-none watch's one read,
+  `/v1/helpers/listing-none-watch/listing`, for a built-in run of that script on the same profile while
+  `CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES` is on (I-1030). The fourth is the weekday recap's one events read,
+  `GET /v1/helpers/eod-event-watcher-daily-report/events`, for a built-in run of the `eod-event-watcher-daily-report` script
+  there while `CREDENTIAL_PROXY_EOD_REPORT_ROUTES` is on (#10605). The fifth is the four read routes of the findings queue, for a run of a built-in schedule whose profile and stream are, together, on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The sixth is the two write routes of the findings queue, the surfaced mark and the snooze expiry, for such a run whose stream also has a row in the broker's table of streams that names the verb; the table ships with no row ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "Who may write"). The worker sends a report credential only on the routes of the client's list ([`unattended-write-permit.md`](unattended-write-permit.md), row 9): those above, and the verbs of an unattended write, the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, and the five reads of a publish. Its other calls
+  go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
   scheduled run, never at `unattended`. The dispatcher mints it for a top-level task that names no
@@ -435,6 +473,16 @@ leave open:
   `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
   gets this credential in place of a claims-only one. A task that names a cluster, carries a
   trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
+  The two verifiers and the broker read a fourth `proxyToken` with no cluster, an
+  audit-report-read credential: `audit_report_read` true at the `read` tier, no permit, trigger,
+  `interactive`, scheduled run, child script or `repo_read`; a `requester` may come with it
+  (#10882). The broker binds it as any other and then admits it to six reads of the audit-report
+  store alone (the stream list, one stream's latest run, its run index, one run, and one run's
+  state and report records), refusing it on every other route; the kube-proxy gate refuses it for
+  naming no cluster. Behind those six routes the store's reader list still decides the read: a
+  credential whose profile is not on that list reads nothing. Nothing mints it yet:
+  `taskcred.Mint` refuses the claim, so the broker knows the shape a release before anything
+  issues one.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half
@@ -445,11 +493,16 @@ leave open:
   session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
   The gateway mints with it, behind `A2A_MINT_RUN_CLAIMS` (off by default), for a person's own
   session turn ([spec-a2a-payloads.md](spec-a2a-payloads.md), "Session turn credential").
-  The [unattended write permit](unattended-write-permit.md) design proposes named version-control
-  routes on both lists for a run that holds its permit; the lists are as stated here until then.
-  Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
-  trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
-  binds a trigger at. When the submission's
+  The [unattended write permit](unattended-write-permit.md) design names version-control
+  routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
+  Any other task with a trigger and no cluster (a migrated one never gets here: admission refuses
+  it) gets no `proxyToken`, and the dispatcher logs the trigger as dropped. The tier is any
+  unattended-mode tier: the built-in `unattended`, or a Tier resource of that mode. The dispatcher
+  passes taskcred its own answer for the tier's mode, and the broker reads the mode again from its
+  tiers file (`tier_modes.py`), so a tier unknown to it gets no report credential. A script run is
+  the exception: the worker re-verifies its credential with no tier table, so the gateway starts a
+  script run that names no cluster at the built-in tier alone.
+  When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
@@ -475,13 +528,18 @@ leave open:
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
-  profile has no Job template at an unattended tier. The dispatcher resolves the script from the config
+  profile has no Job template at an unattended tier. A script child (#8282) is the one exception: a
+  child submission whose authority block names a `childScript` runs that script at `read`, on its own
+  Job, which needs per-tier Job templates. Admission refuses it beside a trigger, at another tier,
+  without a cluster or without a Job runner, and copies it into the credential-proxy credential only
+  when the verifier's answer says it compared it with the grant's. The dispatcher resolves the script from the config
   snapshot it admitted the task on, and the confirm carries `script` (`{name, path, timeoutSeconds}`).
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
   - its task credential verifies against `A2A_TASK_SIGNING_PUBLIC_KEYS`, which the operator renders into
     each Job template from the key the callout and the proxy use;
-  - the credential names this task and pod, and a trigger whose `script` is the confirm's;
+  - the credential names this task and pod, and the confirm's script: its trigger's `script`, or with
+    no trigger its `child_script`;
   - the path resolves to a regular file under the script root, owned by root, writable by no group
     or other, and neither setuid nor setgid, in directories that are the same on both the named path
     and the resolved one, and the worker isn't its owner. The file itself may be one symlink within
@@ -490,7 +548,23 @@ leave open:
 
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
-  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. (A model
+  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`, and the
+  path of each declared-part file whose scope takes in scripts and whose entry allows the profile,
+  such as `KA_SCOPE_CLUSTER_SET_FILE` when the submission carries a valid `scopeClusterSet` and the
+  profile is the shipped fleet-audit profile (spec-a2a-payloads.md, "Declared-part files"): written
+  from the submission alone before the script starts, in a directory of the run's own, removed when
+  the run ends. On the
+  helpers profile's unattended tier only, a script whose entry sets `bus: true` (#9951) also gets the worker's own
+  `NATS_URL`, `NATS_CA_FILE` and bus token path (`A2A_BUS_TOKEN_FILE`), and the pod name as
+  `A2A_BUS_USER`, so the curator client the worker image ships connects as the pod. The script runs as
+  the worker's user and can already read that token file, so the variables only point at it; what the
+  connection may do is the callout's grant to the helpers profile's unattended-tier pods. A script run on
+  a scriptsOnly profile with delegates on also gets `A2A_DELEGATE_SOCKET` and `KA_DELEGATE_TARGETS_FILE`
+  when it isn't a delegated child: the socket it asks for script children through, and the targets
+  file it reads them from ([the script's delegate socket](profile-worker-hooks.md)). Any script run,
+  a delegated child included, whose task carries a `scheduleSettings` part also gets
+  `KA_SCHEDULE_SETTINGS_FILE`: its built-in row's install settings, which the gateway copies from the
+  run's root row (#10787) ([the script's settings file](profile-worker-hooks.md)). (A model
   turn's harness, unlike a script, also gets a triggered task's stream and origin as
   `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
   which the dispatcher held to the grant; the broker still decides any report write from the signed
@@ -505,8 +579,9 @@ leave open:
   A check that fails rejects the task as `script-refused`, and nothing runs. So does a parameter whose
   name can't be a `KA_PARAM_<NAME>` (upper case, at most 32 characters, where a task parameter may have
   63), and a confirm with no `script` whose credential or submission's trigger names one, or whose
-  submission's authority block can't be read: a script task never runs as a model turn. A cancel on the task's `.in` kills the script and ends it `canceled`, and other messages there are
-  refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
+  submission's authority block can't be read: a script task never runs as a model turn. A cancel on the task's `.in` kills the script and ends it `canceled`. A delegating script's
+  children's `childResult` and `delegationRefused` messages there go to its open wait. A child's end
+  with no open wait for it is dropped and logged, and other messages there are refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
   SIGTERM ends it as `worker-evicted`.
 
 - **Write refusals.** A model-turn task's worker stops at the first write refusal the broker
@@ -540,7 +615,7 @@ leave open:
 - **Holding.** The submission stays unacknowledged for the task's whole life. This replaces
   the subagent spec's ack after Job create. The worker renews on its `.lease` subject every
   `renewSeconds`, and the dispatcher extends the record by `leaseSeconds`. When the worker
-  has published the task's terminal it sends a renewal with `final` set (`LeaseRenewal.Final`).
+  has published the task's terminal it sends a renewal with `final` set (`LeaseRenewal.Final`), naming that terminal's state (`LeaseRenewal.State`), which the dispatcher counts and never acts on.
   The dispatcher has no read on `.events`, so that renewal is how it learns the task ended:
   it turns the record into a tombstone and frees the slot, then acks the submission and waits
   for the server to confirm the ack (an ack that never lands, as on a durable the operator
@@ -659,9 +734,10 @@ leave open:
   `tier-not-allowed`, `tier-withdrawn` (queued at a tier its profile now drains, #3659),
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
-  `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
-  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
+  `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
+  doesn't list, or one where the profile has no Job mode for it: an unattended tier for a trigger's,
+  #5622, or the `read` tier on a cluster target for a child script's, #8282), `scripts-only` (the submission names no
+  script, neither a trigger's nor a child script, and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`
@@ -724,15 +800,22 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   stop or not, is counted, whether the lease runs out first or the stop's grace does (the
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
-  state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  state is in memory, and the dispatcher's health lists open and half-open breakers. A task
+  held for capacity tells its requester it is queued (#4362), by the dispatcher's hold notice on
   the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
   the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
-  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  sends it from the holds that wait for capacity: a breaker holding the task back, a cap, no
+  worker taking it, or a hand-off that failed (`sayHeld`). It doesn't send one for a hold
+  that waits on something other than capacity: no config for the profile, an unread lease, a
+  draining profile or an unreachable verifier. It says, by the profile's name, that the agent is busy
+  with other requests, or for a breaker, a failed hand-off or a pool with no pod that it isn't
+  starting new work right now, with no task id, reason code or promise of when it starts. It sends it at most once per hold
+  (marked before the publish, since a timed-out publish may have been stored; kept in memory,
+  so a restart may repeat it, as may a later capacity hold after a long wait on something else), only while the task is noted waiting, so before it is dispatched
+  or ended, and under an envelope id of its own prefix with random bits, never a terminal's; readers tolerate a repeat, and the
   gateway shows it on a chat or console turn's status line once per task (a gateway restart
   may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
-  task that hasn't started, so the gateway's never-started release is unchanged. The
-  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
+  task that hasn't started, so the gateway's never-started release is unchanged. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.
@@ -820,7 +903,26 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
 ### Results and stop
 
 - A top-level task's results and progress go back through the gateway relay to the asking
-  conversation, whichever door it came in on. A child's terminal goes to its parent task.
+  conversation, whichever door it came in on. A child's terminal goes to its parent task: a
+  child that completes while its profile parent waits open on it posts nothing to the
+  conversation, and the parent's answer, built from the child's result, is the one post. A child
+  that fails still posts its notice. A stop or a withdrawn batch cancels the children still
+  running, and a canceled child posts nothing, as before. A child that completes after its
+  parent's end was read but before that end canceled it posts its answer, since no parent will
+  read it. A parent that is ending, but whose end the gateway hasn't read yet, still counts as
+  waiting, so a child completing in that window is handed to a parent that won't answer with it.
+  The same holds for a parent that fails, is stopped or times out after its child completed:
+  the conversation sees the parent's notice, not the child's answer. A child whose result
+  couldn't be handed to its parent (the publish failed) posts its answer instead, except a batch
+  child, whose end the gateway sends the parent again later (the heal). The parent's executor
+  says when it stops waiting on a round (its children's results were delivered, or its
+  deadline reserve delivered without some), and from then a child of that round that completes
+  posts its answer, since the parent would drop it. A refused request minted no child, so its
+  wait closes without saying so. A result already on its way to the parent
+  when the wait closes is still dropped: a narrow window the gateway can't see. Only the
+  child's result is left to the parent; a turn answer the child posts before its result still
+  posts. While a profile task waits on its children, its waiting note isn't posted: the child's status
+  line, "(delegated to <profile>)", shows the wait (#7904).
 - Stop on a conversation cancels its task tree through the supervisor path: the dispatcher
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
   stop from a stop record the gateway writes beside each profile task's cancel

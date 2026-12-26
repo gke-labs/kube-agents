@@ -307,7 +307,7 @@ func (g *Gateway) applyNotifyMark(rec *SessionRecord, update string, next MarkSt
 	bound := i >= 0 && update != "" && rec.bindNotifyKey(i, update)
 	if i < 0 {
 		if rec.ActiveTask != nil {
-			g.log.Info("notify: mark names no chain and a chain runs in the conversation; dropped", "conversation", rec.Key)
+			g.log.Info("notify: mark names no chain and a chain runs in the conversation; dropped", "conversation", rec.Key, otherTaskAttr(rec.ActiveTask.TaskID))
 			g.metrics.notifyMarkDropped()
 			return false
 		}
@@ -315,7 +315,7 @@ func (g *Gateway) applyNotifyMark(rec *SessionRecord, update string, next MarkSt
 	}
 	ask := rec.Tasks[i].AskMessageID
 	if ask != "" && ask == rec.runningAsk() {
-		g.log.Info("notify: mark dropped while its chain's ask has a chain running", "conversation", rec.Key)
+		g.log.Info("notify: mark dropped while its chain's ask has a chain running", "conversation", rec.Key, lib.LogKeyTask, rec.Tasks[i].ID, correlationAttr(rec.Tasks[i].CorrelationID))
 		return bound
 	}
 	j := rec.askIndex(ask)
@@ -413,13 +413,13 @@ func (g *Gateway) drawMarkLanded(rec *SessionRecord, i int, next MarkState) (cha
 	for _, t := range remove {
 		if err := g.adapter.RemoveReaction(rec.Key, ref.AskMessageID, t); err != nil {
 			landed = false
-			g.log.Warn("mark: removing a reaction failed", "conversation", rec.Key, "token", t, "err", err)
+			g.log.Warn("mark: removing a reaction failed", "conversation", rec.Key, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "token", t, "err", err)
 		}
 	}
 	for _, t := range add {
 		if err := g.adapter.React(rec.Key, ref.AskMessageID, t); err != nil {
 			landed = false
-			g.log.Warn("mark: adding a reaction failed", "conversation", rec.Key, "token", t, "err", err)
+			g.log.Warn("mark: adding a reaction failed", "conversation", rec.Key, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "token", t, "err", err)
 		}
 	}
 	if next == (MarkState{}) {

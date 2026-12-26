@@ -169,7 +169,7 @@ class LockTest(unittest.TestCase):
 
 
 class QueueOrderTest(unittest.TestCase):
-    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "") -> list[tuple[int, int, int]]:
+    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "", own_reps: str = "") -> list[tuple[int, int, int]]:
         src = SCRIPT.read_text(encoding="utf-8")
         match = re.search(rf'^{block}="\$\(\n.*?^\)"$', src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
@@ -183,6 +183,10 @@ class QueueOrderTest(unittest.TestCase):
                 lifted("unit_phase"),
                 lifted("case_repetitions"),
                 lifted("first_queued_rep"),
+                # own_reps stands in for a case_repetitions that gives one case
+                # its own count ("name=count").
+                (f'case_repetitions() {{ if [ "$1" = "{own_reps.split("=")[0]}" ]; then echo {own_reps.split("=")[-1]}; '
+                 'else echo "${EVAL_REPETITIONS}"; fi; }') if own_reps else "",
                 f"EVAL_REPETITIONS={reps}",
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'DEFERRED_CASES="{deferred}"',
@@ -227,6 +231,15 @@ class QueueOrderTest(unittest.TestCase):
         self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (1, 0), (2, 0), (3, 0)])
 
 
+    def test_a_writer_with_its_own_repetitions_launches_that_many(self):
+        # #9676: the writers queue counted EVAL_REPETITIONS while the launch line
+        # and grading counted case_repetitions, so a writer given 5 launched 3
+        # under "rep 1/5".
+        rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant",
+                          own_reps="compliance-rbac-overgrant=5")
+        self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (1, 0), (2, 0), (3, 0)])
+
+
 class DelegationCeilingTest(unittest.TestCase):
     """The full-audit units wait longer for their delegated worker (#1683).
 
@@ -265,6 +278,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-orphaned-service-firewall-rule",
             "stockout-shared-reservation-consumers",
             "stockout-shared-reservation-owner-reference",
+            "stockout-shared-reservation-consumer-remediation",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):
@@ -396,6 +410,9 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
             lifted_constant("EVAL_TIMING_FILE"),
             lifted_constant("EVAL_SHAPE_FILE"),
             lifted_constant("EVAL_RUN_TAG_FILE"),
+            lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+            lifted_constant("EVAL_PRIOR_PRS_FILE"),
+            lifted_constant("EVAL_SCRATCH_READS_FILE"),
             # The unit resolves the task file it hands the bench through
             # this helper (the inject lane's copy, or the file under
             # bench/tasks/); with no lane directory set it is the identity.
@@ -473,6 +490,51 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
         self.assertIn("rep 2: none", result.stdout)
         self.assertIn('rep 3: {"run_id": "r3"}', result.stdout)
 
+    def test_the_worker_memory_calls_land_beside_each_repetitions_results(self):
+        """The same contract for KUBE_AGENTS_WORKER_MEMORY_FILE, the run's record of
+        its workers' session-search and memory calls (#1730)."""
+        runs = 'RUNS="$(mktemp -d)"; : > "${STATE_DIR}/case-x.rep2.worker_memory_calls.json"\n'
+        bench = (
+            'uv() { mkdir -p "${RUNS}/run_${rep}"; '
+            '[ "${rep}" = 2 ] || echo "{\\"v\\": ${rep}}" > "${KUBE_AGENTS_WORKER_MEMORY_FILE}"; '
+            'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
+        )
+        check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/worker_memory_calls.json" 2>/dev/null || echo none)"; done'
+        result = self.run_reps(runs + bench, check)
+        self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
+        self.assertIn("rep 2: none", result.stdout)
+        self.assertIn('rep 3: {"v": 3}', result.stdout)
+
+    def test_the_pull_request_lookups_land_beside_each_repetitions_results(self):
+        """The same contract for KUBE_AGENTS_PRIOR_PRS_FILE, the run's record of
+        its reads of pull requests (#1730)."""
+        runs = 'RUNS="$(mktemp -d)"; : > "${STATE_DIR}/case-x.rep2.prior_prs.json"\n'
+        bench = (
+            'uv() { mkdir -p "${RUNS}/run_${rep}"; '
+            '[ "${rep}" = 2 ] || echo "{\\"v\\": ${rep}}" > "${KUBE_AGENTS_PRIOR_PRS_FILE}"; '
+            'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
+        )
+        check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/prior_prs.json" 2>/dev/null || echo none)"; done'
+        result = self.run_reps(runs + bench, check)
+        self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
+        self.assertIn("rep 2: none", result.stdout)
+        self.assertIn('rep 3: {"v": 3}', result.stdout)
+
+    def test_the_scratch_reads_land_beside_each_repetitions_results(self):
+        """The same contract for KUBE_AGENTS_SCRATCH_READS_FILE, the run's record of
+        its reads of the sandbox's scratch directory (#9236)."""
+        runs = 'RUNS="$(mktemp -d)"; : > "${STATE_DIR}/case-x.rep2.scratch_reads.json"\n'
+        bench = (
+            'uv() { mkdir -p "${RUNS}/run_${rep}"; '
+            '[ "${rep}" = 2 ] || echo "{\\"v\\": ${rep}}" > "${KUBE_AGENTS_SCRATCH_READS_FILE}"; '
+            'echo "ran 1 task(s); results: ${RUNS}/run_${rep}/results.json"; }\n'
+        )
+        check = 'for r in 1 2 3; do echo "rep ${r}: $(cat "${RUNS}/run_${r}/scratch_reads.json" 2>/dev/null || echo none)"; done'
+        result = self.run_reps(runs + bench, check)
+        self.assertIn('rep 1: {"v": 1}', result.stdout, result.stdout + result.stderr)
+        self.assertIn("rep 2: none", result.stdout)
+        self.assertIn('rep 3: {"v": 3}', result.stdout)
+
     def test_a_repetition_that_gave_up_on_its_lock_leaves_the_case_to_the_loop(self):
         # Rep 2 never gets the task lock: no state file, so the count stops at
         # two and the case is graded after the fan-out with rep 2 MISSING.
@@ -539,23 +601,26 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
         with tempfile.TemporaryDirectory() as tmp:
             record = pathlib.Path(tmp) / "ports"
             ports = (
-                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}}" >> "{record}"; '
+                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}} console=${{AGENT_CONSOLE_PORT}}" >> "{record}"; '
                 'echo "ran 1 task(s); results: /tmp/fake/run_${rep}/results.json"; }'
             )
             result = self.run_reps(ports)
             self.assertEqual(result.returncode, 0, result.stderr)
             recorded = record.read_text(encoding="utf-8") if record.exists() else ""
-        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+)$", recorded, re.MULTILINE)
-        self.assertEqual([rep for rep, _, _, _ in seen], ["1", "2", "3"], recorded)
+        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+) console=(\d+)$", recorded, re.MULTILINE)
+        self.assertEqual([row[0] for row in seen], ["1", "2", "3"], recorded)
         base = int(lifted_constant("EVAL_INJECT_LOCAL_PORT_BASE").split("=")[1])
-        for rep, api, inject, door in seen:
+        for rep, api, inject, door, console in seen:
             self.assertEqual(int(api), 28642 + int(rep))
             self.assertEqual(int(inject), base + int(rep))
             self.assertEqual(int(door), base + 1000 + int(rep))
-        self.assertEqual(len({inject for _, _, inject, _ in seen}), 3)
-        self.assertEqual(len({door for _, _, _, door in seen}), 3)
-        apis, injects, doors = ({row[i] for row in seen} for i in (1, 2, 3))
-        self.assertFalse(apis & injects or apis & doors or injects & doors)
+            # The web console's tunnel (#10581), the same way.
+            self.assertEqual(int(console), base + 2000 + int(rep))
+        self.assertEqual(len({row[2] for row in seen}), 3)
+        self.assertEqual(len({row[3] for row in seen}), 3)
+        self.assertEqual(len({row[4] for row in seen}), 3)
+        apis, injects, doors, consoles = ({row[i] for row in seen} for i in (1, 2, 3, 4))
+        self.assertFalse(apis & injects or apis & doors or injects & doors or consoles & (apis | injects | doors))
 
     def stamps(self, audit_id: str, gitops_override: str = "") -> list[str]:
         """EVAL_STREAM_STARTED_AT, EVAL_AUDIT_STREAM and EVAL_STREAM_REPO as each of case-y's
@@ -782,7 +847,12 @@ EXEMPT_CASES = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
     "fleet-audit-scheduled-cost-run-files-the-finding",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding",
+    "fleet-audit-scheduled-ai-security-run-files-the-finding",
     "fleet-audit-canary-shadow-run-stores-only",
+    "upgrade-retrospective-canary-merges-child-reviews",
+    "fleet-drift-canary-votes-over-child-records",
+    "onboarding-canary-merges-sealed-child-records",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
@@ -797,6 +867,8 @@ SCHEDULED_RUN_JOBS = {
     "fleet-audit-scheduled-networking-run-files-the-finding": "gcp-networking-fabric-audit",
     "fleet-audit-scheduled-patch-run-files-the-finding": "security-patch-orchestrator",
     "fleet-audit-scheduled-cost-run-files-the-finding": "fleet-wide-cost-analysis",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": "gce-compute-fleet-audit",
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": "ai-security-audit",
 }
 # The stack whose cases share one state file, and the state lock they hold.
 AUDIT_CHAT_REPORT_STACK = "prebuilt/audit-chat-report"
@@ -809,11 +881,22 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": ("own_wait", "run_wait"),
     # The fleet-audit lane's canary (#7832): its stack
     # (prebuilt/builtin-schedule-run-now) waits for the schedule to be idle,
     # out the fired run, and for its delivery, all in its apply.
     "fleet-audit-canary-shadow-run-stores-only": ("idle_wait", "run_wait", "delivery_wait"),
+    # The upgrade retrospective canary's case (#8996), on the same stack.
+    "upgrade-retrospective-canary-merges-child-reviews": ("idle_wait", "run_wait", "delivery_wait"),
+    # The drift canary's case (#8845), on the same stack.
+    "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
+    # The onboarding canary's case (#5623), on the same stack.
+    "onboarding-canary-merges-sealed-child-records": ("idle_wait", "run_wait", "delivery_wait"),
 }
+# The fleet-audit lane's canary stack, whose cases share one state file too.
+BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"
+BUILTIN_SCHEDULE_RUN_NOW_LOCK = "builtin-schedule-run-now"
 
 
 def task_stack(case: str) -> str:
@@ -898,6 +981,27 @@ class StateLockTest(unittest.TestCase):
                 self.assertEqual(self.state_lock(case), AUDIT_CHAT_REPORT_LOCK)
         self.assertNotEqual(self.state_lock("fleet-audit-unchanged-manifest-skips-synthesis"), AUDIT_CHAT_REPORT_LOCK)
 
+    def test_every_case_on_the_builtin_schedule_run_now_stack_holds_its_lock(self):
+        # The same against the canary stack: each apply removes its one state
+        # file first and the grade reads the fire time in it, and the
+        # fleet-audit lane runs all of the stack's cases on one install. A
+        # stack that calls it as a module writes the same file.
+        def on_stack(case: str) -> bool:
+            stack = task_stack(case)
+            if not stack:
+                return False
+            return stack == BUILTIN_SCHEDULE_RUN_NOW_STACK or re.search(r'^\s*source\s*=\s*"\.\./builtin-schedule-run-now"', stack_text(stack), re.M) is not None
+
+        cases = [t.parent.name for t in sorted(TASKS_DIR.glob("*/task.yaml")) if on_stack(t.parent.name)]
+        self.assertIn("fleet-audit-canary-shadow-run-stores-only", cases)
+        self.assertIn("upgrade-retrospective-canary-merges-child-reviews", cases)
+        self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
+        self.assertIn("onboarding-canary-merges-sealed-child-records", cases)
+        self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.state_lock(case), BUILTIN_SCHEDULE_RUN_NOW_LOCK)
+
     def test_an_exempt_stack_reaches_its_cluster_through_its_own_kubeconfig(self):
         for case in EXEMPT_CASES:
             with self.subTest(case=case):
@@ -945,6 +1049,9 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_TIMING_FILE"),
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
+                lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -991,6 +1098,9 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_TIMING_FILE"),
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
+                lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1096,6 +1206,9 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_TIMING_FILE"),
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
+                lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),
@@ -1159,6 +1272,9 @@ class StateLockTest(unittest.TestCase):
                 lifted_constant("EVAL_TIMING_FILE"),
                 lifted_constant("EVAL_SHAPE_FILE"),
                 lifted_constant("EVAL_RUN_TAG_FILE"),
+                lifted_constant("EVAL_WORKER_MEMORY_FILE"),
+                lifted_constant("EVAL_PRIOR_PRS_FILE"),
+                lifted_constant("EVAL_SCRATCH_READS_FILE"),
                 lifted("unit_task_path"),
                 lifted("finished_rep_count"),
                 lifted("case_repetitions"),

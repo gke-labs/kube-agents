@@ -99,6 +99,7 @@ type fleetShapeListPath struct {
 // clusterShape is one cluster's reading.
 type clusterShape struct {
 	nodes       int64
+	nodePools   int64
 	pods        int64
 	controllers int64
 }
@@ -108,6 +109,7 @@ type clusterShape struct {
 // totals against how many are not.
 type fleetShape struct {
 	nodes           int64
+	nodePools       int64
 	maxClusterNodes int64
 	controllers     int64
 	pods            int64
@@ -197,6 +199,7 @@ func (p *fleetShapeProbe) probe(ctx context.Context) fleetShape {
 		}
 		total.counted++
 		total.nodes += o.shape.nodes
+		total.nodePools += o.shape.nodePools
 		total.pods += o.shape.pods
 		total.controllers += o.shape.controllers
 		total.maxClusterNodes = max(total.maxClusterNodes, o.shape.nodes)
@@ -208,8 +211,8 @@ func (p *fleetShapeProbe) probe(ctx context.Context) fleetShape {
 		return total
 	}
 	p.m.publishFleetShape(total)
-	log.Printf("k8s-event-watcher: fleet shape: %d cluster(s) counted, %d failed: nodes=%d (largest cluster %d) controllers=%d pods=%d (largest cluster %d)",
-		total.counted, total.failed, total.nodes, total.maxClusterNodes, total.controllers, total.pods, total.maxClusterPods)
+	log.Printf("k8s-event-watcher: fleet shape: %d cluster(s) counted, %d failed: nodes=%d (largest cluster %d) nodePools=%d controllers=%d pods=%d (largest cluster %d)",
+		total.counted, total.failed, total.nodes, total.maxClusterNodes, total.nodePools, total.controllers, total.pods, total.maxClusterPods)
 	return total
 }
 
@@ -227,6 +230,7 @@ func (p *fleetShapeProbe) measureCluster(ctx context.Context, tc targetCluster) 
 			return shape, fmt.Errorf("describe: %w", err)
 		}
 		shape.nodes = described.CurrentNodeCount
+		shape.nodePools = int64(len(described.NodePools))
 	}
 	for _, l := range fleetShapeListPaths {
 		n, err := countList(ctx, tc.Client, l.path, p.callTimeout)

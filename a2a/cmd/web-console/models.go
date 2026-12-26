@@ -1033,6 +1033,26 @@ func (s *server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+
+// isGatewayVerifiedVertexModel reports whether the gateway's Vertex discovery
+// hook already verified live access to this vertex_ai/* model, allowing
+// selection/test to succeed even when LiteLLM has no vertex_ai/* wildcard route.
+func (s *server) isGatewayVerifiedVertexModel(ctx context.Context, modelID, target string) bool {
+	if s.cfg.LiteLLMURL == "" || !strings.HasPrefix(target, vertexProviderPrefix) {
+		return false
+	}
+	discovered, ok := s.discoverVertexModels(ctx)
+	if !ok {
+		return false
+	}
+	for _, d := range discovered {
+		if d.Verified && (d.ModelTarget == target || (modelID != "" && d.ID == modelID)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *server) handleModelsTest(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 	var req ModelSelectRequest
@@ -1056,7 +1076,7 @@ func (s *server) handleModelsTest(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), modelsTimeout)
 	defer cancel()
-	if err := s.testModel(ctx, modelID, target); err != nil {
+	if err := s.testModel(ctx, modelID, target); err != nil && !s.isGatewayVerifiedVertexModel(ctx, modelID, target) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"model":    modelID,
 			"target":   target,
@@ -1211,7 +1231,7 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 
 	// Pre-flight check when an inference gateway is configured
 	if s.cfg.LiteLLMURL != "" {
-		if err := s.testModel(ctx, modelID, target); err != nil {
+		if err := s.testModel(ctx, modelID, target); err != nil && !s.isGatewayVerifiedVertexModel(ctx, modelID, target) {
 			log.Printf(logPrefix+"model pre-flight test failed for %s (%s): %v", modelID, target, err)
 			writeJSON(w, http.StatusUnprocessableEntity, modelTestFailedResponse{
 				Error:          modelTestFailedCode,

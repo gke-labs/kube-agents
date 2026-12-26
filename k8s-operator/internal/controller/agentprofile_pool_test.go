@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"slices"
@@ -53,6 +54,73 @@ func TestOnlyADelegatingProfilesWorkerGetsTheDelegateTool(t *testing.T) {
 					mode, profileWorkerDelegatesEnv, opt, hasOpt, profileWorkerDelegateToolEnv, off)
 			}
 		}
+	}
+}
+
+// Only the warm pool of a profile with the mark (spec.targetShape: namespace)
+// tells its worker to end after each task that reached its start: the kubelet
+// then starts the container again (restartPolicy Always). The mark adds that
+// one env entry to the pool and changes nothing else of it. The pool of a
+// profile with no mark does not have the entry. The Job template does not
+// have it, with the mark or with no mark: a Job's worker ends after its one
+// task already.
+func TestOnlyAMarkedProfilesWarmPoolRestartsItsWorkerAfterEachTask(t *testing.T) {
+	// The worker adapter's EnvProfileRestartAfterTask, by its literal name
+	// and value: the two modules share no constant, so each side's test
+	// names the literal.
+	const restartAfterTaskEnv = "A2A_PROFILE_RESTART_AFTER_TASK"
+	agent := a2aTestAgent()
+	plain := testAgentProfile(agent.Namespace, "auditor")
+	marked := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
+	})
+	pool := func(p *agentv1alpha1.AgentProfile) *appsv1.Deployment {
+		return buildProfilePool(agent, p, "read", agentProfileServiceAccountName(p, "read"), true)
+	}
+	jobTemplate := func(p *agentv1alpha1.AgentProfile) *corev1.PodTemplateSpec {
+		return buildProfileJobTemplateAt(agent, p, "read", true, "")
+	}
+	asJSON := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	markedPool := pool(&marked)
+	spec := &markedPool.Spec.Template.Spec
+	if got, ok := envOf(spec.Containers[0])[restartAfterTaskEnv]; !ok || got != "true" {
+		t.Errorf("the pool of a marked profile has %s=%q (set: %v), want true", restartAfterTaskEnv, got, ok)
+	}
+	if spec.RestartPolicy != corev1.RestartPolicyAlways {
+		t.Errorf("the pool of a marked profile has restartPolicy %s; the kubelet starts the container again only with Always", spec.RestartPolicy)
+	}
+	// With that entry taken out, the pool is the pool of the profile with no
+	// mark: the same entries in the same order, and the same pod.
+	all := spec.Containers[0].Env
+	spec.Containers[0].Env = slices.DeleteFunc(slices.Clone(all), func(e corev1.EnvVar) bool {
+		return e.Name == restartAfterTaskEnv
+	})
+	if got := len(all) - len(spec.Containers[0].Env); got != 1 {
+		t.Errorf("the pool of a marked profile has %d entries named %s, want 1", got, restartAfterTaskEnv)
+	}
+	plainPool := pool(&plain)
+	if _, ok := envOf(plainPool.Spec.Template.Spec.Containers[0])[restartAfterTaskEnv]; ok {
+		t.Errorf("the pool of a profile with no mark has %s", restartAfterTaskEnv)
+	}
+	if got, want := asJSON(markedPool), asJSON(plainPool); got != want {
+		t.Errorf("the mark changes more of the pool than the one env entry:\n marked, entry out: %s\n no mark:           %s", got, want)
+	}
+
+	for name, p := range map[string]*agentv1alpha1.AgentProfile{"no mark": &plain, "marked": &marked} {
+		if _, ok := envOf(jobTemplate(p).Spec.Containers[0])[restartAfterTaskEnv]; ok {
+			t.Errorf("%s: the Job template has %s; a Job's worker ends after its one task already", name, restartAfterTaskEnv)
+		}
+	}
+	if got, want := asJSON(jobTemplate(&marked)), asJSON(jobTemplate(&plain)); got != want {
+		t.Errorf("the mark changes the Job template:\n marked:  %s\n no mark: %s", got, want)
 	}
 }
 
@@ -268,6 +336,51 @@ func TestWarmPoolsFollowTheProfilesInteractiveTiers(t *testing.T) {
 	}
 }
 
+// A scriptsOnly profile gets no warm pool at its read tier (#5622): its only
+// tasks are script runs, which run in a Job each, so a pool would sit idle.
+// The quota stops counting one, and setting the field on a live profile
+// sweeps the pool it had.
+func TestAScriptsOnlyProfileGetsNoWarmPool(t *testing.T) {
+	withDispatcher(t)
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
+	})
+	pns := profileNamespaceName(agent)
+	r, c := poolTestReconciler(t, agent)
+	ctx := context.Background()
+	reconcile := func(profiles ...agentv1alpha1.AgentProfile) {
+		t.Helper()
+		if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, profiles, true); err != nil || profileErr != nil {
+			t.Fatalf("reconcile: %v / %v", err, profileErr)
+		}
+	}
+	pool := func() error {
+		return c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("helpers-cluster", "read")}, &appsv1.Deployment{})
+	}
+
+	// The same profile without the field has its pool, so the absence below
+	// is the field's doing.
+	reconcile(profile)
+	if err := pool(); err != nil {
+		t.Fatalf("a read-only profile that takes model turns has no warm pool: %v", err)
+	}
+	scriptsOnly := profile.DeepCopy()
+	scriptsOnly.Spec.ScriptsOnly = true
+	reconcile(*scriptsOnly)
+	if err := pool(); !apierrors.IsNotFound(err) {
+		t.Errorf("a scriptsOnly profile kept a warm pool at read: %v", err)
+	}
+	if n := profileInteractiveTiers(scriptsOnly); n != 0 {
+		t.Errorf("a scriptsOnly profile counts %d warm pools, want 0", n)
+	}
+	withPool := buildProfileQuota(agent, []agentv1alpha1.AgentProfile{profile}).Spec.Hard[corev1.ResourcePods]
+	without := buildProfileQuota(agent, []agentv1alpha1.AgentProfile{*scriptsOnly}).Spec.Hard[corev1.ResourcePods]
+	if without.Value() >= withPool.Value() {
+		t.Errorf("the quota counts a scriptsOnly profile's pool: pods %d, the same profile with a pool %d", without.Value(), withPool.Value())
+	}
+}
+
 func initMounts(spec corev1.PodSpec) []corev1.VolumeMount {
 	var out []corev1.VolumeMount
 	for _, c := range spec.InitContainers {
@@ -338,8 +451,8 @@ func TestOnePoolFailureDoesntStrandTheRest(t *testing.T) {
 	}
 }
 
-// A profile with tools has PATH rebuilt with the tools' bin directories in
-// front, and the credential proxy's shims stay ahead of the system
+// A profile with tools has PATH rebuilt with the tools' bin directories at
+// its end. The credential proxy's shims stay ahead of the system
 // directories, so kubectl and gcloud still go through the broker.
 func TestAToolEquippedWorkerKeepsTheBrokerShimsOnPath(t *testing.T) {
 	agent := a2aTestAgent()
@@ -363,6 +476,31 @@ func TestAToolEquippedWorkerKeepsTheBrokerShimsOnPath(t *testing.T) {
 	}
 	if shims < 0 || system < 0 || shims > system {
 		t.Errorf("PATH %q: the credential proxy's shims must come before the system directories", path)
+	}
+}
+
+// A profile with tools has PATH rebuilt with the worker image's directories
+// first, in the image's order, and the tools' bin directories behind them, in
+// list order. The first check fails when a tools directory stands ahead of an
+// image directory or the image's directories change; the second fails when a
+// tool is missing or the tools leave list order.
+func TestAToolEquippedWorkerPathHasTheImageDirectoriesFirst(t *testing.T) {
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{
+			{Name: "jq", Image: "registry.example/jq:1"},
+			{Name: "helm", Image: "registry.example/helm:3"},
+		}
+	})
+	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
+	path := envOf(spec.Containers[0])["PATH"]
+	const image = "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	tools, found := strings.CutPrefix(path, image+":")
+	if !found {
+		t.Fatalf("PATH %q does not start with the worker image's directories %q", path, image)
+	}
+	if want := "/opt/tools/jq/bin:/opt/tools/helm/bin"; tools != want {
+		t.Errorf("PATH %q has %q behind the image's directories, want the tools' bin directories %q in list order", path, tools, want)
 	}
 }
 
@@ -563,6 +701,10 @@ func TestGateOffRemovesThePoolsWhateverElseFails(t *testing.T) {
 // documented limit it stays inside Autopilot's 10Gi per pod, so a profile at
 // the limit still schedules.
 func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
+	// With the stager set, as on a cluster where the operator knows its
+	// digest: its emptyDir counts against the pod too (#9327).
+	SetStagerImage("registry.example/op@sha256:" + strings.Repeat("0", 64))
+	t.Cleanup(func() { SetStagerImage("") })
 	// A core-agent profile's pod adds the persona render's emptyDir.
 	for _, harness := range []string{"", coreAgentHarnessType} {
 		agent := a2aTestAgent()
@@ -665,5 +807,61 @@ func TestEverySecretSourcedWorkerVariableIsNamedForTheWorker(t *testing.T) {
 	}
 	if got := withToolWithheldList([]corev1.EnvVar{{Name: "PLAIN", Value: "x"}}); len(got) != 1 {
 		t.Errorf("a container with no Secret-sourced variable gained %d entries", len(got)-1)
+	}
+}
+
+// Every worker pod, the warm pool's and the Job template's alike, says
+// whether its profile is scriptsOnly: A2A_PROFILE_SCRIPTS_ONLY, "true" for a
+// scriptsOnly profile and present but empty for any other, so an image's ENV
+// can't turn it on. It is the only entry of that name, and it comes after
+// every entry built from the profile's own fields (its tools' PATH, its
+// model, its harness), so the operator's value is the one that holds. The
+// container takes no envFrom that could carry it either.
+func TestEveryWorkerPodSaysWhetherItsProfileIsScriptsOnlyAfterTheProfilesOwnEntries(t *testing.T) {
+	// The worker adapter's lib.EnvProfileScriptsOnly, by its literal name:
+	// the two modules share no constant, so each side's test names it.
+	const scriptsOnlyEnv = "A2A_PROFILE_SCRIPTS_ONLY"
+	agent := a2aTestAgent()
+	for _, scriptsOnly := range []bool{false, true} {
+		profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.ScriptsOnly = scriptsOnly
+			p.Spec.Harness.Model = "model-x"
+			p.Spec.Harness.Type = coreAgentHarnessType
+			p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
+		})
+		want := ""
+		if scriptsOnly {
+			want = "true"
+		}
+		pool := buildProfilePool(agent, &profile, "read", agentProfileServiceAccountName(&profile, "read"), true)
+		for path, c := range map[string]corev1.Container{
+			"pool": pool.Spec.Template.Spec.Containers[0],
+			"job":  buildProfileJobTemplateAt(agent, &profile, "read", true, "task-signing-key").Spec.Containers[0],
+		} {
+			if len(c.EnvFrom) != 0 {
+				t.Errorf("scriptsOnly %v, %s: the worker takes envFrom %+v", scriptsOnly, path, c.EnvFrom)
+			}
+			at, n := -1, 0
+			for i, e := range c.Env {
+				if e.Name == scriptsOnlyEnv {
+					at, n = i, n+1
+				}
+			}
+			if n != 1 {
+				t.Fatalf("scriptsOnly %v, %s: %d entries named %s, want 1", scriptsOnly, path, n, scriptsOnlyEnv)
+			}
+			if got := c.Env[at]; got.Value != want || got.ValueFrom != nil {
+				t.Errorf("scriptsOnly %v, %s: %s=%q (from %v), want %q", scriptsOnly, path, scriptsOnlyEnv, got.Value, got.ValueFrom, want)
+			}
+			for _, name := range []string{"PATH", "A2A_MODEL", "A2A_HARNESS", "A2A_HARNESS_UNISOLATED"} {
+				i := slices.IndexFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == name })
+				if i < 0 {
+					t.Fatalf("scriptsOnly %v, %s: no %s entry, so this compared nothing", scriptsOnly, path, name)
+				}
+				if i > at {
+					t.Errorf("scriptsOnly %v, %s: %s (entry %d) comes after %s (entry %d); the operator's entry must come after the profile's own", scriptsOnly, path, name, i, scriptsOnlyEnv, at)
+				}
+			}
+		}
 	}
 }

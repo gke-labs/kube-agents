@@ -39,8 +39,15 @@ REQUIRED_APIS = {
     # The seeded fleet's Config Sync on seeded-a (bench/tf/fleet/config-sync.tf),
     # a fleet feature that needs the Config Management API.
     "anthosconfigmanagement.googleapis.com",
+    # The seeded fleet's surge-quota-pool fixture lowers one machine family's
+    # regional CPU quota through a Cloud Quotas preference
+    # (bench/tf/fleet/defects-b.tf).
+    "cloudquotas.googleapis.com",
     "iam.googleapis.com",
     "cloudkms.googleapis.com",
+    # The seeded fleet's billing export fixture (bench/tf/fleet/billing-export.tf):
+    # BigQuery datasets, a table and a view, and the agent's query jobs on them.
+    "bigquery.googleapis.com",
     # The eval nightlies' Gemini Developer API key (the verifier's
     # check_gemini_api_key): the
     # key, the secret that holds its string, and the API the key calls.
@@ -98,6 +105,16 @@ PLATFORM_GSA_CALENDAR_MODE_PERMISSION = "compute.advice.calendarMode"
 # reconcile's backfill;
 # the kube-agents-iam module gives the role it creates the same one.
 PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE = "Calendar Mode Advice (read-only)"
+# The billing export fixture's job role (bench/tf/fleet/billing-export.tf):
+# bigquery.jobs.create alone, under the id the kube-agents-iam module's
+# billing_export gives the role it creates on an install. The agent needs it
+# to run a query job on the fixture's view, which no role in the read-only
+# set authorizes. The fleet stack creates and binds it with the rest of the
+# fixture, so the verifier allows it on the platform GSA and does not require
+# it: a project where it is missing is the fixture's drift, which the
+# fixture-state scan reports under billing-export-table, not the pool's.
+PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_ID = "kubeAgentsBillingExportJobs"
+PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE = "projects/{project_id}/roles/" + PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_ID
 # The stage a live custom role is in; the verifier's repairs and the backfill
 # both set it, so a disabled role comes back live.
 ROLE_STAGE_LIVE = "GA"

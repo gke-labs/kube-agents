@@ -1,6 +1,7 @@
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.client
 import io
 import json
@@ -9,8 +10,10 @@ import math
 import os
 import queue
 import re
+import select
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -22,13 +25,14 @@ import unittest
 import urllib.error
 import urllib.request
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 import yaml
 
 import credential_proxy
+import forge_budget
 import credential_proxy_client
 
 
@@ -83,7 +87,9 @@ _ENVOY_CONFIG = Path(__file__).resolve().parents[3] / "deploy" / "shared" / "env
 # default is None (unbounded). A test that calls `serve` puts them back: a later
 # class left with serve's bounded shares (session 2, scope 1 by default) gets
 # 503 busy when its next request beats the previous release.
-_SERVE_SHARES = ("session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep")
+_SERVE_SHARES = (
+    "session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep", "proposal_listings",
+)
 
 
 def setUpModule():
@@ -699,6 +705,8 @@ class GitHardeningTest(unittest.TestCase):
             "help.autocorrect": "0",
             # A push stays in the repository that the command names.
             "push.recurseSubmodules": "no",
+            # A plain push sends no push option a repository's config names.
+            "push.pushOption": "",
         }
         for key, value in expected.items():
             result = executor.execute(
@@ -1126,6 +1134,81 @@ class GitHardeningTest(unittest.TestCase):
                     self.assertEqual(0, pushed.returncode, pushed.stderr)
                     self.assertEqual(not pinned, module_remote_got_the_commit(), pushed.stderr)
 
+    # -- a push that carries push options ---------------------------------------
+
+    PUSH_OPTION_REFUSAL = (
+        "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+        "which may act on it, and the broker does not read it."
+    )
+
+    def test_a_push_with_a_push_option_is_refused(self):
+        from credential_proxy import GIT_PUSH_OPTION_REFUSAL, git_push_violation
+
+        self.assertEqual(self.PUSH_OPTION_REFUSAL, GIT_PUSH_OPTION_REFUSAL)
+        for flags in (
+            ["-o", "x"], ["-ox"], ["-o=x"], ["-uo", "x"], ["-fuox"], ["-o"],
+            ["--push-option=x"], ["--push-option", "x"], ["--push-o=x"], ["--pu", "x"], ["--push-option"],
+        ):
+            for argv in (
+                ["git", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "origin", "HEAD:feature", *flags],
+                ["git", "-C", "clone", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "--tags", *flags, "origin"],
+            ):
+                with self.subTest(argv=argv[1:]):
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_argument_violation(argv))
+        # Pass-through: other options, the negated flag, a prefix that names other
+        # options too (an error in git), a command that is not a push, and an `-o`
+        # of another subcommand.
+        for argv in (
+            ["git", "push", "-u", "origin", "HEAD:feature"],
+            ["git", "push", "--porcelain", "origin", "HEAD:feature"],
+            ["git", "push", "--no-push-option", "origin", "HEAD:feature"],
+            ["git", "push", "--p", "origin", "HEAD:feature"],
+            ["git", "fetch", "-o", "x", "origin"],
+            ["git", "log", "-o", "x"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                self.assertNotEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+        # After `--` the word is a refspec, and another rule judges it.
+        self.assertNotEqual(
+            self.PUSH_OPTION_REFUSAL, git_push_violation(["git", "push", "origin", "--", "-ox"])
+        )
+
+    def test_a_push_sends_no_push_option_whatever_the_repository_config_says(self):
+        # `push.pushOption` in `.git/config` sends its values with a plain `git push`,
+        # and the argv has no flag for the push guard to see. The remote here
+        # advertises push options and records how many it got; the control shows
+        # that the setting reaches it without the pin.
+        executor = self.executor()
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                base = Path(self.temp_dir.name) / f"push-option-{'pinned' if pinned else 'control'}"
+                base.mkdir()
+                environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+                environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_DEFAULT_REF_FORMAT="files")
+                git = lambda *words, cwd=base: subprocess.run(  # noqa: E731 - one call shape, used below
+                    ["git", *words], cwd=cwd, env=environment, capture_output=True, text=True, check=True,
+                )
+                remote, clone, seen = base / "remote.git", base / "clone", base / "seen"
+                git("init", "-q", "--bare", "-b", "release-trunk", str(remote))
+                git("config", "receive.advertisePushOptions", "true", cwd=remote)
+                hook = remote / "hooks" / "pre-receive"
+                hook.write_text(f'#!/bin/sh\necho "${{GIT_PUSH_OPTION_COUNT:-0}}" > "{seen}"\n', encoding="utf-8")
+                hook.chmod(0o755)
+                git("init", "-q", "-b", "release-trunk", str(clone))
+                git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "c", cwd=clone)
+                git("remote", "add", "origin", str(remote), cwd=clone)
+                self.append_repository_config(clone, "\n[push]\n\tpushOption = from-the-repository\n")
+                layer = self.forced_config_layer(executor, without=None if pinned else "push.pushOption")
+                pushed = subprocess.run(
+                    ["git", "push", "origin", "HEAD:release-trunk"],
+                    cwd=clone, env={**environment, **layer}, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(0, pushed.returncode, pushed.stderr)
+                self.assertEqual("0" if pinned else "1", seen.read_text(encoding="utf-8").strip(), pushed.stderr)
+
     def test_a_push_that_asks_git_to_push_the_submodules_is_refused(self):
         # The flag outranks the forced config, so the pin above does not hold it: the control
         # is the refusal. The test below runs the spellings that push into a submodule with git.
@@ -1168,7 +1251,6 @@ class GitHardeningTest(unittest.TestCase):
         # options (an error in git).
         for argv in (
             ["git", "push", "--tags", "--recurse-submodules=on-demand", "origin"],
-            ["git", "push", "-o", "x", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--repo", "origin", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--rec=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--re=on-demand", "origin", "HEAD:feature"],
@@ -4133,6 +4215,21 @@ class SlackRelayTest(unittest.TestCase):
                 headers={"x-oauth-scopes": "chat:write", "other": "ignored"},
             )
 
+    def test_download_refuses_a_url_that_names_an_ip_literal(self):
+        for url in (
+            "https://[::1%25.slack.com]/files-pri/T123-F1/x",
+            "https://[fe80::1%25x.slack.com]:8443/files-pri/T123-F1/x",
+            "https://[v1.slack.com]/files-pri/T123-F1/x",
+            "https://user@[v1.slack.com]/files-pri/T123-F1/x",
+            "https://[::1]/files-pri/T123-F1/x",
+            "https://files%25.slack.com/files-pri/T123-F1/x",
+        ):
+            with self.subTest(url=url):
+                with mock.patch.object(credential_proxy.urllib.request, "build_opener") as build_opener:
+                    with self.assertRaisesRegex(ValueError, "slack.com host"):
+                        self.relay().download("T123", url)
+                build_opener.assert_not_called()
+
     def relay(self):
         relay = SlackRelay.__new__(SlackRelay)
         relay.primary_client = self.FakeClient()
@@ -4870,7 +4967,22 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                     self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
-                built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
+                # Counted by the broker's one forge-call budget, the request path's too.
+                self.assertIsInstance(CredentialProxyHandler.vcs.forge_budget, forge_budget.ForgeBudget)
+                self.assertIs(CredentialProxyHandler.metrics.forge_budget, CredentialProxyHandler.vcs.forge_budget)
+                built.assert_called_once_with(
+                    CredentialProxyHandler.executor, "forge", "acme/infra", budget=CredentialProxyHandler.vcs.forge_budget
+                )
+                # Its calls are counted in that budget, and it reads the shared
+                # listing the broker holds when a sweep begins: the one kept
+                # beside a running sweep, none where the listing's switch is off.
+                self.assertIs(CredentialProxyHandler.vcs.forge_budget, sweep._forge_budget)
+                self.assertIsNotNone(CredentialProxyHandler.vcs.proposal_listings)
+                self.assertIs(CredentialProxyHandler.vcs.proposal_listings, sweep._proposal_listing())
+                with mock.patch.object(CredentialProxyHandler.vcs, "proposal_listings", "started later"):
+                    self.assertEqual("started later", sweep._proposal_listing())
+                sweep = self._served_sweep(role, managed, extra_env={credential_proxy.VCS_PROPOSAL_LISTING_ENV: "off"})
+                self.assertIsNone(sweep._proposal_listing())
 
         proxy = mock.MagicMock()
         with mock.patch.object(credential_proxy, "resolve_role", return_value="api-proxy"), \
@@ -5151,7 +5263,7 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 credential_proxy.parse_args()
 
-    def _serve_with_pinned_bases(self, pinned_bases):
+    def _serve_with_pinned_bases(self, pinned_bases, pinned_bases_file="", pinned_bases_sha256=""):
         args = argparse.Namespace(
             policy=str(self.policy_path),
             host="127.0.0.1",
@@ -5164,6 +5276,8 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
             role="full",
             base_branch="",
             pinned_bases=pinned_bases,
+            pinned_bases_file=pinned_bases_file,
+            pinned_bases_sha256=pinned_bases_sha256,
         )
         environment = {
             "API_SERVER_EXTERNAL_KEY": "external",
@@ -5346,6 +5460,288 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         ):
             violation = git_argument_violation(["git", "push", "origin", "HEAD:refs/heads/heads/x"])
         self.assertIn("protected branch 'heads/x' is refused", violation or "")
+
+    # The value an operator renders into CREDENTIAL_PROXY_PINNED_BASES when
+    # the list is too long for a variable (pinnedBasesEnvMoved in
+    # k8s-operator/internal/controller/credential_proxy_pinned_bases.go).
+    MOVED = (
+        "moved to CREDENTIAL_PROXY_PINNED_BASES_FILE: the list is too long for a "
+        "variable, and a broker image that reads only this variable cannot enforce it"
+    )
+    OTHER_PINS = json.dumps(
+        [{"repository": "https://github.com/acme/other", "branch": "from-the-variable"}]
+    )
+    FILE_PINS = {
+        ("github.com", "acme/infra"): "gitops-base",
+        ("github.com", "acme/apps"): "release",
+    }
+
+    def _pins_file(self, text, name="pinned-bases.json"):
+        path = Path(self.tmp.name) / name
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_the_pinned_bases_file_is_read_from_the_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {"CREDENTIAL_PROXY_PINNED_BASES_FILE": "/etc/credential-proxy/pinned-bases.json"},
+            clear=True,
+        ), mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            parsed = credential_proxy.parse_args()
+        self.assertEqual("/etc/credential-proxy/pinned-bases.json", parsed.pinned_bases_file)
+        self.assertEqual("", parsed.pinned_bases)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            self.assertEqual("", credential_proxy.parse_args().pinned_bases_file)
+
+    def test_the_pinned_bases_are_read_from_the_file(self):
+        self.assertEqual(
+            self.FILE_PINS, credential_proxy.load_pinned_bases(self._pins_file(self.PINS), "")
+        )
+        # A list far past what one variable holds: 2,000 repositories.
+        many = [
+            {"repository": f"https://github.com/acme/repository-{i:05d}", "branch": "release"}
+            for i in range(2000)
+        ]
+        document = json.dumps(many, separators=(",", ":"))
+        self.assertGreater(len(document), 128 * 1024)
+        pins = credential_proxy.load_pinned_bases(self._pins_file(document), "")
+        self.assertEqual(2000, len(pins))
+        self.assertEqual("release", pins[("github.com", "acme/repository-01999")])
+
+    def test_a_named_file_is_the_only_source_of_the_pinned_bases(self):
+        # Each pairing of operator and broker image an upgrade passes through.
+        path = self._pins_file(self.PINS)
+        for name, file_path, variable, expected in (
+            # An operator from before the file: the variable alone.
+            ("old operator", "", self.PINS, self.FILE_PINS),
+            ("old operator, a blank file variable", "  ", self.PINS, self.FILE_PINS),
+            ("old operator, no base pinned", "", "", {}),
+            ("old operator, a list of nothing", "", "[]", {}),
+            # This operator, a short list: the file and the same list beside it.
+            ("new operator, short list", path, self.PINS, self.FILE_PINS),
+            # This operator, a long list: the variable says where the list went.
+            ("new operator, long list", path, self.MOVED, self.FILE_PINS),
+            # The two never differ as rendered; if they did, the file is read.
+            ("the variable differs", path, self.OTHER_PINS, self.FILE_PINS),
+        ):
+            with self.subTest(name):
+                self.assertEqual(expected, credential_proxy.load_pinned_bases(file_path, variable))
+
+    def test_a_broker_from_before_the_file_refuses_the_moved_value(self):
+        # A broker image from before the file reads the variable alone, with
+        # this parser. Under an operator that moved a long list to the file
+        # it must not start with no base pinned: the value is not JSON, and
+        # the parser refuses it at boot.
+        with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES: not JSON"):
+            credential_proxy.parse_pinned_bases(self.MOVED)
+        with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES: not JSON"), \
+                self.assertNoLogs(credential_proxy.LOGGER, level="INFO"):
+            self._serve_with_pinned_bases(self.MOVED)
+
+    def test_a_named_file_that_did_not_arrive_is_refused_not_read_as_no_pin(self):
+        # The variable beside it holds a good list each time: a file that is
+        # named and cannot be read is never replaced by the variable, and
+        # never read as "no base pinned".
+        directory = Path(self.tmp.name) / "a-directory"
+        directory.mkdir()
+        truncated = self.PINS[: len(self.PINS) // 2]
+        for name, path, detail in (
+            ("missing", str(Path(self.tmp.name) / "absent.json"), "cannot read it"),
+            ("a directory", str(directory), "cannot read it"),
+            ("empty", self._pins_file("", "empty.json"), "the file is empty"),
+            ("blank", self._pins_file(" \n\t\n", "blank.json"), "the file is empty"),
+            ("not UTF-8", self._pins_file(b"\xff\xfe[]", "binary.json"), "cannot read it"),
+            ("cut short", self._pins_file(truncated, "truncated.json"), "not JSON"),
+            ("not JSON", self._pins_file("release", "word.json"), "not JSON"),
+            ("an object", self._pins_file('{"repositories": []}', "object.json"), "not an array"),
+            ("null", self._pins_file("null", "null.json"), "not an array"),
+            # The operator names a file only while a base is pinned, so a
+            # list of nothing there is not "no pin"; the variable's `[]` is.
+            ("a list of nothing", self._pins_file("[]\n", "none.json"), "the list pins no base"),
+            (
+                "an entry of another kind",
+                self._pins_file('[{"group": "https://github.com/acme", "branch": "x"}]', "group.json"),
+                "is not a repository URL with a host",
+            ),
+        ):
+            for variable in (self.PINS, ""):
+                with self.subTest(name, variable=bool(variable)):
+                    with self.assertRaises(RuntimeError) as raised:
+                        credential_proxy.load_pinned_bases(path, variable)
+                    message = str(raised.exception)
+                    self.assertIn("CREDENTIAL_PROXY_PINNED_BASES_FILE", message)
+                    self.assertIn(path, message)
+                    self.assertIn(detail, message)
+
+    def test_serve_reads_the_pinned_bases_file_and_refuses_one_that_is_missing(self):
+        seen = {}
+        build = credential_proxy.build_vcs_broker
+
+        def record(*args, **kwargs):
+            seen["pins"] = dict(kwargs["pinned_bases"])
+            return build(*args, **kwargs)
+
+        with mock.patch.object(credential_proxy, "build_vcs_broker", record), \
+                self.assertRaises(self._Stop):
+            self._serve_with_pinned_bases(self.MOVED, self._pins_file(self.PINS))
+        self.assertEqual(self.FILE_PINS, seen["pins"])
+
+        missing = str(Path(self.tmp.name) / "absent.json")
+        with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES_FILE"):
+            self._serve_with_pinned_bases(self.PINS, missing)
+
+    # One document and its SHA-256, the same two literals as
+    # testPinnedBasesGoldenDocument and testPinnedBasesGoldenSHA256 in
+    # k8s-operator/internal/controller/credential_proxy_pinned_bases_test.go.
+    # The operator's test holds that this is what it writes and the digest it
+    # renders; the tests here hold that the broker accepts the pair. Change
+    # one side's bytes and one of the two fails.
+    GOLDEN_DOCUMENT = '[{"repository":"https://github.com/gke-labs/infra","branch":"release"}]'
+    GOLDEN_SHA256 = "9bc93da33a99682211b7f521c5f3131fac8003a8b4974fadb5ab549d60dffe76"
+    GOLDEN_PINS = {("github.com", "gke-labs/infra"): "release"}
+    # The same list with another branch: the file as it was before a change.
+    STALE_DOCUMENT = '[{"repository":"https://github.com/gke-labs/infra","branch":"main"}]'
+
+    def test_the_pinned_bases_digest_is_read_from_the_environment(self):
+        with mock.patch.dict(
+            os.environ,
+            {"CREDENTIAL_PROXY_PINNED_BASES_SHA256": self.GOLDEN_SHA256},
+            clear=True,
+        ), mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            self.assertEqual(self.GOLDEN_SHA256, credential_proxy.parse_args().pinned_bases_sha256)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(sys, "argv", ["credential_proxy.py"]):
+            self.assertEqual("", credential_proxy.parse_args().pinned_bases_sha256)
+
+    def test_the_file_the_operator_wrote_matches_the_digest_it_rendered(self):
+        self.assertEqual(
+            self.GOLDEN_SHA256, hashlib.sha256(self.GOLDEN_DOCUMENT.encode("utf-8")).hexdigest()
+        )
+        path = self._pins_file(self.GOLDEN_DOCUMENT)
+        self.assertEqual(
+            self.GOLDEN_PINS, credential_proxy.load_pinned_bases(path, "", self.GOLDEN_SHA256)
+        )
+        # The variable beside the file is never what the digest is checked
+        # against: a short list's copy, or the long list's notice.
+        for variable in (self.GOLDEN_DOCUMENT, self.MOVED, self.OTHER_PINS):
+            with self.subTest(variable=variable[:20]):
+                self.assertEqual(
+                    self.GOLDEN_PINS,
+                    credential_proxy.load_pinned_bases(path, variable, self.GOLDEN_SHA256),
+                )
+
+    def test_a_file_that_is_not_the_one_the_digest_names_is_refused(self):
+        stale_sha256 = hashlib.sha256(self.STALE_DOCUMENT.encode("utf-8")).hexdigest()
+        for name, content in (
+            # The file as it was before the last change: a good list, the wrong one.
+            ("the list from before a change", self.STALE_DOCUMENT),
+            # The digest is of the bytes, so one byte more is another file.
+            ("a trailing newline", self.GOLDEN_DOCUMENT + "\n"),
+            ("other key order", '[{"branch":"release","repository":"https://github.com/gke-labs/infra"}]'),
+            ("cut short", self.GOLDEN_DOCUMENT[:30]),
+            ("empty", ""),
+        ):
+            path = self._pins_file(content, "mismatch.json")
+            found = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for variable in (self.GOLDEN_DOCUMENT, ""):
+                with self.subTest(name, variable=bool(variable)):
+                    with self.assertRaises(RuntimeError) as raised:
+                        credential_proxy.load_pinned_bases(path, variable, self.GOLDEN_SHA256)
+                    message = str(raised.exception)
+                    self.assertIn("CREDENTIAL_PROXY_PINNED_BASES_FILE", message)
+                    self.assertIn(path, message)
+                    self.assertIn("CREDENTIAL_PROXY_PINNED_BASES_SHA256", message)
+                    # The start of each digest, and neither in full.
+                    self.assertIn(found[:12] + "...", message)
+                    self.assertIn(self.GOLDEN_SHA256[:12] + "...", message)
+                    self.assertNotIn(found, message)
+                    self.assertNotIn(self.GOLDEN_SHA256, message)
+                    # Nothing of the file.
+                    self.assertNotIn("gke-labs", message)
+                    self.assertNotIn("release", message)
+        # The stale file under its own digest is a list like any other: what
+        # was refused above is the pairing, not the content.
+        self.assertEqual(
+            {("github.com", "gke-labs/infra"): "main"},
+            credential_proxy.load_pinned_bases(
+                self._pins_file(self.STALE_DOCUMENT, "stale.json"), "", stale_sha256
+            ),
+        )
+
+    def test_no_digest_reads_the_file_as_it_is(self):
+        # An operator from before the check names the file and no digest.
+        path = self._pins_file(self.STALE_DOCUMENT)
+        for digest in ("", "  ", None):
+            with self.subTest(digest=digest):
+                self.assertEqual(
+                    {("github.com", "gke-labs/infra"): "main"},
+                    credential_proxy.load_pinned_bases(path, "", digest),
+                )
+        self.assertEqual(
+            {("github.com", "gke-labs/infra"): "main"}, credential_proxy.load_pinned_bases(path, "")
+        )
+
+    def test_a_digest_that_is_not_a_sha256_is_refused(self):
+        # With the file the digest would have matched, each time: a value
+        # that cannot be a digest is not read as "no check".
+        path = self._pins_file(self.GOLDEN_DOCUMENT)
+        for name, digest in (
+            ("upper case", self.GOLDEN_SHA256.upper()),
+            ("short", self.GOLDEN_SHA256[:63]),
+            ("long", self.GOLDEN_SHA256 + "0"),
+            ("not hexadecimal", "g" + self.GOLDEN_SHA256[1:]),
+            ("a prefix", "sha256:" + self.GOLDEN_SHA256),
+            ("a word", "none"),
+            ("two lines", self.GOLDEN_SHA256 + "\n" + self.GOLDEN_SHA256),
+        ):
+            with self.subTest(name):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "CREDENTIAL_PROXY_PINNED_BASES_SHA256: not 64 lowercase hexadecimal characters",
+                ):
+                    credential_proxy.load_pinned_bases(path, "", digest)
+
+    def test_a_digest_with_no_file_named_is_refused(self):
+        # The digest is of the file. With none named the list would come from
+        # the variable, which the digest does not cover.
+        for variable in (self.GOLDEN_DOCUMENT, ""):
+            for file_path in ("", "  "):
+                with self.subTest(variable=bool(variable), file_path=file_path):
+                    with self.assertRaisesRegex(RuntimeError, "no file is named"):
+                        credential_proxy.load_pinned_bases(file_path, variable, self.GOLDEN_SHA256)
+
+    def test_serve_checks_the_pinned_bases_file_against_the_digest(self):
+        seen = {}
+        build = credential_proxy.build_vcs_broker
+
+        def record(*args, **kwargs):
+            seen["pins"] = dict(kwargs["pinned_bases"])
+            return build(*args, **kwargs)
+
+        with mock.patch.object(credential_proxy, "build_vcs_broker", record), \
+                self.assertRaises(self._Stop):
+            self._serve_with_pinned_bases(
+                self.GOLDEN_DOCUMENT, self._pins_file(self.GOLDEN_DOCUMENT), self.GOLDEN_SHA256
+            )
+        self.assertEqual(self.GOLDEN_PINS, seen["pins"])
+
+        # The file from before a change, under the digest of the new list:
+        # serve stops before it pins anything or logs a base.
+        seen.clear()
+        with mock.patch.object(credential_proxy, "build_vcs_broker", record), \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_PINNED_BASES_SHA256"):
+                self._serve_with_pinned_bases(
+                    self.GOLDEN_DOCUMENT,
+                    self._pins_file(self.STALE_DOCUMENT, "stale.json"),
+                    self.GOLDEN_SHA256,
+                )
+        self.assertEqual({}, seen)
+        self.assertNotIn("pinned base repository=", "\n".join(logs.output))
 
     def test_serve_logs_each_pinned_base(self):
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs, \
@@ -5741,6 +6137,19 @@ class ForgeCliPathTest(unittest.TestCase):
         self.assertEqual(self.executor.vcs_root, seen["containment_root"])
         self.assertFalse(Path(seen["cwd"], ".git").exists())
 
+    def test_a_body_at_the_output_cap_still_fits_behind_a_printed_head(self):
+        # `gh api --include` prints a status line and headers before the body.
+        cap = self.executor.max_output_bytes
+        allowance = credential_proxy.FORGE_CLI_HEAD_ALLOWANCE_BYTES
+        script = Path(self.temp_dir.name) / "fake-forge-cli"
+        script.write_text('#!/bin/sh\nhead -c "$1" /dev/zero | tr "\\0" a\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.executor.executables["fake-forge-cli"] = str(script)
+        whole = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance)])
+        self.assertEqual(cap + allowance, len(whole.stdout))
+        cut = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance + 1000)])
+        self.assertEqual(cap + allowance, len(cut.stdout))
+
     def test_the_request_body_travels_on_stdin_and_not_in_argv(self):
         # What a caller wrote must not be visible in `ps`, nor reappear in a
         # `CalledProcessError` that some layer above logs.
@@ -5942,6 +6351,184 @@ class VcsRouteTest(unittest.TestCase):
                     self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
         self.assertEqual([], refreshed)
 
+    def _batch(self, repositories, managed=("acme/managed", "acme/also-managed"), project=(), **fields):
+        """A batch listing through the route: the reply, and every payload that reached the verb."""
+        reached, refreshed = [], []
+        broker = self.broker(refresh=lambda provider, repository: refreshed.append(repository))
+        broker.batch_list = lambda payload: reached.append(payload) or {"shape": payload.get("shape"), "repositories": []}
+        with mock.patch.object(
+            credential_proxy, "managed_repositories",
+            return_value=frozenset(f"github:github.com/{name}" for name in managed),
+        ), mock.patch.object(
+            credential_proxy, "project_repositories",
+            return_value=frozenset(f"github:github.com/{name}" for name in project),
+        ):
+            body = {"shape": "head-revision", **fields}
+            if repositories is not None:
+                body["repositories"] = repositories
+            reply = self._handler("/v1/vcs/batch-list", body, broker)
+        self.assertEqual([], refreshed, "a credential was spent")
+        return reply, reached
+
+    def test_a_batch_listing_of_managed_repositories_reaches_the_verb(self):
+        named = ["https://github.com/acme/managed", "acme/also-managed"]
+        (status, payload), reached = self._batch(named)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({"shape": "head-revision", "repositories": []}, payload)
+        self.assertEqual([{"shape": "head-revision", "repositories": named}], reached)
+
+    def test_a_batch_listing_that_asks_for_combined_requests_alone_is_held_to_the_same_lists(self):
+        named = ["acme/managed", "acme/also-managed"]
+        (status, _), reached = self._batch(named, combined="only")
+        self.assertEqual(200, status)
+        self.assertEqual("only", reached[0]["combined"])
+        (status, payload), reached = self._batch(["acme/managed", "https://github.com/acme/not-ours"], combined="only")
+        self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (status, payload["code"]))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_repository_this_install_does_not_manage(self):
+        (status, payload), reached = self._batch(["https://github.com/acme/not-ours"])
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_that_mixes_managed_and_unmanaged_is_refused_whole(self):
+        # One name that fails refuses the request, wherever it stands in the
+        # list: the verb is not entered, so the managed ones are not read either.
+        for named in (
+            ["acme/managed", "acme/not-ours"],
+            ["acme/not-ours", "acme/managed"],
+            ["acme/managed", "acme/also-managed", "acme/not-ours", "acme/managed"],
+        ):
+            with self.subTest(named=named):
+                (status, payload), reached = self._batch(named)
+                self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+                self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_project_repository_as_a_single_read_does(self):
+        # A project repository is read through `snapshot` and `clone` alone,
+        # and is never a managed one, whatever else lists it.
+        (status, payload), reached = self._batch(
+            ["acme/managed", "acme/plans"], managed=("acme/managed", "acme/plans"), project=("acme/plans",)
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_host_this_install_serves_no_forge_for(self):
+        (status, payload), reached = self._batch(["acme/managed", "https://git.example.invalid/acme/infra"])
+        self.assertEqual(HTTPStatus.NOT_IMPLEMENTED, status)
+        self.assertEqual("FORGE_UNSUPPORTED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_that_names_no_repositories_is_refused_before_the_verb(self):
+        for named in (None, [], "acme/managed", ["acme/managed", 7], [""], {"acme/managed": True}):
+            with self.subTest(named=named):
+                (status, payload), reached = self._batch(named)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertIn("repositories", payload.get("error", ""))
+                self.assertEqual([], reached)
+        # `repository`, the field every other verb reads, names nothing here.
+        (status, _), reached = self._batch(None, repository="acme/managed")
+        self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_is_a_fault_when_the_managed_list_cannot_be_read(self):
+        reached = []
+        broker = self.broker()
+        broker.batch_list = lambda payload: reached.append(payload) or {}
+        handler_metrics = mock.Mock()
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=RuntimeError("no list")), \
+                mock.patch.object(CredentialProxyHandler, "metrics", handler_metrics, create=True):
+            status, payload = self._handler(
+                "/v1/vcs/batch-list", {"shape": "head-revision", "repositories": ["acme/managed"]}, broker
+            )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("MANAGED_REPOSITORIES_UNAVAILABLE", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_is_no_narrowed_roles_verb(self):
+        for role in credential_proxy.ROLE_VCS_VERBS:
+            with self.subTest(role=role):
+                self.assertFalse(credential_proxy.vcs_verb_permitted(role, "batch-list"))
+        self.assertTrue(credential_proxy.vcs_verb_permitted("", "batch-list"))
+        self.assertNotIn("batch-list", credential_proxy.PROJECT_READ_VERBS)
+
+    def test_proposal_listing_with_no_repository_answers_from_memory_and_resolves_nothing(self):
+        broker = self.broker(cli_runner=lambda *a, **k: self.fail("a forge was called"))
+        reads = []
+        broker.proposal_listings = types.SimpleNamespace(
+            read=lambda max_age=None, scope=None: reads.append((max_age, scope)) or {"interval": 600.0, "repositories": []},
+        )
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=AssertionError("asked")):
+            status, payload = self._handler("/v1/vcs/proposal-listing", {"maxAge": 900}, broker)
+        self.assertEqual(HTTPStatus.OK, status, payload)
+        self.assertEqual({"interval": 600.0, "repositories": []}, payload)
+        self.assertEqual([(900, None)], reads)
+
+    def test_proposal_listing_naming_a_repository_is_held_to_the_managed_list(self):
+        broker = self.broker()
+        broker.proposal_listings = types.SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        with mock.patch.object(
+            credential_proxy, "managed_repositories",
+            return_value=frozenset({"github:github.com/acme/managed"}),
+        ):
+            status, payload = self._handler(
+                "/v1/vcs/proposal-listing", {"repository": "https://github.com/acme/not-ours"}, broker
+            )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+
+    def test_proposal_listing_naming_a_project_repository_is_refused_as_not_managed(self):
+        # A repository on the managed list and on `project_repos` is a project
+        # one: no listing is kept for it, and the route refuses the verb on it
+        # with the answer an unregistered repository gets.
+        broker = self.broker()
+        broker.proposal_listings = types.SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        both = frozenset({"github:github.com/acme/plans"})
+        with mock.patch.object(credential_proxy, "managed_repositories", return_value=both), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=both):
+            status, payload = self._handler(
+                "/v1/vcs/proposal-listing", {"repository": "https://github.com/acme/plans"}, broker
+            )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+
+    def test_proposal_listing_on_a_broker_that_keeps_none_is_a_503_with_its_code(self):
+        status, payload = self._handler("/v1/vcs/proposal-listing", {}, self.broker())
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", payload.get("code"))
+
+    def test_proposal_listing_turned_off_is_a_503_that_names_the_switch(self):
+        broker = self.broker()
+        broker.proposal_listings_off = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+        status, payload = self._handler("/v1/vcs/proposal-listing", {}, broker)
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("PROPOSAL_LISTING_UNAVAILABLE", payload.get("code"))
+        self.assertIn(
+            f"off on this install ({credential_proxy.VCS_PROPOSAL_LISTING_ENV} is off, "
+            "or unset on an install where neither the readings sweep nor the incident count runs)",
+            json.dumps(payload),
+        )
+
+    def test_a_listing_turned_off_is_counted_blocked_and_any_other_refusal_an_error(self):
+        off = self.broker()
+        off.proposal_listings_off = credential_proxy.VCS_PROPOSAL_LISTING_ENV
+        kept = self.broker()
+        kept.proposal_listings = types.SimpleNamespace(read=lambda **kwargs: self.fail("read"), scope=None)
+        for name, broker, body, counted in (
+            ("the install has it off", off, {}, credential_proxy.TOOL_STATUS_BLOCKED),
+            ("a broker that keeps none", self.broker(), {}, credential_proxy.TOOL_STATUS_ERROR),
+            ("a request it cannot read", kept, {"maxAge": -1}, credential_proxy.TOOL_STATUS_ERROR),
+        ):
+            with self.subTest(name), mock.patch.object(CredentialProxyHandler, "metrics", mock.Mock(), create=True) as metrics:
+                status, payload = self._handler("/v1/vcs/proposal-listing", body, broker)
+                self.assertNotEqual(HTTPStatus.OK, status)
+                metrics.record_vcs.assert_called_once_with("proposal-listing", counted, credential_proxy.VCS_PROVIDER_NONE)
+                # Only the off refusal carries the detail its readers know it by.
+                self.assertEqual(broker is off, "detail" in payload)
+
     def test_every_write_verb_is_covered_by_the_gate(self):
         # Named against the route table rather than a hand-written list, so a
         # verb added to the broker and not classified fails here instead of
@@ -5959,10 +6546,10 @@ class VcsRouteTest(unittest.TestCase):
         self.assertFalse(vcs_broker.ROLE_SELECTED_VERBS & vcs_broker.UNGATED_VERBS)
         unclassified = routes - vcs_broker.WRITE_VERBS
         self.assertEqual(
-            {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
+            {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-listing", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
              "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
-             "revision-contains"},
+             "revision-contains", "batch-list"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -6243,8 +6830,10 @@ class SnapshotRouteTest(unittest.TestCase):
                 os.environ.pop("VCS_FORGES_CONFIG", None)
             return credential_proxy.build_vcs_broker(self.executor)
 
-    def post(self, body, broker=None):
+    def post(self, body, broker=None, principal=None):
         handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
         handler.vcs = broker or self.broker()
         handler.executor = self.executor
         handler.max_request_bytes = 1 << 20
@@ -6321,6 +6910,157 @@ class SnapshotRouteTest(unittest.TestCase):
         self.assertEqual((HTTPStatus.NOT_IMPLEMENTED, "FORGE_UNSUPPORTED"), (status, payload.get("code")))
         self.assertEqual([], self.git)
 
+    def test_the_curators_snapshot_runs_the_verb_with_the_roles_it_is_admitted_for(self):
+        # The dispatch holds the curator's `snapshot` (vcs_snapshot_is_managed_only)
+        # and hands the verb the roles that it admits. Through the real
+        # dispatch and the real verb: a managed repository reaches the clone on
+        # the managed credential, so a keyword that the verb does not take, or
+        # a set without `managed`, fails here.
+        curator = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:curator", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_CURATOR
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        self.managed = {"github:github.com/acme/infra"}
+        status, payload = self.post(body, principal=curator)
+        self.assert_reached_the_clone(status, payload)
+        self.assertEqual((), self.clone_config())
+        self.assertEqual([("github", "acme/infra")], self.refreshed)
+
+        # The verb holds the role that it reads to that set. A role outside
+        # it, or lists that the verb cannot read, get the refusals of `clone`,
+        # and no credential is made current and no git command runs.
+        def unreadable(repository, forge=None):
+            raise RuntimeError("kubectl exited 1")
+
+        for role_of, refusal in (
+            (lambda repository, forge=None: credential_proxy.ROLE_CONTEXT, (HTTPStatus.FORBIDDEN, "REPOSITORY_NOT_MANAGED")),
+            (unreadable, (HTTPStatus.SERVICE_UNAVAILABLE, "REPOSITORY_LISTS_UNAVAILABLE")),
+        ):
+            with self.subTest(code=refusal[1]):
+                self.git.clear()
+                self.refreshed.clear()
+                with mock.patch.object(credential_proxy, "repository_role", side_effect=role_of):
+                    status, payload = self.post(body, principal=curator)
+                self.assertEqual(refusal, (status, payload.get("code")))
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
+    NOT_MANAGED = (
+        HTTPStatus.FORBIDDEN,
+        {
+            "error": "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            "code": "REPOSITORY_NOT_MANAGED",
+        },
+    )
+
+    def post_verb(self, verb, body, principal=None, planner="", broker=None):
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
+        handler.planner_profile = planner
+        handler.vcs = broker or self.broker()
+        handler.executor = self.executor
+        handler.max_request_bytes = 1 << 20
+        encoded = json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.path = f"/v1/vcs/{verb}"
+        replies = []
+        handler._json = lambda status, payload: replies.append((status, payload))
+        handler._handle_vcs_post()
+        return replies[0]
+
+    def forget_the_calls(self):
+        self.git.clear()
+        self.refreshed.clear()
+        self.minted.clear()
+
+    def test_a_role_selected_snapshot_runs_the_verb_with_the_roles_it_is_served_for(self):
+        # The dispatch hands a role-selected `snapshot` the roles that it
+        # serves such a caller for: managed, context and unregistered. Through
+        # the real dispatch and the real verb, for the shell and for a caller
+        # with no role: each role of the set presents the credential of that
+        # role, and lists that the verb cannot read are read as unregistered.
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        key, repository = "github:github.com/acme/infra", ("github", "acme/infra")
+        basic = base64.b64encode(b"x-access-token:minted-read-token").decode("ascii")
+        read_config = (("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {basic}"), self.HELPER_CLEARED)
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            for role, managed, context, readable, config, refreshed, minted in (
+                ("managed", {key}, set(), True, (), [repository], []),
+                ("context", set(), {key}, True, read_config, [], [repository]),
+                ("unregistered", set(), set(), True, (self.HELPER_CLEARED,), [], []),
+                ("lists that cannot be read", {key}, set(), False, (self.HELPER_CLEARED,), [], []),
+            ):
+                with self.subTest(case=case, role=role):
+                    self.forget_the_calls()
+                    self.managed, self.context, self.lists_readable = managed, context, readable
+                    status, payload = self.post_verb("snapshot", body, principal)
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual((config, refreshed, minted), (self.clone_config(), self.refreshed, self.minted))
+            # The verb holds the role that it reads to that set. The project
+            # role is outside it: the answer is the refusal of `clone` for an
+            # unregistered repository, and no credential is made current and
+            # no git command runs.
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                self.managed, self.context, self.lists_readable = {key}, set(), True
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    answer = self.post_verb("snapshot", body, principal)
+                self.assertEqual(self.NOT_MANAGED, answer)
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
+    def test_a_clone_runs_the_verb_with_the_roles_the_caller_is_admitted_for(self):
+        # The dispatch hands `clone` the roles that it admits the caller for:
+        # managed, and project when project_read_refusal admits the caller.
+        # Through the real dispatch and the real verb.
+        planner = "project-planner"
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+
+        def profile(name):
+            task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=name)
+            return credential_proxy.Principal(
+                workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+            )
+
+        the_planner = "the planner's profile"
+        callers = (
+            ("the shell", shell),
+            ("a caller with no role", None),
+            ("another profile", profile("cluster-a")),
+            (the_planner, profile(planner)),
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        repository = ("github", "acme/infra")
+        self.managed = {"github:github.com/acme/infra"}
+        # A managed repository rides the managed credential for each caller.
+        for case, principal in callers:
+            with self.subTest(case=case, role="managed"):
+                self.forget_the_calls()
+                status, payload = self.post_verb("clone", body, principal, planner)
+                self.assert_reached_the_clone(status, payload)
+                self.assertEqual(([repository], []), (self.refreshed, self.minted))
+        # The verb holds the role that it reads to that set. For the planner's
+        # profile the project role is in the set, and the clone rides the
+        # read-only credential. For each other caller the answer is the
+        # refusal of an unregistered repository, and no credential is made
+        # current and no git command runs.
+        for case, principal in callers:
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    status, payload = self.post_verb("clone", body, principal, planner)
+                if case == the_planner:
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual(([], [repository]), (self.refreshed, self.minted))
+                else:
+                    self.assertEqual(self.NOT_MANAGED, (status, payload))
+                    self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
     def gitlab_only(self):
         token = self.base / "token"
         token.write_text("glpat-SENTINEL-must-never-appear")
@@ -6365,6 +7105,27 @@ class SnapshotRouteTest(unittest.TestCase):
         self.assert_reached_the_clone(status, payload)
         self.assertIn("https://gitlab.com/acme/other.git", self.clone_argv())
         self.assertEqual((self.HELPER_CLEARED,), self.clone_config())
+
+    def test_a_bare_name_that_the_dispatch_does_not_resolve_runs_the_verb_with_the_same_roles(self):
+        # A role-selected `snapshot` of a bare name that the dispatch does not
+        # resolve runs with the roles of each role-selected `snapshot`.
+        # Through the real dispatch and the real verb, for the shell and for a
+        # caller with no role: the name is read from github.com with no
+        # credential.
+        broker = self.gitlab_only()
+        body = {"repository": "acme/plans"}
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            with self.subTest(case=case):
+                self.forget_the_calls()
+                with mock.patch.object(broker, "snapshot", wraps=broker.snapshot) as verb:
+                    status, payload = self.post_verb("snapshot", body, principal, broker=broker)
+                verb.assert_called_once_with(body, held_to=credential_proxy.ROLE_SELECTED_SNAPSHOT_ROLES)
+                self.assert_reached_the_clone(status, payload)
+                self.assertIn("https://github.com/acme/plans.git", self.clone_argv())
+                self.assertEqual(((self.HELPER_CLEARED,), [], []), (self.clone_config(), self.refreshed, self.minted))
 
     def test_a_bare_name_the_install_s_own_forge_registers_is_read_there_and_not_on_github_com(self):
         # The same name on github.com can belong to anyone; `clone` reads a
@@ -7726,6 +8487,21 @@ class RequiredRoleTest(unittest.TestCase):
             credential_proxy.required_roles(credential_proxy.TEAMS_INBOUND_ROUTE),
         )
 
+    def test_the_teams_socket_route_admits_the_inbound_receiver_alone(self):
+        self.assertEqual(
+            (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,),
+            credential_proxy.required_roles(credential_proxy.TEAMS_SOCKET_ROUTE),
+        )
+        # The exact entries sit ahead of the Teams prefix, which would otherwise
+        # take the path and leave the receiver out.
+        prefixes = [prefix for prefix, _ in credential_proxy.ROUTE_ROLES]
+        self.assertLess(prefixes.index(credential_proxy.TEAMS_SOCKET_ROUTE), prefixes.index("/v1/chat/teams/"))
+        self.assertLess(prefixes.index(credential_proxy.TEAMS_INBOUND_ROUTE), prefixes.index("/v1/chat/teams/"))
+        # The outbound API, under the prefix, stays closed to the receiver.
+        self.assertNotIn(
+            credential_proxy.CALLER_ROLE_TEAMS_INBOUND, credential_proxy.required_roles("/v1/chat/teams/api")
+        )
+
     def test_the_a2a_event_route_stays_its_own(self):
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_A2A_CHAT,),
@@ -7745,7 +8521,9 @@ class RequiredRoleTest(unittest.TestCase):
             "/v1/chat/teams/events/ack",
             "/v1/chat/teams/events/nack",
             "/v1/chat/teams/api",
+            "/v1/chat/teams/socket",
         )
+        receiver_alone = (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
         self.assertEqual((credential_proxy.CALLER_ROLE_CHAT,), credential_proxy._teams_route_roles(False))
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_A2A_CHAT),
@@ -7754,9 +8532,10 @@ class RequiredRoleTest(unittest.TestCase):
         for armed in (False, True):
             consumer = credential_proxy._teams_route_roles(armed)
             # The intake's exact entry carries the consumer roles plus the
-            # inbound receiver's; the prefix entry carries the consumer roles.
+            # inbound receiver's; the prefix entry carries the consumer roles;
+            # the socket connect's entry is the receiver's alone either way.
             table = tuple(
-                (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+                (prefix, consumer + receiver_alone)
                 if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
                 else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
                 for prefix, roles in credential_proxy.ROUTE_ROLES
@@ -7769,7 +8548,9 @@ class RequiredRoleTest(unittest.TestCase):
                     # not this table, holds the receiver to POST on the exact path.
                     want = consumer
                     if path.startswith(credential_proxy.TEAMS_INBOUND_ROUTE):
-                        want = consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
+                        want = consumer + receiver_alone
+                    if path.startswith(credential_proxy.TEAMS_SOCKET_ROUTE):
+                        want = receiver_alone
                     self.assertEqual(want, credential_proxy.required_roles(path), (armed, path))
                 self.assertEqual(
                     (credential_proxy.CALLER_ROLE_CHAT,),
@@ -7843,7 +8624,7 @@ class RouteRolesTableTest(unittest.TestCase):
 
 
 class DialRouteTest(unittest.TestCase):
-    """`POST /v1/dial`: the agent pod's chat role reports the dial's level; nobody else may."""
+    """`POST /v1/dial`: the agent pod's chat role and Session KV's role report the dial's level; nobody else may."""
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -7870,8 +8651,16 @@ class DialRouteTest(unittest.TestCase):
         handler._handle_dial_post(principal)
         return replies[0]
 
-    def test_the_route_is_the_chat_roles_alone(self):
-        self.assertIn((credential_proxy.DIAL_PATH, (credential_proxy.CALLER_ROLE_CHAT,)), credential_proxy.ROUTE_ROLES)
+    def test_the_route_is_the_chat_roles_and_session_kvs_alone(self):
+        self.assertIn(
+            (credential_proxy.DIAL_PATH, (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_SESSION_KV)),
+            credential_proxy.ROUTE_ROLES,
+        )
+
+    def test_session_kvs_own_role_reports_the_level(self):
+        status, payload = self._post({"level": "propose"}, role=credential_proxy.CALLER_ROLE_SESSION_KV)
+        self.assertEqual((HTTPStatus.OK, "propose"), (status, payload["level"]))
+        self.assertEqual("propose", vcs_broker.dial_level())
 
     def test_a_report_applies_to_the_next_write_at_once(self):
         status, payload = self._post({"level": "explain"})
@@ -7881,8 +8670,14 @@ class DialRouteTest(unittest.TestCase):
         status, payload = self._post({"level": "automerge"})
         self.assertEqual((HTTPStatus.OK, "propose", True), (status, payload["writeMode"], payload["automerge"]))
 
-    def test_any_role_but_chat_is_refused_even_with_no_role(self):
-        for role in ("", credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_MCP):
+    def test_any_role_but_the_two_is_refused_even_with_no_role(self):
+        refused = [
+            role for role in credential_proxy.CALLER_ROLES if role not in credential_proxy.SESSION_KV_REPORT_ROLES
+        ]
+        # The session role's name is the start of the session-kv role's name.
+        self.assertIn(credential_proxy.CALLER_ROLE_SESSION, refused)
+        self.assertIn(credential_proxy.CALLER_ROLE_SHELL, refused)
+        for role in ("", *refused):
             with self.subTest(role=role), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 status, payload = self._post({"level": "propose"}, role=role)
                 self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
@@ -7943,6 +8738,100 @@ class RolePermitsTest(unittest.TestCase):
         for command in ("GET", "POST"):
             handler, principal = self._handler(intake, credential_proxy.CALLER_ROLE_CHAT)
             handler.command = command
+            self.assertTrue(handler._role_permits(principal))
+
+    def test_the_teams_inbound_receiver_reaches_the_socket_connect_by_post_alone(self):
+        """The receiver's second route: POST on the exact socket-connect path.
+        The pull, the receipts, the outbound API, a GET of the new path and any
+        longer path that starts with it all stay refused."""
+        intake = credential_proxy.TEAMS_INBOUND_ROUTE
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        role = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        self.assertEqual(frozenset({intake, connect}), credential_proxy.TEAMS_INBOUND_ROLE_ROUTES)
+        for path in (intake, connect):
+            handler, principal = self._handler(path, role)
+            handler.command = "POST"
+            self.assertTrue(handler._role_permits(principal), path)
+            self.assertEqual([], handler.replies)
+        for command, path in (
+            ("GET", connect),
+            ("PUT", connect),
+            ("DELETE", connect),
+            ("POST", connect + "/"),
+            ("POST", connect + "/amer"),
+            ("POST", connect + "s"),
+            ("POST", connect + "?geo=amer"),
+            ("GET", intake),
+            ("POST", intake + "/ack"),
+            ("POST", intake + "/nack"),
+            ("POST", "/v1/chat/teams/api"),
+            ("POST", "/v1/chat/teams/"),
+            ("POST", "/v1/chat/api"),
+            ("POST", "/v1/chat/slack/api"),
+            ("POST", "/v1/exec"),
+        ):
+            with self.subTest(command=command, path=path):
+                handler, principal = self._handler(path, role)
+                handler.command = command
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(principal))
+                status, payload = handler.replies[0]
+                self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_admits_the_inbound_receiver_alone(self):
+        """Only the receiver opens sockets: every other role is refused the
+        connect call, the Teams consumer's roles included, which the intake,
+        the pull and the outbound API admit."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        receiver = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        handler, principal = self._handler(connect, receiver)
+        handler.command = "POST"
+        self.assertTrue(handler._role_permits(principal))
+        self.assertEqual([], handler.replies)
+        refused = [role for role in credential_proxy.CALLER_ROLES if role != receiver]
+        for role in (
+            credential_proxy.CALLER_ROLE_CHAT,
+            credential_proxy.CALLER_ROLE_A2A_CHAT,
+            credential_proxy.CALLER_ROLE_SHELL,
+            credential_proxy.CALLER_ROLE_PROFILE,
+        ):
+            self.assertIn(role, refused)
+        for role in refused:
+            for path in (connect, connect + "/amer"):
+                with self.subTest(refused=role, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    status, payload = handler.replies[0]
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_stays_the_receivers_alone_where_the_a2a_gateway_serves_teams(self):
+        """With the A2A gateway armed as the Teams consumer the other Teams
+        routes admit the a2a-chat role as well; the connect call still admits
+        neither consumer."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        consumer = credential_proxy._teams_route_roles(True)
+        table = tuple(
+            (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+            if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
+            else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
+            for prefix, roles in credential_proxy.ROUTE_ROLES
+        )
+        with mock.patch.object(credential_proxy, "ROUTE_ROLES", table):
+            for role in consumer:
+                with self.subTest(refused=role):
+                    # The consumer reaches its own routes and not this one.
+                    handler, principal = self._handler("/v1/chat/teams/api", role)
+                    handler.command = "POST"
+                    self.assertTrue(handler._role_permits(principal))
+                    handler, principal = self._handler(connect, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+            handler, principal = self._handler(connect, credential_proxy.CALLER_ROLE_TEAMS_INBOUND)
+            handler.command = "POST"
             self.assertTrue(handler._role_permits(principal))
 
     def test_the_shell_cannot_reach_a_chat_route(self):
@@ -8019,6 +8908,111 @@ class RolePermitsTest(unittest.TestCase):
                 status, payload = handler.replies[0]
                 self.assertEqual(HTTPStatus.FORBIDDEN, status)
                 self.assertEqual("CALLER_ROLE_FORBIDDEN", payload["code"])
+
+    def test_session_kv_reaches_its_two_reports_by_post_alone(self):
+        """The session-kv role's route list is the two routes that Session KV
+        calls with its own token: POST on the dial route and POST on the
+        track-record route, each on the exact path."""
+        role = credential_proxy.CALLER_ROLE_SESSION_KV
+        dial, track_record = credential_proxy.DIAL_PATH, credential_proxy.TRACK_RECORD_PATH
+        self.assertEqual(("/v1/dial", "/v1/track-record"), (dial, track_record))
+        self.assertEqual(frozenset({dial, track_record}), credential_proxy.SESSION_KV_ROLE_ROUTES)
+        self.assertEqual("POST", credential_proxy.SESSION_KV_ROLE_METHOD)
+        for path in (dial, track_record):
+            with self.subTest(admitted=path):
+                handler, principal = self._handler(path, role)
+                handler.command = "POST"
+                self.assertTrue(handler._role_permits(principal))
+                self.assertEqual([], handler.replies)
+                for command, other in (
+                    ("GET", path),
+                    ("PUT", path),
+                    ("DELETE", path),
+                    ("POST", path + "/"),
+                    ("POST", path + "/more"),
+                    ("POST", path + "s"),
+                    ("POST", path + "?level=automerge"),
+                ):
+                    with self.subTest(command=command, path=other):
+                        handler, principal = self._handler(other, role)
+                        handler.command = command
+                        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                            self.assertFalse(handler._role_permits(principal))
+                        status, payload = handler.replies[0]
+                        self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_session_kv_is_refused_each_other_route(self):
+        """Each route off its list is refused with the role refusal: the chat
+        role's other routes (the chat relays, the MCP relay, the Pub/Sub
+        relay), the exec, version-control and store routes, and a path that
+        the table does not name, which every other role reaches."""
+        role = credential_proxy.CALLER_ROLE_SESSION_KV
+        for path in (
+            "/v1/chat/slack/api",
+            "/v1/chat/api",
+            "/v1/chat/teams/api",
+            "/v1/chat/teams/events",
+            "/v1/chat/a2a/events",
+            credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "gke",
+            credential_proxy.watcher_policy.PLATFORM_PUBSUB_PREFIX + "pull",
+            credential_proxy.watcher_policy.WATCHER_GCP_PREFIX + "x",
+            "/v1/exec",
+            credential_proxy.ADMISSION_PATH,
+            "/v1/vcs/proposal-view",
+            "/v1/vcs/proposal-create",
+            "/v1/forge/refresh",
+            "/v1/github/refresh",
+            "/v1/feedback/submit",
+            credential_proxy.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/x",
+            credential_proxy.AUDIT_REPORTS_PREFIX,
+            credential_proxy.FINDINGS_PREFIX,
+            credential_proxy.schedule_tool.SCHEDULE_ROUTE,
+            "/v1/unknown",
+            "/healthz",
+        ):
+            for command in ("POST", "GET"):
+                with self.subTest(command=command, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = command
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    status, payload = handler.replies[0]
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_chat_role_keeps_each_route_it_had_beside_session_kv(self):
+        """The new role changes nothing of the chat role: the two reports by
+        any method that the table admitted, the chat relays, the MCP relay and
+        the Pub/Sub relay."""
+        chat = credential_proxy.CALLER_ROLE_CHAT
+        for path in (
+            credential_proxy.DIAL_PATH,
+            credential_proxy.TRACK_RECORD_PATH,
+            "/v1/chat/slack/api",
+            "/v1/chat/api",
+            "/v1/chat/teams/api",
+            credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "gke",
+            credential_proxy.watcher_policy.PLATFORM_PUBSUB_PREFIX + "pull",
+        ):
+            for command in ("POST", "GET"):
+                with self.subTest(command=command, path=path):
+                    handler, principal = self._handler(path, chat)
+                    handler.command = command
+                    self.assertTrue(handler._role_permits(principal))
+                    self.assertEqual([], handler.replies)
+        self.assertEqual(
+            (chat, credential_proxy.CALLER_ROLE_SESSION_KV), credential_proxy.SESSION_KV_REPORT_ROLES
+        )
+        # No other role gained one of the two routes.
+        for role in credential_proxy.CALLER_ROLES:
+            if role in credential_proxy.SESSION_KV_REPORT_ROLES:
+                continue
+            for path in (credential_proxy.DIAL_PATH, credential_proxy.TRACK_RECORD_PATH):
+                with self.subTest(refused=role, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
 
 
 class CredentialReachTest(unittest.TestCase):
@@ -8148,6 +9142,47 @@ class ManagedRepositoryGateTest(unittest.TestCase):
             self.assertFalse(credential_proxy.repository_is_managed("acme/secret", github))
             self.assertFalse(credential_proxy.repository_is_managed("acme/other", github))
 
+    def test_the_gate_admits_the_broker_column_of_the_served_forges_table(self):
+        # tests/data/served_forge_keys.json: the forges built from each row's
+        # configuration, and the managed list read through the gate. The
+        # gateway is held to the gateway column of the same rows
+        # (a2a/memory/served_forges_test.go) and the operator's served_forges
+        # value to served, so a forge the broker isn't handed is a repository
+        # neither side counts.
+        import gitops_workspace
+
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "served_forge_keys.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(cases), 6)
+        for case in cases:
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as tmp:
+                environment = {}
+                if case["forges"] is not None:
+                    config = Path(tmp) / "vcs-forges.json"
+                    config.write_text(json.dumps({"forges": case["forges"]}), encoding="utf-8")
+                    environment["VCS_FORGES_CONFIG"] = str(config)
+                with mock.patch.dict(os.environ, environment):
+                    if case["forges"] is None:
+                        os.environ.pop("VCS_FORGES_CONFIG", None)
+                    registry = credential_proxy.providers.Registry()
+                served = sorted({f"{forge.name}:{forge.hosts[0]}" for forge in registry.forges})
+                if case["served"] is not None:
+                    self.assertEqual(case["served"], served)
+                with mock.patch.object(gitops_workspace, "get_managed_repo_entries", return_value=case["entries"]), \
+                        mock.patch.object(gitops_workspace, "github_host", return_value=case["github_host"]), \
+                        mock.patch.object(credential_proxy, "_managed_repository_cache", None), \
+                        mock.patch.object(credential_proxy, "forge_registry", return_value=registry), \
+                        self.assertNoLogs(credential_proxy.LOGGER, level="ERROR"):
+                    listed = credential_proxy.managed_repositories()
+                    paths = {key.split("/", 1)[1] for key in listed if "/" in key}
+                    admitted = sorted(
+                        credential_proxy._repository_key(repo, forge)
+                        for forge in registry.forges
+                        for repo in paths
+                        if credential_proxy.repository_is_managed(repo, forge)
+                    )
+                self.assertEqual(case["broker"], admitted)
+
     def test_a_provider_this_install_did_not_build_is_refused_not_defaulted(self):
         # Review finding: an unknown provider used to fall back to the one
         # forge's list.
@@ -8226,6 +9261,9 @@ class BuildAuthenticatorTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 "aud-a2a": credential_proxy.CALLER_ROLE_A2A_CHAT,
+                # Session KV's audience is a fixed value of the broker, on
+                # every serviceaccount broker (SessionKVAudienceTest).
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
         )
 
@@ -8324,6 +9362,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
             {
                 "kubeagents-credential-proxy": credential_proxy.CALLER_ROLE_SHELL,
                 "kubeagents-credential-proxy-chat": credential_proxy.CALLER_ROLE_CHAT,
+                "kubeagents-credential-proxy-session-kv": credential_proxy.CALLER_ROLE_SESSION_KV,
             },
             authenticator.audience_roles,
         )
@@ -8357,6 +9396,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 "aud-session": credential_proxy.CALLER_ROLE_SESSION,
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
         )
 
@@ -8572,6 +9612,7 @@ class MCPAudienceTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE: credential_proxy.CALLER_ROLE_MCP,
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
             authenticator.audience_roles,
         )
@@ -8871,6 +9912,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
             self.assertEqual(HTTPStatus.FORBIDDEN, refused.replies[0][0])
             self.assertEqual("CALLER_VERB_FORBIDDEN", refused.replies[0][1]["code"])
 
+    def test_curator_snapshot_keeps_its_two_refusals_word_for_word(self):
+        # The dispatch asks vcs_snapshot_is_managed_only for the curator's
+        # `snapshot`. Its two refusals are the ones the role had before that
+        # function: the same status, code and text.
+        body = {"repository": "acme/infra", "paths": ["knowledge"]}
+        route = mock.Mock(return_value={"archiveBase64": ""})
+
+        # A source outside the host table, read with no credential: refused
+        # before the registry and the managed list are asked.
+        outside = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        outside.vcs.snapshot_source.side_effect = lambda repository: (
+            repository,
+            ("git.example.com", "acme/infra", "https://git.example.com/acme/infra.git"),
+        )
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(
+            credential_proxy, "repository_is_managed", side_effect=AssertionError("managed list read")
+        ):
+            outside._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": "the curator caller may snapshot only managed repositories",
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            outside.replies,
+        )
+        outside.vcs.registry.resolve.assert_not_called()
+
+        # A repository on a host of the table that is not on the managed list:
+        # the managed list's own refusal.
+        unmanaged = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=False), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            unmanaged._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": (
+                            "this repository is not one the agent manages; register it "
+                            "in the gitops-state ConfigMap first"
+                        ),
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            unmanaged.replies,
+        )
+        unmanaged.vcs.registry.resolve.assert_called_once_with("acme/infra")
+        route.assert_not_called()
+
     def test_the_shell_and_the_roleless_principal_still_reach_every_verb(self):
         for role in (credential_proxy.CALLER_ROLE_SHELL, ""):
             for verb in sorted(vcs_broker.VCS_VERBS):
@@ -8882,6 +9983,9 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         # A claim reaches its route only with a token a create minted.
                         url = "https://github.com/acme/infra/pull/7"
                         body = {"url": url, "claim": tokens.mint(url, self.PAYLOAD["repository"], 7)}
+                    if verb == credential_proxy.providers.BATCH_VERB:
+                        # The one verb that names its repositories in a list.
+                        body = {"repositories": [self.PAYLOAD["repository"]], "shape": "head-revision"}
                     handler = self._handler(verb, role, body)
                     handler.claim_tokens = tokens
                     route = mock.Mock(return_value={})
@@ -8891,6 +9995,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         handler._handle_vcs_post()
                     self.assertEqual(HTTPStatus.OK, handler.replies[0][0], handler.replies)
                     route.assert_called_once()
+
+
+class VcsCapabilitiesCountTest(unittest.TestCase):
+    """The labels of kubeagents_vcs_requests_total for one `capabilities` request, by caller."""
+
+    BODY = {"repository": "https://github.com/acme/infra"}
+
+    def _count(self, principal):
+        """The status of the answer and the counter after one request of `principal`."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = "/v1/vcs/capabilities"
+        handler.principal = principal
+        handler.metrics = credential_proxy.ProxyMetrics()
+        handler.max_request_bytes = 1 << 20
+        handler.replies = []
+        handler._json = lambda status, payload: handler.replies.append((status, payload))
+        encoded = json.dumps(self.BODY).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.vcs = mock.Mock()
+        forge = mock.Mock()
+        forge.name = "github"
+        handler.vcs.registry.resolve.return_value = (forge, "acme/infra")
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"capabilities": lambda payload: {"forge": "github"}}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=True), mock.patch.object(
+            credential_proxy, "repository_is_project", return_value=False
+        ):
+            handler._handle_vcs_post()
+        return handler.replies[0][0], handler.metrics._vcs
+
+    def _profile(self):
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile="cluster")
+        return credential_proxy.Principal(
+            workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+        )
+
+    def test_a_profile_caller_that_the_verb_set_refuses_counts_as_blocked_with_no_provider(self):
+        role = credential_proxy.CALLER_ROLE_PROFILE
+        without = {role: credential_proxy.ROLE_VCS_VERBS[role] - {"capabilities"}}
+        with mock.patch.dict(credential_proxy.ROLE_VCS_VERBS, without):
+            status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_BLOCKED, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_the_shell_counts_as_success_with_no_provider(self):
+        shell = credential_proxy.Principal(workload="w", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        status, counted = self._count(shell)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, credential_proxy.VCS_PROVIDER_NONE): 1}, counted
+        )
+
+    def test_a_profile_caller_with_the_verb_counts_as_success_with_the_forge(self):
+        self.assertIn("capabilities", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        status, counted = self._count(self._profile())
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({("capabilities", credential_proxy.TOOL_STATUS_SUCCESS, "github"): 1}, counted)
 
 
 class ProposalClaimRouteTest(unittest.TestCase):
@@ -9282,10 +10446,43 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
 class ServeTestsPutTheSharesBackTest(unittest.TestCase):
     """Each class that calls `serve` leaves the role shares as it found them."""
 
+    @staticmethod
+    def _calls_serve(case):
+        stack = [
+            member.__code__
+            for member in vars(case).values()
+            if isinstance(member, types.FunctionType)
+        ]
+        while stack:
+            code = stack.pop()
+            if "serve" in code.co_names:
+                return True
+            stack.extend(const for const in code.co_consts if isinstance(const, types.CodeType))
+        return False
+
     def test_each_serve_class_restores_the_shares(self):
+        import test_credential_proxy_metrics
+
         for attribute in _SERVE_SHARES:
             self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
-        for case in (BackendSocketModeTest, ServeArmsTheReadOnlyGateTest, ServeRefusesAnUnauthenticatedTCPListenerTest):
+        cases = (
+            BackendSocketModeTest,
+            ServeArmsTheReadOnlyGateTest,
+            ServeRefusesAnUnauthenticatedTCPListenerTest,
+            ServeStartsNoRelayOnAnExecPodTest,
+            test_credential_proxy_metrics.ServeWiringTest,
+        )
+        discovered = {
+            obj
+            for module in (sys.modules[__name__], test_credential_proxy_metrics)
+            for obj in vars(module).values()
+            if isinstance(obj, type)
+            and issubclass(obj, unittest.TestCase)
+            and obj is not ServeTestsPutTheSharesBackTest
+            and self._calls_serve(obj)
+        }
+        self.assertSetEqual(set(cases), discovered)
+        for case in cases:
             with self.subTest(case=case.__name__):
                 before = {attribute: getattr(CredentialProxyHandler, attribute) for attribute in _SERVE_SHARES}
                 result = unittest.TestResult()
@@ -9673,17 +10870,20 @@ class _CredentialedUnixServer(unittest.TestCase):
         return None
 
     def _join_handlers(self):
-        """Wait for the server's handler threads; fail naming any still running.
+        """Wait for the server's handler and refusal threads; fail naming any still running.
 
         server_close does not join daemon handlers, and one stalled past the
         test would write its "thread cap released" line during a later test,
-        under the interval that test patched and into its capture. Runs after
-        the connections are closed and the accept loop has stopped. A running
-        handler's Thread still holds its target; Thread.run drops it on return.
+        under the interval that test patched and into its capture; a parked
+        refusal drain left running competes with the next test's threads. Runs
+        after the connections are closed and the accept loop has stopped. A
+        running thread's Thread still holds its target; Thread.run drops it on
+        return.
         """
+        targets = (self.server.process_request_thread, self.server._deliver_refusal)
         handlers = [
             thread for thread in threading.enumerate()
-            if getattr(thread, "_target", None) == self.server.process_request_thread
+            if getattr(thread, "_target", None) in targets
         ]
         deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
         for thread in handlers:
@@ -9790,7 +10990,7 @@ class KeepAliveTest(_CredentialedUnixServer):
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token", body),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER, body),
-            "404 unknown route": ("POST", "/v1/findings", self.SHELL, body),
+            "404 unknown route": ("POST", "/v1/a-route-nobody-serves", self.SHELL, body),
             "501 unsupported method": ("PUT", "/v1/exec", self.SHELL, body),
             "413 over the cap": ("POST", "/v1/exec", self.SHELL, b"x" * (self.MAX_REQUEST_BYTES + 1)),
             "200 GET carrying a body": ("GET", "/healthz", None, body),
@@ -9808,13 +11008,16 @@ class KeepAliveTest(_CredentialedUnixServer):
         # http.client sends headers and body in two writes; when the handler
         # refuses before reading the body, closing with the delayed body still
         # in the receive buffer triggers a TCP reset unless the handler drains
-        # the framed body first.
+        # the framed body before flushing the response (_end_headers or
+        # send_error).
         body = b'{"argv":["kubectl","get","pods"]}'
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
-            "404 unknown route": ("POST", "/v1/findings", self.SHELL),
-            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+            "404 unknown route": ("POST", "/v1/a-route-nobody-serves", self.SHELL),
+            "501 unsupported PUT": ("PUT", "/v1/exec", self.SHELL),
+            "501 unsupported DELETE": ("DELETE", "/v1/exec", self.SHELL),
+            "501 unsupported PATCH": ("PATCH", "/v1/exec", self.SHELL),
         }
         for label, (method, path, token) in cases.items():
             with self.subTest(label):
@@ -9823,7 +11026,8 @@ class KeepAliveTest(_CredentialedUnixServer):
                 if token:
                     head.append(f"Authorization: Bearer {token}")
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
-                time.sleep(_DRIP_INTERVAL_SECONDS)
+                readable, _, _ = select.select([sock], [], [], _DRIP_INTERVAL_SECONDS)
+                self.assertEqual([], readable, f"{label}: response flushed before request body was drained")
                 sock.sendall(body)
                 status, headers, _ = self.response(sock)
                 self.assertEqual(int(label.split()[0]), status)
@@ -9833,14 +11037,18 @@ class KeepAliveTest(_CredentialedUnixServer):
     def test_an_unauthenticated_body_over_max_request_bytes_is_not_drained_under_route_caps(self):
         # Before authentication, _unread_body_drain_limit caps the drain at
         # max_request_bytes even on routes with higher authenticated body caps
-        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT), so an
-        # unauthenticated caller cannot make a handler thread read up to the
-        # route cap before receiving 401.
+        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT) and on
+        # pre-auth send_error(501) paths, so an unauthenticated caller cannot
+        # make a handler thread read past max_request_bytes before receiving 401
+        # or 501.
         over_cap = self.MAX_REQUEST_BYTES + 1
-        for method, path in (
-            ("POST", "/v1/vcs/push"),
-            ("POST", "/v1/chat/slack/events/ack"),
-            ("PUT", "/v1/audit-reports/streams/s/runs/r"),
+        for method, path, expected_status in (
+            ("POST", "/v1/vcs/push", 401),
+            ("POST", "/v1/chat/slack/events/ack", 401),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r", 401),
+            ("PUT", "/v1/exec", 501),
+            ("DELETE", "/v1/exec", 501),
+            ("PATCH", "/v1/exec", 501),
         ):
             with self.subTest(method=method, path=path):
                 sock = self.connect()
@@ -9851,16 +11059,16 @@ class KeepAliveTest(_CredentialedUnixServer):
                     "Authorization: Bearer not-a-token",
                 ]
                 # Send only the headers: if the server tried to drain over_cap
-                # bytes under the route cap, it would block waiting for the
+                # bytes under a higher cap, it would block waiting for the
                 # missing body past _CLOSE_WAIT_SECONDS instead of answering
-                # 401 immediately. Exercise a kept-open connection after an
+                # immediately. Exercise a kept-open connection after an
                 # authenticated request so self.principal from the first request
                 # cannot leak into the second request's drain limit.
-                self.send(sock, "GET", "/v1/findings", self.SHELL)
+                self.send(sock, "GET", "/v1/a-route-nobody-serves", self.SHELL)
                 self.assertEqual(404, self.response(sock)[0])
                 sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
                 status, headers, _ = self.response(sock)
-                self.assertEqual(401, status)
+                self.assertEqual(expected_status, status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertTrue(self.closed_by_server(sock))
         for method, path, principal, expected in (
@@ -10130,7 +11338,15 @@ class KeepAliveTest(_CredentialedUnixServer):
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
             for shape, sent_whole, dripped, named in shapes:
                 with self.subTest(shape=shape):
+                    # Waited for, not timed: with no whole-request window the
+                    # per-read timeout never trips on the drip, and the
+                    # connection is held until the drip ends, so half the
+                    # drip's length tells the window from its absence, and a
+                    # loaded runner can't reach it by stalling (#9467).
+                    close_bound = len(dripped) * _DRIP_INTERVAL_SECONDS / 2
+                    self.assertGreater(close_bound, 5 * _SHORT_IDLE_SECONDS, "the drip must far outlast the window")
                     sock = self.connect()
+                    sock.settimeout(close_bound)
                     stop = threading.Event()
                     self.addCleanup(stop.set)
                     with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
@@ -10138,8 +11354,11 @@ class KeepAliveTest(_CredentialedUnixServer):
                             sock.sendall(sent_whole)
                         _drip(sock, dripped, stop)
                         started = time.monotonic()
-                        self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
-                        self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+                        try:
+                            self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
+                        except TimeoutError:
+                            self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                        self.assertLess(time.monotonic() - started, close_bound)
                         stop.set()
                         time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
                     stalled = [line for line in logs.output if "request stalled" in line]
@@ -10268,6 +11487,17 @@ class ThreadCapTest(_CredentialedUnixServer):
         self.assertTrue(slots.acquire(timeout=_CLOSE_WAIT_SECONDS), f"no slot was given back within {_CLOSE_WAIT_SECONDS}s")
         slots.release()
 
+    def _wait_for_cap_held(self):
+        """Wait until _SMALL_THREAD_CAP handler threads are running; fail at _CLOSE_WAIT_SECONDS."""
+        _wait_until(
+            self,
+            lambda: sum(
+                1 for thread in threading.enumerate()
+                if getattr(thread, "_target", None) == self.server.process_request_thread
+            ) == _SMALL_THREAD_CAP,
+            lambda: f"{_SMALL_THREAD_CAP} handler threads were not running within {_CLOSE_WAIT_SECONDS}s",
+        )
+
     def test_the_connection_past_the_cap_reads_503_and_eof_while_health_answers(self):
         self._burst_is_one_line_and_a_quiet_interval_ends_the_episode()
 
@@ -10303,7 +11533,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Four handlers blocked: each holds its thread waiting for a request
         # line that never comes.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         # A burst inside one interval is one line; then, with the interval
         # shortened, a holder closing after a quiet interval ends the episode.
         with mock.patch.object(credential_proxy, "THREAD_CAP_LOG_INTERVAL_SECONDS", _CLOSE_WAIT_SECONDS):
@@ -10348,7 +11578,7 @@ class ThreadCapTest(_CredentialedUnixServer):
 
     def test_a_refused_peer_that_holds_its_connection_does_not_hold_the_accept_loop(self):
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         with mock.patch.object(credential_proxy, "THREAD_CAP_REFUSAL_SECONDS", _LONG_REFUSAL_DRAIN_SECONDS):
             # Refused peers that read their answer and neither close nor send:
             # each drain is parked for longer than any read below may wait.
@@ -10368,7 +11598,7 @@ class ThreadCapTest(_CredentialedUnixServer):
             served.close()
             self._wait_for_a_free_slot(self.server._cap_slots)
             holders[0] = self.connect()  # the slot is held again
-            time.sleep(_RESET_SETTLE_SECONDS)
+            self._wait_for_cap_held()
             # Past THREAD_CAP_REFUSAL_THREADS parked drains, a refused
             # connection is closed at once and unanswered rather than queued
             # behind a peer that will not close; reading it is EOF or a reset.
@@ -10488,7 +11718,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Every slot is still there: a full cap of holders is admitted, and
         # the last of them is served rather than refused.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         self.send(holders[-1], "GET", "/healthz")
         self.assertEqual(200, self.response(holders[-1])[0])
         self.assertEqual(503, self._refused()[0])
@@ -12360,6 +13590,12 @@ class ReadCredentialMintTest(unittest.TestCase):
     """The read-only mint: admitted by role, spelled with the helper's flag, token never logged."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -12410,7 +13646,7 @@ class ReadCredentialMintTest(unittest.TestCase):
             self.assertEqual(token, executor.mint_read_credential("github", "acme/tf-live"))
         (argv,) = executor.calls
         self.assertTrue(argv[0].endswith("/github_token_refresh.py"), argv)
-        self.assertEqual(["--read-only", "acme/tf-live"], argv[1:])
+        self.assertEqual(["--class-exit-codes", "--read-only", "acme/tf-live"], argv[1:])
 
     def test_the_flag_is_the_one_the_helper_parses(self):
         # Two copies of one string, kept in step here because the broker
@@ -12418,6 +13654,23 @@ class ReadCredentialMintTest(unittest.TestCase):
         import github_token_refresh
 
         self.assertEqual(github_token_refresh.READ_ONLY_FLAG, credential_proxy.FORGE_READ_ONLY_FLAG)
+
+    def test_the_failure_exit_codes_are_the_ones_the_helper_ends_with(self):
+        # Two copies of three numbers and of the flag that asks for them, kept
+        # in step here for the flag's reason. Out of step, the broker reads a
+        # failure of one step as another, or as unknown; with another flag,
+        # argparse ends each run of the helper with 2.
+        import github_token_refresh
+
+        self.assertEqual(github_token_refresh.CLASS_EXIT_CODES_FLAG, credential_proxy.FORGE_CLASS_EXIT_CODES_FLAG)
+        self.assertEqual(
+            {
+                github_token_refresh.EXIT_NO_IDENTITY: "no-identity",
+                github_token_refresh.EXIT_MINTER_UNREACHABLE: "minter-unreachable",
+                github_token_refresh.EXIT_MINTER_REFUSED: "minter-refused",
+            },
+            credential_proxy.FORGE_HELPER_FAILURE_CLASSES,
+        )
 
     def test_a_failed_mint_logs_the_detail_redacted_and_raises_without_it(self):
         token = "ghs_" + "B" * 36
@@ -12461,6 +13714,12 @@ class SweepCredentialMintTest(unittest.TestCase):
     """The sweep mint: managed repositories only, one token per repository, the helper's flag."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
         helpers = Path(self.temp_dir.name)
@@ -12549,7 +13808,7 @@ class SweepCredentialMintTest(unittest.TestCase):
             executor.mint_sweep_credential("github", "acme/gitops")
         (argv,) = executor.calls
         self.assertTrue(argv[0].endswith("/github_token_refresh.py"), argv)
-        self.assertEqual(["--sweep", "acme/gitops"], argv[1:])
+        self.assertEqual(["--class-exit-codes", "--sweep", "acme/gitops"], argv[1:])
         # Two copies of one string, kept in step here for FORGE_READ_ONLY_FLAG's reason.
         self.assertEqual(github_token_refresh.SWEEP_FLAG, credential_proxy.FORGE_SWEEP_FLAG)
 
@@ -12678,6 +13937,47 @@ class SweepTransportTest(unittest.TestCase):
         self.assertEqual(credential_proxy.GITHUB_COM_API_URL, "https://api.github.com")
         self.assertEqual(credential_proxy.GITHUB_COM_GRAPHQL_URL, "https://api.github.com/graphql")
 
+    def test_a_search_answer_of_the_sweep_is_kept_under_search_not_under_core(self):
+        """The sweep's transport hands the budget each answer's own quota, as the request path's does."""
+        from test_providers_http_transport import _Response
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        reset = 1767225600
+        search = {
+            "X-RateLimit-Limit": "30",
+            "X-RateLimit-Remaining": "28",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "search",
+        }
+        budget = forge_budget.ForgeBudget(clock=lambda: reset - 30.0)
+        opener = self._opener(_Response(b'{"items": []}', headers=search))
+
+        transport = credential_proxy.sweep_transport_for(_SweepExecutor(), forge, "acme/gitops", opener=opener, budget=budget)
+        transport.api("GET", "search/issues")
+
+        self.assertEqual({("github", "search"): (30, 28)}, budget.quotas())
+
+    def test_the_wait_a_refusal_asked_for_reaches_the_proposal_listing_through_the_sweep_transport(self):
+        """On GitHub the listing reads the forge's wait through `_SweepTransport`, as it does through a bare metered one."""
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        inner = mock.Mock(spec=["api", "whoami", "quota", "retry_after"])
+        inner.retry_after.return_value = 900
+        metered = forge_budget.metered(forge_budget.ForgeBudget(), inner, forge, "acme/gitops")
+
+        transport = credential_proxy._SweepTransport(metered, lambda: None)
+
+        self.assertEqual(900, transport.retry_after())
+        self.assertEqual(900.0, credential_proxy.proposal_listing.ProposalListing._refusal_wait(transport))
+
+    def test_a_sweep_transport_over_one_with_no_wait_to_report_reports_none(self):
+        transport = credential_proxy._SweepTransport(mock.Mock(spec=["api", "whoami", "quota"]), lambda: None)
+
+        self.assertIsNone(transport.retry_after())
+        self.assertEqual(
+            credential_proxy.proposal_listing.HELD_RETRY_SECONDS,
+            credential_proxy.proposal_listing.ProposalListing._refusal_wait(transport),
+        )
+
     def test_github_enterprise_server_gets_its_own_api_and_graphql(self):
         forge = _forge_class("github")(host="ghe.example.test", mint_write=mock.Mock(side_effect=AssertionError))
         executor = _SweepExecutor()
@@ -12764,6 +14064,44 @@ class SweepTransportTest(unittest.TestCase):
                     self.assertEqual(url, request.full_url)
                     self.assertIn("static", request.get_header(header))
                     self.assertEqual([], executor.minted)
+
+    def test_a_forge_with_a_graphql_endpoint_is_asked_combined_requests_through_the_read_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            token = Path(temp) / "token"
+            token.write_text("glpat-static\n")
+            ca = Path(temp) / "ca.pem"
+            ca.write_text("not read: the opener stands in for the connection\n")
+            gitlab = _forge_class("gitlab")("gitlab.example.test", str(token), ca_file=str(ca), ca_source="the Secret forge-ca")
+            head = {"repository": {"tree": {"lastCommit": {"sha": "a" * 40}}}}
+            opener = self._opener({"data": {"r0": head, "r1": None}})
+            budget = forge_budget.ForgeBudget()
+            transport = credential_proxy.sweep_transport_for(
+                _SweepExecutor(), gitlab, "acme/gitops", opener=opener, budget=budget
+            )
+            # The forge's own combined request, as the broker's verb sends it.
+            answers = gitlab.batch_list(
+                transport.graphql, ["acme/gitops", "acme/gone"], providers.batch_query({"shape": "head-revision"})
+            )
+            self.assertEqual({"acme/gitops": {"revision": "a" * 40}, "acme/gone": {"missing": True}}, answers)
+            (request,) = opener.requests
+            self.assertEqual(
+                ("POST", "https://gitlab.example.test/api/graphql"), (request.get_method(), request.full_url)
+            )
+            self.assertIn("static", request.get_header("Private-token"))
+            self.assertEqual({"r0": "acme/gitops", "r1": "acme/gone"}, json.loads(request.data)["variables"])
+
+    def test_a_forge_with_no_graphql_endpoint_keeps_a_read_transport_that_has_none(self):
+        with tempfile.TemporaryDirectory() as temp:
+            token = Path(temp) / "token"
+            token.write_text("static-token\n")
+            gitea = _forge_class("gitea")("gitea.example.test", str(token), label="gitea")
+            self.assertEqual("", getattr(gitea, "graphql_url", ""))
+            opener = self._opener({"data": {}})
+            transport = credential_proxy.sweep_transport_for(_SweepExecutor(), gitea, "acme/gitops", opener=opener)
+            with self.assertRaises(providers.WorkspaceError) as raised:
+                transport.graphql("query { x }", {})
+            self.assertIn("declares no GraphQL endpoint", str(raised.exception))
+            self.assertEqual([], opener.requests)
 
     def test_the_sweep_transport_keeps_the_quota_the_forge_reports(self):
         # #4615: the sweep paces step 2 on this reading, on either kind of forge.
@@ -13150,6 +14488,7 @@ class ScopeAudienceTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_SCOPE_AUDIENCE: credential_proxy.CALLER_ROLE_SCOPE,
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
             authenticator.audience_roles,
         )
@@ -13482,6 +14821,586 @@ class ScopeExecRouteTest(unittest.TestCase):
         self.assertEqual("CREDENTIAL_PROXY_BUSY", body["code"])
         self.assertEqual(credential_proxy.ADMISSION_BOUND_SCOPE, body["bound"])
         self.assertFalse(self.calls.exists())
+
+
+class TeamsSocketConnectTest(unittest.TestCase):
+    """POST /v1/chat/teams/socket: the socket-mode connect call the broker makes
+    under the bot's token, and the four fields it hands back."""
+
+    BOT_TOKEN = "bot-framework-token-0123456789"
+    SOCKET_TOKEN = "one-socket-access-token-abcdef"
+    SOCKET_QUERY = "hub=teams&asrs_request_id=req-query-marker"
+    SOCKET_URL = "https://kube-amer.service.signalr.net/client/?" + SOCKET_QUERY
+    CONNECTION_ID = "h5Kq_3x-AbCdEfGhIjKlMn"
+
+    def _relay(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="app-password-zyx", tenant_id="tenant-1")
+        relay._token = self.BOT_TOKEN
+        relay._token_expires_at = time.time() + 3600
+        return relay
+
+    def _answer(self, **changes):
+        answer = {
+            "url": self.SOCKET_URL,
+            "accessToken": self.SOCKET_TOKEN,
+            "expiresIn": 600,
+            "protocolVersion": 1,
+        }
+        answer.update(changes)
+        return answer
+
+    @staticmethod
+    def _response(answer):
+        raw = answer if isinstance(answer, bytes) else json.dumps(answer).encode("utf-8")
+        resp = mock.MagicMock()
+        resp.read.return_value = raw
+        resp.__enter__.return_value = resp
+        return resp
+
+    def _http_error(self, status, body=b"", headers=None):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        return urllib.error.HTTPError(
+            "https://amer.botapi.skype.com/v3/websockets/connect", status, "x", headers or {}, io.BytesIO(raw)
+        )
+
+    def _post(self, body, *, relay="default", opener=None, raw=None):
+        """Serve one request through the Teams POST handler with the opener
+        stubbed; returns (status, payload, headers, log lines, opener mock)."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = credential_proxy.TEAMS_SOCKET_ROUTE
+        handler.command = "POST"
+        data = raw if raw is not None else json.dumps(body).encode("utf-8")
+        handler.headers = {"Content-Length": str(len(data))}
+        handler.rfile = io.BytesIO(data)
+        handler.max_request_bytes = 65536
+        handler.teams_relay = self._relay() if relay == "default" else relay
+        captured = {}
+        handler._json = lambda status, payload, headers=None: captured.update(
+            status=status, payload=payload, headers=headers
+        )
+        if opener is None:
+            opener = {"return_value": self._response(self._answer())}
+        with (
+            mock.patch.object(credential_proxy._TEAMS_OPENER, "open", **opener) as opened,
+            self.assertLogs("credential-proxy", level="INFO") as logs,
+        ):
+            # A line of the test's own, so a path that logs nothing still leaves the block.
+            credential_proxy.LOGGER.info("socket test request")
+            handler._handle_teams_post()
+        lines = [line for line in logs.output if "socket test request" not in line]
+        return captured["status"], captured["payload"], captured["headers"], lines, opened
+
+    def _assert_nothing_leaks(self, payload, headers, lines):
+        """No response body, response header or log line carries the bot's
+        token, the socket's access token or the socket URL's query."""
+        for text in (json.dumps(payload), json.dumps(headers), "\n".join(lines)):
+            self.assertNotIn(self.BOT_TOKEN, text)
+            self.assertNotIn("app-password-zyx", text)
+            self.assertNotIn(self.SOCKET_QUERY, text)
+            self.assertNotIn("req-query-marker", text)
+        for text in (json.dumps(headers), "\n".join(lines)):
+            self.assertNotIn(self.SOCKET_TOKEN, text)
+
+    def test_teams_socket_success_answers_the_four_fields_and_nothing_else(self):
+        extra = self._answer(negotiateVersion=1, botKey="app-id-123", debug={"accessToken": "second-token"})
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, opener={"return_value": self._response(extra)}
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {"url": self.SOCKET_URL, "accessToken": self.SOCKET_TOKEN, "expiresIn": 600, "protocolVersion": 1},
+            payload,
+        )
+        self.assertIsNone(headers)
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("geo=amer", lines[0])
+        self.assertIn("outcome=connected", lines[0])
+        self._assert_nothing_leaks({}, headers, lines)
+
+    def test_teams_socket_protocol_version_reads_null_when_microsoft_sends_none(self):
+        answer = self._answer()
+        del answer["protocolVersion"]
+        for upstream in (answer, self._answer(protocolVersion=None)):
+            status, payload, _, _, _ = self._post({"geo": "emea"}, opener={"return_value": self._response(upstream)})
+            self.assertEqual(HTTPStatus.OK, status)
+            self.assertEqual({"url", "accessToken", "expiresIn", "protocolVersion"}, set(payload))
+            self.assertIsNone(payload["protocolVersion"])
+        status, payload, _, _, _ = self._post(
+            {"geo": "emea"}, opener={"return_value": self._response(self._answer(protocolVersion="1.0", expiresIn=599.5))}
+        )
+        self.assertEqual((HTTPStatus.OK, "1.0", 599.5), (status, payload["protocolVersion"], payload["expiresIn"]))
+
+    def test_teams_socket_upstream_request_is_a_bodyless_post_with_the_bot_token(self):
+        for geo in credential_proxy.TEAMS_SOCKET_GEOS:
+            with self.subTest(geo=geo):
+                status, _, _, _, opened = self._post({"geo": geo})
+                self.assertEqual(HTTPStatus.OK, status)
+                opened.assert_called_once()
+                request = opened.call_args.args[0]
+                self.assertEqual(f"https://{geo}.botapi.skype.com/v3/websockets/connect", request.full_url)
+                self.assertEqual("POST", request.get_method())
+                self.assertIsNone(request.data)
+                self.assertEqual(
+                    {"Authorization": f"Bearer {self.BOT_TOKEN}", "Content-length": "0"},
+                    dict(request.header_items()),
+                )
+                self.assertEqual(
+                    credential_proxy.TEAMS_SOCKET_CONNECT_TIMEOUT_SECONDS, opened.call_args.kwargs["timeout"]
+                )
+        self.assertEqual(("amer", "emea", "apac"), credential_proxy.TEAMS_SOCKET_GEOS)
+        # The connect host is not a service URL the relay accepts for activities.
+        self.assertEqual(
+            ("smba.trafficmanager.net", "api.botframework.com"), credential_proxy.TEAMS_TRUSTED_SERVICE_HOSTS
+        )
+        self.assertFalse(credential_proxy.is_trusted_teams_service_url("https://amer.botapi.skype.com/"))
+
+    def test_teams_service_url_that_names_an_ip_literal_is_refused(self):
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://smba.trafficmanager.net/teams/"))
+        self.assertTrue(credential_proxy.is_trusted_teams_service_url("https://europe.botframework.com/"))
+        for url in (
+            "https://[::1%25.botframework.com]/",
+            "https://[fe80::1%25x.botframework.com]:8443/teams/",
+            "https://[v1.botframework.com]/",
+            "https://[::1]/",
+            "https://amer%25.botframework.com/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(credential_proxy.is_trusted_teams_service_url(url))
+
+    def test_teams_socket_replaces_goes_upstream_as_its_header(self):
+        status, _, _, lines, opened = self._post({"geo": "apac", "replaces": self.CONNECTION_ID})
+        self.assertEqual(HTTPStatus.OK, status)
+        request = opened.call_args.args[0]
+        self.assertEqual(
+            {
+                "Authorization": f"Bearer {self.BOT_TOKEN}",
+                "Content-length": "0",
+                "X-ms-socket-replaces-connection-id": self.CONNECTION_ID,
+            },
+            dict(request.header_items()),
+        )
+        self.assertEqual("x-ms-socket-replaces-connection-id", credential_proxy.TEAMS_SOCKET_REPLACES_HEADER)
+        self.assertIn("replacing=True", lines[0])
+        longest = "a" * credential_proxy.TEAMS_SOCKET_REPLACES_MAX_CHARS
+        status, _, _, _, opened = self._post({"geo": "apac", "replaces": longest})
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(longest, opened.call_args.args[0].get_header("X-ms-socket-replaces-connection-id"))
+
+    def test_teams_socket_refuses_a_bad_request_before_any_upstream_call(self):
+        too_long = "a" * (credential_proxy.TEAMS_SOCKET_REPLACES_MAX_CHARS + 1)
+        bodies = (
+            # geo
+            {},
+            {"geo": ""},
+            {"geo": "AMER"},
+            {"geo": "amer "},
+            {"geo": "us"},
+            {"geo": "amer.evil.example/x?"},
+            {"geo": "amer\n"},
+            {"geo": None},
+            {"geo": 1},
+            {"geo": ["amer"]},
+            {"geo": {"name": "amer"}},
+            # replaces
+            {"geo": "amer", "replaces": ""},
+            {"geo": "amer", "replaces": None},
+            {"geo": "amer", "replaces": 7},
+            {"geo": "amer", "replaces": ["abc"]},
+            {"geo": "amer", "replaces": too_long},
+            {"geo": "amer", "replaces": "abc def"},
+            {"geo": "amer", "replaces": "abc\r\nx-injected: 1"},
+            {"geo": "amer", "replaces": "abc\n"},
+            {"geo": "amer", "replaces": "abc=="},
+            {"geo": "amer", "replaces": "abc/def"},
+            {"geo": "amer", "replaces": "abc.def"},
+            {"geo": "amer", "replaces": "abé"},
+            # any other key
+            {"geo": "amer", "url": "https://example.com/"},
+            {"geo": "amer", "serviceUrl": "https://smba.trafficmanager.net/teams/"},
+            {"geo": "amer", "replaces": self.CONNECTION_ID, "extra": True},
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                status, payload, headers, lines, opened = self._post(body)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertEqual({"error"}, set(payload))
+                opened.assert_not_called()
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=bad_request", lines[0])
+                self.assertNotIn("evil.example", lines[0])
+                self.assertNotIn("x-injected", lines[0])
+                self._assert_nothing_leaks(payload, headers, lines)
+        # A body that is not a JSON object, or not JSON, or absent.
+        for raw in (b'["amer"]', b'"amer"', b"null", b"geo=amer", b""):
+            with self.subTest(raw=raw):
+                status, payload, _, lines, opened = self._post(None, raw=raw)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertEqual({"error"}, set(payload))
+                opened.assert_not_called()
+                self.assertIn("outcome=bad_request", lines[0])
+
+    def test_teams_socket_malformed_upstream_answer_is_a_502_that_echoes_nothing(self):
+        token = self.SOCKET_TOKEN
+        no_url = self._answer()
+        del no_url["url"]
+        no_token = self._answer()
+        del no_token["accessToken"]
+        no_expiry = self._answer()
+        del no_expiry["expiresIn"]
+        answers = (
+            # not an object
+            b"not json",
+            b"",
+            b"\xff\xfe",
+            json.dumps([self._answer()]).encode(),
+            json.dumps(token).encode(),
+            b"null",
+            # url
+            no_url,
+            self._answer(url=None),
+            self._answer(url=""),
+            self._answer(url=["https://kube.service.signalr.net/"]),
+            self._answer(url="http://kube.service.signalr.net/client/?t=req-query-marker"),
+            self._answer(url="wss://kube.service.signalr.net/client/"),
+            self._answer(url="//kube.service.signalr.net/client/"),
+            self._answer(url="kube.service.signalr.net/client/"),
+            self._answer(url="https://user@kube.service.signalr.net/client/"),
+            self._answer(url="https://user:pass@kube.service.signalr.net/client/"),
+            self._answer(url="https://@kube.service.signalr.net/client/"),
+            self._answer(url="https://evilservice.signalr.net.example.com/client/"),
+            self._answer(url="https://kube.service.signalr.net.example.com/client/"),
+            self._answer(url="https://xservice.signalr.net/client/"),
+            self._answer(url="https://signalr.net/client/"),
+            self._answer(url="https://example.com/service.signalr.net/"),
+            self._answer(url="https://example.com/?h=.service.signalr.net"),
+            self._answer(url="https://example.com/#.service.signalr.net"),
+            self._answer(url="https://example.com\\@kube.service.signalr.net/"),
+            self._answer(url="https://kube.service.signalr.net\\@example.com/"),
+            self._answer(url="https://kube.service.signalr.net:port/client/"),
+            self._answer(url="https://kube.service.signalr.net./client/"),
+            self._answer(url="https://kube.service.signalr.net/client/ x"),
+            self._answer(url="https://kube.service.signalr.net/\nclient/"),
+            self._answer(url=" https://kube.service.signalr.net/client/"),
+            self._answer(url="https://[::1%25.service.signalr.net]:8443/"),
+            self._answer(url="https://[fe80::1%25x.service.signalr.net]/client/"),
+            self._answer(url="https://[::1]/client/"),
+            self._answer(url="https://[v1.service.signalr.net]/client/"),
+            # No bracket: only the refused-characters half of the check refuses it.
+            self._answer(url="https://amer%25.service.signalr.net/"),
+            # accessToken
+            no_token,
+            self._answer(accessToken=""),
+            self._answer(accessToken=None),
+            self._answer(accessToken=12345),
+            self._answer(accessToken=[token]),
+            # expiresIn
+            no_expiry,
+            self._answer(expiresIn=0),
+            self._answer(expiresIn=-1),
+            self._answer(expiresIn=-0.5),
+            self._answer(expiresIn="600"),
+            self._answer(expiresIn=None),
+            self._answer(expiresIn=True),
+            self._answer(expiresIn=[600]),
+            json.dumps(self._answer()).replace("600", "NaN").encode(),
+            json.dumps(self._answer()).replace("600", "Infinity").encode(),
+            # protocolVersion
+            self._answer(protocolVersion={"major": 1}),
+            self._answer(protocolVersion=[1]),
+            self._answer(protocolVersion=True),
+            self._answer(protocolVersion=1.5),
+            self._answer(protocolVersion="v" * (credential_proxy.TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS + 1)),
+            # over the read bound
+            json.dumps(self._answer(padding="p" * credential_proxy.TEAMS_SOCKET_ANSWER_MAX_BYTES)).encode(),
+        )
+        for answer in answers:
+            with self.subTest(answer=answer):
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "amer"}, opener={"return_value": self._response(answer)}
+                )
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect answer is malformed"}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("geo=amer", lines[0])
+                self.assertIn("outcome=malformed_answer", lines[0])
+                self.assertNotIn("signalr", "\n".join(lines))
+                self.assertNotIn(token, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_url_host_is_azure_signalr_or_a_name_under_it(self):
+        for url in (
+            "https://service.signalr.net/",
+            "https://kube-amer.service.signalr.net/client/?hub=x",
+            "https://a.b.service.signalr.net:443/client/",
+            "https://KUBE.Service.SignalR.Net/client/",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(credential_proxy.is_teams_socket_url(url))
+                status, payload, _, _, _ = self._post(
+                    {"geo": "amer"}, opener={"return_value": self._response(self._answer(url=url))}
+                )
+                self.assertEqual((HTTPStatus.OK, url), (status, payload["url"]))
+
+    def test_the_broker_and_the_receiver_agree_on_the_geos_and_the_socket_host(self):
+        signalr_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "signalr.go").read_text(encoding="utf-8")
+        socket_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "socket.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostSuffix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_SIGNALR_HOST)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostRefusedChars\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_REFUSED_CHARS)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostIPLiteralPrefix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX)}"',
+        )
+        geos = re.search(r"\bsocketGeos\s*=\s*\[\]string\{([^}]*)\}", socket_go)
+        self.assertIsNotNone(geos, "socket.go no longer declares socketGeos as a string slice literal")
+        self.assertEqual(credential_proxy.TEAMS_SOCKET_GEOS, tuple(re.findall(r'"([^"]*)"', geos.group(1))))
+
+    def test_teams_socket_refusal_carries_microsofts_message(self):
+        said = "Socket mode is not enabled for this bot."
+        for upstream_status in (401, 403):
+            for body in (
+                {"error": {"code": "Forbidden", "message": said}},
+                {"message": said},
+                {"error": said},
+                said,
+            ):
+                with self.subTest(status=upstream_status, body=body):
+                    status, payload, headers, lines, _ = self._post(
+                        {"geo": "emea"}, opener={"side_effect": self._http_error(upstream_status, body)}
+                    )
+                    self.assertEqual(upstream_status, int(status))
+                    self.assertEqual(
+                        {
+                            "error": "Teams socket connect refused",
+                            "teams": {"status": upstream_status, "message": said},
+                        },
+                        payload,
+                    )
+                    self.assertIsNone(headers)
+                    self.assertEqual(1, len(lines), lines)
+                    self.assertIn("geo=emea", lines[0])
+                    self.assertIn("outcome=refused", lines[0])
+                    self.assertIn(said, lines[0])
+                    self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_refusal_message_is_plain_bounded_and_redacted(self):
+        # Not a plain string, or no body: the status alone.
+        for body in (b"", b"<html>no</html>", {"error": {"message": {"nested": "x"}}}, {"error": {"message": 5}}, [1], {"message": "  "}):
+            with self.subTest(body=body):
+                status, payload, _, _, _ = self._post(
+                    {"geo": "amer"}, opener={"side_effect": self._http_error(403, body)}
+                )
+                self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                self.assertEqual({"error": "Teams socket connect refused", "teams": {"status": 403}}, payload)
+        # Bounded, and stripped of control characters.
+        long_text = "refused\r\nforged line " + "m" * 1000
+        status, payload, _, lines, _ = self._post(
+            {"geo": "amer"}, opener={"side_effect": self._http_error(403, {"error": {"message": long_text}})}
+        )
+        message = payload["teams"]["message"]
+        self.assertEqual(credential_proxy.TEAMS_UPSTREAM_MESSAGE_MAX_CHARS, len(message))
+        self.assertTrue(message.startswith("refusedforged line mmm"), message)
+        self.assertEqual(1, len(lines), lines)
+        # Redacted before it is cut, so no part of a credential's shape survives.
+        github_token = "ghp_" + "a" * 36
+        status, payload, _, _, _ = self._post(
+            {"geo": "amer"},
+            opener={"side_effect": self._http_error(401, {"error": {"message": f"token {github_token} rejected"}})},
+        )
+        self.assertEqual("token [REDACTED] rejected", payload["teams"]["message"])
+        for said in (f"token {github_token} rejected", "x" * 240 + " " + github_token):
+            status, payload, headers, lines, _ = self._post(
+                {"geo": "amer"}, opener={"side_effect": self._http_error(401, {"error": {"message": said}})}
+            )
+            self.assertEqual(HTTPStatus.UNAUTHORIZED, status)
+            self.assertNotIn("ghp_", payload["teams"]["message"])
+            for text in (json.dumps(payload), "\n".join(lines)):
+                self.assertNotIn(github_token, text)
+                self.assertNotIn("ghp_aaaa", text)
+
+    def test_teams_socket_rate_limit_passes_a_numeric_retry_after_through(self):
+        for sent, want in (
+            ("17", {"Retry-After": "17"}),
+            (" 5 ", {"Retry-After": "5"}),
+            ("0", {"Retry-After": "0"}),
+            (None, None),
+            ("", None),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+            ("1.5", None),
+            ("-3", None),
+            ("17\r\nx-injected: 1", None),
+            ("9" * 7, None),
+        ):
+            with self.subTest(sent=sent):
+                upstream_headers = {} if sent is None else {"Retry-After": sent}
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "apac"},
+                    opener={"side_effect": self._http_error(429, {"error": {"message": "slow down"}}, upstream_headers)},
+                )
+                self.assertEqual(HTTPStatus.TOO_MANY_REQUESTS, status)
+                self.assertEqual({"error": "Teams socket connect rate limited", "teams": {"status": 429}}, payload)
+                self.assertEqual(want, headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=rate_limited", lines[0])
+        # A real header object, as urllib hands one over.
+        message = http.client.HTTPMessage()
+        message["Retry-After"] = "30"
+        status, _, headers, _, _ = self._post({"geo": "apac"}, opener={"side_effect": self._http_error(429, b"", message)})
+        self.assertEqual((HTTPStatus.TOO_MANY_REQUESTS, {"Retry-After": "30"}), (status, headers))
+
+    def test_teams_socket_upstream_503_and_transport_errors_answer_503(self):
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, opener={"side_effect": self._http_error(503, {"error": {"message": "busy"}}, {"Retry-After": "9"})}
+        )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams socket connect unavailable", "teams": {"status": 503}}, payload)
+        self.assertIsNone(headers)
+        self.assertIn("outcome=unavailable", lines[0])
+        for fault in (
+            urllib.error.URLError("name or service not known"),
+            TimeoutError("timed out"),
+            socket.timeout("timed out"),
+            ConnectionResetError("reset"),
+            ConnectionRefusedError("refused"),
+            ssl.SSLError("handshake"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b""),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                status, payload, headers, lines, _ = self._post({"geo": "amer"}, opener={"side_effect": fault})
+                self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+                self.assertEqual({"error": "Teams socket connect unavailable"}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("geo=amer", lines[0])
+                self.assertIn("outcome=unavailable", lines[0])
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_any_other_upstream_failure_answers_502(self):
+        leaky = {"error": {"message": f"echo {self.BOT_TOKEN} {self.SOCKET_QUERY}"}, "accessToken": self.SOCKET_TOKEN}
+        for upstream_status in (400, 404, 405, 409, 500, 502, 504):
+            with self.subTest(status=upstream_status):
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "amer"}, opener={"side_effect": self._http_error(upstream_status, leaky, {"Retry-After": "9"})}
+                )
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect failed", "teams": {"status": upstream_status}}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=upstream_failed", lines[0])
+                self.assertNotIn(self.SOCKET_TOKEN, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+        # A redirect the opener refuses, and an error nothing foresaw.
+        for fault in (
+            credential_proxy.TeamsUpstreamError("Teams API redirect refused (HTTP 302)"),
+            RuntimeError(f"unexpected {self.BOT_TOKEN} {self.SOCKET_TOKEN} {self.SOCKET_QUERY}"),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                status, payload, headers, lines, _ = self._post({"geo": "amer"}, opener={"side_effect": fault})
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect failed"}, payload)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=upstream_failed", lines[0])
+                self.assertNotIn(self.SOCKET_TOKEN, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_refuses_a_redirect_over_a_real_socket(self):
+        """The connect call goes through the opener that refuses redirects, so
+        the bot's token is never sent to where a 3xx points."""
+        seen = []
+
+        class Redirecting(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(self.path)
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                del format, args
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        template = f"http://127.0.0.1:{server.server_port}/{{geo}}/v3/websockets/connect"
+        with mock.patch.object(credential_proxy, "TEAMS_SOCKET_CONNECT_URL_TEMPLATE", template):
+            with self.assertRaises(credential_proxy.TeamsSocketConnectError) as caught:
+                self._relay().socket_connect("amer")
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, caught.exception.status)
+        self.assertEqual(["/amer/v3/websockets/connect"], seen)
+
+    def test_teams_socket_token_failure_is_told_apart_and_echoes_nothing(self):
+        """No cached token: the identity provider's refusal is a 502 of its own
+        outcome, and the identity provider out of reach a 503; the connect
+        endpoint is never called without a token."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="app-password-zyx", tenant_id="tenant-1")
+        refused = urllib.error.HTTPError(
+            "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token", 401, "Unauthorized", {},
+            io.BytesIO(json.dumps({"error": "invalid_client", "error_description": "app-password-zyx is wrong"}).encode()),
+        )
+        status, payload, headers, lines, opened = self._post({"geo": "amer"}, relay=relay, opener={"side_effect": refused})
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+        self.assertEqual({"error": "Teams bot token request failed", "teams": {"status": 401}}, payload)
+        self.assertEqual(1, opened.call_count)
+        self.assertIn("login.microsoftonline.com", opened.call_args.args[0].full_url)
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("outcome=token_failed", lines[0])
+        self._assert_nothing_leaks(payload, headers, lines)
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, relay=relay, opener={"side_effect": urllib.error.URLError("unreachable")}
+        )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams socket connect unavailable"}, payload)
+        self.assertIn("outcome=unavailable", lines[0])
+
+    def test_teams_socket_answers_503_when_the_relay_is_disabled(self):
+        status, payload, _, _, opened = self._post({"geo": "amer"}, relay=None)
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams relay disabled"}, payload)
+        opened.assert_not_called()
+
+    def test_teams_socket_relay_method_validates_on_its_own(self):
+        """``socket_connect`` builds the URL from a validated geo whoever calls it."""
+        relay = self._relay()
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as opened:
+            for geo, replaces in (("amer.evil.example/x?", None), ("", None), (None, None), ("amer", "a b"), ("amer", "")):
+                with self.subTest(geo=geo, replaces=replaces), self.assertRaises(ValueError):
+                    relay.socket_connect(geo, replaces)
+            opened.assert_not_called()
+
+    def test_teams_socket_path_is_served_by_post_alone_and_exactly(self):
+        """A GET of the path and a longer path under it reach no connect call."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = credential_proxy.TEAMS_SOCKET_ROUTE + "/amer"
+        handler.command = "POST"
+        handler.headers = {"Content-Length": "14"}
+        handler.rfile = io.BytesIO(b'{"geo":"amer"}')
+        handler.max_request_bytes = 65536
+        handler.teams_relay = self._relay()
+        captured = {}
+        handler._json = lambda status, payload, headers=None: captured.update(status=status, payload=payload)
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as opened:
+            handler._handle_teams_post()
+        self.assertEqual((HTTPStatus.NOT_FOUND, {"status": "not_found"}), (captured["status"], captured["payload"]))
+        opened.assert_not_called()
+
+    def test_teams_socket_counts_under_its_own_endpoint_label(self):
+        """The path's label is the route's own, one fixed series; a 5xx on it
+        is Microsoft's answer and is not counted as the broker's failure."""
+        label = credential_proxy._endpoint_label(credential_proxy.TEAMS_SOCKET_ROUTE)
+        self.assertEqual("/v1/chat/teams/socket", label)
+        self.assertEqual("/v1/chat/teams/events", credential_proxy._endpoint_label("/v1/chat/teams/events"))
+        self.assertEqual("/v1/chat/teams", credential_proxy._endpoint_label("/v1/chat/teams/api"))
+        self.assertIn(label, credential_proxy.BROKER_FAILURE_KIND_BY_ROUTE)
+        for status in ("502", "503", "500"):
+            self.assertIsNone(credential_proxy._broker_failure_kind(label, status))
 
 
 class TeamsRelayTest(unittest.TestCase):
@@ -14646,6 +16565,7 @@ class ExecPodRouteGateTest(unittest.TestCase):
         ("POST", "/v1/chat/api"),
         ("POST", "/v1/chat/slack/api"),
         ("POST", "/v1/chat/teams/api"),
+        ("POST", "/v1/chat/teams/socket"),
         ("POST", "/v1/forge/refresh"),
         ("POST", "/v1/github/refresh"),
         ("POST", "/v1/vcs/probe"),
@@ -14809,6 +16729,8 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.policy_path = Path(self.tmp.name) / "policy.json"
@@ -15941,8 +17863,9 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
 class TeamsInboundCallerBindingTest(unittest.TestCase):
     """The teams-inbound role is bound to the inbound receiver's ServiceAccount in
     both directions, with the mcp binding's meaning: no callers named means the
-    audience confers nothing. The receiver is the one component the internet
-    reaches, so it holds no other audience and nobody else holds its role.
+    audience confers nothing. Under https delivery the receiver is the one
+    component the internet reaches, so it holds no other audience and nobody
+    else holds its role.
     """
 
     SHELL = "kubeagents-credential-proxy"
@@ -16056,6 +17979,207 @@ class TeamsInboundCallerBindingTest(unittest.TestCase):
                 authenticator = credential_proxy.build_authenticator()
         self.assertNotIn(credential_proxy.CALLER_ROLE_TEAMS_INBOUND, authenticator.audience_roles.values())
 
+
+class SessionKVAudienceTest(unittest.TestCase):
+    """Session KV's audience confers the session-kv role on every
+    serviceaccount broker, with no variable of the operator: the broker accepts
+    the audience one release before an operator renders a token for it. The
+    audience has no callers list, as the watcher audience has none. A caller
+    that it admits is one that the chat audience admits.
+    """
+
+    SHELL = "kubeagents-credential-proxy"
+    CHAT = "kubeagents-credential-proxy-chat"
+    SESSION_KV = "kubeagents-credential-proxy-session-kv"
+    AGENT = "system:serviceaccount:kubeagents-system:agent"
+    SANDBOX = "system:serviceaccount:kubeagents-system:agent-shell-sandbox"
+    # What an operator of this release renders for a broker, and nothing for
+    # Session KV's audience.
+    ENVIRONMENT = {
+        "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": f"{AGENT},{SANDBOX}",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "CREDENTIAL_PROXY_AUDIENCE": SHELL,
+        "CREDENTIAL_PROXY_CHAT_AUDIENCE": CHAT,
+    }
+
+    def _build(self, **extra):
+        with mock.patch.dict(os.environ, {**self.ENVIRONMENT, **extra}, clear=True):
+            return credential_proxy.build_authenticator()
+
+    def _review(self, username, *audiences):
+        return {
+            "status": {
+                "authenticated": True,
+                "audiences": list(audiences),
+                "user": {"username": username, "uid": "sa-uid", "groups": []},
+            }
+        }
+
+    def test_the_audience_is_a_fixed_value_of_the_broker(self):
+        self.assertEqual(self.SESSION_KV, credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE)
+        self.assertEqual("session-kv", credential_proxy.CALLER_ROLE_SESSION_KV)
+        self.assertIn(credential_proxy.CALLER_ROLE_SESSION_KV, credential_proxy.CALLER_ROLES)
+
+    def test_a_broker_accepts_the_audience_with_no_variable_for_it(self):
+        authenticator = self._build()
+        self.assertEqual(
+            {
+                self.SHELL: credential_proxy.CALLER_ROLE_SHELL,
+                self.CHAT: credential_proxy.CALLER_ROLE_CHAT,
+                self.SESSION_KV: credential_proxy.CALLER_ROLE_SESSION_KV,
+            },
+            authenticator.audience_roles,
+        )
+        # The TokenReview asks the API server about this audience too.
+        self.assertIn(self.SESSION_KV, sorted(authenticator.audience_roles))
+
+    def test_a_token_of_the_audience_gets_the_session_kv_role_and_not_the_chat_role(self):
+        principal = self._build()._principal_from(self._review(self.AGENT, self.SESSION_KV))
+        self.assertEqual(credential_proxy.CALLER_ROLE_SESSION_KV, principal.role)
+        self.assertNotEqual(credential_proxy.CALLER_ROLE_CHAT, principal.role)
+        self.assertNotEqual(credential_proxy.CALLER_ROLE_SESSION, principal.role)
+
+    def test_a_token_of_the_chat_audience_does_not_get_the_session_kv_role(self):
+        principal = self._build()._principal_from(self._review(self.AGENT, self.CHAT))
+        self.assertEqual(credential_proxy.CALLER_ROLE_CHAT, principal.role)
+        shell = self._build()._principal_from(self._review(self.SANDBOX, self.SHELL))
+        self.assertEqual(credential_proxy.CALLER_ROLE_SHELL, shell.role)
+
+    def test_a_token_of_both_audiences_is_refused(self):
+        with self.assertRaisesRegex(credential_proxy.AuthenticationError, "more than one"):
+            self._build()._principal_from(self._review(self.AGENT, self.CHAT, self.SESSION_KV))
+
+    def test_a_caller_off_the_allowed_list_is_refused_with_the_audience(self):
+        stranger = "system:serviceaccount:other:stranger"
+        with self.assertRaisesRegex(credential_proxy.AuthenticationError, "not permitted"):
+            self._build()._principal_from(self._review(stranger, self.SESSION_KV))
+
+    def test_no_variable_sets_or_removes_the_audience(self):
+        # A name in the form of the other audiences' variables is not read: a
+        # CR entry of that name moves nothing.
+        name = "CREDENTIAL_PROXY_SESSION_KV_AUDIENCE"
+        for value in ("another-audience", "", self.SHELL):
+            with self.subTest(value=value):
+                authenticator = self._build(**{name: value})
+                self.assertEqual(
+                    [self.SESSION_KV],
+                    [
+                        audience
+                        for audience, role in authenticator.audience_roles.items()
+                        if role == credential_proxy.CALLER_ROLE_SESSION_KV
+                    ],
+                )
+                self.assertEqual(credential_proxy.CALLER_ROLE_SHELL, authenticator.audience_roles[self.SHELL])
+
+        # No other name moves it either, and this part names no variable. It
+        # records each name that build_authenticator asks the environment for,
+        # and sets each one in turn to a value of its own. A name that the
+        # broker asks only with another name set joins the list.
+        asked = set()
+
+        class Recorded(dict):
+            def get(self, key, default=None):
+                asked.add(key)
+                return super().get(key, default)
+
+            def __getitem__(self, key):
+                asked.add(key)
+                return super().__getitem__(key)
+
+            def __contains__(self, key):
+                asked.add(key)
+                return super().__contains__(key)
+
+        def build(**extra):
+            with mock.patch.object(os, "environ", Recorded({**self.ENVIRONMENT, **extra})):
+                return credential_proxy.build_authenticator()
+
+        build()
+        self.assertLessEqual(set(self.ENVIRONMENT), asked)
+        # Another value of the mode variable is no serviceaccount broker.
+        done = {"CREDENTIAL_PROXY_AUTH_MODE"}
+        while asked - done:
+            name = min(asked - done)
+            done.add(name)
+            with self.subTest(name=name):
+                roles = build(**{name: f"value-of-{name.lower()}"}).audience_roles
+                self.assertEqual(
+                    [self.SESSION_KV],
+                    [
+                        audience
+                        for audience, role in roles.items()
+                        if role == credential_proxy.CALLER_ROLE_SESSION_KV
+                    ],
+                )
+
+    def test_an_operator_audience_of_the_same_value_keeps_its_role(self):
+        # A collision is refused, not resolved: the audience that the operator
+        # rendered keeps its role, and the session-kv role is not conferred.
+        for name, role in (
+            ("CREDENTIAL_PROXY_CHAT_AUDIENCE", credential_proxy.CALLER_ROLE_CHAT),
+            ("CREDENTIAL_PROXY_SESSION_AUDIENCE", credential_proxy.CALLER_ROLE_SESSION),
+            ("CREDENTIAL_PROXY_WATCHER_AUDIENCE", credential_proxy.CALLER_ROLE_WATCHER),
+            ("CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE", credential_proxy.CALLER_ROLE_A2A_CHAT),
+        ):
+            with self.subTest(name=name):
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    authenticator = self._build(**{name: self.SESSION_KV})
+                self.assertEqual(role, authenticator.audience_roles[self.SESSION_KV])
+                self.assertNotIn(credential_proxy.CALLER_ROLE_SESSION_KV, authenticator.audience_roles.values())
+                self.assertTrue(any("session-kv role" in line for line in logs.output), logs.output)
+
+    def test_the_audience_admits_the_callers_that_the_chat_audience_admits(self):
+        """No caller gets more through the new audience: each binding that
+        holds a caller to its own audience refuses the session-kv audience as
+        it refuses the chat one, and the two callers that no binding holds are
+        the two that the chat audience admits today."""
+        bound = {
+            "session": "system:serviceaccount:kubeagents-system:agent-a2a-session",
+            "mcp": "system:serviceaccount:kubeagents-system:agent-a2a-mcp",
+            "scope": "system:serviceaccount:kubeagents-system:agent-scope-publisher",
+            "curator": "system:serviceaccount:kubeagents-system:agent-a2a-curator",
+            "gateway": "system:serviceaccount:kubeagents-system:agent-a2a-gateway",
+            "receiver": "system:serviceaccount:kubeagents-system:agent-teams-inbound",
+            "profile": "system:serviceaccount:kubeagents-profiles:auditor-read",
+        }
+        stranger = "system:serviceaccount:other:stranger"
+        authenticator = credential_proxy.ServiceAccountAuthenticator(
+            audience_roles={
+                self.SHELL: credential_proxy.CALLER_ROLE_SHELL,
+                self.CHAT: credential_proxy.CALLER_ROLE_CHAT,
+                self.SESSION_KV: credential_proxy.CALLER_ROLE_SESSION_KV,
+            },
+            allowed_callers=frozenset({self.AGENT, self.SANDBOX, *bound.values()}),
+            session_callers=frozenset({bound["session"]}),
+            mcp_callers=frozenset({bound["mcp"]}),
+            scope_callers=frozenset({bound["scope"]}),
+            curator_callers=frozenset({bound["curator"]}),
+            a2a_reports_callers=frozenset({bound["gateway"]}),
+            a2a_chat_callers=frozenset({bound["gateway"]}),
+            teams_inbound_callers=frozenset({bound["receiver"]}),
+            profile_identities={bound["profile"]: object()},
+            api_host="10.0.0.1",
+            api_port="443",
+            ca_file="",
+            token_file="/nonexistent",
+            cache_seconds=0.0,
+        )
+
+        def admitted(username, audience):
+            try:
+                return authenticator._principal_from(self._review(username, audience)).role
+            except credential_proxy.AuthenticationError:
+                return None
+
+        for username in (self.AGENT, self.SANDBOX):
+            with self.subTest(admitted=username):
+                self.assertEqual(credential_proxy.CALLER_ROLE_CHAT, admitted(username, self.CHAT))
+                self.assertEqual(credential_proxy.CALLER_ROLE_SESSION_KV, admitted(username, self.SESSION_KV))
+        for username in (*bound.values(), stranger):
+            with self.subTest(refused=username):
+                self.assertIsNone(admitted(username, self.CHAT))
+                self.assertIsNone(admitted(username, self.SESSION_KV))
 
 
 class ProjectRepositoryTest(unittest.TestCase):
@@ -16179,6 +18303,197 @@ class ProjectRepositoryTest(unittest.TestCase):
                 mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]), \
                 self.assertRaises(RuntimeError):
             credential_proxy.sweep_repositories()
+
+    def test_the_proposal_listing_is_started_on_the_sweep_s_repositories_and_the_broker_s_budget(self):
+        broker = types.SimpleNamespace(registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None)
+        saved = CredentialProxyHandler.__dict__.get("proposal_listings")
+        self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
+        metrics = credential_proxy.ProxyMetrics()
+        with mock.patch.dict(os.environ, {credential_proxy.VCS_PROPOSAL_LISTING_ENV: "on"}), \
+                mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
+                mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as started:
+            credential_proxy.start_proposal_listing(mock.Mock(), broker)
+        listing = broker.proposal_listings
+        started.assert_called_once_with()
+        self.assertIs(listing, CredentialProxyHandler.proposal_listings)
+        self.assertIs(listing, metrics.proposal_listings)
+        self.assertIs(broker.forge_budget, listing._budget)
+        self.assertIs(credential_proxy.sweep_repositories, listing._managed)
+        self.assertIs(broker.registry, listing._registry)
+
+    def test_the_listing_is_started_before_the_sweep_that_reads_it(self):
+        # The sweep reads the listing once at the start of each pass. A sweep
+        # started first could find none on its first pass and list every
+        # repository a second time.
+        order = mock.Mock()
+        executor, broker = mock.Mock(), mock.Mock()
+        with mock.patch.object(credential_proxy, "start_proposal_listing", order.listing), \
+                mock.patch.object(credential_proxy, "start_readings_sweep", order.sweep):
+            credential_proxy.start_listing_then_sweep(executor, broker)
+        self.assertEqual([mock.call.listing(executor, broker), mock.call.sweep(executor, broker)], order.mock_calls)
+
+    def _start_listing(self, value, sweep=None, limit=None, opt_in=None):
+        """Start the listing under its switch `value`, the readings switch `sweep` and the incident count's two variables; None leaves one unset."""
+        env, sweep_env = credential_proxy.VCS_PROPOSAL_LISTING_ENV, credential_proxy.VCS_READINGS_ENV
+        limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
+        opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
+        broker = types.SimpleNamespace(
+            registry=object(), forge_budget=forge_budget.ForgeBudget(), proposal_listings=None, proposal_listings_off="",
+        )
+        CredentialProxyHandler.proposal_listings = None
+        metrics = credential_proxy.ProxyMetrics()
+        names = (env, sweep_env, limit_env, opt_in_env)
+        environ = {key: held for key, held in os.environ.items() if key not in names}
+        for name, held in zip(names, (value, sweep, limit, opt_in)):
+            if held is not None:
+                environ[name] = held
+        with mock.patch.dict(os.environ, environ, clear=True), \
+                mock.patch.object(CredentialProxyHandler, "metrics", metrics), \
+                mock.patch.object(credential_proxy.proposal_listing.ProposalListing, "start") as start, \
+                self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            credential_proxy.start_proposal_listing(mock.Mock(), broker)
+        return broker, metrics, start, logs
+
+    def test_with_the_readings_sweep_off_the_listing_follows_the_incident_count_unless_its_env_says_on_or_off(self):
+        # The incident count counts from the listing, and it runs only with
+        # the opt-in on and a pull request limit above 0. So where the readings
+        # sweep, the listing's other reader, is off, an unset listing is on
+        # only with both. An on or off spelling, the ones the readings switch
+        # takes, decides it whatever those say, and a misspelt value follows
+        # them with a warning. Off starts no refresh and builds no listing, so
+        # nothing can call a forge or name the credential for it.
+        env, sweep_env = credential_proxy.VCS_PROPOSAL_LISTING_ENV, credential_proxy.VCS_READINGS_ENV
+        limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
+        opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
+        # The names and the on value are the session server's, which reads both.
+        session_server = (Path(credential_proxy.__file__).parent / "session_kv_server.py").read_text(encoding="utf-8")
+        self.assertIn(f'INCIDENT_TRIAGE_MAX_OPEN_PR_ENV = "{limit_env}"', session_server)
+        self.assertIn(f'INCIDENT_TRIAGE_OPEN_PR_ENV = "{opt_in_env}"', session_server)
+        self.assertIn(
+            f'INCIDENT_TRIAGE_OPEN_PR_ON = "{credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ON}"', session_server
+        )
+        saved = CredentialProxyHandler.__dict__.get("proposal_listings")
+        self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
+
+        no_limit = (None, "", "0", "-3", "banana", "2.5")
+        a_limit = ("1", "5", " 12 ")
+        no_opt_in = (None, "", "false", "yes", "1", "on")
+        opted_in = ("true", " TRUE ")
+        # The count does not run: no limit, or a limit with the opt-in off.
+        uncounted = [(limit, opt_in) for limit in no_limit for opt_in in (None, "true")]
+        uncounted += [(limit, opt_in) for limit in a_limit for opt_in in no_opt_in]
+        counted = [(limit, opt_in) for limit in a_limit for opt_in in opted_in]
+        off = [(value, "5", "true") for value in ("off", " OFF ", "false", "0", "no")]
+        off += [(value, None, None) for value in ("off", "no")]
+        off += [(value, limit, opt_in) for value in (None, "", "banana") for limit, opt_in in uncounted]
+        for value, limit, opt_in in off:
+            with self.subTest(value=value, limit=limit, opt_in=opt_in):
+                broker, metrics, start, logs = self._start_listing(value, "off", limit, opt_in)
+                start.assert_not_called()
+                self.assertIsNone(broker.proposal_listings)
+                self.assertIsNone(CredentialProxyHandler.proposal_listings)
+                self.assertIsNone(metrics.proposal_listings)
+                self.assertEqual(env, broker.proposal_listings_off)
+                self.assertIn(f"proposal listing refresh off ({env})", "\n".join(logs.output))
+        on = [(value, limit, opt_in) for value in ("on", " ON ", "true", "1", "yes") for limit, opt_in in uncounted[:4] + counted[:1]]
+        on += [(value, limit, opt_in) for value in (None, "", "banana") for limit, opt_in in counted]
+        for value, limit, opt_in in on:
+            with self.subTest(value=value, limit=limit, opt_in=opt_in):
+                broker, _, start, _ = self._start_listing(value, "off", limit, opt_in)
+                start.assert_called_once_with()
+                self.assertIsNotNone(broker.proposal_listings)
+                self.assertEqual("", broker.proposal_listings_off)
+        for limit, opt_in, state in (("5", "true", True), ("5", "false", False), ("0", "true", False)):
+            with mock.patch.dict(os.environ, {env: "banana", sweep_env: "off", limit_env: limit, opt_in_env: opt_in}), \
+                    self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                self.assertIs(state, credential_proxy.proposal_listing_enabled())
+            self.assertIn("stays on" if state else "stays off", "\n".join(logs.output))
+
+    def test_the_listing_follows_the_readings_sweep_unless_its_env_says_on_or_off(self):
+        # The readings sweep reads the listing, so an install keeps one where
+        # the sweep runs, whether or not the incident count does; the
+        # listing's own switch says on or off whatever the sweep does, in the
+        # spellings the readings switch takes. Off starts no refresh and builds
+        # no listing, so nothing can call a forge or name the credential for it.
+        env, sweep_env = credential_proxy.VCS_PROPOSAL_LISTING_ENV, credential_proxy.VCS_READINGS_ENV
+        limit_env = credential_proxy.VCS_PROPOSAL_LISTING_LIMIT_ENV
+        opt_in_env = credential_proxy.VCS_PROPOSAL_LISTING_OPT_IN_ENV
+        saved = CredentialProxyHandler.__dict__.get("proposal_listings")
+        self.addCleanup(setattr, CredentialProxyHandler, "proposal_listings", saved)
+        started = self._start_listing
+
+        def off(broker, metrics, start):
+            start.assert_not_called()
+            self.assertIsNone(broker.proposal_listings)
+            self.assertIsNone(CredentialProxyHandler.proposal_listings)
+            self.assertIsNone(metrics.proposal_listings)
+            self.assertEqual(env, broker.proposal_listings_off)
+
+        def on(broker, start):
+            start.assert_called_once_with()
+            self.assertIsNotNone(broker.proposal_listings)
+            self.assertEqual("", broker.proposal_listings_off)
+
+        beside = credential_proxy.VCS_PROPOSAL_LISTING_OFF_BESIDE_SWEEP % env
+        for sweep in (None, "", "on", "banana"):
+            for value in (None, "", "banana"):
+                with self.subTest("follows a sweep that runs", value=value, sweep=sweep):
+                    broker, _, start, logs = started(value, sweep)
+                    on(broker, start)
+                    self.assertEqual(
+                        [record.levelname for record in logs.records if record.levelname != "INFO"],
+                        ["WARNING"] if value == "banana" else [],
+                        "the sweep's misspelt switch is its own start's warning, not the listing's",
+                    )
+        for sweep in ("off", " OFF ", "false", "0", "no"):
+            for value in (None, "", "banana"):
+                with self.subTest("follows a sweep that is off", value=value, sweep=sweep):
+                    broker, metrics, start, logs = started(value, sweep)
+                    off(broker, metrics, start)
+                    self.assertIn(f"proposal listing refresh off ({env})", "\n".join(logs.output))
+                    self.assertNotIn(beside, "\n".join(logs.output))
+                with self.subTest("kept for the incident count beside a sweep that is off", value=value, sweep=sweep):
+                    broker, _, start, _ = started(value, sweep, "5", "true")
+                    on(broker, start)
+        for value in ("on", " ON ", "true", "1", "yes"):
+            for sweep in (None, "off"):
+                with self.subTest("its switch turns it on", value=value, sweep=sweep):
+                    broker, _, start, _ = started(value, sweep)
+                    on(broker, start)
+        for value in ("off", " OFF ", "false", "0", "no"):
+            for limit, opt_in in ((None, None), ("5", "true")):
+                with self.subTest("its switch turns it off beside a running sweep", value=value, limit=limit):
+                    broker, metrics, start, logs = started(value, None, limit, opt_in)
+                    off(broker, metrics, start)
+                    warnings = [record.getMessage() for record in logs.records if record.levelname == "WARNING"]
+                    self.assertEqual(warnings, [beside], "one warning that the sweep goes on without the listing")
+            with self.subTest("its switch turns it off beside a sweep that is off", value=value):
+                broker, metrics, start, logs = started(value, "off")
+                off(broker, metrics, start)
+                self.assertEqual([record.levelname for record in logs.records if record.levelname != "INFO"], [])
+        environ = {key: held for key, held in os.environ.items() if key not in (env, sweep_env, limit_env, opt_in_env)}
+        with mock.patch.dict(os.environ, {**environ, env: "banana"}, clear=True), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertTrue(credential_proxy.proposal_listing_enabled())
+        self.assertIn("stays on", "\n".join(logs.output))
+        with mock.patch.dict(os.environ, {**environ, env: "banana", sweep_env: "off"}, clear=True), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertFalse(credential_proxy.proposal_listing_enabled())
+        self.assertIn("stays off", "\n".join(logs.output))
+
+    def test_the_readings_switch_keeps_its_default_beside_the_listing_s(self):
+        # The two switches share one reader; the readings sweep stays on when
+        # unset or misspelt, whatever the listing's switch says.
+        env = credential_proxy.VCS_READINGS_ENV
+        environ = {key: held for key, held in os.environ.items() if key != env}
+        with mock.patch.dict(os.environ, environ, clear=True):
+            self.assertTrue(credential_proxy.readings_sweep_enabled())
+        with mock.patch.dict(os.environ, {env: "banana"}), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+            self.assertTrue(credential_proxy.readings_sweep_enabled())
+        self.assertIn("stays on", "\n".join(logs.output))
+        with mock.patch.dict(os.environ, {env: "off"}):
+            self.assertFalse(credential_proxy.readings_sweep_enabled())
 
     def test_the_vcs_gate_answers_a_project_repository_before_the_managed_list(self):
         profile, curator = credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_CURATOR

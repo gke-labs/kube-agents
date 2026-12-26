@@ -18,6 +18,7 @@ package webhook
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -25,8 +26,10 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
@@ -59,17 +62,29 @@ const PreventDeletionAnnotation = "kubeagents.x-k8s.io/prevent-deletion"
 // reproduces exactly the outage described above, so TestWebhookPortsMatchDefault guards it.
 const DefaultPort = 10250
 
-// The two refusals validateBusCredentialSource makes, one per route in
-// agentv1alpha1.BusCredentialRoutes. Each names the thing matched, so the
-// author reading the field error knows which line to change and why.
+// The refusals validateBusCredentialSource makes, one per route in
+// agentv1alpha1.BusCredentialRoutes; the Secret route has one text for each
+// of the two families of the operator's own Secrets. Each names the thing
+// matched, so the author reading the field error knows which line to change
+// and why.
 const (
-	busTokenAudienceForbiddenFmt     = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus token audience; the operator projects that token for the platform-agent container alone"                    // #nosec G101 -- Error message format, not a credential
-	watcherTokenAudienceForbiddenFmt = "volume %q projects a serviceAccountToken for audience %q, which is the credential proxy's watcher token audience; the operator projects that token for the agent-api-auth container alone" // #nosec G101 -- Error message format, not a credential
-	busCredsSecretForbiddenFmt       = "volume %q mounts Secret %q, which the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                                                    // #nosec G101 -- Error message format, not a credential
-	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be mounted by the CR"                                            // #nosec G101 -- Error message format, not a credential
-	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be referenced by the CR"                                  // #nosec G101 -- Error message format, not a credential
-	// inferenceKeySecretForbiddenFmt is validateInferenceKeySource's refusal.
-	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
+	busTokenAudienceForbiddenFmt             = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus token audience; the operator projects that token for the platform-agent container alone"                             // #nosec G101 -- Error message format, not a credential
+	agentAPIAuthBusTokenAudienceForbiddenFmt = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus audience of the agent-api-auth container's own principal; the operator projects that token for agent-api-auth alone" // #nosec G101 -- Error message format, not a credential
+	watcherTokenAudienceForbiddenFmt         = "volume %q projects a serviceAccountToken for audience %q, which is the credential proxy's watcher token audience; the operator projects that token for the agent-api-auth container alone"          // #nosec G101 -- Error message format, not a credential
+	busCredsSecretForbiddenFmt               = "volume %q mounts Secret %q, which has the name of a Secret that the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                               // #nosec G101 -- Error message format, not a credential
+	forgeCredsSecretForbiddenFmt             = "volume %q mounts Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be mounted by the CR"                                        // #nosec G101 -- Error message format, not a credential
+	forgeCredsEnvForbiddenFmt                = "container %q references Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be referenced by the CR"                              // #nosec G101 -- Error message format, not a credential
+	// externalMCPOperatorSecretForbiddenFmt and externalMCPForgeSecretForbiddenFmt
+	// are two of the three refusals of validateExternalMCPCredentialsRefs.
+	externalMCPOperatorSecretForbiddenFmt = "credentialsRef names Secret %q, a Secret whose name has one of the forms that the field credentialsRef lists; an external MCP server may not use it as its credential" // #nosec G101 -- Error message format, not a credential
+	externalMCPForgeSecretForbiddenFmt    = "credentialsRef names Secret %q, the Secret of a forge's credentialsRef; an external MCP server may not use it as its credential"                                       // #nosec G101 -- Error message format, not a credential
+	// externalMCPSharedKeyForbiddenFmt is the third refusal of
+	// validateExternalMCPCredentialsRefs: it names the Secret and the key,
+	// which is the name of a key and no value.
+	externalMCPSharedKeyForbiddenFmt = "credentialsRef names key %q of Secret %q, a key that the chart or the operator uses in the shared credentials Secret; an external MCP server may not use it as its credential" // #nosec G101 -- Error message format, not a credential
+	// inferenceKeySecretForbiddenFmt is validateBusCredentialSource's refusal
+	// of a Secret with the name of an inference gateway caller key.
+	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which has the name of a Secret that the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
 )
 
 // The data volume size checks on spec.storage.size. A PersistentVolumeClaim
@@ -103,12 +118,6 @@ const (
 // both claims to a size no disk can reach, and a claim cannot shrink back.
 var maxStorageSize = resource.MustParse("64Ti")
 
-// restrictedServiceAccounts is the set of high-privilege service account names forbidden in PlatformAgent spec.
-var restrictedServiceAccounts = map[string]struct{}{
-	"cluster-admin": {},
-	"system:admin":  {},
-}
-
 // log is for logging in this package.
 var platformagentlog = logf.Log.WithName("platformagent-resource")
 
@@ -133,6 +142,9 @@ type PlatformAgentCustomDefaulter struct{}
 
 var _ admission.Defaulter[*agentv1alpha1.PlatformAgent] = &PlatformAgentCustomDefaulter{}
 
+// memorySpecDefaultProvider is MemorySpec.Provider's schema default.
+const memorySpecDefaultProvider = "multiuser_memory"
+
 // Default implements admission.Defaulter so a webhook will be registered for the type PlatformAgent.
 func (d *PlatformAgentCustomDefaulter) Default(ctx context.Context, platformAgent *agentv1alpha1.PlatformAgent) error {
 	platformagentlog.Info("defaulting PlatformAgent", "name", platformAgent.Name)
@@ -151,6 +163,16 @@ func (d *PlatformAgentCustomDefaulter) Default(ctx context.Context, platformAgen
 		}
 		if platformAgent.Spec.Harness.Memory.UserProfileEnabled == nil {
 			platformAgent.Spec.Harness.Memory.UserProfileEnabled = ptr.To(false)
+		}
+		// The schema's own defaults for the block (MemorySpec), which the API
+		// server writes into a block this defaulter creates. Writing them here
+		// too lets specUnchanged's defaulted copy of a stored object without
+		// the block match the update the API server admits for it.
+		if platformAgent.Spec.Harness.Memory.MemoryEnabled == nil {
+			platformAgent.Spec.Harness.Memory.MemoryEnabled = ptr.To(false)
+		}
+		if platformAgent.Spec.Harness.Memory.Provider == "" {
+			platformAgent.Spec.Harness.Memory.Provider = memorySpecDefaultProvider
 		}
 	}
 	// The retired mode. An apply that still says "today" (an install.env or a
@@ -194,7 +216,78 @@ func (v *PlatformAgentCustomValidator) ValidateCreate(ctx context.Context, platf
 func (v *PlatformAgentCustomValidator) ValidateUpdate(ctx context.Context, oldObj, platformAgent *agentv1alpha1.PlatformAgent) (admission.Warnings, error) {
 	platformagentlog.Info("validating PlatformAgent update", "name", platformAgent.Name)
 
-	return v.validatePlatformAgent(ctx, oldObj, platformAgent)
+	warnings, err := v.validatePlatformAgent(ctx, oldObj, platformAgent)
+	if err == nil || !specUnchanged(ctx, oldObj, platformAgent) {
+		return warnings, err
+	}
+	// An update that leaves the spec as it is stored, such as the operator's
+	// own finalizer add or an annotation, is admitted when every refusal is on
+	// an entry the render leaves out of the Pod anyway
+	// (controller.RenderLeavesOut). Refusing it would only keep the finalizer
+	// off, and the reconcile stopped before the render wrote the condition
+	// that names the entry (gke-labs/kube-agents#9279). The one-PlatformAgent-
+	// per-cluster refusal is admitted on the same terms: the operator names
+	// the other agents on the SinglePlatformAgent condition, and refusing
+	// the update would stop the agent's reconcile before it writes that
+	// condition. Any other refusal still refuses: its entry, or the cluster
+	// state it reads, is held at admission alone. A create, and a change to
+	// the spec, are checked in full.
+	var invalid *apierrors.StatusError
+	if !goerrors.As(err, &invalid) || !apierrors.IsInvalid(err) || invalid.ErrStatus.Details == nil {
+		return warnings, err
+	}
+	kept := make([]string, 0, len(invalid.ErrStatus.Details.Causes))
+	for _, cause := range invalid.ErrStatus.Details.Causes {
+		if isOnePlatformAgentPerCluster(cause) {
+			kept = append(kept, fmt.Sprintf(unchangedSpecOtherAgentsFmt, cause.Message))
+			continue
+		}
+		if !controller.RenderLeavesOut(platformAgent, cause.Field) {
+			return warnings, err
+		}
+		kept = append(kept, fmt.Sprintf(unchangedSpecKeptFmt, cause.Field, cause.Message))
+	}
+	return append(warnings, kept...), nil
+}
+
+// unchangedSpecKeptFmt is the warning for each refusal an update with an
+// unchanged spec is admitted with: the field, then the refusal's message.
+const unchangedSpecKeptFmt = "%s: %s. The stored spec already has this entry, and the operator leaves it out of the Pod; " +
+	"this update leaves the spec as it is, so it is admitted, and a change to the spec is refused until it is fixed"
+
+// unchangedSpecOtherAgentsFmt is the warning an update with an unchanged
+// spec is admitted with while another PlatformAgent exists.
+const unchangedSpecOtherAgentsFmt = "%s. This update leaves the spec as it is, so it is admitted; the operator names the other " +
+	"PlatformAgents on the SinglePlatformAgent condition, and a change to the spec is refused while another exists"
+
+// onePlatformAgentPerClusterDetail is the refusal of a second PlatformAgent.
+const onePlatformAgentPerClusterDetail = "only one PlatformAgent is allowed per cluster"
+
+// onePlatformAgentPerCluster is the refusal of a second PlatformAgent.
+func onePlatformAgentPerCluster() *field.Error {
+	return field.Forbidden(field.NewPath(""), onePlatformAgentPerClusterDetail)
+}
+
+// isOnePlatformAgentPerCluster says whether cause is that refusal.
+func isOnePlatformAgentPerCluster(cause metav1.StatusCause) bool {
+	e := onePlatformAgentPerCluster()
+	return cause.Type == metav1.CauseType(e.Type) && cause.Field == e.Field && cause.Message == e.ErrorBody()
+}
+
+// specUnchanged says whether platformAgent's spec is the stored one's, as the
+// defaulter leaves each. The defaulter runs on every update before this
+// webhook, so the incoming spec carries its defaults even when the stored
+// one, written while the webhook was off or before a default existed, does
+// not; comparing the raw stored spec would call such an update a change.
+func specUnchanged(ctx context.Context, oldObj, platformAgent *agentv1alpha1.PlatformAgent) bool {
+	if oldObj == nil {
+		return false
+	}
+	stored := oldObj.DeepCopy()
+	if err := (&PlatformAgentCustomDefaulter{}).Default(ctx, stored); err != nil {
+		return false
+	}
+	return equality.Semantic.DeepEqual(stored.Spec, platformAgent.Spec)
 }
 
 // validatePlatformAgent checks platformAgent. oldObj is the stored object on an
@@ -229,7 +322,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 				continue
 			}
 			if item.Name != platformAgent.Name || item.Namespace != platformAgent.Namespace {
-				allErrs = append(allErrs, field.Forbidden(field.NewPath(""), "only one PlatformAgent is allowed per cluster"))
+				allErrs = append(allErrs, onePlatformAgentPerCluster())
 				break
 			}
 		}
@@ -254,16 +347,29 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		for i := range platformAgent.Spec.Deployment.InitContainers {
 			initPath := depPath.Child("initContainers").Index(i)
 			allErrs = append(allErrs, validateContainerSecurity(platformAgent.Spec.Deployment.InitContainers[i].SecurityContext, initPath)...)
-			allErrs = append(allErrs, validateReservedVolumeMounts(platformAgent.Spec.Deployment.InitContainers[i].VolumeMounts, initPath.Child("volumeMounts"))...)
+			initMountErrs, initMountWarnings := validateReservedVolumeMounts(platformAgent.Spec.Deployment.InitContainers[i].VolumeMounts, false,
+				storedContainerMountNames(oldObj, initContainersOf, platformAgent.Spec.Deployment.InitContainers[i].Name), initPath.Child("volumeMounts"))
+			allErrs = append(allErrs, initMountErrs...)
+			warnings = append(warnings, initMountWarnings...)
 			allErrs = append(allErrs, validateForgeCredentialContainerEnv(platformAgent.Spec.Deployment.InitContainers[i], platformAgent.Spec.Integration, initPath)...)
+			nameErrs, nameWarnings := validateOperatorContainerName(oldObj, initContainersOf, platformAgent.Spec.Deployment.InitContainers[i].Name, initPath.Child("name"))
+			allErrs = append(allErrs, nameErrs...)
+			warnings = append(warnings, nameWarnings...)
 		}
 
 		// 2c. Validate Sidecars security context
 		for i := range platformAgent.Spec.Deployment.Sidecars {
 			sidecarPath := depPath.Child("sidecars").Index(i)
 			allErrs = append(allErrs, validateContainerSecurity(platformAgent.Spec.Deployment.Sidecars[i].SecurityContext, sidecarPath)...)
-			allErrs = append(allErrs, validateReservedVolumeMounts(platformAgent.Spec.Deployment.Sidecars[i].VolumeMounts, sidecarPath.Child("volumeMounts"))...)
+			sidecar := platformAgent.Spec.Deployment.Sidecars[i]
+			sidecarMountErrs, sidecarMountWarnings := validateReservedVolumeMounts(sidecar.VolumeMounts, controller.IsA2ABridgeSidecar(sidecar),
+				storedContainerMountNames(oldObj, sidecarsOf, sidecar.Name), sidecarPath.Child("volumeMounts"))
+			allErrs = append(allErrs, sidecarMountErrs...)
+			warnings = append(warnings, sidecarMountWarnings...)
 			allErrs = append(allErrs, validateForgeCredentialContainerEnv(platformAgent.Spec.Deployment.Sidecars[i], platformAgent.Spec.Integration, sidecarPath)...)
+			nameErrs, nameWarnings := validateOperatorContainerName(oldObj, sidecarsOf, sidecar.Name, sidecarPath.Child("name"))
+			allErrs = append(allErrs, nameErrs...)
+			warnings = append(warnings, nameWarnings...)
 		}
 
 		// 2d. Validate ExtraVolumes & SidecarVolumes (hostPath forbidden)
@@ -274,9 +380,8 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 					"hostPath volumes are forbidden for security reasons",
 				))
 			}
-			allErrs = append(allErrs, validateReservedVolumeName(vol.Name, depPath.Child("extraVolumes").Index(i).Child("name"))...)
-			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("extraVolumes").Index(i))...)
-			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("extraVolumes").Index(i))...)
+			allErrs = append(allErrs, validateReservedVolumeName(platformAgent, vol.Name, depPath.Child("extraVolumes").Index(i).Child("name"))...)
+			allErrs = append(allErrs, validateBusCredentialSource(vol, depPath.Child("extraVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("extraVolumes").Index(i))...)
 		}
 		for i, vol := range platformAgent.Spec.Deployment.SidecarVolumes {
@@ -286,10 +391,58 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 					"hostPath volumes are forbidden for security reasons",
 				))
 			}
-			allErrs = append(allErrs, validateReservedVolumeName(vol.Name, depPath.Child("sidecarVolumes").Index(i).Child("name"))...)
-			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
-			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
+			allErrs = append(allErrs, validateReservedVolumeName(platformAgent, vol.Name, depPath.Child("sidecarVolumes").Index(i).Child("name"))...)
+			allErrs = append(allErrs, validateBusCredentialSource(vol, depPath.Child("sidecarVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("sidecarVolumes").Index(i))...)
+		}
+
+		// 2db. Storages: each renders a volume named <name>-vol into the agent
+		// Pod, which can land on an operator volume's name or not be a valid
+		// volume name at all; either is a Deployment the API server refuses
+		// (#9045). Its claim takes the bare name, which a trailing '-' makes a
+		// claim the API server refuses (#9034). The render leaves such a
+		// storage out as well. No ratchet: a stored one never applied, except
+		// one named after an operator volume that a release up to 0.29.0 did
+		// not render yet (see controller.StorageDropped); after a one-step
+		// upgrade from there, an update that changes the spec is refused
+		// until it is renamed (an unchanged spec is admitted with a warning).
+		for i, st := range platformAgent.Spec.Deployment.Storages {
+			allErrs = append(allErrs, validateStorageVolumeName(platformAgent, st.Name, depPath.Child("storages").Index(i).Child("name"))...)
+		}
+
+		// 2dc. A volume source may not name a claim the operator or the chart
+		// manages for another component: a persistentVolumeClaim volume on
+		// either list, or a storage, whose claim is its name. One the stored
+		// object already had is admitted with a warning, since it may have
+		// mounted before; the render leaves it out either way.
+		var storedExtraClaims, storedSidecarClaims, storedStorages map[string]bool
+		if oldObj != nil && oldObj.Spec.Deployment != nil {
+			storedExtraClaims = volumeClaimNames(oldObj.Spec.Deployment.ExtraVolumes)
+			storedSidecarClaims = volumeClaimNames(oldObj.Spec.Deployment.SidecarVolumes)
+			storedStorages = storageNames(oldObj.Spec.Deployment.Storages)
+		}
+		for _, list := range []struct {
+			field   string
+			volumes []corev1.Volume
+			stored  map[string]bool
+		}{
+			{"extraVolumes", platformAgent.Spec.Deployment.ExtraVolumes, storedExtraClaims},
+			{"sidecarVolumes", platformAgent.Spec.Deployment.SidecarVolumes, storedSidecarClaims},
+		} {
+			for i, vol := range list.volumes {
+				if vol.PersistentVolumeClaim == nil {
+					continue
+				}
+				errs, warns := validateManagedClaim(platformAgent.Name, vol.PersistentVolumeClaim.ClaimName, list.stored,
+					depPath.Child(list.field).Index(i).Child("persistentVolumeClaim", "claimName"))
+				allErrs = append(allErrs, errs...)
+				warnings = append(warnings, warns...)
+			}
+		}
+		for i, st := range platformAgent.Spec.Deployment.Storages {
+			errs, warns := validateManagedClaim(platformAgent.Name, st.Name, storedStorages, depPath.Child("storages").Index(i).Child("name"))
+			allErrs = append(allErrs, errs...)
+			warnings = append(warnings, warns...)
 		}
 
 		// 2da. The fifth user-authored mount surface. Unlike the four above it
@@ -297,7 +450,14 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// verbatim to the platform-agent container AND to
 		// platform-agent-dashboard, so a reserved name here reaches a second
 		// container without the CR ever mentioning one.
-		allErrs = append(allErrs, validateReservedVolumeMounts(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
+		var storedExtraMounts map[string]bool
+		if oldObj != nil && oldObj.Spec.Deployment != nil {
+			storedExtraMounts = volumeMountNames(oldObj.Spec.Deployment.ExtraVolumeMounts)
+		}
+		extraMountErrs, extraMountWarnings := validateReservedVolumeMounts(platformAgent.Spec.Deployment.ExtraVolumeMounts, false,
+			storedExtraMounts, depPath.Child("extraVolumeMounts"))
+		allErrs = append(allErrs, extraMountErrs...)
+		warnings = append(warnings, extraMountWarnings...)
 		caPathErrs, caPathWarnings := validateReservedMountPaths(oldObj, platformAgent.Spec.Deployment, depPath)
 		allErrs = append(allErrs, caPathErrs...)
 		warnings = append(warnings, caPathWarnings...)
@@ -378,10 +538,11 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	// at webhook admission time.
 	if platformAgent.Spec.Security != nil && platformAgent.Spec.Security.ServiceAccountName != "" {
 		sa := platformAgent.Spec.Security.ServiceAccountName
-		if _, isRestricted := restrictedServiceAccounts[sa]; isRestricted {
+		// The controller parks on the same rule (controller.RestrictedServiceAccountName).
+		if controller.RestrictedServiceAccountName(sa) {
 			allErrs = append(allErrs, field.Forbidden(
 				field.NewPath("spec", "security", "serviceAccountName"),
-				fmt.Sprintf("binding to privileged service account %q is forbidden", sa),
+				controller.RestrictedServiceAccountMessage(sa),
 			))
 		}
 		// The name the broker and its Workload Identity binding run as must not
@@ -401,6 +562,11 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	gitErrs, gitWarnings := validateGitIntegration(platformAgent.Spec.Integration)
 	allErrs = append(allErrs, gitErrs...)
 	warnings = append(warnings, gitWarnings...)
+
+	// 4a. An external MCP server's credentialsRef may not name a Secret with a
+	// name form of the operator's credential Secrets, or the Secret of a
+	// forge's credentialsRef.
+	allErrs = append(allErrs, validateExternalMCPCredentialsRefs(platformAgent)...)
 
 	// 5. The data volume size: above zero, at most maxStorageSize, and on an
 	// update never lower than the size the stored object resolves to.
@@ -563,24 +729,142 @@ func validateKanbanAdmission(oldObj, platformAgent *agentv1alpha1.PlatformAgent)
 // projected bus token and the watchers' broker token. agentv1alpha1.ReservedVolumeNames
 // says what that buys and why the render strips them as well as this rejecting
 // them.
+//
+// It refuses a mount of the gateway pod's other credential volumes too
+// (controller.GatewayVolumeMountRefused, #8853), except that the declared bridge
+// sidecar (onBridge) keeps the two the rendered bridge inherits. Those were
+// mountable by name before, and such a mount applied, so they ratchet: a mount
+// the stored object's same container (or extraVolumeMounts) already had is
+// admitted with a warning, and the render leaves it out either way. The two
+// ReservedVolumeNames members never ratchet; they were refused from the start.
 // path is the mount LIST's own path, not the container's: the three callers
 // name three different fields (a container's volumeMounts under initContainers
 // or sidecars, and spec.deployment.extraVolumeMounts, which hangs off the
 // deployment directly), and a helper that appended "volumeMounts" itself would
 // have reported the third one at a field that does not exist.
-func validateReservedVolumeMounts(mounts []corev1.VolumeMount, path *field.Path) field.ErrorList {
+func validateReservedVolumeMounts(mounts []corev1.VolumeMount, onBridge bool, stored map[string]bool, path *field.Path) (field.ErrorList, admission.Warnings) {
 	var errs field.ErrorList
+	var warnings admission.Warnings
 	for i, m := range mounts {
 		_, reserved := agentv1alpha1.ReservedVolumeNames[m.Name]
 		if !reserved && !agentv1alpha1.IsForgeCredentialVolumeName(m.Name) {
-			continue
+			if !controller.GatewayVolumeMountRefused(m.Name, onBridge) {
+				continue
+			}
+			if stored[m.Name] {
+				warnings = append(warnings, fmt.Sprintf(reservedVolumeMountKeptFmt, path.Index(i).Child("name"), m.Name))
+				continue
+			}
 		}
-		errs = append(errs, field.Forbidden(
-			path.Index(i).Child("name"),
-			fmt.Sprintf("volume %q is rendered by the operator for a single container and may not be mounted here", m.Name),
-		))
+		msg := fmt.Sprintf(reservedVolumeMountFmt, m.Name)
+		if !reserved && !agentv1alpha1.IsForgeCredentialVolumeName(m.Name) && !controller.GatewayVolumeMountRefused(m.Name, true) {
+			// An executor volume: refused here, mountable on the declared bridge.
+			msg = fmt.Sprintf(executorVolumeMountFmt, m.Name)
+		}
+		errs = append(errs, field.Forbidden(path.Index(i).Child("name"), msg))
 	}
-	return errs
+	return errs, warnings
+}
+
+// reservedVolumeMountFmt refuses a mount of a credential volume the operator
+// renders for one container of its own; executorVolumeMountFmt refuses one of
+// the two the declared bridge sidecar may mount, and says so.
+const (
+	reservedVolumeMountFmt = "volume %q is rendered by the operator for a single container and may not be mounted here"
+	executorVolumeMountFmt = "volume %q is rendered by the operator for the containers that run the agent's tasks; " +
+		"only the declared bridge sidecar may mount it"
+)
+
+// reservedVolumeMountKeptFmt is the warning an update gets for a mount of one
+// of the gateway pod's credential volumes that the stored object already had.
+const reservedVolumeMountKeptFmt = "%s: volume %q is rendered by the operator for its own containers; it was admitted before " +
+	"such mounts were refused, so this update is admitted, but the operator leaves the mount out of the Pod (VolumesDropped " +
+	"names it). Remove it to clear this warning"
+
+// The two container lists storedContainerMountNames reads.
+const (
+	initContainersOf = iota
+	sidecarsOf
+)
+
+// storedContainerMountNames is the set of volume names the stored object's
+// container of this name, on that list, mounts: nil on a create, or when the
+// stored object has no such container.
+func storedContainerMountNames(oldObj *agentv1alpha1.PlatformAgent, list int, name string) map[string]bool {
+	if oldObj == nil || oldObj.Spec.Deployment == nil {
+		return nil
+	}
+	containers := oldObj.Spec.Deployment.InitContainers
+	if list == sidecarsOf {
+		containers = oldObj.Spec.Deployment.Sidecars
+	}
+	for _, c := range containers {
+		if c.Name == name {
+			return volumeMountNames(c.VolumeMounts)
+		}
+	}
+	return nil
+}
+
+// operatorContainerNameMsg is the refusal for a CR container under one of the
+// operator's container names in the agent Pod.
+const operatorContainerNameMsg = "the operator renders a container of this name into the agent Pod, and a Pod " +
+	"may not have two containers of one name; rename it"
+
+// operatorContainerNameKeptFmt is the warning an update gets for such a
+// container the stored object already had.
+const operatorContainerNameKeptFmt = "%s: the operator renders a container named %q into the agent Pod; the stored " +
+	"object already has this entry, so this update is admitted, but the operator leaves the entry out of the Pod " +
+	"(ContainersDropped names it). Rename it to clear this warning"
+
+// validateOperatorContainerName refuses an initContainers or sidecars entry
+// under one of the operator's fixed container names in the agent Pod
+// (controller.OperatorContainerNameReserved, #9120): two containers of one
+// name is a Deployment the API server refuses. A sidecar named hermes-bridge
+// is a declared bridge and is not refused.
+//
+// Ratcheted: an entry under that name the stored object already has on the
+// same list is admitted with a warning, and the render leaves it out. The
+// ratchet is the same for every name, whether or not an older release
+// rendered that container, so this check never blocks an update to a
+// PlatformAgent that already carries the entry. A staging container name, stage-<plugin>, is not refused here: it
+// depends on which plugins attach and on the cluster, which the webhook does
+// not see, so only the render drops it.
+func validateOperatorContainerName(oldObj *agentv1alpha1.PlatformAgent, list int, name string, fldPath *field.Path) (field.ErrorList, admission.Warnings) {
+	if !controller.OperatorContainerNameReserved(name, list == sidecarsOf) {
+		return nil, nil
+	}
+	if storedContainerNamed(oldObj, list, name) {
+		return nil, admission.Warnings{fmt.Sprintf(operatorContainerNameKeptFmt, fldPath.String(), name)}
+	}
+	return field.ErrorList{field.Invalid(fldPath, name, operatorContainerNameMsg)}, nil
+}
+
+// storedContainerNamed reports whether the stored object has a container of
+// this name on that list: false on a create.
+func storedContainerNamed(oldObj *agentv1alpha1.PlatformAgent, list int, name string) bool {
+	if oldObj == nil || oldObj.Spec.Deployment == nil {
+		return false
+	}
+	containers := oldObj.Spec.Deployment.InitContainers
+	if list == sidecarsOf {
+		containers = oldObj.Spec.Deployment.Sidecars
+	}
+	for _, c := range containers {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// volumeMountNames is the set of volume names a mount list names.
+func volumeMountNames(mounts []corev1.VolumeMount) map[string]bool {
+	names := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		names[m.Name] = true
+	}
+	return names
 }
 
 // validateReservedVolumeName refuses a user-supplied volume that shadows one of
@@ -590,10 +874,15 @@ func validateReservedVolumeMounts(mounts []corev1.VolumeMount, path *field.Path)
 //
 // The bus CA bundle's name is reserved here and only here: the bundle is
 // public, so a container mounting it by name is admitted, but a second volume
-// under the name is the same refused Deployment (#3698).
-func validateReservedVolumeName(name string, path *field.Path) field.ErrorList {
+// under the name is the same refused Deployment (#3698). So are the rest of the
+// gateway pod's operator volume names (controller.GatewayVolumeNameReserved,
+// #8853), the two rendered only under a chat backend only when this agent has
+// one. No ratchet: a stored volume under one of them gave a Deployment the API
+// server refused, so it never applied.
+func validateReservedVolumeName(agent *agentv1alpha1.PlatformAgent, name string, path *field.Path) field.ErrorList {
 	_, reserved := agentv1alpha1.ReservedVolumeNames[name]
-	if !reserved && name != agentv1alpha1.A2ANATSCAVolumeName && !agentv1alpha1.IsForgeCredentialVolumeName(name) {
+	if !reserved && name != agentv1alpha1.A2ANATSCAVolumeName && !agentv1alpha1.IsForgeCredentialVolumeName(name) &&
+		!controller.GatewayVolumeNameReserved(agent, name) {
 		return nil
 	}
 	return field.ErrorList{field.Forbidden(
@@ -601,14 +890,40 @@ func validateReservedVolumeName(name string, path *field.Path) field.ErrorList {
 	)}
 }
 
+// validateStorageVolumeName refuses a storage whose volume,
+// controller.StorageVolumeName, is an operator volume of the agent Pod or not
+// a valid volume name. See controller.StorageDropped.
+func validateStorageVolumeName(agent *agentv1alpha1.PlatformAgent, name string, path *field.Path) field.ErrorList {
+	volume := controller.StorageVolumeName(name)
+	switch {
+	case controller.StorageVolumeNameInvalid(name):
+		return field.ErrorList{field.Invalid(path, name, fmt.Sprintf(storageVolumeNameInvalidFmt, volume))}
+	case controller.StorageClaimNameInvalid(name):
+		return field.ErrorList{field.Invalid(path, name, storageClaimNameInvalidMsg)}
+	case controller.StorageVolumeNameCollides(agent, name):
+		return field.ErrorList{field.Forbidden(path, fmt.Sprintf(storageVolumeNameReservedFmt, volume))}
+	}
+	return nil
+}
+
+// The refusals validateStorageVolumeName gives.
+const (
+	storageVolumeNameReservedFmt = "this storage renders the volume %q, a name the operator renders into the agent Pod; " +
+		"two volumes of one name are refused, so rename the storage"
+	storageVolumeNameInvalidFmt = "this storage renders the volume %q, which is not a valid volume name: lowercase " +
+		"letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of at most 59"
+	storageClaimNameInvalidMsg = "this storage's claim is named after it, and a claim name must end with a letter or digit"
+)
+
 // reservedCAMountPathFmt is the refusal for a user mount at the bus CA
 // bundle's path, on extraVolumeMounts or storages.
 const reservedCAMountPathFmt = "mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
 	", where the operator mounts the A2A bus CA bundle in the platform-agent container; a mount there collides with the bundle, replaces part of it, or hides it"
 
 // reservedCAMountPathKeptFmt is the warning an update gets for a mount under or
-// above the bus CA bundle's path that the stored object already carried.
-const reservedCAMountPathKeptFmt = "%s: mount path %q is under or above " + agentv1alpha1.A2ANATSCAMountPath +
+// above the bus CA bundle's path, or at it written another way, that the stored
+// object already carried.
+const reservedCAMountPathKeptFmt = "%s: mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
 	", where the operator mounts the A2A bus CA bundle; it was admitted before such mounts were refused, so this update is admitted, " +
 	"but the operator leaves the mount out of the Pod (VolumesDropped names it). Remove it, or move it, to clear this warning"
 
@@ -623,21 +938,28 @@ const reservedCAMountPathKeptFmt = "%s: mount path %q is under or above " + agen
 //
 // One ratchet, for an update. A mount under or above the path rendered
 // beside the bundle before this was refused, so a stored object can carry one
-// that applied. An update that keeps a mount the stored object already had at
-// that path is admitted with a warning rather than refused, so a CR that
-// carried one is not frozen until its author finds it; the render drops it
-// either way. A mount at the path itself never ratchets: it gave a Deployment
-// the API server refused, so no stored object carries one that applied.
+// that applied. So can a mount at the path written another way than the
+// literal path (`/etc/a2a-nats-ca/`): the API server's duplicate check compares
+// the strings, so it admitted the pod, and the render lists the bundle's mount
+// after the user's, so on containerd, which keeps that order for mounts at one
+// cleaned path, the bundle was mounted over it and the bus kept working
+// (#8965). An update that keeps a mount the stored object already had at that
+// path is admitted with a warning rather than refused, so a CR that carried
+// one is not frozen until its author finds it; the render drops it either way.
+// Paths compare after path.Clean, so a kept mount written another way than the
+// stored one (`/etc` stored, `/etc/` in the update) still ratchets. Only the
+// literal path never ratchets, and a stored entry at it is not counted: it gave
+// a Deployment the API server refused, so it never applied.
 func validateReservedMountPaths(oldObj *agentv1alpha1.PlatformAgent, dep *agentv1alpha1.DeploymentSpec, depPath *field.Path) (field.ErrorList, admission.Warnings) {
 	stored := map[string]bool{}
 	if oldObj != nil && oldObj.Spec.Deployment != nil {
 		for _, m := range oldObj.Spec.Deployment.ExtraVolumeMounts {
-			if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
+			if m.MountPath != agentv1alpha1.A2ANATSCAMountPath && agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
 				stored[path.Clean(m.MountPath)] = true
 			}
 		}
 		for _, st := range oldObj.Spec.Deployment.Storages {
-			if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
+			if st.MountPath != agentv1alpha1.A2ANATSCAMountPath && agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
 				stored[path.Clean(st.MountPath)] = true
 			}
 		}
@@ -648,7 +970,7 @@ func validateReservedMountPaths(oldObj *agentv1alpha1.PlatformAgent, dep *agentv
 		if !agentv1alpha1.A2ANATSCAMountPathOverlaps(p) {
 			return
 		}
-		if !agentv1alpha1.IsA2ANATSCAMountPath(p) && stored[path.Clean(p)] {
+		if p != agentv1alpha1.A2ANATSCAMountPath && stored[path.Clean(p)] {
 			warnings = append(warnings, fmt.Sprintf(reservedCAMountPathKeptFmt, at.String(), p))
 			return
 		}
@@ -668,7 +990,7 @@ func validateForgeCredentialSource(vol corev1.Volume, integration *agentv1alpha1
 		return nil
 	}
 	var errs field.ErrorList
-	for _, route := range integration.ForgeCredentialRoutes(vol) {
+	for _, route := range integration.BrokerCredentialRoutes(vol) {
 		at := path.Child("secret", "secretName")
 		if route.Source != agentv1alpha1.BusCredentialRouteVolumeSource {
 			at = path.Child("projected", "sources").Index(route.Source).Child("secret", "name")
@@ -682,13 +1004,13 @@ func validateForgeCredentialEnvVars(containerName string, envVars []corev1.EnvVa
 	if integration == nil {
 		return nil
 	}
-	forgeSecrets := integration.ForgeCredentialSecretNames()
-	if len(forgeSecrets) == 0 {
+	brokerSecrets := integration.BrokerCredentialSecretNames()
+	if len(brokerSecrets) == 0 {
 		return nil
 	}
 	var errs field.ErrorList
 	for i, e := range envVars {
-		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 			errs = append(errs, field.Forbidden(
 				path.Index(i).Child("valueFrom", "secretKeyRef", "name"),
 				fmt.Sprintf(forgeCredsEnvForbiddenFmt, containerName, e.ValueFrom.SecretKeyRef.Name),
@@ -703,12 +1025,12 @@ func validateForgeCredentialContainerEnv(container corev1.Container, integration
 		return nil
 	}
 	errs := validateForgeCredentialEnvVars(container.Name, container.Env, integration, path.Child("env"))
-	forgeSecrets := integration.ForgeCredentialSecretNames()
-	if len(forgeSecrets) == 0 {
+	brokerSecrets := integration.BrokerCredentialSecretNames()
+	if len(brokerSecrets) == 0 {
 		return errs
 	}
 	for i, ef := range container.EnvFrom {
-		if ef.SecretRef != nil && slices.Contains(forgeSecrets, ef.SecretRef.Name) {
+		if ef.SecretRef != nil && slices.Contains(brokerSecrets, ef.SecretRef.Name) {
 			errs = append(errs, field.Forbidden(
 				path.Child("envFrom").Index(i).Child("secretRef", "name"),
 				fmt.Sprintf(forgeCredsEnvForbiddenFmt, container.Name, ef.SecretRef.Name),
@@ -720,9 +1042,12 @@ func validateForgeCredentialContainerEnv(container corev1.Container, integration
 
 // validateBusCredentialSource refuses a user-supplied volume whose SOURCE
 // would deliver the A2A bus credential, whatever the volume is called: a
-// projected serviceAccountToken for the bus audience, or one of the Secrets
-// the operator renders with bus credentials in them, as a `secret` volume or
-// a projected `secret` source. Volumes only; env is not checked, and
+// projected serviceAccountToken for the bus audience, or a Secret with the
+// name of one that the operator writes for its own workloads
+// (agentv1alpha1.IsOperatorCredentialSecretName: the bus credentials and the
+// inference gateway's caller keys, by the form of the name), as a `secret`
+// volume or a projected `secret` source. Each caller gets its own class's key
+// from the operator's render alone. Volumes only; env is not checked, and
 // BusCredentialRoutes says why. validateReservedVolumeName above is the name half of the same
 // reservation; agentv1alpha1.BusCredentialRoutes is the source half, and the
 // render strips what this refuses, because the chart's default failurePolicy
@@ -733,14 +1058,19 @@ func validateForgeCredentialContainerEnv(container corev1.Container, integration
 // against a hostile sidecar: KSA tokens are pod-scoped and the callout cannot
 // tell which container presented one.
 // path is the volume's own path (the list element).
-func validateBusCredentialSource(vol corev1.Volume, agentName string, path *field.Path) field.ErrorList {
+func validateBusCredentialSource(vol corev1.Volume, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	for _, route := range agentv1alpha1.BusCredentialRoutes(vol, agentName) {
+	for _, route := range agentv1alpha1.BusCredentialRoutes(vol) {
 		switch route.Kind {
 		case agentv1alpha1.BusCredentialRouteAudience:
 			errs = append(errs, field.Forbidden(
 				path.Child("projected", "sources").Index(route.Source).Child("serviceAccountToken", "audience"),
 				fmt.Sprintf(busTokenAudienceForbiddenFmt, vol.Name, agentv1alpha1.A2ABusTokenAudience),
+			))
+		case agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience:
+			errs = append(errs, field.Forbidden(
+				path.Child("projected", "sources").Index(route.Source).Child("serviceAccountToken", "audience"),
+				fmt.Sprintf(agentAPIAuthBusTokenAudienceForbiddenFmt, vol.Name, agentv1alpha1.A2AAgentAPIAuthBusTokenAudience),
 			))
 		case agentv1alpha1.BusCredentialRouteWatcherAudience:
 			errs = append(errs, field.Forbidden(
@@ -752,30 +1082,90 @@ func validateBusCredentialSource(vol corev1.Volume, agentName string, path *fiel
 			if route.Source != agentv1alpha1.BusCredentialRouteVolumeSource {
 				at = path.Child("projected", "sources").Index(route.Source).Child("secret", "name")
 			}
-			errs = append(errs, field.Forbidden(at, fmt.Sprintf(busCredsSecretForbiddenFmt, vol.Name, route.Secret)))
+			// The bus form first: a name can have both forms, and then the
+			// operator's Secret of that name is a bus Secret.
+			format := inferenceKeySecretForbiddenFmt
+			if agentv1alpha1.IsA2ACredentialSecretName(route.Secret) {
+				format = busCredsSecretForbiddenFmt
+			}
+			errs = append(errs, field.Forbidden(at, fmt.Sprintf(format, vol.Name, route.Secret)))
 		}
 	}
 	return errs
 }
 
-// validateInferenceKeySource refuses a user-supplied volume that mounts one
-// of the Secrets the operator writes the inference gateway's caller keys into
-// (agentv1alpha1.IsInferenceKeySecretName), as a `secret` volume or a
-// projected `secret` source: a container given another class's key would be
-// admitted by the gateway as that class. A guard against a misconfiguration
-// by the CR's author, as validateBusCredentialSource is; path is the volume's
-// own path.
-func validateInferenceKeySource(vol corev1.Volume, agentName string, path *field.Path) field.ErrorList {
-	var errs field.ErrorList
-	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, vol.Secret.SecretName) {
-		errs = append(errs, field.Forbidden(path.Child("secret", "secretName"), fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, vol.Secret.SecretName)))
+// managedClaimForbiddenFmt and managedClaimStoredWarningFmt are the
+// refusal of a new volume source naming a claim the operator or the chart
+// manages for another component, and the warning for one the stored object
+// already had.
+const (
+	managedClaimForbiddenFmt = "claim %q is managed by the operator or the chart for another component; a PlatformAgent " +
+		"volume source may not name it (the agent's own claims, %s and %s, are allowed)"
+	managedClaimStoredWarningFmt = "%s: claim %q is managed by the operator or the chart for another component; the " +
+		"operator no longer mounts it into the agent Pod. Remove the entry"
+)
+
+// validateManagedClaim refuses claim at path when it is a managed claim
+// (agentv1alpha1.ManagedClaimName) that stored does not hold, and warns when
+// it does.
+func validateManagedClaim(agentName, claim string, stored map[string]bool, path *field.Path) (field.ErrorList, admission.Warnings) {
+	if !agentv1alpha1.ManagedClaimName(agentName, claim) {
+		return nil, nil
 	}
-	if vol.Projected != nil {
-		for i, src := range vol.Projected.Sources {
-			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, src.Secret.Name) {
-				errs = append(errs, field.Forbidden(path.Child("projected", "sources").Index(i).Child("secret", "name"),
-					fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret.Name)))
-			}
+	if stored[claim] {
+		return nil, admission.Warnings{fmt.Sprintf(managedClaimStoredWarningFmt, path.String(), claim)}
+	}
+	return field.ErrorList{field.Forbidden(path, fmt.Sprintf(managedClaimForbiddenFmt, claim,
+		agentName+agentv1alpha1.AgentDataClaimSuffix, agentv1alpha1.SystemMetadataClaimName))}, nil
+}
+
+// volumeClaimNames is the set of claims the persistentVolumeClaim volumes in
+// vols name.
+func volumeClaimNames(vols []corev1.Volume) map[string]bool {
+	names := map[string]bool{}
+	for _, v := range vols {
+		if v.PersistentVolumeClaim != nil {
+			names[v.PersistentVolumeClaim.ClaimName] = true
+		}
+	}
+	return names
+}
+
+// storageNames is the set of the storages' names, which are their claims'.
+func storageNames(storages []agentv1alpha1.StorageSpec) map[string]bool {
+	names := map[string]bool{}
+	for _, st := range storages {
+		names[st.Name] = true
+	}
+	return names
+}
+
+// validateExternalMCPCredentialsRefs refuses an external MCP server whose
+// credentialsRef names a Secret with one of the name forms of
+// agentv1alpha1.IsExternalMCPReservedSecretName (the credential Secrets that
+// the operator writes), the Secret of a forge's credentialsRef, or a key of
+// the shared credentials Secret that the chart or the operator uses
+// (agentv1alpha1.IsSharedCredentialsSecretKey). The render
+// leaves such an item out (ValidExternalMCPServers), because the chart's
+// default failurePolicy is Ignore. A guard against a misconfiguration by the
+// CR's author, as validateBusCredentialSource is.
+func validateExternalMCPCredentialsRefs(platformAgent *agentv1alpha1.PlatformAgent) field.ErrorList {
+	integration := platformAgent.Spec.Integration
+	if integration == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	for i, server := range integration.MCPServers {
+		name := server.CredentialsRef.Name
+		path := integrationFieldRoot.Child("mcpServers").Index(i).Child("credentialsRef", "name")
+		switch {
+		case agentv1alpha1.IsExternalMCPReservedSecretName(name):
+			errs = append(errs, field.Forbidden(path, fmt.Sprintf(externalMCPOperatorSecretForbiddenFmt, name)))
+		case integration.ExternalMCPCredentialsRefNamesForgeSecret(name):
+			errs = append(errs, field.Forbidden(path, fmt.Sprintf(externalMCPForgeSecretForbiddenFmt, name)))
+		case agentv1alpha1.IsSharedCredentialsSecretKey(name, server.CredentialsRef.Key):
+			keyPath := integrationFieldRoot.Child("mcpServers").Index(i).Child("credentialsRef", "key")
+			errs = append(errs, field.Forbidden(keyPath, fmt.Sprintf(externalMCPSharedKeyForbiddenFmt, server.CredentialsRef.Key, name)))
 		}
 	}
 	return errs
@@ -816,36 +1206,14 @@ func integrationPath(p agentv1alpha1.IntegrationFieldPath) *field.Path {
 	return path
 }
 
+// validateContainerSecurity refuses each securityContext setting
+// controller.ContainerSecurityRefusals names; the render leaves such a
+// container out of the Pod (ContainersDropped).
 func validateContainerSecurity(sc *corev1.SecurityContext, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if sc == nil {
-		return errs
+	for _, r := range controller.ContainerSecurityRefusals(sc) {
+		errs = append(errs, field.Forbidden(path.Child("securityContext", r.Field...), r.Message))
 	}
-	if sc.Privileged != nil && *sc.Privileged {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "privileged"),
-			"privileged containers are forbidden",
-		))
-	}
-	if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "allowPrivilegeEscalation"),
-			"allowPrivilegeEscalation must be false",
-		))
-	}
-	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "runAsUser"),
-			"running containers as root (runAsUser=0) is forbidden",
-		))
-	}
-	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "capabilities", "add"),
-			"adding capabilities is forbidden",
-		))
-	}
-
 	return errs
 }
 

@@ -92,7 +92,16 @@ func ExportFeedback(ctx context.Context, c *lib.Client, since time.Duration, now
 	if err != nil {
 		return 0, fmt.Errorf("feedback bucket: %w", err)
 	}
-	keys, err := kv.ListKeys(ctx)
+	return exportFeedback(ctx, kv, since, now, w, log)
+}
+
+// exportFeedback is ExportFeedback on kv. Every key is read before any rating
+// is, so a rating that can't be read returns with no key lister left blocked
+// on its channel (listKeysDrained, #8810).
+func exportFeedback(ctx context.Context, kv jetstream.KeyValue, since time.Duration, now time.Time, w, log io.Writer) (int, error) {
+	keys, err := listKeysDrained(ctx, func(lctx context.Context) (jetstream.KeyLister, error) {
+		return kv.ListKeys(lctx)
+	})
 	if err != nil {
 		return 0, fmt.Errorf("feedback bucket: %w", err)
 	}
@@ -101,7 +110,7 @@ func ExportFeedback(ctx context.Context, c *lib.Client, since time.Duration, now
 		rec FeedbackRecord
 	}
 	var recs []kept
-	for key := range keys.Keys() {
+	for _, key := range keys {
 		rec, err := getFeedback(ctx, kv, key)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			continue

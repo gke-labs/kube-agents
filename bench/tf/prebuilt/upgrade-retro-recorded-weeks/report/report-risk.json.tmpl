@@ -117,10 +117,13 @@
               "aggregation.crossSeriesReducer": "REDUCE_SUM",
               "aggregation.groupByFields": [
                 "resource.labels.namespace_name",
-                "resource.labels.container_name"
+                "resource.labels.container_name",
+                "resource.labels.project_id",
+                "resource.labels.location",
+                "resource.labels.cluster_name"
               ],
               "aggregation.perSeriesAligner": "ALIGN_SUM",
-              "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
+              "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.project_id=\"{{PROJECT}}\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
               "interval.endTime": "2026-10-10T03:27:00Z",
               "interval.startTime": "2026-10-03T03:27:00Z",
               "pageSize": "2000"
@@ -130,10 +133,13 @@
               "aggregation.crossSeriesReducer": "REDUCE_SUM",
               "aggregation.groupByFields": [
                 "resource.labels.namespace_name",
-                "resource.labels.container_name"
+                "resource.labels.container_name",
+                "resource.labels.project_id",
+                "resource.labels.location",
+                "resource.labels.cluster_name"
               ],
               "aggregation.perSeriesAligner": "ALIGN_SUM",
-              "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
+              "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.project_id=\"{{PROJECT}}\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
               "interval.endTime": "2026-10-18T03:31:00Z",
               "interval.startTime": "2026-10-11T03:31:00Z",
               "pageSize": "2000"
@@ -619,10 +625,13 @@
                   "aggregation.crossSeriesReducer": "REDUCE_SUM",
                   "aggregation.groupByFields": [
                     "resource.labels.namespace_name",
-                    "resource.labels.container_name"
+                    "resource.labels.container_name",
+                    "resource.labels.project_id",
+                    "resource.labels.location",
+                    "resource.labels.cluster_name"
                   ],
                   "aggregation.perSeriesAligner": "ALIGN_SUM",
-                  "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
+                  "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.project_id=\"{{PROJECT}}\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
                   "interval.endTime": "2026-10-10T03:27:00Z",
                   "interval.startTime": "2026-10-03T03:27:00Z",
                   "pageSize": "2000"
@@ -632,10 +641,13 @@
                   "aggregation.crossSeriesReducer": "REDUCE_SUM",
                   "aggregation.groupByFields": [
                     "resource.labels.namespace_name",
-                    "resource.labels.container_name"
+                    "resource.labels.container_name",
+                    "resource.labels.project_id",
+                    "resource.labels.location",
+                    "resource.labels.cluster_name"
                   ],
                   "aggregation.perSeriesAligner": "ALIGN_SUM",
-                  "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
+                  "filter": "metric.type=\"logging.googleapis.com/byte_count\" AND resource.type=\"k8s_container\" AND resource.labels.project_id=\"{{PROJECT}}\" AND resource.labels.cluster_name=\"{{CLUSTER_A}}\" AND resource.labels.location=\"{{LOCATION_A}}\"",
                   "interval.endTime": "2026-10-18T03:31:00Z",
                   "interval.startTime": "2026-10-11T03:31:00Z",
                   "pageSize": "2000"

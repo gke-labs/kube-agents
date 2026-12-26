@@ -1,7 +1,8 @@
 """Unit tests for scripts/release/resolve_artifact_registry_hosts.sh.
 
-release-publish.yml logs docker in to the hosts this script writes, with a
-Google access token as the password. The script writes a host only for a
+release-publish.yml and mirror-third-party-images.yml log docker in to the
+hosts this script writes, with a Google access token as the password. The
+script writes a host only for a
 registry variable whose host is an Artifact Registry Docker host, writes
 nothing for an unset variable or another kind of registry, and fails for a
 value that carries the Artifact Registry suffix anywhere but in a valid host.
@@ -21,7 +22,7 @@ _AR_HOST = "us-docker.pkg.dev"
 
 
 class ResolveArtifactRegistryHostsTest(unittest.TestCase):
-    def _resolve(self, candidate=None, additional=None):
+    def _resolve(self, candidate=None, additional=None, third_party_scan=None):
         temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(temp_dir.cleanup)
         output = pathlib.Path(temp_dir.name) / "github_output"
@@ -31,6 +32,8 @@ class ResolveArtifactRegistryHostsTest(unittest.TestCase):
             env["CANDIDATE_REGISTRY_PREFIX"] = candidate
         if additional is not None:
             env["ADDITIONAL_RELEASE_REGISTRY_PREFIX"] = additional
+        if third_party_scan is not None:
+            env["THIRD_PARTY_SCAN_REGISTRY_PREFIX"] = third_party_scan
         proc = subprocess.run(
             ["bash", str(_SCRIPT)],
             capture_output=True,
@@ -49,6 +52,15 @@ class ResolveArtifactRegistryHostsTest(unittest.TestCase):
         proc, lines = self._resolve(additional="us-central1-docker.pkg.dev/project/repository")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(lines, ["additional=us-central1-docker.pkg.dev"])
+
+    def test_the_scan_repository_variable_writes_its_host(self):
+        """mirror-third-party-images.yml sets this variable alone."""
+        proc, lines = self._resolve(third_party_scan="us-central1-docker.pkg.dev/project/repository")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(lines, ["third_party_scan=us-central1-docker.pkg.dev"])
+        proc, lines = self._resolve(third_party_scan="registry.example.com/kube-agents")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(lines, [])
 
     def test_only_the_variable_that_is_set_writes(self):
         proc, lines = self._resolve(candidate=MOCK_AR_REGISTRY_PREFIX)
@@ -78,7 +90,7 @@ class ResolveArtifactRegistryHostsTest(unittest.TestCase):
             "evil.example?x-docker.pkg.dev/project/repository",
             "US-docker.pkg.dev/project/repository",
         ):
-            for variable in ("candidate", "additional"):
+            for variable in ("candidate", "additional", "third_party_scan"):
                 with self.subTest(value=value, variable=variable):
                     proc, lines = self._resolve(**{variable: value})
                     self.assertNotEqual(proc.returncode, 0)

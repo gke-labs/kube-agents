@@ -83,7 +83,8 @@ type AgentProfileSpec struct {
 
 	// Tools are OCI images of command-line tools for the profile's pods. Each
 	// is mounted read-only at /opt/tools/<name> and its bin/ directory is put
-	// on PATH, in list order, so one tools image serves every harness. A tools
+	// at the end of PATH, in list order, so one tools image serves every
+	// harness. A tools
 	// image holds no credentials: a tool that needs them (kubectl or gcloud
 	// against the fleet, a forge CLI) gets them from the broker, per task.
 	// +listType=map
@@ -99,7 +100,8 @@ type AgentProfileSpec struct {
 
 	// Identity names the ServiceAccount the profile's pods run as. Absent, the
 	// operator creates one with zero RBAC bindings: the token exists to
-	// authenticate to the bus, not to talk to the API server.
+	// authenticate to the bus and the credential broker, not to talk to the
+	// API server.
 	// +optional
 	Identity AgentProfileIdentity `json:"identity,omitempty"`
 
@@ -119,10 +121,16 @@ type AgentProfileSpec struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 
 	// Delegates lets this profile's tasks hand tasks on to other profiles.
-	// With it set, the profile's worker offers each task a delegate tool,
-	// and a task that delegates stays open until its children report back
-	// (or its deadline nears), then answers from their reports. A task that
-	// is itself a delegated child gets no tool. The gateway refuses a
+	// With it set, the profile's worker offers its model tasks a delegate
+	// tool, and a task that delegates stays open until its children report
+	// back (or its deadline nears), then answers from their reports. On a
+	// profile that sets scriptsOnly, it lets a scheduled script run ask for
+	// script children instead: the worker serves the running script a socket of its
+	// own for that task (A2A_DELEGATE_SOCKET, with the run's targets in
+	// KA_DELEGATE_TARGETS_FILE), on which the script starts a round of
+	// children, each naming a script the target profile lists and carrying no
+	// prompt, and waits for their results. A task that is itself a delegated
+	// child gets neither the tool nor the socket. The gateway refuses a
 	// delegation from a task of a profile without it, and a child it starts
 	// is held to the gateway's delegation checks (tier, scope, chain, the
 	// target's allow-lists) whatever this says.
@@ -154,7 +162,11 @@ type AgentProfileSpec struct {
 	// +optional
 	QueueTimeoutSeconds int32 `json:"queueTimeoutSeconds,omitempty"`
 
-	// Concurrency is the most pods this profile runs at once.
+	// Concurrency is the most tasks of one kind this profile runs at once,
+	// across its tiers: top-level tasks and delegated children are each
+	// counted against it on their own. It is a cap, not a guarantee: the
+	// install's ceiling and reserves, and on an interactive tier the warm
+	// pool's pods, can hold a task below it.
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	Concurrency int32 `json:"concurrency"`
@@ -188,8 +200,8 @@ type AgentProfileSpec struct {
 	// the gateway and the dispatcher need them without reading the persona
 	// image: the gateway routes cluster work to a profile that declares
 	// project, location and cluster, and the dispatcher refuses a submission
-	// missing a required one. The worker checks this list against the
-	// persona's at start and refuses to run a task when they differ.
+	// missing a required one. Nothing compares this list with the persona's,
+	// so keep the two the same.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
@@ -211,10 +223,12 @@ type AgentProfileSpec struct {
 
 	// ScriptsOnly, set, makes the profile run script-run tasks alone
 	// (#5622): the gateway refuses any other submission to it, a chat turn,
-	// a delegation or a schedule run with a prompt, and the dispatcher
-	// refuses one that reaches it anyway. It is an opt-in, never inferred
-	// from spec.scripts, so a profile with no scripts listed yet can still
-	// refuse model turns. Absent or false, the profile takes both.
+	// a model child or a schedule run with a prompt, and the dispatcher
+	// refuses one that reaches it anyway. A scheduled script run's child
+	// for a script spec.scripts lists is the one child it takes, and only
+	// while allowedTiers lists both unattended and read. It is an opt-in,
+	// never inferred from spec.scripts, so a profile with no scripts listed
+	// yet can still refuse model turns. Absent or false, the profile takes both.
 	// +optional
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 
@@ -223,11 +237,16 @@ type AgentProfileSpec struct {
 	// set, the profile may set only description, persona, harness, tools,
 	// lifecycle, queueTimeoutSeconds, concurrency, allowedTiers, parameters
 	// and resources, with these limits: allowedTiers may not list the tier
-	// name unattended (a Tier resource of the unattended mode with another
-	// name is not refused here), and parameters must declare namespace as
-	// required and may not declare project, location or cluster. No
-	// component reads the mark yet: a task of such a profile takes no
-	// target. Absent, none of this applies.
+	// name unattended, and parameters must declare namespace as required and
+	// may not declare project, location or cluster. This rule reads the tier
+	// name; the operator refuses a profile with the mark that lists a Tier
+	// resource of the unattended mode under another name (IdentityReady is
+	// False, with the reason InvalidProfile). The operator reads the mark
+	// for two things: that refusal, and the warm pool, where the worker of
+	// the profile ends after each task that reached its start and the
+	// kubelet starts its container again. No other component reads the
+	// mark yet: a task of such a profile takes no target. Absent, none of
+	// this applies.
 	// +kubebuilder:validation:Enum=namespace
 	// +optional
 	TargetShape string `json:"targetShape,omitempty"`
@@ -280,6 +299,19 @@ type AgentProfileScript struct {
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	TimeoutSeconds int32 `json:"timeoutSeconds"`
+
+	// Bus, true, hands the script its worker's own bus connection settings:
+	// the bus URL and CA, the pod's bus token path, and the pod name as the
+	// bus user (#9951), so the curator client in the worker image can
+	// connect as the pod. It is honoured only on the helpers profile's
+	// unattended tier, whose pods the auth callout grants the decision-memory
+	// curator's subjects while the curator is rendered; elsewhere it is
+	// ignored. It is a convenience, not a boundary: a script runs as the
+	// worker's user and can read the pod's bus token either way, and what the
+	// pod's connection may do is the callout's grant. Unrelated to spec.bus,
+	// the profile's topic grants.
+	// +optional
+	Bus bool `json:"bus,omitempty"`
 }
 
 // AgentProfilePersona is the persona artifact.
@@ -380,8 +412,14 @@ type AgentProfileBus struct {
 type AgentProfileIdentity struct {
 	// ServiceAccountName is an existing ServiceAccount in the profile
 	// namespace (<namespace>-profiles), and it serves the profile's one
-	// allowed tier. Naming one hands this profile's pods whatever RBAC it
-	// holds; absent, the operator creates a ServiceAccount per tier with none.
+	// allowed tier; absent, the operator creates a ServiceAccount per tier
+	// with no RBAC bindings. The pods' token for it authenticates them to the
+	// bus and the credential broker. It never authorizes a cluster call:
+	// those go through the broker and kube-proxy on a per-task credential,
+	// as the broker's shared identity, or, with the PlatformAgent's
+	// spec.security.tierIdentity active, as the tier's own ServiceAccount on
+	// the target cluster. RBAC bound to this ServiceAccount is therefore not
+	// used for them.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +kubebuilder:validation:XValidation:rule="!self.startsWith('agentprofile-')",message="serviceAccountName may not name an operator-created AgentProfile ServiceAccount (agentprofile-*): that ServiceAccount belongs to another profile"
@@ -543,6 +581,18 @@ type AgentProfileStatus struct {
 // index rather than iterating: all() or exists() over the list, through the
 // optional oldSelf, is estimated far over the CEL cost budget even at 4.
 // +kubebuilder:validation:XValidation:rule="(!has(self.spec.allowedTiers) ? self.metadata.name.size() <= 50 : (self.metadata.name.size() + self.spec.allowedTiers[0].size() <= 54 && (size(self.spec.allowedTiers) < 2 || self.metadata.name.size() + self.spec.allowedTiers[1].size() <= 54) && (size(self.spec.allowedTiers) < 3 || self.metadata.name.size() + self.spec.allowedTiers[2].size() <= 54) && (size(self.spec.allowedTiers) < 4 || self.metadata.name.size() + self.spec.allowedTiers[3].size() <= 54))) || (oldSelf.hasValue() && !(!has(oldSelf.value().spec.allowedTiers) ? oldSelf.value().metadata.name.size() <= 50 : (oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[0].size() <= 54 && (size(oldSelf.value().spec.allowedTiers) < 2 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[1].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 3 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[2].size() <= 54) && (size(oldSelf.value().spec.allowedTiers) < 4 || oldSelf.value().metadata.name.size() + oldSelf.value().spec.allowedTiers[3].size() <= 54))))",optionalOldSelf=true,message="AgentProfile name is too long for its tiers: each tier's bus identity is profile-<name>-<tier>, which must fit one 63-character label, so the name plus its longest allowed tier is at most 54 characters (50 with read alone, 44 with a 10-character tier such as unattended)"
+// The chart's helper profiles, helpers and helpers-cluster, take the
+// unattended tier only with spec.scriptsOnly set: a scheduled run may hand
+// them a script, never a prompt (a script child only while allowedTiers also
+// lists read). scriptsOnly is no chart value on
+// either, so the rule holds a hand-applied or hand-edited profile, and the
+// chart itself against a regression. The rule ratchets like the name bound,
+// so a helpers profile an earlier chart created with unattended and no
+// scriptsOnly keeps taking writes (status and finalizer removal included)
+// until the chart's next apply sets scriptsOnly on it. Like the name bound it
+// reads allowedTiers' four items by index: membership over the list, through
+// the optional oldSelf, is estimated far over the CEL cost budget.
+// +kubebuilder:validation:XValidation:rule="((self.metadata.name != 'helpers' && self.metadata.name != 'helpers-cluster') || !has(self.spec.allowedTiers) || !(self.spec.allowedTiers[0] == 'unattended' || (size(self.spec.allowedTiers) >= 2 && self.spec.allowedTiers[1] == 'unattended') || (size(self.spec.allowedTiers) >= 3 && self.spec.allowedTiers[2] == 'unattended') || (size(self.spec.allowedTiers) >= 4 && self.spec.allowedTiers[3] == 'unattended')) || (has(self.spec.scriptsOnly) && self.spec.scriptsOnly)) || (oldSelf.hasValue() && !((oldSelf.value().metadata.name != 'helpers' && oldSelf.value().metadata.name != 'helpers-cluster') || !has(oldSelf.value().spec.allowedTiers) || !(oldSelf.value().spec.allowedTiers[0] == 'unattended' || (size(oldSelf.value().spec.allowedTiers) >= 2 && oldSelf.value().spec.allowedTiers[1] == 'unattended') || (size(oldSelf.value().spec.allowedTiers) >= 3 && oldSelf.value().spec.allowedTiers[2] == 'unattended') || (size(oldSelf.value().spec.allowedTiers) >= 4 && oldSelf.value().spec.allowedTiers[3] == 'unattended')) || (has(oldSelf.value().spec.scriptsOnly) && oldSelf.value().spec.scriptsOnly)))",optionalOldSelf=true,message="AgentProfile helpers or helpers-cluster may list the unattended tier only with spec.scriptsOnly set: a scheduled run may hand it a script, never a prompt"
 
 // AgentProfile is the Schema for the agentprofiles API.
 type AgentProfile struct {

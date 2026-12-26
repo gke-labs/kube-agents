@@ -3,6 +3,7 @@ package hermesbridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -156,16 +157,21 @@ func TestTurnStop_TheStopAddressFollowsTheAPIURL(t *testing.T) {
 	}
 }
 
-// A request that never reached the server started nothing to stop.
+// A request that started no turn, because it never reached the server or
+// because the server refused it before the turn started, leaves nothing to
+// stop: neither a canceled task's turn nor a card synthesis turn.
 func TestTurnStop_NothingSentStopsNothing(t *testing.T) {
 	stub := newAPIStub(t, nil)
 	b := &Bridge{cfg: Config{APIURL: stub.srv.URL + "/v1/chat/completions", Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		apiClient: newAPIClient()}
-	run := &taskRun{origin: &lib.Envelope{TaskID: "t"}}
-	run.canceled.Store(true)
-	b.stopCanceledTurn(run, "a2a-ctx-n", errNeverConnected)
-	if stops := stub.stopsSeen(); len(stops) != 0 {
-		t.Fatalf("stops = %v, want none", stops)
+	for _, err := range []error{errNeverConnected, fmt.Errorf("%w: %w", errRefusedBeforeTurn, context.Canceled)} {
+		run := &taskRun{origin: &lib.Envelope{TaskID: "t"}}
+		run.canceled.Store(true)
+		b.stopCanceledTurn(run, "a2a-ctx-n", err)
+		b.stopInterruptedSynthesisTurn(&taskRun{origin: &lib.Envelope{TaskID: "t"}}, "a2a-ctx-n", err)
+		if stops := stub.stopsSeen(); len(stops) != 0 {
+			t.Fatalf("after %v: stops = %v, want none", err, stops)
+		}
 	}
 }
 

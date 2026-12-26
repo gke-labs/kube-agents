@@ -11,14 +11,14 @@ This is the persona format. The bus persona content (the session agent's
 persona and the `a2a-topics` skill) is a different thing and lives in
 [`a2a/persona`](../../persona/README.md).
 
-| Path                     | What it holds                                                                                                                                                                                           |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints) |
-| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                  |
-| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                           |
-| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                            |
-| `README.md`              | Optional, never rendered                                                                                                                                                                                |
-| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                          |
+| Path                     | What it holds                                                                                                                                                                                                                                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints), `answer.opensWith` (optional; see below), `optional` (fields an older worker may ignore; see below) |
+| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                                                                                                                       |
+| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                                                                                                                                |
+| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                                                                                                                                 |
+| `README.md`              | Optional, never rendered                                                                                                                                                                                                                                                                                     |
+| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                                                                                                                               |
 
 `tools` is the allowlist. An entry is a built-in (`read_file`,
 `web_search`, `shell`), an MCP server from `mcp.yaml` (`gke`), or one of
@@ -29,6 +29,68 @@ A task a schedule's trigger started also gets the trigger's stream and origin
 as `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, from the
 submission's authority block, never from a parameter.
 Nothing cluster-specific is stamped into the image.
+
+`answer.opensWith` is an optional answer contract, from one to eight
+lines the persona's final answer may open with. The profile worker
+takes the answer's first non-empty line and trims it, including a leading
+byte-order mark or zero-width character. It drops `*`, `_`, `"` and `“` from
+the line's start, and `*` and `_` from the rest, so "**Yes**: …" reads as
+"Yes: …". It refuses the answer when that line starts with none of the
+openings (case-sensitive). An opening therefore can't hold `*`, `_` or an invisible character, or start with a quote mark. A refused answer fails the task as a reply that was
+the model's reasoning, with the `hermes-unstructured-reasoning` token and
+notice. None of the text is published, and a failed turn's text that doesn't
+open as declared isn't attached as partial output either. The worker never
+trims an answer down to a matching line, because a model's working can quote
+the same lines. The check reads the opening only: an answer that opens as
+declared and carries working after it passes. Every reply the persona gives
+is checked, not just verdicts: a question back to the asker, a "could not
+complete" or an empty answer fails the same way unless it opens with a
+declared line, so a persona that declares the key declares an opening for
+those replies too, or accepts that they fail. A profile task that delegates
+waits for its children, and the answer it gives once they report is checked
+like any other. A session turn that delegates ends with its delegation line,
+which isn't checked, and a persona without the key isn't checked at all.
+Every harness gets the same check.
+
+`optional` holds fields a worker that predates them may ignore. Every
+other key in `persona.yaml` is decoded strictly, so a worker refuses a
+persona that sets a field it doesn't know, and a new top-level field takes
+two releases: one for workers to learn it, the next for a persona to set it.
+A field under `optional` can be set in the release that adds it.
+
+- A profile worker that doesn't know a key under `optional` ignores it. It
+  also ignores an allowed key it doesn't act on yet. It logs one warning
+  naming each ignored key, so a persona ahead of its worker, or a rollback
+  that drops a field's effect, shows in its log.
+- Validating a persona (`persona validate`, `manifest` and `render`, and CI
+  over the shipped personas) refuses any key under `optional` that isn't in
+  `OptionalKeys`. A test pins that list, so adding a key is a deliberate,
+  reviewed change.
+- A field that grants or limits authority is never optional. Under
+  `optional`, every loader refuses `tier` and any key that names a
+  top-level field, so such a field stays at the top level, where an older
+  worker refuses the persona instead of ignoring the field.
+- The block doesn't nest. Validating refuses an `optional` key inside
+  it, in any case. A worker ignores and logs one, as it does any key it
+  doesn't know, and reads nothing inside it.
+- Only a field whose absence costs reliability or quality belongs under
+  `optional`, never one whose absence weakens safety.
+- The block tolerates keys a worker doesn't know, not values it rejects.
+  A worker refuses a persona whose known optional key holds a value it
+  doesn't accept, so a later release can't widen a key's values without
+  the two-release path.
+
+The allowed keys are:
+
+- `maxOutputTokens`: a positive whole number as YAML reads it, the most
+  output tokens one model response may produce. `1e3` is 1000 and `0x10`
+  is 16. A leading zero reads as octal only when every digit is below 8:
+  `017` is 15, while `018` is 18. No worker honours it yet.
+
+Workers from before the block refuse `optional` itself, as an unknown
+top-level key. So no shipped persona uses it until a release that reads it
+has shipped and one more after it. A CI check refuses the block in shipped
+personas until then.
 
 A persona holds no image references, no credentials and no secrets. Every
 MCP server is a server on the credential broker's MCP relay, which
@@ -67,7 +129,9 @@ one.
   `---` or starts with `...` or `%` is refused, and so is a byte-order mark
   or a line break other than LF or CRLF anywhere in the file, and one that
   never closes is refused too, so where it ends never depends on a parser;
-- unknown and repeated keys in `persona.yaml` and `mcp.yaml`;
+- unknown and repeated keys in `persona.yaml` and `mcp.yaml`, outside the
+  `optional` block (see above);
+- `tier`, or a key that names a top-level field, under `optional`;
 - a file over 1 MiB, or a persona over 16 MiB in total.
 
 An `@` in `instructions.md` or a skill's markdown is plain text: the core-agent
@@ -131,15 +195,16 @@ with: `A2A_HARNESS`, which the operator sets from the AgentProfile's
 `spec.harness.type` (and the gateway sets on session pods from the
 PlatformAgent's `spec.harness.sessionWorker.type`), or on a profile worker
 `PROFILE_HARNESS` when that is unset (`antigravity` or `core-agent`;
-`claude-code` is refused). A session pod refuses `antigravity` unless
-`A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH` are set, until #6710
-lands. `core-agent` needs no waiver: it runs one turn per process behind the
-worker's isolation checks. A profile worker refuses `antigravity`, which has no
-persona adapter yet.
+`claude-code` is refused). `antigravity` is experimental and internal only, off
+unless its gates are set. A session pod refuses it without
+`A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH`. `core-agent`
+needs no waiver: it runs one turn per process behind the worker's isolation
+checks. A profile worker refuses `antigravity`, which has no persona adapter.
 
 - **`claude-code`**: no adapter; `render.For` refuses it by name, as the
   worker refuses the harness.
-- **`antigravity`**: not written yet; `render.For` refuses it by name.
+- **`antigravity`**: experimental and internal only, with no adapter;
+  `render.For` refuses it by name.
 - **`core-agent`** (`coreagent`): renders `instructions.md` and `skills/`,
   each skill in the Agent Skills layout (`<name>/SKILL.md` and its files),
   for a directory a user other than the harness's writes before the harness
@@ -159,7 +224,10 @@ persona adapter yet.
   - Each `mcp.yaml` server the manifest grants runs as the worker's relay to
     the credential broker, with its granted tools listed (`Output.MCPServers`); a whole-server
     grant takes the server's `include` list. The worker sends them in each
-    turn's stdin envelope.
+    turn's stdin envelope. A profile worker first takes out the grants of a
+    server whose `broker` the operator lists as off for the profile
+    (`A2A_PROFILE_MCP_SERVERS_OFF`), so such a server does not run;
+    `persona render` still shows it.
   - Tools pass through as the manifest names them, for the harness's tool
     grant to map. `coreagent.ScriptPaths` lists the scripts' absolute paths;
     a persona's shell runs any command, so the list tells the model where the
@@ -167,7 +235,7 @@ persona adapter yet.
   - A profile worker's core-agent tool grant is read from this rendering
     (`workeradapter.PersonaToolPolicy`). It grants
     `read_file` the read tools, `shell` any command
-    (compound ones included, as Claude Code's Bash), `web_search` Gemini's
+    (compound ones included), `web_search` Gemini's
     server-side Google Search, and each MCP server's listed tools; no
     file-write tool. A turn whose persona grants the shell runs in
     core-agent's mode that doesn't refuse an unmatched call, since its allow
@@ -182,9 +250,9 @@ persona adapter yet.
     `python3 -c`) passes unseen; and its search gate refuses a search-shaped
     command such as `grep -rn` or `find .` while the native `grep` and
     `glob` tools are registered. The shell's boundary is the pod's sandbox
-    and the broker, as on Claude Code. Without the shell, the read
+    and the broker. Without the shell, the read
     tools stay inside the workspace. Search is server-side and not gated
-    per call, as WebSearch is on Claude Code, and works only where the
+    per call, and works only where the
     model endpoint offers it beside function calls (Gemini 3 or later, by
     model name). A side call, such as the summary that compacts a long
     history, goes out with no server-side tool on any model name.
@@ -199,7 +267,8 @@ persona adapter yet.
     `-` and `/`, and a script when the persona doesn't grant `shell`.
   - The server name `a2a` is reserved, for every harness, for the worker's
     own delegate server, which the worker adds per turn (core-agent: on a
-    session turn that may delegate; a profile turn's waits on #6789).
+    session turn that may delegate, and on a turn of a profile that
+    delegates when its task may delegate).
 
 ## An example
 

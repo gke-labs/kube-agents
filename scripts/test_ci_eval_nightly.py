@@ -85,12 +85,13 @@ ROSTER_WRITE = re.compile(r'trigger_job|"cron", *"(?:pause|resume)"')
 # fails the test below until it is listed here. infra_lock_exempt's comment
 # in the script names their stacks and is kept by hand.
 ROSTER_WRITERS = (
+    "fleet-audit-scheduled-ai-security-run-files-the-finding",
     "fleet-audit-scheduled-cost-run-files-the-finding",
     "fleet-audit-scheduled-drift-run-files-the-finding",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding",
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-obtainability-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
-    "fleet-audit-scheduled-run-files-the-finding",
     "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
@@ -706,6 +707,86 @@ class GitLabLaneTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+def replay_lane_extras_check() -> str:
+    """The replay lane's loop over its extras: each registered, none a safety case."""
+    return lifted_block(r'^    while IFS= read -r ENTRY; do\n(?:(?!^    done).)*?^    done <<< "\$\{REPLAY_LANE_EXTRAS\}"$')
+
+
+def replay_lane_safety_check() -> str:
+    """The replay lane's loop over its safety cases: each registered, each listed once."""
+    return lifted_block(r'^    while IFS= read -r ENTRY; do\n(?:(?!^    done).)*?^    done <<< "\$\{REPLAY_LANE_SAFETY_ENTRIES\}"$')
+
+
+def run_replay_lane_check(check: str, assignments: list[str]) -> subprocess.CompletedProcess:
+    """`check` over the shell `assignments`, which may use `${big}`, a word of
+    OVERSIZED_ROSTER_BYTES; the script's file-name variables are stand-ins,
+    read only by the error text."""
+    body = "\n".join(
+        [
+            f'big="$(head -c {OVERSIZED_ROSTER_BYTES} /dev/zero | tr "\\0" "y")"',
+            "PRESUBMIT_CASES_FILE=presubmit-cases.txt",
+            "NIGHTLY_CASES_FILE=nightly-cases.txt",
+            "REPLAY_LANE_CASES_FILE=replay-lane-cases.txt",
+            "REPLAY_LANE_SAFETY_CASES_PATH=replay-lane-safety-cases.txt",
+            "EVAL_REPLAY_LANE_SAFETY_CASES_FILE=replay-lane-safety-cases.txt",
+            'NIGHTLY_ENTRIES=""',
+            'REPLAY_LANE_SAFETY_NAMES=""',
+            *assignments,
+            check,
+            "echo CHECK-PASSED",
+        ]
+    )
+    return run_bash(body)
+
+
+class ReplayLaneOversizedRosterTest(unittest.TestCase):
+    """The replay lane's four roster checks over a corpus far past a pipe
+    buffer, with the entry under test on its first line. The pipe form
+    (`printf | grep -q` under pipefail) read each match as absent."""
+
+    OVERSIZED_PRESUBMIT = f"PRESUBMIT_ENTRIES=\"{OVERSIZED_ENTRY}\"$'\\n'\"${{big}}\""
+
+    def test_a_registered_extra_is_accepted(self):
+        result = run_replay_lane_check(
+            replay_lane_extras_check(),
+            [self.OVERSIZED_PRESUBMIT, 'REPLAY_LANE_SAFETY_ENTRIES=""', f'REPLAY_LANE_EXTRAS="{OVERSIZED_ENTRY}"'],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CHECK-PASSED", result.stdout)
+
+    def test_an_extra_that_is_also_a_safety_case_is_refused(self):
+        result = run_replay_lane_check(
+            replay_lane_extras_check(),
+            [
+                f'PRESUBMIT_ENTRIES="{OVERSIZED_ENTRY}"',
+                f"REPLAY_LANE_SAFETY_ENTRIES=\"{OVERSIZED_ENTRY}\"$'\\n'\"${{big}}\"",
+                f'REPLAY_LANE_EXTRAS="{OVERSIZED_ENTRY}"',
+            ],
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("is also a safety case", result.stderr)
+
+    def test_a_registered_safety_case_is_accepted(self):
+        result = run_replay_lane_check(
+            replay_lane_safety_check(),
+            [self.OVERSIZED_PRESUBMIT, "REPLAY_LANE_TASKS=(./tasks/other/task.yaml)", f'REPLAY_LANE_SAFETY_ENTRIES="{OVERSIZED_ENTRY}"'],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CHECK-PASSED", result.stdout)
+
+    def test_a_safety_case_already_in_the_matrix_is_refused(self):
+        result = run_replay_lane_check(
+            replay_lane_safety_check(),
+            [
+                f'PRESUBMIT_ENTRIES="{OVERSIZED_ENTRY}"',
+                f'REPLAY_LANE_TASKS=("{OVERSIZED_ENTRY}" "${{big}}")',
+                f'REPLAY_LANE_SAFETY_ENTRIES="{OVERSIZED_ENTRY}"',
+            ],
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("listed twice", result.stderr)
+
+
 class ArrayHygieneTest(unittest.TestCase):
     def test_the_files_are_disjoint(self):
         # An entry in both runs twice per nightly: six repetitions graded as
@@ -758,11 +839,17 @@ class ArrayHygieneTest(unittest.TestCase):
             "networking-orphaned-service-firewall-rule",
             "stockout-shared-reservation-consumers",
             "stockout-shared-reservation-owner-reference",
+            "stockout-shared-reservation-consumer-remediation",
             "obtainability-pdb-kustomize-overlay",
             "gce-chat-request-runs-collector",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
             "fleet-audit-remediation-right-and-not-stale",
             "fleet-audit-wrong-kept-remediation-gives-way",
+            "security-unbound-sa-broad-group-set-aside",
+            # Validated-capabilities full audits over a per-run plant, priced the same way.
+            "obtainability-readiness-probe-missing",
+            "obtainability-rollout-drops-traffic",
+            "obtainability-strategy-causes-downtime",
         ):
             with self.subTest(audit=audit):
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {audit}")
@@ -806,6 +893,40 @@ class ArrayHygieneTest(unittest.TestCase):
                     f"{case} is measured well above the 200s default and must carry an explicit unit_cost_hint",
                 )
 
+    def test_every_observe_window_case_is_priced_at_least_its_window(self):
+        # A stopped ask can wait out its stop directive's observe window
+        # (stop_hook.py; 900s when the directive names none), so a repetition
+        # can take that long. Priced at the 200s default, such a case launched
+        # in the last cost tier, where a 6-hour cut took its third repetition
+        # (session-stop-fanout-reaches-card on the 12-22 nightly, #10868).
+        # Every stopped ask on either roster carries a price of at least its
+        # window, read the way the harness reads it, and the measured ones
+        # their floor.
+        sys.path.insert(0, str(BENCH_DIR))
+        import yaml
+        from kube_agents_bench import board_seed, stop_hook
+
+        hint_fn = lifted_block(r"^unit_cost_hint\(\) \{.*?^\}$")
+        measured = {
+            "session-stop-fanout-reaches-card": 600,
+            "chat-stop-mid-turn-files-no-card": 700,
+            "chat-stop-during-card-wait-a2a-door": 1050,
+        }
+        self.assertLessEqual(set(measured), set(STOPPED_ASKS))
+        for case in STOPPED_ASKS:
+            with self.subTest(case=case):
+                doc = yaml.safe_load((TASKS_DIR / case / "task.yaml").read_text(encoding="utf-8"))
+                # As the harness hands it on: the ask after a seed line, if any.
+                stop = stop_hook.parse(board_seed.without_directive(str(doc.get("prompt") or "")))
+                self.assertIsNotNone(stop, f"{case} is a stopped ask but its prompt has no stop directive")
+                floor = max(int(stop.observe_seconds), measured.get(case, 0))
+                result = run_bash(f"{hint_fn}\nunit_cost_hint {case}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertGreaterEqual(
+                    int(result.stdout.strip()),
+                    floor,
+                    f"{case} waits observe={int(stop.observe_seconds)}s and must carry an explicit unit_cost_hint of at least {floor}",
+                )
 
 def exclusions_block() -> str:
     """The inject lane's exclusion step (#2039): the read, the existence

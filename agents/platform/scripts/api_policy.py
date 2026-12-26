@@ -2,7 +2,8 @@
 """Which Google Cloud REST reads the credential proxy relays for the sandbox.
 
 The broker's `/v1/gcp/<host>/<path>?<query>` route forwards a `GET` from the
-shell sandbox to a Google API on the broker's own credential, and a `POST` for
+shell sandbox (or, for the entries the broker lists, from a profile worker) to
+a Google API on the broker's own credential, and a `POST` for
 a read whose arguments travel in a JSON body. This module is
 the whole of what decides whether it may: an allowlist of (host, method, path
 shape) entries, each `POST` entry with the check its body must pass, in the style of `command_policy.GCLOUD_READ_COMMANDS`, reviewed
@@ -30,6 +31,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import billing_catalogue
+import billing_export
 from command_policy import Decision
 import credential_proxy_client
 
@@ -76,7 +79,8 @@ REFUSED_HOSTS = frozenset(
 # API might normalise -- through the project position. The table does not
 # constrain *which* project; the `gcloud` allowlist takes the same position and
 # its comment says why. IAM bounds the project set, this table bounds the
-# operation.
+# operation. The two billing routes take BILLING_JOB_PROJECT instead, a dotted
+# domain prefix included, since the setting's job project may carry one.
 PROJECT = r"(?:(?:[a-z][a-z0-9-]{0,15}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]|[1-9][0-9]{0,18})"
 
 # A Cloud Trace v1 trace id as the API returns it: a 128-bit value as 32
@@ -148,6 +152,21 @@ LOGGING_MAX_PAGE_SIZE = 1000
 _LOGGING_RESOURCE = re.compile(rf"projects/{PROJECT}")
 
 
+# The billing export queries (docs/designs/billing-export-queries.md). The two
+# routes enter through the relay's door and are not forwards: the broker runs
+# the sequence in `billing_export` itself, from a query's name and parameters,
+# and no caller text reaches BigQuery as SQL, a job or a table. The job id
+# segment is the shape of the ids the broker makes, so the results route admits
+# no child path and no job made elsewhere by name.
+BILLING_QUERY_RULE = "gcp.api.bigquery.billing-query"
+BILLING_RESULTS_RULE = "gcp.api.bigquery.billing-results"
+BILLING_RULES = frozenset({BILLING_QUERY_RULE, BILLING_RESULTS_RULE})
+BILLING_JOB_ID = rf"{billing_export.JOB_ID_PREFIX}[0-9a-f]{{{billing_export.JOB_ID_DIGEST_CHARS}}}"
+# The job project as the setting may write it, a domain prefix included
+# (`example.com:finops`), which `PROJECT` does not take.
+BILLING_JOB_PROJECT = billing_catalogue.PROJECT_ID_PATTERN
+
+
 @dataclass(frozen=True)
 class ApiRoute:
     """One permitted read: a host, a method and the exact path shape."""
@@ -163,6 +182,10 @@ class ApiRoute:
     # For an API_BODY_METHOD route: what is wrong with the request's parsed JSON
     # body, or None when the broker may forward it. Never echoes caller text.
     body: Callable[[object], str | None] | None = None
+    # Google API partial-response `fields` selector enforced on the upstream
+    # query when set, matching `project` so oversized unprojected payloads
+    # (such as GKE `nodePools`) never cross the broker's response cap.
+    upstream_fields: str | None = None
 
 
 def check_logging_entries_list(body: object) -> str | None:
@@ -206,6 +229,8 @@ def check_logging_entries_list(body: object) -> str | None:
 # is left behind, `masterAuth` included: control-plane auth material stays out of the
 # relay, the boundary the watcher route draws (watcher_policy.project_cluster).
 GKE_CLUSTER_FIELDS = ("name", "location", "status", "id")
+GKE_CLUSTER_GET_UPSTREAM_FIELDS = ",".join(GKE_CLUSTER_FIELDS)
+GKE_CLUSTER_LIST_UPSTREAM_FIELDS = f"clusters({GKE_CLUSTER_GET_UPSTREAM_FIELDS}),missingZones"
 
 
 def _cluster_row(cluster) -> dict | None:
@@ -227,9 +252,10 @@ def project_gke_cluster_list(body: bytes) -> bytes | None:
     """The relayed form of a `clusters.list` answer, or None if it is not one.
 
     `missingZones` is kept so the answer still says when a list is partial.
-    stall_watch reads it as its "incomplete listing" signal, so it must stay. The
-    reconcile does not need it: it reads a list only as proof that a cluster exists,
-    never as proof of absence, so a partial list cannot delete anything.
+    stall_watch reads it as its "incomplete listing" signal, and the reconcile
+    records it as the listing's missing locations (#10388), so it must stay. A
+    partial list still can't delete anything: the reconcile reads a list only as
+    proof that a cluster exists, never as proof of absence.
     """
     try:
         answer = json.loads(body)
@@ -315,6 +341,7 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/clusters$"),
         GKE_CLUSTER_LIST_RULE,
         project_gke_cluster_list,
+        upstream_fields=GKE_CLUSTER_LIST_UPSTREAM_FIELDS,
     ),
     ApiRoute(
         "container.googleapis.com",
@@ -322,6 +349,7 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         re.compile(rf"^v1/projects/{PROJECT}/locations/{GKE_LOCATION}/clusters/{GKE_CLUSTER}$"),
         GKE_CLUSTER_GET_RULE,
         project_gke_cluster,
+        upstream_fields=GKE_CLUSTER_GET_UPSTREAM_FIELDS,
     ),
     # One project's log entries, for the code-owned `gcloud logging read` callers
     # (fleet_stockout.py, compute_fleet_audit.py, the readiness report's audit_log.py): the same read
@@ -426,6 +454,25 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         ),
         HYPERCOMPUTE_SESSIONS_GET_RULE,
     ),
+    # The install's own billing export, read by named query. Neither route is
+    # forwarded: `runs_in_broker` hands them to `billing_export.Runner`, which
+    # refuses both unless the install wrote the billing setting. Every other
+    # BigQuery path and method stays refused: datasets, tables, `tabledata`,
+    # `jobs/<id>`, job listing, cancel, and a `jobs` POST that carries SQL
+    # (the body check takes a query's name, its parameters and a request id).
+    ApiRoute(
+        billing_export.BIGQUERY_HOST,
+        API_BODY_METHOD,
+        re.compile(rf"^{billing_export.BIGQUERY_API}/projects/{BILLING_JOB_PROJECT}/jobs$"),
+        BILLING_QUERY_RULE,
+        body=billing_export.check_request_body,
+    ),
+    ApiRoute(
+        billing_export.BIGQUERY_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^{billing_export.BIGQUERY_API}/projects/{BILLING_JOB_PROJECT}/queries/{BILLING_JOB_ID}$"),
+        BILLING_RESULTS_RULE,
+    ),
 )
 
 
@@ -483,6 +530,10 @@ def _validate_routes(routes: tuple[ApiRoute, ...]) -> None:
         seen.add(route.rule_id)
         if route.project is not None and not callable(route.project):
             raise TypeError(f"{where}: project must be callable or None")
+        if route.upstream_fields is not None and (
+            not isinstance(route.upstream_fields, str) or not route.upstream_fields.strip()
+        ):
+            raise ValueError(f"{where}: upstream_fields must be a non-empty str or None")
 
 
 _validate_routes(API_READ_ROUTES)
@@ -490,12 +541,27 @@ _validate_routes(API_READ_ROUTES)
 # Every host the table names, for the "known host, unknown path" answer.
 _ROUTED_HOSTS = frozenset(route.host for route in API_READ_ROUTES)
 _PROJECTIONS = {route.rule_id: route.project for route in API_READ_ROUTES}
+_UPSTREAM_FIELDS = {
+    route.rule_id: route.upstream_fields
+    for route in API_READ_ROUTES
+    if route.upstream_fields is not None
+}
 _BODY_CHECKS = {route.rule_id: route.body for route in API_READ_ROUTES if route.body is not None}
 
 
 def response_projection(rule_id: str) -> Callable[[bytes], bytes | None] | None:
     """The projection the allowed route `rule_id` applies to a 2xx body, if any."""
     return _PROJECTIONS.get(rule_id)
+
+
+def runs_in_broker(rule_id: str) -> bool:
+    """Whether the allowed route `rule_id` is answered by the broker's own sequence, not forwarded."""
+    return rule_id in BILLING_RULES
+
+
+def upstream_fields(rule_id: str) -> str | None:
+    """The Google API `fields` selector the broker enforces upstream for `rule_id`, if any."""
+    return _UPSTREAM_FIELDS.get(rule_id)
 
 
 def carries_body(rule_id: str) -> bool:

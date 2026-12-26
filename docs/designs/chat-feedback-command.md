@@ -53,7 +53,8 @@ After this change, through the A2A gateway:
   without that gateway, so one case grades both.
 - **The session route.** A conversation on `/session` is answered by the session persona.
   The gateway's bare `/feedback` answer is the same on every route; `/feedback <text>` there
-  is an ordinary turn.
+  is an ordinary turn, which the session persona composes and confirms the same way and files
+  by delegating to `platform` (#8879).
 - **A switch on the `PlatformAgent`.** Decided 2026-10-19: no field marks an install as unable
   to post. The worker tries, and the skill's failure path is the fallback.
 - **Filing to GitHub directly.** The form needs no credential and works when the install's
@@ -85,7 +86,7 @@ After this change, through the A2A gateway:
 - The sandbox's NetworkPolicy is deny-all egress except DNS and the credential broker
   (`k8s-operator/internal/controller/shell_sandbox_manifests.go`,
   `buildShellSandboxNetworkPolicy`). On an enforcing cluster, which the stock install is,
-  nothing in the sandbox reaches `gke-labs.github.io`, `docs.google.com` or
+  nothing in the sandbox reaches `kubeagents.dev`, `gke-labs.github.io`, `docs.google.com` or
   `api.github.com`. The broker pod's egress is open, and it already serves the sandbox's
   forge verbs under `/v1/vcs/` for the `shell` caller role.
 - The form's questions are matched by label (`scripts/feedback_form/Code.gs`, `QUESTIONS`),
@@ -109,7 +110,7 @@ stripped first, as for `/session`, so the form there is `@bot /feedback`.
 - `rest == ""`: the gateway posts one fixed message and does nothing else, whatever the
   conversation's route or task state. The message carries the tracker link
   (`https://github.com/gke-labs/kube-agents/issues`), the form's short link
-  (`https://gke-labs.github.io/kube-agents/feedback`), that the form needs no account and
+  (`https://kubeagents.dev/feedback`), that the form needs no account and
   that a submission becomes a public issue, what a report needs (a one-line summary, the
   kind, what happened), and the one-line instruction: send `/feedback <what happened>` and
   the agent writes the report up and asks before it files. The link strings are constants in

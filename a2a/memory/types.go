@@ -37,6 +37,12 @@ const (
 
 	// DefaultBankID is the Hindsight bank for operational knowledge records.
 	DefaultBankID = "kube-agents-decisions"
+	// ProjectBankID is the Hindsight bank project memory lives in, apart from
+	// the shared DefaultBankID: only the curator's project indexing writes it
+	// and only the project recall reads it. Hindsight has no per-caller auth,
+	// so the separation guards against mistakes; the boundary is the broker's
+	// project gate and the recall subject's grants.
+	ProjectBankID = "kube-agents-project"
 
 	// SharedTag marks organizational records in Hindsight.
 	SharedTag = "scope:shared"
@@ -67,8 +73,9 @@ const (
 	// when sending request-reply queries to the Curator (a2a.memory.reply.<caller>.>).
 	SubjectMemoryReplyPrefix = "a2a.memory.reply."
 
-	// SubjectCuratorOutcomes is the durable journal-class NATS outcome subject
-	// within the agent principal's reserved a2a.topics.agent.> namespace on TOPICS-JOURNAL.
+	// SubjectCuratorOutcomes is the NATS outcome subject, within the agent
+	// principal's reserved a2a.topics.agent.> namespace. No JetStream stream
+	// captures it; the browser credentials' subscribe deny names it.
 	SubjectCuratorOutcomes = "a2a.topics.agent.platform.curator-outcomes"
 
 	// TagTrustUntrusted marks recalled records that originate from untrusted sources.
@@ -89,6 +96,7 @@ const (
 	defaultPodStateDir      = "/etc/gitops"
 	defaultManagedReposFile = "managed_repos"
 	defaultContextReposFile = "context_repos"
+	defaultProjectReposFile = "project_repos"
 	gitSuffix               = ".git"
 	schemeDelimiter         = "://"
 	githubHost              = "github.com"
@@ -198,14 +206,16 @@ var (
 // type from the closed set and a ref its grammar parses; it is the only form
 // a project record's sources are read in. Any other entry OKF v0.2 allows (a
 // string, or a mapping without a closed-set type) is free-form: kept and
-// written back as it came, never checked and never tagged.
+// written back as it came, never checked and never tagged. A project record
+// refuses one (SourcesRefusal).
 type RecordSource struct {
 	Type string `json:"type" yaml:"type"`
 	Ref  string `json:"ref" yaml:"ref"`
 	// raw is the entry as written when it isn't exactly {type, ref} strings.
 	raw string
 	// bare marks a sources value written as one item, not a list
-	// (RecordSources); it is kept as raw, with no type, so nothing checks it.
+	// (RecordSources); it is kept as raw, with no type, so nothing checks it,
+	// and a project record counts it as no sources.
 	bare bool
 }
 
@@ -378,32 +388,27 @@ func SourceRefusal(src RecordSource) string {
 	return ""
 }
 
-// SourcesRefusal is why a project record's sources can't stand, or "". Every
-// typed entry must parse and at least one must be there; free-form entries
-// are skipped. With no typed entry, a mapping naming another type is
-// unknown-source-type and anything else is no-source. A shared record's
-// sources are never refused.
+// SourcesRefusal is why a project record's sources can't stand, or "". A
+// project record lists typed entries alone, at least one, and each must
+// parse: the first entry that is free-form (a string, or a mapping without a
+// closed-set type) is unknown-source-type, and the first typed entry that
+// fails is its own refusal. A sources value that isn't a list counts as none,
+// so it is no-source. A shared record's sources are never refused.
 func SourcesRefusal(sources []RecordSource) string {
-	typed, otherType := false, false
+	listed := false
 	for _, src := range sources {
-		if !sourceIsTyped(src) {
-			if strings.TrimSpace(src.Type) != "" {
-				otherType = true
-			}
+		if src.bare {
 			continue
 		}
+		listed = true
 		if why := SourceRefusal(src); why != "" {
 			return why
 		}
-		typed = true
 	}
-	switch {
-	case typed:
-		return ""
-	case otherType:
-		return SourceRefusalUnknownType
+	if !listed {
+		return SourceRefusalNone
 	}
-	return SourceRefusalNone
+	return ""
 }
 
 // OutcomeEvent is the structured payload carried inside the DataPart of an
@@ -518,9 +523,13 @@ type RecordMeta struct {
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
 	// Sources are the items the record's claim rests on. A project record
-	// needs a typed one (SourcesRefusal); on a shared record they're never
+	// takes typed ones alone (SourcesRefusal); on a shared record they're never
 	// refused, and only passing typed entries are tagged.
 	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
+	// Intent and Phases are a plan's (plan.go). Both are decoded as written
+	// and checked by validatePlan. No other record type reads them.
+	Intent any `json:"intent,omitempty" yaml:"intent,omitempty"`
+	Phases any `json:"phases,omitempty" yaml:"phases,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -924,20 +933,31 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 			cp.Meta.Untrusted = true
 		}
 		rawID := strings.TrimSpace(cp.Meta.ID)
-		if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
-			cp.Meta.ID = sanitizeUntrustedRecordID(cp)
-			if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
-				sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
-				base := cp.Meta.ID
-				if len(base) > 75 {
-					base = strings.TrimRight(base[:75], "._-")
+		// A project plan keeps its id as written, untrimmed, so validatePlan
+		// refuses what decision_memory.py validate does.
+		projectPlan := cp.Meta.Type == RecordTypePlan && normRole == RoleProject
+		if !projectPlan {
+			if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
+				cp.Meta.ID = sanitizeUntrustedRecordID(cp)
+				if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
+					sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
+					base := cp.Meta.ID
+					if len(base) > 75 {
+						base = strings.TrimRight(base[:75], "._-")
+					}
+					cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
 				}
-				cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
+			} else {
+				cp.Meta.ID = rawID
 			}
-		} else {
-			cp.Meta.ID = rawID
 		}
-		cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		// A project plan keeps its status as written: indexProjectRepo
+		// validates it after this, and a clamp would turn a status a plan
+		// doesn't take into one it does. Anything else is clamped, a plan
+		// read from any other repository included.
+		if !projectPlan {
+			cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		}
 		seenIDs[cp.Meta.ID] = true
 		if normRole == RoleContext {
 			for i := range cp.Meta.Declares {
@@ -1002,6 +1022,9 @@ func (r Record) RenderForIndex() string {
 	}
 	if r.Meta.SupersededBy != "" {
 		lines = append(lines, "Superseded by: "+r.Meta.SupersededBy)
+	}
+	if r.Meta.Type == RecordTypePlan {
+		lines = append(lines, planIndexLines(r.Meta)...)
 	}
 	lines = append(lines, "", strings.TrimSpace(r.Body))
 	return strings.Join(lines, "\n")
@@ -1145,6 +1168,9 @@ func (r Record) RenderForPR() string {
 
 // ValidateRecord checks structural validity of an OKF record.
 func ValidateRecord(r Record) []string {
+	if r.Meta.Type == RecordTypePlan {
+		return validatePlan(r)
+	}
 	var errs []string
 	if r.Meta.Type != RecordTypeDecision && r.Meta.Type != RecordTypeLesson {
 		errs = append(errs, fmt.Sprintf("type must be decision or lesson, got %q", r.Meta.Type))
@@ -1205,6 +1231,11 @@ func intentRoots(repoDir string) []string {
 	if err != nil {
 		return []string{"knowledge"}
 	}
+	return intentRootsFromYAML(raw)
+}
+
+// intentRootsFromYAML is intentRoots for the bytes of an intent.yaml.
+func intentRootsFromYAML(raw []byte) []string {
 	var parsed struct {
 		Paths []string `yaml:"paths"`
 	}

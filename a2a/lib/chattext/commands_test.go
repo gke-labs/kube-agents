@@ -169,7 +169,7 @@ func TestFeedbackLinksAreTheOnesThePersonasHandOut(t *testing.T) {
 	if FeedbackTrackerURL != "https://github.com/gke-labs/kube-agents/issues" {
 		t.Errorf("tracker = %q", FeedbackTrackerURL)
 	}
-	if FeedbackFormURL != "https://gke-labs.github.io/kube-agents/feedback" {
+	if FeedbackFormURL != "https://kubeagents.dev/feedback" {
 		t.Errorf("form short link = %q", FeedbackFormURL)
 	}
 }
@@ -190,5 +190,21 @@ func TestIsFeedbackSummaryCommand(t *testing.T) {
 	}
 	if IsCommand("/feedback summary please") {
 		t.Error("IsCommand(\"/feedback summary please\") = true; with more text it is the agent's turn")
+	}
+}
+
+func TestIsNewCommand(t *testing.T) {
+	for _, s := range []string{"/new", "  /NEW  ", "/reset", "/Reset", "/hermes new", "/hermes  RESET"} {
+		if !IsNewCommand(s) {
+			t.Errorf("IsNewCommand(%q) = false, want true", s)
+		}
+		if !IsCommand(s) {
+			t.Errorf("IsCommand(%q) = false: a choice must never send it", s)
+		}
+	}
+	for _, s := range []string{"/new please", "/newer", "new", "reset", "/reset all", "/hermes", "/hermes newx", "/hermes new now", "please /new"} {
+		if IsNewCommand(s) {
+			t.Errorf("IsNewCommand(%q) = true, want false", s)
+		}
 	}
 }

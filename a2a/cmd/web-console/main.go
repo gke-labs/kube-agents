@@ -127,16 +127,23 @@ const (
 	// chart from platformAgent.integration. The page lists them as the
 	// targets the agent can open pull requests on; nothing here grants
 	// access, the credential proxy does.
+	// The chart renders it only for a console with no Kubernetes client
+	// (webConsole.environment.enabled false). A console with one reads the
+	// list from the PlatformAgent and uses this only until that read works.
 	envGitOpsRepos = "GITOPS_REPOS"
-	// maxGitOpsRepos bounds the list read from the environment.
-	maxGitOpsRepos = 50
 	// The Bitbucket providers repositoryURL browses on their own rules:
 	// Bitbucket Cloud on bitbucket.org, and Data Center, which has no default
 	// host, on its project and repository path.
 	providerBitbucket           = "bitbucket"
 	providerBitbucketDataCenter = "bitbucket-datacenter"
+	providerAzureDevOps         = "azure-devops"
 	bitbucketCloudHost          = "bitbucket.org"
 	bitbucketDataCenterRepoPath = "/projects/%s/repos/%s"
+	azureDevOpsHost             = "dev.azure.com"
+	azureDevOpsRepoPath         = "/%s/%s/_git/%s"
+	azureDevOpsGitSegment       = "_git"
+	azureDevOpsPathSegments     = 3
+	azureDevOpsGitURLSegments   = 4
 
 	// turnTimeout matches the in-tree callers of the same endpoint
 	// (session_kv_server.py's _start_agent_turn): a diagnostic turn that
@@ -270,6 +277,9 @@ type config struct {
 	AgentRoles       []string
 	ChatPlatform     string
 	Repositories     []repositoryInfo
+	// RepositoriesCut is how many entries of GITOPS_REPOS lay past
+	// maxRepositoriesCount and were not read.
+	RepositoriesCut int
 
 	// What GET /api/environment reports about the install; see environment.go.
 	ChartVersion      string
@@ -293,6 +303,9 @@ type config struct {
 	// (webConsole.gateway.hosts); empty leaves the console port-forward
 	// only. See gateway.go.
 	GatewayHosts map[string]bool
+	// SignOutURL is where the page's "Sign out" link goes
+	// (webConsole.gateway.signOutUrl); empty shows no link. See gateway.go.
+	SignOutURL string
 }
 
 func loadConfig() config {
@@ -311,7 +324,6 @@ func loadConfig() config {
 		AgentGSA:         os.Getenv(envAgentGSA),
 		AgentRoles:       splitList(os.Getenv(envAgentRoles), agentRolesSeparator),
 		ChatPlatform:     strings.TrimSpace(os.Getenv(envChatPlatform)),
-		Repositories:     parseRepositories(os.Getenv(envGitOpsRepos)),
 
 		ChartVersion:      strings.TrimSpace(os.Getenv(envKubeAgentsChartVersion)),
 		AppVersion:        strings.TrimSpace(os.Getenv(envKubeAgentsAppVersion)),
@@ -326,6 +338,7 @@ func loadConfig() config {
 		ReleaseRepo:   envOr(envReleaseRepo, defaultReleaseRepo),
 		GitHubAPIBase: gitHubAPIBase,
 	}
+	cfg.Repositories, cfg.RepositoriesCut = parseRepositories(os.Getenv(envGitOpsRepos))
 	if !releaseRepoPat.MatchString(cfg.ReleaseRepo) {
 		log.Printf(logPrefix+"%s=%q is not owner/name; using %s", envReleaseRepo, cfg.ReleaseRepo, defaultReleaseRepo)
 		cfg.ReleaseRepo = defaultReleaseRepo
@@ -353,21 +366,28 @@ func transportWithCA(ca []byte) http.RoundTripper {
 }
 
 // parseRepositories reads GITOPS_REPOS. A malformed value yields an empty
-// list and a log line, never a crash: the list is informational.
-func parseRepositories(raw string) []repositoryInfo {
+// list and a log line, never a crash: the list is informational. It reads
+// maxRepositoriesCount entries and returns how many more the value held, so
+// the cut is logged here and shown on the page.
+func parseRepositories(raw string) ([]repositoryInfo, int) {
 	out := []repositoryInfo{}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return out
+		return out, 0
 	}
 	var listed []repositoryInfo
 	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
 		log.Printf(logPrefix+"%s is not a JSON list of repositories; ignoring it: %v", envGitOpsRepos, err)
-		return out
+		return out, 0
 	}
+	cut := 0
 	for _, r := range listed {
 		r.Repository = strings.TrimSpace(r.Repository)
 		if r.Repository == "" {
+			continue
+		}
+		if len(out) >= maxRepositoriesCount {
+			cut++
 			continue
 		}
 		if r.Provider == "" {
@@ -383,11 +403,11 @@ func parseRepositories(raw string) []repositoryInfo {
 			r.URL = repositoryURL(r)
 		}
 		out = append(out, r)
-		if len(out) >= maxGitOpsRepos {
-			break
-		}
 	}
-	return out
+	if cut > 0 {
+		log.Printf(logPrefix+"%s holds %d repositories more than the %d the console reads; they are not shown", envGitOpsRepos, cut, maxRepositoriesCount)
+	}
+	return out, cut
 }
 
 // repositoryURL is the browse URL for a repository the chart declared, in
@@ -403,7 +423,7 @@ func repositoryURL(r repositoryInfo) string {
 	browseScheme := ""
 	if scheme, _, isURL := strings.Cut(repo, "://"); isURL {
 		web := browseSchemes[strings.ToLower(scheme)]
-		if web && r.Provider != providerBitbucketDataCenter {
+		if web && r.Provider != providerBitbucketDataCenter && r.Provider != providerAzureDevOps {
 			return repo
 		}
 		u, err := url.Parse(repo)
@@ -418,7 +438,9 @@ func repositoryURL(r repositoryInfo) string {
 		}
 	} else if m := scpRemotePattern.FindStringSubmatch(repo); m != nil && !portPathPattern.MatchString(m[2]) {
 		host, repo = browseHost(r.Provider, m[1]), m[2]
-	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") && (host == "" || browseHost(r.Provider, first) == host) {
+	} else if first, rest, ok := strings.Cut(repo, "/"); ok && strings.Contains(first, ".") && strings.Contains(rest, "/") &&
+		((host == "" && (r.Provider != providerAzureDevOps || browseHost(r.Provider, first) == azureDevOpsHost)) ||
+			(host != "" && browseHost(r.Provider, first) == host)) {
 		host, repo = browseHost(r.Provider, first), rest
 	}
 	scheme := "https"
@@ -430,6 +452,8 @@ func repositoryURL(r repositoryInfo) string {
 			return ""
 		case providerBitbucket:
 			host = bitbucketCloudHost
+		case providerAzureDevOps:
+			host = azureDevOpsHost
 		default:
 			host = "github.com"
 		}
@@ -449,6 +473,18 @@ func repositoryURL(r repositoryInfo) string {
 		}
 		return scheme + "://" + host + fmt.Sprintf(bitbucketDataCenterRepoPath, project, slug)
 	}
+	if r.Provider == providerAzureDevOps {
+		parts := strings.Split(strings.Trim(repo, "/"), "/")
+		if len(parts) == azureDevOpsGitURLSegments && parts[2] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[1], parts[3]}
+		} else if len(parts) == azureDevOpsPathSegments && parts[1] == azureDevOpsGitSegment {
+			parts = []string{parts[0], parts[2], parts[2]}
+		}
+		if len(parts) != azureDevOpsPathSegments || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return ""
+		}
+		return scheme + "://" + host + fmt.Sprintf(azureDevOpsRepoPath, parts[0], parts[1], parts[2])
+	}
 	return scheme + "://" + host + "/" + strings.Trim(repo, "/")
 }
 
@@ -457,9 +493,10 @@ func repositoryURL(r repositoryInfo) string {
 // operator's k8s-operator/api/v1alpha1/gitprovider.go, which folds a host the
 // same way (canonicalHost): keep the two in step.
 var providerHostSpellings = map[string][]string{
-	"github":          {"github.com", "www.github.com", "ssh.github.com"},
-	"gitlab":          {"gitlab.com", "www.gitlab.com"},
-	providerBitbucket: {bitbucketCloudHost, "www.bitbucket.org"},
+	"github":            {"github.com", "www.github.com", "ssh.github.com"},
+	"gitlab":            {"gitlab.com", "www.gitlab.com"},
+	providerBitbucket:   {bitbucketCloudHost, "www.bitbucket.org"},
+	providerAzureDevOps: {azureDevOpsHost},
 }
 
 // browseHost is host as the operator reads it for provider: lowercased (a
@@ -505,7 +542,10 @@ type server struct {
 	cfg config
 	// identity checks the ingress gateway's login token on a listed host;
 	// nil without webConsole.gateway.identityToken. See identitytoken.go.
-	identity      *tokenVerifier
+	identity *tokenVerifier
+	// door sends turns on the console door (consoledoor.go); nil keeps them
+	// on the agent API door.
+	door          *consoleDoor
 	client        *http.Client
 	createTimeout time.Duration
 
@@ -556,6 +596,11 @@ type server struct {
 	cachedRepos    []repositoryInfo
 	cachedTopology string
 	cachedForges   []forgeInfo
+	// cachedNotice says why the cached list may be incomplete or out of
+	// date; empty when it is the PlatformAgent's list as last read.
+	cachedNotice string
+	// cachedUnread is true while the last read of the PlatformAgent failed.
+	cachedUnread bool
 
 	// patchesMu guards the dynamically loaded / updated applied PRs & patches.
 	patchesMu        sync.RWMutex
@@ -704,8 +749,18 @@ type statusResponse struct {
 	Project      string         `json:"project"`
 	Location     string         `json:"location"`
 	ChatPlatform string         `json:"chat_platform,omitempty"`
+	SignOutURL   string         `json:"sign_out_url,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
+	// Door is where this console sends its turns: "gateway" with
+	// webConsole.gatewayTurns on (the A2A gateway's console door), else
+	// "agent-api". The page reads it to say what it is talking to.
+	Door string `json:"door"`
 }
+
+const (
+	doorGateway  = "gateway"
+	doorAgentAPI = "agent-api"
+)
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
@@ -725,8 +780,18 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Project:      s.cfg.ProjectID,
 		Location:     s.cfg.Location,
 		ChatPlatform: s.cfg.ChatPlatform,
+		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
+		Door:         s.doorName(),
 	})
+}
+
+// doorName is the status's door: the gateway's when the console door is on.
+func (s *server) doorName() string {
+	if s.door != nil {
+		return doorGateway
+	}
+	return doorAgentAPI
 }
 
 // recentSession is the subset of a Hermes session row the page shows.
@@ -743,9 +808,18 @@ type recentSession struct {
 	Console      bool            `json:"console"`
 	Kind         string          `json:"kind"`
 	Summary      *sessionSummary `json:"summary,omitempty"`
+	// Report, on a channel post with the console door on, is the run's
+	// report, shown in place of a transcript.
+	Report *doorReport `json:"report,omitempty"`
 }
 
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
+	if s.door != nil {
+		// The console door is on: the person's console conversations
+		// from the gateway.
+		s.doorRecentSessions(w, r)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
@@ -855,6 +929,11 @@ func (s *server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		after = v
+	}
+	if s.door != nil {
+		// The console door is on: the thread is the gateway's conversation.
+		s.doorSessionMessages(w, r, sid, after)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), messagesTimeout)
 	defer cancel()
@@ -992,6 +1071,10 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurn(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)
@@ -1591,6 +1674,11 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.GatewayHosts = gatewayHosts
+	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.SignOutURL = signOutURL
 	if cfg.APIServerKey == "" {
 		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
 	}
@@ -1608,6 +1696,15 @@ func main() {
 		}
 		go s.identity.warm(context.Background())
 	}
+	// A door connection closed for good never reconnects, so every turn
+	// would fail until a restart: exit non-zero so the pod restarts with a
+	// fresh one, as the cap verifier does on the same close.
+	if s.door, err = newConsoleDoorFromEnv(func(err error) {
+		log.Fatalf(logPrefix+"console door: the bus connection closed for good and will not reconnect; exiting so the pod restarts: %v", err)
+	}); err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	defer s.door.close()
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,

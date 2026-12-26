@@ -1,0 +1,36 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/teambinding-policy.yaml — do not edit by hand; run `make chart-sync`.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-teambinding
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["teambindings", "teambindings/*"]
+  variables:
+    - name: principals
+      expression: {{ .Values.admissionPolicy.teamBindingPrincipals | default list | toJson | quote }}
+  validations:
+    - expression: "request.userInfo.username in variables.principals"
+      message: "only a principal on the install's list (the chart value admissionPolicy.teamBindingPrincipals) may create or change a TeamBinding"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-teambinding
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-teambinding
+  validationActions: ["Deny"]
+{{- end }}

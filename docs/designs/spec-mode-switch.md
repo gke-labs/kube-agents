@@ -223,7 +223,7 @@ Under the view a session reads clusters with the platform agent's broker scope, 
 
 Skipping that check is accepted, for now, because what it opens is bounded:
 
-- every `kubectl` call goes through `<agent>-kube-proxy`'s `read-only-dry-run` policy with `Secret` values redacted;
+- every `kubectl` call goes through `<agent>-kube-proxy`'s `read-only-dry-run` policy with `Secret` and Config Connector node metadata values redacted;
 - `gcloud` goes through the broker's `session` role, reads only;
 - the gateway's ingress allowlist still decides who reaches a session at all;
 - where the CR sets no allowlist for the platform agent, which is the default, a chat requester the ingress admits is admitted to a `platform` delegation too, so the two gates already agree.

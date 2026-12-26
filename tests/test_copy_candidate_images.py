@@ -360,13 +360,15 @@ class CopyCandidateImagesWorkflowTest(unittest.TestCase):
         self.assertEqual(self.publish["env"]["CANDIDATE_REGISTRY_PREFIX"], self.job["env"]["CANDIDATE_REGISTRY_PREFIX"])
         auth_action = "google-github-actions/auth"
         (copy_auth,) = [step for step in self.job["steps"] if str(step.get("uses", "")).split("@")[0] == auth_action]
-        publish_auths = [
-            step
-            for job in self.publish["jobs"].values()
-            for step in job["steps"]
-            if str(step.get("uses", "")).split("@")[0] == auth_action
-        ]
-        self.assertEqual(len(publish_auths), len(self.publish["jobs"]))
+        # A job may re-authenticate (e.g. publish-agents refreshes its access
+        # token before signing); every job must hold at least one auth step and
+        # every one must match copy-candidate-images.yml.
+        publish_auths = []
+        for name, job in self.publish["jobs"].items():
+            job_auths = [step for step in job["steps"] if str(step.get("uses", "")).split("@")[0] == auth_action]
+            with self.subTest(job=name):
+                self.assertGreaterEqual(len(job_auths), 1)
+            publish_auths.extend(job_auths)
         for step in publish_auths:
             self.assertEqual(step["uses"], copy_auth["uses"])
             self.assertEqual(step["with"], copy_auth["with"])

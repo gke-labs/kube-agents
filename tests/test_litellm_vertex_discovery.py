@@ -341,5 +341,17 @@ class TestChartWiring(unittest.TestCase):
         self.assertIn("$vertexDiscoverySource", template.split("$checksumInput :=")[1].splitlines()[0])
 
 
+
+    def test_discovery_cache_uses_short_ttl_on_failure_or_unverified(self) -> None:
+        mod, _ = _load_module()
+        cache = mod._DiscoveryCache(ttl_seconds=600.0)
+        with (
+            mock.patch.object(mod, "_get_gcp_access_token", return_value=""),
+            mock.patch.object(mod, "discover_from_litellm_registry", return_value=[]),
+        ):
+            payload = cache.get_or_refresh()
+        self.assertEqual(payload["source"], mod.SOURCE_NONE)
+        self.assertEqual(cache._active_ttl, mod.DISCOVERY_FAILURE_CACHE_TTL_SECONDS)
+
 if __name__ == "__main__":
     unittest.main()

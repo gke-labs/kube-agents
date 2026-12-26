@@ -164,6 +164,12 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	if mutate != nil {
 		mutate(sched)
 	}
+	// A migrated run must name a cluster (migratedClusterProblem), so a
+	// migrated schedule that names no target gets a profile pinned to one,
+	// as an install's cluster agent is.
+	if migratedLabelled(sched) && len(sched.Spec.Parameters) == 0 {
+		profile.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	}
 	objs := []client.Object{&profile, sched}
 	if withAgent {
 		objs = append(objs, scheduleAgent())
@@ -182,7 +188,16 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 		CreatorPolicySignalled: func() bool { return true },
 		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
 	policy, binding := shippedCreatorPolicy(t)
-	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
+	// The policy takes the namespace's ScheduleRunners as its param (#9233),
+	// so that list is in place too: this reader holds no PlatformAgent, so the
+	// list it expects is empty.
+	// The provenance policy in place too, installed before any schedule, so
+	// a migrated schedule that passes everything else is admitted.
+	prov, provBinding := shippedProvenancePolicy(t)
+	prov.UID = testProvenancePolicyUID
+	prov.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
+	provBinding.CreationTimestamp = metav1.NewTime(provenancePolicyCreated)
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding, prov, provBinding, testRunners(sched.Namespace)).Build()
 	return f
 }
 
@@ -799,6 +814,83 @@ func TestAgentScheduleNotAcceptedFiresNothing(t *testing.T) {
 	}
 }
 
+// A built-in schedule's profile is held to a tier of the unattended mode by
+// its mode (#9769): a Tier resource the operator rendered at that mode fires,
+// as the built-in unattended does. One rendered interactive, or listed but
+// not yet rendered with a mode, doesn't.
+func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
+	cluster := func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Parameters = map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod"}
+	}
+	// The Tier resource itself, as an install holds it: the profile as stored
+	// carries no tier modes, so the schedule check reads them from the Tiers
+	// as the profile's renderers do. mode "" is no Tier at all.
+	for _, tc := range []struct {
+		name, mode string
+		mutate     func(*agentv1alpha1.AgentSchedule)
+		pinned     bool
+		script     bool
+		fires      bool
+	}{
+		{name: "a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, mutate: cluster, fires: true},
+		{name: "a Tier of the unattended mode, on a pinned profile", mode: tierModeUnattended, pinned: true, fires: true},
+		// A run naming no cluster gets its report credential at the tier's
+		// mode, so a Tier resource of the unattended mode takes it too.
+		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, fires: true},
+		// A script run's credential is re-verified by the worker with no tier
+		// table, so a script schedule there still needs a cluster.
+		{name: "a script at a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended, script: true},
+		{name: "a script at a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, script: true, mutate: cluster, fires: true},
+		{name: "a Tier of the interactive mode", mode: tierModeInteractive, mutate: cluster},
+		{name: "no Tier", mode: "", mutate: cluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutate := tc.mutate
+			if tc.script {
+				mutate = func(s *agentv1alpha1.AgentSchedule) {
+					s.Spec.Prompt, s.Spec.Script = "", "stall-watch"
+					if tc.mutate != nil {
+						tc.mutate(s)
+					}
+				}
+			}
+			f := newScheduleFixture(t, mutate, agentv1alpha1.AgentProfileTierRead, "nightly")
+			if tc.script {
+				f.listScripts(t, "stall-watch")
+			}
+			var p agentv1alpha1.AgentProfile
+			if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode != "" {
+				tier := testTier("nightly", tc.mode)
+				tier.Namespace = "kubeagents-system"
+				if err := f.c.Create(context.Background(), &tier); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pinned {
+				p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+			}
+			if err := f.c.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+			f.at(t, hourAt(1, 0))
+			f.at(t, hourAt(2, 0))
+			c := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+			if tc.fires {
+				if len(f.gw.sends) == 0 || c == nil || c.Reason == agentScheduleReasonProfileDisallowed {
+					t.Fatalf("sends = %v, Accepted = %+v; want it fired", f.gw.sends, c)
+				}
+				return
+			}
+			if len(f.gw.sends) != 0 || c == nil || c.Reason != agentScheduleReasonProfileDisallowed {
+				t.Fatalf("sends = %v, Accepted = %+v; want none and reason %s", f.gw.sends, c, agentScheduleReasonProfileDisallowed)
+			}
+		})
+	}
+}
+
 // A schedule outside an install's namespace never fires.
 func TestAgentScheduleWithNoPlatformAgentFiresNothing(t *testing.T) {
 	f := newScheduleFixtureWith(t, nil, false)
@@ -1294,6 +1386,141 @@ func TestAgentScheduleALongerScheduleDeadlineIsLostAtTheProfiles(t *testing.T) {
 	f.at(t, hourAt(6, 51))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
 		t.Fatalf("status = %+v; want Lost past the profile's 30 minutes plus grace", s.Status)
+	}
+}
+
+// clearRecordedDeadline drops the run's recorded deadline from status, as a
+// run accepted by an operator without the field has it, and as an older
+// operator's full status write leaves it.
+func (f *scheduleFixture) clearRecordedDeadline(t *testing.T) {
+	t.Helper()
+	s := f.get(t)
+	s.Status.ActiveTaskDeadlineSeconds = nil
+	if err := f.c.Status().Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A profile's deadline lowered while a run is in flight doesn't get the run
+// recorded Lost: the dispatcher set the task's deadline at the offer, so the
+// run still has two hours, and Forbid holds (#8284).
+func TestAgentScheduleALoweredProfileDeadlineDoesNotLoseARunInFlight(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the queue, Job start and the profile's 7200", d)
+	}
+	f.at(t, hourAt(6, 20))
+	f.setProfileDeadline(t, 900)
+	for _, when := range []time.Time{hourAt(6, 21), hourAt(6, 40), hourAt(8, 19)} {
+		f.at(t, when)
+		if s := f.get(t); s.Status.ActiveTaskID == "" {
+			t.Fatalf("at %s the run was Lost against the lowered profile; it was given two hours", when.Format("15:04"))
+		}
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskDeadlineSeconds != nil {
+		t.Fatalf("status = %+v; want Lost past the deadline it was given, and the deadline cleared", s.Status)
+	}
+}
+
+// A profile's deadline raised while a run is in flight doesn't keep the run
+// alive past the deadline it was given, when the dispatcher has ended it.
+func TestAgentScheduleARaisedProfileDeadlineIsLostAtTheGivenDeadline(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 20))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 49))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline it was given, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 51))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the 30 minutes it was given", s.Status)
+	}
+}
+
+// A profile's deadline raised while the run may still be queued is taken up:
+// the dispatcher's offer, which may come after the edit, gives the run the
+// raised deadline, so the run isn't recorded Lost before it ends.
+func TestAgentScheduleADeadlineRaisedWhileQueuedIsTakenUp(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the raised profile's, taken up inside the queue and Job start", d)
+	}
+	f.at(t, hourAt(8, 19))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline the offer could have given it")
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the raised deadline plus grace", s.Status)
+	}
+}
+
+// A profile's deadline lowered while the run may still be queued doesn't
+// shorten the recorded one: the run is at worst recorded Lost late.
+func TestAgentScheduleADeadlineLoweredWhileQueuedKeepsTheRecorded(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want it kept", d)
+	}
+}
+
+// A run with no recorded deadline, accepted by an operator that doesn't
+// record one (an upgrade mid-run) or left without it by one (a rollback, whose
+// status write drops the field), is judged as before: against the profile's
+// current deadline.
+func TestAgentScheduleARunWithNoRecordedDeadlineUsesTheProfiles(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.clearRecordedDeadline(t)
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 34))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the profile's current deadline, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 36))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's current 15 minutes", s.Status)
+	}
+	// The next run records its deadline again.
+	f.at(t, hourAt(6, 37))
+	f.at(t, hourAt(6, 0).Add(24*time.Hour))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+900 {
+		t.Fatalf("recorded deadline = %v; want the next run's own", d)
 	}
 }
 
@@ -2312,5 +2539,30 @@ func TestTheCapDoesNotCountAUserScheduleOnAScriptsOnlyProfile(t *testing.T) {
 	f.at(t, hourAt(1, 45))
 	if c := acceptedOf(t, f); c == nil || c.Reason != agentScheduleReasonUserDeferred {
 		t.Fatalf("Accepted = %+v, want admitted: the schedule on a scriptsOnly profile took a place", c)
+	}
+}
+
+// With a newer PlatformAgent beside the install (parked: the oldest is the
+// active agent), a schedule is judged against the active agent, whichever
+// one a list returns first. The newer one's name sorts first, so taking the
+// list's first item would read the install's built-in schedule as not the
+// operator's and fire nothing.
+func TestAScheduleIsJudgedAgainstTheActiveAgentBesideANewerOne(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	newer := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{
+		Name: "aaa-newer", Namespace: "kubeagents-system", UID: "newer-uid",
+		CreationTimestamp: metav1.NewTime(scheduleCreated.Add(time.Hour)),
+	}}
+	if err := f.c.Create(context.Background(), newer); err != nil {
+		t.Fatal(err)
+	}
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("Accepted = %+v; the active agent's built-in schedule must stay accepted beside a newer agent", cond)
+	}
+	if len(f.gw.subs) != 1 || f.gw.subs[0].Trigger.Origin != "builtin" {
+		t.Fatalf("submissions = %+v; want the one built-in run", f.gw.subs)
 	}
 }

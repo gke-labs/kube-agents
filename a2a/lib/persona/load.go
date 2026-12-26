@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -116,9 +117,13 @@ func (l *loader) load() *Persona {
 		// grants, never the persona. It is decoded beside the manifest,
 		// from the file as written, so the rest is still checked and every
 		// other error keeps its place in the file.
+		// The optional block is decoded beside it too, and read key by key
+		// (optional), so an unknown key there is a persona ahead of its
+		// worker rather than a refusal.
 		var m struct {
 			Manifest
-			Tier json.RawMessage `json:"tier"`
+			Tier     json.RawMessage            `json:"tier"`
+			Optional map[string]json.RawMessage `json:"optional"`
 		}
 		if err := yaml.UnmarshalStrict(data, &m); err != nil {
 			l.add(ManifestFile, "", "%v", err)
@@ -127,6 +132,7 @@ func (l *loader) load() *Persona {
 		if m.Tier != nil {
 			l.add(ManifestFile, "tier", "is not a persona field: which tiers a profile may run is decided by its AgentProfile, not its persona")
 		}
+		p.Manifest.Optional, p.IgnoredOptional = l.optional(m.Optional)
 	}
 	if data, ok := l.read(MCPFile, false); ok {
 		p.MCP = l.mcp(data)
@@ -305,7 +311,7 @@ func (l *loader) skill(rel, name string) (Skill, bool) {
 		l.add(file, "frontmatter", "%v", err)
 		return s, false
 	}
-	// The file ships verbatim, and Claude Code reads keys such as
+	// The file ships verbatim, and a harness can read keys such as
 	// allowed-tools and hooks from it: a skill could grant what the persona
 	// withholds. Only inert keys pass.
 	for _, key := range sortedKeys(meta) {
@@ -409,6 +415,84 @@ func (l *loader) mcp(data []byte) MCP {
 	return m
 }
 
+// optional reads the manifest's optional block key by key. A key that names
+// a top-level manifest field, or tier, is refused whatever the mode: a field
+// that grants or limits authority is never optional, and one an older worker
+// knows at the top level must stay there, where that worker checks it. A key
+// outside OptionalKeys is refused under StrictOptional and otherwise ignored,
+// as a persona ahead of its worker. It returns the block and the keys this
+// worker doesn't act on, sorted.
+func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
+	var o Optional
+	var ignored []string
+	top := manifestKeys()
+	for _, key := range sortedKeys(raw) {
+		field := "optional." + key
+		// The decoder matches a field's name by Unicode case folding (Tools
+		// is tools), so the check does too.
+		if reservedOptionalKey(key, top) {
+			l.add(ManifestFile, field, "is not an optional field: a persona field that grants or limits authority, and every field a worker checks at the top level, is set at the top level, never under optional")
+			continue
+		}
+		// The block doesn't nest. Validating says so by name; a worker
+		// ignores it as it ignores any key it doesn't know, as workers before
+		// this check did, so a persona that loaded on the release before
+		// still loads (#9721). Nothing reads an inner block either way.
+		if strings.EqualFold(key, "optional") {
+			if l.opts.StrictOptional {
+				l.add(ManifestFile, field, "can't hold another optional block: the optional fields go directly under optional")
+			} else {
+				ignored = append(ignored, key)
+			}
+			continue
+		}
+		if !slices.Contains(OptionalKeys, key) {
+			if l.opts.StrictOptional {
+				l.add(ManifestFile, field, "is not a known optional field (%s); adding one is a deliberate change to persona.OptionalKeys",
+					strings.Join(OptionalKeys, ", "))
+			} else {
+				ignored = append(ignored, key)
+			}
+			continue
+		}
+		switch key {
+		case "maxOutputTokens":
+			var n int
+			if err := json.Unmarshal(raw[key], &n); err != nil || n < 1 {
+				l.add(ManifestFile, field, "is not a positive whole number")
+				continue
+			}
+			o.MaxOutputTokens = &n
+		}
+		if !slices.Contains(HonouredOptionalKeys, key) {
+			ignored = append(ignored, key)
+		}
+	}
+	return o, ignored
+}
+
+// reservedOptionalKey reports whether key names tier or a top-level manifest
+// field, under the decoder's own match: Unicode case folding
+// (strings.EqualFold), as encoding/json matches a key to a field.
+func reservedOptionalKey(key string, top []string) bool {
+	return strings.EqualFold(key, "tier") || slices.ContainsFunc(top, func(name string) bool { return strings.EqualFold(key, name) })
+}
+
+// manifestKeys are the top-level keys of persona.yaml, from Manifest's JSON
+// names, so a field added there is refused under optional with no list to
+// keep in step.
+func manifestKeys() []string {
+	var keys []string
+	t := reflect.TypeOf(Manifest{})
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+	return keys
+}
+
 func (l *loader) validateMCP(m MCP) {
 	for _, name := range sortedKeys(m.Servers) {
 		s := m.Servers[name]
@@ -486,6 +570,53 @@ func (l *loader) validateManifest(m *Manifest, mcp MCP) {
 		if !harnessRE.MatchString(h) {
 			l.add(ManifestFile, "harness."+h, "is not a harness name")
 		}
+	}
+	if m.Answer != nil {
+		l.validateAnswer(*m.Answer)
+	}
+}
+
+// The answer contract's bounds: enough for a persona's verdict lines, few
+// and short enough that each is a line a person wrote, not a pattern.
+const (
+	maxAnswerOpenings     = 8
+	maxAnswerOpeningBytes = 80
+)
+
+// validateAnswer checks an answer contract. Each opening is compared as the
+// worker compares it (OpensAsDeclared), so one it could never match is
+// refused here rather than refusing every answer at run time: empty, with
+// surrounding space, an invisible character anywhere or a line break, holding
+// emphasis, or starting with a quote mark.
+func (l *loader) validateAnswer(a Answer) {
+	switch {
+	case len(a.OpensWith) == 0:
+		l.add(ManifestFile, "answer.opensWith", "is required in answer and needs at least one opening")
+	case len(a.OpensWith) > maxAnswerOpenings:
+		l.add(ManifestFile, "answer.opensWith", "has %d openings; the limit is %d", len(a.OpensWith), maxAnswerOpenings)
+	}
+	seen := map[string]bool{}
+	for i, o := range a.OpensWith {
+		field := fmt.Sprintf("answer.opensWith[%d]", i)
+		switch {
+		case o == "":
+			l.add(ManifestFile, field, "is empty")
+		case len(o) > maxAnswerOpeningBytes:
+			l.add(ManifestFile, field, "is %d bytes; the limit is %d", len(o), maxAnswerOpeningBytes)
+		case strings.ContainsAny(o, "\r\n"):
+			l.add(ManifestFile, field, "%q holds a line break; an opening is the start of one line", o)
+		case strings.TrimSpace(o) != o:
+			l.add(ManifestFile, field, "%q starts or ends with space, which the worker trims from the answer's line", o)
+		case strings.ContainsAny(o, answerInvisibles):
+			l.add(ManifestFile, field, "%q holds an invisible character (a byte-order mark or zero-width character), which an answer the model writes won't carry where the opening does", o)
+		case strings.ContainsAny(o, "*_"):
+			l.add(ManifestFile, field, "%q holds '*' or '_', which the worker drops from the answer's line", o)
+		case strings.ContainsAny(o[:1], AnswerOpeningMarks) || strings.HasPrefix(o, "\u201c"):
+			l.add(ManifestFile, field, "%q starts with a mark the worker drops from the answer's line (%s)", o, AnswerOpeningMarks)
+		case seen[o]:
+			l.add(ManifestFile, field, "%q repeats", o)
+		}
+		seen[o] = true
 	}
 }
 

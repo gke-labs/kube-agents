@@ -42,8 +42,7 @@ func (a *adapter) capabilityRefusal(ctx context.Context, nc *nats.Conn, origin *
 		// The rollout window, and the only one: a gateway that predates
 		// the mint publishes `grants: null`. Loud, because an install
 		// left here has the control switched off.
-		a.log.Warn("task carries no capability and A2A_CAPABILITY_REQUIRED is false; executing unauthorized",
-			"task", a.cfg.TaskID)
+		a.log.Warn("task carries no capability and A2A_CAPABILITY_REQUIRED is false; executing unauthorized")
 		return ""
 	case !present:
 		return "reason: capability-refused - the submission carries no capability"
@@ -56,7 +55,7 @@ func (a *adapter) capabilityRefusal(ctx context.Context, nc *nats.Conn, origin *
 	// The client rides out a verifier it cannot reach for its reach
 	// window (capability.DefaultReachWindow) before refusing, and says so
 	// here when that wait is what let the check through.
-	client.Log = a.log.With("task", a.cfg.TaskID)
+	client.Log = a.log
 	if err := client.Check(ctx, ref, capability.VerbTaskExecute, a.cfg.Scope); err != nil {
 		// A check ended by its caller (a SIGTERM inside the window) never
 		// heard from the verifier either way, and Check reports that as
@@ -64,17 +63,17 @@ func (a *adapter) capabilityRefusal(ctx context.Context, nc *nats.Conn, origin *
 		// as a verifier outage; the caller decides the outcome.
 		if ctx.Err() != nil {
 			a.log.Info("capability check stopped before the verifier answered",
-				"task", a.cfg.TaskID, "verb", capability.VerbTaskExecute, "cause", context.Cause(ctx))
+				"verb", capability.VerbTaskExecute, "cause", context.Cause(ctx))
 			return "reason: capability-refused - " + capability.Reason(err)
 		}
 		// capability.Reason carries the rule the verifier named, which
 		// never quotes anything the caller supplied.
 		a.log.Warn("capability refused this task",
-			"task", a.cfg.TaskID, "verb", capability.VerbTaskExecute,
+			"verb", capability.VerbTaskExecute,
 			"resource", a.cfg.Scope, "reason", capability.Reason(err))
 		return "reason: capability-refused - " + capability.Reason(err)
 	}
 	a.log.Info("capability permits this task",
-		"task", a.cfg.TaskID, "verb", capability.VerbTaskExecute, "resource", a.cfg.Scope)
+		"verb", capability.VerbTaskExecute, "resource", a.cfg.Scope)
 	return ""
 }

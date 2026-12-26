@@ -86,11 +86,13 @@ const (
 	holdingUnattended       = "unattended"
 	holdingChildInteractive = "child of an interactive chain"
 	holdingChildUnattended  = "child of an unattended chain"
+	holdingScriptShare      = "script-share run"
 )
 
 // overCapReport is, for the over-cap stalled durables, the cap each one's
 // oldest waiting submission was last refused by (reserve's names: profile
-// concurrency, install ceiling, or the free slots reserved for other kinds),
+// concurrency, the script share, install ceiling, or the free slots reserved
+// for other kinds),
 // and the tasks holding slots, counted by kind and side.
 func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[string]int) {
 	stalled := make(map[string]bool, len(durables))
@@ -112,6 +114,8 @@ func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[st
 	held := map[string]int{}
 	for _, h := range d.active {
 		switch {
+		case h.inScriptShare:
+			held[holdingScriptShare]++
 		case h.kind == lib.SubmitKindChild && h.unattendedChain:
 			held[holdingChildUnattended]++
 		case h.kind == lib.SubmitKindChild:
@@ -143,6 +147,7 @@ func (d *Dispatcher) clearWaiting(hk holdKey) {
 	defer d.mu.Unlock()
 	delete(d.waiting, hk)
 	delete(d.jobRefusals, hk)
+	delete(d.heldNoticed, hk)
 }
 
 // Health reports the current state.
@@ -181,6 +186,13 @@ func (d *Dispatcher) Health() Health {
 		}
 		if age := now.Sub(w.queued); age > h.OldestWait[w.durable] {
 			h.OldestWait[w.durable] = age
+		}
+	}
+	// A hold notice's mark goes with its task: one neither waiting (its
+	// entry just forgotten, or cleared) nor held here has left the queue.
+	for hk := range d.heldNoticed {
+		if _, waiting := d.waiting[hk]; !waiting && d.active[hk] == nil {
+			delete(d.heldNoticed, hk)
 		}
 	}
 	for durable, oldest := range h.OldestWait {

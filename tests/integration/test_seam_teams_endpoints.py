@@ -19,6 +19,8 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import credential_proxy
 from credential_proxy import CredentialProxyHandler, TeamsRelay
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 
 class TeamsEndpointsSeamTest(unittest.TestCase):
     def setUp(self):
@@ -31,7 +33,7 @@ class TeamsEndpointsSeamTest(unittest.TestCase):
         CredentialProxyHandler.max_request_bytes = 65536
         self.addCleanup(setattr, CredentialProxyHandler, "teams_relay", None)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -187,7 +189,7 @@ class TeamsEndpointsSeamTest(unittest.TestCase):
                 del format, args
 
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeBotFrameworkUpstream)
-        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
         upstream_base = f"http://127.0.0.1:{upstream.server_port}"
@@ -414,6 +416,84 @@ class TeamsEndpointsSeamTest(unittest.TestCase):
             status, _ = self._call("/v1/chat/teams/api", call, method="POST")
             self.assertEqual(status, 400)
             opened.assert_not_called()
+
+    def test_socket_connect_answers_the_four_fields_and_maps_a_refusal(self):
+        """The socket-mode connect route over a real socket, as the inbound
+        receiver calls it: POST ``{"geo": ...}`` (and ``replaces``), answered
+        with ``url``, ``accessToken``, ``expiresIn`` and ``protocolVersion``
+        alone; Microsoft's 403 comes back as a 403 with its message, its 429
+        with the Retry-After header."""
+        import io
+
+        from credential_proxy import _TEAMS_OPENER
+
+        self.relay._token = "cached-bot-token"
+        self.relay._token_expires_at = 9999999999.0
+        socket_url = "https://kube-amer.service.signalr.net/client/?hub=teams"
+        upstream = mock.MagicMock()
+        upstream.read.return_value = json.dumps(
+            {"url": socket_url, "accessToken": "one-socket-token", "expiresIn": 600, "protocolVersion": 1, "more": "x"}
+        ).encode("utf-8")
+        upstream.__enter__.return_value = upstream
+        with mock.patch.object(_TEAMS_OPENER, "open", return_value=upstream) as opened:
+            status, body = self._call(
+                "/v1/chat/teams/socket", {"geo": "amer", "replaces": "h5Kq_3x-AbCdEfGhIjKlMn"}, method="POST"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                body,
+                {"url": socket_url, "accessToken": "one-socket-token", "expiresIn": 600, "protocolVersion": 1},
+            )
+            request = opened.call_args.args[0]
+            self.assertEqual(request.full_url, "https://amer.botapi.skype.com/v3/websockets/connect")
+            self.assertEqual(request.get_method(), "POST")
+            self.assertIsNone(request.data)
+            self.assertEqual(request.get_header("Authorization"), "Bearer cached-bot-token")
+            self.assertEqual(request.get_header("X-ms-socket-replaces-connection-id"), "h5Kq_3x-AbCdEfGhIjKlMn")
+            opened.reset_mock()
+            for payload in ({"geo": "us"}, {"geo": "amer", "replaces": "a b"}, {"geo": "amer", "extra": 1}):
+                status, _ = self._call("/v1/chat/teams/socket", payload, method="POST")
+                self.assertEqual(status, 400, payload)
+            # The path is served by POST alone.
+            status, _ = self._call("/v1/chat/teams/socket", method="GET")
+            self.assertEqual(status, 404)
+            opened.assert_not_called()
+
+        refusal = json.dumps({"error": {"message": "Socket mode is not enabled for this bot."}}).encode()
+        err = urllib.error.HTTPError("https://emea.botapi.skype.com/v3/websockets/connect", 403, "Forbidden", {}, io.BytesIO(refusal))
+        with mock.patch.object(_TEAMS_OPENER, "open", side_effect=err), self.assertLogs(
+            "credential-proxy", level="WARNING"
+        ):
+            status, body = self._call("/v1/chat/teams/socket", {"geo": "emea"}, method="POST")
+        self.assertEqual(status, 403)
+        self.assertEqual(
+            body,
+            {
+                "error": "Teams socket connect refused",
+                "teams": {"status": 403, "message": "Socket mode is not enabled for this bot."},
+            },
+        )
+
+        err = urllib.error.HTTPError(
+            "https://apac.botapi.skype.com/v3/websockets/connect", 429, "Too Many", {"Retry-After": "12"}, io.BytesIO(b"")
+        )
+        request = urllib.request.Request(
+            f"{self.url}/v1/chat/teams/socket",
+            data=json.dumps({"geo": "apac"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with mock.patch.object(_TEAMS_OPENER, "open", side_effect=err), self.assertLogs(
+            "credential-proxy", level="WARNING"
+        ):
+            # The seam's own call goes through urlopen, not the patched opener.
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=30)
+        self.assertEqual(caught.exception.status, 429)
+        self.assertEqual(caught.exception.headers.get("Retry-After"), "12")
+        self.assertEqual(
+            json.load(caught.exception), {"error": "Teams socket connect rate limited", "teams": {"status": 429}}
+        )
 
     def test_microsoft_rejection_reaches_the_caller_as_a_teams_field(self):
         """A Bot Framework 403 goes through ``_open_url``'s conversion: the

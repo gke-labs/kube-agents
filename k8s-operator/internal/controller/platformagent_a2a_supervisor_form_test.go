@@ -89,7 +89,7 @@ func TestTheSupervisorFormMovesInOrderAndLatches(t *testing.T) {
 		t.Fatalf("readers on template, no Job yet: filter %v form %q err %v, want the filter alone", filter, form, err)
 	}
 
-	job := a2aProvisionJobForm(agent, true)
+	job := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
 	job.Status.Succeeded = 1
 	r = supervisorFormReconciler(t, append(readers(true), job)...)
 	if filter, form, err := r.a2aProfileSupervisorFormFor(ctx, agent); err != nil || !filter || form != a2aProfileSupervisorFormValue {
@@ -117,9 +117,9 @@ func TestTheSwitchWaitsForTheThirdFiltersJob(t *testing.T) {
 	for _, rd := range a2aProfileSupervisorReaders(agent) {
 		objs = append(objs, readerDeployment(agent, rd, true))
 	}
-	old := a2aProvisionJobForm(agent, false)
+	old := a2aProvisionJobForm(agent, false, a2aCapBucketMinAge)
 	old.Status.Succeeded = 1
-	if old.Name == a2aProvisionJobForm(agent, true).Name {
+	if old.Name == a2aProvisionJobForm(agent, true, a2aCapBucketMinAge).Name {
 		t.Fatal("the third filter didn't change the provision Job's digested name")
 	}
 	r := supervisorFormReconciler(t, append(objs, old)...)
@@ -400,7 +400,7 @@ func TestTheCutoffFollowsThePersistedLatchAndItsRollKeepsTheForm(t *testing.T) {
 	for _, rd := range a2aProfileSupervisorReaders(agent) {
 		objs = append(objs, readerDeployment(agent, rd, true))
 	}
-	job := a2aProvisionJobForm(agent, true)
+	job := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
 	job.Status.Succeeded = 1
 	r := supervisorFormReconciler(t, append(objs, job)...)
 	ctx := context.Background()

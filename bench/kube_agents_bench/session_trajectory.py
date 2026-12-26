@@ -48,6 +48,17 @@ disagreement in count or name fills nothing and is logged, so the record is
 what it would have been without the capture. Nothing here logs an input: the
 inputs reach only the trajectory entries, where the part's own input would
 have been.
+
+One more read serves every session turn. After a delegation the door's trace
+is the wake's, so the opening turn's calls -- what the session did before it
+handed the ask over -- are in no record. The capture still holds them under
+the root task's id, and :func:`opening_entry` turns that into one harness
+entry, :data:`OPENING_ENTRY`: how many calls, and how many shell calls (the
+cluster view's ``kubectl`` and ``gcloud``), came before the first
+``delegate``, or all of them on a turn that did not delegate. A
+capture that can't be read, or that dropped calls, writes the entry with its
+arguments withheld, so a ``tool_called`` leaf with an ``arguments`` pattern
+on it is ``status: "error"`` rather than a fail.
 """
 
 from __future__ import annotations
@@ -58,9 +69,11 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any
 
+from kube_agents_bench import session_tools
 from kube_agents_bench.inject_transport import ACTIVITY_INPUT_KEY, ACTIVITY_TOOL_KEY
+from kube_agents_bench.worker_trajectory import WITHHELD
 
-__all__ = ["CAPTURE_PRESENT", "SessionCapture", "capture", "command", "merge", "parse"]
+__all__ = ["CAPTURE_PRESENT", "OPENING_ENTRY", "SessionCapture", "capture", "command", "merge", "opening_entry", "parse"]
 
 _log = logging.getLogger("kube_agents_bench.session_trajectory")
 
@@ -86,6 +99,24 @@ STDERR_LOG_CHARS = 200
 # How many session pods without a conversation's annotation are tried when
 # no pod carries it (:func:`unbound_pods`).
 UNBOUND_PODS_TRIED = 8
+
+# The harness entry for a delegating session turn's opening calls
+# (:func:`opening_entry`); ``cases.HARNESS_WRITTEN_ENTRIES`` names it.
+OPENING_ENTRY = "harness_session_opening"
+# The session harnesses' shell tool under each one's name: with the cluster
+# view it runs only kubectl and gcloud, so each call is one read.
+SHELL_TOOLS = session_tools.SHELL_TOOL_NAMES
+# The delegate tool under each session harness's name for it.
+DELEGATE_TOOLS = session_tools.DELEGATE_TOOL_NAMES
+# The entry's argument keys, which a case's ``arguments`` patterns name.
+OPENING_READS_ARG = "reads_before_delegate"
+OPENING_CALLS_ARG = "calls_before_delegate"
+OPENING_DELEGATED_ARG = "delegated"
+# Why an entry has no counts.
+OPENING_UNREAD = "no session pod answered with a capture of the opening turn"
+OPENING_UNKNOWN = "the session pod holds no capture of the opening turn (evicted, or another pod ran it)"
+OPENING_DROPPED = "the capture of the opening turn dropped {dropped} call(s) past the adapter's caps"
+OPENING_NO_ROUTE = "the door reported neither the install's front door nor a session pod, so the turn may have run on one"
 
 
 @dataclass
@@ -262,4 +293,48 @@ def merge(parts: list[tuple[int, dict[str, Any]]], captured: SessionCapture) -> 
         index: call[CALL_INPUT_KEY]
         for (index, part), call in zip(parts, captured.calls)
         if part.get(ACTIVITY_INPUT_KEY) is None and call[CALL_INPUT_KEY] is not None
+    }
+
+
+def is_delegate(tool: str) -> bool:
+    """Whether ``tool`` is the delegate tool under any session harness's name for it."""
+    return tool in DELEGATE_TOOLS
+
+
+def opening_entry(task_id: str, captured: SessionCapture | None, unread_reason: str = "") -> dict[str, Any]:
+    """The :data:`OPENING_ENTRY` for the opening turn ``task_id``, from its capture.
+
+    ``completed`` on a capture the pod knows and kept whole, with the calls
+    before the first delegate call (all of them when there is none) counted
+    in ``args``: :data:`OPENING_CALLS_ARG`, :data:`OPENING_READS_ARG` (the
+    shell calls among them) and :data:`OPENING_DELEGATED_ARG`. Their tool
+    names, in order, go in ``result``.
+
+    ``error`` otherwise (``unread_reason`` given, no capture, a task the pod
+    does not know, dropped calls), with ``args`` withheld as a worker
+    capture withholds them, so a leaf with an ``arguments`` pattern cannot
+    decide the entry and errors, and the reason in ``result``.
+    """
+    reason = unread_reason
+    if not reason and captured is None:
+        reason = OPENING_UNREAD
+    elif not reason and captured is not None and not captured.known:
+        reason = OPENING_UNKNOWN
+    elif not reason and captured is not None and captured.dropped:
+        reason = OPENING_DROPPED.format(dropped=captured.dropped)
+    if reason:
+        return {"name": OPENING_ENTRY, "args": WITHHELD, "result": {"task": task_id, "reason": reason}, "status": "error"}
+    assert captured is not None
+    tools = [call[CALL_TOOL_KEY] for call in captured.calls]
+    first = next((i for i, tool in enumerate(tools) if is_delegate(tool)), len(tools))
+    before = tools[:first]
+    return {
+        "name": OPENING_ENTRY,
+        "args": {
+            OPENING_CALLS_ARG: len(before),
+            OPENING_READS_ARG: sum(1 for tool in before if tool in SHELL_TOOLS),
+            OPENING_DELEGATED_ARG: first < len(tools),
+        },
+        "result": {"task": task_id, "tools_before_delegate": before},
+        "status": "completed",
     }

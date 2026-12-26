@@ -25,6 +25,12 @@ const (
 	delegateHandoffWait    = 10 * time.Second
 	delegatePublishTimeout = 3 * time.Second
 	delegateConnDeadline   = delegateHandoffWait + delegatePublishTimeout + time.Second
+
+	// taskSocketSuffixBytes is the random part of a per-turn socket name, in
+	// bytes (twice as many hex characters).
+	taskSocketSuffixBytes = 8
+	delegateSocketLabel   = "delegate"
+	taskSocketNameSep     = "-"
 )
 
 // delegateAsk is one request handed from the listener to supervise, which
@@ -113,6 +119,12 @@ const delegatePlatform = "platform"
 // profile declares), this one keeps junk off the bus.
 func validateDelegate(req lib.DelegateRequest) string {
 	switch {
+	case req.Script != "":
+		// A script child (#8282) is a script run's to ask for, on the
+		// script's own socket (scriptdelegate.go). Every request on this
+		// one is a model turn's, which names an agent and text, never a
+		// script.
+		return refuseDelegateScript
 	case strings.TrimSpace(req.Addressee) == "":
 		return "addressee is required"
 	case strings.TrimSpace(req.Text) == "":
@@ -137,6 +149,7 @@ func validateDelegate(req lib.DelegateRequest) string {
 // the entry a per-entry refusal is about.
 const (
 	refuseBatchNoWidth   = "this conversation takes one task per call; send addressee and text"
+	refuseDelegateScript = "a delegation names an agent and the task's text; it can't name a script"
 	refuseBatchOverWidth = "%d tasks; this conversation may hand out at most %d in one call: split them over turns or pick the ones that matter"
 	batchEntryRefusal    = "task %d: %s"
 )
@@ -150,7 +163,7 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 	if !req.IsBatch() {
 		return validateDelegate(req)
 	}
-	if req.Addressee != "" || req.Text != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
+	if req.Addressee != "" || req.Text != "" || req.Script != "" || len(req.Parameters) > 0 || len(req.Tasks) == 0 {
 		return lib.ValidateDelegateRequest(req).Error()
 	}
 	if width <= 1 {
@@ -160,7 +173,7 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 		return fmt.Sprintf(refuseBatchOverWidth, len(req.Tasks), width)
 	}
 	for i, e := range req.Tasks {
-		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}); why != "" {
+		if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why != "" {
 			return fmt.Sprintf(batchEntryRefusal, i+1, why)
 		}
 	}
@@ -168,25 +181,23 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 }
 
 // delegatedTo is how a published request reads in the turn's reply and
-// result: the addressee for one child, the count and the distinct addressees
-// for a batch.
+// result (lib.DelegateRequest.HandOffLine): the gateway matches that exact
+// text to hold back the bare hand-off line (#8908).
 func delegatedTo(req lib.DelegateRequest) string {
-	entries := req.Entries()
-	if len(entries) == 1 {
-		return "delegated to " + entries[0].Addressee
-	}
-	var names []string
-	for _, e := range entries {
-		if !slices.Contains(names, e.Addressee) {
-			names = append(names, e.Addressee)
-		}
-	}
-	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
+	return req.HandOffLine()
 }
 
-// taskSocketSuffixBytes is the random part of a reused pod's per-turn
-// delegate socket name, in bytes (twice as many hex characters).
-const taskSocketSuffixBytes = 8
+// taskRandomSocket is a fresh per-turn socket path: base's name with a random
+// hex suffix, in the same directory.
+func taskRandomSocket(base, label string) (string, error) {
+	suffix := make([]byte, taskSocketSuffixBytes)
+	if _, err := rand.Read(suffix); err != nil {
+		return "", fmt.Errorf("%s socket name: %w", label, err)
+	}
+	ext := filepath.Ext(base)
+	name := strings.TrimSuffix(filepath.Base(base), ext) + taskSocketNameSep + hex.EncodeToString(suffix) + ext
+	return filepath.Join(filepath.Dir(base), name), nil
+}
 
 // taskDelegateSocket is a fresh delegate socket path for one turn of a reused
 // pod: the configured socket's name with a random suffix, in the same
@@ -195,13 +206,7 @@ const taskSocketSuffixBytes = 8
 // reaching this turn, but not one running as the pod's user that lists the
 // directory.
 func taskDelegateSocket(base string) (string, error) {
-	suffix := make([]byte, taskSocketSuffixBytes)
-	if _, err := rand.Read(suffix); err != nil {
-		return "", fmt.Errorf("delegate socket name: %w", err)
-	}
-	ext := filepath.Ext(base)
-	name := strings.TrimSuffix(filepath.Base(base), ext) + "-" + hex.EncodeToString(suffix) + ext
-	return filepath.Join(filepath.Dir(base), name), nil
+	return taskRandomSocket(base, delegateSocketLabel)
 }
 
 // withDelegateSocketEnv is env with this turn's delegate socket added, for

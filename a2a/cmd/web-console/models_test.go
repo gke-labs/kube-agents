@@ -1248,3 +1248,44 @@ func TestGatewayVerifiedVertexModelsNeedNoWildcardRoute(t *testing.T) {
 		t.Errorf("gateway-verified models triggered %d /v1/chat/completions probes, want 0", calls)
 	}
 }
+
+func TestHandleModelsTestAndPostAcceptGatewayVerifiedVertexModel(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case liteLLMModelInfoPath:
+			_, _ = w.Write([]byte(`{"data":[{"model_name":"gemini-3.8-flash","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"}}]}`))
+		case liteLLMVertexModelsPath:
+			_, _ = w.Write([]byte(`{"source":"vertex_api","location":"global","models":[{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true,"verified":true}]}`))
+		case "/v1/chat/completions":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"model not in model_list"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	s := modelsServer(gw.URL, nil)
+	h := s.routes()
+	body := `{"model":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro"}`
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models/test", strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verified":true`) {
+		t.Fatalf("POST /api/models/test code=%d body=%s, want 200 verified:true", rec.Code, rec.Body.String())
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models", strings.NewReader(body))
+	req2.RemoteAddr = "127.0.0.1:12345"
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("", "1")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("POST /api/models code=%d body=%s, want 200", rec2.Code, rec2.Body.String())
+	}
+}

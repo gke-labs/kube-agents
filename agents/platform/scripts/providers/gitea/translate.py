@@ -15,7 +15,7 @@ differ are where a caller written against one would read the other wrong.
 - An inline review comment carries `position` where GitHub has `line`.
 
 Kept apart from `forge.py` because the two answer different questions, and
-because the recorded responses under `testdata/providers/gitea/` are tested
+because the recorded Gitea responses the contract tests replay are tested
 against this file alone.
 """
 

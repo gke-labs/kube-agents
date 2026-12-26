@@ -1,31 +1,90 @@
 #!/usr/bin/env bash
-# tests/scale/kwok/saturation.sh -- what one proxy does under concurrent CLI callers.
+# tests/scale/kwok/saturation.sh -- what one proxy does under concurrent callers.
 #
 # Sweeps the k8s-api-proxy's shared in-flight cap against a number of
 # concurrent callers on an existing, seeded KWOK cluster (kwok-cluster.sh up
 # NAME, then k8s-operator/cmd/kwok-seed). Each (cap, callers) cell starts a
 # fresh proxy on loopback, as baseline.sh starts it, with --max-in-flight=CAP,
-# runs that many CLI loops for a fixed time, samples the proxy's metrics and
+# runs that many callers for a fixed time, samples the proxy's metrics and
 # memory while they run, and records one row: the peak of the slots in use,
-# the refusals of the shared cap, the 429s, the CLI invocations that failed
-# after the CLI's own retries, the proxy's peak memory, and the CPU the proxy
-# and the whole host used.
+# the refusals of the shared cap, the 429s, what the callers counted, the
+# proxy's peak memory, and the CPU the proxy and the whole host used.
 #
-# What it cannot show: the proxy's saturation point. Every read is a new CLI
-# process, with its own start-up, kubeconfig load and TLS handshake, so on a
-# small machine the request rate is set by the callers and the host's CPUs,
-# not by the proxy. The rows are observations at that rate. They do not say
-# how many callers the proxy could serve, and the table must not be used to
-# size the in-flight cap; the two CPU columns say, per cell, which side was
-# the limit. A generator that reuses one transport is the follow-up.
+# SATURATION_CALLER picks what a caller is, for the whole sweep.
 #
-# A caller's read is one request: `kubectl get --raw` of one 500-object page
-# of pods, then of events, then of nodes, over and over, with the body sent to
-# /dev/null. That is the unit the cap was sized in, and it spares the client
-# the decoding and holding of a list, though not the process per read. It is
-# not baseline.sh's mix: that one times whole `kubectl get -o json` commands,
-# which page, decode and hold a list, and its numbers do not compare with
-# these.
+# `generator`, the default: the cell's callers are the workers of one
+# k8s-operator/cmd/kwok-load process, which share one HTTP transport and keep
+# one connection each. A read costs the machine a round trip, so the rate is
+# the proxy's to set, and the row carries the generator's own counts: the 2xx
+# rate, the latencies of 2xx, the proxy's refusals as the workers received
+# them, the requests still refused after their retries. Down one cap, the
+# caller count at which the rate stops rising while the latency and the
+# refusals grow is where this one proxy process stopped serving more, on this
+# machine and this profile's pages. What still limits that reading: workers
+# are a closed loop, the generator speaks HTTP/1.1 where the CLI negotiates
+# HTTP/2, the smoke profile's pages are small, and it is one process, not the
+# install's two replicas.
+#
+# `kubectl`: every read is a new CLI process, with its own start-up,
+# kubeconfig load and TLS handshake, so on a small machine the request rate
+# is set by the callers and the host's CPUs, not by the proxy. Those rows are
+# observations at that rate: they do not locate the proxy's saturation point
+# and must not be used to size the in-flight cap; the two CPU columns say,
+# per cell, which side was the limit. It stays because it is the only caller
+# that goes through the real client's retries, and for comparing with
+# earlier runs.
+#
+# SATURATION_UPSTREAM picks what is behind the proxy, for the whole sweep.
+#
+# `kwok`, the default: the seeded KWOK cluster's API server, which the proxy
+# reaches as the `kube-proxy` ServiceAccount. It is a real API server, with
+# its storage, its authorization and its priority and fairness, and it runs
+# on this machine: where it is busy before the proxy is, the rows show the
+# API server's rate and not the proxy's.
+#
+# `fake`: one k8s-operator/cmd/kwok-fake-upstream process, built and started
+# here once and stopped when the script ends, which every cell's proxy is
+# given as a static upstream (--upstream-url, plain HTTP on loopback). It
+# serves PROFILE's nodes, pods and events counts, and the Secrets of a
+# profile under profiles/fake/: each page is generated and
+# encoded the first time it is asked for and its bytes are replayed after
+# that, in gzip for a request that accepts it, and nothing limits the
+# requests it serves at once. A 2xx rate that stops rising then points to
+# the proxy, provided the host is not busy, the fake's own CPU column is low
+# and `errors and non-2xx` is 0. No cluster is needed or touched: NAME only
+# labels the record and the files, and the proxy's ServiceAccount, its token
+# and its RBAC are not made. What such a sweep does not show: the pages are
+# the generator's objects, not what a cluster stores and returns; nothing is
+# authenticated or authorized upstream, so no credentials, token refresh or
+# RBAC; and the proxy reaches the fake over plain HTTP/1.1 through its
+# static transport, so its upstream TLS is not exercised. Its rows are not
+# to be compared with a `kwok` sweep's: the pages, the upstream's cost and
+# the proxy's path to its upstream all differ. Each row of such a sweep
+# carries the fake's CPU over the cell and its peak memory since it started,
+# the generator's CPU, and the bytes a 2xx answer put on the wire, so the
+# table says which of the proxy, the fake and the generator used the
+# machine. No sweep has run the CLI against the fake, so `fake` with the
+# `kubectl` caller is refused, and the reads this script makes itself (the
+# warm-up of each proxy, the calibration) are single `curl` requests through
+# the proxy instead of CLI reads. A profile with pod_payload_bytes is served
+# with its Pods padded as the seeder pads them, with text gzip keeps most of:
+# `smoke-heavy` behind the fake is the sweep's memory axis, a pods page of
+# about 27 MiB of JSON, 18 MiB or more in gzip, that no entry of the proxy's
+# response cache can hold, and the README says how to read its rows.
+#
+# SATURATION_READS picks the reads a caller makes, in order. `secrets` is one
+# page of Secrets, the read the proxy buffers whole to redact, and is taken
+# behind the fake upstream only, on a profile that sets `secrets`
+# (profiles/fake/smoke-secrets.json): the seeder creates no Secrets. It is
+# refused where KUBE_PROXY_REDACT_SECRETS is set to a value the proxy reads
+# as off, since the proxy started here would inherit it and buffer nothing.
+#
+# A caller's read is one request for one 500-object page of pods, then of
+# events, then of nodes, over and over, with the body discarded: `kubectl get
+# --raw` to /dev/null, or a worker's GET. That is the unit the cap was sized
+# in. It is not baseline.sh's mix: that one times whole `kubectl get -o json`
+# commands, which page, decode and hold a list, and its numbers do not
+# compare with these.
 #
 # Before the first cell each read is made once, timed, through a proxy
 # started for that alone and stopped after it, so no cell's proxy has served
@@ -43,24 +102,34 @@
 # saying it was interrupted and which row is the last, and one that is killed
 # outright leaves the rows file itself. It measures and never grades: the run fails
 # only when a measurement could not be taken (the proxy did not build or did
-# not become healthy, a calibration read did not finish, its metrics could
+# not become healthy, the fake upstream did not build or did not start
+# serving, a calibration read did not finish, its metrics could
 # not be read or lack a family this script names, the memory limit was
-# demanded and could not be applied). A proxy killed at its memory limit is a
-# result: its row says so and the sweep goes on.
+# demanded and could not be applied, the generator refused its command line
+# or could not start). A proxy killed at its memory limit is a result: its
+# row says so and the sweep goes on. So is a generator cell in which no
+# request was answered 2xx.
 #
 # Usage:
 #   tests/scale/kwok/saturation.sh NAME PROFILE
 #
 #   NAME     the kwok cluster; kwok-cluster.sh kubeconfig NAME must resolve
-#   PROFILE  a name under profiles/ (smoke, large-cluster) or the path of a profile JSON;
+#            (with SATURATION_UPSTREAM=fake: a label for the record and the files)
+#   PROFILE  a name under profiles/ (smoke, smoke-heavy, large-cluster) or the path of a profile JSON;
 #            it names the record and picks the default sweep
 #
 # Environment:
 #   SATURATION_SWEEP                    small or full; default: small for the smoke profile, full otherwise
 #   SATURATION_CAPS                     space-separated --max-in-flight values; default: the sweep's
 #   SATURATION_CALLERS                  space-separated caller counts; default: the sweep's
+#   SATURATION_CALLER                   generator or kubectl; default: generator (above)
+#   SATURATION_UPSTREAM                 kwok or fake; default: kwok (above)
+#   SATURATION_READS                    space-separated reads of pods, events, nodes and secrets, made
+#                                       in that order; default: pods events nodes (above)
 #   SATURATION_CELL_SECONDS             default: 30; how long callers start new reads in one cell
-#   SATURATION_GRACE_SECONDS            default: 15; how long a read in flight at the cell's end may finish
+#   SATURATION_GRACE_SECONDS            default: 15; how long a kubectl read in flight at the cell's end
+#                                       may finish, and how long past the cell the generator may take
+#                                       to end by itself
 #   SATURATION_DISTINCT_REQUESTS        default: 1; each caller's reads carry a field selector of its own
 #                                       that excludes nothing, so the proxy cannot answer two callers
 #                                       from one upstream fetch; 0 sends every caller the same request
@@ -70,9 +139,10 @@
 #                                       MemAvailable falls under it
 #   SATURATION_OUT_DIR                  default: tests/scale/kwok/results (gitignored)
 #   SATURATION_BIN_DIR                  default: $BASELINE_BIN_DIR, else $KWOK_STATE_DIR/bin
-#   SATURATION_SKIP_BUILD               set to anything to reuse the proxy binary in SATURATION_BIN_DIR
+#   SATURATION_SKIP_BUILD               set to anything to reuse the binaries in SATURATION_BIN_DIR
 #   SATURATION_PROXY_PORT               default: 18443
 #   SATURATION_PROXY_METRICS_PORT       default: 18444
+#   SATURATION_FAKE_UPSTREAM_PORT       default: 18445; where the fake upstream listens, on loopback
 #   KWOK_WORKDIR, KWOK_STATE_DIR, KWOK_TOOLS_DIR   as in kwok-cluster.sh
 set -euo pipefail
 
@@ -86,6 +156,16 @@ readonly PROFILES_DIR="$SCRIPT_DIR/profiles"
 readonly PROXY_MODULE_DIR="$REPO_ROOT/k8s-api-proxy"
 readonly PROXY_PACKAGE="./cmd/k8s-api-proxy/"
 readonly PROXY_BINARY="k8s-api-proxy"
+# The load generator, built from the operator's module as the proxy is from
+# its own, and only for a sweep whose caller it is.
+readonly GENERATOR_MODULE_DIR="$REPO_ROOT/k8s-operator"
+readonly GENERATOR_PACKAGE="./cmd/kwok-load/"
+readonly GENERATOR_BINARY="kwok-load"
+# The fake upstream, built from the same module, and only for a sweep that
+# puts it behind the proxy.
+readonly FAKE_UPSTREAM_MODULE_DIR="$GENERATOR_MODULE_DIR"
+readonly FAKE_UPSTREAM_PACKAGE="./cmd/kwok-fake-upstream/"
+readonly FAKE_UPSTREAM_BINARY="kwok-fake-upstream"
 readonly KWOK_WORKDIR="${KWOK_WORKDIR:-$HOME/.kwok}"
 readonly KWOK_STATE_DIR="${KWOK_STATE_DIR:-$KWOK_WORKDIR/kube-agents}"
 readonly KWOK_TOOLS_DIR="${KWOK_TOOLS_DIR:-$KWOK_STATE_DIR/bin}"
@@ -95,6 +175,7 @@ readonly SATURATION_BIN_DIR="${SATURATION_BIN_DIR:-$DEFAULT_BIN_DIR}"
 readonly SATURATION_SKIP_BUILD="${SATURATION_SKIP_BUILD:-}"
 readonly SATURATION_PROXY_PORT="${SATURATION_PROXY_PORT:-18443}"
 readonly SATURATION_PROXY_METRICS_PORT="${SATURATION_PROXY_METRICS_PORT:-18444}"
+readonly SATURATION_FAKE_UPSTREAM_PORT="${SATURATION_FAKE_UPSTREAM_PORT:-18445}"
 readonly RECORD_PREFIX="saturation"
 # A record or table still being written; moved to its name when complete.
 readonly PARTIAL_SUFFIX=".partial"
@@ -132,6 +213,21 @@ readonly FULL_CALLERS="8 16 32 64 128 250"
 readonly SATURATION_SWEEP="${SATURATION_SWEEP:-}"
 readonly SATURATION_CAPS="${SATURATION_CAPS:-}"
 readonly SATURATION_CALLERS="${SATURATION_CALLERS:-}"
+# What a caller is. The generator is the default because only its rows can
+# locate where the proxy stops serving more: N CLI processes spend the
+# machine on themselves. The CLI stays selectable: it alone goes through the
+# real client's retries, and earlier runs were made with it.
+readonly CALLER_KUBECTL="kubectl"
+readonly CALLER_GENERATOR="generator"
+readonly SATURATION_CALLER="${SATURATION_CALLER:-$CALLER_GENERATOR}"
+# What is behind the proxy. The KWOK cluster is the default: a run by hand
+# with nothing set sweeps against a real API server, and its record and table
+# are what they were before there was a choice. The workflow sets this for
+# each of its legs. The fake replays encoded pages and limits nothing,
+# for a sweep that is to load the proxy and not an API server.
+readonly UPSTREAM_KWOK="kwok"
+readonly UPSTREAM_FAKE="fake"
+readonly SATURATION_UPSTREAM="${SATURATION_UPSTREAM:-$UPSTREAM_KWOK}"
 # A cell is short because a sweep is many cells. It must still outlast the
 # CLI's retries of a 429 (ten, one second apart) or no read could fail on them
 # inside a cell.
@@ -145,6 +241,8 @@ readonly SATURATION_GRACE_SECONDS="${SATURATION_GRACE_SECONDS:-15}"
 # cell stopped the hard way and a proxy slow to stop each have a longer wait.
 readonly CELL_OVERHEAD_SECONDS=10
 readonly POSITIVE_INT_PATTERN='^[1-9][0-9]*$'
+# An exit code as a caller's subshell wrote it down.
+readonly EXIT_CODE_PATTERN='^[0-9]+$'
 
 # The memory limit. `cgroup` puts each cell's proxy alone in a cgroup v2 group
 # with memory.max at the limit and no swap, and sets GOMEMLIMIT to the share
@@ -208,12 +306,14 @@ readonly ROOT_WRITE_SCRIPT='printf "%s\n" "$1" >"$2"'
 # What the proxy's launching subshell exits with when it cannot enter its
 # group, so that is told apart from the proxy failing to start.
 readonly CGROUP_JOIN_FAILED_EXIT=97
-# Callers are local CLI processes. Each is small, since a raw read goes
-# straight to /dev/null, but there can be hundreds: should the machine run
-# out of memory anyway, the kernel should take one of them, not the kwok API
-# server or the runner. 1000 is the highest badness adjustment, and raising
-# one's own needs no privilege. The MemAvailable floor below is the same
-# safety net one step earlier.
+# Callers are local processes: hundreds of CLI ones, each small since a raw
+# read goes straight to /dev/null, or the one generator, which discards
+# bodies as they arrive. Should the machine run out of memory anyway, the
+# kernel should take a caller, not the kwok API server or the runner; for the
+# generator that costs the cell its caller's counts, and the row says so.
+# 1000 is the highest badness adjustment, and raising one's own needs no
+# privilege. The MemAvailable floor below is the same safety net one step
+# earlier.
 readonly CALLER_OOM_SCORE_ADJ=1000
 readonly OOM_SCORE_ADJ_FILE="/proc/self/oom_score_adj"
 readonly SATURATION_HOST_MEMORY_FLOOR_BYTES="${SATURATION_HOST_MEMORY_FLOOR_BYTES:-2147483648}"
@@ -222,6 +322,38 @@ readonly MEMINFO_AVAILABLE_KEY="MemAvailable:"
 readonly MEMINFO_TOTAL_KEY="MemTotal:"
 
 readonly LOOPBACK="127.0.0.1"
+# The fake upstream. Its one line on stdout, once it is serving, is this
+# prefix and its URL (servingPrefix and servingScheme in
+# k8s-operator/cmd/kwok-fake-upstream/main.go; the wiring test reads both
+# sides). The proxy is handed the URL as its static upstream, by the flag
+# server.go names upstreamURLFlag.
+readonly FAKE_UPSTREAM_SERVING_PREFIX="serving "
+readonly FAKE_UPSTREAM_SCHEME="http://"
+readonly FAKE_UPSTREAM_URL="$FAKE_UPSTREAM_SCHEME$LOOPBACK:$SATURATION_FAKE_UPSTREAM_PORT"
+readonly PROXY_UPSTREAM_URL_FLAG="upstream-url"
+# The idle connections the proxy's static transport keeps to its upstream
+# (staticMaxIdleConnsPerHost in k8s-api-proxy/pkg/upstream/static.go; the
+# wiring test reads both sides). The table's note names it.
+readonly PROXY_STATIC_IDLE_CONNECTIONS=32
+readonly FAKE_UPSTREAM_LOG_SUFFIX="-fake-upstream.log"
+# How many times its log is looked at for that line, a second apart. It opens
+# a port and prints; half a minute is a process that will not.
+readonly FAKE_UPSTREAM_START_PROBES=30
+# How long the exit trap gives it between SIGTERM and SIGKILL, on top of the
+# proxy's: it ends at once on SIGTERM and holds nothing to flush.
+readonly FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS=2
+# One read this script makes itself through a proxy with the fake behind it,
+# in place of a CLI read: a loopback request for a page that is generated in
+# well under a second.
+readonly FAKE_READ_TIMEOUT_SECONDS=10
+# What a calibration read through such a proxy hands curl as a header: the
+# name alone, which makes curl send no Accept where it would send `*/*`. The
+# generator sends none, and the fake keeps a page per Accept header, so the
+# calibration's page is then the one the callers read and not a second copy.
+readonly FAKE_CALIBRATION_ACCEPT_HEADER="Accept:"
+# The warm-up read of such a proxy: one object, so the proxy has forwarded a
+# request and holds next to nothing for it when its idle memory is read.
+readonly FAKE_WARMUP_PATH="/api/v1/nodes?limit=1"
 # The proxy's identity and its caller, as baseline.sh sets them up; its
 # comments say why each is what it is. tests/test_scale_lane_wiring.py holds
 # the two scripts to the same values.
@@ -237,6 +369,9 @@ readonly PROXY_NODES_VERBS="get,list,watch"
 readonly PROXY_NODES_RESOURCE="nodes"
 readonly VIEW_CLUSTERROLE="view"
 readonly PROXY_CLUSTER_ID="in-cluster"
+# What the proxy's routes to a cluster start with, before the cluster's id:
+# the caller kubeconfig's server and the generator's base URL both carry it.
+readonly PROXY_CLUSTER_ROUTE_PREFIX="/clusters/"
 # The token must outlive the sweep; the estimate is checked against it.
 readonly TOKEN_DURATION_SECONDS=7200
 readonly PROXY_CERT_SUBJECT="/CN=kube-proxy-local"
@@ -266,19 +401,34 @@ readonly PROXY_OUTCOME_THROTTLED="throttled"
 readonly THROTTLED_STDERR_PATTERN='TooManyRequests|too many requests'
 readonly SCRAPE_TIMEOUT_SECONDS=5
 readonly FINAL_SCRAPE_ATTEMPTS=5
-# The reads: one page of each collection baseline.sh lists, at the page size
+# The reads: by default one page of each collection baseline.sh lists, or
+# the ones SATURATION_READS names among READ_PATHS, at the page size
 # the CLI and the fleet collectors read at. One `kubectl get --raw` is one
 # request, which client-go retries on a 429 with Retry-After as it does any
 # other (rest.Request.Stream), and whose path keeps the kubeconfig server's
 # /clusters/<id> prefix (rest.Request.RequestURI).
 readonly PAGE_LIMIT=500
-readonly READ_NAMES="pods events nodes"
+readonly DEFAULT_READ_NAMES="pods events nodes"
+readonly READ_NAMES="${SATURATION_READS:-$DEFAULT_READ_NAMES}"
 declare -A READ_PATHS=(
   [pods]="/api/v1/pods"
   [events]="/api/v1/events"
   [nodes]="/api/v1/nodes"
+  [secrets]="/api/v1/secrets"
 )
 readonly READ_PATHS
+# The one read only the fake upstream serves at a profile's size, and the
+# profile key that says how many objects it has.
+readonly FAKE_ONLY_READ="secrets"
+# READ_NAMES whole: names and the spaces between them, so no newline, tab or
+# glob character reaches the split.
+readonly READ_NAMES_PATTERN='^[a-z ]+$'
+# The proxy's switch for Secret redaction (redactSecretsEnv in
+# k8s-api-proxy/pkg/proxyserver/server.go), which the proxy started here
+# inherits, and the values its envBoolOrDefault reads as off, compared
+# lowercased as it compares them. Redaction is on unless one is set.
+readonly PROXY_REDACT_ENV="KUBE_PROXY_REDACT_SECRETS"
+readonly PROXY_REDACT_OFF_PATTERN='^[[:space:]]*(0|false|no)[[:space:]]*$'
 # Identical concurrent reads are coalesced by the proxy into one upstream
 # fetch, which would let N callers hold N slots over one body. A field
 # selector that names an object no cluster has (metadata.name != this) keeps
@@ -301,6 +451,24 @@ readonly TIMEOUT_KILLED_EXIT=137
 readonly CALLER_KILL_AFTER_SECONDS=5
 # A caller still running this long after its last read's own deadline is stuck.
 readonly CALLER_REAP_MARGIN_SECONDS=20
+# The generator's exit codes, copied from k8s-operator/cmd/kwok-load/main.go
+# (exitFailure, exitUsage; the wiring test reads both sides). 1 with a result
+# printed is a run in which no request was answered 2xx, which is a row; 1
+# without one is a run that could not start, and 2 a command line it refused,
+# which are faults of this script or this machine.
+readonly GENERATOR_FAILURE_EXIT=1
+readonly GENERATOR_USAGE_EXIT=2
+# What a generator cell leaves in its directory: the generator's stdout, which
+# is its one JSON object and nothing else, and its exit code as `timeout`
+# passed it on.
+# The command a generator runs under, by the name it has in the process
+# table: read_generator_cpu finds the generator as its child.
+readonly TIMEOUT_COMMAND="timeout"
+readonly GENERATOR_RESULT_NAME="generator.json"
+readonly GENERATOR_EXIT_NAME="generator.exit"
+# That stdout as jq reads it, slurped: the one object, or null for anything
+# else (nothing, two values, a value that is not an object).
+readonly GENERATOR_RESULT_JQ='if length == 1 and (.[0] | type) == "object" then .[0] else null end'
 readonly STOP_FILE_NAME="stop"
 readonly SAMPLE_INTERVAL_SECONDS="0.5"
 readonly POLL_SECONDS=1
@@ -378,13 +546,21 @@ host_busy_percent() {
 # proxy that is gone, outside a group).
 PROXY_CPU_SOURCE=""
 CLOCK_TICKS=""
+# pid_cpu_usec PID: the CPU time a live process has used, utime + stime of
+# /proc/<pid>/stat in microseconds; empty for no PID or a process that is
+# gone. The proxy outside a group and the fake upstream are both read here.
+pid_cpu_usec() {
+  if [ -n "$1" ] && [ -r "/proc/$1/stat" ]; then
+    { sed "$PID_STAT_AFTER_COMM" "/proc/$1/stat" 2>/dev/null || true; } \
+      | awk -v utime="$PID_STAT_UTIME_FIELD" -v stime="$PID_STAT_STIME_FIELD" -v ticks="$CLOCK_TICKS" -v usec="$USEC_PER_SECOND" \
+        'NF >= stime { printf "%d", ($utime + $stime) * usec / ticks }'
+  fi
+}
 proxy_cpu_usec() {
   if [ "$PROXY_CPU_SOURCE" = "$CPU_SOURCE_CGROUP" ]; then
     awk -v key="$CGROUP_CPU_USAGE_KEY" '$1 == key { printf "%d", $2; exit }' "$CELL_CGROUP/$CGROUP_CPU_STAT_FILE" 2>/dev/null || true
-  elif [ -n "$PROXY_PID" ] && [ -r "/proc/$PROXY_PID/stat" ]; then
-    { sed "$PID_STAT_AFTER_COMM" "/proc/$PROXY_PID/stat" 2>/dev/null || true; } \
-      | awk -v utime="$PID_STAT_UTIME_FIELD" -v stime="$PID_STAT_STIME_FIELD" -v ticks="$CLOCK_TICKS" -v usec="$USEC_PER_SECOND" \
-        'NF >= stime { printf "%d", ($utime + $stime) * usec / ticks }'
+  else
+    pid_cpu_usec "$PROXY_PID"
   fi
 }
 
@@ -434,7 +610,10 @@ requests_by_outcome() {
 # tests/test_scale_lane_wiring.py reads this function and times its loop for
 # every call, so it keeps the form it has: the locals on one line, a loop
 # counted by the grace that only tests the process and sleeps, the SIGKILL on
-# the line after it. A call passes the proxy's pid and, at most, a constant.
+# the line after it. A call passes the proxy's pid or the fake upstream's
+# and, at most, a constant.
+# The test holds a call by where it is: one in cleanup, or in a function
+# cleanup reaches, may wait no longer than the exit trap can afford.
 STOPPED_EXIT=""
 stop_process() {
   local pid="$1" grace="${2:-$STOP_TIMEOUT_SECONDS}"
@@ -535,7 +714,9 @@ cgroup_peak() {
 
 # ─── The proxy ───────────────────────────────────────────────────────────────
 # start_proxy CAP LOG: the proxy in the background, as baseline.sh starts it
-# plus the cap. The subshell enters the cell's group before it becomes the
+# plus the cap. Its upstream is PROXY_UPSTREAM_FLAGS: the KWOK cluster's API
+# server with its CA and the ServiceAccount's token, as baseline.sh gives
+# them, or the fake upstream's URL alone. The subshell enters the cell's group before it becomes the
 # proxy, so every page the proxy touches is charged to the group, and $! is
 # the proxy's own pid: /proc/<pid>/status, the signals and `wait` all reach it.
 PROXY_PID=""
@@ -552,7 +733,7 @@ start_proxy() {
     OTEL_SDK_DISABLED=true exec "$PROXY_BIN" \
       --listen-addr="$LOOPBACK:$SATURATION_PROXY_PORT" --metrics-port="$SATURATION_PROXY_METRICS_PORT" \
       --tls-cert-file="$PROXY_CERT" --tls-key-file="$PROXY_KEY" \
-      --kube-api-server="$SERVER" --kube-ca-file="$CA" --kube-token-file="$PROXY_TOKEN_FILE" \
+      "${PROXY_UPSTREAM_FLAGS[@]}" \
       --auth-mode="$PROXY_AUTH_MODE" "--$PROXY_MAX_IN_FLIGHT_FLAG=$cap"
   ) >"$log_file" 2>&1 &
   PROXY_PID=$!
@@ -560,7 +741,8 @@ start_proxy() {
 
 # wait_proxy_healthy LOG: baseline.sh's readiness wait. A proxy that does not
 # answer is a cell that could not be measured, so it ends the run, with the
-# end of its log in this one.
+# end of its log in this one. The loop probes PROXY_START_TIMEOUT_SECONDS
+# times and the line after it once more, so the message counts that one too.
 wait_proxy_healthy() {
   local log_file="$1"
   for _ in $(seq 1 "$PROXY_START_TIMEOUT_SECONDS"); do
@@ -579,15 +761,90 @@ wait_proxy_healthy() {
     fi
     die "$PROXY_BINARY exited $STOPPED_EXIT before answering $PROXY_HEALTHZ_URL; see $log_file"
   fi
-  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL in $PROXY_START_TIMEOUT_SECONDS probes of up to ${HEALTH_PROBE_TIMEOUT_SECONDS}s each, ${POLL_SECONDS}s apart; see $log_file"
+  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL in $(( PROXY_START_TIMEOUT_SECONDS + 1 )) probes of up to ${HEALTH_PROBE_TIMEOUT_SECONDS}s each, ${POLL_SECONDS}s apart; see $log_file"
+}
+
+# ─── The fake upstream ───────────────────────────────────────────────────────
+# start_fake_upstream LOG: the fake upstream in the background, once for the
+# sweep; every cell's proxy forwards to this one process. It serves the
+# profile's nodes, pods and events counts, the Pods padded when the profile
+# sets pod_payload_bytes, and the Secrets of a profile that sets `secrets`,
+# under the seeder's default seed:
+# the generator's objects the seeder starts from, before the seeder moves
+# them into its namespaces and drops the Pods' ownerReferences and status.
+# Its page cache is left at the command's default. Stdout and
+# stderr go to LOG, and its one line on stdout is what the wait below looks
+# for. It runs under no `timeout`: it serves until the exit trap stops it.
+# tests/test_scale_lane_wiring.py reads this function: its flags against the
+# command's own, and that this is the one place its binary is run.
+FAKE_UPSTREAM_PID=""
+start_fake_upstream() {
+  local log_file="$1"
+  "$FAKE_UPSTREAM_BIN" --listen-addr "$LOOPBACK:$SATURATION_FAKE_UPSTREAM_PORT" --profile "$PROFILE_FILE" >"$log_file" 2>&1 &
+  FAKE_UPSTREAM_PID=$!
+}
+
+# wait_fake_upstream_serving LOG: until the fake upstream has printed its
+# serving line for the URL the proxy will be given, which it does once its
+# listener is open. A process that exits first (a port in use, a profile it
+# refuses) ends the wait at once; either way the run ends, with the end of
+# its log in this one. The loop looks FAKE_UPSTREAM_START_PROBES times and
+# the line after it once more.
+wait_fake_upstream_serving() {
+  local log_file="$1"
+  for _ in $(seq 1 "$FAKE_UPSTREAM_START_PROBES"); do
+    grep -qxF "$FAKE_UPSTREAM_SERVING_PREFIX$FAKE_UPSTREAM_URL" "$log_file" 2>/dev/null && return 0
+    kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null || break
+    sleep "$POLL_SECONDS"
+  done
+  if grep -qxF "$FAKE_UPSTREAM_SERVING_PREFIX$FAKE_UPSTREAM_URL" "$log_file"; then return 0; fi
+  echo "---- last $PROXY_LOG_TAIL_LINES lines of $log_file ----" >&2
+  tail -n "$PROXY_LOG_TAIL_LINES" "$log_file" >&2 || true
+  die "$FAKE_UPSTREAM_BINARY did not print '$FAKE_UPSTREAM_SERVING_PREFIX$FAKE_UPSTREAM_URL' in $(( FAKE_UPSTREAM_START_PROBES + 1 )) looks at its log, ${POLL_SECONDS}s apart, or exited first; see $log_file"
 }
 
 # ─── The callers ─────────────────────────────────────────────────────────────
+# page_path NAME: the path of one read, the same for every caller: one page
+# of the collection.
+page_path() { echo "${READ_PATHS[$1]}?limit=$PAGE_LIMIT"; }
+
 # read_path NAME INDEX: the raw path of one read for caller INDEX.
 read_path() {
-  local path="${READ_PATHS[$1]}?limit=$PAGE_LIMIT"
+  local path
+  path="$(page_path "$1")"
   if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then path="$path&$DISTINCT_SELECTOR_PREFIX$2"; fi
   echo "$path"
+}
+
+# warm_up: the one read made through a fresh proxy before anything is
+# measured or timed, under a bound, to nowhere. Behind a KWOK cluster it is a
+# CLI read: also the check that the CLI reads through this proxy at all, and
+# what fills the CLI's discovery cache before the callers share it. Behind
+# the fake upstream, where no CLI caller runs, it is one request for one
+# object: the check that the proxy forwards to the fake. Non-zero when the
+# read failed or did not finish; the caller says which proxy it was.
+warm_up() {
+  if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ]; then
+    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -o /dev/null "$PROXY_BASE_URL$FAKE_WARMUP_PATH"
+  else
+    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
+      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null
+  fi
+}
+
+# calibration_read PATH ERR: one read of PATH through the proxy, its body on
+# stdout and its errors in ERR. A CLI read behind a KWOK cluster, bounded by
+# a cell's length; behind the fake upstream the same request by `curl`,
+# bounded by FAKE_READ_TIMEOUT_SECONDS, which exits non-zero for an answer
+# that is not 2xx as the CLI does, and which sends no Accept header, as the
+# generator sends none.
+calibration_read() {
+  if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ]; then
+    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -H "$FAKE_CALIBRATION_ACCEPT_HEADER" "$PROXY_BASE_URL$1" 2>"$2"
+  else
+    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
+      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$1" 2>"$2"
+  fi
 }
 
 # calibrate LABEL LOG: each read once through the running proxy, timed. A
@@ -598,12 +855,11 @@ CALIBRATION_JSON="[]"
 calibrate() {
   local label="$1" proxy_log="$2" name path start seconds rc bytes
   local err="$TMP_DIR/calibration.err" size="$TMP_DIR/calibration.bytes"
-  for name in $READ_NAMES; do
+  for name in "${READ_LIST[@]}"; do
     path="$(read_path "$name" "$CALIBRATION_CALLER_INDEX")"
     start="$(now_float)"
     set +e
-    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
-      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$path" 2>"$err" | wc -c >"$size"
+    calibration_read "$path" "$err" | wc -c >"$size"
     rc="${PIPESTATUS[0]}"
     set -e
     seconds="$(elapsed "$start" "$(now_float)")"
@@ -636,9 +892,7 @@ run_calibration() {
   fi
   start_proxy "$cap" "$proxy_log"
   wait_proxy_healthy "$proxy_log"
-  timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
-    kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
-    || die "calibration: the warm-up read through the proxy failed or did not finish within ${SATURATION_CELL_SECONDS}s; see $proxy_log"
+  warm_up || die "calibration: the warm-up read through the proxy failed or did not finish within ${WARMUP_BOUND_SECONDS}s; see $proxy_log"
   calibrate "$CALIBRATION_LABEL" "$proxy_log"
   stop_process "$PROXY_PID"
   PROXY_PID=""
@@ -674,7 +928,7 @@ classify_read() {
 }
 
 # caller_loop INDEX DEADLINE KILL_AT DIR: one caller, run in the background.
-# It makes the reads in order, over and over, until DEADLINE (epoch seconds)
+# It makes the reads of READ_LIST in order, over and over, until DEADLINE (epoch seconds)
 # or until the stop file appears, and writes one line per CLI invocation to
 # its own file: the read, the exit code and how it ended. Every invocation
 # carries its own timeout to KILL_AT, so a caller ends by itself even when
@@ -689,7 +943,7 @@ caller_loop() {
   local read_name now rc stopping proxy_alive
   { echo "$CALLER_OOM_SCORE_ADJ" >"$OOM_SCORE_ADJ_FILE"; } 2>/dev/null || true
   while :; do
-    for read_name in $READ_NAMES; do
+    for read_name in "${READ_LIST[@]}"; do
       now="$(now_seconds)"
       if [ -e "$stop_file" ] || [ "$now" -ge "$deadline" ]; then return 0; fi
       rc=0
@@ -708,6 +962,76 @@ caller_loop() {
       printf '%s %s %s\n' "$read_name" "$rc" "$READ_CLASS" >>"$results"
     done
   done
+}
+
+# run_generator WORKERS DIR LOG: the load generator as a cell's one caller,
+# run in the background as a CLI caller is, so everything that watches, stops
+# and reaps callers covers it: TERM reaches its `timeout`, which passes it on,
+# and the generator then ends its run and still prints what it counted; KILL
+# takes the process group `timeout` made. Its requests are the CLI callers':
+# page_path for each read of READ_LIST, in the same order, and with distinct requests the
+# same selector prefix, to which the generator appends the worker's index as
+# read_path appends the caller's. It sends no token: the proxy runs
+# PROXY_AUTH_MODE and reads none. Its run is a cell's length; the `timeout`
+# adds the grace, since a `timeout` of the same length would fire as the
+# generator ends by itself and report a finished run as timed out. Stdout is
+# the result and nothing else; stderr goes to LOG. The exit code is written
+# down for generator_result, which runs in the parent.
+# tests/test_scale_lane_wiring.py reads this function: its flags against the
+# generator's own, its paths, and the `timeout` the generator runs under.
+run_generator() {
+  local workers="$1" dir="$2" log_file="$3" read_name rc=0
+  local -a arguments=(--base-url "$PROXY_BASE_URL" --ca-file "$PROXY_CERT" --workers "$workers" --duration "${SATURATION_CELL_SECONDS}s")
+  for read_name in "${READ_LIST[@]}"; do arguments+=(--path "$(page_path "$read_name")"); done
+  if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then arguments+=(--distinct-query "$DISTINCT_SELECTOR_PREFIX"); fi
+  { echo "$CALLER_OOM_SCORE_ADJ" >"$OOM_SCORE_ADJ_FILE"; } 2>/dev/null || true
+  timeout -k "$CALLER_KILL_AFTER_SECONDS" "$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS ))" \
+    "$GENERATOR_BIN" "${arguments[@]}" >"$dir/$GENERATOR_RESULT_NAME" 2>"$log_file" || rc=$?
+  echo "$rc" >"$dir/$GENERATOR_EXIT_NAME"
+}
+
+# generator_result LABEL DIR LOG: what the cell's generator left. Sets
+# GENERATOR_JSON to the object it printed, or null; GENERATOR_EXIT to its
+# exit code, or null when it was killed before one was written down; and
+# GENERATOR_NOTE to what the row's outcome says about it, empty for a run
+# that ended by itself with 2xx answers. The order is the rule. The
+# generator's usage code ends the sweep: a command line it refused is this
+# script's fault and every cell would repeat it, and a Go panic, which exits
+# with the same code, is no result either. A result is a row whatever the exit code: 1
+# says no request was answered 2xx, which is what the proxy did, and a
+# generator the cell or its `timeout` ended on SIGTERM still printed its
+# counts. No result is a row only when something ended the generator (the
+# cell stopping it, its `timeout`, a kill); otherwise it could not start,
+# and that ends the sweep too.
+GENERATOR_JSON=null
+GENERATOR_EXIT=null
+GENERATOR_NOTE=""
+generator_result() {
+  local label="$1" dir="$2" log_file="$3" stderr_sample
+  GENERATOR_JSON=null
+  GENERATOR_EXIT=null
+  GENERATOR_NOTE=""
+  if [ -r "$dir/$GENERATOR_EXIT_NAME" ]; then GENERATOR_EXIT="$(tr -d '[:space:]' <"$dir/$GENERATOR_EXIT_NAME")"; fi
+  [[ "$GENERATOR_EXIT" =~ $EXIT_CODE_PATTERN ]] || GENERATOR_EXIT=null
+  GENERATOR_JSON="$(jq -c -s "$GENERATOR_RESULT_JQ" "$dir/$GENERATOR_RESULT_NAME" 2>/dev/null)" || GENERATOR_JSON=null
+  [ -n "$GENERATOR_JSON" ] || GENERATOR_JSON=null
+  stderr_sample="$(head -c "$STDERR_KEEP_BYTES" "$log_file" 2>/dev/null | tr '\n' ' ' || true)"
+  if [ "$GENERATOR_EXIT" = "$GENERATOR_USAGE_EXIT" ]; then
+    die "cell $label: $GENERATOR_BINARY exited $GENERATOR_EXIT (its usage code, for a command line it refused, which is a fault in this script; a panic exits $GENERATOR_EXIT as well): $stderr_sample; see $log_file"
+  fi
+  if [ "$GENERATOR_JSON" != null ]; then
+    if [ "$GENERATOR_EXIT" = "$GENERATOR_FAILURE_EXIT" ]; then
+      GENERATOR_NOTE="generator: no request was answered 2xx"
+    elif [ "$GENERATOR_EXIT" = "$TIMEOUT_EXIT" ] || [ "$GENERATOR_EXIT" = "$TIMEOUT_KILLED_EXIT" ]; then
+      GENERATOR_NOTE="generator: still running ${SATURATION_GRACE_SECONDS}s past the cell, ended there (exit $GENERATOR_EXIT); its counts are up to then"
+    elif [ "$GENERATOR_EXIT" != 0 ]; then
+      GENERATOR_NOTE="generator: exit $GENERATOR_EXIT"
+    fi
+  elif [ -n "$CELL_STOP_REASON" ] || [ "$GENERATOR_EXIT" = null ] || [ "$GENERATOR_EXIT" = "$TIMEOUT_EXIT" ] || [ "$GENERATOR_EXIT" = "$TIMEOUT_KILLED_EXIT" ]; then
+    GENERATOR_NOTE="generator: ended before it printed a result (exit $GENERATOR_EXIT)"
+  else
+    die "cell $label: $GENERATOR_BINARY exited $GENERATOR_EXIT and printed no result, so it could not start: $stderr_sample; see $log_file"
+  fi
 }
 
 CALLER_PIDS=()
@@ -757,6 +1081,29 @@ request_stop() {
   fi
 }
 
+# read_generator_cpu: the CPU time the cell's generator has used so far, kept
+# as the latest reading, for a sweep behind the fake upstream only: that
+# table alone has the column, and a sweep behind a cluster looks for nothing.
+# The CPU is the generator's own process, not its `timeout`, which uses
+# none: the generator is the child named GENERATOR_BINARY of the child named
+# TIMEOUT_COMMAND of the cell's one caller, the subshell run_generator runs
+# in, looked up with pgrep until it is found. It is read as the proxy's is
+# outside a group. Once the generator has exited there is nothing to read,
+# so the figure is its last sample's, up to one sample interval short of
+# what it used; a generator never seen leaves it empty, and the row null.
+GENERATOR_PID=""
+LAST_GENERATOR_CPU_USEC=""
+read_generator_cpu() {
+  local wrapper usec
+  [ -n "$FAKE_UPSTREAM_PID" ] || return 0
+  if [ -z "$GENERATOR_PID" ] && [ "${#CALLER_PIDS[@]}" -gt 0 ]; then
+    wrapper="$(pgrep -n -P "${CALLER_PIDS[0]}" -x "$TIMEOUT_COMMAND" 2>/dev/null || true)"
+    if [ -n "$wrapper" ]; then GENERATOR_PID="$(pgrep -n -P "$wrapper" -x "$GENERATOR_BINARY" 2>/dev/null || true)"; fi
+  fi
+  usec="$(pid_cpu_usec "$GENERATOR_PID")"
+  if [ -n "$usec" ]; then LAST_GENERATOR_CPU_USEC="$usec"; fi
+}
+
 # sample_cell: one reading of the proxy while the callers run. A scrape that
 # fails is counted, not fatal: a busy machine can miss one, and the reading
 # after the callers is the one that must succeed.
@@ -780,6 +1127,7 @@ sample_cell() {
   if [ "$rss" != null ] && [ "$rss" -gt "$PEAK_RSS_BYTES" ]; then PEAK_RSS_BYTES="$rss"; fi
   if [ "$hwm" != null ]; then LAST_HWM_BYTES="$hwm"; fi
   read_proxy_cpu
+  read_generator_cpu
 }
 
 # ─── The record ──────────────────────────────────────────────────────────────
@@ -789,7 +1137,10 @@ append_row() { printf '%s\n' "$1" >>"$ROWS_FILE"; }
 
 # build_record INTERRUPTED: the record, from the rows file. INTERRUPTED is
 # null when the file holds a row for every cell, else an object saying why it
-# does not; a complete sweep's record has no such key. Written beside its final name
+# does not; a complete sweep's record has no such key. `sweep.caller` is
+# there for a generator sweep only, so a CLI sweep's record is what it was
+# before there was a choice, and `sweep.upstream` for a sweep behind the
+# fake upstream only, for the same reason. Written beside its final name
 # and moved there only once jq has succeeded: a redirect straight to the
 # record would truncate it before jq ran, and a failure here would leave an
 # empty file where the sweep's data should be. The rows file goes once the
@@ -818,6 +1169,8 @@ build_record() {
     --argjson limit_bytes "$SATURATION_MEMORY_LIMIT_BYTES" --argjson gomemlimit_bytes "$PROXY_GOMEMLIMIT_BYTES" \
     --argjson host_floor "$SATURATION_HOST_MEMORY_FLOOR_BYTES" \
     --argjson calibration "$CALIBRATION_JSON" --argjson distinct "$SATURATION_DISTINCT_REQUESTS" \
+    --arg caller "$SATURATION_CALLER" --arg generator_caller "$CALLER_GENERATOR" \
+    --arg upstream "$SATURATION_UPSTREAM" --arg fake_upstream "$UPSTREAM_FAKE" \
     --rawfile rows_text "$ROWS_FILE" --argjson interrupted "$interrupted" \
     --arg started_at "$STARTED_AT" --arg finished_at "$finished_at" \
     "\$rows_text | $ROWS_PARSE_JQ | "'{
@@ -831,12 +1184,12 @@ build_record() {
         cell_seconds: $cell_seconds, grace_seconds: $grace_seconds,
         reads: $calibration, distinct_requests: ($distinct == 1),
         estimated_seconds: $expected_seconds, elapsed_seconds: $elapsed_seconds
-      } + (if $interrupted == null then {} else {
+      } + (if $caller == $generator_caller then {caller: $caller} else {} end) + (if $interrupted == null then {} else {
         interrupted: ($interrupted + {
           cells_finished: ($rows | length), last_finished_cell: ($rows | last | {cap: .cap, callers: .callers}),
           rows_dropped: (($lines | length) - ($rows | length))
         })
-      } end)),
+      } end) + (if $upstream == $fake_upstream then {upstream: $upstream} else {} end)),
       memory_limit: {
         mode: $limit_mode, description: $limit_description, limit_bytes: $limit_bytes,
         gomemlimit_bytes: (if $limit_mode == "cgroup" then $gomemlimit_bytes else null end)
@@ -874,34 +1227,72 @@ record_sweep() {
 # that point sends the trap through here again, so the append is marked as
 # started before it is made: the job summary gets the table once at most, and
 # a signal on that one line costs it the table, which stdout and the file have.
+# The caller decides the note under the heading and the callers' columns: a
+# generator sweep has the generator's, a CLI sweep the CLI's, and neither
+# table carries the other's as empty columns. The record's upstream decides
+# the heading, how the reads before the first cell are named, and one passage
+# (the record's reads decide one sentence of it: a Secret answer is identity
+# bytes, the other reads' gzip)
+# of the generator's note: behind the fake upstream it says what that
+# upstream is and what a sweep behind it cannot show, in place of the
+# sentence on the API server, and the generator's table gains four columns:
+# the fake's CPU over the cell and its peak resident set since it started,
+# the generator's CPU, and the bytes the generator read per 2xx answer,
+# compressed where the answer was. The generator's latencies are
+# shown only for a cell with 2xx answers (the record keeps its zeros), and
+# `errors and non-2xx` is its requests that failed below HTTP plus those
+# completed with another status than 2xx.
 SUMMARY_APPEND_STARTED=false
 write_summary() {
   local summary
-  summary="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MIB" --arg column "$RSS_GROWTH_COLUMN" '
+  summary="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MIB" --arg column "$RSS_GROWTH_COLUMN" \
+    --arg secret_read "$FAKE_ONLY_READ" \
+    --arg fake_upstream "$UPSTREAM_FAKE" --arg fake_binary "$FAKE_UPSTREAM_BINARY" --argjson static_idle "$PROXY_STATIC_IDLE_CONNECTIONS" \
+    --arg generator_caller "$CALLER_GENERATOR" --arg generator_binary "$GENERATOR_BINARY" '
     def mib: if . == null then "n/a" else (((. / $mib * 10) | round) / 10 | tostring) end;
     def one_decimal: if . == null then "n/a" else (((. * 10) | round) / 10 | tostring) end;
+    def mib_fine: (((. / $mib * 100) | round) / 100 | tostring);
+    def secret_reads: [.sweep.reads[] | select(.name == $secret_read)] | length;
+    def answers: if secret_reads == 0
+      then "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them, which `MiB on the wire per 2xx` shows; the sizes of the reads listed below this note are of identity bytes."
+      elif secret_reads == (.sweep.reads | length)
+      then "The answers in the cells are identity bytes: the proxy re-encodes a Secret answer after redacting it and sends it uncompressed, whatever the generator asks for, so `MiB on the wire per 2xx` is the size of the redacted page; the sizes of the reads listed below this note are of identity bytes too."
+      else "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them, except those of the `\($secret_read)` read, which are identity bytes: the proxy re-encodes a Secret answer after redacting it and sends it uncompressed. `MiB on the wire per 2xx` averages both kinds; the sizes of the reads listed below this note are of identity bytes." end;
     def rss_growth_per_slot: if .skipped or .peak_slots_in_use == 0 or .proxy.peak_vm_rss_bytes == null or .proxy.idle_vm_rss_bytes == null
       then "n/a" else ((.proxy.peak_vm_rss_bytes - .proxy.idle_vm_rss_bytes) / .peak_slots_in_use | mib) end;
-    "## Proxy saturation: \(.sweep.name) sweep, \(.profile.name) on kwok cluster \($name) (\(.git_commit[0:12]))",
+    (.sweep.caller == $generator_caller) as $generator
+    | (.sweep.upstream == $fake_upstream) as $fake
+    | "## Proxy saturation: \(.sweep.name) sweep, \(.profile.name) on \(if $fake then "a fake upstream, run label" else "kwok cluster" end) \($name) (\(.git_commit[0:12]))",
     "",
     (.sweep.interrupted | if . == null then empty else
       "**Interrupted: \(.reason); the last row is cell cap \(.last_finished_cell.cap), N \(.last_finished_cell.callers).** \(.cells_finished) of the \(.cells_planned) cells have a row below\(if .running_cell == null then "" else "; cell `\(.running_cell)` was running and has none" end)\(if .rows_dropped > 0 then "; \(.rows_dropped) line(s) of the rows file could not be read and are left out" else "" end). A cell without a row was not run or did not finish.",
       ""
     end),
-    "One proxy process per cell, `--auth-mode=none`; \(.sweep.cell_seconds) s of callers per cell plus up to \(.sweep.grace_seconds) s for reads in flight. Took \(.sweep.elapsed_seconds) s (estimated \(.sweep.estimated_seconds) s).",
+    "One proxy process per cell, `--auth-mode=none`; \(.sweep.cell_seconds) s of callers per cell\(if $generator then ", where a request still in flight is cut off" else " plus up to \(.sweep.grace_seconds) s for reads in flight" end). Took \(.sweep.elapsed_seconds) s (estimated \(.sweep.estimated_seconds) s).",
     "",
-    "Read this first: every read is a new `kubectl` process, so the request rate in each row was set by the callers and this machine\(if .host.nproc == null then "" else " (\(.host.nproc) CPUs)" end), not necessarily by the proxy. The rows are observations at that rate. They do not locate the proxy saturation point, and the table must not be used to size the in-flight cap. A host near 100% busy with the proxy averaging a fraction of a core means the machine, not the proxy, was the limit in that cell.",
+    (if $generator then
+      "Read this first: the callers of a cell are the workers of one `\($generator_binary)` process. They share one HTTP transport and keep one connection each, so a read costs this machine\(if .host.nproc == null then "" else " (\(.host.nproc) CPUs)" end) a round trip and not a process start, and the rows of one cap can be compared: the N at which the 2xx rate stops rising while the p99 and the refusals grow is where this proxy process stopped serving more. Trust that only where the whole-host CPU column is well under 100%; near 100% the machine was the limit, not the proxy. \(if $fake then "The upstream here is no API server: every cell forwarded to one `\($fake_binary)` process on this machine, which generates and encodes each page of the `\(.profile.name)` profile counts once, replays the stored bytes after that (in gzip for a request that accepts it), and puts no limit on the requests it serves at once. A 2xx rate that stops rising points to the proxy, provided the whole-host CPU column is well under 100%, the `fake CPU cores` column is low and `errors and non-2xx` is 0; where the host was busy the machine was the limit. The three CPU columns, of the proxy, the fake and the generator, say which of them used the machine. \(answers) The `upstream 429` column should be 0, since the fake refuses nothing. Do not compare a row here with a row of a sweep against a kwok cluster: the pages, what the upstream costs and the path the proxy takes to its upstream all differ. What this upstream leaves out: the pages are synthetic, the generator objects as they are, not what a cluster stores and returns; nothing is authenticated or authorised upstream, so no credentials, token refresh or RBAC; and the proxy reaches it over plain HTTP/1.1 through its static transport, so its upstream TLS is not exercised, and that transport keeps at most \($static_idle) idle connections, so with more slots in use than that it may close a connection and dial again." else "A low rate was the proxy at its limit only where the `upstream 429` and `errors and non-2xx` columns are 0: the API server behind the proxy runs on this machine too, and what it throttles or fails is counted there, not as the proxy refusing." end) There is no warm-up, so each worker counts its dial and TLS handshake in its first request, and at a high N the p99 can be those. What still limits the reading: the workers are a closed loop (each sends its next request only when the last has ended, and one waiting out a refusal sends nothing, so the latencies are service times and the concurrency offered falls as the refusals grow); the generator speaks HTTP/1.1 on one connection per worker, where the CLI negotiates HTTP/2; the pages are those of the `\(.profile.name)` profile, small ones on `smoke`; and this is one proxy process, not the two-replica Deployment. The table alone is not yet what to size the in-flight cap with."
+    else
+      "Read this first: every read is a new `kubectl` process, so the request rate in each row was set by the callers and this machine\(if .host.nproc == null then "" else " (\(.host.nproc) CPUs)" end), not necessarily by the proxy. The rows are observations at that rate. They do not locate the proxy saturation point, and the table must not be used to size the in-flight cap. A host near 100% busy with the proxy averaging a fraction of a core means the machine, not the proxy, was the limit in that cell."
+    end),
     "",
     "Each caller loops over single-page raw reads, one request each\(if .sweep.distinct_requests then ", with a field selector of its own that excludes nothing so no two callers share an upstream fetch" else ", identical for every caller, so the proxy may answer several from one upstream fetch" end). Not comparable with the baseline table, which times whole `kubectl get -o json` commands. One read alone, before the first cell:",
     "",
-    (.sweep.reads[] | "- `\(.name)`: `kubectl get --raw \(.path)`, \(.seconds) s, \(.bytes | mib) MiB"),
+    (.sweep.reads[] | "- `\(.name)`: \(if $fake then "one `GET \(.path)` through the proxy" else "`kubectl get --raw \(.path)`" end), \(.seconds) s, \(.bytes | mib) MiB"),
     "",
     "Memory limit mode: \(.memory_limit.description). The limit is \(.memory_limit.limit_bytes | mib) MiB.",
     "",
-    "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | kubectl runs | kubectl failures | of them 429 after retries | cut off | peak RSS MiB | VmHWM MiB | \($column) | proxy CPU, average cores used | whole-host CPU busy % | limit mode | outcome |",
-    "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    (if $generator then
+      "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | 2xx requests per second | 2xx p50 ms | 2xx p99 ms | refusals the generator got | upstream 429 | exhausted after retries | errors and non-2xx | peak RSS MiB | VmHWM MiB | \($column) | proxy CPU, average cores used | whole-host CPU busy % |\(if $fake then " fake CPU cores | fake peak RSS since start MiB | generator CPU cores | MiB on the wire per 2xx |" else "" end) limit mode | outcome |",
+      "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\(if $fake then " ---: | ---: | ---: | ---: |" else "" end) --- | --- |"
+    else
+      "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | kubectl runs | kubectl failures | of them 429 after retries | cut off | peak RSS MiB | VmHWM MiB | \($column) | proxy CPU, average cores used | whole-host CPU busy % | limit mode | outcome |",
+      "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+    end),
     (.rows[] | if .skipped
-      then "| \(.callers) | \(.cap) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | \(.limit_mode) | \(.outcome) |"
+      then "| \(.callers) | \(.cap) |\(if $generator then " n/a | n/a | n/a |" else "" end)\(if $fake then " n/a | n/a | n/a | n/a |" else "" end) n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | \(.limit_mode) | \(.outcome) |"
+      elif $generator
+      then "| \(.callers) | \(.cap) | \(.peak_slots_in_use) | \(.slots_capacity) | \(.slots_refused_total) | \(.throttled_responses) | \(.generator.result.requests_per_second_2xx | one_decimal) | \(if .generator.result.by_status_class["2xx"] > 0 then .generator.result.latency_2xx_ms.p50 | one_decimal else "n/a" end) | \(if .generator.result.by_status_class["2xx"] > 0 then .generator.result.latency_2xx_ms.p99 | one_decimal else "n/a" end) | \(.generator.result.refusals // "n/a") | \(.generator.result.upstream_429 // "n/a") | \(.generator.result.exhausted_after_retries // "n/a") | \(if .generator.result == null then "n/a" else .generator.result.errors + .generator.result.requests_completed - .generator.result.by_status_class["2xx"] end) | \(.proxy.peak_vm_rss_bytes | mib) | \(.proxy.vm_hwm_bytes | mib) | \(rss_growth_per_slot) | \(.cpu.proxy_cpu_cores_average | one_decimal) | \(.cpu.host_cpu_busy_percent | one_decimal) |\(if $fake then " \(.upstream.cpu_cores_average | one_decimal) | \(.upstream.vm_hwm_since_start_bytes | mib) | \(.caller_cpu.cpu_cores_average | one_decimal) | \(if .generator.result == null or .generator.result.by_status_class["2xx"] == 0 then "n/a" else (.generator.result.bytes_read / .generator.result.by_status_class["2xx"] | mib_fine) end) |" else "" end) \(.limit_mode) | \(.outcome) |"
       else "| \(.callers) | \(.cap) | \(.peak_slots_in_use) | \(.slots_capacity) | \(.slots_refused_total) | \(.throttled_responses) | \(.kubectl.runs) | \(.kubectl.failures) | \(.kubectl.throttled_after_retries) | \(.kubectl.cut_off) | \(.proxy.peak_vm_rss_bytes | mib) | \(.proxy.vm_hwm_bytes | mib) | \(rss_growth_per_slot) | \(.cpu.proxy_cpu_cores_average | one_decimal) | \(.cpu.host_cpu_busy_percent | one_decimal) | \(.limit_mode) | \(.outcome) |"
       end),
     "",
@@ -948,8 +1339,10 @@ record_at_exit() {
 # for: a cancelled job is killed seconds after its signal. A script that
 # ended between the record and the table owes only the table. A second signal
 # must not end the trap half way, so both are ignored from here. The proxy
-# gets EXIT_STOP_TIMEOUT_SECONDS between SIGTERM and SIGKILL; the callers get
-# both at once, since nothing counts their reads any more.
+# gets EXIT_STOP_TIMEOUT_SECONDS between SIGTERM and SIGKILL and the fake
+# upstream, after it, FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS; the callers get
+# both at once, since nothing counts their reads any more. This is the one
+# place the fake upstream is stopped, however the script ends.
 TMP_DIR=""
 cleanup() {
   local exit_code=$?
@@ -967,6 +1360,9 @@ cleanup() {
   signal_callers KILL
   if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
     stop_process "$PROXY_PID" "$EXIT_STOP_TIMEOUT_SECONDS"
+  fi
+  if [ -n "$FAKE_UPSTREAM_PID" ] && kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null; then
+    stop_process "$FAKE_UPSTREAM_PID" "$FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS"
   fi
   if [ -n "$CELL_CGROUP" ]; then cgroup_remove "$CELL_CGROUP"; fi
   if [ -n "${RESULT_FILE:-}" ]; then rm -f "$RESULT_FILE$PARTIAL_SUFFIX"; fi
@@ -987,16 +1383,21 @@ trap 'on_signal "$SIGNAL_INT" "$SIGINT_EXIT"' INT
 trap 'on_signal "$SIGNAL_TERM" "$SIGTERM_EXIT"' TERM
 
 # ─── One cell ────────────────────────────────────────────────────────────────
-# run_cell CAP CALLERS: appends one row to the rows file.
+# run_cell CAP CALLERS: appends one row to the rows file. Behind the fake
+# upstream the row also carries `upstream`, the CPU that process used over
+# the cell's CPU window, read as the proxy's is outside a group, and its
+# peak resident set since it started, and `caller_cpu`, the generator's CPU
+# over the same window; a row behind a KWOK cluster has neither key.
 HOST_MEMORY_CUT_CALLERS=""
 run_cell() {
   local cap="$1" callers="$2"
   local label="cap$cap-n$callers"
-  local proxy_log="$RUN_STEM-$label-proxy.log"
+  local proxy_log="$RUN_STEM-$label-proxy.log" generator_log="$RUN_STEM-$label-generator.log"
   local started deadline kill_at hard_stop_at now available index
   local capacity slots_after refused by_outcome throttled metrics_source oom_kills group_peak idle_rss
   local proxy_died=false host_memory_cut=false min_available=null outcome results_json failure_sample cell_seconds
-  local cpu_start_usec cpu_start_at host_cpu_start host_cpu_end cpu_json row
+  local cpu_start_usec cpu_start_at host_cpu_start host_cpu_end cpu_json row caller_summary
+  local fake_cpu_start_usec fake_cpu_start_at fake_cpu_end_usec fake_cpu_end_at fake_hwm
 
   RUNNING_CELL="$label"
   CELL_DIR="$TMP_DIR/$label"
@@ -1008,6 +1409,8 @@ run_cell() {
   LAST_HWM_BYTES=null
   SAMPLES_OK=0
   SAMPLES_FAILED=0
+  GENERATOR_PID=""
+  LAST_GENERATOR_CPU_USEC=""
 
   log "cell $label: starting $PROXY_BINARY with --$PROXY_MAX_IN_FLIGHT_FLAG=$cap (memory limit mode: $LIMIT_MODE; log $proxy_log)"
   if [ "$LIMIT_MODE" = "$MODE_CGROUP" ]; then
@@ -1016,12 +1419,8 @@ run_cell() {
   fi
   start_proxy "$cap" "$proxy_log"
   wait_proxy_healthy "$proxy_log"
-  # Also the check that the CLI reads through this proxy at all, and what
-  # fills the CLI's discovery cache before the callers share it. Once a cell,
-  # under the bound a calibration read has: a cell's length.
-  timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
-    kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
-    || die "cell $label: the warm-up read through the proxy failed or did not finish within ${SATURATION_CELL_SECONDS}s; see $proxy_log"
+  # Once a cell, under the bound a calibration read has.
+  warm_up || die "cell $label: the warm-up read through the proxy failed or did not finish within ${WARMUP_BOUND_SECONDS}s; see $proxy_log"
   scrape "$CELL_DIR/metrics.last" \
     || die "cell $label: the proxy's metrics port $SATURATION_PROXY_METRICS_PORT did not answer before the callers started; see $proxy_log"
   capacity="$(metric_value "$CELL_DIR/metrics.last" "$PROXY_SLOTS_CAPACITY_METRIC")"
@@ -1045,17 +1444,27 @@ run_cell() {
   cpu_start_usec="$LAST_PROXY_CPU_USEC"
   cpu_start_at="$LAST_PROXY_CPU_AT"
   host_cpu_start="$(host_cpu_ticks)"
+  # The fake upstream's CPU over the same window; empty, as its pid is, in a
+  # sweep that has none.
+  fake_cpu_start_usec="$(pid_cpu_usec "$FAKE_UPSTREAM_PID")"
+  fake_cpu_start_at="$(now_float)"
 
   started="$(now_seconds)"
   deadline=$(( started + SATURATION_CELL_SECONDS ))
   kill_at=$(( deadline + SATURATION_GRACE_SECONDS ))
   hard_stop_at=$(( kill_at + CALLER_KILL_AFTER_SECONDS + CALLER_REAP_MARGIN_SECONDS ))
-  log "cell $label: $callers callers for ${SATURATION_CELL_SECONDS}s, then up to ${SATURATION_GRACE_SECONDS}s for the reads in flight"
   CALLER_PIDS=()
-  for index in $(seq 1 "$callers"); do
-    caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &
+  if [ "$SATURATION_CALLER" = "$CALLER_GENERATOR" ]; then
+    log "cell $label: one $GENERATOR_BINARY with $callers workers for ${SATURATION_CELL_SECONDS}s (log $generator_log)"
+    run_generator "$callers" "$CELL_DIR" "$generator_log" &
     CALLER_PIDS+=("$!")
-  done
+  else
+    log "cell $label: $callers callers for ${SATURATION_CELL_SECONDS}s, then up to ${SATURATION_GRACE_SECONDS}s for the reads in flight"
+    for index in $(seq 1 "$callers"); do
+      caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &
+      CALLER_PIDS+=("$!")
+    done
+  fi
 
   while callers_alive; do
     sample_cell
@@ -1086,6 +1495,11 @@ run_cell() {
   # keeps the reading its last sample took.
   read_proxy_cpu
   host_cpu_end="$(host_cpu_ticks)"
+  fake_cpu_end_usec="$(pid_cpu_usec "$FAKE_UPSTREAM_PID")"
+  fake_cpu_end_at="$(now_float)"
+  # Its peak resident set since it started, not the cell's: it is one
+  # process for the whole sweep, so the figure only rises down the rows.
+  fake_hwm="$(proc_mem "$FAKE_UPSTREAM_PID" VmHWM)"
   cpu_json="$(jq -n --arg start "$cpu_start_usec" --arg end "$LAST_PROXY_CPU_USEC" --arg start_at "$cpu_start_at" \
     --arg end_at "$LAST_PROXY_CPU_AT" --arg source "$PROXY_CPU_SOURCE" --argjson usec "$USEC_PER_SECOND" \
     --argjson host_busy "$(host_busy_percent "$host_cpu_start" "$host_cpu_end")" '
@@ -1155,48 +1569,85 @@ run_cell() {
     if [ -z "$HOST_MEMORY_CUT_CALLERS" ] || [ "$callers" -lt "$HOST_MEMORY_CUT_CALLERS" ]; then HOST_MEMORY_CUT_CALLERS="$callers"; fi
   fi
 
-  results_json="$(find "$CELL_DIR" -name 'caller-*.results' -exec cat {} + \
-    | jq -R -s --arg ok "$CLASS_OK" --arg throttled "$CLASS_THROTTLED" --arg failed "$CLASS_FAILED" --arg cut_off "$CLASS_CUT_OFF" '
-      [split("\n")[] | select(length > 0) | split(" ") | {list: .[0], exit_code: .[1], class: .[2]}] as $runs
-      | def count(c): [$runs[] | select(.class == c)] | length;
-      {
-        runs: (count($ok) + count($throttled) + count($failed)),
-        ok: count($ok),
-        failures: (count($throttled) + count($failed)),
-        throttled_after_retries: count($throttled),
-        other_failures: count($failed),
-        cut_off: count($cut_off),
-        other_failure_exit_codes: ([$runs[] | select(.class == $failed) | .exit_code] | group_by(.) | map({key: .[0], value: length}) | from_entries)
-      }')"
-  failure_sample="$(find "$CELL_DIR" -name 'caller-*.failure' -size +0 | sort | head -n 1 || true)"
-  if [ -n "$failure_sample" ]; then failure_sample="$(cat "$failure_sample")"; fi
+  # What the callers counted: the generator's own result, or the CLI callers'
+  # lines. A row carries one of the two and never both: they count different
+  # things.
+  results_json=null
+  failure_sample=""
+  if [ "$SATURATION_CALLER" = "$CALLER_GENERATOR" ]; then
+    generator_result "$label" "$CELL_DIR" "$generator_log"
+    if [ -n "$GENERATOR_NOTE" ]; then outcome="$outcome; $GENERATOR_NOTE"; fi
+    caller_summary="generator exit $GENERATOR_EXIT $GENERATOR_JSON"
+  else
+    results_json="$(find "$CELL_DIR" -name 'caller-*.results' -exec cat {} + \
+      | jq -R -s --arg ok "$CLASS_OK" --arg throttled "$CLASS_THROTTLED" --arg failed "$CLASS_FAILED" --arg cut_off "$CLASS_CUT_OFF" '
+        [split("\n")[] | select(length > 0) | split(" ") | {list: .[0], exit_code: .[1], class: .[2]}] as $runs
+        | def count(c): [$runs[] | select(.class == c)] | length;
+        {
+          runs: (count($ok) + count($throttled) + count($failed)),
+          ok: count($ok),
+          failures: (count($throttled) + count($failed)),
+          throttled_after_retries: count($throttled),
+          other_failures: count($failed),
+          cut_off: count($cut_off),
+          other_failure_exit_codes: ([$runs[] | select(.class == $failed) | .exit_code] | group_by(.) | map({key: .[0], value: length}) | from_entries)
+        }')"
+    failure_sample="$(find "$CELL_DIR" -name 'caller-*.failure' -size +0 | sort | head -n 1 || true)"
+    if [ -n "$failure_sample" ]; then failure_sample="$(cat "$failure_sample")"; fi
+    caller_summary="kubectl $(jq -c . <<<"$results_json")"
+  fi
 
   row="$(jq -n -c --argjson cap "$cap" --argjson callers "$callers" \
     --argjson cell_seconds "$cell_seconds" --argjson peak_slots "$PEAK_SLOTS" --argjson capacity "$capacity" \
     --argjson refused "$refused" --argjson throttled "$throttled" --argjson by_outcome "$by_outcome" \
     --arg metrics_source "$metrics_source" --argjson samples_ok "$SAMPLES_OK" --argjson samples_failed "$SAMPLES_FAILED" \
     --argjson kubectl "$results_json" --arg failure_sample "$failure_sample" --argjson cpu "$cpu_json" \
+    --arg caller "$SATURATION_CALLER" --arg generator_caller "$CALLER_GENERATOR" --argjson generator "$GENERATOR_JSON" \
+    --argjson generator_exit "$GENERATOR_EXIT" --arg generator_log "$generator_log" \
     --argjson idle_rss "$idle_rss" --argjson peak_rss "$PEAK_RSS_BYTES" --argjson hwm "$LAST_HWM_BYTES" \
     --argjson cgroup_peak "$group_peak" --argjson oom_kills "$oom_kills" --argjson proxy_exit "$STOPPED_EXIT" \
     --argjson proxy_died "$proxy_died" --argjson min_available "$min_available" \
     --arg limit_mode "$LIMIT_MODE" --arg outcome "$outcome" --arg proxy_log "$proxy_log" \
+    --arg upstream "$SATURATION_UPSTREAM" --arg fake_upstream "$UPSTREAM_FAKE" \
+    --arg fake_cpu_start "$fake_cpu_start_usec" --arg fake_cpu_end "$fake_cpu_end_usec" \
+    --arg fake_cpu_start_at "$fake_cpu_start_at" --arg fake_cpu_end_at "$fake_cpu_end_at" \
+    --argjson fake_hwm "$fake_hwm" --arg fake_cpu_source "$CPU_SOURCE_PROC" --argjson usec "$USEC_PER_SECOND" \
+    --arg generator_cpu "$LAST_GENERATOR_CPU_USEC" \
     '{
       cap: $cap, callers: $callers, skipped: false, outcome: $outcome, limit_mode: $limit_mode, cell_seconds: $cell_seconds,
       peak_slots_in_use: $peak_slots, slots_capacity: $capacity, slots_refused_total: $refused,
       throttled_responses: $throttled, requests_by_outcome: $by_outcome,
-      metrics: {counters_read: $metrics_source, samples: $samples_ok, failed_samples: $samples_failed},
-      kubectl: ($kubectl + {other_failure_sample: $failure_sample}),
+      metrics: {counters_read: $metrics_source, samples: $samples_ok, failed_samples: $samples_failed}
+    } + (if $caller == $generator_caller
+      then {generator: {exit_code: $generator_exit, log: $generator_log, result: $generator}}
+      else {kubectl: ($kubectl + {other_failure_sample: $failure_sample})} end) + {
       proxy: {
         idle_vm_rss_bytes: $idle_rss, peak_vm_rss_bytes: (if $peak_rss > 0 then $peak_rss else null end), vm_hwm_bytes: $hwm,
         cgroup_peak_bytes: $cgroup_peak, oom_kills: $oom_kills, exit_code: $proxy_exit, exited_during_cell: $proxy_died, log: $proxy_log
       },
       cpu: $cpu,
       host_mem_available_min_bytes: $min_available
-    }')"
+    } + (if $upstream == $fake_upstream then (
+      (($fake_cpu_end_at | tonumber) - ($fake_cpu_start_at | tonumber)) as $window
+      | (if $fake_cpu_start == "" or $fake_cpu_end == "" then null
+        else (($fake_cpu_end | tonumber) - ($fake_cpu_start | tonumber)) / $usec end) as $fake_seconds
+      | (if $generator_cpu == "" then null else ($generator_cpu | tonumber) / $usec end) as $generator_seconds
+      | {
+        upstream: {
+          cpu_seconds: $fake_seconds, cpu_window_seconds: $window,
+          cpu_cores_average: (if $fake_seconds == null or $window <= 0 then null else $fake_seconds / $window end),
+          cpu_source: $fake_cpu_source, vm_hwm_since_start_bytes: $fake_hwm
+        },
+        caller_cpu: {
+          cpu_seconds: $generator_seconds, cpu_window_seconds: $window,
+          cpu_cores_average: (if $generator_seconds == null or $window <= 0 then null else $generator_seconds / $window end),
+          cpu_source: $fake_cpu_source, read_at: "the last sample before the generator exited"
+        }
+      }) else {} end)')"
   append_row "$row"
   # The cell has its row: from here it is not the cell that was running.
   RUNNING_CELL=""
-  log "cell $label: $outcome; peak $PEAK_SLOTS of $capacity slots, $refused refusals, kubectl $(jq -c . <<<"$results_json")"
+  log "cell $label: $outcome; peak $PEAK_SLOTS of $capacity slots, $refused refusals, $caller_summary"
   rm -rf "$CELL_DIR"
   CELL_DIR=""
 }
@@ -1253,32 +1704,88 @@ CALLERS="${CALLER_LIST[*]}"
 CAPS_JSON="$(printf '%s\n' "${CAP_LIST[@]}" | jq -s -c .)"
 CALLERS_JSON="$(printf '%s\n' "${CALLER_LIST[@]}" | jq -s -c .)"
 for int_var in SATURATION_CELL_SECONDS SATURATION_GRACE_SECONDS SATURATION_MEMORY_LIMIT_BYTES SATURATION_HOST_MEMORY_FLOOR_BYTES \
-  SATURATION_PROXY_PORT SATURATION_PROXY_METRICS_PORT; do
+  SATURATION_PROXY_PORT SATURATION_PROXY_METRICS_PORT SATURATION_FAKE_UPSTREAM_PORT; do
   [[ "${!int_var}" =~ $POSITIVE_INT_PATTERN ]] || die "$int_var=${!int_var} must be a positive integer"
 done
 case "$SATURATION_DISTINCT_REQUESTS" in
   0|1) ;;
   *) die "SATURATION_DISTINCT_REQUESTS=$SATURATION_DISTINCT_REQUESTS must be 0 or 1" ;;
 esac
+case "$SATURATION_CALLER" in
+  "$CALLER_KUBECTL"|"$CALLER_GENERATOR") ;;
+  *) die "SATURATION_CALLER=$SATURATION_CALLER must be $CALLER_GENERATOR or $CALLER_KUBECTL" ;;
+esac
+case "$SATURATION_UPSTREAM" in
+  "$UPSTREAM_KWOK"|"$UPSTREAM_FAKE") ;;
+  *) die "SATURATION_UPSTREAM=$SATURATION_UPSTREAM must be $UPSTREAM_KWOK or $UPSTREAM_FAKE" ;;
+esac
+# The CLI has not been run against the fake upstream, and behind it this
+# script's own reads are `curl` requests where a CLI sweep's are CLI reads.
+if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] && [ "$SATURATION_CALLER" = "$CALLER_KUBECTL" ]; then
+  die "SATURATION_UPSTREAM=$UPSTREAM_FAKE cannot be combined with the $CALLER_KUBECTL caller: no sweep has run the CLI against the fake upstream, and the reads this script makes itself behind it are not the CLI. Set SATURATION_CALLER to $CALLER_GENERATOR, or SATURATION_UPSTREAM to $UPSTREAM_KWOK."
+fi
+# The reads: the whole value is checked before anything splits it, then each
+# name is a key of READ_PATHS, and the Secret read has the upstream and the
+# profile that serve it and a proxy that redacts. READ_LIST is what every
+# reader of the reads iterates from here on.
+[[ "$READ_NAMES" =~ $READ_NAMES_PATTERN ]] || die "SATURATION_READS must be read names separated by spaces, of: $DEFAULT_READ_NAMES $FAKE_ONLY_READ"
+read -ra READ_LIST <<<"$READ_NAMES"
+[ "${#READ_LIST[@]}" -gt 0 ] || die "SATURATION_READS names no read"
+REDACT_SETTING="${!PROXY_REDACT_ENV:-}"
+for value in "${READ_LIST[@]}"; do
+  [ -n "${READ_PATHS[$value]:-}" ] || die "read '$value' in SATURATION_READS is not one of: $DEFAULT_READ_NAMES $FAKE_ONLY_READ"
+  [ "$value" = "$FAKE_ONLY_READ" ] || continue
+  if [[ "${REDACT_SETTING,,}" =~ $PROXY_REDACT_OFF_PATTERN ]]; then
+    die "the $FAKE_ONLY_READ read measures the proxy's Secret redaction, and $PROXY_REDACT_ENV=$REDACT_SETTING in this environment turns it off in the proxy started here; unset it"
+  fi
+  [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] || die "the $FAKE_ONLY_READ read needs the $UPSTREAM_FAKE upstream: the seeder creates no Secrets in a kwok cluster"
+  jq -e --arg key "$FAKE_ONLY_READ" '.[$key] | type == "number" and . > 0 and . == floor' "$PROFILE_FILE" >/dev/null \
+    || die "the $FAKE_ONLY_READ read needs a profile that sets '$FAKE_ONLY_READ' above zero, and $PROFILE_FILE does not; $PROFILES_DIR/fake/ has one"
+done
 case "$SATURATION_MEMORY_LIMIT_MODE" in
   "$MODE_AUTO"|"$MODE_CGROUP"|"$MODE_NONE") ;;
   *) die "SATURATION_MEMORY_LIMIT_MODE=$SATURATION_MEMORY_LIMIT_MODE must be $MODE_AUTO, $MODE_CGROUP or $MODE_NONE" ;;
 esac
 
 CELL_COUNT=$(( ${#CAP_LIST[@]} * ${#CALLER_LIST[@]} ))
-CELL_BUDGET_SECONDS=$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS + CELL_OVERHEAD_SECONDS ))
+# The generator ends with the cell: the grace is spent only by one that does not.
+if [ "$SATURATION_CALLER" = "$CALLER_GENERATOR" ]; then
+  CELL_BUDGET_SECONDS=$(( SATURATION_CELL_SECONDS + CELL_OVERHEAD_SECONDS ))
+  CELL_BUDGET_DESCRIPTION="${SATURATION_CELL_SECONDS}s of one $GENERATOR_BINARY, a worker per caller"
+else
+  CELL_BUDGET_SECONDS=$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS + CELL_OVERHEAD_SECONDS ))
+  CELL_BUDGET_DESCRIPTION="${SATURATION_CELL_SECONDS}s of callers + up to ${SATURATION_GRACE_SECONDS}s for reads in flight"
+fi
 EXPECTED_SECONDS=$(( CELL_COUNT * CELL_BUDGET_SECONDS ))
 [ "$EXPECTED_SECONDS" -lt "$TOKEN_DURATION_SECONDS" ] \
   || die "the sweep is estimated at ${EXPECTED_SECONDS}s, and the proxy's token lasts ${TOKEN_DURATION_SECONDS}s; run fewer cells or shorter ones"
 
-KC="$("$CLUSTER_SCRIPT" kubeconfig "$NAME")"
-CA="$("$CLUSTER_SCRIPT" ca "$NAME")"
-SERVER="$("$CLUSTER_SCRIPT" server "$NAME")"
-# The context is whatever kwokctl wrote into the kubeconfig, asked rather than assumed.
-CTX="$(kubectl config current-context --kubeconfig "$KC")"
-# The per-cluster files go beside the kubeconfig kwok-cluster.sh resolved, so
-# `down NAME` finds them whatever either script's state directory default is.
-STATE_DIR="$(dirname "$KC")"
+# What is behind the proxy: how the script names it, the proxy's flags for
+# it, where the run's files go, and the bound of the script's own reads
+# through the proxy (warm_up, calibration_read).
+if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ]; then
+  # No cluster is asked for anything: NAME is a label. The proxy gets a
+  # static upstream, plain HTTP on loopback, and no kubeconfig, CA or token
+  # for it; its certificate goes where a cluster's files would.
+  UPSTREAM_DESCRIPTION="a fake upstream (run label $NAME)"
+  STATE_DIR="$KWOK_STATE_DIR"
+  PROXY_UPSTREAM_FLAGS=("--$PROXY_UPSTREAM_URL_FLAG=$FAKE_UPSTREAM_URL")
+  WARMUP_BOUND_SECONDS="$FAKE_READ_TIMEOUT_SECONDS"
+else
+  UPSTREAM_DESCRIPTION="kwok cluster $NAME"
+  KC="$("$CLUSTER_SCRIPT" kubeconfig "$NAME")"
+  CA="$("$CLUSTER_SCRIPT" ca "$NAME")"
+  SERVER="$("$CLUSTER_SCRIPT" server "$NAME")"
+  # The context is whatever kwokctl wrote into the kubeconfig, asked rather than assumed.
+  CTX="$(kubectl config current-context --kubeconfig "$KC")"
+  # The per-cluster files go beside the kubeconfig kwok-cluster.sh resolved, so
+  # `down NAME` finds them whatever either script's state directory default is.
+  STATE_DIR="$(dirname "$KC")"
+  # NAME.<what>: kwok-cluster.sh down removes NAME.* and cluster names carry no dot.
+  PROXY_TOKEN_FILE="$STATE_DIR/$NAME.$RECORD_PREFIX.token"
+  PROXY_UPSTREAM_FLAGS=(--kube-api-server="$SERVER" --kube-ca-file="$CA" --kube-token-file="$PROXY_TOKEN_FILE")
+  WARMUP_BOUND_SECONDS="$SATURATION_CELL_SECONDS"
+fi
 
 mkdir -p "$SATURATION_OUT_DIR" "$SATURATION_BIN_DIR" "$STATE_DIR"
 TMP_DIR="$(mktemp -d)"
@@ -1289,21 +1796,28 @@ RESULT_FILE="$RUN_STEM.json"
 TABLE_FILE="$RUN_STEM.md"
 ROWS_FILE="$RUN_STEM$ROWS_FILE_SUFFIX"
 PROXY_BIN="$SATURATION_BIN_DIR/$PROXY_BINARY"
-# NAME.<what>: kwok-cluster.sh down removes NAME.* and cluster names carry no dot.
-PROXY_TOKEN_FILE="$STATE_DIR/$NAME.$RECORD_PREFIX.token"
+GENERATOR_BIN="$SATURATION_BIN_DIR/$GENERATOR_BINARY"
+FAKE_UPSTREAM_BIN="$SATURATION_BIN_DIR/$FAKE_UPSTREAM_BINARY"
+FAKE_UPSTREAM_LOG="$RUN_STEM$FAKE_UPSTREAM_LOG_SUFFIX"
+# NAME.<what>, as the token above: kwok-cluster.sh down removes NAME.*.
 PROXY_CERT="$STATE_DIR/$NAME.$RECORD_PREFIX.crt"
 PROXY_KEY="$STATE_DIR/$NAME.$RECORD_PREFIX.key"
 CALLER_KUBECONFIG="$STATE_DIR/$NAME.$RECORD_PREFIX.kubeconfig"
 PROXY_HEALTHZ_URL="https://$LOOPBACK:$SATURATION_PROXY_PORT$PROXY_HEALTHZ_PATH"
+# The proxy as both callers address it: the server of the CLI's kubeconfig,
+# and the generator's base URL.
+PROXY_BASE_URL="https://$LOOPBACK:$SATURATION_PROXY_PORT$PROXY_CLUSTER_ROUTE_PREFIX$PROXY_CLUSTER_ID"
 PROXY_GOMEMLIMIT_BYTES=$(( SATURATION_MEMORY_LIMIT_BYTES * GOMEMLIMIT_PERCENT / PERCENT_DIVISOR ))
 read -ra WARMUP_READ <<<"$WARMUP_ARGS"
 CLOCK_TICKS="$(getconf "$CLOCK_TICK_CONF" 2>/dev/null || true)"
 [[ "$CLOCK_TICKS" =~ $POSITIVE_INT_PATTERN ]] || CLOCK_TICKS="$DEFAULT_CLOCK_TICKS"
 
-log "sweep '$SWEEP' on kwok cluster $NAME (profile $PROFILE_NAME): caps [$CAPS] x callers [$CALLERS] = $CELL_COUNT cells"
-log "each cell: ${SATURATION_CELL_SECONDS}s of callers + up to ${SATURATION_GRACE_SECONDS}s for reads in flight + about ${CELL_OVERHEAD_SECONDS}s of start and stop = about ${CELL_BUDGET_SECONDS}s"
+log "sweep '$SWEEP' on $UPSTREAM_DESCRIPTION (profile $PROFILE_NAME): caps [$CAPS] x callers [$CALLERS] = $CELL_COUNT cells"
+log "callers: $SATURATION_CALLER"
+log "upstream: $SATURATION_UPSTREAM"
+log "each cell: $CELL_BUDGET_DESCRIPTION + about ${CELL_OVERHEAD_SECONDS}s of start and stop = about ${CELL_BUDGET_SECONDS}s"
 log "estimated total: about ${EXPECTED_SECONDS}s ($(( (EXPECTED_SECONDS + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE )) minutes); an estimate, not a bound"
-log "each caller reads, in order: $(for read_name in $READ_NAMES; do read_path "$read_name" "<caller>"; done | tr '\n' ' ')"
+log "each caller reads, in order: $(for read_name in "${READ_LIST[@]}"; do read_path "$read_name" "<caller>"; done | tr '\n' ' ')"
 
 # ─── 1. The memory limit mode ────────────────────────────────────────────────
 LIMIT_MODE="$SATURATION_MEMORY_LIMIT_MODE"
@@ -1334,19 +1848,55 @@ else
   log "building $PROXY_BINARY into $SATURATION_BIN_DIR"
   (cd "$PROXY_MODULE_DIR" && CGO_ENABLED=0 go build -o "$PROXY_BIN" "$PROXY_PACKAGE") || die "$PROXY_BINARY did not build"
 fi
+# The generator, once, as the proxy is: only a sweep whose caller it is needs it.
+if [ "$SATURATION_CALLER" = "$CALLER_GENERATOR" ]; then
+  if [ -n "$SATURATION_SKIP_BUILD" ]; then
+    [ -x "$GENERATOR_BIN" ] || die "SATURATION_SKIP_BUILD is set but $GENERATOR_BIN is missing"
+    log "reusing $GENERATOR_BIN"
+  else
+    log "building $GENERATOR_BINARY into $SATURATION_BIN_DIR"
+    (cd "$GENERATOR_MODULE_DIR" && CGO_ENABLED=0 go build -o "$GENERATOR_BIN" "$GENERATOR_PACKAGE") || die "$GENERATOR_BINARY did not build"
+  fi
+fi
+# The fake upstream, built the same way and started here, once: no record is
+# owed yet, so one that does not start ends the run with its reason and
+# nothing else. The exit trap stops it.
+if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ]; then
+  if [ -n "$SATURATION_SKIP_BUILD" ]; then
+    [ -x "$FAKE_UPSTREAM_BIN" ] || die "SATURATION_SKIP_BUILD is set but $FAKE_UPSTREAM_BIN is missing"
+    log "reusing $FAKE_UPSTREAM_BIN"
+  else
+    log "building $FAKE_UPSTREAM_BINARY into $SATURATION_BIN_DIR"
+    (cd "$FAKE_UPSTREAM_MODULE_DIR" && CGO_ENABLED=0 go build -o "$FAKE_UPSTREAM_BIN" "$FAKE_UPSTREAM_PACKAGE") || die "$FAKE_UPSTREAM_BINARY did not build"
+  fi
+  log "starting $FAKE_UPSTREAM_BINARY on $FAKE_UPSTREAM_URL with the counts of $PROFILE_FILE (log $FAKE_UPSTREAM_LOG)"
+  start_fake_upstream "$FAKE_UPSTREAM_LOG"
+  wait_fake_upstream_serving "$FAKE_UPSTREAM_LOG"
+  kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null || die "$FAKE_UPSTREAM_BINARY printed its serving line and then exited; see $FAKE_UPSTREAM_LOG"
+fi
 
 # ─── 3. The proxy's identity and the caller's kubeconfig ─────────────────────
-log "proxy identities in namespace $RBAC_NAMESPACE"
-kc_admin create serviceaccount "$PROXY_SA" -n "$RBAC_NAMESPACE" --dry-run=client -o yaml | kc_admin apply -f -
-kc_admin create clusterrolebinding "$PROXY_VIEW_BINDING" --clusterrole="$VIEW_CLUSTERROLE" \
-  --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -
-kc_admin create clusterrole "$PROXY_NODES_ROLE" --verb="$PROXY_NODES_VERBS" --resource="$PROXY_NODES_RESOURCE" \
-  --dry-run=client -o yaml | kc_admin apply -f -
-kc_admin create clusterrolebinding "$PROXY_NODES_BINDING" --clusterrole="$PROXY_NODES_ROLE" \
-  --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -
+# The ServiceAccount the proxy reads the cluster as, its RBAC and its token:
+# for a KWOK cluster only. The fake upstream asks for no identity, and there
+# is no cluster to make one in.
+if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_KWOK" ]; then
+  log "proxy identities in namespace $RBAC_NAMESPACE"
+  kc_admin create serviceaccount "$PROXY_SA" -n "$RBAC_NAMESPACE" --dry-run=client -o yaml | kc_admin apply -f -
+  kc_admin create clusterrolebinding "$PROXY_VIEW_BINDING" --clusterrole="$VIEW_CLUSTERROLE" \
+    --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -
+  kc_admin create clusterrole "$PROXY_NODES_ROLE" --verb="$PROXY_NODES_VERBS" --resource="$PROXY_NODES_RESOURCE" \
+    --dry-run=client -o yaml | kc_admin apply -f -
+  kc_admin create clusterrolebinding "$PROXY_NODES_BINDING" --clusterrole="$PROXY_NODES_ROLE" \
+    --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -
+  (
+    umask 077
+    kc_admin create token "$PROXY_SA" -n "$RBAC_NAMESPACE" --duration "${TOKEN_DURATION_SECONDS}s" >"$PROXY_TOKEN_FILE"
+  )
+fi
+# The proxy's own certificate, and the kubeconfig a CLI caller reads through
+# it, whatever is behind the proxy.
 (
   umask 077
-  kc_admin create token "$PROXY_SA" -n "$RBAC_NAMESPACE" --duration "${TOKEN_DURATION_SECONDS}s" >"$PROXY_TOKEN_FILE"
   openssl req -x509 -newkey ec -pkeyopt "ec_paramgen_curve:$PROXY_CERT_CURVE" -nodes -days "$PROXY_CERT_DAYS" \
     -subj "$PROXY_CERT_SUBJECT" -addext "$PROXY_CERT_SAN" -keyout "$PROXY_KEY" -out "$PROXY_CERT" 2>/dev/null
 )
@@ -1356,7 +1906,7 @@ kind: Config
 clusters:
 - name: $PROXY_CONTEXT
   cluster:
-    server: https://$LOOPBACK:$SATURATION_PROXY_PORT/clusters/$PROXY_CLUSTER_ID
+    server: $PROXY_BASE_URL
     certificate-authority: $PROXY_CERT
 contexts:
 - name: $PROXY_CONTEXT

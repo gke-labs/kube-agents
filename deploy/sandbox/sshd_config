@@ -1,6 +1,6 @@
 # sshd for the agent shell sandbox. See deploy/sandbox/Dockerfile.
 #
-# This is the whole config, not an overlay: the Dockerfile replaces Debian's
+# This is the whole config, not an overlay: the Dockerfile replaces Ubuntu's
 # /etc/ssh/sshd_config with this file so that what the sandbox accepts is
 # reviewable here rather than inferred from a distro default plus a diff.
 

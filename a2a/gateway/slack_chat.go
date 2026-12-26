@@ -35,6 +35,21 @@ const (
 	slackChatActionPrefix = "kage"
 	slackChatChoiceAction = "choice"
 	slackChatLinkAction   = "link"
+	// slackChatGatewayChoiceAction is a gateway-owned choice's
+	// (chatmsg.Choice.Gateway, #8959), <prefix>.gchoice.<n>: its press is
+	// the presser's message alone, with nothing claimed or redrawn
+	// (slack_interactive.go).
+	slackChatGatewayChoiceAction = "gchoice"
+	// slackChatNewestOnlySuffix ends the action id of a choice held to its
+	// thread's newest report (chatmsg.Choice.NewestOnly):
+	// <prefix>.choice.<n>.newest. The id keeps the choice prefix, so each
+	// reader of a choice button by that prefix reads this one as it reads
+	// every other, and the click reader alone reads the suffix
+	// (slack_interactive.go). Such an id does not match the presenter's
+	// CHOICE_ACTION_ID_PATTERN, which ends at the number. That is right: the
+	// Hermes Slack listener that reads that pattern is not rendered beside a
+	// gateway that serves Slack, so it gets no click on a button drawn here.
+	slackChatNewestOnlySuffix = ".newest"
 	// slackChatButtonsPerRow is the presenter's BUTTONS_PER_ROW: Slack allows
 	// 25 per actions block, but a row past 5 wraps badly on mobile.
 	slackChatButtonsPerRow = 5
@@ -114,6 +129,9 @@ type slackChatLayout struct {
 // element where the renderer put none (refuseSlackChat) -- and the caller
 // posts the fallback instead.
 func renderSlackChat(m *chatmsg.Message, text string) (slackChatLayout, error) {
+	if _, err := chatmsg.GatewayOwned(m.Choices); err != nil {
+		return slackChatLayout{}, err
+	}
 	var blocks []map[string]any
 	if head := slackChatHead(m); head != nil {
 		blocks = append(blocks, head)
@@ -420,7 +438,9 @@ func slackChatPlan(p *chatmsg.Plan) []map[string]any {
 // slackChatActions is the buttons, choices before links, five to a row. A
 // choice's value is what a click sends as the clicker's message (its reply,
 // else its text; slack_interactive.go); a link button opens its url. The one primary entry is
-// drawn as Slack's primary button.
+// drawn as Slack's primary button. A choice held to its thread's newest
+// report carries its mark at the end of its action id
+// (slackChatNewestOnlySuffix).
 func slackChatActions(choices []chatmsg.Choice, links []chatmsg.Link) []map[string]any {
 	var buttons []map[string]any
 	for i, c := range choices {
@@ -428,12 +448,20 @@ func slackChatActions(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 		if value == "" {
 			value = c.Text
 		}
-		b := slackChatButton(c.Text, slackChatChoiceAction, i, c.Primary)
+		action := slackChatChoiceAction
+		if c.Gateway {
+			action = slackChatGatewayChoiceAction
+		}
+		suffix := ""
+		if c.NewestOnly {
+			suffix = slackChatNewestOnlySuffix
+		}
+		b := slackChatButton(c.Text, action, i, c.Primary, suffix)
 		b["value"] = value
 		buttons = append(buttons, b)
 	}
 	for i, l := range links {
-		b := slackChatButton(l.Text, slackChatLinkAction, i, l.Primary)
+		b := slackChatButton(l.Text, slackChatLinkAction, i, l.Primary, "")
 		b["url"] = l.URL
 		buttons = append(buttons, b)
 	}
@@ -445,11 +473,14 @@ func slackChatActions(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 	return blocks
 }
 
-func slackChatButton(label, action string, i int, primary bool) map[string]any {
+// slackChatButton is one button whose action id is <prefix>.<action>.<i>
+// and then suffix, which is "" for each button but a choice held to its
+// thread's newest report (slackChatNewestOnlySuffix).
+func slackChatButton(label, action string, i int, primary bool, suffix string) map[string]any {
 	b := map[string]any{
 		"type":      "button",
 		"text":      map[string]any{"type": "plain_text", "text": label, "emoji": true},
-		"action_id": slackChatActionPrefix + "." + action + "." + strconv.Itoa(i),
+		"action_id": slackChatActionPrefix + "." + action + "." + strconv.Itoa(i) + suffix,
 	}
 	if primary {
 		b["style"] = slackChatPrimaryStyle

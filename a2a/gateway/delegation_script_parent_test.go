@@ -16,11 +16,12 @@ import (
 )
 
 // A script run (#8282) is a trigger run whose submission names a script
-// (`spec.script`). The gateway takes its delegation exactly as a prompt run's:
-// the task record is the same, and no delegation check reads the script. The
-// worker adapter is what lets a script delegate; these cases hold that,
+// (`spec.script`). The gateway takes a model child from it exactly as from a
+// prompt run's: the task record is the same, and these cases hold that,
 // whichever worker sends the request, a script parent gets no check a prompt
-// parent doesn't and skips none it does.
+// parent doesn't and skips none it does. The script matters only for a
+// script child, which only a script run may ask for (#9052) and
+// delegation_script_child_test.go covers.
 
 // scriptParentOutcome is what one delegation came to: how the parent's
 // delegation ended and each child minted, as `profile/tier/trigger`.
@@ -185,18 +186,25 @@ func TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes(t *testing.T) 
 		{name: "a profile that doesn't delegate is refused",
 			cards:     []*lib.AgentCard{{Name: "fleet-audit", Tiers: []string{"read", "unattended"}}},
 			artifacts: one(scriptChildTask("p1", "us-east1", "prod")), wantNotice: "isn't set up to hand tasks on"},
+		// helpers-cluster's card lists unattended beside read, so a
+		// scheduled run's child passes the unattended-card rule; scriptsOnly
+		// still refuses a child that runs a prompt.
+		{name: "a prompt child to a scripts-only profile that takes scheduled work is refused",
+			cards:      []*lib.AgentCard{{Name: "helpers-cluster", Tiers: []string{"read", "unattended"}, ScriptsOnly: true, Parameters: clusterParams}},
+			artifacts:  one(lib.DelegateTask{Addressee: "helpers-cluster", Text: "read it", Parameters: targetParams("p1", "us-east1", "prod")}),
+			wantNotice: fmt.Sprintf(noticeProfileScriptsOnly, "helpers-cluster")},
 		{name: "a child whose profile takes no scheduled work is refused",
 			artifacts: one(lib.DelegateTask{Addressee: "readonly", Text: "look"}), wantNotice: fmt.Sprintf(noticeUnattendedChild, "readonly")},
-		{name: "a batch wider than the width is refused whole",
-			width:      2,
-			artifacts:  one(scriptChildTask("p1", "us-east1", "a"), scriptChildTask("p1", "us-east1", "b"), scriptChildTask("p1", "us-east1", "c")),
-			wantNotice: "at most 2"},
-		{name: "a tier asked for on the request is dropped and the child runs at read",
+		// The batch width is where the two differ (widthFor):
+		// TestAScriptParentIsHeldToTheScriptWidthAndAPromptParentToTheSetting.
+		// The request is decoded strictly, so a key its shape doesn't name,
+		// such as a tier, makes it malformed: nothing it adds is read.
+		{name: "a tier asked for on the request is malformed and mints nothing",
 			artifacts: func(t *testing.T) []lib.Artifact {
 				return []lib.Artifact{rawDelegateArtifact(t, map[string]any{"addressee": "cluster", "text": "fix it", "tier": "oncall",
 					"parameters": targetParams("p1", "us-east1", "prod")})}
 			},
-			wantChildren: 1},
+			wantNotice: whyRequestMalformed},
 		{name: "a second round while the first child runs is refused",
 			artifacts: func(t *testing.T) []lib.Artifact {
 				return []lib.Artifact{
@@ -235,5 +243,45 @@ func TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes(t *testing.T) 
 				}
 			}
 		})
+	}
+}
+
+// A script run's parent is offered and held to scriptDelegationWidth, whatever
+// A2A_DELEGATION_WIDTH_MAX says, and a prompt parent to the setting (#9950): at
+// a setting of 2, a batch of three is refused whole for the prompt parent and
+// mints three children for the script parent.
+func TestAScriptParentIsHeldToTheScriptWidthAndAPromptParentToTheSetting(t *testing.T) {
+	tc := scriptParentCase{
+		width: 2,
+		artifacts: func(t *testing.T) []lib.Artifact {
+			return []lib.Artifact{delegateBatchArtifact(t, scriptChildTask("p1", "us-east1", "a"), scriptChildTask("p1", "us-east1", "b"), scriptChildTask("p1", "us-east1", "c"))}
+		},
+	}
+	prompt := tc
+	prompt.wantNotice = "at most 2"
+	if got := runScriptParentCase(t, "", prompt); len(got.children) != 0 || !strings.Contains(strings.Join(got.refusals, "\n"), "at most 2") {
+		t.Fatalf("prompt parent: children %v, refusals %q; want none and a refusal naming 2", got.children, got.refusals)
+	}
+	script := tc
+	script.wantChildren = 3
+	if got := runScriptParentCase(t, "compliance-audit", script); len(got.children) != 3 || len(got.refusals) != 0 {
+		t.Fatalf("script parent: children %v, refusals %q; want three and none", got.children, got.refusals)
+	}
+}
+
+// At the default setting of 10, a script run's parent mints a whole batch of
+// 16 (#9950): nothing in the batch path holds it to the setting.
+func TestAScriptParentMintsABatchOfTheScriptWidthAtTheDefaultSetting(t *testing.T) {
+	tasks := make([]lib.DelegateTask, 0, scriptDelegationWidth)
+	for i := range scriptDelegationWidth {
+		tasks = append(tasks, scriptChildTask("p1", "us-east1", fmt.Sprintf("c%02d", i)))
+	}
+	tc := scriptParentCase{
+		width:        10,
+		wantChildren: scriptDelegationWidth,
+		artifacts:    func(t *testing.T) []lib.Artifact { return []lib.Artifact{delegateBatchArtifact(t, tasks...)} },
+	}
+	if got := runScriptParentCase(t, "compliance-audit", tc); len(got.children) != scriptDelegationWidth || len(got.refusals) != 0 || len(got.records) != scriptDelegationWidth {
+		t.Fatalf("children %d, records %d, refusals %q; want %d, %d and none", len(got.children), len(got.records), got.refusals, scriptDelegationWidth, scriptDelegationWidth)
 	}
 }

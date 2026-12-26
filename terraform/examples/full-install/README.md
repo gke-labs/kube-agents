@@ -31,7 +31,9 @@ install without the interview.
   [Remote state](#remote-state)), its read-only project roles, optionally
   (`enable_calendar_mode_advice = true`) a project custom role carrying
   `compute.advice.calendarMode` alone for the capacity-obtainability skill's
-  future-window probe, and the Workload
+  future-window probe, optionally (`billing_export`) the two custom roles of the
+  [billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md)
+  with the chart's `billingExport` setting, and the Workload
   Identity binding to the agent KSA (`agent_ksa_name`,
   `kubeagents-platform-agent` by default; see
   [IAM roles](#iam-roles-permission_set-and-project_roles) below), and, when
@@ -89,8 +91,10 @@ install without the interview.
   `model_default_name` overrides the per-provider default model;
   `model_max_tokens` (default `0`, meaning none) sets the output-token budget
   the gateway asks for on a request that names none; `litellm_redaction`
-  (off by default) redacts every request body the gateway forwards to the
-  provider, and `install.sh` sets it from the `LITELLM_REDACTION_*` keys in
+  (on by default) redacts every request body the gateway forwards to the
+  provider (an unset `ip_action` means off, but an install that sets
+  `enabled = true` explicitly keeps IP pseudonymisation unless it sets an
+  action), and `install.sh` sets it from the `LITELLM_REDACTION_*` keys in
   `install.env`; `litellm_budget` (default `{}`, meaning no ceiling) caps what
   the gateway spends per period, and `install.sh` sets it from
   `LITELLM_BUDGET_USD` and `LITELLM_BUDGET_PERIOD` in `install.env`;
@@ -110,7 +114,7 @@ install without the interview.
   changes the env list that the chart renders replaces the `PlatformAgent`'s
   `spec.deployment.env`, and entries added to the CR by hand are lost. Set
   those through `platformAgent.deployment.env` in `extra_helm_values`. The
-  [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+  [chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling)
   gives the buckets, the defaults and a sizing method.
 - With `install_helm_releases = false`, neither chart is installed: the apply
   builds only the Google Cloud side, and
@@ -129,6 +133,10 @@ install without the interview.
   backend and `AgentPlugin/gkestockoutinvestigator`: Pub/Sub topic (`stockout_pubsub_topic`),
   subscription (`stockout_pubsub_subscription`), Cloud Logging project sink
   (`stockout_pubsub_sink`), and publisher IAM binding.
+- Unless `enable_profile_skill_metric = false`, one log-based metric,
+  `<cluster>-profile-worker-reported-skill-calls`, which
+  [counts the skill calls of profile tasks](../../../docs/site/src/content/docs/concepts/observability.md#skill-calls-of-profile-tasks)
+  from the worker's log.
 - Optionally (`enable_drift_pubsub = true`) the drift detector's audit-log
   ingress ([`drift-pubsub`](../../modules/drift-pubsub) module): a Log Router
   sink exporting GKE audit logs (`drift_pubsub_sink`), one more in each project
@@ -162,7 +170,7 @@ install without the interview.
   `_CLIENT_SECRET`) get their credentials. With `model_provider = "vertex_ai"`
   it carries a custom endpoint host under `VERTEXAI_API_BASE`, beside
   `vertex_project_id` and `vertex_location`:
-  [Vertex AI and Model Garden](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
+  [Vertex AI and Model Garden](https://kubeagents.dev/concepts/inference-gateway/#vertex-ai-and-model-garden).
 - Optionally (`model_provider = "vertex_ai"`) the Vertex AI / Model Garden path:
   a second [`kube-agents-iam`](../../modules/kube-agents-iam) instantiation for
   the gateway's service account, `roles/aiplatform.user` on
@@ -688,7 +696,7 @@ agent Deployment and shell sandbox StatefulSet the operator resolves at reconcil
 time; the fluent-bit logging sidecar follows `third_party_image_registry`); the
 [chart README](../../../charts/kube-agents/README.md) explains how.
 Add `third_party_image_registry` to mirror third-party images (cert-manager,
-LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight); empty leaves them on
+LiteLLM, fluent-bit, the NATS bus, Hindsight); empty leaves them on
 their upstream registries.
 
 `IMAGE_TAG` is not optional here. The first-party images take whatever tag
@@ -727,7 +735,9 @@ never sees the `helm_release.kube_agents` values, but the composition passes
 (`cert-manager-controller`, `-cainjector`, `-webhook`, `-acmesolver`,
 `-startupapicheck`) are pulled as `<prefix>/<name>:<tag>` — the layout
 `make mirror-images` writes from `images.json`, which carries all five
-entries. Empty leaves them on `quay.io`. `image_pull_secrets` does **not** reach it, so a mirror that needs
+entries. Empty leaves them on `quay.io`, each pulled by the tag and digest `images.json` pins
+(`local.cert_manager_pin_values`) while `cert_manager_version` is the version those pins name;
+at another version, the chart pulls its own tags. `image_pull_secrets` does **not** reach it, so a mirror that needs
 credentials means installing cert-manager yourself (below). Also not covered
 is the chart itself: it is fetched over the network from
 `https://charts.jetstack.io`, which an air-gapped runner cannot
@@ -796,7 +806,10 @@ declaration; the composition run directly does not. A composition applied direct
 install also applies no CRDs: run `kubectl --context gke_<project>_<region>_<cluster> apply
 --server-side --force-conflicts -f charts/kube-agents/crds/` first, through the install's own context
 as `upgrade.sh` does, or a `spec.scope` the served schema does not know is pruned on write and, the
-release record then carrying it, never re-sent. The identity running the apply needs
+release record then carrying it, never re-sent. From a release before 0.32.0, set `spec.mode` before
+the CRDs, as `upgrade.sh` does
+([Moving to the A2A stack](../../../docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)).
+The identity running the apply needs
 to set IAM policy in each project named, and, with `enable_drift_pubsub` on, to create a Log Router
 sink there, read the project's number and mint its Logging service agent
 ([Drift audit-log ingress](#drift-audit-log-ingress) has what each listed project gets). The release's dependency on the module orders creation,
@@ -996,11 +1009,19 @@ purely configuration — the Slack app itself is a manual step (below).
   takes the drain, grant, and topic in `create_after` so the cluster stops emitting
   before they are destroyed. Raising `TF_VAR_stockout_pubsub_sink_drain_duration`
   also requires an apply (`upgrade.sh` or `lifecycle.sh apply`) before teardown so
-  `time_sleep` records the new `destroy_duration` in state. Because `install.sh` and
-  `upgrade.sh` regenerate `terraform.tfvars` wholesale, set
+  `time_sleep` records the new `destroy_duration` in state. The sink has the filter
+  of `agentplugins/gke-stockout-investigator/install.sh`: it exports the scale-up
+  failure entries that name the cluster, from the cluster autoscaler's visibility
+  log and from the synthetic `test-stockout` log.
+  `stockout_pubsub_sink_test_log_only = true` (default `false`) narrows it to the
+  `test-stockout` log alone, for a deployment that exercises the alert path with
+  synthetic alerts: no capacity failure of the cluster itself then starts an
+  investigation. Because `install.sh` and `upgrade.sh` regenerate
+  `terraform.tfvars` wholesale, set
   `TF_VAR_stockout_pubsub_sink_writer_identity_override`,
-  `TF_VAR_stockout_pubsub_sink_drain_duration`, or
-  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration` in `install.env`
+  `TF_VAR_stockout_pubsub_sink_drain_duration`,
+  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration`, or
+  `TF_VAR_stockout_pubsub_sink_test_log_only` in `install.env`
   rather than editing `terraform.tfvars` directly. Automatically enables the
   `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress.
 
@@ -1239,6 +1260,10 @@ leaves the ingress running, still exporting and still billing.
   page describes (`docs/site/src/content/docs/install/slack-app.md`), pass the
   tokens as `slack_bot_token` / `slack_app_token`, and set
   `slack_allowed_users` to Slack member IDs (`U0123ABCD`), not emails.
+
+### Changes the evaluation pool needs (`pool-reconcile-targets.json`)
+
+The maintainers' evaluation pool projects are installed from this directory once and never re-applied whole. `pool-reconcile-targets.json` lists the resource and module addresses `hack/pool_install_reconcile.py` applies to them afterwards, each with its reason and the change that added it. A change here that the pool needs adds its addresses to that file in the same pull request, and entries stay. A Helm release, a Kubernetes resource, the cluster and its node pools cannot be listed. `pool-reconcile-allow.json` lists the addresses that job may update in place: the cluster's ordering gate (`terraform_data.create_after`), the drift audit sink (`google_logging_project_sink.drift_audit`), and what a later change adds. [`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md#64-the-pool-install-reconcile) has the rest. An install outside the pool reads neither file.
 
 ## Standalone use outside this repository
 

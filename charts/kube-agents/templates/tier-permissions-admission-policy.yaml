@@ -1,0 +1,43 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/tier-permissions-policy.yaml — do not edit by hand; run `make chart-sync`.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-tier-permissions
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["tiers"]
+  matchConditions:
+    - name: touches-permissions
+      expression: >-
+        request.operation == 'DELETE' ? has(oldObject.spec.permissions) :
+        request.operation == 'CREATE' ? has(object.spec.permissions) :
+        has(object.spec.permissions) != has(oldObject.spec.permissions) ||
+        (has(object.spec.permissions) && oldObject.spec.permissions != object.spec.permissions)
+  validations:
+    - expression: >-
+        (request.operation == 'DELETE' && namespaceObject != null &&
+        has(namespaceObject.metadata.deletionTimestamp)) ||
+        authorizer.group('rbac.authorization.k8s.io').resource('clusterroles').check('escalate').allowed()
+      message: "setting, changing or removing a tier's permissions, or deleting a tier that has them, needs the escalate verb on clusterroles, as writing the role it renders into would"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-tier-permissions
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-tier-permissions
+  validationActions: ["Deny"]
+{{- end }}

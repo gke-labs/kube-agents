@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -243,6 +244,8 @@ const (
 	injectPollInterval = 250 * time.Millisecond
 )
 
+var injectMemoryScopePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
+
 // Entry kinds in a conversation's transcript. A reader reconstructs what the
 // conversation looks like from these: posts are messages the gateway sent,
 // edits are the rolling progress line being rewritten in place, and the two
@@ -279,8 +282,9 @@ const (
 	// released the conversation; no executor can ever see the ask.
 	injectRefusalPublishFailed = "publish-failed"
 	// injectRefusalNoTask: the turn was answered without minting a task -- a
-	// steer onto a running task, a status answer, a stop. The reply the
-	// conversation received is in the entries.
+	// steer onto a running task, a status answer, a stop, or an option click
+	// that the gateway refused. The reply the conversation received is in
+	// the entries.
 	injectRefusalNoTask = "no-task"
 	// injectRefusalQueued: the turn waits in the session-cap line (#6882):
 	// every session worker was busy, the gateway posted its queued notice
@@ -340,6 +344,13 @@ type InjectEntry struct {
 	// reply: a reader (the eval harness) sets these entries apart by it.
 	ReplyTo string `json:"replyTo,omitempty"`
 	Report  bool   `json:"report,omitempty"`
+	// Cards is set on a terminal entry only, when the chain's turn handed
+	// the ask to kanban cards (HandOffObserver): the turn's own posts are
+	// the hand-off acknowledgement, and a card's report, relayed later as a
+	// Report entry, is the answer. The conversation reads as it always did;
+	// a reader grading the answer (the eval harness) reads the mark. A
+	// gateway older than the field sets none.
+	Cards bool `json:"cards,omitempty"`
 	// Kept is set on the one relayed post the gateway keeps under its root
 	// for the next human turn (the card's settled report, the request's
 	// `report`), never on a progress line: a reader waiting for that report
@@ -360,6 +371,11 @@ type InjectEntry struct {
 	// only the entry tagged with its task.
 	AnswerTo string `json:"answerTo,omitempty"`
 	TS       string `json:"ts"`
+	// Continues marks a post that continues the message posted just before
+	// it: a chunk after the first of one long message (#9076). A reader
+	// joins such a post onto the one before with nothing between, and keeps
+	// separate messages on separate lines.
+	Continues bool `json:"continues,omitempty"`
 }
 
 // injectRequest is the POST /inject body.
@@ -411,6 +427,22 @@ type injectRequest struct {
 	// out (lib.ReplyToPart); a malformed one is refused rather than dropped,
 	// as the door refuses a malformed profile.
 	ReplyTo string `json:"replyTo,omitempty"`
+	// Clicked, when set, makes the turn a click on a choice button. It is
+	// the messageId of a report that the plant route planted on this
+	// conversation (plantReportResponse.MessageID). The door then sets the
+	// click mark, names Clicked as the clicked message, and sets the turn's
+	// replyTo to the root of that plant, which it reads from its own record
+	// (injectConversation.plants). Text stays as it came, and it is a fixed
+	// option reply (chattext.IsOptionReply). The door refuses Clicked with
+	// ReplyTo, Intent, Profile or Parameters, and a Clicked that names no
+	// plant of this conversation (clickedRoot). Held to the bounds of
+	// MessageID.
+	Clicked string `json:"clicked,omitempty"`
+	// MemoryScope, when set on an armed eval-only inject door, isolates the
+	// eval author's personal conversational memory under a per-invocation
+	// scope token (^[a-z0-9][a-z0-9_-]{0,47}$), so concurrent or repeated
+	// multi-conversation eval runs do not share notes under one eval author.
+	MemoryScope string `json:"memoryScope,omitempty"`
 }
 
 // injectResponse is the POST /inject reply.
@@ -703,6 +735,10 @@ type injectConversation struct {
 	// this conversation, so a reader that arrives after the event still
 	// learns the answer rather than waiting for one that has been and gone.
 	terminals map[string]string
+	// handedOff holds the tasks the gateway said handed the ask to cards
+	// (TaskHandedOff) whose terminal entry has not been written yet; that
+	// entry takes the mark (InjectEntry.Cards) and the id.
+	handedOff map[string]bool
 	// started records the tasks handleInbound minted on this conversation,
 	// and accepted the ones whose submission then reached the bus, which is
 	// what POST /inject waits for. Two logs rather than one: a task is
@@ -754,6 +790,14 @@ type injectConversation struct {
 	// session record (recoverConversation), or minted it on a POST that
 	// had just done so. Once per minting.
 	recovered bool
+	// plants records the reports that the plant route planted here, oldest
+	// first (notePlant). A click names one by the id of its post
+	// (injectRequest.Clicked), and the door reads the root from this record.
+	// The record lives and ends with this minting of the conversation: an
+	// eviction drops it, and no rebuild restores it. It holds
+	// injectMaxEntries plants, the bound of the transcript, so it holds each
+	// plant whose entry the transcript can still show.
+	plants []injectPlant
 }
 
 // InjectAdapter is the inject backend: an HTTP listener whose POST is an
@@ -997,12 +1041,23 @@ func (a *InjectAdapter) Run(ctx context.Context, handler func(InboundMessage)) e
 
 // Post records a message the gateway sent to a conversation.
 func (a *InjectAdapter) Post(conversation, text string) (string, error) {
+	return a.postEntry(conversation, text, false)
+}
+
+// PostContinuation records a post that continues the message posted just
+// before it (ContinuationPoster): a chunk after the first of one long
+// message, marked so a reader joins it onto the one before (#9076).
+func (a *InjectAdapter) PostContinuation(conversation, text string) (string, error) {
+	return a.postEntry(conversation, text, true)
+}
+
+func (a *InjectAdapter) postEntry(conversation, text string, continues bool) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	conv := a.conversationLocked(conversation)
 	a.nextID = a.nextID + 1
 	messageID := injectMessageIDPrefix + strconv.Itoa(a.nextID)
-	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID})
+	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID, Continues: continues})
 	return messageID, nil
 }
 
@@ -1056,7 +1111,11 @@ func (a *InjectAdapter) PostMessage(conversation string, m OutMessage) (string, 
 		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat, AnswerTo: m.AnswerTo})
 		a.mu.Unlock()
 	}
-	return postTextOnly(a.Post, conversation, m)
+	post := a.Post
+	if m.Continues {
+		post = a.PostContinuation
+	}
+	return postTextOnly(post, conversation, m)
 }
 
 func (a *InjectAdapter) EditMessage(conversation, messageID string, m OutMessage) error {
@@ -1114,6 +1173,22 @@ func (a *InjectAdapter) TaskStarted(conversation, taskID string) {
 	a.appendLocked(conv, InjectEntry{Kind: InjectEntryTask, TaskID: taskID})
 }
 
+// ObservesHandOffs is the HandOffObserver answer: the door's caller grades
+// the answer, so every conversation it holds takes the mark.
+func (a *InjectAdapter) ObservesHandOffs(string) bool { return true }
+
+// TaskHandedOff keeps the mark for the task's terminal entry, which
+// TaskTerminal writes next.
+func (a *InjectAdapter) TaskHandedOff(conversation, taskID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	conv := a.conversationLocked(conversation)
+	if conv.handedOff == nil || len(conv.handedOff) >= injectMaxEntries {
+		conv.handedOff = map[string]bool{}
+	}
+	conv.handedOff[taskID] = true
+}
+
 // TaskTerminal records a task's terminal state, which is what a reader
 // awaits. It lands AFTER the relay has posted the deliverable (relayTerminal
 // posts, then edits the rolling line, then announces), so a caller that sees
@@ -1137,9 +1212,11 @@ func (a *InjectAdapter) TaskTerminal(conversation, taskID string, state lib.Task
 		// answered with the publish-failed refusal.
 		conv.publishFailed.add(taskID)
 	}
+	cards := conv.handedOff[taskID] && state == lib.StateCompleted
+	delete(conv.handedOff, taskID)
 	a.appendLocked(conv, InjectEntry{
 		Kind: InjectEntryTerminal, TaskID: taskID, State: string(state), Source: string(source),
-		Reason: truncateRunes(reason, injectMaxEntryBytes),
+		Reason: truncateRunes(reason, injectMaxEntryBytes), Cards: cards,
 	})
 }
 
@@ -1325,7 +1402,7 @@ func (a *InjectAdapter) answerDuplicate(ctx context.Context, w http.ResponseWrit
 	}
 	entries, _, _ := a.snapshot(key, 0, "")
 	a.log.Info("inject: duplicate message id answered from the first submission",
-		"conversation", key, "messageId", messageID, "taskId", taskID)
+		"conversation", key, "messageId", messageID, lib.LogKeyTask, taskID)
 	writeJSON(w, http.StatusOK, injectResponse{
 		Conversation:           key,
 		TaskID:                 taskID,
@@ -1633,7 +1710,9 @@ func (a *InjectAdapter) waitCh() <-chan struct{} {
 
 // handleInject is POST /inject: one inbound chat message. A turn answering a
 // report relayed onto its conversation names that report's task in replyTo
-// (injectRequest.ReplyTo); with none, it carries no kept report.
+// (injectRequest.ReplyTo); with none, it carries no kept report. A click
+// names the clicked message (injectRequest.Clicked), and the door sets the
+// root of that planted report as the turn's replyTo.
 func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	// First, before the method and before the body: an unauthenticated
 	// caller learns nothing from this door, not which methods it takes and
@@ -1668,6 +1747,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := injectFieldWellFormed("clicked", req.Clicked, injectMaxMessageIDRunes); err != nil {
+		injectError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if strings.TrimSpace(req.Text) == "" {
 		injectError(w, http.StatusBadRequest, "text is required")
 		return
@@ -1676,6 +1759,16 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusRequestEntityTooLarge,
 			fmt.Sprintf("text is longer than %d runes", injectMaxTextRunes))
 		return
+	}
+	if req.Clicked != "" {
+		// A click names its report by the clicked message. The door reads
+		// the root of that plant, and the turn carries it as its replyTo.
+		root, refusal := a.clickedRoot(key, req)
+		if refusal != "" {
+			injectError(w, http.StatusBadRequest, refusal)
+			return
+		}
+		req.ReplyTo = root
 	}
 	if req.Intent != "" && req.Intent != IntentConfirm {
 		injectError(w, http.StatusBadRequest, fmt.Sprintf("intent is empty or %q", IntentConfirm))
@@ -1695,6 +1788,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ReplyTo != "" && !lib.ValidSubjectToken(req.ReplyTo) {
 		injectError(w, http.StatusBadRequest, "replyTo is not a task id")
+		return
+	}
+	if req.MemoryScope != "" && !injectMemoryScopePattern.MatchString(req.MemoryScope) {
+		injectError(w, http.StatusBadRequest, "memoryScope must match ^[a-z0-9][a-z0-9_-]{0,47}$")
 		return
 	}
 
@@ -1775,14 +1872,21 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Profile:      req.Profile,
 		Parameters:   req.Parameters,
 		ReplyTo:      req.ReplyTo,
+		Click:        req.Clicked != "",
+		Clicked:      req.Clicked,
 		// The durable dedupe's key, over the caller's own id only: a minted
-		// id can't repeat (injectSubmissionKey).
+		// id can't repeat (injectSubmissionKey). The key does not hold
+		// Clicked: a caller that reuses one id for a click on another plant,
+		// with the same option reply, is answered with the task that the
+		// first click started, as the in-memory dedupe answers it
+		// (answerDuplicate).
 		SubmissionKey: injectSubmissionKey(key, req.MessageID, req.Intent, req.Profile, req.Text),
 		// Stamped rather than inferred: this door can be armed beside a real
 		// backend, and the authority block has to name the door the message
 		// came through rather than the backend the process was configured
 		// with.
-		Backend: injectBackend,
+		Backend:     injectBackend,
+		MemoryScope: req.MemoryScope,
 	})
 
 	taskID, note, refusal := a.awaitTurn(turnCtx, key, prior, deadline)
@@ -2087,7 +2191,7 @@ func (a *InjectAdapter) awaitTurn(ctx context.Context, key string, prior injectC
 					"it on the bus or saying it could not", turn.started), injectRefusalNoAnswer
 			case now.entries > prior.entries:
 				return "", "the gateway answered this turn without starting a task (a steer, a status " +
-					"answer, or a stop); the reply is in entries", injectRefusalNoTask
+					"answer, a stop, or a refused option click); the reply is in entries", injectRefusalNoTask
 			default:
 				return "", "the turn ended with the gateway neither starting a task nor posting a reply",
 					injectRefusalNoAnswer
@@ -2340,7 +2444,15 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		report.SubmittedAt = state.SubmittedAt.UTC().Format(time.RFC3339Nano)
 	}
 	if err != nil {
-		a.log.Warn("the read route could not probe a conversation", "conversation", key, "err", err)
+		if state.TaskID != "" {
+			// The probe was about this task: the one that the request names, or the active one.
+			a.log.Warn("the read route could not probe a conversation", "conversation", key, lib.LogKeyTask, state.TaskID, "err", err)
+		} else {
+			// No record says a task: the probe is about none, or the read
+			// of the conversation failed. The id that the request names is
+			// the caller's word, and the line does not carry it.
+			a.log.Warn("the read route could not probe a conversation", "conversation", key, "err", err)
+		}
 		report.Error = err.Error()
 	}
 	return report

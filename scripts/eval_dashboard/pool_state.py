@@ -20,7 +20,9 @@ Per project, in a temporary directory of its own:
 The checks are the verifier's POOL_STATE_CHECKS: the project and its APIs,
 IAM, Artifact Registry, the clusters and state bucket, the self-managed forge
 pieces, the GitOps repository's default branch, the eval nightlies' Gemini
-Developer API key with its secret, and the KMS half of the token minter. Every GCP
+Developer API key with its secret, the KMS half of the token minter, the
+drift detector's ingress (topic, subscription, sink and their grants), and the
+pool install reconciler's roles. Every GCP
 read runs as the bot itself (eval-dashboard-publisher@kube-agents-prow),
 which needs the project-level read roles bench/tf/fleet grants it
 (`pool_state_readers`); a project without them scans as "not checked" with
@@ -432,6 +434,12 @@ def passes_leases(finding_id: str) -> bool:
     finding itself); health.py words the pool-drift advice from the answer,
     since the default advice tells a pull request its 403 is the pool's."""
     return finding_id in verifier.LEASE_SILENT_FINDINGS
+
+
+def reds_nightly_drift_case(finding_id: str) -> bool:
+    """Whether a lease-silent finding still reds a nightly drift case on the
+    project (verifier.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS)."""
+    return finding_id in verifier.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS
 
 
 def checked_projects(document: dict | None) -> int:

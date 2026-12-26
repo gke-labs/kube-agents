@@ -5,6 +5,7 @@ piped stdin execution, and source ref alignment in upgrade.sh.
 """
 
 import base64
+import datetime
 import json
 import os
 import pathlib
@@ -734,10 +735,12 @@ class UpgradeRunContractTest(unittest.TestCase):
         checkout back, so a run that raises it and then refuses strands someone
         else's clone on this run's ref. Both previews exit before the mode
         dispatch, but refusals do not stop there: full still runs the scope check,
-        the minter/KMS guard and the service-account 409 check, and operator and
-        harness still read the release's values to re-tag it. So the gate cannot
-        be raised once above the `case`; each arm has to raise it on its own,
-        after its last refusal and before its first write.
+        the minter/KMS guard and the service-account 409 check, operator and
+        harness still read the release's values to re-tag it, and operator and
+        full then run the CRD step's spec.mode pin, whose read can refuse. So the
+        gate cannot be raised once above the `case`; each arm has to raise it on
+        its own, after its last refusal and before its first write of the new
+        release.
 
         A refusing run cannot observe this -- the refusal is all it produces,
         whichever side of it the flag was set on -- so the placement is pinned
@@ -766,14 +769,16 @@ class UpgradeRunContractTest(unittest.TestCase):
         def command(literal):
             return "\n      " + literal
 
-        for mode, last_refusal, first_write in (
-            ("operator", 'retag_values "$KUBE_AGENTS_HELM_RELEASE"', "apply_crd_upgrades"),
+        # Inside its declare -F guard, one level further in.
+        pin = "  pin_unset_platform_agent_mode || exit 1"
+        for mode, refusals, first_write in (
+            ("operator", ('retag_values "$KUBE_AGENTS_HELM_RELEASE"', pin), "apply_crd_upgrades"),
             (
                 "harness",
-                'harness_retag_keys "$RETAG_VALUES_JSON"',
+                ('harness_retag_keys "$RETAG_VALUES_JSON"',),
                 'helm_retag "${HARNESS_RETAG_KEYS[@]}"',
             ),
-            ("full", "check_service_account_ownership || exit 1", "apply_crd_upgrades"),
+            ("full", ("check_service_account_ownership || exit 1", pin), "apply_crd_upgrades"),
         ):
             with self.subTest(mode=mode):
                 opener = f"\n    {mode})\n"
@@ -794,16 +799,16 @@ class UpgradeRunContractTest(unittest.TestCase):
                     f"{mode} writes to the cluster before raising the gate, so a failure there "
                     "would restore a checkout the run had already started applying",
                 )
-                if last_refusal is not None:
+                for refusal in refusals:
                     self.assertIn(
-                        command(last_refusal),
+                        command(refusal),
                         arm,
-                        f"{mode}'s last refusal has moved out of its arm ({len(arm)} chars read)",
+                        f"{mode}'s refusal {refusal.strip()!r} has moved out of its arm ({len(arm)} chars read)",
                     )
                     self.assertLess(
-                        arm.index(command(last_refusal)),
+                        arm.index(command(refusal)),
                         arm.index(command(gate)),
-                        f"{mode} raises the gate before its last refusal, so refusing there "
+                        f"{mode} raises the gate before {refusal.strip()!r}, so refusing there "
                         "would leave the adopted checkout detached",
                     )
 
@@ -1239,6 +1244,165 @@ trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
         )
 
 
+class RecordedRedactionOffNoticeTest(unittest.TestCase):
+    """notice_recorded_redaction_off (#8467): an install.env that records
+    LITELLM_REDACTION_ENABLED=false gets a notice once, and install.env is
+    never changed."""
+
+    def _run(self, tmp, recorded, dry_run="false"):
+        env_file = pathlib.Path(tmp) / "install.env"
+        if not env_file.exists():
+            env_file.write_text(recorded)
+        script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
+PARAM_DRY_RUN={dry_run}
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+notice_recorded_redaction_off {shlex.quote(str(env_file))}
+echo "rc=$?"
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("ABORT BANNER", proc.stderr)
+        return proc.stdout + proc.stderr, env_file
+
+    def test_a_recorded_false_is_noticed_once_and_install_env_is_unchanged(self):
+        recorded = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\nLITELLM_REDACTION_IP_ACTION=pseudonym\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            first, env_file = self._run(tmp, recorded)
+            self.assertIn("records LITELLM_REDACTION_ENABLED=false, so this install keeps it off", first)
+            # Emptying both is what gives the new defaults (#8467); a true
+            # recorded instead is an opt-in that keeps IP pseudonymisation.
+            self.assertIn("empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION", first)
+            self.assertIn("LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals", first)
+            second, _ = self._run(tmp, recorded)
+            self.assertNotIn("keeps it off", second)
+            self.assertEqual(env_file.read_text(), recorded, "install.env is never changed")
+
+    def test_a_preview_says_it_without_recording_it(self):
+        recorded = "LITELLM_REDACTION_ENABLED=false\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            preview, _ = self._run(tmp, recorded, dry_run="true")
+            self.assertIn("keeps it off", preview)
+            real, _ = self._run(tmp, recorded)
+            self.assertIn("keeps it off", real)
+
+    def test_nothing_is_said_when_redaction_is_on_or_not_recorded(self):
+        # A misspelling is not off: the tfvars generator refuses it.
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=\n", "LITELLM_REDACTION_ENABLED=maybe\n"):
+            with self.subTest(recorded=recorded), tempfile.TemporaryDirectory() as tmp:
+                out, _ = self._run(tmp, recorded)
+                self.assertNotIn("keeps it off", out)
+
+
+class RetagKeepsRecordedRedactionOffTest(unittest.TestCase):
+    """The chart-only modes (operator, harness) retag the release over the new
+    chart, whose default turns request redaction on (#8467). A release
+    rendered before that carries no litellm.redaction key when it was off, so
+    an install.env that records it off has to keep it off there too."""
+
+    def _records_off(self, recorded):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(recorded)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+if install_env_records_redaction_off {shlex.quote(str(env_file))}; then echo OFF; else echo NOT_OFF; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("ABORT BANNER", proc.stderr)
+            return proc.stdout.strip().splitlines()[-1]
+
+    def test_off_spellings_read_as_off_and_nothing_else_does(self):
+        for value in ("false", "False", "no", "off", "0"):
+            with self.subTest(value=value):
+                self.assertEqual(self._records_off(f"LITELLM_REDACTION_ENABLED={value}\n"), "OFF")
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "LITELLM_REDACTION_ENABLED=\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=maybe\n"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(self._records_off(recorded), "NOT_OFF")
+
+    def test_the_retag_asks_retag_keeps_redaction_off_before_setting_it_off(self):
+        text = _UPGRADE_SH.read_text()
+        start = text.index("  helm_retag() {")
+        retag = text[start : text.index("\n  }\n", start)]
+        self.assertIn(
+            'if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then\n      set_args+=(--set "litellm.redaction.enabled=false")',
+            retag,
+        )
+
+    def _keeps_off(self, recorded, values_json):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(recorded)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+if retag_keeps_redaction_off {shlex.quote(str(env_file))} {shlex.quote(values_json)}; then echo KEEP-OFF; else echo LEAVE; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip().splitlines()[-1]
+
+    def test_the_release_s_own_redaction_value_wins_over_the_recorded_off(self):
+        # A release whose values set it (an extra_helm_values or a Helm change
+        # turned it on, or set it off) keeps that value; only a release that
+        # records nothing gets the recorded off (#8467).
+        off = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\n"
+        for values, want in (
+            ("{}", "KEEP-OFF"),
+            ('{"litellm": {"model": "x"}}', "KEEP-OFF"),
+            ('{"litellm": {"redaction": {"ip": {"action": "mask"}}}}', "KEEP-OFF"),
+            ('{"litellm": {"redaction": {"enabled": true}}}', "LEAVE"),
+            ('{"litellm": {"redaction": {"enabled": false}}}', "LEAVE"),
+            # Only a clean "not set" adds the off; what can't be read leaves
+            # the release alone.
+            ("not json", "LEAVE"),
+            ('{"litellm": {"redaction": "x"}}', "KEEP-OFF"),
+            ("[]", "KEEP-OFF"),
+        ):
+            with self.subTest(values=values):
+                self.assertEqual(want, self._keeps_off(off, values))
+
+    def test_a_python3_that_fails_to_run_leaves_the_release_alone(self):
+        # The check runs in python3, which every mode requires; if it can't
+        # run (127) the retag adds nothing rather than turning redaction off.
+        off = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(off)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+python3() {{ cat >/dev/null; return 127; }}
+if retag_keeps_redaction_off {shlex.quote(str(env_file))} '{{}}'; then echo KEEP-OFF; else echo LEAVE; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual("LEAVE", proc.stdout.strip().splitlines()[-1])
+
+    def test_the_check_does_not_use_jq(self):
+        text = _UPGRADE_SH.read_text()
+        start = text.index("retag_keeps_redaction_off() {")
+        body = text[start : text.index("\n}\n", start)]
+        self.assertNotIn("jq", body)
+
+    def test_nothing_is_set_where_install_env_does_not_record_it_off(self):
+        for recorded in ("PROJECT_ID=p\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=\n"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual("LEAVE", self._keeps_off(recorded, "{}"))
+
+
 class RecordedPluginImageTagKeysTest(unittest.TestCase):
     """recorded_plugin_image_tag_keys on the values it is given, under the system bash."""
 
@@ -1469,6 +1633,104 @@ class RetagValuesTest(_StubHelm, unittest.TestCase):
         proc = self._run(json.dumps(values))
         self.assertEqual(self._values(proc), values)
         self.assertNotIn("Dropping", proc.stdout)
+
+    def test_local_definitions_refs_are_resolved_for_closed_objects_and_items(self):
+        schema_text = json.dumps(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "definitions": {
+                    "tolerations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"key": {"type": "string"}},
+                        },
+                    },
+                    "affinity": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"nodeAffinity": {"type": "object"}},
+                    },
+                },
+                "properties": {
+                    "operator": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "tolerations": {"$ref": "#/definitions/tolerations"},
+                            "affinity": {"$ref": "#/definitions/affinity"},
+                        },
+                    }
+                },
+            }
+        )
+        proc = self._run(
+            '{"operator":{"tolerations":[{"key":"k","stray":1}],"affinity":{"nodeAffinity":{},"unknown":{}}}}',
+            schema_text=schema_text,
+        )
+        self.assertEqual(
+            self._values(proc),
+            {"operator": {"tolerations": [{"key": "k"}], "affinity": {"nodeAffinity": {}}}},
+        )
+        self.assertIn("Dropping 'operator.tolerations[0].stray'", proc.stdout)
+        self.assertIn("Dropping 'operator.affinity.unknown'", proc.stdout)
+
+    def test_unresolvable_definitions_refs_fail_open_and_keep_recorded_values(self):
+        values = {"operator": {"nested": {"stray": 1}}}
+        cases = (
+            (
+                "non-local ref",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "definitions": {"closed": {"type": "object", "additionalProperties": False, "properties": {}}},
+                    "properties": {
+                        "operator": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"nested": {"$ref": "https://example.com/schema#/definitions/closed"}},
+                        }
+                    },
+                },
+            ),
+            (
+                "missing definition",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "definitions": {},
+                    "properties": {
+                        "operator": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"nested": {"$ref": "#/definitions/missing"}},
+                        }
+                    },
+                },
+            ),
+            (
+                "definitions not a map",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "definitions": ["not-a-map"],
+                    "properties": {
+                        "operator": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"nested": {"$ref": "#/definitions/closed"}},
+                        }
+                    },
+                },
+            ),
+        )
+        for label, schema_obj in cases:
+            with self.subTest(case=label):
+                proc = self._run(json.dumps(values), schema_text=json.dumps(schema_obj), drop=False)
+                self.assertEqual(self._values(proc), values)
+                self.assertNotIn("Dropping", proc.stdout)
 
     def test_a_chart_without_a_schema_drops_nothing(self):
         values = {"platformAgent": {"scope": {"projects": []}}}
@@ -3794,6 +4056,7 @@ class FullArmRefusesSlackGatewaySettingsTest(unittest.TestCase):
             "refuse_apply_over_undeclared_scope() { :; }\n"
             "check_scope_container_access() { :; }\n"
             "check_service_account_ownership() { :; }\n"
+            "pin_unset_platform_agent_mode() { :; }\n"
             'apply_crd_upgrades() { echo "APPLIED crds"; }\n'
             'run_lifecycle() { echo "APPLIED terraform"; }\n'
         )
@@ -3965,6 +4228,67 @@ class FullArmRefusesSlackGatewaySettingsTest(unittest.TestCase):
         self.assertLess(call, arm.index('UPGRADE_APPLY_STARTED="true"'))
 
 
+class CrdModePinRunsBeforeTheApplyGateTest(unittest.TestCase):
+    """The CRD step's spec.mode pin (pin_unset_platform_agent_mode) can refuse
+    with none of the new release applied, so the operator and full arms run it
+    before UPGRADE_APPLY_STARTED, and cleanup() returns an adopted checkout after
+    its refusal. Each arm runs from the source with its other guards and its
+    writes stubbed; an EXIT trap reports the gate."""
+
+    _STUBS = (
+        'print_step() { :; }\nretag_values() { :; }\nhelm_retag() { echo "APPLIED helm"; }\n'
+        "refuse_apply_over_undeclared_scope() { :; }\nrefuse_apply_dropping_live_gitops() { :; }\n"
+        "refuse_slack_gateway_settings_from_env() { :; }\nwarn_gateway_home_channel_unset_from_env() { :; }\n"
+        "check_scope_container_access() { :; }\ncheck_scope_export_sink_access() { :; }\n"
+        "check_service_account_ownership() { :; }\n"
+        'apply_crd_upgrades() { echo "APPLIED crds"; }\nrun_lifecycle() { echo "APPLIED terraform"; }\n'
+    )
+    _PINS = {
+        "refuses": 'pin_unset_platform_agent_mode() { echo "PIN refused"; return 1; }',
+        "passes": 'pin_unset_platform_agent_mode() { echo "PIN"; }',
+        # An older target's installer_common.sh, which lacks the pin.
+        "absent": "unset -f pin_unset_platform_agent_mode",
+    }
+
+    def _run(self, mode, pin):
+        source = _UPGRADE_SH.read_text()
+        dispatch = source.index('case "$PARAM_UPGRADE_MODE" in\n    operator)')
+        opener = f"\n    {mode})\n"
+        start = source.index(opener, dispatch) + len(opener)
+        arm = source[start:source.index("\n      ;;\n", start)]
+        script = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+            f"{self._STUBS}{self._PINS[pin]}\n"
+            "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
+            f'repo_dir="{_REPO_ROOT}"; tfvars_file=/nonexistent; target_namespace=kube-agents\n'
+            f"_arm() {{\n{arm}\n}}\n_arm\n"
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+
+    def test_a_refused_pin_leaves_the_gate_down_and_applies_nothing(self):
+        for mode in ("operator", "full"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode, "refuses")
+                out = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 1, out)
+                self.assertIn("PIN refused", proc.stdout)
+                self.assertIn("GATE=false", proc.stdout)
+                self.assertNotIn("APPLIED", out)
+
+    def test_a_pin_that_passes_or_is_absent_comes_before_the_gate_and_the_crds(self):
+        for mode in ("operator", "full"):
+            for pin in ("passes", "absent"):
+                with self.subTest(mode=mode, pin=pin):
+                    proc = self._run(mode, pin)
+                    out = proc.stdout + proc.stderr
+                    self.assertEqual(proc.returncode, 0, out)
+                    self.assertIn("APPLIED crds", proc.stdout)
+                    self.assertIn("GATE=true", proc.stdout)
+                    if pin == "passes":
+                        self.assertLess(proc.stdout.index("PIN"), proc.stdout.index("APPLIED crds"))
+
 
 class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
     """#3615. A full upgrade applies the chat keys from install.env, so its
@@ -3994,22 +4318,28 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
         install_env_file="/x/install.env",
         env=None,
         gcloud_body="echo 123456",
+        repo_dir=_REPO_ROOT,
+        temp_repo_dir="",
     ):
-        """Runs the tail; returns the process and the gcloud calls it made."""
+        """Runs the tail; returns the process and the gcloud calls it made.
+        repo_dir is the engine main() sourced installer_common.sh from, and
+        temp_repo_dir the TEMP_REPO_DIR the EXIT trap removes."""
         exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in keys.items())
         with tempfile.TemporaryDirectory() as tmp:
             gcloud_log = pathlib.Path(tmp) / "gcloud.log"
             script = (
                 f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
-                f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+                f'source "{repo_dir}/scripts/installer/installer_common.sh"\n'
                 f"{helper}"
                 f'gcloud() {{ echo "$*" >>{shlex.quote(str(gcloud_log))}; {gcloud_body}; }}\n'
                 "print_step() { :; }\n"
                 'print_gateway_home_channel_unset_summary() { echo "SUMMARY"; }\n'
                 "set -Eeuo pipefail\n"
                 f"{exports}"
-                f"PARAM_UPGRADE_MODE={mode}; PROJECT_ID=proj\n"
-                f"_tail() {{\nlocal install_env_file={shlex.quote(install_env_file)}\n{self._tail()}\n}}\n"
+                f"PARAM_UPGRADE_MODE={mode}; PROJECT_ID=proj; PARAM_IMAGE_TAG=9.8.7\n"
+                f"TEMP_REPO_DIR={shlex.quote(str(temp_repo_dir))}\n"
+                f"_tail() {{\nlocal install_env_file={shlex.quote(install_env_file)}\n"
+                f"local repo_dir={shlex.quote(str(repo_dir))}\n{self._tail()}\n}}\n"
                 "_tail\n"
             )
             proc = subprocess.run(
@@ -4066,6 +4396,50 @@ class FullUpgradeEndsOnTheChatChecklistTest(unittest.TestCase):
         self.assertIn("https://chat.google.com/dm/123456", out)
         self.assertLess(out.index("Pub/Sub Topic Name:"), out.index("SUMMARY"))
         self.assertEqual(calls, "projects describe proj --format=value(projectNumber)\n")
+
+    def _engine_with_failing_printers(self, root):
+        """An engine at root/kube-agents: the real installer_common.sh beside
+        chat printers that exit 1, so the re-run remedy prints."""
+        engine = root / "kube-agents"
+        installer = engine / "scripts" / "installer"
+        installer.mkdir(parents=True)
+        for name in ("installer_common.sh", "gke_dns_endpoint.sh"):
+            shutil.copy(_REPO_ROOT / "scripts" / "installer" / name, installer / name)
+        shutil.copy(_REPO_ROOT / "install.defaults.env", engine / "install.defaults.env")
+        for name in ("print_instructions_gchat.sh", "print_instructions_slack.sh"):
+            (installer / name).write_text("#!/usr/bin/env bash\nexit 1\n")
+        return engine
+
+    def test_the_remedy_on_a_temporary_engine_names_no_path_under_it(self):
+        """#5133. With no install checkout the engine is a clone under
+        TEMP_REPO_DIR, which the EXIT trap removes: the remedy sends the reader
+        to scripts/installer/ of a checkout at the release instead."""
+        keys = {"GOOGLE_CHAT_ENABLED": "true", "SLACK_ENABLED": "true", "CHAT_TOPIC_NAME": "t"}
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_repo_dir = pathlib.Path(tmp) / "temp-engine"
+            engine = self._engine_with_failing_printers(temp_repo_dir)
+            proc, _ = self._run("full", keys, helper="", env={"HOME": tmp, "TERM": "dumb"},
+                                repo_dir=engine, temp_repo_dir=temp_repo_dir)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        remedy = out[out.index("did not print in full"):]
+        self.assertNotIn(str(temp_repo_dir), remedy)
+        self.assertIn("kube-agents checkout at 9.8.7", remedy)
+        for printer in ("print_instructions_gchat.sh", "print_instructions_slack.sh"):
+            with self.subTest(printer=printer):
+                self.assertIn(f"KUBE_AGENTS_INSTALL_ENV=/x/install.env bash scripts/installer/{printer}", remedy)
+
+    def test_the_remedy_on_a_lasting_engine_names_its_printers(self):
+        """The engine is the install checkout: the remedy names its printers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = self._engine_with_failing_printers(pathlib.Path(tmp))
+            proc, _ = self._run("full", {"GOOGLE_CHAT_ENABLED": "true", "CHAT_TOPIC_NAME": "t"}, helper="",
+                                env={"HOME": tmp, "TERM": "dumb"}, repo_dir=engine)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        remedy = out[out.index("did not print in full"):]
+        self.assertIn(f"bash {engine}/scripts/installer/print_instructions_gchat.sh", remedy)
+        self.assertNotIn("checkout at", remedy)
 
     def test_reuses_exported_project_number_without_second_gcloud_call(self):
         proc, calls = self._run(
@@ -4239,7 +4613,7 @@ class DowngradeCheckTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, out)
         self.assertIn(f"{self._short('bang')} feat(operator)!: drop the old field", out)
         self.assertIn("--allow-breaking-downgrade", out)
-        self.assertIn("https://gke-labs.github.io/kube-agents/deploy/rollback/", out)
+        self.assertIn("https://kubeagents.dev/deploy/rollback/", out)
         self.assertNotIn("CONTINUED", out)
 
     def test_a_breaking_change_footer_is_refused_and_named(self):
@@ -4518,6 +4892,293 @@ class DowngradeCheckWiringTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(proc.stdout.startswith("true\n"), proc.stdout)
         self.assertIn("--allow-breaking-downgrade", proc.stdout.split("\n", 1)[1])
+
+
+class UpgradeWindowCheckTest(unittest.TestCase):
+    """check_upgrade_window: a forward move from outside the 30-day window is refused and names the stepping stone."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.sources = self.tmp / "sources"
+        (self.sources / "scripts" / "release").mkdir(parents=True)
+        self.today = datetime.datetime.now(datetime.timezone.utc).date()
+
+    def _dates(self, **ages):
+        """Writes the dates file: each keyword is a release (0_40_0) and its age in days."""
+        lines = ["# a comment line, as the shipped file has"]
+        for name, age in ages.items():
+            lines.append(f"{name.replace('_', '.')} {(self.today - datetime.timedelta(days=age)).isoformat()}")
+        (self.sources / "scripts" / "release" / "release-dates.txt").write_text("\n".join(lines) + "\n")
+
+    def _run(self, body, plan=False, bin_dir=None):
+        setup = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'PARAM_PLAN={"true" if plan else "false"}\n'
+            f"{body}"
+            "echo CONTINUED\n"
+        )
+        proc = subprocess.run(
+            ["bash", "-c", setup], capture_output=True, text=True, cwd=str(self.tmp),
+            env=get_isolated_test_env(bin_dir=bin_dir) if bin_dir else get_isolated_test_env(),
+        )
+        return proc, proc.stdout + proc.stderr
+
+    def _check(self, target, installed, plan=False):
+        return self._run(
+            f"check_upgrade_window {shlex.quote(str(self.sources))} {shlex.quote(target)} {shlex.quote(installed)}\n",
+            plan=plan,
+        )
+
+    def test_a_move_from_inside_the_window_says_nothing(self):
+        self._dates(**{"0_60_0": 10})
+        proc, out = self._check("0.70.0", "0.60.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_the_last_day_of_the_window_passes_and_the_next_is_refused(self):
+        self._dates(**{"0_60_0": 30, "0_61_0": 31})
+        proc, out = self._check("0.70.0", "0.60.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+        proc, out = self._check("0.70.0", "0.61.0")
+        self.assertEqual(proc.returncode, 1, out)
+        published = (self.today - datetime.timedelta(days=31)).isoformat()
+        self.assertIn(f"runs 0.61.0, published {published}, 31 days ago", out)
+        self.assertIn("outside the 30-day upgrade window", out)
+        self.assertIn(
+            "Upgrade to 0.63.0 first with that release's own upgrade.sh "
+            "(https://raw.githubusercontent.com/gke-labs/kube-agents/0.63.0/upgrade.sh, or the 0.63.0 release bundle), "
+            "then run 0.70.0's again.",
+            out,
+        )
+        self.assertIn("https://kubeagents.dev/install/upgrade/", out)
+        self.assertNotIn("CONTINUED", out)
+
+    def test_a_release_older_than_the_stepping_stone_is_sent_through_it(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("0.90.0", "0.40.0")
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("Upgrade to 0.63.0 first", out)
+        # The hop the refusal names, and any move short of it, goes through.
+        for target in ("0.63.0", "0.50.0"):
+            with self.subTest(target=target):
+                proc, out = self._check(target, "0.40.0")
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_a_move_from_the_stepping_stone_or_newer_is_not_held_until_there_is_a_later_stone(self):
+        self._dates(**{"0_63_0": 90, "0_64_0": 80})
+        for installed in ("0.63.0", "0.64.0"):
+            with self.subTest(installed=installed):
+                proc, out = self._check("0.90.0", installed)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_the_window_resets_at_a_major_version(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("1.0.0", "0.40.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_a_release_the_dates_file_does_not_list_is_not_checked(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("0.70.0", "0.41.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("gives no publish date for 0.41.0, so the upgrade window is not checked", out)
+        (self.sources / "scripts" / "release" / "release-dates.txt").unlink()
+        proc, out = self._check("0.70.0", "0.40.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("gives no publish date for 0.40.0", out)
+
+    def test_a_last_line_without_a_newline_is_read(self):
+        dates = self.sources / "scripts" / "release" / "release-dates.txt"
+        dates.write_text(f"0.40.0 {(self.today - datetime.timedelta(days=200)).isoformat()}")
+        proc, out = self._check("0.70.0", "0.40.0")
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("outside the 30-day upgrade window", out)
+
+    def test_a_malformed_date_is_not_checked(self):
+        (self.sources / "scripts" / "release" / "release-dates.txt").write_text("0.40.0 2026-13-01\n0.41.0 soon\n")
+        for installed in ("0.40.0", "0.41.0"):
+            with self.subTest(installed=installed):
+                proc, out = self._check("0.70.0", installed)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertIn(f"gives no publish date for {installed}", out)
+
+    def test_a_plan_warns_and_continues(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("0.70.0", "0.40.0", plan=True)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("outside the 30-day upgrade window", out)
+        self.assertIn("A real run refuses to move it to 0.70.0. Upgrade to 0.63.0 first", out)
+        self.assertIn("CONTINUED", out)
+
+    def test_a_rollback_the_same_tag_and_a_commit_build_say_nothing(self):
+        self._dates(**{"0_40_0": 200, "0_41_0": 199})
+        for target, installed in (("0.40.0", "0.41.0"), ("0.40.0", "0.40.0"), ("0.70.0", "a" * 40), ("a" * 40, "0.40.0")):
+            with self.subTest(target=target, installed=installed):
+                proc, out = self._check(target, installed)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_each_mode_holds_the_tag_of_the_component_it_moves(self):
+        self._dates(**{"0_40_0": 200, "0_69_0": 1})
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        for mode, agent, operator, refused in (
+            ("operator", "0.69.0", "0.40.0", True),
+            ("operator", "0.40.0", "0.69.0", False),
+            ("harness", "0.40.0", "0.69.0", True),
+            ("harness", "0.69.0", "0.40.0", False),
+            ("full", "0.69.0", "0.40.0", True),
+        ):
+            with self.subTest(mode=mode, agent=agent, operator=operator):
+                kubectl = bin_dir / "kubectl"
+                kubectl.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'case "$3" in\n'
+                    f'  platform-agent-gateway) echo "ghcr.io/x/platform-agent:{agent}" ;;\n'
+                    f'  kube-agents-controller-manager) echo "ghcr.io/x/k8s-operator:{operator}" ;;\n'
+                    "  *) exit 1 ;;\n"
+                    "esac\n"
+                )
+                kubectl.chmod(0o755)
+                proc, out = self._run(
+                    f"check_downgrade_for_mode ns {mode} 0.70.0 {shlex.quote(str(self.sources))}\n", bin_dir=str(bin_dir),
+                )
+                self.assertEqual(proc.returncode, 1 if refused else 0, out)
+                if refused:
+                    self.assertIn("runs 0.40.0", out)
+
+    def test_the_day_number_matches_the_calendar(self):
+        dates = ["1970-01-01", "2000-02-29", "2024-02-29", "2026-03-01", "2026-12-31", "2100-03-01", "1969-12-31"]
+        script = "".join(f"civil_day_number {d}\n" for d in dates)
+        proc, out = self._run(script)
+        self.assertEqual(proc.returncode, 0, out)
+        epoch = datetime.date(1970, 1, 1)
+        want = [str((datetime.date.fromisoformat(d) - epoch).days) for d in dates]
+        self.assertEqual(proc.stdout.split()[:-1], want)
+        for bad in ("2026-00-10", "2026-12-32", "26-12-01", "", "2026-1-01"):
+            with self.subTest(bad=bad):
+                proc, out = self._run(f"civil_day_number {shlex.quote(bad)} && echo PARSED\n")
+                self.assertNotIn("PARSED", out)
+
+    def test_the_shipped_dates_file_lists_every_release_oldest_first_and_the_stone(self):
+        lines = [
+            line for line in (_REPO_ROOT / "scripts" / "release" / "release-dates.txt").read_text().splitlines()
+            if line and not line.startswith("#")
+        ]
+        versions = []
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r"^\d+\.\d+\.\d+ \d{4}-\d{2}-\d{2}$")
+                version, date = line.split()
+                datetime.date.fromisoformat(date)
+                versions.append(tuple(int(x) for x in version.split(".")))
+        self.assertEqual(versions, sorted(versions))
+        self.assertEqual(len(versions), len(set(versions)))
+        stone = re.search(r'^readonly UPGRADE_STEPPING_STONE="([^"]+)"$', _UPGRADE_SH.read_text(), re.M).group(1)
+        self.assertIn(tuple(int(x) for x in stone.split(".")), versions)
+        # The release bundle carries it: scripts/ is one of the directories it packs.
+        common = (_REPO_ROOT / "scripts" / "release" / "common.sh").read_text()
+        bundle_dirs = re.search(r"RELEASE_BUNDLE_DIRECTORIES=\(([^)]*)\)", common).group(1)
+        self.assertIn('"scripts"', bundle_dirs.split())
+
+
+class TargetImageCheckWiringTest(unittest.TestCase):
+    """upgrade.sh asks the registry for the target's images
+    (check_target_images_exist, scripts/installer/installer_common.sh) after it
+    knows the tag and before anything is written. The block runs from the
+    source with the check and the reads stubbed."""
+
+    def setUp(self):
+        self.text = _UPGRADE_SH.read_text()
+        self.main = self.text[self.text.index("main() {"):]
+
+    def _run(self, mode="full", plan="false", skip="false", check="refuses", registry_prefix="", served="served.example.com/kube-agents"):
+        start = self.main.index('  if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then')
+        block = self.main[start:self.main.index("\n  fi\n", start) + len("\n  fi\n")]
+        checks = {
+            "refuses": 'check_target_images_exist() { echo "CHECK $*"; return 1; }',
+            "passes": 'check_target_images_exist() { echo "CHECK $*"; }',
+            # An older target's installer_common.sh, which lacks the check.
+            "absent": "unset -f check_target_images_exist",
+        }
+        script = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+            f'running_image_registry() {{ echo "ASKED_SERVED $*" >&2; echo "{served}"; }}\n{checks[check]}\n'
+            "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
+            f'PARAM_UPGRADE_MODE={mode}; PARAM_PLAN={plan}; PARAM_SKIP_IMAGE_CHECK={skip}; PARAM_IMAGE_TAG=1.2.3\n'
+            f'REGISTRY_PREFIX="{registry_prefix}"; DEFAULT_REGISTRY_PREFIX=default.example.com/kube-agents\n'
+            'repo_dir=/tree; target_namespace=kube-agents\n'
+            f"_block() {{\n{block}\n}}\n_block\necho WENT_ON\n"
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+
+    def test_it_runs_before_the_first_write_to_the_cluster(self):
+        call = self.main.index('check_target_images_exist "$repo_dir"')
+        self.assertLess(self.main.index('PARAM_IMAGE_TAG="$(running_image_tag "$target_namespace")"'), call)
+        self.assertLess(call, self.main.index('backfill_session_kv_keys "$target_namespace"'))
+        self.assertLess(call, self.main.index('ensure_clean_helm_release "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace"'))
+        self.assertLess(call, self.main.index('UPGRADE_APPLY_STARTED="true"'))
+
+    def test_a_refusal_stops_the_run_with_the_gate_down(self):
+        for mode in ("operator", "harness", "full"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode=mode)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("GATE=false", proc.stdout)
+                self.assertNotIn("WENT_ON", proc.stdout)
+
+    def test_a_full_apply_asks_the_registry_the_configuration_renders(self):
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n",
+                      self._run(check="passes", registry_prefix="mirror.example.com/x").stdout)
+        # No prefix recorded: the apply renders the default registry, whatever the install serves.
+        self.assertIn("CHECK /tree default.example.com/kube-agents 1.2.3 kube-agents refuse\n", self._run(check="passes").stdout)
+
+    def test_a_retag_asks_the_registry_the_install_serves(self):
+        for mode in ("operator", "harness"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode=mode, check="passes", registry_prefix="mirror.example.com/x")
+                # "served": the refusal then does not send the reader to REGISTRY_PREFIX, which a retag ignores.
+                self.assertIn("CHECK /tree served.example.com/kube-agents 1.2.3 kube-agents refuse served\n", proc.stdout, proc.stderr)
+                # The mode goes with the question: operator mode reads the operator Deployment.
+                self.assertIn(f"ASKED_SERVED kube-agents {mode}\n", proc.stderr)
+        # An install whose registry cannot be read falls back to the configuration's.
+        proc = self._run(mode="operator", check="passes", registry_prefix="mirror.example.com/x", served="")
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n", proc.stdout, proc.stderr)
+
+    def test_a_plan_asks_in_warn_mode_and_ends_on_the_summary(self):
+        proc = self._run(plan="true", check="passes", registry_prefix="mirror.example.com/x")
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents warn\n", proc.stdout, proc.stderr)
+        plan = self.main[self.main.index('print_step "4. Planning (read-only)"'):self.main.index('exit "$plan_status"')]
+        self.assertIn("print_target_image_check_summary", plan)
+        self.assertLess(plan.index("run_lifecycle"), plan.index("print_target_image_check_summary"))
+
+    def test_the_skip_flag_and_an_older_target_go_on_unchecked(self):
+        proc = self._run(skip="true")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("CHECK", proc.stdout)
+        self.assertIn("--skip-image-check: not asking the registry", proc.stdout)
+        self.assertIn("WENT_ON", proc.stdout)
+        proc = self._run(check="absent")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("WENT_ON", proc.stdout)
+
+    def test_the_flag_is_parsed_and_documented(self):
+        proc = subprocess.run(
+            ["bash", "-c", f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"; '
+                           'echo "$PARAM_SKIP_IMAGE_CHECK"; parse_args --skip-image-check; echo "$PARAM_SKIP_IMAGE_CHECK"; show_help'],
+            capture_output=True, text=True, env=get_isolated_test_env(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if "Sourced upgrade.sh" not in l]
+        self.assertEqual(lines[:2], ["false", "true"], proc.stdout)
+        self.assertIn("--skip-image-check", "\n".join(lines[2:]))
 
 
 class UpgradeSizingProfileAndScanTest(unittest.TestCase):

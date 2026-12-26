@@ -37,6 +37,7 @@ DISCOVERY_HTTP_TIMEOUT_SECONDS = 8.0
 PROBE_TIMEOUT_SECONDS = 3.5
 PROBE_CONCURRENCY = 6
 DISCOVERY_CACHE_TTL_SECONDS = 600.0
+DISCOVERY_FAILURE_CACHE_TTL_SECONDS = 30.0
 MAX_MODELS_PER_PUBLISHER = 15
 MAX_DISCOVERED_MODELS = 30
 SOURCE_VERTEX_API = "vertex_ai_api"
@@ -276,13 +277,14 @@ class _DiscoveryCache:
     def __init__(self, ttl_seconds: float = DISCOVERY_CACHE_TTL_SECONDS) -> None:
         self._lock = threading.Lock()
         self._ttl = ttl_seconds
+        self._active_ttl = ttl_seconds
         self._cached_at = 0.0
         self._payload: dict[str, Any] | None = None
 
     def get_or_refresh(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            if self._payload is not None and (now - self._cached_at) < self._ttl:
+            if self._payload is not None and (now - self._cached_at) < self._active_ttl:
                 return self._payload
             project_id = os.environ.get(VERTEX_PROJECT_ENV, "").strip()
             location = os.environ.get(VERTEX_LOCATION_ENV, DEFAULT_VERTEX_LOCATION).strip() or DEFAULT_VERTEX_LOCATION
@@ -295,6 +297,9 @@ class _DiscoveryCache:
                 source = SOURCE_LITELLM_REGISTRY if models else SOURCE_NONE
             if token and project_id and models:
                 models = verify_vertex_models(models, project_id, location, token, universe)
+            # Do not hold empty, failed, or unverified discovery results for the full 10m TTL.
+            is_healthy = bool(models) and source != SOURCE_NONE and any(m.get("verified") for m in models)
+            self._active_ttl = self._ttl if is_healthy else min(self._ttl, DISCOVERY_FAILURE_CACHE_TTL_SECONDS)
             self._payload = {"source": source, "location": location, "models": models}
             self._cached_at = time.monotonic()
             return self._payload

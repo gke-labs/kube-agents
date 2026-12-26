@@ -659,6 +659,113 @@ class WrappedTokenPassTest(unittest.TestCase):
                 self.assertLess(time.perf_counter() - start, 2.0)
         self.assertTrue(cr.has_glued_key("ya29." * 40000 + "=v"))
 
+    @staticmethod
+    def fake_assignments(text):
+        # Upstream's pass, as far as these tests need it: a credential key at
+        # the start of the text has its value masked.
+        return re.sub(r"^(token|secret|password|access_token)(\s*[=:]\s*)(\S+)", r"\1\2<masked>", text)
+
+    def test_a_glued_token_is_masked_up_to_its_key_and_the_pass_runs_from_the_key(self):
+        # Upstream's pass finds a key glued to a token only when it reads the
+        # whole run as one dotted key; masked up to the key, the token no
+        # longer hides it, whatever the token's length (#8828).
+        for body, key in (("A" * 200, "token"), ("a0AfB_" + "x" * 150, "access_token"), ("B" * 40, "password")):
+            with self.subTest(key=key):
+                line = f"x ya29.{body}{key}=SYNTHETICvalue\n"
+                out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+                self.assertEqual(f"x <mask>{key}=<masked>\n", out)
+
+    def test_each_glued_token_on_a_line_gets_its_own_segment(self):
+        line = f"{TOKEN}token=v1 then {TOKEN}secret: v2"
+        out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+        self.assertEqual("<mask>token=<masked> then <mask>secret: <masked>", out)
+
+    def test_many_glued_tokens_on_one_line_are_handled_in_one_pass(self):
+        # One segment each, in a loop: no recursion to run out of.
+        line = f"{TOKEN}token=v " * 5000
+        start = time.perf_counter()
+        out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(5000, out.count("<mask>token=<masked>"))
+
+    def test_a_glued_token_ending_in_no_credential_word_leaves_the_line_to_the_pass(self):
+        seen = []
+        line = f"{TOKEN}foo=bar"
+        self.assertEqual(line, cr.mask_glued_line(line, lambda t: seen.append(t) or t, lambda token: "<mask>"))
+        self.assertEqual([line], seen)
+
+    def test_the_text_before_the_first_masked_token_goes_through_the_pass(self):
+        # A glued token whose key this step doesn't name, ahead of one it
+        # does: the pass alone masks the first one's value, so the text up to
+        # the masked token must still go through it, as the whole line did.
+        seen = []
+        line = f"{TOKEN}.auth_header=v0 {TOKEN}token=v1"
+
+        def recording(text):
+            seen.append(text)
+            return self.fake_assignments(text)
+
+        cr.mask_glued_line(line, recording, lambda token: "<mask>")
+        self.assertEqual([f"{TOKEN}.auth_header=v0 ", "token=v1"], seen)
+
+    def test_a_token_not_glued_to_a_sign_is_left_whole_for_upstreams_mask(self):
+        # On a line that already has a glued token, a second ya29. token with
+        # no = or : after it, whose body happens to end in a credential word,
+        # is not masked up to that word: it stays whole in its segment, so
+        # upstream's prefix pass masks it as it would anywhere else.
+        second = "ya29." + "B" * 30 + "secret"
+        line = "ya29." + "A" * 30 + f"token=x and {second} is here"
+        out = cr.mask_glued_line(line, lambda t: t, lambda token: "<mask>")
+        self.assertEqual(f"<mask>token=x and {second} is here", out)
+
+    def test_a_plural_key_is_masked_up_to_as_well(self):
+        out = cr.mask_glued_line(f"ya29.{'A' * 200}tokens=v1", lambda t: t, lambda token: "<mask>")
+        self.assertEqual("<mask>tokens=v1", out)
+
+    def test_the_key_starts_where_upstreams_patterns_read_it(self):
+        # The segment the pass reads starts at the key upstream's key-word
+        # patterns would read: refresh and session with a separator, or
+        # joined in one letter case; id and bearer with a separator or at a
+        # camelCase boundary; before key or token. Any other joined spelling starts at the word, as
+        # before.
+        cases = {
+            "refresh_token": "refresh_token",
+            "REFRESHKEYS": "REFRESHKEYS",
+            "session-key": "session-key",
+            "SESSIONTOKEN": "SESSIONTOKEN",
+            "refreshtoken": "refreshtoken",
+            "Sessionkey": "Sessionkey",
+            "id_token": "id_token",
+            "BEARER_KEYS": "BEARER_KEYS",
+            "bearer-token": "bearer-token",
+            "idtoken": "token",
+            "idToken": "idToken",
+            "BearerKeys": "BearerKeys",
+            "idTOKEN": "TOKEN",
+            "IDToken": "Token",
+            "BEARERKEY": "KEY",
+            "idpassword": "password",
+            "session_secret": "secret",
+            "refreshcredential": "credential",
+            "refreSHKEY": "KEY",
+            "sessIONTOKEN": "TOKEN",
+            "Sessiontoken": "Sessiontoken",
+            "bearer_password": "password",
+            "access_token": "access_token",
+        }
+        for glued, key in cases.items():
+            with self.subTest(glued=glued):
+                seen = []
+                cr.mask_glued_line(f"ya29.{'A' * 40}{glued}=v1", lambda t: seen.append(t) or t, lambda token: "<mask>")
+                self.assertEqual([f"{key}=v1"], seen[1:])
+
+    def test_the_wrapper_masks_up_to_the_key_only_on_a_glued_line(self):
+        redact = cr.install_wrapped_token_pass(
+            lambda text, **_kw: text, lambda: True, no_vault_values, None, self.fake_assignments, lambda token: "<mask>"
+        )
+        text = f"{TOKEN}token=SYNTHETICvalue\ntoken=plain\n{TOKEN} next\n"
+        self.assertEqual("<mask>token=<masked>\ntoken=plain\n" + f"{TOKEN} next\n", redact(text, force=True))
+
     def test_code_files_file_reads_and_redaction_off_skip_the_assignment_pass(self):
         # Upstream skips its assignment passes for code files and file reads;
         # so does this step, and it runs only when upstream masks.
@@ -976,6 +1083,38 @@ def block_task(
 '''
 
 
+UPSTREAM_MCP_CONFIG = '''\
+import os
+import sys
+import threading
+from typing import Any, Dict
+
+_mcp_stderr_log_fh: Dict[str, Any] = {}  # profile home key -> handle
+_mcp_stderr_log_lock = threading.Lock()
+
+
+def _get_mcp_stderr_log() -> Any:
+    """Shared append-mode handle for MCP subprocess stderr."""
+    from hermes_constants import get_hermes_home, hermes_home_key
+    home_key = hermes_home_key()
+    with _mcp_stderr_log_lock:
+        fh = _mcp_stderr_log_fh.get(home_key)
+        if fh is None:
+            try:
+                log_dir = get_hermes_home() / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                # Line-buffered so output lands promptly; errors="replace" tolerates garbled binary.
+                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)
+                fh.fileno()  # confirm a real fd before committing
+            except Exception as exc:  # pragma: no cover
+                try:
+                    fh = open(os.devnull, "w", encoding="utf-8")
+                except Exception:
+                    fh = sys.stderr
+            _mcp_stderr_log_fh[home_key] = fh
+        return fh
+'''
+
 UPSTREAM_REDACT = '''\
 import logging
 
@@ -1067,6 +1206,7 @@ class ApplierTest(unittest.TestCase):
             (apply_credential_redaction.MAIN_RELATIVE, UPSTREAM_MAIN),
             (apply_credential_redaction.STATE_RELATIVE, UPSTREAM_STATE),
             (apply_credential_redaction.KANBAN_RELATIVE, UPSTREAM_KANBAN),
+            (apply_credential_redaction.MCP_CONFIG_RELATIVE, UPSTREAM_MCP_CONFIG),
         ):
             target = root / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1206,6 +1346,7 @@ class ApplierTest(unittest.TestCase):
             "        redact_registered_vault_values,\n"
             "        _kube_agents_mask_split_tokens,\n"
             "        _redact_assignments,\n"
+            "        _mask_token,\n"
             "    )\n"
         )
         self.assertEqual(patched.count(install), 1)
@@ -1290,6 +1431,303 @@ class ApplierTest(unittest.TestCase):
         ast.parse(patched)
         self.assertIn('\n  """Main entry point for hermes CLI."""\n  # kube-agents patch:', patched)
         self.assertIn("\n  try:\n      from agent.credential_redaction import (", patched)
+
+
+class MCPStderrApplierTest(unittest.TestCase):
+    write_tree = ApplierTest.write_tree
+    read = ApplierTest.read
+
+    def test_the_log_open_becomes_the_masked_pipe_inside_upstreams_try(self):
+        root = self.write_tree()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            apply_credential_redaction.apply(root)
+        patched = self.read(root, apply_credential_redaction.MCP_CONFIG_RELATIVE)
+        tree = ast.parse(patched)
+        func = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_get_mcp_stderr_log"][0]
+        tries = [n for n in ast.walk(func) if isinstance(n, ast.Try)]
+        opener = tries[0]
+        body = "\n".join(ast.unparse(stmt) for stmt in opener.body)
+        self.assertIn("from agent.credential_redaction import open_masked_log", body)
+        self.assertIn("fh = _kube_agents_open_masked_log(log_dir / 'mcp-stderr.log')", body)
+        self.assertNotIn('"mcp-stderr.log", "a"', patched)
+        # Upstream's fallback is still what a failure reaches.
+        self.assertIn("os.devnull", ast.unparse(opener.handlers[0]))
+
+    def test_an_open_outside_the_function_fails_before_writing(self):
+        root = self.write_tree()
+        target = root / apply_credential_redaction.MCP_CONFIG_RELATIVE
+        moved = UPSTREAM_MCP_CONFIG.replace(
+            '                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)\n',
+            '                fh = _open_log(log_dir)\n',
+        ) + (
+            "\n\ndef _open_log(log_dir):\n    if True:\n        if True:\n            if True:\n"
+            '                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)\n'
+            "    return fh\n"
+        )
+        target.write_text(moved)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                apply_credential_redaction.apply(root)
+        self.assertIn("not inside _get_mcp_stderr_log", str(ctx.exception))
+        self.assertNotIn("_kube_agents_open_masked_log", target.read_text())
+
+
+def failing_redact(text: str) -> str:
+    raise RuntimeError("redactor broke")
+
+
+class MaskingLineWriterTest(unittest.TestCase):
+    def setUp(self):
+        self.sink = FakeStream()
+        self.writer = cr.MaskingLineWriter(self.sink, stub_redact)
+
+    def test_a_token_split_across_feeds_is_masked_whole(self):
+        self.writer.feed("auth " + TOKEN[:10])
+        self.assertEqual(self.sink.getvalue(), "")
+        self.writer.feed(TOKEN[10:] + " done\nnext")
+        self.assertEqual(self.sink.getvalue(), "auth ya29.A...AAAA done\n")
+        self.writer.close()
+        self.assertEqual(self.sink.getvalue(), "auth ya29.A...AAAA done\nnext")
+
+    def test_a_line_with_no_newline_is_written_in_capped_pieces(self):
+        self.writer.feed("x" * (cr.MAX_PENDING_CHARS * 2 + 5))
+        self.assertEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2)
+        self.assertLessEqual(len(self.writer._pending), cr.MAX_PENDING_CHARS)
+
+    def test_a_private_key_block_split_over_lines_is_dropped(self):
+        body = "".join("MIIB" + "Q" * 60 + "\n" for _ in range(5))
+        self.writer.feed("key follows: -----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed(body[:30])
+        self.writer.feed(body[30:] + "-----END RSA PRIVATE KEY----- tail " + TOKEN + "\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertEqual(
+            out,
+            "key follows: [REDACTED PRIVATE KEY]\n tail ya29.A...AAAA\nafter\n",
+        )
+
+    def test_a_begin_with_no_end_stops_dropping_after_the_cap(self):
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("".join(f"line {i}\n" for i in range(cr.PEM_MAX_LINES + 3)))
+        out = self.sink.getvalue()
+        self.assertTrue(out.startswith("[REDACTED PRIVATE KEY]\n"))
+        self.assertNotIn(f"line {cr.PEM_MAX_LINES - 1}\n", out)
+        self.assertIn(f"line {cr.PEM_MAX_LINES}\n", out)
+
+    def test_a_line_that_ends_one_block_and_begins_another_drops_both(self):
+        body = "MIIB" + "Q" * 60 + "\n"
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n" + body)
+        self.writer.feed("-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\n" + body)
+        self.writer.feed("-----END PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out)
+
+    def test_a_one_line_block_followed_by_a_begin_drops_the_next_body(self):
+        self.writer.feed("a -----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("MIIB" + "Q" * 60 + "\n-----END PRIVATE KEY-----\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertEqual(out.count(cr.PEM_REDACTED), 2, out)
+
+    def test_the_cap_never_cuts_a_begin_marker(self):
+        marker = "-----BEGIN PRIVATE KEY-----"
+        # The longest key type the pattern admits, spaces included.
+        long_marker = "-----BEGIN " + "A" * (cr._PEM_KEY_TYPE_MAX - 2) + " PRIVATE KEY-----"
+        self.assertRegex(long_marker, cr._PEM_BEGIN_RE)
+        cases = [(marker, offset) for offset in range(1, cr._PEM_MARKER_HOLD + 8)]
+        cases += [(long_marker, offset) for offset in range(1, len(long_marker) + 8)]
+        for marker, offset in cases:
+            sink = FakeStream()
+            writer = cr.MaskingLineWriter(sink, stub_redact)
+            # No newline yet: the held line passes the cap with the marker
+            # across it, as a writer that never sends one would leave it.
+            # Text after the marker on the same line, so the held line passes
+            # the cap however far before it the marker starts.
+            writer.feed("x" * (cr.MAX_PENDING_CHARS - offset) + marker + "y" * 200)
+            writer.feed("\n" + "MIIB" + "Q" * 60 + "\n")
+            writer.feed("-----END PRIVATE KEY-----\n")
+            with self.subTest(marker=len(marker), offset=offset):
+                self.assertFalse("MIIB" in sink.getvalue(), "the key body was written")
+
+    def test_a_line_of_dashes_past_the_cap_still_drains(self):
+        # Dashes at the end may yet be a marker's start, so a few are held;
+        # what matters is that it drains and the held line stays bounded.
+        self.writer.feed("-" * (cr.MAX_PENDING_CHARS * 2 + 3))
+        self.assertGreaterEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2 - cr._PEM_MARKER_HOLD)
+        self.assertLessEqual(len(self.writer._pending), cr.MAX_PENDING_CHARS)
+        self.writer.close()
+        self.assertEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2 + 3)
+
+    def test_a_key_after_a_stray_begin_is_dropped_whole(self):
+        # The stray BEGIN's line limit would run out partway through the real
+        # key's body unless the real BEGIN starts the count again.
+        self.writer.feed("quoting -----BEGIN PRIVATE KEY----- in an error\n")
+        self.writer.feed("".join(f"filler {i}\n" for i in range(cr.PEM_MAX_LINES - 10)))
+        self.writer.feed("-----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(30)))
+        self.writer.feed("-----END RSA PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out[-200:])
+
+    def test_repeated_begins_cannot_silence_the_log_for_good(self):
+        # A BEGIN every 100 lines restarts the block's count only so many times.
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        total = (cr.PEM_MAX_RESTARTS + 2) * cr.PEM_MAX_LINES
+        for i in range(total):
+            self.writer.feed("-----BEGIN PRIVATE KEY-----\n" if i % 100 == 99 else f"line {i}\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("line 150\n", out)
+        # The last restart came at line 399; its count ends after line 599,
+        # and a BEGIN arriving in that window no longer extends the block.
+        last = 99 + 100 * (cr.PEM_MAX_RESTARTS - 1)
+        self.assertNotIn(f"line {last + cr.PEM_MAX_LINES - 2}\n", out)
+        self.assertIn(f"line {last + cr.PEM_MAX_LINES + 1}\n", out)
+
+    def test_a_key_opening_late_in_a_restarted_block_still_gets_its_full_count(self):
+        # The fourth stray BEGIN restarts the count, so a key right behind it
+        # has PEM_MAX_LINES to close, however long the chain already ran.
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        for _ in range(cr.PEM_MAX_RESTARTS - 1):
+            self.writer.feed("".join(f"filler\n" for _ in range(cr.PEM_MAX_LINES - 5)))
+            self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("".join(f"filler\n" for _ in range(cr.PEM_MAX_LINES - 5)))
+        self.writer.feed("-----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(60)))
+        self.writer.feed("-----END RSA PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out[-200:])
+
+    def test_a_closed_block_leaves_the_next_block_its_own_restarts(self):
+        # A block that used up its restarts and then closed doesn't spend the
+        # next block's: a key behind a later stray BEGIN is still dropped whole.
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        for _ in range(cr.PEM_MAX_RESTARTS):
+            self.writer.feed("filler\n-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("-----END PRIVATE KEY-----\nbetween\n")
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("".join(f"filler\n" for _ in range(cr.PEM_MAX_LINES - 5)))
+        self.writer.feed("-----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(60)))
+        self.writer.feed("-----END RSA PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertIn("between\n", out)
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out[-200:])
+
+    def test_long_key_type_markers_open_a_block(self):
+        # The marker pattern's key-type bound has to admit the long types.
+        for key_type in ("OPENSSH", "ENCRYPTED", "DSA", "RSA"):
+            with self.subTest(key_type=key_type):
+                sink = io.StringIO()
+                writer = cr.MaskingLineWriter(sink, stub_redact)
+                writer.feed(f"-----BEGIN {key_type} PRIVATE KEY-----\n")
+                writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(3)))
+                writer.feed(f"-----END {key_type} PRIVATE KEY-----\nafter\n")
+                out = sink.getvalue()
+                self.assertNotIn("MIIB", out)
+                self.assertIn(cr.PEM_REDACTED, out)
+                self.assertTrue(out.endswith("after\n"), out)
+
+    def test_a_whole_block_in_one_line_is_replaced(self):
+        self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
+        self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")
+
+
+class PumpMaskedTest(unittest.TestCase):
+    def pump(self, payload: bytes, redact=stub_redact) -> str:
+        read_fd, write_fd = os.pipe()
+        sink = io.StringIO()
+        writer = __import__("threading").Thread(target=lambda: (os.write(write_fd, payload), os.close(write_fd)))
+        writer.start()
+        cr.pump_masked(read_fd, sink, redact)
+        writer.join()
+        os.close(read_fd)
+        return sink.getvalue()
+
+    def test_masks_to_end_of_file_and_writes_the_last_partial_line(self):
+        out = self.pump(("one " + TOKEN + "\ntwo " + TOKEN).encode())
+        self.assertEqual(out, "one ya29.A...AAAA\ntwo ya29.A...AAAA")
+
+    def test_undecodable_bytes_are_replaced_not_fatal(self):
+        out = self.pump(b"bad \xff byte " + TOKEN.encode() + b"\n")
+        self.assertEqual(out, "bad � byte ya29.A...AAAA\n")
+
+    def test_a_failing_redactor_drops_with_one_line_and_keeps_draining(self):
+        # Far more than a pipe holds: the writer finishes only if the pump keeps reading.
+        payload = (TOKEN + "\n").encode() * 50000
+        with self.assertLogs(cr.__name__, "WARNING"):
+            out = self.pump(payload, failing_redact)
+        self.assertEqual(out, cr.PUMP_DROPPING_LINE)
+        self.assertNotIn("ya29", out)
+
+    def test_a_failing_sink_keeps_draining(self):
+        class BrokenSink(io.StringIO):
+            def write(self, text):
+                raise OSError("disk full")
+
+        read_fd, write_fd = os.pipe()
+        payload = b"x\n" * 200000
+        writer = __import__("threading").Thread(target=lambda: (os.write(write_fd, payload), os.close(write_fd)))
+        writer.start()
+        with self.assertLogs(cr.__name__, "WARNING"):
+            cr.pump_masked(read_fd, BrokenSink(), stub_redact)
+        writer.join(10)
+        self.assertFalse(writer.is_alive())
+        os.close(read_fd)
+
+
+class PumpStopsTest(unittest.TestCase):
+    def test_an_unreadable_descriptor_is_said(self):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        os.close(write_fd)
+        with self.assertLogs(cr.__name__, "WARNING") as logs:
+            cr.pump_masked(read_fd, io.StringIO(), stub_redact)
+        self.assertIn("can no longer be read", logs.output[0])
+
+
+class OpenMaskedLogTest(unittest.TestCase):
+    def test_a_child_writing_to_the_handle_lands_masked(self):
+        import subprocess
+
+        log = Path(tempfile.mkdtemp()) / "mcp-stderr.log"
+        log.write_text("earlier\n")
+        handle = cr.open_masked_log(log, stub_redact)
+        self.assertIsInstance(handle.fileno(), int)
+        handle.write("===== header =====\n")
+        handle.flush()
+        subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.stderr.write('child {TOKEN}\\n')"],
+            stderr=handle,
+            check=True,
+        )
+        handle.close()  # the last write end: the pump reaches end of file
+        deadline = time.monotonic() + 5
+        while "child" not in log.read_text() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(log.read_text(), "earlier\n===== header =====\nchild ya29.A...AAAA\n")
+
+    def test_a_setup_failure_warns_and_raises(self):
+        log = Path(tempfile.mkdtemp()) / "missing-dir" / "mcp-stderr.log"
+        with self.assertLogs(cr.__name__, "WARNING") as logs:
+            with self.assertRaises(OSError):
+                cr.open_masked_log(log, stub_redact)
+        self.assertIn(cr.PUMP_SETUP_FAILURE_PREFIX, logs.output[0])
+
+    def test_a_pipe_or_thread_failure_raises_and_never_hands_back_the_log(self):
+        from unittest import mock
+
+        for target in ("os.pipe", "threading.Thread.start"):
+            with self.subTest(failing=target):
+                log = Path(tempfile.mkdtemp()) / "mcp-stderr.log"
+                with mock.patch(target, side_effect=OSError("no")):
+                    with self.assertLogs(cr.__name__, "WARNING") as logs:
+                        with self.assertRaises(OSError):
+                            cr.open_masked_log(log, stub_redact)
+                self.assertIn(cr.PUMP_SETUP_FAILURE_PREFIX, logs.output[0])
 
 
 if __name__ == "__main__":

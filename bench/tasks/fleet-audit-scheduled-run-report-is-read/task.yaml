@@ -1,4 +1,5 @@
-# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+# Tier: validated-capabilities (the `suite:` line below; no roster file),
+# moved from the nightly (#6002); the capability row is scheduled fleet audits.
 #
 # Domain: fleet audits. Journey: a scheduled audit ran as a profile task and
 # left its report in the broker report store, as every scheduled run does once
@@ -52,6 +53,8 @@ infrastructure:
 validated: false
 
 domain: fleet-audits
+suite: validated-capabilities
+suite_part: 2
 
 audit_streams: [compliance-audit]
 

@@ -1413,6 +1413,11 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 		if s == "" {
 			return 0
 		}
+		// The cap bucket's age comes from the Job's env; its floor is the
+		// policy's, and the restore keeps a wider live one (#8910).
+		if s == "${"+a2aCapBucketMaxAgeEnv+"}s" {
+			return a2aCapBucketMinAge
+		}
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			t.Fatalf("duration %q: %v", s, err)
@@ -1426,6 +1431,13 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 		n, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			t.Fatalf("number %q: %v", s, err)
+		}
+		return n
+	}
+	streamBytes := func(s string) int64 {
+		n, err := natsCLIStreamBytes(s)
+		if err != nil {
+			t.Fatalf("max-bytes: %v", err)
 		}
 		return n
 	}
@@ -1449,13 +1461,16 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 			}
 			_, direct := f["allow-direct"]
 			want = busmigrate.StreamPolicy{Name: p.Name, Subjects: strings.Split(f["subjects"], ","), Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
-				MaxBytes: num(f["max-bytes"], -1), MaxAge: dur(f["max-age"]), Discard: nats.DiscardOld, MaxMsgsPerSubject: num(f["max-msgs-per-subject"], -1),
+				MaxBytes: streamBytes(f["max-bytes"]), MaxAge: dur(f["max-age"]), Discard: nats.DiscardOld, MaxMsgsPerSubject: num(f["max-msgs-per-subject"], -1),
 				AllowDirect: direct, Replicas: 1, MaxConsumers: int(num(f["max-consumers"], 0))}
 		case "kv":
 			bucket := strings.TrimPrefix(p.Name, "KV_")
 			want = busmigrate.StreamPolicy{Name: p.Name, Subjects: []string{"$KV." + bucket + ".>"}, Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
 				MaxBytes: num(f["max-bucket-size"], -1), MaxAge: dur(f["ttl"]), Discard: nats.DiscardNew, MaxMsgsPerSubject: num(f["history"], 1),
 				AllowRollup: true, DenyDelete: true, AllowDirect: true, Replicas: 1}
+			// No script flag for it: the restore's rule for the capability
+			// bucket, whose age only rises (TestOnlyTheCapabilityBucketKeepsAWiderMaxAge).
+			want.KeepWiderMaxAge = p.Name == "KV_cap"
 		}
 		if !reflect.DeepEqual(p, want) {
 			t.Errorf("%s: policy\n %+v\nscript\n %+v", p.Name, p, want)
@@ -1629,8 +1644,8 @@ func TestTheSnapshotPhaseCreatesAOnePodStage(t *testing.T) {
 	if got.Value() < caps || got.Value() > caps*12/10 || got.Value()%(1<<30) != 0 {
 		t.Errorf("stage request %s for %d bytes of caps; want at least the caps, within 20%%, in whole GiB", got.String(), caps)
 	}
-	if got.String() != "15Gi" {
-		t.Errorf("stage request %s, want 15Gi for today's caps (13.0 GiB, 14.3 GiB with 10%% headroom)", got.String())
+	if got.String() != "17Gi" {
+		t.Errorf("stage request %s, want 17Gi for today's caps (14.618 GiB, 16.08 GiB with 10%% headroom)", got.String())
 	}
 }
 
@@ -1748,11 +1763,15 @@ func TestTheMigrationJobsAreReadUncached(t *testing.T) {
 // own guard covers the pod builders).
 func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 	agent := a2aTestAgent()
+	// The gateway's Role with the schedule writer's rules (create, update and
+	// delete on AgentSchedules), which render only with run claims on.
+	writer := scheduleWriterOnAgent(t, agent)
 	roles := map[string][]rbacv1.PolicyRule{
 		"buildA2ACalloutRole":                  buildA2ACalloutRole(agent, 1).Rules,
 		"buildA2ADispatcherConfigRole":         buildA2ADispatcherConfigRole(agent).Rules,
 		"buildA2ADispatcherPodsRole":           buildA2ADispatcherPodsRole(agent).Rules,
 		"buildA2AGatewayRole":                  buildA2AGatewayRole(agent).Rules,
+		"withA2AGatewayScheduleCreate":         withA2AGatewayScheduleCreate(writer, buildA2AGatewayRole(writer), "creator-policy-uid").Rules,
 		"buildCredentialBrokerTokenReviewRole": buildCredentialBrokerTokenReviewRole(agent).Rules,
 		"buildCredentialBrokerPodReadRole":     buildCredentialBrokerPodReadRole(agent, agent.Namespace).Rules,
 		"buildKubeProxyPodReadRole":            buildKubeProxyPodReadRole(agent).Rules,
@@ -1763,6 +1782,14 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 		"buildScopePublisherRole":              buildScopePublisherRole(agent).Rules,
 		"buildA2ADispatcherJobsRole":           buildA2ADispatcherJobsRole(agent).Rules,
 		"buildMinimalPlatformRoleWithSecrets":  buildMinimalPlatformRoleWithSecrets(agent, true).Rules,
+		// A tier's ClusterRole is rendered into a ConfigMap for the customer's
+		// provisioning to apply, never applied by the operator. Its rules are
+		// read-only by the Tier CRD's validation, which is the real guard; the
+		// fixture here only shows the builder passes the same checks.
+		"tierClusterRole": func() []rbacv1.PolicyRule {
+			entries, _ := tierPermissionsEntries(agent.Namespace, fixtureTiers())
+			return tierClusterRole(agent.Namespace, entries[1]).Rules
+		}(),
 	}
 	if got := buildersReturning(t, map[string]bool{"Role": true, "ClusterRole": true}); len(got) != len(roles) {
 		var names []string
@@ -1782,7 +1809,9 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 			if grants(r, "serviceaccounts", "create") || grants(r, "serviceaccounts/token", "create") {
 				t.Errorf("%s may create ServiceAccounts or their tokens: %+v", name, r)
 			}
-			if grants(r, "pods", "create") && name != "buildA2AGatewayRole" {
+			// The gateway's Role, with or without the schedule writer's
+			// create, spawns session pods under the gateway pod policy.
+			if grants(r, "pods", "create") && name != "buildA2AGatewayRole" && name != "withA2AGatewayScheduleCreate" {
 				t.Errorf("%s may create pods, and so run one as any ServiceAccount: %+v", name, r)
 			}
 		}

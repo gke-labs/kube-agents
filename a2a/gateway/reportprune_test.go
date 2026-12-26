@@ -180,7 +180,7 @@ func TestAFailedBucketReadIsNotCachedAsAMiss(t *testing.T) {
 	store.rows = map[string]lib.ReportRecord{
 		addr.Key(): {Text: "back", Source: lib.ReportSourceRelay, PostedAt: clock.Add(-time.Hour), ChatID: addr.ChatID, ThreadID: addr.ThreadID},
 	}
-	if text, _, ok := p.latestOrStored(thread); !ok || text != "back" {
+	if text, _, ok := p.latestOrStored(thread); !ok || text.text != "back" {
 		t.Fatalf("after the bucket came back = %q %v, want the row: the failed read was cached as a miss", text, ok)
 	}
 }
@@ -196,7 +196,7 @@ func TestASteerIntoASessionRoutedThreadKeepsItsReport(t *testing.T) {
 	if err := r.g.reg.Put(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
-	r.g.reports.put(thread, "", "card report: np-quartz-7 is at 92%")
+	r.g.reports.put(thread, "", "", "card report: np-quartz-7 is at 92%")
 	busyTurn(r, thread, "slack", "apply option B")
 	waitFor(t, "the steer on the bus", func() bool {
 		for _, e := range inSubjectEnvelopes(t, r.url, "platform") {
@@ -208,5 +208,64 @@ func TestASteerIntoASessionRoutedThreadKeepsItsReport(t *testing.T) {
 	})
 	if _, _, ok := r.g.reports.latest(thread); !ok {
 		t.Fatal("the steer forgot a session-routed thread's report")
+	}
+}
+
+// A report read back from the bucket logs the read at Info, with the key,
+// the row's posting time and its size, and never its text; a cache hit
+// after it logs nothing more.
+func TestAReportReadFromTheBucketIsLoggedAtInfo(t *testing.T) {
+	clock := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+	const thread = "slack:C12/12.1"
+	const text = "card report: np-quartz-7 is at 92%"
+	addr := lib.ReportAddresses(thread, "", "")[0]
+	posted := clock.Add(-time.Hour)
+	store := &fakeReports{rows: map[string]lib.ReportRecord{
+		addr.Key(): {Text: text, Source: lib.ReportSourceRelay, PostedAt: posted, ChatID: addr.ChatID, ThreadID: addr.ThreadID},
+	}}
+	logs := &syncBuffer{}
+	p := &pushedReports{durable: store, now: func() time.Time { return clock },
+		log: slog.New(slog.NewJSONHandler(logs, nil))}
+	if got, ok := p.byRootOrStored(thread, ""); !ok || got != text {
+		t.Fatalf("byRootOrStored = %q %v, want the stored row", got, ok)
+	}
+	recs := logRecords(t, logs, "pushed report read from the bucket")
+	if len(recs) != 1 {
+		t.Fatalf("%d bucket-read lines, want 1; log:\n%s", len(recs), logs.String())
+	}
+	rec := recs[0]
+	if rec["level"] != "INFO" || rec["key"] != addr.Key() || rec["conversation"] != thread ||
+		rec["bytes"] != float64(len(text)) || rec["postedAt"] != posted.Format(time.RFC3339Nano) {
+		t.Fatalf("bucket-read line = %v", rec)
+	}
+	if strings.Contains(logs.String(), "np-quartz-7") {
+		t.Fatalf("the log carries the report's text:\n%s", logs.String())
+	}
+	if _, ok := p.byRootOrStored(thread, ""); !ok {
+		t.Fatal("the second read found nothing")
+	}
+	if n := len(logRecords(t, logs, "pushed report read from the bucket")); n != 1 {
+		t.Fatalf("a cache hit logged a bucket read: %d lines", n)
+	}
+}
+
+// A row the bucket returns but the read then drops (past the retention, or
+// one the caller doesn't want) is not logged as read: the line names a report
+// a turn carries.
+func TestARejectedBucketRowIsNotLoggedAsRead(t *testing.T) {
+	clock := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+	const thread = "slack:C13/13.1"
+	addr := lib.ReportAddresses(thread, "", "")[0]
+	store := &fakeReports{rows: map[string]lib.ReportRecord{
+		addr.Key(): {Text: "expired", Source: lib.ReportSourceRelay, PostedAt: clock.Add(-reportRetention - time.Minute), ChatID: addr.ChatID, ThreadID: addr.ThreadID},
+	}}
+	logs := &syncBuffer{}
+	p := &pushedReports{durable: store, now: func() time.Time { return clock },
+		log: slog.New(slog.NewJSONHandler(logs, nil))}
+	if _, ok := p.byRootOrStored(thread, ""); ok {
+		t.Fatal("an expired row was read back")
+	}
+	if n := len(logRecords(t, logs, "pushed report read from the bucket")); n != 0 {
+		t.Fatalf("an expired row logged %d bucket-read lines, want 0", n)
 	}
 }

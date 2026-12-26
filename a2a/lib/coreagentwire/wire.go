@@ -2,10 +2,10 @@
 // core-agent-harness, the worker's core-agent runner (a2a/cmd/core-agent-harness):
 // one Envelope in on stdin per turn, Event lines out on stdout.
 //
-// Everything that decides what a turn may do (its tool policy and its MCP
-// servers) travels in the Envelope, never in a file: the harness's commands
-// run as the same UID, and a file they can reach could be rewritten during
-// one turn to widen the next.
+// Everything that decides what a turn may do (its tool policy, MCP servers,
+// and remote tools) travels in the Envelope, never in a file: the harness's
+// commands run as the same UID, and a file they can reach could be rewritten
+// during one turn to widen the next.
 //
 // The conversation's history is the adapter's, by design, for the same
 // reason: the harness keeps no session file. Each turn's Envelope carries
@@ -15,7 +15,11 @@
 // turn's commands can write changes what the next turn sees.
 package coreagentwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
 
 // MaxEnvelopeBytes bounds one turn's Envelope, its trailing newline aside.
 // The harness refuses a larger one, failing the turn. The harness compacts
@@ -40,6 +44,11 @@ type Envelope struct {
 	// MCP lists the MCP servers the turn may use, built at the start of the
 	// process and closed at its exit.
 	MCP []MCPServer `json:"mcp,omitempty"`
+	// RemoteTools lists gateway-backed session tools exposed to the turn over
+	// RemoteToolSocket.
+	RemoteTools []lib.SessionToolDecl `json:"remote_tools,omitempty"`
+	// RemoteToolSocket is the adapter's per-turn Unix socket serving RemoteTools.
+	RemoteToolSocket string `json:"remote_tool_socket,omitempty"`
 	// Instructions are the worker's own system-prompt lines for the turn
 	// (a session pod's cluster-access lines),
 	// added to the agent's instruction, never to the conversation's history.
@@ -59,8 +68,8 @@ type Envelope struct {
 // allowlist today).
 type Policy struct {
 	// Tools names the built-in tools the model is offered. Beside them it is
-	// offered only the MCP tools MCP grants and the persona's read-only
-	// skill tools.
+	// offered only the MCP tools MCP grants, the declared remote tools, and the
+	// persona's read-only skill tools.
 	Tools []string `json:"tools,omitempty"`
 	// Allow and Deny are core-agent permission patterns (`tool:key` globs).
 	// A call no Allow pattern matches is refused, never prompted, unless
@@ -97,6 +106,19 @@ type MCPServer struct {
 // calls and the next was refused.
 const ReasonMaxTurns = "max_turns"
 
+// The values of a failed read_file result's ErrorClass.
+const (
+	// ErrorClassMissing is a path that doesn't exist.
+	ErrorClassMissing = "missing"
+	// ErrorClassRefused is a read the file system's permissions, the tool
+	// policy or core-agent's permission gate refused, where the error says
+	// so in a form the harness can test (a sentinel, not its text).
+	ErrorClassRefused = "refused"
+	// ErrorClassOther is any other failure, a gate refusal with no
+	// sentinel included.
+	ErrorClassOther = "other"
+)
+
 // Event types, one JSON object per stdout line.
 const (
 	TypeInit       = "init"
@@ -117,9 +139,14 @@ type Event struct {
 	// Session and Model are set on init.
 	Session string `json:"session,omitempty"`
 	Model   string `json:"model,omitempty"`
-	// Text is a thinking or text delta, a tool result's output, or the
-	// result's final text.
+	// Text is a thinking or text delta (or a whole block, marked Whole), a
+	// tool result's output, or the result's final text.
 	Text string `json:"text,omitempty"`
+	// Whole marks a text or thinking line that carries a whole block, sent
+	// when no streamed piece carried it, rather than a piece of one. A
+	// harness that predates it never sets it, and every text line then
+	// reads as a piece.
+	Whole bool `json:"whole,omitempty"`
 	// ID, Tool and Input identify a tool call; a tool result carries the
 	// call's ID and Tool. Every tool call gets exactly one tool result, an
 	// erroring step included.
@@ -134,6 +161,11 @@ type Event struct {
 	// reason the worker reports on its own (ReasonMaxTurns); empty for any
 	// other failure.
 	Reason string `json:"reason,omitempty"`
+	// ErrorClass is why a failed read_file result failed, as the harness
+	// read it from the tool's error (ErrorClassMissing, ErrorClassRefused,
+	// ErrorClassOther), for the worker's per-tool log line. Set on a failed
+	// read_file result alone; an older harness sets none.
+	ErrorClass string `json:"errorClass,omitempty"`
 	// Usage is set on the result: the turn's token counts.
 	Usage *Usage `json:"usage,omitempty"`
 	// Event is an event line's conversation event, opaque to the adapter.
@@ -154,6 +186,26 @@ type Usage struct {
 // string, and the reason in parentheses, never the call's arguments. The
 // worker forwards only such lines to its own log.
 const RefusalLogPrefix = "tool refused: "
+
+// ModelCutRetryLogPrefix starts the one line the harness writes to its
+// stderr when a streamed model call is cut before any of its answer arrived
+// and the harness sends it again (#9058): the prefix, the milliseconds the
+// call ran before the cut, and " ms; retrying once". It carries no request or
+// answer text. The worker forwards such lines to its own log, so a run's log
+// counts the retries as well as the cuts.
+const ModelCutRetryLogPrefix = "model stream cut before any content after "
+
+// ModelStreamErrorLogPrefix starts the one line the harness writes to its
+// stderr when an attempt at a streamed model call ends in an error (#9504):
+// the prefix, the milliseconds the attempt ran, then "; text <n> B, thought
+// <n> B, function call <true|false>, silent <n> ms, finish <reason>". The
+// counts are bytes of visible text and of thought the attempt yielded before
+// the error, whether a function-call part had begun, and how long it had been
+// since the last piece arrived; the reason is the last finish reason a chunk
+// carried (Gemini's enum, such as STOP), "none" for none, or "other". It
+// carries no request or answer text. The worker forwards
+// such lines to its own log, so a failed stream says what it had emitted.
+const ModelStreamErrorLogPrefix = "model stream ended in an error after "
 
 // IsHistoryBoundary reports whether a conversation event is a compaction
 // summary or a checkpoint. core-agent marks one in its custom metadata and

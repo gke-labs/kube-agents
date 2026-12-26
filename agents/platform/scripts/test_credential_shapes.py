@@ -5,8 +5,11 @@ Run: python3 -m unittest test_credential_shapes   (from agents/platform/scripts)
 
 from __future__ import annotations
 
+import inspect
 import json
+import math
 import multiprocessing
+import re
 import time
 import tracemalloc
 import unittest
@@ -55,6 +58,17 @@ BENIGN = (
     "https://example.com/path:8080/x",
     "AKIAI is not a key",
 )
+# Four copies of one unit so `scales_linearly` splits a quarter cleanly.
+SCALES_LINEARLY_SAMPLE = "aaaa"
+# Interleaved (full, quarter) readings over three repetitions with one slow reading.
+# The first two durations are scales_linearly's calibration timings (one call
+# of the quarter, which sets how many calls each timing makes, and one of the
+# full text, which caps that count); then full and quarter in turn.
+SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS = (1.0, 4.0, 100.0, 1.0, 4.0, 1.0, 4.0, 1.0)
+SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS = (1.0, 16.0, 16.0, 10.0, 16.0, 1.0, 16.0, 1.0)
+# Short deadline and long sleep so `finishes_within` always kills the child first.
+SCALES_LINEARLY_DEADLINE_SECONDS = 0.05
+SCALES_LINEARLY_SLEEP_SECONDS = 60.0
 
 
 class CredentialShapesTest(unittest.TestCase):
@@ -322,13 +336,15 @@ class CredentialShapesTest(unittest.TestCase):
         # Each on a line of its own, and each in a JSON string of its own (a
         # block that stops at its closing quote, so every BEGIN is a lookup).
         for line in ("-----BEGIN PRIVATE KEY-----\n", '"-----BEGIN PRIVATE KEY-----", '):
-            text = line * (4 * 1024 * 1024 // len(line))
+            # A multiple of four lines, so the text is four copies of its quarter.
+            text = line * (4 * 1024 * 1024 // len(line) // 4 * 4)
             with self.subTest(line=line):
-                started = time.monotonic()
+                # Linear in the text, timed against its quarter in CPU time
+                # (#10564): the scan-per-BEGIN form ran past a minute.
+                self.assertTrue(
+                    scales_linearly(lambda t: cs.PRIVATE_KEY_BLOCK.subn(cs.REDACTED, t), text), "not linear"
+                )
                 out, count = cs.PRIVATE_KEY_BLOCK.subn(cs.REDACTED, text)
-                # About half a second on a laptop; the bound leaves room for a
-                # loaded runner. The scan-per-BEGIN form ran past a minute.
-                self.assertLess(time.monotonic() - started, 2.0)
                 self.assertGreaterEqual(count, 1)
                 self.assertIsNone(cs.PRIVATE_KEY_BEGIN.search(out), "a whole armour line was left")
                 # Memory: the output and its pieces, not a list per END line or run.
@@ -525,17 +541,84 @@ class WrappedTokenTest(unittest.TestCase):
         # of the text from each one (several seconds at a tenth of this size).
         # And heads glued into one run that wraps at its end: every start in
         # the run is searched, from where the last match ended.
-        for text in (
-            "xoxb-" * 800_000,
-            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
-            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
-            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        for text, quarter in (
+            wrapped("", "xoxb-", 800_000),
+            wrapped("", "xoxb-AAAAAAAAAAAA-\nB ", 200_000),
+            wrapped("", "eyJA.", 800_000, "-\nNOTATOKEN0\n"),
+            wrapped("", "AIza-", 800_000, "\nNOTATOKEN0\n"),
         ):
             with self.subTest(text=text[:24]):
-                started = time.monotonic()
-                cs.redact_wrapped_tokens(text)
-                # Under a second on a laptop; the bound leaves room for a loaded runner.
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(scales_linearly(cs.redact_wrapped_tokens, text, quarter=quarter), "not linear")
+
+    def test_a_token_wrapped_across_more_lines_goes_whole(self) -> None:
+        # Each line but the last ends in a joiner and is one run alone on its
+        # line; there is no cap on the number of lines.
+        for text, expected in (
+            (f"v: {WRAPPED_HEAD}\nTHREE-\n{WRAPPED_REST}\nchannel = #alerts\n", f"v: {cs.REDACTED}\nchannel = #alerts\n"),
+            (f"v: {WRAPPED_HEAD}\nA-\nB_\nC.\nD-\nEND0\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+            (f"v: {WRAPPED_HEAD}\r\n  MID-  \r\n    {WRAPPED_REST}\r\n", f"v: {cs.REDACTED}\r\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST})\n", f"v: {cs.REDACTED})\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}", f"v: {cs.REDACTED}"),
+            # A tab, alone or after spaces, before a later line break.
+            (f"v: {WRAPPED_HEAD}\nMID-\t\n{WRAPPED_REST}\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+            (f"v: {WRAPPED_HEAD}\nMID- \t\nTWO_\t\n{WRAPPED_REST}\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual((expected, 1), cs.redact_tool_output_counted(text))
+
+    def test_blanks_after_a_wrapped_tokens_first_line_are_its_lines_end(self) -> None:
+        # Spaces or tabs between the first line's joiner and its break are
+        # read as the later lines' are (#9003).
+        for blanks in (" ", "\t", " \t "):
+            with self.subTest(blanks=repr(blanks)):
+                text = f"v: {WRAPPED_HEAD}{blanks}\nMID-\n{WRAPPED_REST}\nnext\n"
+                self.assertEqual((f"v: {cs.REDACTED}\nnext\n", 1), cs.redact_tool_output_counted(text))
+        # Blanks don't make a wrap of what isn't one: a head ending in a letter
+        # or digit, or a next line that holds more than one run.
+        for text, kept in (
+            (f"v: {WRAPPED_HEAD}TAIL0 \nNEXT0\n", "\nNEXT0\n"),
+            (f"v: {WRAPPED_HEAD} \nnext line of the log\n", "\nnext line of the log\n"),
+        ):
+            with self.subTest(text=text):
+                out, _ = cs.redact_tool_output_counted(text)
+                self.assertTrue(out.endswith(kept), out)
+
+    def test_a_wrapped_token_stops_at_a_line_that_is_not_one_run_alone(self) -> None:
+        # The line after the last run taken is the output's own: a key and its
+        # separator, a sentence, a quoted value, a run after a bracket on the
+        # line before, or any line after a run ending in a letter or digit.
+        for text, expected in (
+            (f"v: {WRAPPED_HEAD}\nMID-\nclient_secret = other\n", f"v: {cs.REDACTED}\nclient_secret = other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nnext line of the log\n", f"v: {cs.REDACTED}\nnext line of the log\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}\"\n", f"v: {cs.REDACTED}\n{WRAPPED_REST}\"\n"),
+            (f"v: ({WRAPPED_HEAD}\nMID-)\nNEXT0\n", f"v: ({cs.REDACTED})\nNEXT0\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nRUN) = other\n", f"v: {cs.REDACTED}\nRUN) = other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nRUN]: other\n", f"v: {cs.REDACTED}\nRUN]: other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID0\nNEXT0\n", f"v: {cs.REDACTED}\nNEXT0\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual((expected, 1), cs.redact_tool_output_counted(text))
+
+    def test_lone_words_ending_in_a_joiner_after_a_wrapped_token_go_with_it(self) -> None:
+        # The documented cost of no cap: a line holding one word that ends in
+        # a joiner reads as more of the token, and so does the lone run after
+        # it. It fails closed: text is redacted, nothing leaks.
+        text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}-\npre-\nThanks\nnext line\n"
+        self.assertEqual((f"v: {cs.REDACTED}\nnext line\n", 1), cs.redact_tool_output_counted(text))
+
+    def test_a_token_wrapped_across_many_lines_is_read_in_linear_time(self) -> None:
+        # Each line taken is consumed once; a chain rebuilt or rescanned per
+        # line is quadratic here.
+        block = f"v: {WRAPPED_HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n"
+        for text, quarter in (
+            wrapped(f"v: {WRAPPED_HEAD}\n", "AAAA-\n", 400_000, "END0\n"),
+            (block * 400, block * 100),
+        ):
+            with self.subTest(text=text[:24], size=len(text)):
+                self.assertTrue(scales_linearly(cs.redact_wrapped_tokens, text, quarter=quarter), "not linear")
+                out, count = cs.redact_wrapped_tokens(text)
+                self.assertNotIn("AAAA", out)
+                self.assertEqual(text.count("v: "), count)
 
     def test_a_wrapped_token_inside_a_cut_head_goes_whole(self) -> None:
         import credential_proxy
@@ -554,6 +637,18 @@ class WrappedTokenTest(unittest.TestCase):
                 out, _ = credential_proxy.redact_tool_output(text[:cut], cut_at=cut)
                 self.assertNotIn("SYNTHETIC", out)
                 self.assertNotIn(text[start:cut], out.replace(cs.REDACTED, ""))
+
+    def test_a_cut_anywhere_in_a_token_wrapped_across_three_lines_leaves_no_fragment(self) -> None:
+        import credential_proxy
+
+        # With and without blanks after the first line's joiner (#9003).
+        for blanks in ("", " \t"):
+            text = f"v: {WRAPPED_HEAD}{blanks}\nMID-\n{WRAPPED_REST}"
+            for cut in range(text.index("\n"), len(text) + 1):
+                with self.subTest(blanks=repr(blanks), cut=cut):
+                    out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
+                    kept = out.replace(cs.REDACTED, "").replace("[cut]", "").replace("\n", "")
+                    self.assertEqual("v: ", kept.replace(blanks, "") if blanks else kept)
 
     def test_a_cut_inside_a_short_heads_rest_leaves_no_fragment(self) -> None:
         # Each head is short of its shape's minimum on its own line, so only
@@ -580,17 +675,30 @@ class WrappedTokenTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail(text))
 
+    def test_blanks_after_a_cut_wrapped_heads_joiner_are_its_lines_end(self) -> None:
+        # As the uncut pass reads them (#9003): spaces or tabs between the
+        # joiner and the break, before a cut inside the next line or right
+        # after a `\r`, leave the token a wrapped one.
+        for text in ("v: xoxb-SYN- \nNOT", "v: xoxb-SYN-\t\nNOT", "v: xoxb-SYN- \t \r\n  NOT", "v: xoxb-SYN- \r"):
+            with self.subTest(text=text):
+                self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail(text))
+        # Blanks after a head ending in a letter or digit are no wrap.
+        self.assertEqual(("v: xoxb-SYN0 \nNOT", 0), cs.redact_cut_tail("v: xoxb-SYN0 \nNOT"))
+
     def test_a_cut_wrapped_tail_goes_from_the_earliest_lead(self) -> None:
         # Failing closed: a glued prefix the uncut pass keeps goes with a cut
         # token, from the earliest lead whose alphabet runs to the break.
         self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail("v: AIza-xoxb-SYN-\nNOT"))
 
     def test_a_cut_wrapped_tail_is_read_in_linear_time(self) -> None:
-        for text in ("eyJ" * 1_000_000 + "-\nAB", "xoxb-" * 600_000 + "\nAB", "a" * 3_000_000 + "-\nAB"):
+        for text, quarter in (
+            wrapped("", "eyJ", 1_000_000, "-\nAB"),
+            wrapped("", "xoxb-", 600_000, "\nAB"),
+            wrapped("", "a", 3_000_000, "-\nAB"),
+            wrapped("v: xoxb-SYN-", " ", 3_000_000, "\nAB"),
+        ):
             with self.subTest(text=text[:16]):
-                started = time.monotonic()
-                cs.redact_cut_tail(text)
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(scales_linearly(cs.redact_cut_tail, text, quarter=quarter), "not linear")
 
 
 def finishes_within(seconds, call, *args):
@@ -616,6 +724,74 @@ def finishes_within(seconds, call, *args):
     return child.exitcode == 0
 
 
+def scales_linearly(call, text, *args, quarter=None, deadline=30.0, max_ratio=8.0, repetitions=3, clock=time.thread_time):
+    """Whether `call(*args, text)` takes time linear in `text`: the full text against a
+    quarter of it, in the same process, each timed best of `repetitions`.
+
+    A ratio, not a bound in seconds, so a slower runner slows both runs alike
+    and the answer stays the same (#9809). The two sizes are timed in turn,
+    not in two blocks. Linear is about 4 and quadratic about 16; `max_ratio` sits between them. A call that doesn't
+    finish within `deadline` fails first, in a child process
+    (`finishes_within`), so a quadratic regression on the full text fails by
+    name rather than running on.
+
+    It times with `time.thread_time`, the calling thread's CPU time, not the
+    wall clock: a thread preempted by a busy neighbour on a shared runner
+    accrues none while it waits, so a burst of load that lands on one timing
+    and not the other doesn't skew the ratio (#10582). The work it guards, a
+    regex's backtracking in CPython's engine, runs in this thread and counts
+    in full, so a super-linear pattern still reads about 16.
+
+    The quarter must be the same text, shorter. By default `text` must be
+    four copies of its quarter, a run of one repeated unit. A text that wraps
+    a run in a fixed head or tail passes `quarter` itself: the same head and
+    tail around a quarter of the run.
+    """
+    if quarter is None:
+        quarter = text[: len(text) // 4]
+        if quarter * 4 != text:
+            raise ValueError("scales_linearly needs a text that is four copies of its quarter, or a quarter")
+    if not finishes_within(deadline, call, *args, text):
+        return False
+
+    def timed(sample, calls):
+        started = clock()
+        for _ in range(calls):
+            call(*args, sample)
+        return clock() - started
+
+    # Each timing runs the call often enough that the quarter's takes at
+    # least MIN_TIMED_SECONDS, the same count for both sizes: a call of a
+    # millisecond or less would let clock resolution and cache noise decide
+    # the ratio. The count is capped so the full text's timings together take
+    # about half the deadline in CPU time (more in wall time on a loaded
+    # runner, which the clock doesn't count): a call worse than quadratic, or one that slows only above some
+    # size, would otherwise run here for many times the deadline with no limit,
+    # and the job's own timeout would fire instead of the test failing by name.
+    once = timed(quarter, 1)
+    full_once = timed(text, 1)
+    calls = max(1, math.ceil(MIN_TIMED_SECONDS / max(once, MIN_MEASURABLE_SECONDS)))
+    calls = max(1, min(calls, math.floor(deadline / 2 / repetitions / max(full_once, MIN_MEASURABLE_SECONDS))))
+    full, part = [], []
+    for _ in range(repetitions):
+        full.append(timed(text, calls))
+        part.append(timed(quarter, calls))
+    return min(full) / min(part) < max_ratio
+
+
+# How long one timing of scales_linearly's quarter runs at least, and the
+# shortest single timing it divides by (a faster call reads as this long).
+MIN_TIMED_SECONDS = 0.05
+MIN_MEASURABLE_SECONDS = 1e-6
+
+
+def wrapped(head, unit, count, tail=""):
+    """A run of `count` units between a fixed head and tail, and its quarter for `scales_linearly`."""
+    if count % 4:
+        raise ValueError("wrapped needs a count that divides by four")
+    return head + unit * count + tail, head + unit * (count // 4) + tail
+
+
 # Text that takes many starts of the JWT shape, near the broker's 4 MiB output
 # cap: a run of prefixes with no `.`, prefixes each with a short first segment
 # and a `.`, prefixes glued to a letter (whose boundary fails), and a JSON
@@ -634,7 +810,6 @@ JWT_LAYOUTS = (
     "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     "xeyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     '{"token":"\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"}',
     "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
     "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
@@ -646,7 +821,7 @@ class LinearJwtShapeTest(unittest.TestCase):
 
     def shapes(self):
         log = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
-        tool = next(shape for shape in cs.TOOL_OUTPUT_SHAPES if getattr(shape, "regex", None) is not None)
+        tool = next(shape for shape in cs.TOOL_OUTPUT_SHAPES if isinstance(shape, cs._JwtShape))
         return {"log": log, "tool output": tool}
 
     def test_a_negative_pos_reads_as_zero(self) -> None:
@@ -668,15 +843,362 @@ class LinearJwtShapeTest(unittest.TestCase):
         for form, shape in self.shapes().items():
             for text in JWT_ADVERSARIAL_RUNS:
                 with self.subTest(form=form, text=text[:16]):
-                    # Under half a second on a laptop; the bound leaves room
-                    # for a loaded runner. The plain pattern ran for minutes.
-                    self.assertTrue(finishes_within(4.0, shape.subn, cs.REDACTED, text), "not linear")
+                    # The plain pattern ran for minutes on these.
+                    self.assertTrue(scales_linearly(shape.subn, text, cs.REDACTED), "not linear")
 
     def test_the_redaction_passes_read_a_capped_run_in_linear_time(self) -> None:
         text = JWT_ADVERSARIAL_RUNS[0]
         for name, redact in (("log", cs.redact_counted), ("tool output", cs.redact_tool_output_counted)):
             with self.subTest(form=name):
-                self.assertTrue(finishes_within(8.0, redact, text), "not linear")
+                self.assertTrue(scales_linearly(redact, text), "not linear")
+
+
+class ScalesLinearlyTest(unittest.TestCase):
+    """`scales_linearly` tells a quadratic call from a linear one by the ratio alone,
+    well inside its deadline (#9809)."""
+
+    @staticmethod
+    def _clock_for_durations(durations):
+        elapsed = 0.0
+        readings = []
+        for duration in durations:
+            readings.append(elapsed)
+            elapsed += duration
+            readings.append(elapsed)
+        return iter(readings).__next__
+
+    def test_a_linear_call_passes_and_a_quadratic_one_fails(self) -> None:
+        now = 0.0
+
+        def clock():
+            return now
+
+        def linear(text):
+            nonlocal now
+            now += len(text)
+
+        def quadratic(text):
+            nonlocal now
+            now += len(text) ** 2
+
+        self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock))
+        self.assertFalse(scales_linearly(quadratic, SCALES_LINEARLY_SAMPLE, clock=clock))
+
+    def test_a_real_regex_rescan_fails_and_a_real_linear_scan_passes(self) -> None:
+        # On the default clock, the real thing: `a*b` over a run of `a`s
+        # rescans the rest of the run from every start, quadratic in CPython's
+        # engine, and must read as not linear; one scan for `ab` must not.
+        rescan, scan = re.compile(r"a*b"), re.compile(r"ab")
+        run = "a" * 16000
+        self.assertFalse(scales_linearly(rescan.findall, run), "a quadratic regex read as linear")
+        self.assertTrue(scales_linearly(scan.findall, run), "a linear regex read as not linear")
+
+    def test_it_times_cpu_not_the_wall_clock(self) -> None:
+        # A wall-clock default lets a burst of load on a shared runner flip the
+        # verdict (#10582); the thread's CPU time doesn't count time preempted.
+        self.assertIs(inspect.signature(scales_linearly).parameters["clock"].default, time.thread_time)
+
+
+    def test_a_slow_full_text_caps_the_repeat_count(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required: without it the deadline check calls once more in this process")
+        # The quarter alone would ask for many calls per timing; the full
+        # text's own time caps that, so a call far worse than quadratic still
+        # ends in the parent within the deadline's budget, failing by ratio.
+        now = 0.0
+        calls = 0
+
+        def clock():
+            return now
+
+        def worse_than_quadratic(text):
+            nonlocal now, calls
+            calls += 1
+            now += 5.0 if len(text) == len(SCALES_LINEARLY_SAMPLE) else 0.001
+
+        self.assertFalse(scales_linearly(worse_than_quadratic, SCALES_LINEARLY_SAMPLE, clock=clock, deadline=30.0))
+        # Two calibration calls, then three repetitions of one call on each
+        # size: the quarter's 0.001 s would have asked for 50 a timing.
+        self.assertEqual(calls, 2 + 3 * 2)
+
+    def test_a_fast_quarter_is_repeated_until_it_takes_the_minimum(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required: without it the deadline check calls once more in this process")
+        # A call of a few milliseconds would let clock resolution decide the ratio,
+        # so each timing repeats it until the quarter takes MIN_TIMED_SECONDS.
+        now = 0.0
+        calls = 0
+
+        def clock():
+            return now
+
+        def linear(text):
+            nonlocal now, calls
+            calls += 1
+            now += 0.012 if len(text) == len(SCALES_LINEARLY_SAMPLE) else 0.003
+
+        self.assertTrue(scales_linearly(linear, SCALES_LINEARLY_SAMPLE, clock=clock, deadline=30.0))
+        # 3 ms doesn't divide MIN_TIMED_SECONDS, so rounding down would fall short of it.
+        per_timing = math.ceil(MIN_TIMED_SECONDS / 0.003)
+        self.assertGreater(per_timing, MIN_TIMED_SECONDS / 0.003)
+        # Two calibration calls, then three repetitions of per_timing calls on each size.
+        self.assertEqual(calls, 2 + 3 * 2 * per_timing)
+
+    def test_a_single_slow_reading_does_not_flip_the_verdict(self) -> None:
+        def noop(_text):
+            pass
+
+        self.assertTrue(
+            scales_linearly(
+                noop,
+                SCALES_LINEARLY_SAMPLE,
+                clock=self._clock_for_durations(SCALES_LINEARLY_LINEAR_SPIKE_DURATIONS),
+            )
+        )
+        self.assertFalse(
+            scales_linearly(
+                noop,
+                SCALES_LINEARLY_SAMPLE,
+                clock=self._clock_for_durations(SCALES_LINEARLY_QUADRATIC_SPIKE_DURATIONS),
+            )
+        )
+
+    def test_exceeding_the_deadline_returns_false(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("fork start method required to enforce deadline")
+        clock_called = False
+
+        def unexpected_clock():
+            nonlocal clock_called
+            clock_called = True
+            return 0.0
+
+        def slow(_text):
+            time.sleep(SCALES_LINEARLY_SLEEP_SECONDS)
+
+        self.assertFalse(
+            scales_linearly(
+                slow,
+                SCALES_LINEARLY_SAMPLE,
+                deadline=SCALES_LINEARLY_DEADLINE_SECONDS,
+                clock=unexpected_clock,
+            )
+        )
+        self.assertFalse(clock_called)
+
+
+    def test_a_wrapped_run_takes_its_own_quarter(self) -> None:
+        # The head and tail stay; only the run shrinks. Timed for real, at a
+        # size where each timing is a tenth of a second or more.
+        def linear(text):
+            return sum(1 for _ in text)
+
+        def quadratic(text):
+            return sum(text.count(text[i]) for i in range(len(text)))
+
+        text, quarter = wrapped("head=", "ab", 2_000_000, "=tail")
+        self.assertEqual((text[:5], text[-5:], quarter[:5], quarter[-5:]), ("head=", "=tail", "head=", "=tail"))
+        self.assertTrue(scales_linearly(linear, text, quarter=quarter))
+        text, quarter = wrapped("head=", "ab", 2_000, "=tail")
+        self.assertFalse(scales_linearly(quadratic, text, quarter=quarter))
+        with self.assertRaises(ValueError):
+            scales_linearly(linear, text)
+
+
+class UrlPasswordBeforeJwtTest(unittest.TestCase):
+    """A password in a URL is read before a JWT, as the gateway reads them, and a cut
+    text's earliest shape start wins."""
+
+    def test_a_url_password_holding_a_jwt_run_goes_whole(self) -> None:
+        text = "db: postgres://admin:s3cret-eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8 + "@db:5432 end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"db: {cs.REDACTED}db:5432 end", redact(text))
+
+    def test_a_cut_url_password_holding_a_jwt_lead_goes_from_the_scheme(self) -> None:
+        text = "DATABASE_URL=postgres://admin:s3cret-eyJhbGci"
+        redacted, _ = cs.redact_tool_output_counted(text)
+        self.assertEqual(("DATABASE_URL=" + cs.REDACTED, 1), cs.redact_cut_tail(redacted))
+
+    def test_a_jwt_alone_is_still_a_jwt(self) -> None:
+        text = "token eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8 + " end"
+        self.assertEqual("a signed JWT", cs.find_credential_shape(text))
+        self.assertEqual(f"token {cs.REDACTED} end", cs.redact(text))
+
+    def test_a_url_never_opens_inside_a_jwt_run_glued_onto_its_scheme(self) -> None:
+        # A short last part runs straight on into the scheme; the URL's match
+        # would open inside it and leave the JWT's first two parts. The run
+        # goes with the URL instead.
+        run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+        cases = {
+            "joined by +": ("x " + run + "+https://user:pw@host end", f"x {cs.REDACTED}host end"),
+            "joined by .": ("x " + run + ".https://user:pw@host end", f"x {cs.REDACTED}host end"),
+            "joined by -": ("x " + run + "-https://user:pw@host end", f"x {cs.REDACTED}host end"),
+            "into the scheme": ("x " + run + "redis://u:pw@host end", f"x {cs.REDACTED}host end"),
+            "at the start": (run + "+https://user:pw@host", f"{cs.REDACTED}host"),
+        }
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            for name, (text, want) in cases.items():
+                with self.subTest(redact=redact, case=name):
+                    self.assertEqual(want, redact(text))
+
+    def test_a_url_never_opens_inside_a_jwt_that_runs_on_from_an_earlier_one(self) -> None:
+        # The second JWT starts inside the first one's last part and runs on
+        # into the scheme; the run is both, through to the second one's end.
+        first = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 4
+        second = "eyJ" + "D" * 8 + "." + "E" * 8 + "." + "F" * 8
+        text = "x " + first + second + "+https://user:pw@host end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED}host end", redact(text))
+
+    def test_a_url_after_a_whole_jwt_and_a_space_keeps_both_masks_apart(self) -> None:
+        run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+        text = "x " + run + " https://user:pw@host end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} {cs.REDACTED}host end", redact(text))
+
+    def test_the_url_shape_still_finds_a_url_inside_a_jwt_run(self) -> None:
+        # Where a match opens doesn't change whether a text holds one: a
+        # filing with it is still refused, and named as the URL.
+        run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+        self.assertEqual("a password in a URL", cs.find_credential_shape(run + "+https://user:pw@host"))
+
+class JwtOverlapTest(unittest.TestCase):
+    """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
+
+    REAL = "eyJ" + "R" * 20 + "." + "P" * 20 + "." + "S" * 20
+
+    def _short(self, n):
+        return "eyJ" + "A" * n + "." + "B" * n + ".CC-"
+
+    def test_the_later_parts_go_with_the_mask(self):
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            for text in (f"x {self._short(12)}{self.REAL} end", f"x {self._short(8)}{self.REAL} end"):
+                with self.subTest(redact=redact, text=text[:20]):
+                    self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_jwt_glued_by_a_word_character_inside_the_last_part_goes_too(self):
+        # `_` and a letter are in the last part's alphabet: the later JWT
+        # follows a word character there, and is still masked through.
+        for glue in ("_", "Q"):
+            with self.subTest(glue=glue):
+                text = "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CC" + glue + self.REAL + " end"
+                self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
+
+    def test_a_jwt_starting_in_a_joined_jwts_middle_part_goes_too(self):
+        third = "-eyJ" + "X" * 12 + "." + "Y" * 12 + "." + "Z" * 12
+        joined = "eyJ" + "R" * 12 + "." + "P" * 12
+        text = f"x {self._short(12)}{joined}{third} end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_cut_after_a_mask_takes_the_dotted_parts_left_at_the_end(self):
+        # The cut JWT's start is under the mask; what follows it at the cut goes too.
+        for text in (
+            f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SSSS-eyJ" + "T" * 12 + ".UUUUUUU",
+            f"x {self._short(12)}eyJ" + "T" * 12 + ".UUUU",
+            f"x {self._short(12)}eyJ" + "R" * 12 + "." + "P" * 12 + ".SS",
+        ):
+            with self.subTest(text=text[-20:]):
+                redacted, _ = cs.redact_tool_output_counted(text)
+                self.assertEqual((f"x {cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
+        self.assertEqual(("plain text ends here", 0), cs.redact_cut_tail("plain text ends here"))
+
+    def test_a_cut_wrapped_run_that_continues_a_masks_jwt_goes_from_the_mask(self):
+        # The run before the break starts with the JWT's `.` straight after a
+        # mask that took its lead: it goes from the mask on.
+        text = "a=eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-eyJ" + "R" * 12 + "." + "P" * 12 + ".SS-eyJ" + "T" * 3 + "." + "U" * 9 + "-\n"
+        redacted, _ = cs.redact_tool_output_counted(text)
+        self.assertEqual((f"a={cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
+        self.assertEqual(("plain - \nok", 0), cs.redact_cut_tail("plain - \nok"))
+
+    def test_a_jwt_starting_in_the_matchs_middle_part_goes_too(self):
+        # The match takes the later JWT's header into its middle part and its
+        # payload as its last part; the later one's signature goes with it.
+        text = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 12 + " end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_wrapped_jwt_starting_in_the_matchs_middle_part_goes_whole(self):
+        # The wrapped-token pass reads the match to where its mask ends, so
+        # the later JWT's wrapped rest goes with it, cut or not.
+        head = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 8 + "-\n"
+        out, _ = cs.redact_tool_output_counted(head + "T" * 8)
+        self.assertEqual("x " + cs.REDACTED, cs.redact_cut_tail(out)[0])
+        self.assertEqual(f"x {cs.REDACTED}\nnext\n", cs.redact_tool_output_counted(head + "T" * 8 + "\nnext\n")[0])
+
+    def test_a_wrapped_jwt_starting_in_the_matchs_last_part_goes_whole(self):
+        text = "x eyJ" + "A" * 10 + "." + "B" * 10 + "." + "C" * 6 + "eyJ" + "D" * 10 + "." + "E" * 10 + "." + "F" * 4 + "_\n  " + "G" * 8 + "\nnext\n"
+        self.assertEqual(f"x {cs.REDACTED}\nnext\n", cs.redact_tool_output_counted(text)[0])
+
+    def test_two_jwts_joined_by_a_dot_go_as_one(self):
+        # A JWT's payload starts with `eyJ`, so the first one's payload,
+        # signature and the second one's header read as a JWT that starts in
+        # its middle part: the two, and the dot between, go as one mask.
+        jwt = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(f"x {jwt}.{jwt} end"))
+
+    def test_a_chain_of_overlaps_goes_whole(self):
+        text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"
+        self.assertEqual((f"x {cs.REDACTED} end", 1), cs.redact_tool_output_counted(text))
+
+    def test_an_eyj_in_the_last_part_that_starts_no_longer_jwt_changes_nothing(self):
+        # The last part holds an `eyJ` that ends where the match does, or
+        # starts no JWT: the match is masked as before.
+        for text in (f"x {self._short(12)}eyJtail end", "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CCeyJ" + "D" * 12 + " end"):
+            with self.subTest(text=text[:30]):
+                self.assertEqual(f"x {cs.REDACTED} end", cs.redact_tool_output_counted(text)[0])
+
+    def test_overlaps_are_read_in_linear_time(self):
+        shape = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
+        for text, quarter in (
+            wrapped("", "eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-", 200_000, "end"),
+            wrapped("", "eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ", 200_000),
+            # One last part full of `eyJ`s that start nothing: each start is
+            # skipped past, not stepped over one character at a time.
+            wrapped("eyJ" + "A" * 12 + "." + "B" * 12 + ".", "eyJ", 200_000, ".x"),
+        ):
+            with self.subTest(text=text[:20]):
+                self.assertTrue(scales_linearly(shape.subn, text, cs.REDACTED, quarter=quarter), "not linear")
+
+
+class CutUrlSchemeThroughAMaskTest(unittest.TestCase):
+    """A cut URL whose scheme a JWT's mask came before, or took the start of."""
+
+    RUN = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+
+    def test_a_cut_password_after_a_masked_scheme_goes_from_the_mask(self) -> None:
+        cases = {
+            "spaced": ("DSN= " + self.RUN + "://u:hunter2", "DSN= " + cs.REDACTED),
+            "after a joiner": ("DSN=x-" + self.RUN + "://u:hunter2", "DSN=" + cs.REDACTED),
+            "in an escape": ("DSN= " + self.RUN + "://u:hunter2\\u00", "DSN= " + cs.REDACTED),
+            "a cut run after the password": (
+                '{"d":" ' + self.RUN + "://u:hunter2-eyJabcdef",
+                '{"d":" ' + cs.REDACTED,
+            ),
+        }
+        for name, (text, want) in cases.items():
+            with self.subTest(name):
+                redacted, _ = cs.redact_tool_output_counted(text)
+                self.assertEqual(want, cs.redact_cut_tail(redacted)[0])
+
+    def test_the_characters_before_a_mask_start_with_a_letter_as_a_scheme_does(self) -> None:
+        # A joiner or a broken escape's digits before the mask aren't a
+        # scheme's start; the match opens on the mask.
+        for lead in ("9-", "\\u004-"):
+            with self.subTest(lead=lead):
+                redacted, _ = cs.redact_tool_output_counted(lead + self.RUN + "://u:hunter2")
+                self.assertEqual(lead + cs.REDACTED, cs.redact_cut_tail(redacted)[0])
+
+    def test_a_mask_before_a_scheme_with_no_password_is_left(self) -> None:
+        text = "see " + cs.REDACTED + "://example.com/path"
+        self.assertEqual((text, 0), cs.redact_cut_tail(text))
 
 
 if __name__ == "__main__":

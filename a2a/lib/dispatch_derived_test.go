@@ -20,6 +20,7 @@ func durableNames(ds []DispatchDurable) []string {
 // The durables are derived from the profile's live and draining tiers, one
 // per (tier, kind), so the operator no longer has to write them (#5479).
 func TestTheDurablesAreDerivedFromTheTiers(t *testing.T) {
+	t.Parallel()
 	until := time.Date(2026, 11, 12, 0, 0, 0, 0, time.UTC)
 	p := DispatchProfile{Name: "tse", Tiers: []string{"read", "unattended"},
 		DrainingTiers: []DrainingTier{{Tier: "ops", Mode: "interactive", Until: until}}}
@@ -46,6 +47,7 @@ func TestTheDurablesAreDerivedFromTheTiers(t *testing.T) {
 // TestTheDispatchDurablesFixture) are the ones this package derives: the
 // operator can't import lib, so this is what holds the two derivations equal.
 func TestTheOperatorsDurablesAreTheDerivedOnes(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-dispatch-durables.json")
 	if err != nil {
 		t.Fatalf("%v\nRegenerate with: go test ./internal/controller/ -run 'Fixture' -update (in k8s-operator)", err)

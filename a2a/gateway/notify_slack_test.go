@@ -156,7 +156,7 @@ func TestSlackNotifyPostsBlocksAsOneMessage(t *testing.T) {
 	adapter, stub := startSlackStubAdapter(t)
 	n := newTestSlackNotifier(t, adapter)
 	got := serveJSON(t, n, lib.NotifyRequest{Text: strings.Repeat("fallback ", 1000), Blocks: json.RawMessage(testBlocks)})
-	if got.Error != "" || got.MessageID != "1700000000.000200" || got.ThreadID != "1700000000.000200" {
+	if got.Error != "" || got.MessageID != "1700000000.000200" || got.ThreadID != "1700000000.000200" || got.ChatID != testSlackHome {
 		t.Fatalf("answer = %+v", got)
 	}
 	if len(stub.forms) != 1 || stub.forms[0].Get("channel") != testSlackHome {

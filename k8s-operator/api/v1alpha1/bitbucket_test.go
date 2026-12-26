@@ -57,7 +57,7 @@ func TestBothBitbucketProvidersAreAvailable(t *testing.T) {
 		}
 	}
 	if _, err := LookupGitProvider("gogs"); err == nil ||
-		!strings.Contains(err.Error(), "must be one of bitbucket, bitbucket-datacenter, gitea, github, gitlab") {
+		!strings.Contains(err.Error(), "must be one of azure-devops, bitbucket, bitbucket-datacenter, gitea, github, gitlab") {
 		t.Errorf("LookupGitProvider(gogs) = %v, expected the list of every registered provider", err)
 	}
 	spec := &IntegrationSpec{

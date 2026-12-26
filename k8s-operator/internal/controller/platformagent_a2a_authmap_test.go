@@ -372,8 +372,12 @@ func TestTheRenderTimeMapCheckRefusesWhatTheCalloutWouldRefuse(t *testing.T) {
 			ids[1].Account = a2aAccountControl
 			return ids
 		},
-		"an entry in the console account": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
-			ids[0].Account = a2aAccountConsole
+		"a narrowed entry in the console account": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
+			for i := range ids {
+				if ids[i].Narrowing == a2aNarrowingPod {
+					ids[i].Account = a2aAccountConsole
+				}
+			}
 			return ids
 		},
 		"a narrowing the callout does not implement": func(ids []a2aAuthMapIdentity) []a2aAuthMapIdentity {
@@ -447,15 +451,17 @@ func TestTheRenderTimeMapCheckRefusesWhatTheCalloutWouldRefuse(t *testing.T) {
 // is what makes the constant load-bearing rather than decorative, since a field
 // added without a bump is otherwise invisible until an upgrade in the field.
 var a2aIdentityMapSchemaKeys = map[string][]string{
-	"1": {"account", "grants", "identities", "publish", "serviceAccount", "subscribe", "user", "version"},
-	"2": {"account", "grants", "identities", "narrowing", "publish", "serviceAccount", "subscribe", "user", "version"},
-	"3": {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "topics", "user", "version"},
-	"4": {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "tier", "topics", "user", "version"},
-	"5": {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"6": {"account", "draining", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"7": {"account", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"8": {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
-	"9": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"1":  {"account", "grants", "identities", "publish", "serviceAccount", "subscribe", "user", "version"},
+	"2":  {"account", "grants", "identities", "narrowing", "publish", "serviceAccount", "subscribe", "user", "version"},
+	"3":  {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "topics", "user", "version"},
+	"4":  {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "subscribe", "tier", "topics", "user", "version"},
+	"5":  {"account", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"6":  {"account", "draining", "grants", "identities", "narrowing", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"7":  {"account", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"8":  {"account", "denyPublish", "denySubscribe", "draining", "grants", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"9":  {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"10": {"account", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
+	"11": {"account", "audience", "denyPublish", "denySubscribe", "draining", "grants", "held", "identities", "narrowing", "notAfter", "profile", "publish", "serviceAccount", "shard", "shards", "subscribe", "tier", "topics", "user", "version"},
 }
 
 // The schema constant is the newest version the table records, and each
@@ -463,6 +469,13 @@ var a2aIdentityMapSchemaKeys = map[string][]string{
 // ever extended. Two pull requests that each claim the next number for
 // different fields meet here (or as a duplicate map key) rather than in a
 // callout that refuses the merged map.
+// a2aIdentityMapValueOnlySchemas are the versions that add no key but a value
+// an older callout refuses, which must still roll the callout (the schema
+// annotation on its pod template is what does).
+var a2aIdentityMapValueOnlySchemas = map[string]string{
+	"10": "the account value CONSOLE (#9208)",
+}
+
 func TestTheIdentityMapSchemaTableOnlyGrows(t *testing.T) {
 	var versions []int
 	for v := range a2aIdentityMapSchemaKeys {
@@ -482,6 +495,12 @@ func TestTheIdentityMapSchemaTableOnlyGrows(t *testing.T) {
 			if !slices.Contains(cur, k) {
 				t.Errorf("schema %d drops %q, which %d had", versions[i], k, versions[i-1])
 			}
+		}
+		if _, valueOnly := a2aIdentityMapValueOnlySchemas[strconv.Itoa(versions[i])]; valueOnly {
+			if len(cur) != len(prev) {
+				t.Errorf("schema %d is recorded as a value-only change but changes the key set", versions[i])
+			}
+			continue
 		}
 		if len(cur) <= len(prev) {
 			t.Errorf("schema %d adds no key over %d", versions[i], versions[i-1])
@@ -514,6 +533,8 @@ func a2aJSONKeys(v any, into map[string]bool) {
 // read it.
 func TestTheIdentityMapShapeMatchesTheSchemaTheCalloutPodTemplatePins(t *testing.T) {
 	agent := a2aTestAgent()
+	// With the watchers' submit on, for the audience-keyed entry.
+	withTriageWatcherSubmit(agent, true)
 	// With a three-to-one run in its pin phase, so the per-run principal and
 	// its notAfter are rendered too; the run does not freeze, so the profile
 	// below is still in the map.
@@ -535,7 +556,7 @@ func TestTheIdentityMapShapeMatchesTheSchemaTheCalloutPodTemplatePins(t *testing
 		Durables: []a2aDispatchDurable{}, DrainingUntil: time.Date(2026, 11, 6, 12, 45, 0, 0, time.UTC)}}
 	// And a profile the hold keeps out of the dispatcher, for held.
 	newcomer := testAgentProfile(agent.Namespace, "newcomer")
-	cms, _, err := buildA2AAuthMapConfigMapsHeld(agent, []agentv1alpha1.AgentProfile{auditor, newcomer}, []agentv1alpha1.AgentProfile{auditor}, draining)
+	cms, _, err := buildA2AAuthMapConfigMapsHeld(agent, []agentv1alpha1.AgentProfile{auditor, newcomer}, []agentv1alpha1.AgentProfile{auditor}, draining, nil)
 	if err != nil || len(cms) != 1 {
 		t.Fatalf("rendering the auth map: %d shards, %v", len(cms), err)
 	}

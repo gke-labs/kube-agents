@@ -29,6 +29,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
@@ -44,7 +45,6 @@ const (
 	kubeProxyMetricsPortEnv              = "KUBE_PROXY_METRICS_PORT" // #nosec G101 -- Environment variable name, not a credential
 	kubeProxyImageEnvVar                 = "KUBE_PROXY_IMAGE"
 	kubeProxyRepositoryName              = "kube-proxy"
-	kubeProxyTLSSecretSuffix             = "-kube-proxy-tls" // #nosec G101 -- Secret name suffix, not a credential
 	kubeProxyCABundleSuffix              = "-kube-proxy-ca-bundle"
 	kubeProxyTLSVolumeName               = "kube-proxy-tls" // #nosec G101 -- Volume name, not a credential
 	kubeProxyTLSMountPath                = "/var/run/secrets/kubeagents/kube-proxy-tls"
@@ -120,7 +120,7 @@ func kubeProxyName(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func kubeProxyTLSSecretName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + kubeProxyTLSSecretSuffix
+	return agentv1alpha1.KubeProxyTLSSecretName(agent.Name)
 }
 
 func kubeProxyCABundleName(agent *agentv1alpha1.PlatformAgent) string {
@@ -256,7 +256,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		}
 	}
 	if scopedSAPoolEnabled(agent) {
-		if policyHash, err := getConfigMapHash(buildCredentialProxyPolicyConfigMap(agent)); err == nil && policyHash != "" {
+		if policyHash, err := getConfigMapHash(kubeProxyPolicyView(buildCredentialProxyPolicyConfigMap(agent))); err == nil && policyHash != "" {
 			if podAnnotations == nil {
 				podAnnotations = make(map[string]string)
 			}
@@ -300,6 +300,9 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		// (kube-proxy/taskgate, PlatformNamespaceEnv), so it renders with or
 		// without the gate's own variables.
 		{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},
+		// The tier permissions file: the gate holds a worker's requests to its
+		// tier's rules there (#9367). A missing file narrows no tier.
+		{Name: kubeProxyTierPermissionsFileEnv, Value: tierPermissionsFilePath()},
 	}
 	if a2aSessionClusterViewEnabled(agent) {
 		envVars = append(envVars,
@@ -313,6 +316,12 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 	// cluster's API from the same scope.json the credential broker reads, and checks
 	// in-cluster as the cluster the harness names (kubeProxyHostClusterID).
 	envVars = append(envVars, corev1.EnvVar{Name: "KUBE_PROXY_SCOPE_FILE", Value: path.Join(brokerScopeDir, scopeFileName)})
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	envVars = append(envVars, tierIdentityEnv(agent)...)
+	// And, while the switch is set, the resolved scope its own readiness
+	// rounds read the clusters from (#9521), as the broker's probe does.
+	envVars = append(envVars, tierIdentityScopeEnv(agent)...)
 	// spec.hold: the same refusal from a file that changes without a roll.
 	envVars = append(envVars, corev1.EnvVar{Name: kubeProxyHoldFileEnvVar, Value: holdFilePath()})
 	if host := kubeProxyHostClusterID(agent); host != "" {
@@ -343,12 +352,14 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		scopeConfigMount(brokerScopeDir),
 		holdMount(),
 		profileIdentitiesMount(),
+		tierPermissionsMount(),
 	}
 
 	volumes := []corev1.Volume{
 		scopeConfigVolume(agent),
 		holdVolume(agent),
 		profileIdentitiesVolume(agent, kubeProxySecretDefaultMode),
+		tierPermissionsVolumeSource(agent),
 		{
 			Name: kubeProxyTLSVolumeName,
 			VolumeSource: corev1.VolumeSource{
@@ -453,7 +464,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 				corev1.ResourceMemory: resource.MustParse(kubeProxyMemoryLimit),
 			},
 		},
-		VolumeMounts: append(volumeMounts, outboundCAMounts(agent)...),
+		VolumeMounts: append(append(volumeMounts, outboundCAMounts(agent)...), tierIdentityScopeMounts(agent)...),
 		Lifecycle: &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
 				Sleep: &corev1.SleepAction{Seconds: kubeProxyPreStopSleepSeconds},
@@ -507,7 +518,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 						MatchLabelKeys:    []string{kubeProxySpreadMatchLabelKey},
 					}},
 					Containers: []corev1.Container{container},
-					Volumes:    append(volumes, outboundCAVolumes(agent)...),
+					Volumes:    append(append(volumes, outboundCAVolumes(agent)...), tierIdentityScopeVolumes(agent)...),
 				},
 			},
 		},
@@ -571,6 +582,20 @@ func buildKubeProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networking
 		},
 	}
 	withCommonLabels(np, agent)
+	return np
+}
+
+// kubeProxyNetworkPolicyWithOperatorPeer is kube-proxy's policy as
+// buildKubeProxyNetworkPolicy renders it, plus the operator-peer rule on the
+// metrics port, so the operator can read each replica's loaded profile map
+// generation (kubeagents_kube_proxy_profile_gate_info) from its pod IP, as it
+// already reads the broker's. The rule goes last: withKubeProxyProfilePeer
+// widens rule 0, the proxy port, and nothing may widen this one.
+func kubeProxyNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformAgent, operatorNamespace string) *networkingv1.NetworkPolicy {
+	np := buildKubeProxyNetworkPolicy(agent)
+	if rule, ok := operatorMetricsIngressRule(operatorNamespace, kubeProxyMetricsPort); ok {
+		np.Spec.Ingress = append(np.Spec.Ingress, rule)
+	}
 	return np
 }
 
@@ -811,7 +836,7 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 		buildKubeProxyService(agent),
 		buildKubeProxyDeploymentWithGateEnv(agent, otlpEndpoint, otlpDisabled, tlsHash, gateEnv),
 		buildKubeProxyPDB(agent),
-		withKubeProxyProfilePeer(buildKubeProxyNetworkPolicy(agent), agent, admitProfiles),
+		withKubeProxyProfilePeer(kubeProxyNetworkPolicyWithOperatorPeer(agent, r.OperatorNamespace), agent, admitProfiles),
 	}
 	for _, obj := range objs {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
@@ -830,5 +855,18 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 	// Read back only where the answer is used: with a gate, behind the
 	// fence, with the profile namespace's objects applied.
 	state.rolledOut = state.gate.enabled() && state.fenced && state.objects && r.kubeProxyGateRolledOut(ctx, agent)
+	// And every replica holds the map the pass wrote, by its own report or,
+	// where it can't report, by the rollout (kubeProxyHoldsProfileMap): a
+	// replica on an older map would refuse a newly bound profile's worker.
+	if state.rolledOut && state.read {
+		held, err := r.kubeProxyHoldsProfileMap(ctx, agent, profileRead, time.Now())
+		if err != nil {
+			logf.FromContext(ctx).Info("kube-proxy's loaded profile map could not be read; the workers' kube-proxy route is kept as it is",
+				"name", agent.Name, "namespace", agent.Namespace, "error", err.Error())
+		} else {
+			state.mapHeld = &held
+		}
+		state.rolledOut = err == nil && held.holds
+	}
 	return state, nil
 }

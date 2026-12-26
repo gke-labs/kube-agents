@@ -125,6 +125,11 @@ _FLEET_MINT_ATTEMPTS=3
 _FLEET_PROBE_REQUEST_TIMEOUT="${FLEET_PROBE_REQUEST_TIMEOUT:-30s}"
 _FLEET_MINT_RETRY_SECONDS="${FLEET_MINT_RETRY_SECONDS:-5}"
 _FLEET_MINT_DENIED_PATTERN="PERMISSION_DENIED"
+# The project probe kind read from the BigQuery API and not from `gcloud
+# compute`, the API's root, and one read's ceiling in seconds.
+_FLEET_BIGQUERY_TABLE_KIND="bigquery-table"
+_FLEET_BIGQUERY_API="${FLEET_BIGQUERY_API:-https://bigquery.googleapis.com/bigquery/v2}"
+_FLEET_BIGQUERY_READ_TIMEOUT="${FLEET_BIGQUERY_READ_TIMEOUT:-30}"
 
 # The exec-credential plugin each rewritten kubeconfig points at, and the
 # schema its reply speaks. Absolute, because kubectl resolves `command`
@@ -166,7 +171,9 @@ NAME = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*')
 # metacharacter into that command line.
 PROBE = re.compile(r'[a-z][a-z0-9.]*(/[a-z0-9][a-z0-9.-]*|\?[A-Za-z0-9][A-Za-z0-9._/=,-]*)')
 # A project-scoped role's probe: a Compute Engine kind and a name prefix.
-PROJECT_PROBE = re.compile(r'(instance|firewall|network|snapshot|forwarding-rule)/[a-z0-9][a-z0-9-]*\*')
+# Or a BigQuery table or view by its whole name, <dataset>.<table>: a dataset
+# id takes underscores and no hyphen, and the name carries no cluster prefix.
+PROJECT_PROBE = re.compile(r'(instance|firewall|network|snapshot|forwarding-rule)/[a-z0-9][a-z0-9-]*\*|bigquery-table/[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*')
 VAR = re.compile(r'[a-z][a-z0-9_]*')
 with open(sys.argv[1]) as fh:
     catalog = json.load(fh)
@@ -289,6 +296,34 @@ _fleet_probe_present() {
   esac
 }
 
+# Whether the BigQuery table or view $2 (<dataset>.<table>) exists in project
+# $1, read from the BigQuery API with gcloud's token, so the read is by
+# whichever identity gcloud runs as, an impersonated reader included. 0
+# present, 1 absent (the API's 404), 2 the read itself failed. The name comes
+# from the catalog, whose parser accepts only lowercase letters, digits and
+# underscores around one dot.
+_fleet_bigquery_table_present() {
+  local project="$1" name="$2" dataset table token status
+  dataset="${name%%.*}"
+  table="${name#*.}"
+  if ! token="$(gcloud auth print-access-token 2>/dev/null)" || [ -z "$token" ]; then
+    _FLEET_PROBE_ERR="could not mint an access token to read BigQuery"
+    return 2
+  fi
+  # The token reaches curl on its standard input, never on its command line.
+  status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -sS -o /dev/null -w '%{http_code}' --max-time "$_FLEET_BIGQUERY_READ_TIMEOUT" -K - \
+      "${_FLEET_BIGQUERY_API}/projects/${project}/datasets/${dataset}/tables/${table}?fields=id" 2>/dev/null)" || status=""
+  case "$status" in
+    200) return 0 ;;
+    404) return 1 ;;
+    *)
+      _FLEET_PROBE_ERR="BigQuery tables.get ${dataset}.${table} answered HTTP ${status:-nothing}"
+      return 2
+      ;;
+  esac
+}
+
 # Is the Compute Engine object a project-scoped probe names present in project
 # $1 right now? The probe is `<kind>/<name-prefix>*`; it is present when the
 # project holds at least one object of that kind whose name starts with the
@@ -299,6 +334,10 @@ _fleet_probe_present() {
 _fleet_project_probe_present() {
   local project="$1" probe="$2" kind prefix collection errors probe_rc
   kind="${probe%%/*}"
+  if [ "$kind" = "$_FLEET_BIGQUERY_TABLE_KIND" ]; then
+    _fleet_bigquery_table_present "$project" "${probe#*/}"
+    return
+  fi
   prefix="${probe#*/}"
   prefix="${prefix%\*}"
   case "$kind" in

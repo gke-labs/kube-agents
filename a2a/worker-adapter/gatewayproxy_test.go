@@ -293,7 +293,7 @@ func TestAFailedGatewayCallLogsNoQuery(t *testing.T) {
 	}
 	dead := "http://" + ln.Addr().String()
 	ln.Close()
-	var buf bytes.Buffer
+	var buf syncBuffer
 	p, err := StartGatewayProxy(dead, slog.New(slog.NewTextHandler(&buf, nil)))
 	if err != nil {
 		t.Fatal(err)

@@ -222,6 +222,37 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	}
 }
 
+// A script child's credential names its script through the child-script
+// claim (#8282), not a trigger: the confirm's script runs only when that
+// claim names it, and a read credential naming no script runs nothing.
+func TestAScriptChildRunsOnlyTheScriptItsCredentialsClaimNames(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	mint := func(script string) string {
+		t.Helper()
+		c := taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: "read", Pod: pwPod,
+			PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+			Expires: time.Now().Add(10 * time.Minute), ChildScript: script,
+			Target: &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}}
+		tok, err := taskcred.Mint(kp, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	if err := verifyScriptCredential(mint("drift-record"), []string{pub}, now, "t1", pwPod, "drift-record"); err != nil {
+		t.Fatalf("a script child's credential naming its script: %v", err)
+	}
+	for name, tc := range map[string]struct{ token, script string }{
+		"another script":          {mint("drift-record"), "retro-review"},
+		"a read credential, none": {mint(""), "drift-record"},
+	} {
+		if err := verifyScriptCredential(tc.token, []string{pub}, now, "t1", pwPod, tc.script); err == nil {
+			t.Errorf("%s: verified; want a refusal", name)
+		}
+	}
+}
+
 // The script check reads the credential with taskcred.Verify and nothing of
 // its target, so it takes each target shape the verifier takes: a cluster,
 // and a project (#6667, docs/designs/profile-reads-with-no-cluster.md row 2),
@@ -840,7 +871,7 @@ func TestAScriptsSymlinkMustLeadStraightToItsFile(t *testing.T) {
 	}
 }
 
-// A submission whose own trigger names a script is a script task's even when the confirm carries
+// A submission whose own trigger or child script names a script is a script task's even when the confirm carries
 // no script and the task credential names none (or there is no credential at all): it is
 // rejected script-refused and never falls through to a model turn.
 func TestASubmissionNamingAScriptNeverRunsAsAModelTurn(t *testing.T) {
@@ -849,6 +880,7 @@ func TestASubmissionNamingAScriptNeverRunsAsAModelTurn(t *testing.T) {
 	ran := filepath.Join(t.TempDir(), "ran")
 	harness := stub(t, "touch "+ran+"\nexit 7\n")
 	const scriptAuthority = `{"grants":{"capability":{"key":"cap-a","revision":1}},"trigger":{"name":"schedule/stall-watch","origin":"builtin","script":"stall-watch"}}`
+	const childScriptAuthority = `{"grants":{"capability":{"key":"cap-a","revision":1}},"childScript":"stall-watch"}`
 	for name, tc := range map[string]struct {
 		token     func(task string) string
 		authority string
@@ -857,6 +889,20 @@ func TestASubmissionNamingAScriptNeverRunsAsAModelTurn(t *testing.T) {
 		"no task credential":                    {func(string) string { return "" }, scriptAuthority, "submission's trigger"},
 		"a credential whose trigger names none": {func(task string) string { return mintProxy(t, kp, task, pwPod, "", taskcred.AudienceCredentialProxy) }, scriptAuthority, "submission's trigger"},
 		"an authority block that can't be read": {func(string) string { return "" }, `[1]`, "authority block can't be read"},
+		// A script child (#8282): its own claim marks it, in the
+		// submission or in the credential.
+		"a submission naming a child script": {func(string) string { return "" }, childScriptAuthority, "submission's child script"},
+		"a credential naming a child script": {func(task string) string {
+			t.Helper()
+			tok, err := taskcred.Mint(kp, taskcred.Claims{Task: task, Profile: pwProfile, Tier: "read", Pod: pwPod,
+				PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+				Expires: time.Now().Add(10 * time.Minute), ChildScript: "stall-watch",
+				Target: &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "prod-east"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		}, `{"grants":{"capability":{"key":"cap-a","revision":1}}}`, "task credential"},
 	} {
 		token := tc.token
 		t.Run(name, func(t *testing.T) {

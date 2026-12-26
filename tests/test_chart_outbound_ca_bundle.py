@@ -20,6 +20,8 @@ from test_chart_proxy import PROXY_URL, _docs, _helm, _platform_agent
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OPERATOR_FILE = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_outbound_ca.go"
+COMMON_TYPES_FILE = REPO_ROOT / "k8s-operator" / "api" / "v1alpha1" / "common_types.go"
+BROKER_FILE = REPO_ROOT / "agents" / "platform" / "scripts" / "credential_proxy.py"
 
 HTTPS_PROXY_ARGS = ["--set-string", f"platformAgent.proxy.httpsProxy={PROXY_URL}"]
 BUNDLE_ARGS = [*HTTPS_PROXY_ARGS, "--set-string", "platformAgent.proxy.caBundleRef.name=corp-proxy-ca"]
@@ -57,9 +59,41 @@ class ChartOutboundCABundleTest(unittest.TestCase):
     def test_the_bundle_reaches_the_platform_agent(self) -> None:
         result = _helm(*BUNDLE_ARGS, "--set-string", "platformAgent.proxy.caBundleRef.key=bundle.pem")
         self.assertEqual(result.returncode, 0, result.stderr)
+        proxy = _platform_agent(_docs(result.stdout))["spec"]["proxy"]
         self.assertEqual(
-            _platform_agent(_docs(result.stdout))["spec"]["proxy"]["caBundleRef"],
+            proxy["caBundleRef"],
             {"name": "corp-proxy-ca", "key": "bundle.pem"},
+        )
+        self.assertNotIn("trustCABundleForCloudAPIRelay", proxy)
+
+    def test_cloud_api_relay_ca_opt_in_reaches_the_platform_agent_and_requires_bundle(self) -> None:
+        result = _helm(*BUNDLE_ARGS, "--set", "platformAgent.proxy.trustCABundleForCloudAPIRelay=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        proxy = _platform_agent(_docs(result.stdout))["spec"]["proxy"]
+        self.assertIs(proxy["trustCABundleForCloudAPIRelay"], True)
+
+        # Explicit false is omitted cleanly.
+        result = _helm(*BUNDLE_ARGS, "--set", "platformAgent.proxy.trustCABundleForCloudAPIRelay=false")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("trustCABundleForCloudAPIRelay", _platform_agent(_docs(result.stdout))["spec"]["proxy"])
+
+        # True without caBundleRef fails the render.
+        result = _helm(*HTTPS_PROXY_ARGS, "--set", "platformAgent.proxy.trustCABundleForCloudAPIRelay=true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("caBundleRef is not set", result.stderr)
+
+        # True without any proxy fails the render.
+        result = _helm("--set", "platformAgent.proxy.trustCABundleForCloudAPIRelay=true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("names no proxy", result.stderr)
+
+    def test_cloud_api_relay_opt_in_carries_crd_field_guard(self) -> None:
+        template = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "platform-agent-cr.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            'include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.trustCABundleForCloudAPIRelay" "path" (list "proxy") "field" "trustCABundleForCloudAPIRelay")',
+            template,
         )
 
     def test_litellm_reads_one_combined_file_it_cannot_write(self) -> None:
@@ -153,6 +187,35 @@ class ChartOutboundCABundleTest(unittest.TestCase):
         # The script, less its indentation, is the operator's.
         script = re.search(r"outboundCAInitScript = `(.*?)`", source, flags=re.S).group(1)
         self.assertEqual(init["command"][2].strip(), script.strip())
+
+
+class BrokerOutboundCAParityTest(unittest.TestCase):
+    def test_broker_ca_constants_match_the_operator(self) -> None:
+        operator_source = OPERATOR_FILE.read_text()
+        common_types_source = COMMON_TYPES_FILE.read_text()
+        broker_source = BROKER_FILE.read_text()
+
+        operator_system_bundle = re.search(
+            r'^\s*outboundCASystemBundle\s*=\s*"([^"]*)"', operator_source, flags=re.M
+        )
+        broker_system_bundle = re.search(
+            r'^SYSTEM_CA_BUNDLE_PATH\s*=\s*"([^"]*)"', broker_source, flags=re.M
+        )
+        self.assertIsNotNone(operator_system_bundle)
+        self.assertIsNotNone(broker_system_bundle)
+        self.assertEqual(broker_system_bundle.group(1), operator_system_bundle.group(1))
+
+        operator_relay_env = re.search(
+            r'^\s*const\s+CredentialProxyCloudAPIRelayCABundleEnv\s*=\s*"([^"]*)"',
+            common_types_source,
+            flags=re.M,
+        )
+        broker_relay_env = re.search(
+            r'^CLOUD_API_RELAY_CA_BUNDLE_ENV\s*=\s*"([^"]*)"', broker_source, flags=re.M
+        )
+        self.assertIsNotNone(operator_relay_env)
+        self.assertIsNotNone(broker_relay_env)
+        self.assertEqual(broker_relay_env.group(1), operator_relay_env.group(1))
 
 
 if __name__ == "__main__":

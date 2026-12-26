@@ -15,6 +15,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -27,9 +28,10 @@ type restartableBus struct {
 	opts server.Options
 	s    *server.Server
 	url  string
-	// hold keeps the port while the server is down, so nothing else can
-	// take it before start (see stop).
-	hold net.Listener
+	// releaseHold closes the port-holding listener, drains any concurrent child
+	// fork/exec that could hold its descriptor before execve, and joins the
+	// accept goroutine so the port is free before start binds it (see stop).
+	releaseHold func()
 }
 
 // freePort is a client port the system says is free, rather than one from
@@ -63,9 +65,9 @@ func startRestartableBus(t *testing.T) *restartableBus {
 
 func (b *restartableBus) start() {
 	b.t.Helper()
-	if b.hold != nil {
-		_ = b.hold.Close()
-		b.hold = nil
+	if b.releaseHold != nil {
+		b.releaseHold()
+		b.releaseHold = nil
 	}
 	o := b.opts
 	s, err := server.NewServer(&o)
@@ -88,26 +90,12 @@ func (b *restartableBus) stop() {
 	b.t.Helper()
 	b.s.Shutdown()
 	b.s.WaitForShutdown()
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", b.opts.Port))
-	if err != nil {
-		b.t.Fatalf("hold port %d while the bus is down: %v", b.opts.Port, err)
-	}
-	b.hold = l
-	b.t.Cleanup(func() { _ = l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
+	b.releaseHold = bustest.HoldPort(b.t, b.opts.Port)
 }
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,
 // so nats.go's default budget of sixty attempts is spent in well under a
-// second. It replaces the library's reconnect delay (lib.ReconnectDelay), a
+// second. It replaces the raw connection's reconnect delay (lib.RawRedial), a
 // custom delay, which nats.go uses in place of ReconnectWait.
 func fastRawReconnects(t *testing.T) {
 	t.Helper()
@@ -341,4 +329,58 @@ func TestTheRawConnectionOutlastsABusThatRefusesItForAWhile(t *testing.T) {
 	s.WaitForShutdown()
 	startAuthBus(t, port, "pod", "right")
 	waitStatus(t, conns.nc, nats.CONNECTED, 10*time.Second)
+}
+
+// While the bus refuses the raw connection, its refusals reach the
+// connection's reconnect delay (lib.RawRedial), which backs off to a longer
+// cap once they have lasted (#8752), the connection waits the delays it
+// gives, and the reconnect ends the run. It runs on the real delay, whose
+// first attempts are a fraction of a second apart.
+func TestTheRawConnectionsRefusalsReachItsReconnectDelay(t *testing.T) {
+	var redial *lib.RawRedial
+	old := newRawRedial
+	newRawRedial = func() *lib.RawRedial { redial = old(); return redial }
+	t.Cleanup(func() { newRawRedial = old })
+
+	port := freePort(t)
+	s := startAuthBus(t, port, "pod", "right")
+	cfg := adapterConfig(fmt.Sprintf("nats://127.0.0.1:%d", port), "task-auth-delay", "sess-auth-delay", nil)
+	cfg.NATSUser, cfg.NATSPassword = "pod", "right"
+	cfg.applyDefaults()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conns, closeBus, err := dialBus(ctx, cfg)
+	if err != nil {
+		t.Fatalf("dialBus: %v", err)
+	}
+	defer closeBus()
+	if redial == nil {
+		t.Fatal("the raw connection made no lib.RawRedial")
+	}
+
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = startAuthBus(t, port, "pod", "not-yet")
+	deadline := time.Now().Add(10 * time.Second)
+	for redial.RefusedFor() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the bus refused the raw connection and its reconnect delay never heard")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.Shutdown()
+	s.WaitForShutdown()
+	startAuthBus(t, port, "pod", "right")
+	waitStatus(t, conns.nc, nats.CONNECTED, 10*time.Second)
+	deadline = time.Now().Add(5 * time.Second)
+	for redial.LastFailure() != nil || redial.RefusedFor() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("after the reconnect: last failure %v, refused for %v; the run did not end",
+				redial.LastFailure(), redial.RefusedFor())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if redial.Delays() == 0 {
+		t.Error("the raw connection reconnected without asking its RawRedial for a delay")
+	}
 }

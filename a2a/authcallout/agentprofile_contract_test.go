@@ -51,6 +51,7 @@ func renderedProfilesMap(t *testing.T) string {
 // The map parses, and carries exactly the principals the operator should
 // render once it knows its own ServiceAccount and two profiles exist.
 func TestTheOperatorsProfilesMapParses(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(renderedProfilesMap(t)))
 	if err != nil {
 		t.Fatalf("the operator's rendered profiles map does not parse: %v", err)
@@ -64,7 +65,9 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		// The gateway's token entry (#5301), beside its static user.
 		"gateway": "",
 		// The credential broker's revocation process.
-		"session-revocations": "",
+		"broker": "",
+		// The web console server (#9208), unnarrowed, in CONSOLE.
+		"web-console": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]
@@ -86,6 +89,7 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 // refused everything else, against a real server running the rendered
 // nats.conf and the rendered map.
 func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedProfilesMap(t), map[string]Attested{
 		tokenRenderedOperator: {ServiceAccount: renderedOperatorSA},
 		tokenRenderedAuditor:  {ServiceAccount: renderedAuditorSA, PodName: renderedAuditorPod, PodUID: "uid-ra"},
@@ -181,6 +185,7 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 // The card and tombstone the operator renders are envelopes this library
 // accepts for emit, and agree with their directory subject and no other.
 func TestTheOperatorsCardFixturesAreDirectoryEnvelopes(t *testing.T) {
+	t.Parallel()
 	for path, kind := range map[string]lib.Kind{agentCardFixturePath: lib.KindAgentCard, agentClosedFixturePath: lib.KindAgentClosed} {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -209,6 +214,7 @@ func TestTheOperatorsCardFixturesAreDirectoryEnvelopes(t *testing.T) {
 // the operator module can't import lib, so this is what holds the two sets
 // of JSON names equal. A field renamed on either side decodes as empty here.
 func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(agentCardFixturePath)
 	if err != nil {
 		t.Fatal(err)
@@ -250,5 +256,8 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	}
 	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
 		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
+	}
+	if card.Concurrency != 2 {
+		t.Errorf("concurrency = %d, want 2: the operator's JSON name and lib's differ", card.Concurrency)
 	}
 }

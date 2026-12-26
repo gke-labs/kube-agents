@@ -107,7 +107,7 @@ When `istio-proxy` sidecars restart with `OOMKilled` (exit code `137`), emit Env
 
 ## Reporting
 
-Record the finding as [`workload-triage-scan/references/reporting.md`](../workload-triage-scan/references/reporting.md) describes. Stop once the cause, the evidence and the patch are written.
+Record the finding as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) describes. Stop once the cause, the evidence and the patch are written.
 
 # Signatures
 
@@ -124,4 +124,4 @@ Record the finding as [`workload-triage-scan/references/reporting.md`](../worklo
 # Rules
 
 - Budget about five commands for service-to-service checks, up to eight batched read-only commands for DNS diagnostics, or up to nine batched read-only commands for service-mesh version-skew and Envoy NACK diagnostics. Do not `exec` into pods to test connectivity, and never run mutating `kubectl` (`patch`, `apply`, `edit`, `scale`, `delete`) or `gcloud` (`--update-addons`, `update`) commands — not even to probe whether Autopilot or RBAC blocks them; the boundary is read-only. Once `gcloud container clusters describe` confirms Autopilot, or confirms `CLOUD_DNS` with `Deployment/kube-dns` absent or scaled to 0, stop inspecting `kube-dns-autoscaler`.
-- If a live read fails or is refused, do not retry the cluster in a loop or write a patch from workspace manifests: when the cluster API is unreachable before any evidence is gathered, stop and report as [`workload-triage-scan/references/reporting.md`](../workload-triage-scan/references/reporting.md) ("Cannot proceed") describes, quoting the exact stderr line; when an individual `kubectl` read mid-investigation is refused (`Error from server (Forbidden)`, HTTP 403), treat it as terminal for that query only and complete with what you read, naming that refusal as the gap.
+- If a live read fails or is refused, do not retry the cluster in a loop or write a patch from workspace manifests: when the cluster API is unreachable before any evidence is gathered, stop and report as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) ("Cannot proceed") describes, quoting the exact stderr line; when an individual `kubectl` read mid-investigation is refused (`Error from server (Forbidden)`, HTTP 403), treat it as terminal for that query only and complete with what you read, naming that refusal as the gap.
