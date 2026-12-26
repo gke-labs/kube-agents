@@ -5271,12 +5271,13 @@
       // link patterns allow (chatLinkURLPattern), and a label never takes in
       // an earlier [ on the line.
       function renderInline(text) {
+        const unescapeHtmlEntities = (raw) =>
+          String(raw || "").replace(/&(?:amp|#0?39|quot);/g, (m) =>
+            m === "&amp;" ? "&" : m === "&quot;" ? '"' : "'",
+          );
         const safeLinkUrl = (raw) => {
           try {
-            const decoded = String(raw || "")
-              .replace(/&amp;/g, "&")
-              .replace(/&#0?39;/g, "'")
-              .replace(/&quot;/g, '"');
+            const decoded = unescapeHtmlEntities(raw);
             const u = new URL(decoded);
             if (u.protocol === "http:" || u.protocol === "https:") {
               return u.href;
@@ -5333,10 +5334,7 @@
         html = html.replace(
           /(^|[\s(*]|&lt;|&quot;|&#039;)(https?:\/\/(?:(?!&(?:lt|gt|quot|#039);)[^\s<>()\[\]"'*\u0000])+)/g,
           (m0, pre, rawUrl) => {
-            let urlPart = rawUrl
-              .replace(/&amp;/g, "&")
-              .replace(/&#0?39;/g, "'")
-              .replace(/&quot;/g, '"');
+            let urlPart = unescapeHtmlEntities(rawUrl);
             let trail = "";
             const punct = urlPart.match(/[.,;:!?*]+$/);
             if (punct) {
