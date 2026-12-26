@@ -65,6 +65,10 @@ _VARIANTS = {
         "litellm.modelProvider=vertex_ai",
         "litellm.vertex.sessionAffinity.enabled=true",
     ),
+    "vertex with web console discovery": (
+        "litellm.modelProvider=vertex_ai",
+        "webConsole.enabled=true",
+    ),
     "claude on vertex": ("litellm.modelProvider=vertex_ai", "litellm.modelDefaultName=claude-sonnet-4-5"),
     "anthropic": ("litellm.modelProvider=anthropic", "litellm.modelDefaultName=claude-sonnet-4-5"),
     "openai compatible with the OAuth2 hook": (
@@ -132,6 +136,7 @@ _KEYED_CALLBACKS = {
     "litellm_cache_control_strip_callback.proxy_handler_instance",
     "litellm_oauth2_callback.proxy_handler_instance",
     "litellm_session_affinity_callback.proxy_handler_instance",
+    "litellm_vertex_discovery.proxy_handler_instance",
 }
 # Callbacks that only observe, whose file is in GUARDED_FILES: the file is left
 # out of the answer config, but the callback's name and place in config.yaml stay
