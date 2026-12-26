@@ -14,16 +14,41 @@
 .DS_Store
 Thumbs.db
 
+# The credentials file google-github-actions/auth writes into the workspace of
+# a workflow that logs in to Google and then submits a build from this context.
+gha-creds-*.json
+
 # Build and package caches
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 .pytest_cache/
+.coverage-data/
+coverage*.xml
 node_modules/
 .venv/
 venv/
 k8s-operator/bin/
+hack/gosec/bin/
+
+# The test modules and testdata of the trees the images copy whole, matching
+# .dockerignore (anchored at the repository root so staged paths such as
+# .replay-proxy-base/ are unaffected). Because gcloud filters the upload
+# before any build step runs, these patterns also filter non-root sub-contexts
+# under agents/ (such as agents/*/persona/) built by
+# deploy/docker/cloudbuild-ci.yaml; tests/test_gcloudignore.py keeps every
+# tracked persona file included.
+/agents/**/test_*.py
+/agents/**/conftest.py
+/agents/**/tests
+/agents/**/__tests__
+/agents/**/testdata
+/agents/**/*.py.fixture
+/agents/platform/scripts/chat_cases.py
+/agents/platform/scripts/credential_proxy_test_support.py
+/agents/platform/scripts/no_live_google_auth.py
+/agents/platform/scripts/no_live_kubectl.py
 # `terraform init` writes provider plugins to `.terraform/`, about 436M on a tree
 # that has run the installer, and an apply writes state files that can hold
 # secrets. `.gitignore` covers them, but gcloud reads `.gitignore` only when no
@@ -43,10 +68,36 @@ k8s-operator/bin/
 override.tf
 override.tf.json
 
-# Local configuration files (except tracked default .env)
+# Repository trees no root-context Cloud Build config reads. Leading slashes
+# anchor each rule to the repository root: gcloudignore's matcher walks
+# right-to-left and would otherwise match `scripts/` or `third_party/` inside
+# shipped trees (such as agents/platform/scripts/ or
+# hack/licenses/envoy/third_party/) or `bench/` inside .replay-proxy-base/.
+# gcloudignore also cannot re-include files under an ignored directory, so
+# bench/ and scripts/ ignore their children and un-ignore parent directories
+# along the path to each kept file.
+# agentplugins/ stays for deploy/docker/cloudbuild-ci.yaml; mocks/ stays for
+# the root-context mocks/{fleet,llm}/Dockerfile builds;
+# examples/inference-replay/replay-proxy is submitted with its own directory as
+# the source root and does not read this file.
+/docs/
+/tests/
+/charts/
+/third_party/
+/admin_console/
+/terraform/
+/.agents/
+/examples/
+/bench/*
+!/bench/kube_agents_bench/
+/bench/kube_agents_bench/*
+!/bench/kube_agents_bench/shell_words.py
+/scripts/*
+!/scripts/generate_sop_geography.py
+
+# Local configuration files
 .env
 .env.*
-!agents/shared/defaults/.env
 **/vars.sh
 # The hand-authored install configuration. It holds credentials, and the
 # patterns above do not reach it: they anchor on a leading dot.

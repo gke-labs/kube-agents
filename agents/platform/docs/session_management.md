@@ -17,7 +17,7 @@ It binds loopback rather than `0.0.0.0` because every one of its callers shares 
 1. **Deduplication:** Maps repeat events to the same troubleshooting session, preventing alert flooding and saving LLM token costs.
 2. **Dynamic Thread Resolution:** Captures the Chat API message ID returned from the first alert, saving it as the persistent thread key.
 3. **Incident Triage Context Preservation:** Persists completed triage reports inside the local SQLite database.
-4. **Gateway Message Rewriting Hook:** Integrates the `incident_context` plugin to intercept user replies on active incident threads and automatically prepend the triage report, allowing the fixer agent session to run with full context. An `apply` among them is also recorded for the recurrence hold ([below](#holding-a-recurrence-while-its-fix-waits-for-review)).
+4. **Gateway Message Rewriting Hook:** Integrates the `incident_context` plugin to intercept user replies on active incident threads and automatically prepend the triage report, allowing the fixer agent session to run with full context. An `apply` among them is also recorded for the recurrence hold ([below](#holding-a-recurrence-while-its-fix-waits-for-review)). An `apply` acts only on a report that offers a fix: the row's `source` is on `INCIDENT_APPLY_SOURCES` (today only the kanban notifier's `kanban-triage`) and the report carries a "What to do" heading followed by a lettered option or the `To authorize:` call to action (`kanban_notifier.actionable_report`). Under any other report (the cron relay's rows, under `cron-relay`; `send_notification`'s, which name no source; and the A2A gateway's `a2a-*` rows, among them `a2a-triage`, a triage run's report that the gateway keeps only when the run completed and the report offers options, stored and relayed but refused for an `apply` until the source is added to the list) the `apply` is not recorded and the agent gets the user's words with a line saying the report offers nothing to apply, not the report; `POST /v1/incidents/apply` answers 409 for such a row. Any other reply gets the report as before. The thread keeps its first report, except that the notifier's `kanban-triage` write takes over a row that names no source (one from before the notifier and the relay named their rows, or a `send_notification` post that landed first); an `a2a-triage` write takes over no row, and the relay's `cron-relay` rows stay as they are.
 5. **Severity Gate & Event Ledger:** Records every forwarded event in `intercepted_events`, then alerts on the warning ones only. The drift detector and the stall watch write to the same table under `reason`s of their own; see [the second producer](#the-second-producer-gitops-drift) and [the third](#the-third-producer-controller-stall). Informational events are held back from chat and reported as a count by the daily recap. Events an alert-exclude rule held back in the watcher arrive on `POST /v1/excluded-events` with no session, as rows marked `excluded = 1` (one per object and reason per hour, with later records added to its `occurrences`), and the recap counts them on a line of their own that names the five noisiest workloads. `GET /v1/intercepted-events` lists them with the status `excluded`. They count toward `LEDGER_MAX_ROWS` like every other row.
 6. **Daily Alert Ceiling:** Caps how many alerts of each severity reach chat in one UTC day, bounding the volume that survives deduplication.
 7. **Scheduled-Report Relay:** Accepts a finished report from a specialist's cron job on `POST /v1/cron-reports`, posts it as written (for the scheduled delivery of a fleet-audit job the image ships, it posts the report `finish` rendered for each repository, with a line naming any it did not finish, or a notice that the run did not finish, and on Slack a one-repository report is replaced by a headline linking its ledger issue), and stores the full report against the thread it lands in, so a reply there reaches the Chat Agent with the report attached. Its caller is the scheduler, not the model: `deliver: "chat"` resolves to a delivery-only platform plugin whose sender POSTs here, and `report_to_chat` remains for a job that needs to report mid-run. Deliberately not a mode of `/sessions/{id}/inject`: a scheduled report has no severity and must not spend the alert ceiling above. See [the design](../../../docs/designs/cron-report-relay.md).
@@ -27,7 +27,7 @@ It binds loopback rather than `0.0.0.0` because every one of its callers shares 
 
 The session lands on the front door and cannot land anywhere else. Hermes selects a profile by URL prefix (`POST /p/<profile>/api/sessions`), only when `gateway.multiplex_profiles` is enabled — it is off by default and this install does not set it — and only against that profile's own `API_SERVER_KEY`. A `profile` key in the request body is accepted with a `201` and dropped, so it looks like routing and is not. Routing is therefore a prompt, not a parameter.
 
-`_build_agent_query` writes that prompt for the front door — for an event; a `gitops-drift` or `controller-stall` inject is routed to its own builder at the top of the same function — and it is addressed to a router rather than to a diagnostician: make one `kanban_create` call, assign it to the `cluster-*` agent scoped to the event's cluster, and copy the body between two markers verbatim. `_triage_task_body` builds that body — the event details and the report template — and it is the front door's job to move it across unread. Everything in that design is a response to the front door being helpful: given the brief as instructions rather than as cargo, it summarised, and filed extra cards asking other agents to deliver the report. When `INCIDENT_TRIAGE_OPEN_PULL_REQUEST=true` (a `spec.deployment.env` entry, passed through by the operator like `INCIDENT_WORKLOAD_DEDUP_SECONDS`), `_build_agent_query_with_pull_request` asks the front door for a second `kanban_create` call assigned to `platform` with `parents: ["<triage_card_id>"]` and a verbatim body from `_triage_pr_task_body`; the dispatcher holds that second card in `todo` until the diagnosis card settles (`done` or `archived` — while the diagnosis card is `blocked`, the second card stays held in `todo` and is surfaced by `kanban_board_health`, and if the blocked parent is archived without a report, step 2 of `_triage_pr_task_body` sees `status != 'done'` and completes without opening a pull request), and when the diagnosis completes the Platform Agent opens the GitOps Pull Request for the recommended fix without waiting for a chat reply. That card's branch (`_incident_branch`) is keyed on the workload the way the incident fold keys it (`_fold_key`, [below](#folding-a-workloads-repeat-events)), so every replica of a Deployment lands on one branch, and an event folded into an open incident starts no turn and files no pull-request card.
+`_build_agent_query` writes that prompt for the front door — for an event; a `gitops-drift` or `controller-stall` inject is routed to its own builder at the top of the same function — and it is addressed to a router rather than to a diagnostician: make one `kanban_create` call, assign it to the `cluster-*` agent scoped to the event's cluster, and copy the body between two markers verbatim. `_triage_task_body` builds that body — the event details and the report template — and it is the front door's job to move it across unread. The event's object path, reason and message are written by whoever wrote the Event, so every builder here reads them through `_defang_event_field`: invisible and control characters stripped (`untrusted_text.strip_unsafe`), the text NFKC-normalised, default-ignorable characters such as variation selectors removed, the shared prompt-token list (`untrusted_text.LLM_PROMPT_DELIMITER_TOKENS`) blunted, a backtick, tab or line break replaced with U+FFFD, a run of three or more line characters (any Unicode dash, the minus signs, the low line, macrons and overlines, box-drawing and block characters; spaces between included) shortened unless a letter or digit sits on both sides of it, as in a Kubernetes name, and the words "task body" blunted in any case with a separator between them, with some lookalike letters matched, which blunts the common spellings of a copy-verbatim marker, and each cut (256 characters, 2,048 for the message). The token and marker-word checks, here and in the drift renderers and the copy-marker guard, also read a normalised view: each character decomposed, the marks, format, control, default-ignorable, private-use and unassigned code points and the braille blank in a fixed Unicode 17.0.0 table dropped, and the rest recomposed, with a match replaced over exactly the characters it came from. The quiet follow-up line, the chat alert and the fix reminder read the Event's fields through the same helper, since a model can read them too: the follow-up as a comment on the alert's card, the alert and reminder when a member quotes one in a reply. The alert joins a multi-line message with " / " first, so it still reads as one line in chat. Everything in that design is a response to the front door being helpful: given the brief as instructions rather than as cargo, it summarised, and filed extra cards asking other agents to deliver the report. When `INCIDENT_TRIAGE_OPEN_PULL_REQUEST=true` (a `spec.deployment.env` entry, passed through by the operator like `INCIDENT_WORKLOAD_DEDUP_SECONDS`), `_build_agent_query_with_pull_request` asks the front door for a second `kanban_create` call assigned to `platform` with `parents: ["<triage_card_id>"]` and a verbatim body from `_triage_pr_task_body`; the dispatcher holds that second card in `todo` until the diagnosis card settles (`done` or `archived` — while the diagnosis card is `blocked`, the second card stays held in `todo` and is surfaced by `kanban_board_health`, and if the blocked parent is archived without a report, step 2 of `_triage_pr_task_body` sees `status != 'done'` and completes without opening a pull request), and when the diagnosis completes the Platform Agent opens the GitOps Pull Request for the recommended fix without waiting for a chat reply. That card's branch (`_incident_branch`) is keyed on the workload the way the incident fold keys it (`_fold_key`, [below](#folding-a-workloads-repeat-events)), so every replica of a Deployment lands on one branch, and an event folded into an open incident starts no turn and files no pull-request card.
 
 Delivery is the card itself. Hermes subscribes every card to the session it was filed from, and posts a subscribed card's `result` to chat when it turns terminal — so the Cluster Agent finishes with `kanban_complete` and nothing else, and the report reaches the thread the alert was raised in. The body's whole job on that point is to insist the entire report goes in `result`, since `result` is verbatim what the reader sees.
 
@@ -61,19 +61,21 @@ An admitted row is one with `notified` non-zero or a `delivery_error`. A failed 
 
 #### Holding a recurrence while its fix waits for review
 
-Past the fold window, a workload can break again while the fix for its last incident is still a pull request waiting for review. With `INCIDENT_WORKLOAD_DEDUP_SECONDS` above `0`, `inject_message` then looks for that fix before admitting the event (`_open_fix_pull_request`): among the workload's five most recent admitted incidents that have a session (same cluster, namespace, kind and `workload_key`, with the event's reason the incident's own or one folded into it, since another reason is another fault the fix may not touch; a Critical event only among Critical ones), a pull request a card opened for the incident, which the forge still reports open. A card opened one when the board holds a `pr_opened` event on it (`agents/platform/plugins/pr_opened`), and the card belongs to the incident when it was filed in the incident's own session (`tasks.session_id`, which Hermes stamps on the card the front door files with `INCIDENT_TRIAGE_OPEN_PULL_REQUEST`). A human's `apply` (typed, or an option button's text) is filed by the front door in its own session, so the card that opens that fix counts by another route: `incident_context` records each `apply` in the incident's thread (`POST /v1/incidents/apply`, table `incident_applies`), and the first card assigned to `INCIDENT_PR_ASSIGNEE` that carries the thread's subscription (`kanban_notify_subs`) and was created within `INCIDENT_APPLY_CARD_WINDOW_S` (30 min) after one of the thread's five most recent `apply`s (`INCIDENT_APPLIES_SCANNED`) is that incident's fix card. Only a reply found by its own thread is recorded: the first reply in a Google Chat direct message, recovered from its raw payload, is answered at top level, so its card carries no subscription to match. Any other card that only carries the thread's subscription does not count: anything asked for in the thread files one, so its pull request need not be the fix. On the platform the A2A gateway holds, which does not run `incident_context`, the hermes-bridge records the `apply` instead (`lib.IsIncidentApply`, the hook's rule ported, which also reads an option led by its label, `<label> — apply Option B` when the label is the title of the option it names, or `<label> — apply` when it is the report's single proposed fix, read from the report's "What to do" bullets as the buttons are), at the alert's thread, on the opening turn of a reply there. A Google Chat quote-reply is not recorded there: the bridge reads the ask the gateway composes around the quote, not the member's words alone. A card filed in that turn is subscribed to the turn's session and conversation key rather than to the incident's thread (`kanban_event_routing._conversation_route`), so the bridge sends that address with the `apply` (`card_chat_id`, `card_thread_id`, nullable columns of `incident_applies` added in place), and the card is matched on either the thread or that address. A row without them, which every hook-written row is, matches the thread alone. A conversation on its own session pod (the a2a-worker) has no session-kv to write to, so an `apply` there is not recorded and its fix does not hold. When one is open, the event is written with `duplicate_of` set to that incident and `pull_request` set to its URL, claims no allowance, starts no turn, and is answered `folded`; on an install with a chat platform, the incident's thread is told once per window that the workload is still failing and the fix is waiting (`_remind_fix_pull_request`, rate-limited through `fix_pr_reminded_at` in the incident's `session_metadata`). A merged pull request whose workload breaks again, a closed one, or none, admits the event as a new incident. The lookup is made outside `_WORKLOAD_FOLD_LOCK` and only when no fold applies, and it fails open: an unreadable board or a forge that does not answer within `FIX_PR_LOOKUP_TIMEOUT_S` (8 s for the whole search) announces the event as before. The ledger read uses the partial index `idx_intercepted_events_workload_incident` on `workload_key`, which holds only the rows that can answer (`workload_key != '' AND duplicate_of IS NULL AND session_id != '' AND (notified != 0 OR delivery_error != '')`, `WORKLOAD_INCIDENT_INDEX_TERM`; the admission term is there for the same reason as in the anchor index, since a refused sighting is written with the inject's session and would otherwise sit in this index too), and the folded-reason test is a correlated `EXISTS` on `idx_intercepted_events_duplicate_reason` (`(duplicate_of, reason) WHERE duplicate_of > 0`), so a hit stops at the first index row and a miss walks none of the refused or folded rows the workload wrote. The forge calls go through `_FixPullRequestLookupPool`: `FIX_PR_LOOKUP_WORKERS` (4) daemon threads on a queue of at most `FIX_PR_LOOKUP_QUEUE_MAX` waiting lookups, with each pull request's state reused for `FIX_PR_STATE_CACHE_TTL_S` (60 s) and callers that arrive while a read is in flight waiting on that read. A caller waits only its own share of the search budget, and the worker's forge call is bounded by the same `FIX_PR_LOOKUP_TIMEOUT_S` (passed to `forge.call`, which shortens the sandbox hop and skips the retry once the budget is spent), so a forge that hangs holds a worker for 8 s rather than for the hop's 90 s; a read that outlives its caller still lands in the cache. Only a state the forge gave is cached, and a full queue answers "unknown", so a forge outage announces events rather than holding them. `workload_key` is what `_incident_branch_workload` reads, and unlike `fold_key` nothing clears it, so the search reaches back past a restart.
+Past the fold window, a workload can break again while the fix for its last incident is still a pull request waiting for review. With `INCIDENT_WORKLOAD_DEDUP_SECONDS` above `0`, `inject_message` then looks for that fix before admitting the event (`_open_fix_pull_request`): among the workload's five most recent admitted incidents that have a session (same cluster, namespace, kind and `workload_key`, with the event's reason the incident's own or one folded into it, since another reason is another fault the fix may not touch; a Critical event only among Critical ones), a pull request a card opened for the incident, which the forge still reports open. A card opened one when the board holds a `pr_opened` event on it (`agents/platform/plugins/pr_opened`), and the card belongs to the incident when it was filed in the incident's own session (`tasks.session_id`, which Hermes stamps on the card the front door files with `INCIDENT_TRIAGE_OPEN_PULL_REQUEST`). A human's `apply` (typed, or an option button's text) is filed by the front door in its own session, so the card that opens that fix counts by another route: `incident_context` records each `apply` in the incident's thread under a report that offers a fix (`POST /v1/incidents/apply`, table `incident_applies`; above), and the first card assigned to `INCIDENT_PR_ASSIGNEE` that carries the thread's subscription (`kanban_notify_subs`) and was created within `INCIDENT_APPLY_CARD_WINDOW_S` (30 min) after one of the thread's five most recent `apply`s (`INCIDENT_APPLIES_SCANNED`) is that incident's fix card. Only a reply found by its own thread is recorded: the first reply in a Google Chat direct message, recovered from its raw payload, is answered at top level, so its card carries no subscription to match. Any other card that only carries the thread's subscription does not count: anything asked for in the thread files one, so its pull request need not be the fix. On the platform the A2A gateway holds, which does not run `incident_context`, the hermes-bridge records the `apply` under a report that offers a fix instead (`lib.IsIncidentApply`, the hook's rule ported, which also reads an option led by its label, `<label> — apply Option B` when the label is the title of the option it names, or `<label> — apply` when it is the report's single proposed fix, read from the report's "What to do" bullets as the buttons are), at the alert's thread, on the opening turn of a reply there, and only when the row it acts on is that thread's own. An `apply` it acts on through a row stored at the turn's session and conversation key, where the kanban notifier stores a card filed in a gateway conversation, is not recorded, and its fix does not hold. A Google Chat quote-reply is not recorded there: the bridge reads the ask the gateway composes around the quote, not the member's words alone. A card filed in that turn is subscribed to the turn's session and conversation key rather than to the incident's thread (`kanban_event_routing._conversation_route`), so the bridge sends that address with the `apply` (`card_chat_id`, `card_thread_id`, nullable columns of `incident_applies` added in place), and the card is matched on either the thread or that address. A row without them, which every hook-written row is, matches the thread alone. A conversation on its own session pod (the a2a-worker) has no session-kv to write to, so an `apply` there is not recorded and its fix does not hold. When one is open, the event is written with `duplicate_of` set to that incident and `pull_request` set to its URL, claims no allowance, starts no turn, and is answered `folded`; on an install with a chat platform, the incident's thread is told once per window that the workload is still failing and the fix is waiting (`_remind_fix_pull_request`, rate-limited through `fix_pr_reminded_at` in the incident's `session_metadata`). A merged pull request whose workload breaks again, a closed one, or none, admits the event as a new incident. The lookup is made outside `_WORKLOAD_FOLD_LOCK` and only when no fold applies, and it fails open: an unreadable board or a forge that does not answer within `FIX_PR_LOOKUP_TIMEOUT_S` (8 s for the whole search) announces the event as before. The ledger read uses the partial index `idx_intercepted_events_workload_incident` on `workload_key`, which holds only the rows that can answer (`workload_key != '' AND duplicate_of IS NULL AND session_id != '' AND (notified != 0 OR delivery_error != '')`, `WORKLOAD_INCIDENT_INDEX_TERM`; the admission term is there for the same reason as in the anchor index, since a refused sighting is written with the inject's session and would otherwise sit in this index too), and the folded-reason test is a correlated `EXISTS` on `idx_intercepted_events_duplicate_reason` (`(duplicate_of, reason) WHERE duplicate_of > 0`), so a hit stops at the first index row and a miss walks none of the refused or folded rows the workload wrote. The forge calls go through `_FixPullRequestLookupPool`: `FIX_PR_LOOKUP_WORKERS` (4) daemon threads on a queue of at most `FIX_PR_LOOKUP_QUEUE_MAX` waiting lookups, with each pull request's state reused for `FIX_PR_STATE_CACHE_TTL_S` (60 s) and callers that arrive while a read is in flight waiting on that read. A caller waits only its own share of the search budget, and the worker's forge call is bounded by the same `FIX_PR_LOOKUP_TIMEOUT_S` (passed to `forge.call`, which shortens the sandbox hop and skips the retry once the budget is spent), so a forge that hangs holds a worker for 8 s rather than for the hop's 90 s; a read that outlives its caller still lands in the cache. Only a state the forge gave is cached, and a full queue answers "unknown", so a forge outage announces events rather than holding them. `workload_key` is what `_incident_branch_workload` reads, and unlike `fold_key` nothing clears it, so the search reaches back past a restart.
 
 A [`controller-stall` inject](#the-third-producer-controller-stall) claims no allowance at all: the stall watch caps itself at three alerts a tick, and that cap is its only bound. Neither does a drift backlog record that is digested (`POST /v1/drift-backlog`): it starts no turn and is counted in one digest (a chat message, which leaves out rows inside a Helm upgrade and `crd` rows written before or during their principal's upgrade, or one unassigned board card on an install with no chat platform enabled). A record that is carded instead — a late `kubectl` write, a late or `crd` row of a principal with fewer than three in the digest, or a live `release` write to kube-agents' own objects with no Helm upgrade under way — bills `GitOpsDrift` as a live record does. Such a `release` write that the ceiling refuses stays in the digest, which names it on a `Review:` line. A refused minority row stays in the digest; a refused late `kubectl` write is suppressed as a live record is.
 
-| Bucket        | Env var                      | Default |
-| ------------- | ---------------------------- | ------- |
-| `Critical`    | `ALERT_DAILY_LIMIT_CRITICAL` | `10`    |
-| `Warning`     | `ALERT_DAILY_LIMIT_WARNING`  | `5`     |
-| `Info`        | `ALERT_DAILY_LIMIT_INFO`     | `5`     |
-| `GitOpsDrift` | `ALERT_DAILY_LIMIT_DRIFT`    | `20`    |
+| Bucket        | Env var                          | Default |
+| ------------- | -------------------------------- | ------- |
+| `Critical`    | `ALERT_DAILY_LIMIT_CRITICAL`     | `10`    |
+| `Warning`     | `ALERT_DAILY_LIMIT_WARNING`      | `5`     |
+| `Info`        | `ALERT_DAILY_LIMIT_INFO`         | `5`     |
+| `GitOpsDrift` | `ALERT_DAILY_LIMIT_DRIFT`        | `20`    |
+| `CCCStockout` | `ALERT_DAILY_LIMIT_CCC_STOCKOUT` | `5`     |
 
-Three of the four are severities and the fourth is not; `GitOpsDrift` is what drift records bill,
-whatever they display as.
+Three of the five are severities and two are not; `GitOpsDrift` is what drift records bill and
+`CCCStockout` is what `ccc-stockout` ComputeClass stockout gate alerts bill, whatever they display
+as.
 
 The `GitOpsDrift` default of 20 is a judgment, not a measurement. One apply spends one inject for
 each object, because the detector does not combine live records (late ones, and an upgrade's writes to
@@ -87,7 +89,7 @@ go higher.
 
 `Info` events do arrive — nothing on the path from the kubelet to `inject_message` filters on `Event.Type`, and `BackOff` is on the watcher's default reason list emitted as `type: Normal` for image-pull back-off — but none of them ever bills this bucket, because the [severity gate](#severity-gate) drops every `Info` event before the claim. The `Info` row is kept regardless: deleting it would turn the entry into a `.get(severity, 0)` miss, and `_claim_alert_quota` treats that miss exactly as it treats a limit of `0` — allowed through, uncapped. Narrowing that gate afterwards would therefore send an unbounded `Info` stream to chat rather than restore a ceiling. Setting a limit to `0` turns that severity's cap off entirely, by the same branch.
 
-All four are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing.
+The first four (`Critical`, `Warning`, `Info`, and `GitOpsDrift`) are tunable without rebuilding the image. Set them at install time: the `ALERT_DAILY_LIMIT_*` keys in `install.env`, the chart value `platformAgent.deployment.alertDailyLimits`, or the Terraform variable `alert_daily_limits`. Each route renders the keys that are set into the CR's `spec.deployment.env`. The [site's chatops page](https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling) gives the routes and a sizing method. They reach the container because they are on the sandbox env allowlist in `safeSandboxEnvOverrides` (`k8s-operator/internal/controller/platformagent_manifests.go`) — `spec.deployment.env` is filtered, so an arbitrary variable set there is dropped, and a ceiling left off that allowlist is an override that renders, validates and silently does nothing. `ALERT_DAILY_LIMIT_CCC_STOCKOUT` is currently read from the container environment only (not yet on `safeSandboxEnvOverrides` or the install-time surfaces), so operator-managed installs keep the default of `5` until that wiring is added.
 
 An entry on the CR itself also works:
 
@@ -173,8 +175,8 @@ What the drift branch does differently:
   characters that end a span or start a line of their own, replace the chat-template control tokens
   `_CONTROL_TOKEN_RE` matches, and truncate, so a field stuffed with instructions cannot
   outweigh the prompt around it. Replacement is with U+FFFD rather than deletion, because the card
-  is evidence and a reader should see that the value was altered. The event path does not do this
-  and is unchanged; its fields come from the kubelet rather than from the caller being reported on.
+  is evidence and a reader should see that the value was altered. The event prompts defang their
+  fields too, with a helper of their own ([Triage Routing](#triage-routing)).
 - **It writes its own chat line and its own kanban card,** through a second query builder
   (`_drift_agent_query`) and a second body (`_drift_task_body`). The question is different: an event
   says Kubernetes is unhappy and asks for a root cause; a drift record says someone changed a live
@@ -237,8 +239,17 @@ answers `404` or `405`; it sends that record by the inject only when the fresh r
 
 The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
-the inject did not. It serves `k8s-event` and `gitops-drift` and answers `400` for every other kind,
-and for a payload field its replay fingerprint reads (`TRIAGE_GATE_TEXT_FIELDS`) that is not a string.
+the inject did not. It serves `k8s-event`, `gitops-drift` and `ccc-stockout` and answers `400` for
+every other kind, and for a payload field its fingerprint or ledger row reads
+(`TRIAGE_GATE_TEXT_FIELDS`) that is not a string (or for `ccc-stockout`, missing or over-length
+required identity fields `project`, `location`, `cluster`, `entity_name` — each capped at 253
+characters, `CCC_STOCKOUT_LABEL_MAX_CHARS`, matching Kubernetes DNS-1123 subdomains — or invalid
+non-negative integers `pending_count`, `streak_minutes`, `failed_attempts`, each bounded to
+`0..SQLITE_INT64_MAX`). `/healthz` advertises
+support for `ccc-stockout` under `features` as `triage-gate-ccc-stockout`
+(`TRIAGE_GATE_CCC_STOCKOUT_FEATURE`) while keeping `triage-gate` and `triage-gate-close` unchanged;
+`ccc-stockout` is served only on `/v1/triage-gate` (refused with `400` on `/sessions/{id}/inject`)
+and is not listed in `inject_kinds`.
 A `session_id` here, and in the inject route's path, must be letters, digits, `.`, `_` or `-`,
 start with a letter or digit (`INJECT_SESSION_ID_RE`), and be at most 200 characters
 (`TRIAGE_GATE_SESSION_ID_MAX_CHARS`); any other id
@@ -288,7 +299,16 @@ then gets one of two answers:
   alert.
 
 The match is on the event's workload as the fold names it, or the object's own name, with its
-cluster, namespace, kind and severity. For drift it is the `insert_id`.
+cluster, namespace, kind and severity. For drift it is the `insert_id`. For `ccc-stockout` it is
+`(project, location, cluster, entity_name)`, which is also its fold key (`object_kind = ComputeClass`,
+empty `namespace`, `reason = CCCStockout`, billed against its own `CCCStockout` daily bucket of 5
+rather than Pod `Warning` or `GitOpsDrift`, and never routed through the Pod/namespace severity or
+open-fix-PR paths). Caller-supplied `ccc-stockout` display text fields (`project`, `location`, `cluster`,
+`entity_name`, `context`) are scrubbed with the same control-character, prompt-token,
+Markdown-delimiter and bare-broadcast rules as `/closed` (`context` bounded to 200 characters),
+while `idempotency_token` is scrubbed via `_ccc_stockout_clean_token` (Unicode category C and
+whitespace collapse only, keeping `_` intact in `object_uid`; omitted tokens fall back to the fold
+key).
 
 On an `allow` the watcher builds the task from the event it observed: a prompt of the event's own
 facts, the `triage` profile, the event's project, cluster and location as parameters, and the key
@@ -302,11 +322,12 @@ whose result nobody sees. It submits on the gateway's trigger ingress, making up
 under the same key when the gateway refuses `unavailable` or doesn't reply. A refusal is never
 resent as chat.
 
-The watcher then reports one of two things:
+The watcher then reports one of three things:
 
 - `POST /v1/triage-gate/{row}/started` with its `task_id`, once the task is submitted;
-- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for the row without
-  posting the alert again. On a row answered `queued` whose post is still running, it marks the
+- `POST /v1/triage-gate/{row}/legacy`, which starts this store's own triage for `k8s-event` and
+  `gitops-drift` rows without posting the alert again (it answers `409` and leaves the row untouched
+  for `ccc-stockout`, which has no legacy triage fallback — use `/closed` instead). On a row answered `queued` whose post is still running, it marks the
   row handed back (`"handed_back": true` in its `gate_record`, kept afterwards) and answers at once.
   The row stays `gate-allowed`, but no claim, replay or expiry takes it. Its start follows when the
   post ends, with its thread, as `/inject`'s start follows its post; a post that fails still starts
@@ -315,11 +336,54 @@ The watcher then reports one of two things:
   timeout, after the route retries, plus one sweep). A release without the flag reads the row as
   `gate-allowed`, so its expiry starts it. A second `/legacy` or a `/started` on a handed-back row
   answers `409`.
+- `POST /v1/triage-gate/{row}/closed` with a `reason`, when its run could not start and this
+  store's own triage is not the fallback either. Nothing calls it yet. A watcher sends it only when
+  `/healthz` lists `triage-gate-close` under `features`: an older store has no such route and
+  answers `404` with `Not Found` rather than a ledger row in its detail. The close starts nothing,
+  gives none of the day's quota back (the alert was posted), and writes `triage_state = aborted`
+  with the reason under `"closed"` in the row's `gate_record`, so the feed reads it as
+  `triage_aborted` (or `undelivered` when the alert's own delivery failed or is unconfirmed) and no
+  claim, replay or expiry takes it, an older release's included. It also releases the row's fold
+  anchor, as every row whose triage never started does, so the workload's next event is gated again
+  rather than folded. It leaves one note in the alert's own thread:
+  `"⚠️ **Investigation did not start for this alert.** <reason sentence> Reply here to ask the agent
+to look into it now."` (for `gitops-drift`, `"Ask about it here to have it reviewed now."`), adding a
+  trailing period only when the reason does not already end in `.`, `!`, `?`, or `…`. The store
+  uses that row's own alert destination (`chat_id` included, checked with
+  `chat_notify.names_thread`) and never falls back to session-level routing. An alert with no
+  thread of its own (a headless install, a post that named none, a failed or `kept_for_digest`
+  alert, a Teams personal or group chat home, a Slack post whose channel id is empty, or a queued
+  post that failed or never recorded a thread) gets no note anywhere else: the reason stays in the
+  row's `gate_record` (`"closed"`) and the server log (it is not exposed via
+  `GET /v1/intercepted-events`). On a queued row whose post is still registered, the post records
+  its destination under `"posted_alert"` and leaves the note when it ends; a close arriving after
+  the post ends reads `"posted_alert"` from `gate_record`. The reason is what a reader sees, so a
+  watcher writes a plain sentence with no ids. The store replaces every Unicode category C character
+  (controls, format, surrogate, private use, unassigned) with a space, neutralises the tokens a
+  report label has neutralised to a fixed point while stripping `<`, `>`, backtick, `*`, `_`, `~`,
+  `[` and `]` (so split tokens cannot re-form and mention, fence, link and emphasis markers are
+  removed), strips `@` from bare `@here`, `@channel` and `@everyone` broadcast words using ASCII
+  word boundaries matching the gateway's mention check, collapses spaces, and cuts the result to
+  200 characters (`TRIAGE_GATE_CLOSE_REASON_MAX_CHARS`), ending in `…` when cut and re-stripping
+  `@` if the cut exposes a bare broadcast word. A reason with nothing left is answered `400`. The
+  close answers `200` again for a row already closed, keeping the first reason and sending no
+  second note; a note a restart dropped before it was taken (`"close_noted"` still unset) is sent
+  on retry or by the next expiry sweep (at-most-once: a crash after `"close_noted"` is taken does
+  not resend). It answers `409` for a row started, handed to the store's own triage by `/legacy` or
+  the expiry (whichever reaches the row first wins), handed back while its post runs, abandoned, or
+  whose gate call never answered; a `/started` or `/legacy` on a closed row answers `409`.
 
-Each answers `404` for an unknown row and `409` for a row not waiting to start. A row neither
-reaches within 15 minutes is handed to that start by the store's one expiry sweep, which looks
-every 30 seconds and reads the ledger, so rows a restart left are handed on too. The sweep posts the
-alert first when the call that allowed the row died before answering. The ledger keeps the route in
+Each answers `404` for an unknown row and `409` for a row not waiting to start (or for `/legacy` on
+a `ccc-stockout` row). A row none of them reaches within 15 minutes is handled by the store's one
+expiry sweep, which looks every 30 seconds and reads the ledger, so rows a restart left are handled
+too: `k8s-event` and `gitops-drift` rows are handed to this store's own start (posting the alert
+first when the call that allowed the row died before answering), while `ccc-stockout` rows are
+aborted without starting legacy triage (`triage_state = aborted`, `fold_key = ''`, quota kept spent,
+and at most one thread note using the same safe target resolution as `/closed` if the alert has a
+thread of its own). A `ccc-stockout` row whose gate call died before answering (or whose queued post
+never finished before a restart) stays silent, records `notified = 0` and
+`delivery_error = 'gate-expired-before-post'` so the daily recap does not count an unposted alert as
+delivered, and requires the sender to offer the alert again. The ledger keeps the route in
 `triage_route`, the task in `triage_task_id`, and what a retry matches on in `gate_fingerprint`.
 
 ### The third producer: `controller-stall`
@@ -445,7 +509,7 @@ sequenceDiagram
     Chat->>Plugin: User replies: "apply" (recommended) or "apply Option B" (Hook: pre_gateway_dispatch)
     Plugin->>Proxy: GET /v1/incidents/by-thread
     Proxy-->>Plugin: Return triage report content
-    Plugin->>Proxy: POST /v1/incidents/apply (an apply only, for the recurrence hold)
+    Plugin->>Proxy: POST /v1/incidents/apply (an apply under a report on INCIDENT_APPLY_SOURCES only, for the recurrence hold)
     Note over Plugin: Rewrite message text to prepend triage report context
     Plugin->>Gateway: Dispatch the rewritten message
     Gateway->>Front: Ordinary chat ingress, so it lands on the front door
@@ -701,7 +765,7 @@ CREATE TABLE incidents(
 
 #### `intercepted_events`
 
-One row per event the watcher forwards, whether or not it was announced in chat, plus one per drift record the detector sends and one per stall alert the stall watch raises. Drift rows are told apart by `reason = 'OutOfBandChange'` and stall rows by `reason = 'ControllerStall'`, and the daily recap excludes both: every number it prints is labelled as the watcher's. Everything below describes the watcher's rows. `notified` is what
+One row per event the watcher forwards, whether or not it was announced in chat, plus one per ComputeClass stockout alert the event watcher offers on `/v1/triage-gate` (`reason = 'CCCStockout'`, `occurrences = 1`), one per drift record the detector sends and one per stall alert the stall watch raises. Drift rows are told apart by `reason = 'OutOfBandChange'` and stall rows by `reason = 'ControllerStall'`, and the daily recap excludes both while keeping ComputeClass stockout rows (every number it prints is labelled as the watcher's). Everything below describes the watcher's rows. `notified` is what
 lets the `eod-event-watcher-daily-report` cron job report suppressed informational events as a
 number instead of losing them; the watcher's own dedup snapshot cannot substitute, because it is a
 rolling window of _active_ incidents keyed by `(uid, reason)`, carries no namespace or workload
@@ -787,7 +851,7 @@ CREATE TABLE intercepted_events(
   backlog     INTEGER NOT NULL DEFAULT 0,  -- drift backlog: 1 owed a digest, 2 digested, 3 filed as a board card (no chat platform), 4 carded
   principal   TEXT NOT NULL DEFAULT '',    -- written on drift backlog rows only, for the digest's count
   payload     TEXT NOT NULL DEFAULT '',    -- drift backlog rows only: the record, to decide its digest and to card it from
-  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start or its hand-off, and while a handed-back row waits for its queued alert post; '' when no start was queued (filtered, suppressed, or written before this column)
+  triage_state TEXT NOT NULL DEFAULT '',   -- pending when the triage start is queued, then started or aborted; gate-allowed while a row the triage gate allowed waits for the watcher's start, its hand-off or its close, and while a handed-back row waits for its queued alert post; aborted once its watcher closed it; '' when no start was queued (filtered, suppressed, or written before this column)
   duplicate_of INTEGER,                    -- the admitted row this event was folded into; NULL otherwise
   fold_key    TEXT NOT NULL DEFAULT '',    -- what the row folds on: a pod's owning workload (context.controller_ref; a Deployment's as its bare name, others as <Kind>/<name>) or, without one, the workload of a pod named like a Deployment's; a non-Pod object's name; '' when it cannot fold or anchor, was released, or predates the last server start
   workload_key TEXT NOT NULL DEFAULT '',   -- the workload an incident's fix belongs to (_incident_branch_workload); never cleared
@@ -795,7 +859,7 @@ CREATE TABLE intercepted_events(
   excluded    INTEGER NOT NULL DEFAULT 0,  -- 1 on a row an alert-exclude rule held back in the watcher (POST /v1/excluded-events); 0 otherwise
   triage_route TEXT NOT NULL DEFAULT '',   -- who starts the row's triage: '' (the inject path), watcher (the triage gate allowed it) or legacy (started by the store's own start; a row handed back while its alert post runs keeps watcher until then)
   triage_task_id TEXT NOT NULL DEFAULT '', -- the watcher's task id, once POST /v1/triage-gate/{row}/started reports it
-  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and the store's start reads; "handed_back": true once /legacy handed the row back while its alert post ran
+  gate_record TEXT NOT NULL DEFAULT '',    -- the triage gate's answer, payload, notice and alert (JSON), which a retry replays and the store's start reads; "handed_back": true once /legacy handed the row back while its alert post ran; "posted_alert" ({platform, chat_id, thread_id} or {}) once a queued post finishes; "closed" (the reason) once /closed closed it, and "close_noted": true once its thread note was taken
   gate_fingerprint TEXT NOT NULL DEFAULT '' -- what a retry of the gate's event matches on; never cleared at start-up, unlike fold_key
 );
 CREATE INDEX IF NOT EXISTS idx_intercepted_events_session_id
@@ -913,16 +977,17 @@ Tracks how much of each bucket's daily allowance has been spent, and how many al
 ```sql
 CREATE TABLE alert_quota(
   day TEXT NOT NULL,              -- UTC YYYY-MM-DD
-  severity TEXT NOT NULL,         -- Critical | Warning | Info | GitOpsDrift
+  severity TEXT NOT NULL,         -- Critical | Warning | Info | GitOpsDrift | CCCStockout
   sent INTEGER NOT NULL DEFAULT 0,
   suppressed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (day, severity)
 );
 ```
 
-The column is named `severity` and three of its four values are one, but the key is whatever
-`_claim_alert_quota` was handed: `GitOpsDrift` is a billing bucket for records that display as
-`Warning`. `GET /v1/alert-quota` reports the row as it finds it, so a reader sees four buckets.
+The column is named `severity` and three of its five values are one, but the key is whatever
+`_claim_alert_quota` was handed: `GitOpsDrift` and `CCCStockout` are billing buckets for records
+that display as `Warning`. `GET /v1/alert-quota` reports each capped row as it finds it, so a reader
+sees five buckets by default.
 
 Rows age out after `SESSION_KV_CLEANUP_TTL_DAYS`, along with `session_metadata`, `incidents` and `incident_applies`, so roughly two weeks of history is available to answer "what did we drop last week".
 

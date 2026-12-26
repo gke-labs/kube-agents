@@ -477,6 +477,56 @@ func TestEntraVerifierReadsAKeySetWithoutRSAKeysAsNoKeys(t *testing.T) {
 	}
 }
 
+func TestEntraVerifierRefusesShortRSAKeys(t *testing.T) {
+	t.Parallel()
+	weak, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const weakKid = "weak-1024"
+	exp := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(weak.E)).Bytes())
+	paddedWeak := make([]byte, 256)
+	weak.N.FillBytes(paddedWeak)
+	bits2047 := make([]byte, 256)
+	bits2047[0] = 0x7f
+	for name, modulus := range map[string][]byte{
+		"1024-bit":             weak.N.Bytes(),
+		"zero-padded 1024-bit": paddedWeak,
+		"2047-bit":             bits2047,
+	} {
+		if _, err := entraRSAKey(base64.RawURLEncoding.EncodeToString(modulus), exp); err == nil {
+			t.Errorf("%s: entraRSAKey accepted a key shorter than 2048 bits", name)
+		}
+	}
+	signing, _, _ := entraKeys(t)
+	if _, err := entraRSAKey(base64.RawURLEncoding.EncodeToString(signing.N.Bytes()), base64.RawURLEncoding.EncodeToString(big.NewInt(int64(signing.E)).Bytes())); err != nil {
+		t.Errorf("2048-bit: entraRSAKey rejected a valid key: %v", err)
+	}
+
+	// Alongside a 2048-bit key, the short key is skipped: a token signed by it
+	// is refused as an unpublished key while the 2048-bit key still verifies.
+	f := newFakeTenant(t)
+	f.publish(weakKid, &weak.PublicKey)
+	v := testEntraVerifier(f)
+	weakToken := mintEntra(t, weak, map[string]any{"alg": a2aEntraAlgorithm, "typ": "JWT", "kid": weakKid}, entraClaimsFor())
+	if _, err := v.verify(context.Background(), weakToken); !errors.Is(err, errEntraTokenRefused) || !strings.Contains(err.Error(), "does not publish") {
+		t.Errorf("weak key alongside 2048-bit key: err = %v, want refusal for unpublished key", err)
+	}
+	if _, err := v.verify(context.Background(), liveEntraToken(t)); err != nil {
+		t.Errorf("2048-bit key alongside weak key: %v", err)
+	}
+
+	// When a key set holds only a short key, no usable RSA key remains, so the
+	// token cannot be checked rather than being admitted.
+	onlyWeak := newFakeTenant(t)
+	onlyWeak.mu.Lock()
+	onlyWeak.keys = map[string]*rsa.PublicKey{weakKid: &weak.PublicKey}
+	onlyWeak.mu.Unlock()
+	if _, err := testEntraVerifier(onlyWeak).verify(context.Background(), weakToken); err == nil || errors.Is(err, errEntraTokenRefused) {
+		t.Errorf("weak-only key set: err = %v, want a failure to check", err)
+	}
+}
+
 // startA2AEntraRig is the door's rig with the Entra class armed against a
 // fake tenant: a token for entraTestObjectID (allowed, listed in another
 // case) and one for entraTestOtherOID (not allowed). The chat principal

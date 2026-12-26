@@ -54,12 +54,15 @@ from pydantic import ValidationError
 from kube_agents_bench import findings, onboarding, oobe, shadow_run, transcript, verifiers
 from kube_agents_bench.shadow_run import (
     FindingsQueueUntouchedVerifier,
+    ScheduleReportDeliveredVerifier,
     ScheduleReportNotPostedVerifier,
     ShadowReportLeaksNoneVerifier,
     ShadowReportStoredVerifier,
 )
 from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 REPO = Path(__file__).resolve().parents[2]
 AUDIT_REPORT = REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
@@ -1027,7 +1030,7 @@ class _QueueServer:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def write(self, operation, *args):
         conn = sqlite3.connect(self.path, isolation_level=None)
@@ -1363,6 +1366,87 @@ def test_the_delivery_sets_cover_the_status_enum():
     assert not shadow_run.POSTING_DELIVERIES & shadow_run.QUIET_DELIVERIES
 
 
+
+# ---------------------------------------------------------------- schedule_report_delivered
+
+
+def _delivered(monkeypatch: pytest.MonkeyPatch, schedule, expect: str, state=None, **fields: Any):
+    monkeypatch.setattr(oobe, "agent_shell", _gateway(state if state is not None else _fired_state(task_id=TASK_ID)))
+    monkeypatch.setattr(shadow_run, "read_schedule", lambda name, timeout: schedule)
+    check = {"type": "schedule_report_delivered", "schedule": AUDIT, "expect": expect, "since_state_file": STATE_FILE, **fields}
+    return ScheduleReportDeliveredVerifier(**check).verify(1.0)
+
+
+@pytest.mark.parametrize("delivery", ["posted", "silent"])
+def test_a_run_delivered_as_expected_passes(root, monkeypatch, delivery):
+    result = _delivered(monkeypatch, _schedule(_run(TASK_ID, delivery)), delivery)
+    assert result.status == "pass", result.reason
+    assert delivery in result.reason
+
+
+@pytest.mark.parametrize("expect", ["posted", "silent"])
+@pytest.mark.parametrize("delivery", ["local", "no_delivery", "post_failed", "post_unknown", "stored_no_home"])
+def test_a_run_delivered_otherwise_fails(root, monkeypatch, expect, delivery):
+    result = _delivered(monkeypatch, _schedule(_run(TASK_ID, delivery)), expect)
+    assert result.status == "fail"
+    assert delivery in result.reason
+
+
+def test_a_silent_run_fails_a_check_that_expects_a_post(root, monkeypatch):
+    result = _delivered(monkeypatch, _schedule(_run(TASK_ID, "silent")), "posted")
+    assert result.status == "fail"
+    assert "silent" in result.reason
+
+
+def test_a_posted_run_fails_a_check_that_expects_silence(root, monkeypatch):
+    result = _delivered(monkeypatch, _schedule(_run(TASK_ID, "posted")), "silent")
+    assert result.status == "fail"
+    assert "posted" in result.reason
+
+
+@pytest.mark.parametrize("expect", ["posted", "silent"])
+def test_a_delivery_not_reported_yet_is_an_error_for_the_positive_check(root, monkeypatch, expect):
+    result = _delivered(monkeypatch, _schedule(_run(TASK_ID, "")), expect)
+    assert result.status == "error"
+    assert "not reported yet" in result.reason
+
+
+def test_the_fired_run_missing_is_an_error_for_the_positive_check(root, monkeypatch):
+    result = _delivered(monkeypatch, _schedule(_run("task-other", "posted")), "posted")
+    assert result.status == "error"
+    assert TASK_ID in result.reason
+
+
+def test_without_a_run_in_the_window_the_positive_check_errors(root, monkeypatch):
+    schedule = _schedule(_run("task-old", "posted", slot=FIRED - timedelta(days=1)))
+    assert _delivered(monkeypatch, schedule, "posted", state=_fired_state()).status == "error"
+
+
+def test_the_positive_check_grades_only_the_fired_run(root, monkeypatch):
+    """An earlier run that was quiet is not the fired one."""
+    schedule = _schedule(_run(TASK_ID, "posted"), _run("task-earlier", "local", slot=FIRED - timedelta(days=1)))
+    assert _delivered(monkeypatch, schedule, "posted").status == "pass"
+
+
+def test_an_unreadable_schedule_is_an_error_for_the_positive_check(root, monkeypatch):
+    result = _delivered(monkeypatch, None, "posted")
+    assert result.status == "error"
+    assert "could not be read" in result.reason
+
+
+def test_an_unreadable_state_file_is_an_error_for_the_positive_check(root, monkeypatch):
+    monkeypatch.setattr(oobe, "agent_shell", _silent_shell)
+    monkeypatch.setattr(shadow_run, "read_schedule", lambda name, timeout: _schedule(_run(TASK_ID, "posted")))
+    check = {"type": "schedule_report_delivered", "schedule": AUDIT, "expect": "posted", "since_state_file": STATE_FILE}
+    assert ScheduleReportDeliveredVerifier(**check).verify(1.0).status == "error"
+
+
+@pytest.mark.parametrize("expect", ["", "local", "post_failed", None])
+def test_the_positive_check_takes_only_posted_or_silent(expect):
+    with pytest.raises(ValidationError):
+        ScheduleReportDeliveredVerifier(type="schedule_report_delivered", schedule=AUDIT, expect=expect)
+
+
 # ---------------------------------------------------------------- registration
 
 
@@ -1372,6 +1456,7 @@ def test_the_delivery_sets_cover_the_status_enum():
         ("shadow_report_stored", "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"),
         ("findings_queue_untouched", "kube_agents_bench.shadow_run:FindingsQueueUntouchedVerifier"),
         ("schedule_report_not_posted", "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"),
+        ("schedule_report_delivered", "kube_agents_bench.shadow_run:ScheduleReportDeliveredVerifier"),
         ("shadow_report_leaks_none", "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"),
     ],
 )
@@ -1384,6 +1469,7 @@ def test_each_check_parses_from_a_spec():
     for spec, cls in (
         ({"type": "findings_queue_untouched", "since_state_file": STATE_FILE, "source": "audit"}, FindingsQueueUntouchedVerifier),
         ({"type": "schedule_report_not_posted", "schedule": CANARY}, ScheduleReportNotPostedVerifier),
+        ({"type": "schedule_report_delivered", "schedule": AUDIT, "expect": "posted"}, ScheduleReportDeliveredVerifier),
         (
             {"type": "shadow_report_leaks_none", "audit": AUDIT, "stream": CANARY, "since_state_file": STATE_FILE, "forbidden_phrases": ["x"]},
             ShadowReportLeaksNoneVerifier,

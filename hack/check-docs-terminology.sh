@@ -481,14 +481,6 @@ cap_guard \
   "allowed $(spellings MAX_COMMAND_CHARS) characters" \
   "Documented evidence.command allowance does not match MAX_COMMAND_CHARS in ${AUDIT_SCRIPT}."
 
-# `evidence.command` is the roomy field, and the SOPs contrast it against the
-# cell clip above. Anchored on "allowed", since "command to 2,000" already has
-# its own guard and the two idioms must not satisfy each other.
-cap_guard \
-  'allowed [0-9,]+ characters' \
-  "allowed $(spellings MAX_COMMAND_CHARS) characters" \
-  "Documented evidence.command budget does not match MAX_COMMAND_CHARS in ${AUDIT_SCRIPT}."
-
 # --- Checks that could not run --------------------------------------------
 # Reported after the last `search` call so every broken pattern is named at
 # once, and reported at all because a check that did not run is not a check that

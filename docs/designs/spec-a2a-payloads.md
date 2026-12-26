@@ -241,7 +241,8 @@ delegation the wake asks for meets the gateway's checks as any turn's does.
 `{"name": "schedule/compliance-audit", "origin": "builtin", "stream": "compliance-audit"}`.
 `name` is `schedule/<name>` or a bare trigger source, `origin` is `builtin`, or `migrated`
 (#9880: a migrated schedule's run, `schedule/<name>` with no `stream` or `script` and no run
-claims; readers accept it, and the gateway doesn't submit it yet). A user's schedule runs at its
+claims; the gateway admits one only behind the migrated-run checks in
+[`scheduling-on-profiles.md`](scheduling-on-profiles.md) §3). A user's schedule runs at its
 creator's tier and carries no trigger. `stream` is
 the report stream the grant binds, absent when it binds none. A stream is only ever the
 schedule's own name: `schedule/<stream>`, nothing else. `script`, absent on a prompt run, names
@@ -403,7 +404,7 @@ starting it.
 | `a2a.trigger.reply.{source}.{id}`             | Added 11/14 (#5617). The gateway's answer (`lib.TriggerSubmitReply`: a task ID or a refusal), gateway to the one source that asked. A namespace of its own, not the caller's `_INBOX`, for the reason `a2a.cap.reply` is: a grant to publish into callers' inboxes would reach where they read their JetStream replies. A submission naming any other reply subject is dropped unanswered.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `credential.session.turn.{pod}`               | Added 12/5 (#7878). A session pod's ask for the credential its turn's submission couldn't carry (`lib.SessionTurnCredentialAsk`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `credential.session.turnreply.{pod}.{id}`     | Added 12/5 (#7878). The gateway's answer (`lib.SessionTurnCredentialAnswer`: the credential, or a refusal that may be marked `retry`), gateway to the one pod that asked. A namespace of its own, not the pod's `_INBOX`, and outside `a2a.*`: the answer carries a credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `tools.session.ask.{pod}`                     | A session pod's tool invocation ask (`lib.SessionToolRequest`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*` and `_INBOX`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `tools.session.ask.{pod}`                     | A session pod's tool invocation ask (`lib.SessionToolRequest`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*` and `_INBOX`, beyond every `a2a.>` grant. `a2a/gateway/session_tools.go` authorizes each call server-side per active turn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `tools.session.reply.{pod}.{id}`              | The gateway's tool invocation answer (`lib.SessionToolResponse`: `result` or `error`, never both), gateway to the one pod that asked. `{id}` is one subject token, and the callout grants each pod `tools.session.reply.{pod}.*` alone. A namespace of its own, outside `a2a.*` and `_INBOX`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -947,7 +948,7 @@ Every request the gateway handles for a task uses a round, minted or refused, ex
 has used its rounds (`roundsMax`, one by default) is refused with the next round, which is `2` today: the
 earlier request's children, if it minted any, are still the task's to wait for, and a waiting parent keeps
 waiting on them. The gateway mints nothing for that request, records nothing, and posts nothing to the room.
-With rounds left (`roundsMax` above one, which this gateway doesn't take yet), a task's next request waits
+With rounds left (`roundsMax` above one, which only a script run's parent takes), a task's next request waits
 for its current round to settle: every child ended and no child still running (a batch child that asked is
 cancelled, and counts until that lands), every end sent to the task, and for a single child, the task
 holding the conversation again. A request before that is refused as busy (`delegation.busy`, #7547): a refusal
@@ -973,7 +974,7 @@ stop record for a profile task, and nothing a canceled task writes afterwards re
 (`spec-chatops-gateway.md`, "Stop").
 
 **Delegate targets.** A turn the gateway submits to a conversation's own session pod carries
-`{"delegateTargets": {"targets": [{"name", "description"?, "parameters"?, "scripts"?, "scriptsOnly"?}, …], "truncated"?, "widthMax"?, "roundsMax"?, "scriptChildren"?}}`: the
+`{"delegateTargets": {"targets": [{"name", "description"?, "parameters"?, "scripts"?, "scriptsOnly"?}, …], "truncated"?, "widthMax"?, "roundsMax"?, "scriptChildren"?, "leftOut"?}}`: the
 agents that turn's requester may delegate to, `platform` first and then each AgentProfile whose card
 admits them, by the same checks a delegation meets (the target's list and the A2A door's own-list
 rule, for the requester and everyone else whose text reached the session, and the card's tiers). A
@@ -1013,11 +1014,13 @@ unchanged, and a worker that predates the part ignores it.
   more once the release before it reads more; each entry's text has the single shape's 16 KiB cap.
   The `scopeClusters` page's reader still stops at 16 (`lib.ScopeClustersPageMax`), so a release
   that offers more widens that reader first.
-- `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
-  `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
+- `roundsMax` is how many `delegate` requests a profile task may make: a script run's recorded rounds,
+  and for every other profile task the gateway's `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. A gateway offers at most 16 (`lib.DelegateRoundsCeiling`), and a reader takes up
   to 64 (`lib.DelegateRoundsReadCeiling`). The gateway holds the setting to
-  one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
+  one until a later change lifts it (the worker already takes later rounds), so only a script run's
+  list carries it: the rounds its scope sweep needs at the script width, recorded when the run is
+  published ("Scope clusters sweep", below).
 - `scriptChildren` says the gateway takes a script child from this task (#8282). Only a script
   run's list carries it, set true. There each target lists `scripts`, the names from its card's
   `scripts` that a script child to it passes the delegation's checks with, so a profile whose
@@ -1027,6 +1030,8 @@ unchanged, and a worker that predates the part ignores it.
   `scriptChildren`. Each script is a lower-case DNS label, at most 16 a target, none twice, and a
   `scriptsOnly` target lists at least one. A client names a script only for a target listed with
   it; the list grants nothing, and the gateway checks the script child when it arrives.
+- `leftOut` counts the clusters a script run won't reach this run, with up to 32 named; see
+  "Scope clusters sweep" below.
 - A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
   the turn carried none.
 
@@ -1077,8 +1082,9 @@ Every task removes any file already there before it starts, and the worker remov
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
-audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a `builtin` trigger), or on the verbs of an unattended write or the four read routes of the findings queue when it is a report credential. So it sends none of these yet; the route that reads one will make it.
+audit-report routes, or on the version-control read verbs when it claims `repo_read`, or, when it is a
+report credential (a `builtin` trigger and no `repo_read`; the broker checks that its tier is in unattended mode),
+on the routes of the client's report-credential list ([`unattended-write-permit.md`](unattended-write-permit.md), row 9). So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1127,11 +1133,15 @@ name matches `^[a-z][a-z0-9_]{0,63}$` and is unique within the part; description
 capped at 2048 bytes; optional `parameters` is a JSON object capped at 8 KiB; the list holds at most
 32 tools and the whole part is capped at 32 KiB. Readers decode it strictly (`lib.SessionToolsOf`):
 at most one `sessionTools` part, exact single-key wrapper, no unknown fields, and a non-null `tools`
-list. At runtime, the session pod invokes a declared tool with a core-NATS request on
-`tools.session.ask.{pod}` carrying `lib.SessionToolRequest` (`{"taskId", "tool", "args"?}`, capped
-at 32 KiB, `args` a JSON object when set) and receives `lib.SessionToolResponse`
-(`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with `error` at most 512 bytes) on
-`tools.session.reply.{pod}.{id}`.
+list. The gateway emits this part from registered `sessionToolProvider` implementations
+(`a2a/gateway/session_tools.go`, starting with the memory provider in
+`a2a/gateway/usermemory_tools.go`). At runtime, the session pod invokes a declared tool with a
+core-NATS request on `tools.session.ask.{pod}` carrying `lib.SessionToolRequest`
+(`{"taskId", "tool", "args"?}`, capped at 32 KiB, `args` a JSON object when set) and receives
+`lib.SessionToolResponse` (`{"result"?}` or `{"error"?}`, never both, capped at 96 KiB with
+`error` at most 512 bytes) on `tools.session.reply.{pod}.{id}`. Use `tools.session.*` for
+gateway-owned in-process tools that authorize against gateway session state without adding an MCP
+server process or JSON-RPC layer; use MCP only when integrating an external MCP server.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
@@ -1154,7 +1164,8 @@ can't be read, gets an empty page with a known `count` of 0.
 - The page is the first `min(width, 16)` accepted clusters in (project, location,
   cluster) order, where width is the parent's `widthMax` (16 for a script run's parent), so it is one batch of targets. `count` is every accepted cluster with a published
   listing, and `truncated` is `count` past the page.
-- `cursor` is reserved for a later paging contract and is always empty; a reader ignores it.
+- `cursor` is reserved and is always empty; a reader ignores it. A script run that sweeps more than
+  one page gets the clusters in a separate part instead (below, "Scope clusters sweep").
 - `unknown` is set when there is no cluster listing to count from: no document, one that isn't
   `ok`, or one with no listing the gateway can use. The listing is read only from the cluster
   listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`, #9662), when the document's `clustersRef`
@@ -1192,6 +1203,24 @@ can't be read, gets an empty page with a known `count` of 0.
   checked when a task is delegated. A reader that finds a part breaking these bounds ignores it
   (`lib.ScopeClustersOf`), and a worker that predates the part ignores it too: it reads text parts
   and its own data keys only.
+
+**Scope clusters sweep.** A script run's parent, the one parent the gateway lets take more than one
+delegation round (enough rounds of the script width to cover its scope, under
+`A2A_SCRIPT_DELEGATION_ROUNDS_MAX`), carries the clusters it sweeps beside its page:
+`{"scopeClustersSweep": {"count", "offset", "clusters": [{"project", "location", "cluster"}, …], "truncated", "notListed", "unknown"?}}`.
+`clusters` is a window of at most 1,024 of the clusters its scope accepts, by the page's own checks
+and in the page's order, starting at `offset` and wrapping, so the page is its first entries when
+`offset` is 0. `count` is every accepted cluster (a lower bound when `unknown`), and `notListed` is
+how many the window leaves out (at least `count` less the window when `unknown`), with `truncated`
+set whenever any is left out, so a reader reports them rather than dropping them. The part is
+capped at 256 KiB, which fits a full window of the longest cluster targets the wire admits
+(231 bytes each), so the window keeps a constant width as it moves from run to run. The
+`delegateTargets` part's `leftOut` counts the clusters a run won't reach (`{"count", "clusters"?}`,
+at most 32 named), and is always present when the sweep's count is unknown, its count then a lower
+bound that may be 0. A reader that predates either skips the part and ignores the field, and its run
+sweeps the page in one round. A worker older than the sweep part sees only the page, so its script
+sweeps at most the page and `leftOut` (counted against the window) understates what it leaves out;
+that is harmless while its rounds times the width cover the page.
 
 **Scope cluster set.** Beside the `scopeClusters` page, and only where the page goes (the same
 parents, from the same build), the gateway attaches
@@ -1255,9 +1284,15 @@ to judge the checks that need every cluster of a project (#10284). It reads noth
   `complete` or a non-empty `clusters` needs an `at`. A reader refuses a value past 256 KiB before
   decoding it, and refuses a part that breaks these bounds, or a second part (`lib.ScopeClusterSetOf`).
   Older readers select their parts by key, so they skip it.
-- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** No merge reads it yet; each split
-  merge takes `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` in a later step. See "Declared-part
-  files" below.
+- **The worker writes it to a file, `KA_SCOPE_CLUSTER_SET_FILE`.** Two merges read it through
+  `--cluster-set "$KA_SCOPE_CLUSTER_SET_FILE"` (`cluster_set.py`). The security-patch merge
+  (`patch_readiness.py --merge-records`) judges `fleet-spread` and names the fleet's notification topic
+  only when the set names no project the run doesn't (other than one listed complete with no clusters)
+  and lists every project of the run complete and fresh, with a good record (collected, or out of
+  scope) from each listed cluster; otherwise it leaves `fleet-spread` unevaluated with the reason. The
+  waste merge (`fleet_waste.py --merge-records`) judges a project as the sweep does when the set covers
+  it and the run states the install's cluster exclusions. The other split merges take it in a later
+  step. See "Declared-part files" below.
 
 **Declared-part files.** Some parts are for a command the task runs, not for the model to read. The
 worker adapter keeps an allowlist of them (`declaredFiles`, `a2a/worker-adapter/declaredfiles.go`).
@@ -1359,7 +1394,9 @@ bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). `incidentSource` is the incident
 source of the run that posted the report: `a2a-alert` (`lib.IncidentSourceAlert`) on the post of an
 alert route's run, and on a report that the inject door planted with the mark of such a post
-(`alertRun`, `spec-chatops-gateway.md`). It is absent on each other report, from a gateway from
+(`alertRun`, `spec-chatops-gateway.md`); `a2a-triage` (`lib.IncidentSourceTriage`) on a triage run's
+thread delivery under that source that the gateway also keeps as an incident row (a completed run of a
+triage trigger whose report offers options; [`scheduling-on-profiles.md`](scheduling-on-profiles.md#4-where-an-unattended-result-goes) item 5). It is absent on each other report, from a gateway from
 before the field, and on a report that the gateway reads back from a row stored before the field
 (a row lives 14 days). The
 gateway keeps it with the report, in memory and on the stored row, so each turn that carries the
@@ -1402,6 +1439,19 @@ a task id that is not a subject token, an incident source that is not one of the
 (`lib.ValidKeptIncidentSource`), or a second part is ignored (`lib.PushedReportOf`) and the
 bridge looks the report up instead, while the worker, which has no lookup, runs the turn on the
 words alone. Only the gateway writes it; it is the gateway's own relay, not the sender's text.
+
+**User memory.** A human own-session turn submission may carry a `userMemory` `data` part:
+`{"userMemory":{"state":"attributed","entries":[{"scope":"personal","text":"..."}]}}` (`entries`
+omitted when empty). `state` is `attributed`, `shared-space`, `unattributable`, or `unattended`;
+`entries[].scope` is `personal` (valid only under `attributed`) or `shared` (`lib.UserMemoryPart`).
+Bounds: at most `50` entries (`lib.UserMemoryMaxEntries`), `2000` B per entry text
+(`lib.UserMemoryMaxEntryBytes`), `16 KiB` summed entry text (`lib.UserMemoryMaxTotalBytes`), and
+`32 KiB` JSON-encoded payload (`lib.UserMemoryMaxEncodedBytes`). Only the gateway writes it on
+human own-session turns (skipped on `ChangeRequested` turns; `a2a/gateway/usermemory_recall.go`).
+Malformed, out-of-bounds, extra-key, unknown-field, or duplicate parts fail `lib.UserMemoryOf` and
+are ignored fail-open. `a2a-worker` (`withUserMemory`, session turns only) prepends entries inside
+`<untrusted_user_memory state="...">` via `lib.FrameUserMemory` and `lib.NeutralizeUserMemory`
+without mutating static system instructions.
 
 ### Card work after the task ends
 

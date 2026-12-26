@@ -15,21 +15,35 @@
 
 """Unit tests for the deterministic k8s-event-watcher daily activity summary."""
 
+import base64
 import contextlib
 import datetime
 import io
+import json
 import os
 import re
+import socketserver
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
+# Script mode publishes its run with the fleet-audit store client, which the
+# worker image ships beside it (as test_sa_role_watch.py imports it).
+sys.path.append(str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
-import eod_report_generator
+import audit_report_store  # noqa: E402
+import eod_report_generator  # noqa: E402
+import gitops_workspace  # noqa: E402
+import report_status  # noqa: E402
 from eod_report_generator import (
     LISTED_SEVERITIES,
     filter_and_aggregate_events,
@@ -2105,6 +2119,856 @@ class TestTheLoaderReadsTheExcludedMarker(unittest.TestCase):
     def test_the_column_name_matches_the_writer(self):
         source = (Path(__file__).resolve().parent / "session_kv_server.py").read_text()
         self.assertIn('("excluded", "excluded INTEGER NOT NULL DEFAULT 0")', source)
+
+
+# The read session_kv_server.list_events makes, without the INDEXED BY its
+# ledger's index allows: TestScriptMode's stand-in broker serves the same rows
+# from the same database, and test_the_stand_in_reads_as_the_server_reads pins
+# the copy to the server's statement.
+SERVER_EVENTS_WHERE = "WHERE created_at >= ? AND id > ? AND reason NOT IN (?, ?) ORDER BY id ASC LIMIT ?"
+SERVER_TOLERATED = (("delivery_error", ""), ("duplicate_of", None), ("excluded", 0))
+TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
+
+
+def credential_claims(credential):
+    """The `nats` claims of an unsigned task credential, as the broker reads them once verified."""
+    payload = credential.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["nats"]
+
+
+class LedgerBroker:
+    """The broker's events read as the script sees it, served from a ledger database.
+
+    It answers the route as Session KV's GET /v1/events would through the
+    listener: the window from `since`, oldest first, from `since_id`, at most
+    `limit` rows, with `truncated` and `next_since_id`. `answers` replaces the
+    page with (status, body) pairs, one per request, for the failure cases.
+
+    It also takes the report store's two writes a script run makes, a ring
+    entry (PUT .../runs/<stamp>) and `latest` (PUT .../latest), as the broker
+    and the listener do for a built-in schedule's task: only on the stream its
+    credential's trigger names (else 403, credential_proxy.report_write_permitted),
+    a body over the listener's cap is 413 (audit_report_store.REPORT_MAX_BYTES),
+    `latest` must be a byte copy of a ring entry, and each write is stamped
+    with its writer, `builtin-schedule:<stream>:<task>`
+    (credential_proxy.report_writer_for). `store_answers` replaces a write's
+    answer with (status, body) pairs, one per write.
+    """
+
+    def __init__(self, db_path, answers=None, store_answers=None):
+        self.db_path = db_path
+        self.answers = list(answers or [])
+        self.store_answers = list(store_answers or [])
+        self.seen = []
+        # (path, body, writer), in the order written.
+        self.writes = []
+        broker = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_PUT(self):  # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                credential = self.headers.get(TASK_CREDENTIAL_HEADER)
+                broker.seen.append((self.path, credential, self.headers.get("Authorization")))
+                if broker.store_answers:
+                    return self.answer(*broker.store_answers.pop(0))
+                parts = self.path.split("/")
+                if parts[:3] != ["", "v1", "audit-reports"] or len(parts) not in (6, 7):
+                    return self.answer(404, {"error": "not found"})
+                if not credential:
+                    return self.answer(403, {"rule": "report.no-task"})
+                nats = credential_claims(credential)
+                trigger = nats.get("trigger") or {}
+                if trigger.get("origin") != "builtin" or trigger.get("name") != f"schedule/{parts[3]}":
+                    return self.answer(403, {"rule": "report.trigger-stream"})
+                if len(body) > audit_report_store.REPORT_MAX_BYTES:
+                    return self.answer(413, {"error": "the body is over the cap"})
+                if parts[5:] == ["latest"] and body not in [b for _, b, _ in broker.writes]:
+                    return self.answer(409, {"error": "latest is not a copy of a ring entry"})
+                broker.writes.append((self.path, body, f"builtin-schedule:{parts[3]}:{nats['task']}"))
+                self.send_response(204)
+                self.end_headers()
+
+            def answer(self, status, body):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):  # noqa: N802
+                broker.seen.append((self.path, self.headers.get(TASK_CREDENTIAL_HEADER), self.headers.get("Authorization")))
+                if broker.answers:
+                    return self.answer(*broker.answers.pop(0))
+                route, _, query = self.path.partition("?")
+                if route != "/v1/helpers/eod-event-watcher-daily-report/events":
+                    return self.answer(404, {"error": "not found"})
+                params = dict(urllib.parse.parse_qsl(query, strict_parsing=True))
+                since_id, limit = int(params.get("since_id", 0)), int(params.get("limit", 500))
+                conn = sqlite3.connect(broker.db_path)
+                conn.row_factory = sqlite3.Row
+                try:
+                    cursor = conn.execute(
+                        "SELECT * FROM intercepted_events " + SERVER_EVENTS_WHERE,
+                        (params["since"], since_id, eod_report_generator.DRIFT_LEDGER_REASON,
+                         eod_report_generator.STALL_LEDGER_REASON, limit + 1),
+                    )
+                    present = {c[0] for c in cursor.description}
+                    rows = cursor.fetchall()
+                finally:
+                    conn.close()
+                events = [
+                    {
+                        **{k: row[k] for k in row.keys() if k not in dict(SERVER_TOLERATED)},
+                        **{k: (row[k] if k in present else absent) for k, absent in SERVER_TOLERATED},
+                    }
+                    for row in rows[:limit]
+                ]
+                self.answer(200, {
+                    "events": events,
+                    "truncated": len(rows) > limit,
+                    "next_since_id": max([since_id] + [e["id"] for e in events]),
+                })
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def reset(self, store_answers=None):
+        """Forget what was seen and written, for another run on the same listener."""
+        self.seen.clear()
+        self.writes.clear()
+        self.store_answers = list(store_answers or [])
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class StallingBroker:
+    """A broker on 127.0.0.1 that answers its first requests with ``pages``
+    (one JSON body each, in order) and then accepts each request and never
+    answers. A held connection is closed at close() or after HOLD_SECONDS, so
+    a read with no bound ends in a closed connection, which the tests tell
+    apart from a timeout by its message, instead of hanging the suite."""
+
+    HOLD_SECONDS = 10
+
+    def __init__(self, pages=()):
+        self.pages = list(pages)
+        self.released = threading.Event()
+        # Set once a request the broker will never answer has been read and
+        # its path recorded, so a test can wait for that instead of for time.
+        self.stalled = threading.Event()
+        self.paths = []
+        broker = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline().decode("latin-1")
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                broker.paths.append(line.split(" ")[1] if line.count(" ") >= 2 else "")
+                if not broker.pages:
+                    broker.stalled.set()
+                    broker.released.wait(broker.HOLD_SECONDS)
+                    return
+                body = json.dumps(broker.pages.pop(0)).encode()
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                    b"Connection: close\r\n\r\n" % len(body) + body
+                )
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# A stalled read's bound in the tests: far below StallingBroker.HOLD_SECONDS,
+# so a read that times out is told apart from one the broker's close ended.
+STALL_TIMEOUT = 0.3
+
+
+def report_credential():
+    """A report credential of the recap script's built-in run, as the worker hands it over (unsigned)."""
+    def segment(value):
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+    script = "eod-event-watcher-daily-report"
+    nats = {"type": "task", "task": "task-1", "tier": "unattended", "trigger": {
+        "name": f"schedule/{script}", "origin": "builtin", "stream": script, "script": script}}
+    return f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+
+
+class TestScriptMode(unittest.TestCase):
+    """Script mode reads the window through the broker, and the same rows give the same report."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = os.path.join(self.tmp.name, "session_kv.db")
+        conn = sqlite3.connect(self.db)
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE intercepted_events (
+                    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster        TEXT NOT NULL DEFAULT '',
+                    namespace      TEXT NOT NULL DEFAULT '',
+                    workload       TEXT NOT NULL DEFAULT '',
+                    object_uid     TEXT NOT NULL DEFAULT '',
+                    object_kind    TEXT NOT NULL DEFAULT '',
+                    reason         TEXT NOT NULL DEFAULT '',
+                    message        TEXT NOT NULL DEFAULT '',
+                    severity       TEXT NOT NULL DEFAULT '',
+                    occurrences    INTEGER NOT NULL DEFAULT 1,
+                    notified       INTEGER NOT NULL DEFAULT 0,
+                    created_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    delivery_error TEXT NOT NULL DEFAULT '',
+                    duplicate_of   INTEGER,
+                    excluded       INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            # The index session_kv_server.init_db makes, which both reads walk:
+            # the database read backwards, so a tie on created_at is the
+            # higher id first.
+            conn.execute("CREATE INDEX idx_intercepted_events_created_at ON intercepted_events (created_at)")
+            rows = [
+                # cluster, ns, workload, uid, reason, message, severity, occurrences, notified, age, delivery_error, duplicate_of, excluded
+                ("", "prod", "api", "u1", "BackOff", "first message", "Info", 1, 0, "-2 hours", "", None, 0),
+                ("", "prod", "api", "u2", "BackOff", "second message", "Info", 1, 0, "-2 hours", "", None, 0),
+                ("", "prod", "api", "u3", "BackOff", "third message", "Info", 1, 0, "-3 hours", "", None, 0),
+                ("other", "prod", "web", "u4", "Pulled", "image pulled", "Info", 1, 0, "-4 hours", "", None, 0),
+                ("", "prod", "db", "u5", "OOMKilled", "oom", "Critical", 1, 1, "-5 hours", "", None, 0),
+                ("", "prod", "db", "u6", "OOMKilled", "oom", "Critical", 1, 0, "-5 hours", "", None, 0),
+                ("", "prod", "db", "u7", "OOMKilled", "oom", "Critical", 1, 0, "-6 hours", "chat refused", None, 0),
+                ("", "prod", "db", "u8", "OOMKilled", "oom", "Critical", 1, 0, "-6 hours", "", 5, 0),
+                ("", "prod", "cache", "u9", "BackOff", "headless", "Warning", 1, 2, "-7 hours", "", None, 0),
+                ("", "kube-system", "dns", "u10", "BackOff", "kube noise", "Info", 1, 0, "-7 hours", "", None, 0),
+                ("", "payments", "pay", "u11", "BackOff", "muted", "Warning", 4, 0, "-8 hours", "", None, 1),
+                ("", "prod", "gone", "u12", "BackOff", "out of window", "Info", 1, 0, "-30 hours", "", None, 0),
+                ("", "prod", "drifted", "u13", eod_report_generator.DRIFT_LEDGER_REASON, "drift", "Warning", 1, 1, "-2 hours", "", None, 0),
+                ("", "prod", "stalled", "u14", eod_report_generator.STALL_LEDGER_REASON, "stall", "Warning", 1, 1, "-2 hours", "", None, 0),
+            ] + [
+                ("", "batch", f"job-{i}", f"j{i}", "Completed", f"done {i}", "Info", 1, 0, f"-{9 + i % 3} hours", "", None, 0)
+                for i in range(14)
+            ]
+            for r in rows:
+                conn.execute(
+                    "INSERT INTO intercepted_events (cluster, namespace, workload, object_uid, object_kind, reason, "
+                    "message, severity, occurrences, notified, created_at, delivery_error, duplicate_of, excluded) "
+                    "VALUES (?, ?, ?, ?, 'Pod', ?, ?, ?, ?, ?, datetime('now', ?), ?, ?, ?)",
+                    r,
+                )
+            # Two rows of one second, inserted out of id order relative to an older one.
+            conn.execute(
+                "UPDATE intercepted_events SET created_at = (SELECT created_at FROM intercepted_events WHERE id = 1) "
+                "WHERE id IN (2, 3)"
+            )
+        conn.close()
+        Path(self.tmp.name, "task-token").write_text(report_credential())
+        Path(self.tmp.name, "broker-token").write_text("broker-token\n")
+        self.env = {
+            "CREDENTIAL_PROXY_TASK_TOKEN_FILE": str(Path(self.tmp.name, "task-token")),
+            "CREDENTIAL_PROXY_TOKEN_FILE": str(Path(self.tmp.name, "broker-token")),
+        }
+        # The install's report-store key, as the broker reads it: no repository
+        # registered is no_forge (gitops_workspace.report_publish_repository).
+        self.publish_repo = None
+        patcher = mock.patch.object(gitops_workspace, "report_publish_repository", lambda: self.publish_repo)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def broker(self, answers=None, store_answers=None):
+        broker = LedgerBroker(self.db, answers, store_answers)
+        self.addCleanup(broker.close)
+        return broker
+
+    def run_once(self, broker, dry_run="", **env):
+        """One script run against `broker`: (exit status, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": dry_run, **env}):
+            code = eod_report_generator.run_script(out, err)
+        return code, out.getvalue(), err.getvalue()
+
+    def stored(self, broker):
+        """The run's two writes, checked to be the ring entry then `latest`, the
+        same bytes, on one stream and key: (stream, key, ring name, writer, body)."""
+        self.assertEqual(2, len(broker.writes), broker.writes)
+        (ring_path, ring_body, writer), (latest_path, latest_body, latest_writer) = broker.writes
+        _, _, _, stream, key, runs, name = ring_path.split("/")
+        self.assertEqual("runs", runs)
+        self.assertEqual(f"/v1/audit-reports/{stream}/{key}/latest", latest_path)
+        self.assertEqual(ring_body, latest_body)
+        self.assertEqual(writer, latest_writer)
+        return stream, key, name, writer, json.loads(ring_body)
+
+    def through_broker(self, broker, **kwargs):
+        problems = []
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()):
+            events = eod_report_generator.load_events_through_broker(broker.url, problems=problems, **kwargs)
+        return events, problems
+
+    def test_the_same_rows_give_the_same_report(self):
+        broker = self.broker()
+        for page in (500, 4, 1):
+            with self.subTest(page=page), mock.patch.object(eod_report_generator, "EVENTS_PAGE_LIMIT", page):
+                broker.seen.clear()
+                direct_problems, broker_events = [], None
+                direct = load_intercepted_events(self.db, window_hours=24, problems=direct_problems)
+                broker_events, problems = self.through_broker(broker, window_hours=24)
+                self.assertEqual(([], []), (direct_problems, problems))
+                self.assertEqual(direct, broker_events)
+                self.assertEqual(
+                    recap(direct, window_hours=24)[1],
+                    recap(broker_events, window_hours=24)[1],
+                )
+                # The window's 25 rows in pages of `page`: an answer is
+                # truncated only while a row is left after it.
+                self.assertEqual(25, len(direct))
+                self.assertEqual(-(-25 // page), len(broker.seen))
+        self.assertNotIn("gone", [e["workload"] for e in broker_events])
+        self.assertNotIn("drifted", [e["workload"] for e in broker_events])
+        # Three rows of one second in one group: the newest id's message, as the database read gives it.
+        self.assertIn("*Issue:* third message", recap(broker_events)[1])
+
+    def test_the_reads_carry_the_credential_and_the_three_parameters_alone(self):
+        broker = self.broker()
+        now = datetime.datetime(2026, 12, 21, 21, 0, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(eod_report_generator, "EVENTS_PAGE_LIMIT", 10):
+            self.through_broker(broker, now=now)
+        self.assertEqual(3, len(broker.seen))
+        for i, (path, credential, authorization) in enumerate(broker.seen):
+            route, _, query = path.partition("?")
+            self.assertEqual("/v1/helpers/eod-event-watcher-daily-report/events", route)
+            pairs = urllib.parse.parse_qsl(query, strict_parsing=True)
+            self.assertEqual(["since", "since_id", "limit"], [name for name, _ in pairs])
+            # Monday: the window reaches back over the weekend.
+            self.assertEqual("2026-12-18 21:00:00", dict(pairs)["since"])
+            self.assertEqual("10", dict(pairs)["limit"])
+            self.assertEqual(report_credential(), credential)
+            self.assertEqual("Bearer broker-token", authorization)
+        self.assertEqual("0", dict(urllib.parse.parse_qsl(broker.seen[0][0].partition("?")[2]))["since_id"])
+
+    def test_a_refused_read_is_the_read_failure_card(self):
+        for answer, want in (
+            ((503, {"detail": "the events ledger cannot be read"}), "HTTP 503: the events ledger cannot be read"),
+            ((403, {"rule": "caller.eod-report-route", "message": "This read is the weekday recap helper script's"}), "HTTP 403"),
+            ((502, {"error": "the findings listener failed\n`oops`"}), "HTTP 502: the findings listener failed oops"),
+            ((200, {"events": "no"}), "not a page of the events ledger"),
+            ((200, {"events": [{"id": "1"}], "truncated": False, "next_since_id": 1}), "not a page of the events ledger"),
+            ((200, {"events": [], "truncated": True, "next_since_id": 0}), "cursor did not advance"),
+        ):
+            with self.subTest(answer=answer):
+                events, problems = self.through_broker(self.broker([answer]))
+                self.assertEqual([], events)
+                self.assertEqual(1, len(problems))
+                self.assertIn(want, problems[0])
+                self.assertTrue(problems[0].startswith("`/v1/helpers/eod-event-watcher-daily-report/events` — "))
+                _, report = recap(events, problems=problems)
+                self.assertTrue(report.startswith("🔴"))
+                self.assertIn("could not read the event ledger", report)
+
+    def test_a_partly_read_window_is_no_window(self):
+        page = {"events": [{"id": 1, "created_at": "2026-12-18 22:00:00", "reason": "BackOff", "severity": "Info"}],
+                "truncated": True, "next_since_id": 1}
+        events, problems = self.through_broker(self.broker([(200, page), (503, {"detail": "busy"})]))
+        self.assertEqual([], events)
+        self.assertIn("HTTP 503: busy", problems[0])
+
+    def test_a_cursor_that_does_not_advance_is_no_window(self):
+        row = {"id": 5, "created_at": "2026-12-18 22:00:00", "reason": "BackOff", "severity": "Info"}
+        page = {"events": [row], "truncated": True, "next_since_id": 5}
+        events, problems = self.through_broker(self.broker([(200, page), (200, page)]))
+        self.assertEqual([], events)
+        self.assertIn("the broker's cursor did not advance", problems[0])
+
+    def test_a_window_past_the_page_cap_is_no_window(self):
+        def page(n):
+            return (200, {"events": [{"id": n, "created_at": "2026-12-18 22:00:00", "reason": "BackOff", "severity": "Info"}],
+                          "truncated": True, "next_since_id": n})
+        with mock.patch.object(eod_report_generator, "EVENTS_MAX_PAGES", 2):
+            events, problems = self.through_broker(self.broker([page(1), page(2), page(3)]))
+        self.assertEqual([], events)
+        self.assertIn("more than 2 pages", problems[0])
+
+    def test_a_connection_cut_mid_answer_is_the_read_failure_card(self):
+        # http.client raises these out of the response, outside urllib's
+        # URLError wrapping and not as an OSError.
+        import http.client
+        import urllib.error
+
+        class Cut:
+            def __init__(self, exc):
+                self.exc = exc
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, *args):
+                raise self.exc
+
+        def refused(body_exc):
+            err = urllib.error.HTTPError("http://broker/x", 503, "busy", {}, None)
+            err.read = lambda *a: (_ for _ in ()).throw(body_exc)
+            err.close = lambda: None
+            return err
+
+        cases = (
+            ("a body cut short", lambda req, **kw: Cut(http.client.IncompleteRead(b"{", 10))),
+            ("a malformed status line", lambda req, **kw: (_ for _ in ()).throw(http.client.BadStatusLine("x"))),
+            ("a refusal whose body is cut short", lambda req, **kw: (_ for _ in ()).throw(refused(http.client.IncompleteRead(b"{", 10)))),
+        )
+        import credential_proxy_client
+        for name, opener in cases:
+            with self.subTest(name), mock.patch.object(credential_proxy_client, "open_broker_request", opener):
+                events, problems = self.through_broker(self.broker())
+                self.assertEqual([], events)
+                self.assertEqual(1, len(problems))
+
+    def stalling_broker(self, pages=()):
+        broker = StallingBroker(pages)
+        self.addCleanup(broker.close)
+        return broker
+
+    def test_a_broker_that_stops_answering_fails_the_read_on_time(self):
+        broker = self.stalling_broker()
+        with mock.patch.object(eod_report_generator, "EVENTS_READ_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([], events)
+        self.assertEqual(1, len(problems))
+        self.assertIn("/v1/helpers/eod-event-watcher-daily-report/events", problems[0])
+        self.assertIn(f"the broker did not answer within {STALL_TIMEOUT:g}s", problems[0])
+
+    def test_a_stall_on_a_later_page_fails_the_whole_window(self):
+        import credential_proxy_client
+
+        # Page 1 has to answer, so it keeps the module's bound; only page 2,
+        # the read meant to stall, gets STALL_TIMEOUT.
+        real, calls = credential_proxy_client.open_broker_request, []
+
+        def stall_bound_on_the_second_read(request, **kwargs):
+            calls.append(kwargs.get("read_timeout"))
+            if len(calls) > 1:
+                kwargs["read_timeout"] = STALL_TIMEOUT
+            return real(request, **kwargs)
+
+        first = {"events": [{"id": 1, "created_at": "2026-12-23 10:00:00"}], "truncated": True, "next_since_id": 1}
+        broker = self.stalling_broker([first])
+        with mock.patch.object(credential_proxy_client, "open_broker_request", stall_bound_on_the_second_read):
+            events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([eod_report_generator.EVENTS_READ_TIMEOUT_SECONDS] * 2, calls)
+        # The client's bound runs whether or not the handler has reached page
+        # 2 yet; wait for the broker to have read it before counting paths.
+        self.assertTrue(broker.stalled.wait(30), "the broker never read page 2's request")
+        self.assertEqual(2, len(broker.paths))
+        self.assertEqual([], events)
+        self.assertIn("did not answer", problems[0])
+
+    def test_a_stall_while_sending_is_a_timeout_too(self):
+        # urllib wraps only the send, as a URLError whose reason is the
+        # TimeoutError; a stall while the answer is read raises it bare (the
+        # real-socket tests above).
+        import urllib.error
+
+        import credential_proxy_client
+
+        def stalled_send(request, **kwargs):
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+        with mock.patch.object(credential_proxy_client, "open_broker_request", stalled_send):
+            events, problems = self.through_broker(self.broker(), window_hours=24)
+        self.assertEqual([], events)
+        self.assertIn("did not answer within", problems[0])
+
+    def test_each_page_read_carries_the_recap_read_bound(self):
+        import credential_proxy_client
+
+        real, bounds = credential_proxy_client.open_broker_request, []
+
+        def recording(request, **kwargs):
+            bounds.append(kwargs.get("read_timeout"))
+            return real(request, **kwargs)
+
+        broker = self.broker()
+        with mock.patch.object(eod_report_generator, "EVENTS_PAGE_LIMIT", 4), \
+                mock.patch.object(credential_proxy_client, "open_broker_request", recording):
+            events, problems = self.through_broker(broker, window_hours=24)
+        self.assertEqual([], problems)
+        self.assertTrue(events)
+        self.assertGreater(len(bounds), 1)
+        self.assertEqual({eod_report_generator.EVENTS_READ_TIMEOUT_SECONDS}, set(bounds))
+
+    def test_a_stalled_broker_gives_the_read_failure_card(self):
+        broker = self.stalling_broker()
+        env = {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true"}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(eod_report_generator, "EVENTS_READ_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+        self.assertIn("could not read the event ledger", out.getvalue())
+        self.assertIn("did not answer", out.getvalue())
+        self.assertNotIn("🟢", out.getvalue())
+
+    def test_no_broker_is_the_read_failure_card(self):
+        # A refused connection, raised by the opener rather than by connecting
+        # to a port this test freed: another listener could take a freed port
+        # first (.agents/rules/test_flakes.md).
+        broker = self.broker()
+        url = broker.url
+
+        def refused(request, *, read_timeout=None):
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+        import credential_proxy_client
+
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(credential_proxy_client, "open_broker_request", refused):
+            problems = []
+            self.assertEqual([], eod_report_generator.load_events_through_broker(url, window_hours=24, problems=problems))
+        self.assertIn("the broker could not be read", problems[0])
+
+    def test_the_run_prints_the_report_and_publishes_it_on_its_own_stream(self):
+        stream = "eod-event-watcher-daily-report"
+        broker = self.broker()
+        for dry_run in ("", "false", "0", "no"):
+            for repo, key in ((None, "no_forge%2Flocal"), ("acme/gitops", "acme%2Fgitops")):
+                with self.subTest(dry_run=dry_run, repo=repo):
+                    self.publish_repo = repo
+                    broker.reset()
+                    code, out, err = self.run_once(broker, dry_run)
+                    self.assertEqual((0, ""), (code, err))
+                    self.assertIn("k8s-event-watcher Daily Activity Recap", out)
+                    self.assertIn("third message", out)
+                    got_stream, got_key, name, writer, body = self.stored(broker)
+                    self.assertEqual((stream, key), (got_stream, got_key))
+                    self.assertEqual(f"builtin-schedule:{stream}:task-1", writer)
+                    self.assertEqual(out.rstrip("\n").split("\n"), body["lines"])
+                    self.assertEqual(
+                        {"audit_id": stream, "repo": repo or "no_forge/local", "run_id": "task-1",
+                         "outcome": "ok", "silent_ok": False},
+                        {k: body[k] for k in ("audit_id", "repo", "run_id", "outcome", "silent_ok")},
+                    )
+                    self.assertNotIn("shadow", body)
+                    self.assertNotIn("failure", body)
+                    self.assertNotIn("lines_truncated", body)
+                    # One clock reading names the ring entry and its finished_at
+                    # (report_status._newer_ring_entry reads a later name as a
+                    # run whose latest did not land).
+                    finished = datetime.datetime.fromisoformat(body["finished_at"])
+                    self.assertEqual(finished.strftime(report_status.RUN_STAMP_FORMAT), name)
+                    # Every write carries the task credential the broker binds the stream to.
+                    puts = [seen for seen in broker.seen if seen[0].startswith("/v1/audit-reports/")]
+                    self.assertEqual(2, len(puts))
+                    self.assertTrue(all(c == report_credential() and a == "Bearer broker-token" for _, c, a in puts))
+
+    def test_a_canary_run_is_stored_as_a_shadow_run_and_prints_the_same_recap(self):
+        broker = self.broker()
+        _, live_out, _ = self.run_once(broker, "false")
+        for dry_run in ("true", "1", "yes", " TRUE "):
+            with self.subTest(dry_run=dry_run):
+                broker.reset()
+                code, out, err = self.run_once(broker, dry_run)
+                self.assertEqual((0, "", live_out), (code, err, out))
+                *_, body = self.stored(broker)
+                self.assertIs(True, body["shadow"])
+                self.assertEqual("ok", body["outcome"])
+                self.assertEqual(out.rstrip("\n").split("\n"), body["lines"])
+
+    def test_a_failed_read_is_stored_as_a_failed_run(self):
+        broker = self.broker(answers=[(503, {"detail": "the events ledger cannot be read"})])
+        code, out, err = self.run_once(broker, "true")
+        self.assertEqual(0, code)
+        self.assertTrue(out.startswith("🔴"), out)
+        self.assertIn("could not read the event ledger", out)
+        *_, body = self.stored(broker)
+        self.assertEqual(report_status.FAILED_OUTCOME, body["outcome"])
+        self.assertEqual("read", body["failure"]["stage"])
+        self.assertIn("HTTP 503: the events ledger cannot be read", body["failure"]["detail"])
+        self.assertEqual(out.rstrip("\n").split("\n"), body["lines"])
+        self.assertIs(True, body["shadow"])
+        # The projection status views read carries the failure.
+        self.assertTrue(report_status.run_failed(body))
+
+    def test_a_store_that_cannot_be_written_still_prints_the_same_recap(self):
+        """Delivery parity: the recap's stdout is what a live row posts, so a
+        store write that fails changes nothing printed and not the exit status;
+        stderr says why, holding nothing of a row."""
+        broker = self.broker()
+        _, want, _ = self.run_once(broker)
+        self.assertEqual(2, len(broker.writes))
+
+        class NoStore:
+            def open(self, request, timeout=None):
+                raise OSError("connection refused")
+
+        def unusable_key():
+            raise RuntimeError("managed_repos holds a value this image cannot use")
+
+        untriggered = Path(self.tmp.name, "untriggered-token")
+        claims = credential_claims(report_credential())
+        del claims["trigger"]
+
+        def segment(value):
+            return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+
+        untriggered.write_text(f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': claims})}.c2ln")
+        cases = (
+            ("the ring entry refused", [(403, {"rule": "report.repository-key"})], {}, None, "HTTP 403"),
+            ("latest refused", [(200, {}), (413, {"error": "too large"})], {}, None, "HTTP 413"),
+            ("the store unavailable", [(503, {"error": "down"})], {}, None, "unavailable"),
+            ("no answer at all", [], {}, (report_status, "_broker_opener", lambda: NoStore()), "connection refused"),
+            ("the store key unreadable", [], {}, (gitops_workspace, "report_publish_repository", unusable_key), "managed_repos"),
+            ("no built-in schedule trigger", [], {"CREDENTIAL_PROXY_TASK_TOKEN_FILE": str(untriggered)}, None, "built-in schedule"),
+        )
+        for name, store_answers, env, patch, reason in cases:
+            with self.subTest(name):
+                broker.reset(store_answers)
+                with mock.patch.object(*patch) if patch else contextlib.nullcontext():
+                    code, out, err = self.run_once(broker, **env)
+                self.assertEqual((0, want), (code, out))
+                self.assertIn("eod_report_generator: the run's ring entry and latest were not written", err)
+                self.assertIn(reason, err)
+                self.assertEqual(1, len(err.strip().splitlines()), err)
+                for row_text in ("third message", "prod/api", "image pulled", "BackOff"):
+                    self.assertNotIn(row_text, err)
+
+    def test_the_recap_is_printed_before_the_store_is_written(self):
+        """Printed first, so nothing the store does (a hang, a crash) can hold
+        back or change what a live row posts."""
+        broker = self.broker()
+        out, err = io.StringIO(), io.StringIO()
+        at_write = []
+        real = report_status.BrokerReportStore.write_run
+
+        def write_run(store, *args):
+            at_write.append(out.getvalue())
+            return real(store, *args)
+
+        with mock.patch.object(report_status.BrokerReportStore, "write_run", write_run), \
+                mock.patch.dict(os.environ, {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true"}):
+            self.assertEqual(0, eod_report_generator.run_script(out, err))
+        self.assertEqual([out.getvalue()], at_write)
+        self.assertIn("third message", at_write[0])
+
+    def test_the_stored_lines_stop_where_the_worker_cuts_the_output(self):
+        """The worker posts at most its stdout cap of a script's output, so the
+        record keeps no more of the recap than that: the first bytes up to the
+        cap, marked lines_truncated. What prints is unchanged."""
+        broker = self.broker()
+        _, whole, _ = self.run_once(broker)
+        cap = 200
+        self.assertGreater(len(whole.encode("utf-8")), cap)
+        with mock.patch.object(eod_report_generator, "SCRIPT_STDOUT_CAP_BYTES", cap):
+            broker.reset()
+            code, out, err = self.run_once(broker)
+        self.assertEqual((0, "", whole), (code, err, out))
+        body = json.loads(broker.writes[0][1])
+        self.assertIs(True, body["lines_truncated"])
+        kept = "\n".join(body["lines"])
+        self.assertLessEqual(len(kept.encode("utf-8")), cap)
+        self.assertTrue(whole.startswith(kept), kept)
+        self.assertGreater(len(kept), 0)
+
+    def test_a_recap_whose_printed_line_passes_the_cap_is_marked_cut(self):
+        """print adds a newline, so a recap of exactly the cap prints one byte
+        past it and the worker marks the post truncated: the record says so too."""
+        cap = eod_report_generator.SCRIPT_STDOUT_CAP_BYTES
+        _, cut = eod_report_generator.posted_text("x" * cap)
+        self.assertTrue(cut)
+        text, cut = eod_report_generator.posted_text("x" * (cap - 1))
+        self.assertEqual(("x" * (cap - 1), False), (text, cut))
+
+    def test_the_stdout_cap_is_the_workers(self):
+        go = (REPO_ROOT / "a2a" / "worker-adapter" / "script.go").read_text()
+        self.assertIn("scriptStdoutCap = 64 << 10", go)
+        self.assertEqual(64 << 10, eod_report_generator.SCRIPT_STDOUT_CAP_BYTES)
+
+    def test_a_run_without_time_left_for_the_store_writes_no_record(self):
+        """The worker drops a script's stdout once it runs past its entry's
+        timeout, so a run that hasn't the time for two store requests left
+        skips the record rather than risk the recap: one line on stderr, the
+        recap printed the same."""
+        broker = self.broker()
+        _, want, _ = self.run_once(broker)
+        with mock.patch.object(eod_report_generator, "SCRIPT_TIMEOUT_S", eod_report_generator.PUBLISH_RESERVE_S - 1):
+            broker.reset()
+            code, out, err = self.run_once(broker)
+        self.assertEqual((0, want), (code, out))
+        self.assertEqual([], broker.writes)
+        self.assertIn("not written", err)
+        self.assertIn("time", err)
+        self.assertEqual(1, len(err.strip().splitlines()), err)
+
+    def test_the_timeout_is_the_profile_entrys(self):
+        chart = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "profiles.yaml").read_text()
+        entry = re.search(r'- name: eod-event-watcher-daily-report\n\s+path: [^\n]+\n\s+timeoutSeconds: (\d+)', chart)
+        self.assertIsNotNone(entry)
+        self.assertEqual(int(entry.group(1)), eod_report_generator.SCRIPT_TIMEOUT_S)
+        self.assertGreaterEqual(eod_report_generator.PUBLISH_RESERVE_S, 2 * report_status.BROKER_TIMEOUT_S)
+
+    def test_an_oversize_body_is_cut_to_the_stores_bound(self):
+        broker = self.broker()
+        _, whole, _ = self.run_once(broker)
+        whole_lines = whole.rstrip("\n").split("\n")
+        for bound in (1500, 600, 50):
+            with self.subTest(bound=bound), mock.patch.object(eod_report_generator, "REPORT_STORE_BODY_MAX_BYTES", bound):
+                broker.reset()
+                code, out, err = self.run_once(broker)
+                self.assertEqual((0, "", whole), (code, err, out))
+                self.assertEqual(2, len(broker.writes))
+                ring_body = broker.writes[0][1]
+                body = json.loads(ring_body)
+                self.assertLessEqual(len(ring_body), max(bound, len(json.dumps({**body, "lines": []}, sort_keys=True, separators=(",", ":"))) + 1))
+                self.assertIs(True, body["lines_truncated"])
+                self.assertEqual(whole_lines[: len(body["lines"])], body["lines"])
+                self.assertLess(len(body["lines"]), len(whole_lines))
+                self.assertEqual("ok", body["outcome"])
+        # At the real bound, a title past the store's cap (an absurd cluster
+        # name): the store takes the entry, and the recap prints whole.
+        huge = "c" * (audit_report_store.REPORT_MAX_BYTES + 10)
+        broker.reset()
+        code, out, err = self.run_once(broker, "true", KA_PARAM_CLUSTER_NAME=huge)
+        self.assertEqual((0, ""), (code, err))
+        self.assertIn(huge, out)
+        *_, body = self.stored(broker)
+        self.assertLessEqual(len(broker.writes[0][1]), audit_report_store.REPORT_MAX_BYTES)
+        self.assertIs(True, body["lines_truncated"])
+        self.assertTrue(all(huge not in line for line in body["lines"]))
+        self.assertIs(True, body["shadow"])
+
+    def test_the_body_bound_is_the_stores(self):
+        self.assertEqual(audit_report_store.REPORT_MAX_BYTES, eod_report_generator.REPORT_STORE_BODY_MAX_BYTES)
+
+    def test_a_hermes_run_writes_nothing(self):
+        """The Hermes job (no task credential file) and a hand-run (arguments)
+        read the database file, print, and touch no store, even where the
+        store could be named."""
+        constructed = []
+
+        class Recorder:
+            def __init__(self, *args, **kwargs):
+                constructed.append(args)
+                raise AssertionError("a Hermes run opened the report store")
+
+        cleared = {k: v for k, v in os.environ.items() if k != "CREDENTIAL_PROXY_TASK_TOKEN_FILE"}
+        for argv, env in (
+            (["eod_report_generator.py"], {**cleared, "SESSION_KV_DB_PATH": self.db}),
+            (["eod_report_generator.py", "--db", self.db, "--window-hours", "24"], {**cleared, **self.env, "CREDENTIAL_PROXY_URL": "http://broker.invalid"}),
+        ):
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(report_status, "BrokerReportStore", Recorder), \
+                        mock.patch.object(report_status, "task_trigger_stream", lambda: "eod-event-watcher-daily-report"), \
+                        mock.patch.object(report_status, "task_id_from_credential", lambda: "task-1"), \
+                        mock.patch.object(sys, "argv", argv), \
+                        mock.patch.dict(os.environ, env, clear=True), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    eod_report_generator.main()
+                self.assertIn("third message", out.getvalue())
+                self.assertEqual([], constructed)
+                self.assertNotIn("ring entry", err.getvalue())
+
+    def test_the_run_titles_the_recap_with_the_cluster_name_parameter(self):
+        broker = self.broker()
+        base = {**self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true"}
+        cleared = {k: v for k, v in os.environ.items() if k not in ("GKE_CLUSTER_NAME", "CLUSTER_NAME", "KA_PARAM_CLUSTER_NAME")}
+        for param, want in (("prod-east", "`prod-east`"), ("  prod-east  ", "`prod-east`"), ("", "`kubernetes-cluster`"), (None, "`kubernetes-cluster`")):
+            with self.subTest(param=param):
+                env = dict(base) if param is None else {**base, "KA_PARAM_CLUSTER_NAME": param}
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {**cleared, **env}, clear=True):
+                    self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+                title = out.getvalue().splitlines()[0]
+                self.assertIn(want, title)
+
+    def test_the_run_takes_the_default_exclusions_and_reads_no_settings_file(self):
+        """A script run's exclusions are DEFAULT_EXCLUDE_NAMESPACES: it reads
+        no EOD_EXCLUDE_NAMESPACES (the worker never hands it one) and no
+        schedule settings file, whatever one says (#10787 brings that)."""
+        broker = self.broker()
+        settings = Path(self.tmp.name, "settings.json")
+        settings.write_text(json.dumps({"v": 1, "settings": {"eodEventWatcherDailyReport": {"excludeNamespaces": ["prod"]}}}))
+        cleared = {k: v for k, v in os.environ.items() if k != "EOD_EXCLUDE_NAMESPACES"}
+        env = {**cleared, **self.env, "CREDENTIAL_PROXY_URL": broker.url, "KA_PARAM_DRY_RUN": "true", "KA_SCHEDULE_SETTINGS_FILE": str(settings)}
+        out, err = io.StringIO(), io.StringIO()
+        real_open = open
+        opened = []
+
+        def watching_open(file, *args, **kwargs):
+            opened.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("builtins.open", watching_open):
+            self.assertEqual(0, eod_report_generator.run_script(out, err), err.getvalue())
+        self.assertNotIn(str(settings), opened)
+        self.assertIn("third message", out.getvalue())
+        self.assertNotIn("kube noise", out.getvalue())
+        self.assertEqual(
+            frozenset({"kube-system", "kube-public", "kube-node-lease"}), eod_report_generator.DEFAULT_EXCLUDE_NAMESPACES
+        )
+
+    def test_a_run_that_cannot_start_prints_nothing(self):
+        for env, want in (
+            ({"CREDENTIAL_PROXY_URL": "http://127.0.0.1:1", "KA_PARAM_DRY_RUN": "maybe"}, "KA_PARAM_DRY_RUN"),
+            ({"CREDENTIAL_PROXY_URL": ""}, "CREDENTIAL_PROXY_URL"),
+        ):
+            with self.subTest(env=env):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, {**self.env, **env}):
+                    self.assertEqual(2, eod_report_generator.run_script(out, err))
+                self.assertEqual("", out.getvalue())
+                self.assertIn(want, err.getvalue())
+
+    def test_main_runs_script_mode_with_no_arguments_alone(self):
+        with mock.patch.object(eod_report_generator, "run_script", return_value=0) as run, \
+                mock.patch.object(sys, "argv", ["eod_report_generator.py"]), \
+                mock.patch.dict(os.environ, self.env):
+            with self.assertRaises(SystemExit) as caught:
+                eod_report_generator.main()
+        self.assertEqual(0, caught.exception.code)
+        run.assert_called_once_with()
+        # A Hermes run has no task credential file, and a hand-run passes arguments:
+        # both read the database file.
+        for argv, env in ((["eod_report_generator.py"], {}), (["eod_report_generator.py", "--db", self.db], self.env)):
+            with self.subTest(argv=argv), mock.patch.object(eod_report_generator, "run_script") as run, \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "CREDENTIAL_PROXY_TASK_TOKEN_FILE"} | env, clear=True), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                eod_report_generator.main()
+            run.assert_not_called()
+
+    def test_the_stand_in_reads_as_the_server_reads(self):
+        """The copies above are pinned to session_kv_server.py's own, read as text."""
+        source = (Path(__file__).resolve().parent / "session_kv_server.py").read_text()
+        for line in (
+            f'"{SERVER_EVENTS_WHERE}"',
+            "EVENTS_READ_TOLERATED_COLUMNS = (" + ", ".join(f'("{k}", {json.dumps(v) if v is not None else "None"})' for k, v in SERVER_TOLERATED) + ")",
+            f'FEED_EVENTS_SINCE_FORMAT = "{eod_report_generator.LEDGER_TIME_FORMAT}"',
+            f"FEED_EVENTS_MAX_LIMIT = {eod_report_generator.EVENTS_PAGE_LIMIT}",
+            "EVENTS_READ_MAX_LIMIT = FEED_EVENTS_MAX_LIMIT",
+            f"EVENTS_READ_MAX_AGE_HOURS = {eod_report_generator.WEEKEND_WINDOW_HOURS}",
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(line in source, f"session_kv_server.py has no line {line!r}")
 
 
 if __name__ == "__main__":

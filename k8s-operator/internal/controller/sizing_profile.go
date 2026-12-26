@@ -288,12 +288,15 @@ const (
 	// run and never exists, the name is what an audit log shows.
 	sizingDryRunPodSuffix = "-sizing-dry-run-"
 
-	// The annotation GKE Autopilot's admission writes on a pod template whose
-	// resources it changed: a JSON record with the containers' requests and
-	// limits as they came in (input) and as it left them (output). It is the
-	// one record of what the operator wrote before the rewrite, and the clamp
-	// readings below (autopilotClampedLimits) take the clamp from it and from
-	// nothing else; a template without it is read as written.
+	// The annotation GKE Autopilot's admission writes on a workload whose
+	// resources it changed, on the Deployment's or StatefulSet's own metadata
+	// and not on its pod template or its pods: a JSON record with the
+	// containers' requests and limits as they came in (input) and as it left
+	// them (output). It is the one record of what the operator wrote before
+	// the rewrite, and the clamp readings below (autopilotClampedLimits) take
+	// the clamp from it and from nothing else; a workload without it is read
+	// as written. The readers take a pod template, so a caller hands them the
+	// template with the workload's record (sizingTemplateWithWorkloadRecord).
 	autopilotResourceAdjustmentAnnotation = "autopilot.gke.io/resource-adjustment"
 )
 
@@ -321,11 +324,18 @@ type autopilotAdjustedContainer struct {
 // sizingSettledRequests and sizingSettledLimits are the resource names the
 // settled check (sizedContainerCarries) compares on a sized container's
 // template: the figures the tier rows move. The proxy's ephemeral-storage is
-// a limit alone, so it is read on that side only; an ephemeral-storage
-// request is what GKE Autopilot adds to a template and no row sets.
+// a limit alone in its row, so it is read on that side only; no row sets an
+// ephemeral-storage request (the broker's render adds one equal to the limit,
+// withEphemeralStorageRequest).
+//
+// sizingClampSignalLimits are the names whose lowered limit shows that the
+// cluster's admission sets limits to requests (sizingRunningLimitsClamped).
+// Ephemeral-storage is not one: Autopilot holds that limit at its request
+// with Pod bursting too.
 var (
-	sizingSettledRequests = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
-	sizingSettledLimits   = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	sizingSettledRequests   = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
+	sizingSettledLimits     = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	sizingClampSignalLimits = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory}
 )
 
 // sizingShortfall is one ResourceQuota dimension without room for a step up:
@@ -645,12 +655,6 @@ func credentialProxySlotCapIntForAgent(agent *agentv1alpha1.PlatformAgent, tier 
 	return v
 }
 
-// agentAPIAuthTierResources is the agent-api-auth sidecar's row before the
-// CR's override on Standard clusters.
-func agentAPIAuthTierResources(tier sizingTier) corev1.ResourceRequirements {
-	return agentAPIAuthTierResourcesFor(tier, false)
-}
-
 // agentAPIAuthTierResourcesFor is the agent-api-auth sidecar's row before the
 // CR's override. On GKE Autopilot, medium and fleet raise CPU and memory
 // requests alongside limits so non-bursting Autopilot does not clamp the
@@ -681,12 +685,6 @@ func agentAPIAuthTierResourcesFor(tier sizingTier, autopilot bool) corev1.Resour
 			corev1.ResourceEphemeralStorage: resource.MustParse(agentAPIAuthEphemeralStorageLimit),
 		},
 	}
-}
-
-// shellSandboxTierResources is the shell container's row before the CR's
-// override on Standard clusters.
-func shellSandboxTierResources(tier sizingTier) corev1.ResourceRequirements {
-	return shellSandboxTierResourcesFor(tier, false)
 }
 
 // shellSandboxTierResourcesFor is the shell container's row before the CR's
@@ -743,7 +741,7 @@ type sizingStep struct {
 // moves the quota by nothing; the broker's 2 to 8 CPU limit over a 2 to 4 CPU
 // request moves it by 2, though its medium row's equal 2/2 pair would not
 // show the clamp on its own). It is read once per measuring pass off
-// Autopilot's own record on the running templates (sizingRunningLimitsClamped),
+// Autopilot's own record on the running workloads (sizingRunningLimitsClamped),
 // and false, the rows' limits as written, wherever that record shows no
 // clamp: a Standard cluster, and Autopilot with bursting, where limits
 // survive.
@@ -1141,13 +1139,13 @@ func (r *PlatformAgentReconciler) sizingAdmittedPriorityClass(ctx context.Contex
 func sizingDeploymentSettled(dep *appsv1.Deployment, container string, rendered corev1.ResourceRequirements, replicas int32) bool {
 	return !bool(deploymentRollIncomplete(dep)) &&
 		dep.Status.AvailableReplicas >= max(ptr.Deref(dep.Spec.Replicas, 1), replicas) &&
-		sizedContainerCarries(dep.Spec.Template, container, rendered)
+		sizedContainerCarries(sizingTemplateWithWorkloadRecord(dep.Spec.Template, dep.Annotations), container, rendered)
 }
 
 func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendered corev1.ResourceRequirements, replicas int32) bool {
 	return !bool(statefulSetRollIncomplete(sts)) &&
 		sts.Status.ReadyReplicas >= max(ptr.Deref(sts.Spec.Replicas, 1), replicas) &&
-		sizedContainerCarries(sts.Spec.Template, container, rendered)
+		sizedContainerCarries(sizingTemplateWithWorkloadRecord(sts.Spec.Template, sts.Annotations), container, rendered)
 }
 
 // sizedContainerCarries reports whether the container named name in a pod
@@ -1165,7 +1163,7 @@ func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendere
 // sidecar's 2Gi over 384Mi) never reaches the template, and a check that
 // wanted the row's limit there would hold the tier for good. The clamp is
 // taken from Autopilot's own record of the rewrite, the
-// autopilotResourceAdjustmentAnnotation on the template
+// autopilotResourceAdjustmentAnnotation on the workload
 // (autopilotClampedLimits): on a name the record shows lowered to its request,
 // and which the row also requests, the requests side, already compared,
 // stands for the limit. The quota is charged the one figure on both sides
@@ -1181,7 +1179,8 @@ func sizingStatefulSetSettled(sts *appsv1.StatefulSet, container string, rendere
 // a CR override pinned to the lower row's limit (a 2Gi memory request on the
 // sidecar), which the template's figures alone could not tell from a clamp;
 // and a name the row sets a limit for alone (the proxy's ephemeral-storage),
-// which Autopilot copies into the request and leaves where it was.
+// which the render requests in full, so a limit under the row there is a
+// template the row has not reached.
 //
 // A template rendered at a lower tier falls short on a figure the step raises;
 // one whose override has since been lowered reads as settled with the quota
@@ -1235,6 +1234,25 @@ func sizedContainer(template corev1.PodTemplateSpec, name string) *corev1.Contai
 	return found
 }
 
+// sizingTemplateWithWorkloadRecord is template carrying Autopilot's
+// resource-adjustment record when only the workload's own metadata has it,
+// which is where GKE writes it. A reader given the template alone finds no
+// record and counts every lowered limit as written. A record on the template
+// itself wins. The template handed in is not changed.
+func sizingTemplateWithWorkloadRecord(template corev1.PodTemplateSpec, workload map[string]string) corev1.PodTemplateSpec {
+	record, onWorkload := workload[autopilotResourceAdjustmentAnnotation]
+	if _, onTemplate := template.Annotations[autopilotResourceAdjustmentAnnotation]; onTemplate || !onWorkload {
+		return template
+	}
+	annotations := make(map[string]string, len(template.Annotations)+1)
+	for key, value := range template.Annotations {
+		annotations[key] = value
+	}
+	annotations[autopilotResourceAdjustmentAnnotation] = record
+	template.Annotations = annotations
+	return template
+}
+
 // autopilotAdjustmentOf is the autopilotResourceAdjustmentAnnotation record
 // on a pod template: nil with no error when the template carries none (a
 // Standard cluster, or Autopilot where admission changed nothing), an error
@@ -1270,8 +1288,13 @@ func (s autopilotAdjustmentSide) container(name string) (autopilotAdjustedContai
 // to its request: the output carries a limit equal to its request there, and
 // the input carried a higher one. Nil, nothing clamped, with no record, with
 // a record the container is not in, and on every name the record shows
-// unchanged, an equal pair the operator wrote itself included. The error is
-// autopilotAdjustmentOf's.
+// unchanged, an equal pair the operator wrote itself included. Autopilot
+// leaves the record of an earlier rewrite on a workload it later admits
+// unchanged, so a name whose limit and request on the template are no longer
+// the record's output is not clamped either: a later row can carry the old
+// clamped limit over a lower request; a template with no container to compare (a
+// caller that has only the annotations) is read from the record alone. The
+// error is autopilotAdjustmentOf's.
 func autopilotClampedLimits(template corev1.PodTemplateSpec, name string) (map[corev1.ResourceName]bool, error) {
 	record, err := autopilotAdjustmentOf(template)
 	if record == nil || err != nil {
@@ -1282,21 +1305,33 @@ func autopilotClampedLimits(template corev1.PodTemplateSpec, name string) (map[c
 	if !inputHas || !outputHas {
 		return nil, nil
 	}
+	running := sizedContainer(template, name)
 	clamped := map[corev1.ResourceName]bool{}
 	for resourceName, limit := range output.Limits {
 		request, requested := output.Requests[resourceName]
 		before, wasLimited := input.Limits[resourceName]
-		if requested && wasLimited && limit.Cmp(request) == 0 && before.Cmp(limit) > 0 {
-			clamped[resourceName] = true
+		if !requested || !wasLimited || limit.Cmp(request) != 0 || before.Cmp(limit) <= 0 {
+			continue
 		}
+		if running != nil {
+			nowLimit, limited := running.Resources.Limits[resourceName]
+			nowRequest, nowRequested := running.Resources.Requests[resourceName]
+			if !limited || !nowRequested || nowLimit.Cmp(limit) != 0 || nowRequest.Cmp(request) != 0 {
+				continue
+			}
+		}
+		clamped[resourceName] = true
 	}
 	return clamped, nil
 }
 
 // sizingRunningLimitsClamped reports whether the cluster's admission lowers
 // limits to requests, read off Autopilot's record on the three running
-// templates (autopilotClampedLimits): true when any sized container's record
-// shows a limit lowered to its request. The reads are the cache hits
+// workloads (autopilotClampedLimits): true when any sized container's record
+// shows a CPU or memory limit lowered to its request. Another name lowered
+// alone does not count: Autopilot holds an ephemeral-storage limit at its
+// request with Pod bursting too, which says nothing about CPU and memory. The
+// reads are the cache hits
 // sizingTierUnsettledWorkload makes, and the caller measures only once that
 // check has passed, so the templates read here carry the running tier. False
 // where no record shows a clamp: a Standard cluster, Autopilot with bursting,
@@ -1314,31 +1349,33 @@ func (r *PlatformAgentReconciler) sizingRunningLimitsClamped(ctx context.Context
 				"name", agent.Name, "namespace", agent.Namespace, "workload", workload, "error", err.Error())
 			return
 		}
-		if len(names) > 0 {
-			clamped = true
+		for _, resourceName := range sizingClampSignalLimits {
+			if names[resourceName] {
+				clamped = true
+			}
 		}
 	}
 	proxyKey := client.ObjectKey{Namespace: agent.Namespace, Name: credentialProxyName(agent)}
 	proxy := &appsv1.Deployment{}
 	if err := r.Get(ctx, proxyKey, proxy); err == nil {
-		note(proxy.Spec.Template, fmt.Sprintf(sizingUnsettledDeploymentFormat, proxyKey.Name), credentialProxyContainerName)
+		note(sizingTemplateWithWorkloadRecord(proxy.Spec.Template, proxy.Annotations), fmt.Sprintf(sizingUnsettledDeploymentFormat, proxyKey.Name), credentialProxyContainerName)
 	}
 	shellKey := client.ObjectKey{Namespace: agent.Namespace, Name: shellSandboxName(agent)}
 	shell := &appsv1.StatefulSet{}
 	if err := r.Get(ctx, shellKey, shell); err == nil {
-		note(shell.Spec.Template, fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name), shellSandboxContainerName)
+		note(sizingTemplateWithWorkloadRecord(shell.Spec.Template, shell.Annotations), fmt.Sprintf(sizingUnsettledStatefulSetFormat, shellKey.Name), shellSandboxContainerName)
 	}
 	gatewayKey := client.ObjectKey{Namespace: agent.Namespace, Name: agent.Name + gatewayWorkloadNameSuffix}
 	if useStatefulSet(agent) {
 		gateway := &appsv1.StatefulSet{}
 		if err := r.Get(ctx, gatewayKey, gateway); err == nil {
-			note(gateway.Spec.Template, fmt.Sprintf(sizingUnsettledStatefulSetFormat, gatewayKey.Name), agentAPIAuthContainerName)
+			note(sizingTemplateWithWorkloadRecord(gateway.Spec.Template, gateway.Annotations), fmt.Sprintf(sizingUnsettledStatefulSetFormat, gatewayKey.Name), agentAPIAuthContainerName)
 		}
 		return clamped
 	}
 	gateway := &appsv1.Deployment{}
 	if err := r.Get(ctx, gatewayKey, gateway); err == nil {
-		note(gateway.Spec.Template, fmt.Sprintf(sizingUnsettledDeploymentFormat, gatewayKey.Name), agentAPIAuthContainerName)
+		note(sizingTemplateWithWorkloadRecord(gateway.Spec.Template, gateway.Annotations), fmt.Sprintf(sizingUnsettledDeploymentFormat, gatewayKey.Name), agentAPIAuthContainerName)
 	}
 	return clamped
 }

@@ -35,6 +35,7 @@ import yaml
 import command_policy
 import forge_budget
 import credential_proxy
+import task_confinement
 import scoped_sa_pool
 import vcs_readings
 from credential_proxy import (
@@ -44,6 +45,8 @@ from credential_proxy import (
     Policy,
     ProxyMetrics,
 )
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 # The vocabulary every label value must come from: lower-case words and
 # hyphens for tool, subcommand and status; a route prefix or `other` for the
@@ -140,7 +143,7 @@ class _BrokerFixture(unittest.TestCase):
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -319,7 +322,7 @@ class AbandonedCommandTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
@@ -1042,6 +1045,53 @@ class ForgePaceRepositoriesTest(unittest.TestCase):
                 self.assertIsNone(budget.pace()[0].repositories)
 
 
+class TaskConfinementLabelsTest(unittest.TestCase):
+    """kubeagents_task_confinement_total's closed label sets (#11217): a word
+    outside them folds, so no value opens a series of its own. The broker's
+    counting is tested end to end in test_credential_proxy_profile."""
+
+    FAMILY = credential_proxy.TASK_CONFINEMENT_METRIC
+
+    def test_each_outcome_and_flag_is_its_own_series(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("gcloud", "container", "refused", "--location")
+        metrics.record_confinement("gcloud", "container", "refused", "--location")
+        metrics.record_confinement("gcloud", "container", "admitted", "none")
+        families = _parse(metrics.render())
+        self.assertEqual(
+            2, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="refused", flag="--location")
+        )
+        self.assertEqual(
+            1, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="admitted", flag="none")
+        )
+        self.assertEqual(2, len(families[self.FAMILY]))
+
+    def test_an_unknown_flag_counts_as_other(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("gcloud", "container", "refused", "--some-new-flag")
+        metrics.record_confinement("gcloud", "container", "refused", "us-east1")
+        families = _parse(metrics.render())
+        self.assertEqual(
+            2, _series(families, self.FAMILY, tool="gcloud", subcommand="container", outcome="refused", flag="other")
+        )
+        self.assertNotIn("--some-new-flag", metrics.render())
+        self.assertNotIn("us-east1", metrics.render())
+
+    def test_an_unknown_outcome_counts_as_a_refusal(self):
+        metrics = ProxyMetrics()
+        metrics.record_confinement("kubectl", "get", None, "none")
+        metrics.record_confinement("kubectl", "get", "weird", "none")
+        families = _parse(metrics.render())
+        self.assertEqual(2, _series(families, self.FAMILY, tool="kubectl", subcommand="get", outcome="refused", flag="none"))
+        self.assertNotIn("weird", metrics.render())
+
+    def test_every_confinement_flag_is_a_flag(self):
+        # The flag label's vocabulary is task_confinement's constant set.
+        self.assertTrue(task_confinement.CONFINEMENT_FLAGS)
+        for flag in task_confinement.CONFINEMENT_FLAGS:
+            self.assertRegex(flag, r"^--?[a-z][a-z-]*$")
+
+
 class VcsProviderLabelsTest(unittest.TestCase):
     """The version-control family carries a provider beside verb and status:
     the built forge a request resolved to, `none` on every exit before one
@@ -1508,8 +1558,9 @@ class VcsRequestCountingTest(_BrokerFixture):
         for cls in credential_proxy.providers.AVAILABLE:
             with self.subTest(provider=cls.name):
                 host = cls.default_hosts[0] if cls.default_hosts else f"{cls.name}.example.com"
+                repo_path = "acme/proj/_git/infra" if cls.name == "azure-devops" else "acme/infra"
                 with self.real_registry_route([{"provider": cls.name, "host": host}], "proposal-view", lambda payload: {"proposal": {}}, True):
-                    status, _ = self.post_vcs("proposal-view", {"repository": f"https://{host}/acme/infra", "number": 1})
+                    status, _ = self.post_vcs("proposal-view", {"repository": f"https://{host}/{repo_path}", "number": 1})
                 self.assertEqual(200, status)
                 self.assert_vcs_count("proposal-view", "success", provider=cls.name)
 
@@ -1879,7 +1930,7 @@ class MetricsListenerTest(unittest.TestCase):
         self.addCleanup(setattr, CredentialProxyHandler, "metrics", previous)
         CredentialProxyHandler.metrics = ProxyMetrics()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), MetricsHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.endpoint = f"http://127.0.0.1:{self.server.server_port}"
@@ -2281,7 +2332,7 @@ class NeverStartedCommandTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         CredentialProxyHandler._request_slot = lambda handler, klass=None: _refusing_slot(exc)
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return urllib.request.Request(
@@ -2341,7 +2392,7 @@ class FaultOutcomeTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.authenticator = credential_proxy.NullAuthenticator()
         server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         request = urllib.request.Request(

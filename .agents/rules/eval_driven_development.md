@@ -7,8 +7,8 @@ description: "Eval-driven development workflow: running the red-to-green devops-
 # Eval-driven development
 
 [`AGENTS.md`](../../AGENTS.md) owns the rule: a change to what an agent does starts from a
-failing eval case and ends with that case passing and registered, unless an exemption below
-applies. This file holds the mechanics.
+failing eval case and ends with that case passing and registered, unless an exemption or the
+deferral below applies. This file holds the mechanics.
 Change the rule in `AGENTS.md`; change how it is done here.
 
 ## When it applies
@@ -40,6 +40,27 @@ records, under **Live validation**: its unit tests; a live or replay check again
 where it is registered, the runs (or the replay), and the nightly or prow record checked. That's
 more than the one line the exemptions above take.
 
+One more route stands until Hermes is removed: the **Hermes-removal deferral**. It covers a
+pull request that closes or advances an issue labelled `hermes` (Hermes runtime and removal
+work) and whose change ships behind a built-in schedule row that doesn't replace its Hermes job
+yet (a `-canary` row), so nothing it changes is live when it merges: a skill, script, broker
+route or wording that a live job or agent also uses is live. Such a pull request
+may land its eval case as a linked follow-up issue, named in its body under **Live
+validation**. The pull request that flips that row to replace the Hermes job closes the
+follow-up: it carries the case, red against `main` with the row not yet flipped and three
+greens against its own branch with the row flipped, as "What the pull request records" lists.
+A row that acts only once Hermes yields its job reads and stays quiet beside the running Hermes
+job, and an install turns its Hermes cron off (`spec.schedules.hermesCron: Disabled`) only once
+the release replaces every job on the roster, so its live half can't be graded at the flip. Going
+live also removes the canary row. For such a row the canary half is graded before the flip, on
+`main`'s canary row doing its real read: red against a build without the deferred change, three
+greens against `main`. The flip pull request records those runs, and it is the one change live on
+merge that doesn't carry its live case. The live half is graded on the first install that sets
+`hermesCron` to `Disabled`; a red there sets it back to `Enabled`, which returns every job to
+Hermes cron.
+Any other change that is live when it merges, wording a live agent reads among them, still
+carries its case in its own pull request. The deferral ends when Hermes is removed.
+
 The loop needs a dev project with kube-agents installed ([`INSTALL.md`](../../INSTALL.md)),
 refreshed to the commit under test: build the images with `deploy/docker/cloudbuild-ci.yaml`
 (`gcloud builds submit` in your project, as `hack/ci-deploy.sh` does), then point the install at
@@ -62,8 +83,8 @@ against GitHub also need the runner's read token
 them the run cannot clone, mint or read, which is broken, not red. A stock install sandboxes the
 agent, which the harness's `kubectl port-forward` cannot reach;
 [`bench/README.md`](../../bench/README.md#sandboxed-installs) has the ways round that. Outside the
-two agent-behaviour exemptions above there is no path around the loop: a pull request that changes
-agent behaviour without eval evidence or an exemption record is not ready for review; being one
+two agent-behaviour exemptions and the Hermes-removal deferral above there is no path around the loop: a pull request that changes
+agent behaviour without eval evidence, an exemption record or a deferral's follow-up issue is not ready for review; being one
 change in a stack is not an exception, and "What does not count" says why.
 
 ## The loop
@@ -204,7 +225,8 @@ you are about to close.
 ## What the pull request records
 
 Under **Testing → Live validation** in the template, which for a change to agent behaviour
-is this loop and nothing less, unless one of the two agent-behaviour exemptions applies:
+is this loop and nothing less, unless one of the two agent-behaviour exemptions or the
+Hermes-removal deferral applies:
 
 - the case id, and whether it is new or existing;
 - red: the install and the `main` commit it ran against, the failing check's name, and the run's
@@ -212,19 +234,20 @@ is this loop and nothing less, unless one of the two agent-behaviour exemptions 
   a dev run's directory is shared with the reviewer who asks, off GitHub);
 - green: the three runs' build ids or directory paths against the branch's build;
 - where the case is registered, or the exemption (one line, or the fuller record the two
-  agent-behaviour exemptions take).
+  agent-behaviour exemptions take), or, for the Hermes-removal deferral, the follow-up issue
+  that will carry the case.
 
 ## What does not count
 
-Outside the two agent-behaviour exemptions in "When it applies":
+Outside the two agent-behaviour exemptions and the Hermes-removal deferral in "When it applies":
 
 - A unit test with a mocked model. That is a test; it goes where
   [`AGENTS.md`](../../AGENTS.md) "Where Tests Go" says, and it does not replace the case.
 - A case run once, or a green you did not see. Three passing runs, observed.
 - A red you did not see. If you cannot run the case before the change, you do not know it tests
   the change.
-- A case deferred to another pull request in a stack, in either direction. The change merges with
-  this pull request, so the case merges with it. "The next one carries it" is a hand-off nobody has
+- A case deferred to another pull request in a stack, in either direction. The change merges
+  with this pull request, so the case merges with it. "The next one carries it" is a hand-off nobody has
   accepted, and two bodies that each point at the other leave `main` holding a change no case
   covers. No form of the hand-off survives: the sibling would have to merge first for the case to
   reach `main` at all, and once it has, the case is registered there and step 1 is available to you

@@ -248,6 +248,14 @@ class AuditSpec(NamedTuple):
     derived: tuple[str, ...] = ()
     scopes: tuple[tuple[str, tuple[str, ...]], ...] = ()
     declarable: tuple[str, ...] = ()
+    # Whether the stream runs as a Hermes cron watchdog in
+    # agents/platform/cron/jobs.json. False for a stream only the fleet-audit
+    # profile runs (`onboarding`, #5623), which has no watchdog: the catalogue
+    # tests about the cron roster itself skip it, and every other test holds
+    # it like any stream. `test_hermes_cron_is_the_watchdog_roster` holds the
+    # field both ways. When Hermes cron retires, this field and those tests go
+    # together.
+    hermes_cron: bool = True
 
 
 # The audit streams allowed to own a ledger. An id not listed here is rejected
@@ -256,7 +264,8 @@ class AuditSpec(NamedTuple):
 # The human names mirror the `name` of the matching watchdog in
 # agents/platform/cron/jobs.json — this profile's own roster, which holds every
 # live governance schedule. Keep the two in step so the issue title and the
-# cron catalogue name the same thing.
+# cron catalogue name the same thing. A stream with `hermes_cron=False` has no
+# watchdog there and mirrors nothing.
 AUDITS: dict[str, AuditSpec] = {
     "compliance-audit": AuditSpec(
         "Security & RBAC Posture Audit",
@@ -687,6 +696,30 @@ AUDITS: dict[str, AuditSpec] = {
             "upgrade-log-volume-rose",
         ),
     ),
+    # The onboarding report (#5623): the fleet-audit profile's first-boot run,
+    # each cluster's inventory collected by a `cluster` child
+    # (`cluster_inventory_collect.py --record`) and merged by the parent
+    # (`--merge-records`), which prints this stream's collector manifest. The
+    # roster is the Hermes inventory SOP's own slugs (the collector's ROSTER);
+    # the checks the first-run audits own are not reported here under any
+    # slug. No Hermes watchdog: the profile runs it, once, on first boot.
+    "onboarding": AuditSpec(
+        "Cluster Inventory (Onboarding)",
+        "onboarding_audit_sop.md",
+        (
+            "probes-startup",
+            "no-resourcequota",
+            "readonly-root-fs",
+            "shielded-nodes",
+            "datapath-provider",
+            "managed-prometheus",
+            "no-autoupgrade",
+            "static-sa-key",
+            "added-capabilities",
+            "no-otel-collector",
+        ),
+        hermes_cron=False,
+    ),
 }
 
 # The streams whose SOP runs a collector, and so the streams whose `finish`
@@ -707,6 +740,7 @@ COLLECTOR_AUDITS = frozenset(
         "gce-compute-fleet-audit",
         "gcp-networking-fabric-audit",
         "obtainability-audit",
+        "onboarding",
         "security-patch-orchestrator",
         "stockout-prevention",
         "upgrade-retrospective",
@@ -1713,6 +1747,14 @@ CHECK_PHRASES = {
     "upgrade-symptom-unclassified": "{object} shows a symptom after the upgrade that matches no known pattern",
     "symptom-predates-upgrade": "{object} was already broken before the upgrade",
     "upgrade-log-volume-rose": "{object} writes far more logs since the upgrade",
+    # Cluster Inventory (Onboarding); its cluster checks share their slugs with
+    # the drift and patch streams, phrased for it in CHECK_PHRASES_BY_AUDIT.
+    "probes-startup": "{object} has no startup probe",
+    "no-resourcequota": "{object} namespace has no ResourceQuota or LimitRange",
+    "readonly-root-fs": "{object} has a writable root filesystem",
+    "static-sa-key": "{object} uses a static Google Cloud key",
+    "added-capabilities": "{object} adds Linux capabilities",
+    "no-otel-collector": "no OpenTelemetry collector is reachable",
 }
 
 # Applied to a pull request the harness itself closed as stale. It is the
@@ -2673,7 +2715,7 @@ GENERATED_FIX_NOTE = (
 # the number carries no further marker, `/-/` or `/issues/`, so an issue under a
 # GitLab subgroup named like a marker is not a pull request.
 PULL_REQUEST_URL_PATTERN = re.compile(
-    r"https?://\S+/(?:pull|pulls|pull-requests|(?:-/)?merge_requests)/\d+(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/merge_requests/)\S)*)?(?![/?#\w])"
+    r"https?://\S+/(?:pull|pulls|pull-requests|pullrequest|(?:-/)?merge_requests)/\d+(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/pullrequest/|/merge_requests/)\S)*)?(?![/?#\w])"
 )
 # What a finding's ledger row says when the worker declined the fix the sweep
 # would have opened (`finish --decline-fix`); the worker's reason follows.
@@ -3830,6 +3872,26 @@ RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
 # Why `precheck` closes nothing in a shadow run.
 PRECHECK_SHADOW_REASON = "a shadow run closes nothing from the live stream's stored document"
+# A report-only run (#11071): a live run on the schedule's own stream that
+# writes the report store's envelope and nothing else, as an install with no
+# forge does: no forge probe or clone, no ledger, no labels, no remediation.
+# The operator sets the task's `report_only` parameter on a live built-in
+# fleet-audit row, so the worker exports it as REPORT_ONLY_TASK_ENV. A shadow
+# run wins over it (`run_report_only`). Unlike SHADOW_TASK_ENV it fails closed
+# the other way: only an explicit true (REPORT_ONLY_TASK_TRUE) is report-only,
+# and anything else is the normal path, which a profile's broker refuses.
+REPORT_ONLY_TASK_ENV = "PROFILE_TASK_REPORT_ONLY"
+REPORT_ONLY_TASK_TRUE = frozenset({"true", "1", "yes", "on"})
+# The JSON line's mark of a report-only run.
+REPORT_ONLY_KEY = "report_only"
+REPORT_ONLY_NOTE = (
+    "This run is report-only, so it kept its report in the report store and opened "
+    "no ledger issue or fix pull requests."
+)
+REPORT_ONLY_UNSTORED_NOTE = (
+    "This run is report-only, so it opened no ledger issue or fix pull requests. "
+    "This run could not be saved on the install, so keep this message."
+)
 
 
 def task_is_shadow() -> bool | None:
@@ -3841,6 +3903,31 @@ def task_is_shadow() -> bool | None:
     if raw is None or not raw.strip():
         return None
     return raw.strip().lower() not in SHADOW_TASK_FALSE
+
+
+def task_is_report_only() -> bool:
+    """Whether the runtime says this task is report-only (REPORT_ONLY_TASK_ENV).
+
+    Fails closed toward the normal path: only an explicit true
+    (REPORT_ONLY_TASK_TRUE) is report-only; unset, blank or any other value
+    is not.
+    """
+    raw = os.environ.get(REPORT_ONLY_TASK_ENV)
+    return raw is not None and raw.strip().lower() in REPORT_ONLY_TASK_TRUE
+
+
+def run_report_only(audit_id: str) -> bool:
+    """Whether this run is report-only: the runtime says so and it is not a shadow run (`run_shadow`), which wins."""
+    return task_is_report_only() and not run_shadow(audit_id)
+
+
+def delegated_search_stream(audit_id: str) -> str:
+    """The stream a delegated declared-intent search is asked and read on: the run's own.
+
+    A report-only run is live on the audit's own stream; a shadow run's is
+    `shadow_stream`.
+    """
+    return audit_id if run_report_only(audit_id) else shadow_stream(audit_id)
 
 
 def run_is_shadow(audit_id: str) -> bool:
@@ -3926,6 +4013,11 @@ def shadow_mode(args: argparse.Namespace, command: str) -> bool:
             f"{STORE_ONLY_FLAG}: this task is live ({SHADOW_TASK_ENV} is false), so it "
             "publishes as a live run; leave the flag out."
         )
+    if runtime is None and flag and task_is_report_only():
+        raise ValidationError(
+            f"{STORE_ONLY_FLAG}: this task is report-only ({REPORT_ONLY_TASK_ENV}), a live run "
+            "on its own stream that keeps its report in the store alone; leave the flag out."
+        )
     return flag
 
 
@@ -3960,6 +4052,11 @@ def refuse_remediate_in_shadow(args: argparse.Namespace, audit_id: str) -> None:
         raise ValidationError(
             f"remediate: this is a shadow run ({STORE_ONLY_FLAG}, {SHADOW_TASK_ENV}, or this run's `start`), "
             "which writes its report to the store and nothing else; it opens no remediation."
+        )
+    if run_report_only(audit_id):
+        raise ValidationError(
+            f"remediate: this task is report-only ({REPORT_ONLY_TASK_ENV}), which writes its "
+            "report to the store and nothing else; it opens no remediation."
         )
 
 
@@ -20844,7 +20941,7 @@ def request_delegated_search(audit_id: str) -> bool:
         log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
         return False
     try:
-        store.request_declared(shadow_stream(audit_id), store_repo, run_id)
+        store.request_declared(delegated_search_stream(audit_id), store_repo, run_id)
     except Exception as exc:  # noqa: BLE001 - no record is the one answer
         log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
         return False
@@ -20879,7 +20976,7 @@ def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[st
         log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
         return None
     try:
-        raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
+        raw = store.read_declared(delegated_search_stream(audit_id), repo, run_id)
     except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
         log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
         return None
@@ -23818,10 +23915,17 @@ def handle_start(args: argparse.Namespace) -> None:
     shadow = shadow_mode(args, "start")
     if shadow and getattr(args, "repo", None):
         raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    # Decided by this `start`'s own mode, not the record a previous run left.
+    report_only = not shadow and task_is_report_only()
+    if report_only and getattr(args, "repo", None):
+        raise ValidationError(f"--repo: a report-only run ({REPORT_ONLY_TASK_ENV}) publishes to no repository.")
     run_id = new_run_id()
     claim_in_flight(audit_id, run_id)
     try:
-        _start(args, audit_id, run_id, shadow=shadow)
+        if report_only:
+            _start(args, audit_id, run_id, report_only=True)
+        else:
+            _start(args, audit_id, run_id, shadow=shadow)
     except BaseException:
         # A `start` that raised left no run in flight, so the retry must not
         # be refused for its own failure. The refusal above sits outside this
@@ -23831,7 +23935,7 @@ def handle_start(args: argparse.Namespace) -> None:
         raise
 
 
-def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *, shadow: bool = False) -> None:
+def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *, shadow: bool = False, report_only: bool = False) -> None:
     # Yesterday's run record goes first, before anything below can fail. Every
     # step from here to the write can raise, and a `start` that died between
     # them would otherwise leave the previous run's repository list for a
@@ -23860,6 +23964,11 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
         # does, so the two runs' findings compare.
         decision = LedgerDecision(NO_FORGE_REPO, LEDGER_STORE, False, None)
         log(f"SHADOW RUN: this run's report goes to the report store alone ({shadow_stream(audit_id)}).")
+    elif report_only:
+        # A report-only run is live on its own stream, but like a shadow run it
+        # asks the forge nothing: it decides as an install with no forge does.
+        decision = LedgerDecision(NO_FORGE_REPO, LEDGER_STORE, False, None)
+        log(f"REPORT-ONLY RUN: this run's report goes to the report store alone ({audit_id}).")
     else:
         decision = resolve_reachable_repo(audit_id, opt_repo)
     repo, unreachable = decision.publish_repo, decision.unreachable
@@ -23871,7 +23980,9 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     if run_id and not shadow:
         record_run_start(
             audit_id,
-            repo,
+            # A report-only run's envelope goes under the install's store key
+            # (`shadow_store_repo`), where `finish` marks the record done.
+            shadow_store_repo(audit_id) if report_only else repo,
             run_id,
             run_is_scheduled(bool(getattr(args, "scheduled", False))),
             datetime.now(timezone.utc),
@@ -23885,7 +23996,10 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     no_forge = repo == NO_FORGE_REPO
     if no_forge:
         # The checks still run; only the ledger and the fixes have nowhere to go.
-        log(f"NO FORGE: {unreachable_note(unreachable, probe=decision.probe)}")
+        if report_only:
+            log(f"NO FORGE: {REPORT_ONLY_NOTE}")
+        else:
+            log(f"NO FORGE: {unreachable_note(unreachable, probe=decision.probe)}")
         root = no_forge_workspace(audit_id)
         existing_issue, pending, carried = None, [], []
     elif decision.store_ledger:
@@ -23911,7 +24025,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # not get this far leaves no record at all, and `finish` withholds rather
     # than measuring the document against yesterday's list.
     context_entries = context_repo_entries()
-    if shadow:
+    if shadow or report_only:
         # A live run's search starts from the install's GitOps repository; a
         # shadow run has no ledger repository, so that repository joins the
         # search as a context repository (read, never written), and the two
@@ -23937,7 +24051,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     #
     # A delegated search reads nothing here: the run's credential reads no
     # repository, so the broker searches, and the record says so.
-    search_delegated = search_is_delegated(shadow)
+    search_delegated = search_is_delegated(shadow or report_only)
     if search_delegated:
         declarations, searched, sources = [], [], []
     else:
@@ -23974,10 +24088,11 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
                 # publishes the fixes, and the workspace is empty.
                 "mode": NO_FORGE_MODE if no_forge else ("content" if content_mode() else "directory"),
                 **(
-                    {"no_forge": unreachable_note(unreachable, probe=decision.probe)}
+                    {"no_forge": REPORT_ONLY_NOTE if report_only else unreachable_note(unreachable, probe=decision.probe)}
                     if no_forge
                     else {}
                 ),
+                **({REPORT_ONLY_KEY: True} if report_only else {}),
                 **diverted_marker(unreachable),
                 # The ledger is in the report store and chat; the fixes still
                 # open on the forge. There is no ledger issue, so `issue` is
@@ -24381,16 +24496,16 @@ def _draft_refusal(path: Path, fresh: str) -> str | None:
 # document they did not produce. This generalises the upgrade retrospective's
 # sealed reviews (`upgrade_retrospective.py --cluster-review`,
 # `--merge-reviews`) to the findings document itself. The fleet-audit persona
-# and the compliance, ai-security, drift and upgrade canaries use them.
+# and the compliance, ai-security, obtainability, drift and upgrade canaries use them.
 RECORD_KIND = "fleet-audit-findings-record"
 RECORD_VERSION = 1
 RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # One item per call: past this the call is the shape the commands exist to
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
-# A sealed record travels in the child's result, which the worker returns
-# from the seal command's stdout (verbatim-results.json) and the parent's
-# worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# A sealed record travels in the child's result, where the worker puts it
+# from the seal command's stdout, and the worker cuts that result at
+# lib.ChildResultTextCap (64 KiB). Held
 # under it with room for the reply's other lines. A real CI cluster (30-39
 # candidates, about 550 bytes a finding after compaction, an 8 KiB scope
 # entry) needs about 27 KiB; a busier one fills by severity and counts the
@@ -24400,6 +24515,16 @@ RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
 RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
+# A record `record --collect --seal` drafted from its own collection carries
+# these two, sealed with the rest: who collected it and when the collection
+# began (#10252). Only that command writes them; `assemble --manifest-out`
+# counts a cluster as collected only from a record carrying them, and refuses
+# one collected before the run started. A record without them still
+# assembles, as every record did before.
+RECORD_COLLECTED_BY_KEY = "collected_by"
+RECORD_COLLECTED_AT_KEY = "collected_at"
+RECORD_COLLECTED_BY = "record --collect"
+RECORD_PROVENANCE_KEYS = frozenset({RECORD_COLLECTED_BY_KEY, RECORD_COLLECTED_AT_KEY})
 # `record`'s item flags, each naming the part its item goes to.
 RECORD_ITEM_PARTS = {
     "scope": "clusters",
@@ -24532,8 +24657,12 @@ def empty_record(audit_id: str) -> dict:
 
 
 def _record_shape_problem(body: object, audit_id: str) -> str:
-    if not isinstance(body, dict) or set(body) != RECORD_KEYS:
+    if not isinstance(body, dict) or set(body) not in (RECORD_KEYS, RECORD_KEYS | RECORD_PROVENANCE_KEYS):
         return "its keys are not a findings record's"
+    if RECORD_COLLECTED_BY_KEY in body and (
+        body[RECORD_COLLECTED_BY_KEY] != RECORD_COLLECTED_BY or parse_gh_timestamp(body[RECORD_COLLECTED_AT_KEY]) is None
+    ):
+        return "its collection stamp is not one `record --collect` writes"
     if body["kind"] != RECORD_KIND or body["version"] != RECORD_VERSION:
         return f"it is not a version-{RECORD_VERSION} findings record"
     if body["audit"] != audit_id:
@@ -24555,6 +24684,8 @@ def load_record_file(path: str, audit_id: str) -> dict:
     except ValueError as exc:
         raise ValidationError(f"--file: {path} is not a findings record ({exc}); remove it and record again") from exc
     problem = _record_shape_problem(body, audit_id)
+    if not problem and RECORD_PROVENANCE_KEYS & set(body):
+        problem = f"it carries a collection stamp, which only `{RECORD_COLLECTED_BY} --seal` writes, and only into a record it creates"
     if problem:
         raise ValidationError(f"--file: {path}: {problem}; remove it and record again")
     return body
@@ -24784,7 +24915,7 @@ def parse_record_file_pairs(pairs: list[str]) -> list[tuple[str, str]]:
 
 
 def assemble_document(
-    results: list[tuple[str, str, str]], own: dict | None, audit_id: str
+    results: list[tuple[str, str, str]], own: dict | None, audit_id: str, collected: set[str] | None = None
 ) -> tuple[dict, list[str]]:
     """The findings document merged from the children's saved results
     (`(cluster, path, text)`, one per delegated cluster) and the parent's own
@@ -24794,7 +24925,10 @@ def assemble_document(
     must cover exactly that cluster, so a child can't stand in for a sibling.
     A cluster named twice is taken from neither result. A refused record adds
     nothing, and every delegated cluster no record covers goes to
-    `scope.skipped` with the reason."""
+    `scope.skipped` with the reason. A record stamped as collected before
+    the run started is refused; `collected`, when given, gets the name of
+    each cluster whose accepted record carries the stamp."""
+    run_started = _run_started_stamp(audit_id)
     merged = empty_record(audit_id)
     refused: list[str] = []
     accepted: list[tuple[str, str, dict]] = []
@@ -24827,6 +24961,10 @@ def assemble_document(
                 record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
             elif names[0] != target:
                 record, reason = None, f"the record names {names[0][:80]!r}, not {target!r}, the cluster this result was delegated"
+            elif run_started is not None and RECORD_COLLECTED_AT_KEY in record and (
+                parse_gh_timestamp(record[RECORD_COLLECTED_AT_KEY]) < run_started
+            ):
+                record, reason = None, "the record was collected before this run started; it is an earlier run's"
         if record is None:
             refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
             continue
@@ -24835,6 +24973,8 @@ def assemble_document(
         if carried:
             log(f"assemble: {path}: {LOCATION_DROPPED_TEXT.format(count=carried, key=LOCATION_KEY)}")
         accepted.append((path, names[0], record))
+        if collected is not None and RECORD_COLLECTED_BY_KEY in record and record["clusters"]:
+            collected.add(names[0])
     for _, _, record in accepted:
         for part in RECORD_PARTS:
             merged[part].extend(record[part])
@@ -24852,6 +24992,193 @@ def assemble_document(
     if own is not None:
         refused += merge_own_record(document, own)
     return document, refused
+
+
+def _run_started_stamp(audit_id: str) -> datetime | None:
+    """When this run's `start` opened it, or None when that can't be told."""
+    record = read_run_record(audit_id)
+    return parse_gh_timestamp(record.get(RUN_RECORD_STARTED_KEY)) if isinstance(record, dict) else None
+
+
+# `assemble --record-file ... --manifest-out` (#10252): the collector
+# manifest of the records `assemble` accepted, so a record-route run can run
+# `precheck` and `finish --manifest-file` as a collector route does. A check
+# in a record's `checks_run` is one its child's collector ran at rc 0
+# (`record_from_manifest` keeps no other), and every record a parent reads
+# was lifted by the worker from that collector command's stdout, never typed
+# by the model (a2a/worker-adapter verbatimCapture.compose), so the
+# manifest's rc 0 is the collector's own.
+ASSEMBLED_MANIFEST_GATE_FAILED = "gate-failed"
+ASSEMBLED_MANIFEST_UNEVALUATED = "its child's record shows no read for these checks"
+ASSEMBLED_MANIFEST_COLLECTOR = "assemble --record-file"
+# The outcome of a cluster whose record no `record --collect` stamped: the
+# record is the child's word, not its collector's, so the manifest vouches
+# for none of it. Not `collected`, so `finish` holds the document's claims
+# there to the manual-fallback rule, which the limitation below meets and
+# `coverage_gaps` reports as a gap. Its identity fields go under their own
+# key, which the digest counts and `finish` never reads as candidates.
+ASSEMBLED_MANIFEST_UNCOLLECTED = "record-not-collected"
+ASSEMBLED_MANIFEST_ATTESTED_KEY = "attested"
+ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION = (
+    "its record was not drafted by `record --collect` from its own collection, "
+    "so no collector manifest vouches for the checks it lists"
+)
+
+
+def _unevaluated_checks(cluster: dict, roster: Iterable[str]) -> list[str]:
+    """The roster checks a scope entry neither ran nor found inapplicable."""
+    ran = {str(e.get("check")) for e in cluster.get("checks_run") or [] if isinstance(e, dict)}
+    na = {str(e.get("check")) for e in cluster.get("checks_not_applicable") or [] if isinstance(e, dict)}
+    return [c for c in roster if c not in ran and c not in na]
+
+
+def _add_limitation(cluster: dict, text: str) -> None:
+    existing = str(cluster.get("limitations") or "").strip()
+    if text not in existing:
+        cluster["limitations"] = "; ".join(p for p in (existing, text) if p)
+
+
+def mark_uncollected_records(document: dict, collected: set[str], audit_id: str) -> None:
+    """Give the document's record-covered clusters the limitations the
+    manifest will hold them to, in place: one whose record `collected`
+    doesn't name, and one whose record shows no read for a roster check.
+    Each is a gap `coverage_gaps` reports, and without it `finish`'s
+    cross-check would refuse the run."""
+    roster = audit_checks(audit_id)
+    for cluster in (document.get("scope") or {}).get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name or name.startswith("project/"):
+            continue
+        if name not in collected:
+            _add_limitation(cluster, ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION)
+            continue
+        unevaluated = _unevaluated_checks(cluster, roster)
+        if unevaluated and not str(cluster.get("limitations") or "").strip():
+            _add_limitation(cluster, f"{ASSEMBLED_MANIFEST_UNEVALUATED}: {', '.join(unevaluated)}")
+
+
+def _collector_checks_revision() -> str | None:
+    """collect.CHECKS_REVISION, read without importing the collector: the
+    collector the children ran ships beside this file in the same image."""
+    try:
+        return hashlib.sha256((Path(__file__).resolve().parent / "collect.py").read_bytes()).hexdigest()[:12]
+    except OSError:
+        return None
+
+
+def assembled_manifest(document: dict, audit_id: str, started_at: str, collected: set[str] | None = None) -> dict:
+    """The collector manifest of an assembled document: one `collected`
+    entry per cluster a record covered, one `gate-failed` entry per
+    delegated cluster none did, with the reason the document gives it."""
+    roster = audit_checks(audit_id)
+    scope = document.get("scope") or {}
+    by_cluster: dict[str, list[dict]] = {}
+    for finding in document.get("findings") or []:
+        by_cluster.setdefault(str(finding.get("cluster") or ""), []).append(finding)
+    entries: list[dict] = []
+    for cluster in scope.get("clusters") or []:
+        name = str(cluster.get("name") or "")
+        if not name:
+            continue
+        if name.startswith("project/"):
+            # A project whose clusters were never listed, so never delegated:
+            # no child read it, and the digest must count the gap.
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(cluster.get("limitations") or "")})
+            continue
+        ran = {str(e.get("check")): str(e.get("command") or "") for e in cluster.get("checks_run") or []}
+        not_applicable = [dict(e) for e in cluster.get("checks_not_applicable") or []]
+        na = {str(e.get("check")) for e in not_applicable}
+        limitations = str(cluster.get("limitations") or "").strip()
+        entry: dict = {
+            "name": name,
+            "outcome": MANIFEST_OUTCOME_COLLECTED,
+            "commands": [{"check": check, "command": command, "rc": 0} for check, command in sorted(ran.items())],
+        }
+        if not_applicable:
+            entry["checks_not_applicable"] = not_applicable
+        unevaluated = [c for c in roster if c not in ran and c not in na]
+        if unevaluated:
+            entry["checks_unevaluated"] = [
+                {"check": c, "reason": limitations or ASSEMBLED_MANIFEST_UNEVALUATED} for c in unevaluated
+            ]
+        if limitations:
+            entry["limitations"] = limitations
+        if cluster.get(CLUSTERS_LISTED_KEY) is not None:
+            entry[CLUSTERS_LISTED_KEY] = cluster[CLUSTERS_LISTED_KEY]
+        candidates = []
+        for finding in by_cluster.get(name, []):
+            evidence = finding.get("evidence") or {}
+            candidate = {
+                "check": str(finding.get("check") or ""),
+                "cluster": name,
+                "namespace": str(finding.get("namespace") or ""),
+                "object": str(finding.get("object") or ""),
+                "severity": str(finding.get("severity") or ""),
+                "command": str(evidence.get("command") or ""),
+                "excerpt": str(evidence.get("excerpt") or ""),
+                "impact": str(finding.get("impact") or ""),
+                # A record keeps no collector's mark of which impact names the
+                # check's arm, so every impact counts in the digest: a change
+                # of arm drafts the run in full rather than closing it as
+                # unchanged under the previous arm's text.
+                "impact_authoritative": True,
+            }
+            if evidence.get(CORROBORATION_KEY) is not None:
+                candidate[CORROBORATION_KEY] = evidence[CORROBORATION_KEY]
+            candidates.append(candidate)
+        if collected is not None and name not in collected:
+            # The child's word, not its collector's: nothing here vouches.
+            entry = {
+                "name": name,
+                "outcome": ASSEMBLED_MANIFEST_UNCOLLECTED,
+                "error": ASSEMBLED_MANIFEST_UNCOLLECTED_LIMITATION,
+                ASSEMBLED_MANIFEST_ATTESTED_KEY: {
+                    "checks_run": sorted(ran),
+                    "checks_not_applicable": sorted(na),
+                    "findings": sorted(
+                        ({k: v for k, v in c.items() if k not in ("excerpt", CORROBORATION_KEY)} for c in candidates),
+                        key=lambda c: json.dumps(c, sort_keys=True),
+                    ),
+                },
+            }
+            if limitations:
+                entry["limitations"] = limitations
+        else:
+            entry["candidates"] = candidates
+        entries.append(entry)
+    for skipped in scope.get("skipped") or []:
+        name = str(skipped.get("cluster") or "")
+        if name:
+            entries.append({"name": name, "outcome": ASSEMBLED_MANIFEST_GATE_FAILED, "error": str(skipped.get("reason") or "")})
+    manifest: dict = {
+        "audit": audit_id,
+        "collector": ASSEMBLED_MANIFEST_COLLECTOR,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "clusters": sorted(entries, key=lambda e: e["name"]),
+    }
+    revision = _collector_checks_revision()
+    if revision:
+        manifest["checks_revision"] = revision
+    return manifest
+
+
+def _create_manifest_out(path: str, manifest: dict) -> None:
+    """Create `--manifest-out` exclusively, as `record --file` is created:
+    an existing path, a symlink included, is refused rather than replaced."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--manifest-out: {path} already exists; assemble creates the run's manifest itself, once") from exc
+    except OSError as exc:
+        raise ValidationError(f"--manifest-out: {path} could not be created: {exc.strerror or exc}") from exc
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    except OSError as exc:
+        # A cut manifest left behind would refuse the retry as "already exists".
+        Path(path).unlink(missing_ok=True)
+        raise ValidationError(f"--manifest-out: {path} could not be written: {exc.strerror or exc}") from exc
 
 
 def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
@@ -25181,6 +25508,11 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
+    if args.collect:
+        if not (args.cluster and args.seal):
+            raise ValidationError("--collect goes with --cluster and --seal: it collects the cluster you were delegated and prints its record sealed")
+        _record_and_seal_collected(args, audit_id)
+        return
     if bool(args.from_manifest) != bool(args.cluster):
         raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
     items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
@@ -25223,13 +25555,30 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
     path that already exists, a symlink included, is refused, so no earlier
     call can place the record or point it elsewhere."""
-    manifest = load_manifest(args.from_manifest, audit_id, command="record")
-    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
-    validate_record(record, audit_id)
+    _seal_from_manifest(args, audit_id, load_manifest(args.from_manifest, audit_id, command="record"))
+
+
+def _seal_from_manifest(args: argparse.Namespace, audit_id: str, manifest: dict, collected_at: str | None = None) -> None:
+    """Draft the record of `args.cluster` from `manifest`, create `--file`
+    exclusively, and print the record sealed; stamped as collected by
+    `record --collect` when `collected_at` is given."""
+    base = empty_record(audit_id)
+    if collected_at is not None:
+        # In the base, so the packer counts the stamp against the cap: added
+        # after, it could push a record packed to the cap over it.
+        base[RECORD_COLLECTED_BY_KEY] = RECORD_COLLECTED_BY
+        base[RECORD_COLLECTED_AT_KEY] = collected_at
+    record = record_from_manifest(base, manifest, args.cluster, audit_id)
+    validate_record({k: v for k, v in record.items() if k not in RECORD_PROVENANCE_KEYS}, audit_id)
     line = seal_record(record)
     body = json.dumps(record, indent=2) + "\n"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if collected_at is not None:
+        _replace_collected_record_file(args.file, flags, body)
+        sys.stdout.write(line + "\n")
+        return
     try:
-        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = os.open(args.file, flags, 0o600)
     except FileExistsError as exc:
         # The same command run again (a model re-running it to see its
         # output) finds the file it wrote, holding the record this call drafts
@@ -25243,6 +25592,84 @@ def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> N
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(body)
     sys.stdout.write(line + "\n")
+
+
+def _replace_collected_record_file(path: str, flags: int, body: str) -> None:
+    """Create `path` holding `body` for `record --collect --seal`, replacing
+    what an earlier seal left there: last seal wins. A re-run collects again,
+    so its stamp is new and its record never the one on disk; that file is
+    removed unread (unlink removes a symlink itself, never its target) and
+    the path created again exclusively. Something that appears at the path
+    between the two is refused, with nothing printed; there is no retry."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ValidationError(f"--file: {path} could not be replaced ({exc.strerror}); no record is sealed") from exc
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {path} appeared again while this seal replaced it; no record is sealed") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+COLLECTOR_SCRIPT = "collect.py"
+COLLECTED_MANIFEST_NAME = "manifest.json"
+COLLECTOR_OUTPUT_EXCERPT = 2000
+
+
+def _collector_argv(audit_id: str, cluster: str, out: Path) -> list[str]:
+    """The collector command for one delegated cluster, as the record route's
+    prompt named it: the cluster's project alone in scope."""
+    project, location, name = _split_cluster(cluster)
+    return [
+        sys.executable,
+        str(Path(__file__).resolve().parent / COLLECTOR_SCRIPT),
+        audit_id,
+        "--project", project,
+        "--cluster", f"{location}/{name}",
+        "--scope-projects", project,
+        "--out", str(out),
+    ]
+
+
+def _split_cluster(cluster: str) -> tuple[str, str, str]:
+    parts = cluster.split("/")
+    if len(parts) != 3 or not all(parts) or not _PROJECT_ID.match(parts[0]):
+        raise ValidationError(f"--cluster takes <project>/<location>/<cluster>, not {cluster[:100]!r}")
+    return parts[0], parts[1], parts[2]
+
+
+def _record_and_seal_collected(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --collect --cluster ... --seal`: collect the delegated cluster
+    and seal its record in one process (#10252). The collector writes into a
+    directory this process creates (mkdtemp, 0700) and removes, so the record
+    is drafted only from what this call collected, never from a file the
+    agent placed. The collector's stdout goes to stderr, so this command's
+    stdout is the one record line the worker returns."""
+    cluster = str(args.cluster)
+    _split_cluster(cluster)
+    collected_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    scratch = Path(tempfile.mkdtemp(prefix="fleet-audit-collect-"))
+    try:
+        out = scratch / COLLECTED_MANIFEST_NAME
+        result = subprocess.run(_collector_argv(audit_id, cluster, out), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=None, check=False)
+        shown = (result.stdout or b"").decode("utf-8", "replace").strip()
+        if shown:
+            log(publishable_text(shown)[:COLLECTOR_OUTPUT_EXCERPT])
+        if not out.is_file():
+            raise ValidationError(
+                f"--collect: the collector wrote no manifest for {cluster} (exit {result.returncode}); no record is sealed"
+            )
+        # A failed run still writes its manifest, whose entry for the cluster
+        # says why it was not read; the record then lists the cluster skipped.
+        manifest = load_manifest(str(out), audit_id, command="record")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _seal_from_manifest(args, audit_id, manifest, collected_at)
 
 
 def _collect_module():
@@ -25573,6 +26000,12 @@ def handle_assemble(args: argparse.Namespace) -> None:
             "and no project listed elsewhere there is no document to build: an audit that enumerated no clusters is a "
             "failure, not a clean run, so end the run saying no cluster was in scope, and write no document by hand."
         )
+    if args.manifest_out is not None and not args.manifest_out.strip():
+        raise ValidationError("--manifest-out: give the path to create")
+    if args.manifest_out and args.manifest_file:
+        raise ValidationError("--manifest-out: only with --record-file; a --manifest-file run already has its collector's manifest")
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    collected: set[str] = set()
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -25592,7 +26025,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
                 results.append((target, path, Path(path).read_text(encoding="utf-8")))
             except (OSError, UnicodeDecodeError) as exc:
                 results.append((target, path, f"(unreadable: {exc})"))
-        document, refused = assemble_document(results, own, audit_id)
+        document, refused = assemble_document(results, own, audit_id, collected)
     add_listing_unavailable(document, unlisted, more)
     # Before the digest is written, so `finish --assembled` vouches for the
     # locations as for the rest of the document.
@@ -25606,7 +26039,18 @@ def handle_assemble(args: argparse.Namespace) -> None:
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
-    _write_assembled(out, document)
+    if args.manifest_out:
+        # Before the document, so a refused manifest leaves no document that
+        # a `finish` could publish without it.
+        mark_uncollected_records(document, collected, audit_id)
+        validate_findings(_with_pending_recommendations(document), audit_id)
+        _create_manifest_out(args.manifest_out, assembled_manifest(document, audit_id, started_at, collected))
+    try:
+        _write_assembled(out, document)
+    except BaseException:
+        if args.manifest_out:
+            Path(args.manifest_out).unlink(missing_ok=True)
+        raise
     # After the write, so an assemble that fails can be run again on the same checkout.
     if args.workspace:
         discard_workspace(args.workspace, audit_id)
@@ -27050,7 +27494,20 @@ def _row_namespace(finding: dict) -> str:
     return namespace
 
 
-def summary_row(finding: dict) -> str:
+# A stream's own phrase for a slug another stream phrases for its own meaning:
+# the onboarding inventory reports a setting that is off where drift reports
+# one that differs from its peers.
+CHECK_PHRASES_BY_AUDIT = {
+    "onboarding": {
+        "shielded-nodes": "Shielded Nodes are off",
+        "managed-prometheus": "Managed Prometheus is off",
+        "datapath-provider": "the cluster is not on Dataplane V2",
+        "no-autoupgrade": "{object} node pool has auto-upgrade off",
+    },
+}
+
+
+def summary_row(finding: dict, audit_id: str | None = None) -> str:
     """One finding as the chat summary lists it: "`critical` seeded-a: control plane is public".
 
     The cluster by its short name, after it the finding's namespace when it has
@@ -27065,7 +27522,8 @@ def summary_row(finding: dict) -> str:
     if namespace:
         where = SUMMARY_ROW_WHERE_NAMESPACE.format(cluster=where, namespace=namespace)
     obj = _object_name(finding)
-    phrase = CHECK_PHRASES.get(str(finding.get("check") or ""), "")
+    check = str(finding.get("check") or "")
+    phrase = CHECK_PHRASES_BY_AUDIT.get(audit_id or "", {}).get(check) or CHECK_PHRASES.get(check, "")
     if PHRASE_OBJECT in phrase:
         phrase = phrase.format(object=obj) if obj else ""
     elif phrase and obj:
@@ -27143,7 +27601,7 @@ def render_no_forge_summary(
     lines = [findings_headline(audit_name(audit_id), findings, len(new_ids), len(resolved_ids), delta_known)]
     ordered = sort_findings(findings)
     shown = _summary_shown(ordered) if stored else ordered[:NO_FORGE_SUMMARY_FINDINGS]
-    lines.extend(summary_row(finding) for finding in shown)
+    lines.extend(summary_row(finding, audit_id) for finding in shown)
     left = severity_counts(ordered[len(shown):])
     more = sum(left.values())
     if more:
@@ -27272,6 +27730,7 @@ def _finish_without_forge(
     probe: str = REACHABILITY_PROBE_VERB,
     shadow_to: str | None = None,
     shadow_repo: str | None = None,
+    report_only: bool = False,
 ) -> dict | None:
     """Keep a run on an install with no forge in the report store, and print its line.
 
@@ -27309,8 +27768,18 @@ def _finish_without_forge(
     envelope goes there, marked `shadow` with the summary a live run would post, and
     nothing goes to chat. The store is a shadow run's only output, so a write
     that fails raises instead of returning None.
+
+    `report_only` is a report-only run (`run_report_only`): live on the
+    audit's own stream, with `shadow_repo` the install's store key and no
+    `shadow_to`. It is this path with the store key the broker lets a profile
+    write, its note says it is report-only, and its line is marked so.
     """
     shadow = shadow_to is not None
+
+    def run_note(stored: bool) -> str:
+        if report_only:
+            return REPORT_ONLY_NOTE if stored else REPORT_ONLY_UNSTORED_NOTE
+        return unreachable_note(unreachable, stored=stored, probe=probe)
     stream = shadow_to or audit_id
     findings = list(data["findings"])
     declared = [entry for entry in data.get("declared") or [] if isinstance(entry, dict)]
@@ -27510,7 +27979,7 @@ def _finish_without_forge(
             resolved_ids,
             delta_known,
             held,
-            unreachable_note(unreachable, stored=True, probe=probe),
+            run_note(True),
             len(unpublished),
             since_scheduled=since_scheduled_line(payload, delta_known),
             unread=unread,
@@ -27535,7 +28004,7 @@ def _finish_without_forge(
             resolved_ids,
             delta_known,
             held,
-            unreachable_note(unreachable, stored=held_by_store, probe=probe),
+            run_note(held_by_store),
             len(unpublished),
             since_scheduled=since_scheduled,
             unread=unread,
@@ -27559,9 +28028,11 @@ def _finish_without_forge(
             f"the report store did not keep this shadow run's report ({stream}); the "
             "store is its only output, so the run fails."
         )
-    note = unreachable_note(unreachable, stored=stored, probe=probe)
+    note = run_note(stored)
     payload["no_forge"] = note
     payload.update(marker)
+    if report_only:
+        payload[REPORT_ONLY_KEY] = True
     # For the same reason, a run the store does not hold is never quiet. A
     # run whose repository could not be reached is never quiet either, on
     # every run: the install is set up to publish, and nothing else tells the
@@ -28378,6 +28849,8 @@ def handle_finish(args: argparse.Namespace) -> None:
     audit_id = validate_audit_id(args.audit)
     if shadow_mode(args, "finish") and getattr(args, "repo", None):
         raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    if getattr(args, "repo", None) and run_report_only(audit_id):
+        raise ValidationError(f"--repo: a report-only run ({REPORT_ONLY_TASK_ENV}) publishes to no repository.")
     if getattr(args, "dry_run", False):
         # A preview taken mid-run: the run is still in flight and keeps its note.
         _finish(args, audit_id)
@@ -28524,6 +28997,11 @@ def _restore_carry(audit_id: str) -> None:
     status = _report_status()
     try:
         current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.SeedSuperseded as exc:
+        # A carry an earlier run saved and none reachable (#10820): a full
+        # run, which suppresses nothing; the save below writes none over it.
+        log(f"WARNING: {stream}'s carry could not be read ({exc}); this run starts as a first run, and saves none.")
+        return
     except status.ReportStoreUnavailable as exc:
         log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
         return
@@ -28570,7 +29048,7 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
     else:
         try:
             current_run, carry = status.read_carry_record(client, stream, repo)
-        except status.ReportStoreUnavailable as exc:
+        except (status.ReportStoreUnavailable, status.SeedSuperseded) as exc:
             # An outage is not an empty carry: writing now would drop every
             # project this run didn't serve. The record before stays current.
             log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
@@ -28697,10 +29175,16 @@ def stored_scheduled_document(audit_id: str, repo: str | None, record: dict | No
     read is a reason to run the audit in full, never an error: the gate costs
     a full run when it cannot vouch for a close.
     """
+    # A report-only run reads its envelopes under the install's store key
+    # (`shadow_store_repo`), where it writes them, and is otherwise a run with
+    # no forge: its run record and declarations are `NO_FORGE_REPO`'s, and it
+    # has no ledger issue to carry requests.
+    report_only = run_report_only(audit_id)
     try:
-        store_repo = resolve_repo_or_no_forge(audit_id, repo)
+        store_repo = shadow_store_repo(audit_id) if report_only else resolve_repo_or_no_forge(audit_id, repo)
     except Exception as exc:  # noqa: BLE001 -- a resolver failure is a reason to run in full
         return None, f"the repository could not be resolved ({exc})"
+    run_repo = NO_FORGE_REPO if report_only else store_repo
     try:
         directory = report_store_dir(audit_id, store_repo)
     except ValueError as exc:
@@ -28724,10 +29208,10 @@ def stored_scheduled_document(audit_id: str, repo: str | None, record: dict | No
     document = newest.get("document")
     if not isinstance(document, dict) or not isinstance(document.get("findings"), list):
         return None, "the newest stored run carries no usable findings document"
-    unreplayable = stored_document_replay_problem(document, audit_id, store_repo)
+    unreplayable = stored_document_replay_problem(document, audit_id, run_repo)
     if unreplayable:
         return None, unreplayable
-    pending, unread = pending_ledger_requests(audit_id, store_repo)
+    pending, unread = pending_ledger_requests(audit_id, run_repo)
     if unread:
         return None, PRECHECK_LEDGER_UNREAD_REASON.format(error=unread)
     if pending:
@@ -28894,7 +29378,12 @@ def _close_from_stored_document(
     document.pop(DECLARED_INTENT_SEARCHED_KEY, None)
     declared = [entry for entry in document.get("declared") or [] if isinstance(entry, dict)]
     if declared:
-        store_repo = resolve_repo_or_no_forge(audit_id, getattr(args, "repo", None))
+        # A report-only run's `start` filed its declarations as a run with no forge.
+        store_repo = (
+            NO_FORGE_REPO
+            if run_report_only(audit_id)
+            else resolve_repo_or_no_forge(audit_id, getattr(args, "repo", None))
+        )
         scoped, fleet_wide = _declaration_lookup(read_declarations(audit_id, repo=store_repo))
         for entry in declared:
             match = scoped.get(_declaration_key(entry, with_cluster=True)) or fleet_wide.get(
@@ -29203,8 +29692,10 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     unreachable: tuple[str, str] | None = None
     decision: LedgerDecision | None = None
     store_only = bool(getattr(args, "store_only", False))
-    if args.dry_run or store_only:
-        # A shadow run, like a dry run, asks the forge nothing.
+    # A report-only run (#11071), decided by the task; a shadow run wins.
+    report_only = not store_only and run_report_only(audit_id)
+    if args.dry_run or store_only or report_only:
+        # A shadow run and a report-only run, like a dry run, ask the forge nothing.
         repo_hint = opt_repo
     else:
         decision = finish_target(audit_id, opt_repo)
@@ -29223,11 +29714,15 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # wording never comes from the live stream's record or a forge lookup.
     # The preview of a shadow run (`--dry-run` in a shadow task) reads what
     # the shadow run will, so the two publish the same words.
+    # A report-only run reads its own stream under the install's key, which
+    # is the key it writes.
     is_shadow = store_only or run_shadow(audit_id)
-    shadow_repo = shadow_store_repo(audit_id) if is_shadow else None
+    shadow_repo = shadow_store_repo(audit_id) if is_shadow or report_only else None
     previous_document = (
         previous_run_document(shadow_stream(audit_id), shadow_repo)
         if is_shadow
+        else previous_run_document(audit_id, shadow_repo)
+        if report_only
         else previous_run_document(audit_id, _dry_run_repo(audit_id, repo_hint))
     )
     for fid in carry_unchanged_findings(data["findings"], previous_document):
@@ -29314,6 +29809,22 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             scheduled=scheduled,
             shadow_to=shadow_stream(audit_id),
             shadow_repo=shadow_repo,
+        )
+
+    if report_only:
+        # Live on the audit's own stream, under the key the broker lets a
+        # profile write; the store is all it writes.
+        return _finish_without_forge(
+            audit_id,
+            data,
+            now,
+            run_started=run_started,
+            manifest=manifest,
+            waiver=waiver,
+            timers=timer_payload,
+            scheduled=scheduled,
+            shadow_repo=shadow_repo,
+            report_only=True,
         )
 
     repo = repo_hint
@@ -31404,13 +31915,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
         "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
     )
-    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
+    record_item.add_argument(
+        "--collect",
+        action="store_true",
+        help="With --cluster and --seal, a cluster child's one command: run the collector on --cluster into a "
+        "private file this process creates, then draft, create --file and print the record sealed, so the record "
+        "is drafted only from what its own process collected (#10252).",
+    )
+    record_parser.add_argument(
+        "--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest or --collect: the cluster you were delegated."
+    )
 
     assemble_parser = subparsers.add_parser(
         "assemble",
         help="The profile parent's findings document (#9572): merge the children's sealed records from "
         "the files the worker saved their results to, or draft it from a collector manifest, and write "
-        "it with its digest beside it for `fill` and `finish --assembled`.",
+        "it with its digest beside it for `fill` and `finish --assembled`; with --record-file, "
+        "--manifest-out also writes the collector manifest of the records it took.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
     assemble_source = assemble_parser.add_mutually_exclusive_group()
@@ -31441,6 +31962,13 @@ def build_parser() -> argparse.ArgumentParser:
         "removed; run `workspace` again to assemble again.",
     )
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
+    assemble_parser.add_argument(
+        "--manifest-out",
+        default=None,
+        metavar="PATH",
+        help="With --record-file: also create this collector manifest of the accepted records (refused if it exists), "
+        "for `precheck --manifest-file` and `finish --manifest-file`.",
+    )
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
 
     fill_parser = subparsers.add_parser(

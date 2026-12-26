@@ -172,9 +172,12 @@ readonly EVAL_DRIFT_READY_INTERVAL_SECONDS=5
 # and the Ready condition only.
 readonly DEPLOY_ARTIFACT_DIR="${ARTIFACTS:-/tmp/artifacts}"
 readonly CR_STATUS_ARTIFACT_PREFIX="platformagent-status"
-# The selector cr_phase_and_ready_condition (section 6b) spells out itself:
-# tests lift that function alone, so it carries no constant.
+# The CR's phase and Ready condition, tab-separated, read in one GET by
+# report_cr_status and gate_web_console.
 readonly CR_PHASE_READY_JSONPATH='{.status.phase}{"\t"}{range .status.conditions[?(@.type=="Ready")]}{.reason}{": "}{.message}{end}'
+# The CR's Ready condition alone ("<reason>: <message>"), read by
+# cr_ready_condition when wait_provision_job reports a Failed provision Job.
+readonly CR_READY_CONDITION_JSONPATH='{range .status.conditions[?(@.type=="Ready")]}{.reason}{": "}{.message}{end}'
 
 # Deliberately not --log-dropped here, though the detector takes it and
 # deploy/shared/start-services.sh will pass it on any install that sets
@@ -759,12 +762,11 @@ readonly MODE_NEXT_PROVISION_JOB_TIMEOUT_SECONDS=1500
 # come.
 readonly JOB_CONDITION_COMPLETE="Complete"
 readonly JOB_CONDITION_FAILED="Failed"
-# What the CR's status says when the operator refused a provision render
+# What the CR's status says when the operator marks it Degraded
 # (updateStatusDegraded in platformagent_controller.go: the phase, and the
-# Ready condition's reason a Failed provision Job is given). The provision
-# wait prints the reason beside a Failed Job, and gate_cr_not_degraded reads
-# both, so a refusal reds the lane rather than parking the CR Degraded over a
-# working bus.
+# Ready condition's reason a Failed provision Job is given). gate_web_console
+# reads the phase, and wait_provision_job prints the reason beside a Failed
+# Job.
 readonly CR_PHASE_DEGRADED="Degraded"
 readonly CR_READY_REASON_PROVISION_FAILED="A2AProvisionFailed"
 # How long a Failed Job is given to reach the CR's status before the failure
@@ -772,42 +774,10 @@ readonly CR_READY_REASON_PROVISION_FAILED="A2AProvisionFailed"
 # its requeue (30s while a provision Job runs), so the status lags the Job by
 # up to one requeue. Polls of MODE_NEXT_POLL_SECONDS.
 readonly MODE_NEXT_STATUS_ATTEMPTS=12
-# The one Degraded gate_cr_not_degraded waits out rather than
-# failing on (#2414): the operator gives the Ready condition this reason for
-# any pod the scheduler marked Unschedulable, and that includes a pod waiting
-# for the node an Autopilot scale-up is adding. The gate tells that case from
-# the rest by the scheduler's own words in the message, which the operator
-# copies in after "cannot be scheduled onto any available node:" -- a count
-# of nodes short of CPU or memory, as in "1 node(s) didn't match
-# PersistentVolume's node affinity, 2 Insufficient cpu, 2 Insufficient
-# memory". One such count is enough, whatever else the message names: a node
-# counted there is one the pod fits but for capacity, so another node like it
-# places the pod. A message with no such count fails on the first read as
-# before: node affinity or selector only, an untolerated taint only, or the
-# RuntimeClass sentence the operator writes instead of the scheduler's when
-# the CR requests one, none of which a scale-up fixes. So do the rarer
-# shortfalls a new node would also fix (Too many pods, Insufficient
-# ephemeral-storage): none of #2414's runs showed one, and widening the match
-# is for when one turns up in a log.
+# Ready condition reason the operator writes for a pod the scheduler marked
+# Unschedulable (platformagent_controller.go). gate_web_console waits past its
+# initial window when Degraded carries this reason for a NATS bus server pod.
 readonly CR_READY_REASON_POD_UNSCHEDULABLE="PodUnschedulable"
-readonly SCHEDULER_CAPACITY_SHORTFALL_RE='[0-9]+ Insufficient (cpu|memory)'
-# How many more reads, MODE_NEXT_POLL_SECONDS apart, that Degraded gets before
-# the gate fails on it: five minutes, for the scheduler to place the pod. The
-# CR's status does not say when it has: the operator watches no Pods, so an
-# assignment wakes nothing, and the status keeps the scheduler's message
-# until the operator's next pass, which no Pod event starts: in practice the
-# Deployment's status moving once the pod is Ready, or the steady-state
-# requeue (fifteen minutes) once the provision Job is done. So while it
-# forgives that Degraded about an agent pod the gate
-# also reads the agent's pods, and the first one bound to a node ends the
-# wait: the image pulls and the agent's start on the new node are the next
-# gate's to time, on its rollout budget for the same Deployment, not this
-# window's. The three runs in #2414 had the pod assigned within seconds; five
-# minutes leaves room for a scale-up that takes a few minutes rather than one,
-# and is half that rollout budget. Reads that return nothing count against
-# the same window, the first read included, so it also bounds how long the
-# gate tolerates a CR it cannot read.
-readonly MODE_NEXT_UNSCHEDULABLE_ATTEMPTS=60
 readonly A2A_PART_OF_SELECTOR="app.kubernetes.io/part-of=a2a-next"
 readonly A2A_PROVISION_JOB_SELECTOR="kubeagents.x-k8s.io/a2a-component=provision"
 readonly A2A_NATS_POD_SELECTOR="app=${PLATFORM_AGENT_CR_NAME}-a2a-nats"
@@ -872,6 +842,9 @@ readonly PERSONA_HELPERS_CLUSTER_IMAGE_NAME="persona-helpers-cluster"
 # (a2a/Dockerfile.persona-project-planner, context agents/project-planner/persona),
 # built the same way (#8279).
 readonly PERSONA_PROJECT_PLANNER_IMAGE_NAME="persona-project-planner"
+# The triage persona image (a2a/Dockerfile.persona-triage, context
+# agents/triage/persona), built the same way (#10588).
+readonly PERSONA_TRIAGE_IMAGE_NAME="persona-triage"
 # The bridge image goes to the operator too (A2A_BRIDGE_IMAGE_ENV_VAR), which
 # renders the bridge sidecar from it.
 readonly A2A_BRIDGE_IMAGE_NAME="hermes-bridge"
@@ -1093,6 +1066,22 @@ A2A_OPERATOR_ENV_ARGS=()
 # and the operator's allowlist entry; before it the name is dropped and each
 # step reads up to its default of 20.
 
+# webConsole.gatewayTurns (#10581): on the nightly tier the web console sends
+# its turns through the A2A gateway on the bus, so the console-door eval case
+# (bench/tasks/console-card-synthesis) grades the path every console user takes
+# once that is the default. Every job with EVAL_TIER=nightly gets it: the
+# nightly lanes, and the forge (gitlab-next, ghes-next, gitlab-ce-next) and
+# model-rotation lanes that run as nightly. No presubmit or
+# validated-capabilities job sets that tier, so they keep the agent API door
+# (hack/ci-eval-pr.sh reads the same variable).
+web_console_gateway_turns_helm_args() {
+  if [ "${EVAL_TIER:-}" = "nightly" ]; then
+    echo "--set webConsole.gatewayTurns=true"
+  fi
+}
+WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS=()
+read -r -a WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS <<<"$(web_console_gateway_turns_helm_args)"
+
 # The shadow-mode replay proxy (on by default; resolved above): the
 # image step 4 builds (cloudbuild-ci.yaml's replay-shadow-proxy step) and the
 # chart values step 5 installs it with. Both empty when it is off, so the build
@@ -1102,6 +1091,7 @@ A2A_OPERATOR_ENV_ARGS=()
 # both of which build from main's checkout: the lane refuses any pull-request
 # ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
 # the cases its base lists, with the proxy built from that base.
+
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
@@ -2330,6 +2320,7 @@ PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:$
 PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
+PERSONA_TRIAGE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TRIAGE_IMAGE_NAME}:${TAG}"
 A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[0].name=${A2A_GATEWAY_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[0].value=${A2A_GATEWAY_URI}"
@@ -2417,13 +2408,31 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canaries' built-in schedules (compliance-audit-canary and
-# ai-security-audit-canary daily, and fleet-consistency-drift-canary and
-# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
-# profile) are suspended: their crons would otherwise fire real runs in the
+# canaries' built-in schedules (compliance-audit-canary,
+# obtainability-audit-canary, ai-security-audit-canary and
+# stockout-prevention-canary daily, and fleet-consistency-drift-canary,
+# upgrade-retrospective-canary and security-patch-orchestrator-canary weekly,
+# all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
-# suspended schedule. This is a CI opt-in for this install, not a
-# change to the chart's defaults.
+# suspended schedule. So is onboarding-canary, which has no cron (it is
+# run-now-only) but whose first-boot run-now the operator sets on a new
+# session-route install (EVAL_FRONT_DOOR=session); the override stops only
+# that, and its case still fires it by run-now. The lane also turns on the
+# helpers profile (#5622), so its built-in rows render and a helper's case can
+# fire one by run-now, and the helpers-cluster profile, where a helper's
+# cluster children run (the stall watch canary's scans). Neither profile binds
+# a cloud identity of its own (helpers-cluster renders no row today): their
+# scripts reach GCP only through the broker, on the broker's credential, so
+# they need nothing new of the pool project. The helpers canaries with a cron
+# (sa-role-watch-canary and memory-dream-canary hourly, feedback-prompt-canary
+# daily) are suspended on the same terms. The weekday recap's canary isn't:
+# the operator renders it only once it detects the findings listener (#10067),
+# and an override naming a row the table doesn't hold reads as
+# OverrideUnknown; that pull request adds its override. When the repo watcher
+# leaves the image's cron roster, memory-dream-canary renders as the live
+# memory-dream row instead (#11068), and override [10] must name it.
+# tests/test_fleet_audit_lane.py fails on either. This is a CI opt-in for this install, not a change to the
+# chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
 case "${EVAL_FLEET_AUDIT_LANE}" in
@@ -2452,8 +2461,24 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[2].suspend=true"
       --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
       --set "platformAgent.schedules.overrides[3].suspend=true"
+      --set-string "platformAgent.schedules.overrides[4].name=obtainability-audit-canary"
+      --set "platformAgent.schedules.overrides[4].suspend=true"
+      --set-string "platformAgent.schedules.overrides[5].name=onboarding-canary"
+      --set "platformAgent.schedules.overrides[5].suspend=true"
+      --set-string "platformAgent.schedules.overrides[6].name=security-patch-orchestrator-canary"
+      --set "platformAgent.schedules.overrides[6].suspend=true"
+      --set-string "platformAgent.schedules.overrides[7].name=stockout-prevention-canary"
+      --set "platformAgent.schedules.overrides[7].suspend=true"
+      --set "profiles.helpers.enabled=true"
+      --set "profiles.helpersCluster.enabled=true"
+      --set-string "platformAgent.schedules.overrides[8].name=sa-role-watch-canary"
+      --set "platformAgent.schedules.overrides[8].suspend=true"
+      --set-string "platformAgent.schedules.overrides[9].name=feedback-prompt-canary"
+      --set "platformAgent.schedules.overrides[9].suspend=true"
+      --set-string "platformAgent.schedules.overrides[10].name=memory-dream-canary"
+      --set "platformAgent.schedules.overrides[10].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and the helpers and helpers-cluster profiles, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective, security-patch and stockout-prevention canaries' crons, the helpers canaries' crons (sa-role-watch, feedback-prompt, memory-dream) and the onboarding canary's first-boot run (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2498,8 +2523,8 @@ else
   # The GitHub token minter, built on every lane: a lane with a GitOps
   # repository installs it, at the reference section 2a gave the chart.
   GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS=",_GITHUB_TOKEN_MINTER_URI=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI},_PERSONA_TRIAGE_URI=${PERSONA_TRIAGE_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster, project-planner and triage personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
@@ -2973,6 +2998,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set "plugins.stockoutInvestigator.enabled=true" \
     --set "plugins.stockoutInvestigator.applyTuning=false" \
     --set "webConsole.enabled=true" \
+    ${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]+"${WEB_CONSOLE_GATEWAY_TURNS_HELM_ARGS[@]}"} \
     ${A2A_OPERATOR_ENV_ARGS[@]+"${A2A_OPERATOR_ENV_ARGS[@]}"} \
     ${REPLAY_SHADOW_HELM_ARGS[@]+"${REPLAY_SHADOW_HELM_ARGS[@]}"} \
     ${EVAL_RUN_TAGS_HELM_ARGS[@]+"${EVAL_RUN_TAGS_HELM_ARGS[@]}"} \
@@ -3166,10 +3192,14 @@ echo "✓ Rollout verification finished in $((SECONDS - STEP_START))s"
 # route answer (200 and a JSON object, the two metadata routes with the keys
 # the page reads), one chat turn through it reaches the agent and gets a
 # reply, the session's messages show the user's row and the assistant's, and
-# the CR is not Degraded afterwards. This section defines the gate; 6b runs
+# the CR is not Degraded afterwards. With webConsole.gatewayTurns on (the
+# nightly tier), the history reads (the channel routes and the messages)
+# answer 403 history_needs_login to the tokenless gate, which passes, and the
+# turn's reply must carry text instead. This section defines the gate; 6b runs
 # it last, once the bridge is consuming: the console reaches the agent on
-# the Hermes API, and running it after every A2A gate keeps its turn off a
-# pod the operator is still rolling (one roll on a fresh install, #5971).
+# the Hermes API, or the gateway on the bus with gatewayTurns on, and running
+# it after every A2A gate keeps its turn off a pod the operator is still
+# rolling (one roll on a fresh install, #5971).
 # The console holds the agent's key itself, so the
 # gate carries none: it sends what a browser sends, the loopback Host the
 # tunnel gives it and the console's own header on the POST.
@@ -3267,10 +3297,9 @@ gate_web_console() {
   # so a Degraded is re-read a bounded number of times before it fails. A
   # read that returns no phase (the read swallows a failed GET, and the CR
   # carries a status once its provisioning Job has run, so nothing read is
-  # no answer) is one more read against the same bound, never a pass, as in
-  # gate_cr_not_degraded; phase and pair keep the last read that answered,
-  # so a window that ends unread fails on that answer, or, with none, as
-  # unread.
+  # no answer) is one more read against the same bound, never a pass; phase and
+  # pair keep the last read that answered, so a window that ends unread fails on
+  # that answer, or, with none, as unread.
   local reads=0 bus_wait=0
   while :; do
     reads=$((reads + 1))
@@ -3444,20 +3473,11 @@ gate_mode_next_bus() {
   echo "✓ ${workload} rolled out: ${want} of ${want} servers Ready $((SECONDS - MODE_NEXT_START))s into the A2A gates"
 }
 
-# The CR's phase, a tab, then its Ready condition as "<reason>: <message>"
-# (nothing for either the CR does not carry), in one read. The operator writes
-# the phase and the condition in one status update, so a reader that needs
-# both takes them from this one read, never from two that can straddle that
-# update and pair a stale phase with a fresh condition.
-cr_phase_and_ready_condition() {
-  kubectl get platformagent "${PLATFORM_AGENT_CR_NAME}" -n "${NAMESPACE}" -o jsonpath='{.status.phase}{"\t"}{range .status.conditions[?(@.type=="Ready")]}{.reason}{": "}{.message}{end}' 2>/dev/null || true
-}
-
-# The CR's Ready condition alone, for the reader below that needs only that.
+# The CR's Ready condition as "<reason>: <message>" (nothing when absent or on
+# a dropped GET), used by wait_provision_job to report a Failed provision Job's
+# refusal.
 cr_ready_condition() {
-  local pair
-  pair="$(cr_phase_and_ready_condition)"
-  printf '%s' "${pair#*$'\t'}"
+  kubectl get platformagent "${PLATFORM_AGENT_CR_NAME}" -n "${NAMESPACE}" -o jsonpath="${CR_READY_CONDITION_JSONPATH}" 2>/dev/null || true
 }
 
 # Waits for the A2A provisioning Job to reach a terminal condition and stops
@@ -3565,146 +3585,6 @@ wait_provision_job() {
   fi
 }
 
-# Reads the CR's phase and Ready condition, in one read, after a provisioning
-# Job completed and stops the deploy on a refusal the Job's own conditions did
-# not show: phase Degraded, or Ready carrying the reason a refused provision is
-# given. Step 6b does not call it since the operator renders the bridge
-# (#2592): the one provision Job already counts the bridge's workers, so no
-# later render can be refused. It is kept, with its tests, for a step that
-# re-renders the Job again.
-# A refusal is already written when the Job is done, not a lag, so it fails
-# on the first read that answers, and so does every other Degraded but one: a
-# pod waiting for CPU or memory (CR_READY_REASON_POD_UNSCHEDULABLE with a
-# count matching SCHEDULER_CAPACITY_SHORTFALL_RE), which an Autopilot scale-up
-# clears on its own (#2414). That one is re-read up to
-# MODE_NEXT_UNSCHEDULABLE_ATTEMPTS times, with a line per read, and fails as
-# any other Degraded does if it is still there at the end or turns into
-# something else. When the condition is about an agent pod, every read that
-# returns it, the first and the last included, also reads the agent's pods,
-# in one read, and a live pod bound to a node (the one the condition names,
-# while it is listed) ends the gate as a hand-off to the
-# agent Deployment's rollout gate that follows it, because the condition can
-# outlive the wait it describes (the window's constant says why). A read
-# that returns nothing, the first read included, is one more re-read against
-# that window, never a pass: the read swallows a failed GET, and the CR
-# carries a status once its provisioning Job has run, so nothing read is no
-# answer. A window that ends with no read answering
-# fails as a CR that could not be read. Prints the condition either way, so
-# the artifact says what the CR said.
-gate_cr_not_degraded() {
-  local what="$1" pair phase="" condition="" rereads=0 answered="" capacity="" unanswered="" gate_start=$SECONDS
-  local agent_pods pod_line pod_node="" pod_name="" named_pod line_name line_node line_phase line_deleted rest fallback_name fallback_node named_listed
-  while :; do
-    # One read, so the phase and the condition are one object version's.
-    pair="$(cr_phase_and_ready_condition)"
-    if [ -z "${pair//$'\t'/}" ]; then
-      # Nothing read: a GET the API dropped (the read swallows the failure)
-      # or a status read back empty. One more poll against the window, never
-      # a pass. phase and condition keep the last answering read's, so a
-      # window that ends here fails on it, or, with none, as unread.
-      if [ "${rereads}" -lt "${MODE_NEXT_UNSCHEDULABLE_ATTEMPTS}" ]; then
-        rereads=$((rereads + 1))
-        if [ -n "${answered}" ]; then
-          echo "the read of ${PLATFORM_AGENT_CR_NAME} after ${what} returned nothing, $((SECONDS - gate_start))s in; re-read ${rereads}/${MODE_NEXT_UNSCHEDULABLE_ATTEMPTS} in ${MODE_NEXT_POLL_SECONDS}s (last Ready condition: ${condition})"
-        elif [ "${rereads}" -eq 1 ]; then
-          echo "the first read of ${PLATFORM_AGENT_CR_NAME} after ${what} returned nothing; re-read ${rereads}/${MODE_NEXT_UNSCHEDULABLE_ATTEMPTS} in ${MODE_NEXT_POLL_SECONDS}s (no read has answered yet)"
-        else
-          echo "the read of ${PLATFORM_AGENT_CR_NAME} after ${what} returned nothing again, $((SECONDS - gate_start))s in; re-read ${rereads}/${MODE_NEXT_UNSCHEDULABLE_ATTEMPTS} in ${MODE_NEXT_POLL_SECONDS}s (no read has answered yet)"
-        fi
-        sleep "${MODE_NEXT_POLL_SECONDS}"
-        continue
-      fi
-      if [ -z "${answered}" ]; then
-        echo "ERROR: could not read ${PLATFORM_AGENT_CR_NAME} after ${what}: all $((rereads + 1)) reads in $((SECONDS - gate_start))s returned nothing, so there is no phase or Ready condition to judge"
-        echo "--- provisioning Job pod logs ---"
-        kubectl logs -n "${NAMESPACE}" -l "${A2A_PROVISION_JOB_SELECTOR}" --tail="${MODE_NEXT_DIAG_LOG_LINES}" || true
-        dump_mode_next_state
-        exit 1
-      fi
-      unanswered="; the last read returned nothing, so this is the last one that answered"
-    else
-      answered="true"
-      phase="${pair%%$'\t'*}"
-      condition="${pair#*$'\t'}"
-      if [ "${phase}" != "${CR_PHASE_DEGRADED}" ] && [[ "${condition}" != "${CR_READY_REASON_PROVISION_FAILED}: "* ]]; then
-        break
-      fi
-      if [ "${phase}" = "${CR_PHASE_DEGRADED}" ] && [[ "${condition}" == "${CR_READY_REASON_POD_UNSCHEDULABLE}: Pod ${AGENT_DEPLOYMENT_NAME}-"* ]] &&
-        [[ "${condition}" =~ ${SCHEDULER_CAPACITY_SHORTFALL_RE} ]]; then
-        # The condition may be stale: the operator watches no Pods, so the
-        # scheduler binding the agent pod wakes nothing, and the status keeps
-        # the old message until the operator's next pass. So the pods
-        # themselves, by the label the operator lists the agent's pods by, in
-        # one read a line per pod: name, node, phase, deletion timestamp.
-        # Like the operator's scan, a pod being deleted is skipped, and so is
-        # one that is Failed or Succeeded (an evicted or admission-rejected
-        # pod keeps its node until pod GC, and Recreate does not wait for
-        # it). The pod the condition names ("Pod <name> cannot be
-        # scheduled..."), while it is listed and live, decides alone; once it
-        # is not, the first live pod bound to a node does. Bound is the end of
-        # what this gate forgives; the agent Deployment's rollout gate, which
-        # runs next, decides the rest. Nothing listed, no live pod bound, or a
-        # dropped read (the read swallows the failure) is one more poll like
-        # any other here.
-        named_pod="${condition#"${CR_READY_REASON_POD_UNSCHEDULABLE}: Pod "}"
-        named_pod="${named_pod%% *}"
-        pod_name="" pod_node="" fallback_name="" fallback_node="" named_listed=""
-        agent_pods="$(kubectl get pods -n "${NAMESPACE}" -l "app=${AGENT_DEPLOYMENT_NAME}" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.nodeName}{"\t"}{.status.phase}{"\t"}{.metadata.deletionTimestamp}{"\n"}{end}' 2>/dev/null || true)"
-        while IFS= read -r pod_line; do
-          [[ "${pod_line}" == *$'\t'*$'\t'*$'\t'* ]] || continue
-          line_name="${pod_line%%$'\t'*}"
-          rest="${pod_line#*$'\t'}"
-          line_node="${rest%%$'\t'*}"
-          rest="${rest#*$'\t'}"
-          line_phase="${rest%%$'\t'*}"
-          line_deleted="${rest#*$'\t'}"
-          [ -n "${line_deleted}" ] && continue
-          case "${line_phase}" in Failed | Succeeded) continue ;; esac
-          if [ "${line_name}" = "${named_pod}" ]; then
-            named_listed="true" pod_name="${line_name}" pod_node="${line_node}"
-            break
-          fi
-          if [ -n "${line_node}" ] && [ -z "${fallback_node}" ]; then
-            fallback_name="${line_name}" fallback_node="${line_node}"
-          fi
-        done <<<"${agent_pods}"
-        if [ -z "${named_listed}" ]; then
-          pod_name="${fallback_name}" pod_node="${fallback_node}"
-        fi
-        [ -n "${pod_node}" ] && break
-      fi
-      if [ "${phase}" = "${CR_PHASE_DEGRADED}" ] && [ "${rereads}" -lt "${MODE_NEXT_UNSCHEDULABLE_ATTEMPTS}" ] &&
-        [[ "${condition}" == "${CR_READY_REASON_POD_UNSCHEDULABLE}: "* ]] && [[ "${condition}" =~ ${SCHEDULER_CAPACITY_SHORTFALL_RE} ]]; then
-        rereads=$((rereads + 1))
-        capacity="true"
-        echo "${PLATFORM_AGENT_CR_NAME} is ${phase} after ${what} on a pod waiting for CPU or memory, $((SECONDS - gate_start))s in; re-read ${rereads}/${MODE_NEXT_UNSCHEDULABLE_ATTEMPTS} in ${MODE_NEXT_POLL_SECONDS}s (Ready condition: ${condition})"
-        sleep "${MODE_NEXT_POLL_SECONDS}"
-        continue
-      fi
-    fi
-    if [ -n "${capacity}" ]; then
-      echo "the wait for capacity ended after ${rereads} re-reads, $((SECONDS - gate_start))s${unanswered}"
-    elif [ "${rereads}" -gt 0 ]; then
-      echo "${PLATFORM_AGENT_CR_NAME} answered after ${rereads} reads that returned nothing, $((SECONDS - gate_start))s"
-    fi
-    echo "ERROR: ${PLATFORM_AGENT_CR_NAME} is ${phase:-unphased} after ${what}; Ready condition: ${condition:-none}"
-    echo "--- provisioning Job pod logs ---"
-    kubectl logs -n "${NAMESPACE}" -l "${A2A_PROVISION_JOB_SELECTOR}" --tail="${MODE_NEXT_DIAG_LOG_LINES}" || true
-    dump_mode_next_state
-    exit 1
-  done
-  if [ -n "${pod_node}" ]; then
-    echo "✓ the wait for capacity handed off after ${rereads} re-reads, $((SECONDS - gate_start))s: the agent pod was scheduled on ${pod_node} (${pod_name}); the rollout gate decides from here (${PLATFORM_AGENT_CR_NAME} still reads ${phase}; Ready condition: ${condition})"
-    return 0
-  fi
-  if [ -n "${capacity}" ]; then
-    echo "✓ the wait for capacity cleared after ${rereads} re-reads, $((SECONDS - gate_start))s"
-  elif [ "${rereads}" -gt 0 ]; then
-    echo "✓ ${PLATFORM_AGENT_CR_NAME} answered after ${rereads} reads that returned nothing, $((SECONDS - gate_start))s"
-  fi
-  echo "✓ ${PLATFORM_AGENT_CR_NAME} is ${phase:-unphased} after ${what} (Ready condition: ${condition:-none})"
-}
-
 STEP_START=$SECONDS
 MODE_NEXT_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Gating the A2A stack of ${PLATFORM_AGENT_CR_NAME}: the bus, the door and the executor ==="
@@ -3779,8 +3659,7 @@ gate_mode_next_rollout "deployment/${PLATFORM_AGENT_CR_NAME}-a2a-callout"
 # The one run, against a bus with no streams. Its budget already counts
 # the bridge's workers, since the operator renders the bridge from this
 # render on, so no later render re-measures it against the stream it
-# creates and there is no refusal for gate_cr_not_degraded to catch
-# (#2077).
+# creates (#2077).
 wait_provision_job "the install"
 
 gate_mode_next_rollout "deployment/${AGENT_DEPLOYMENT_NAME}"

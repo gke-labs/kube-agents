@@ -98,6 +98,15 @@ class TestProjection(ReportStatusTestCase):
         self.assertIsNone(latest["prs_opened"])
         self.assertEqual(stream["repos"][REPO]["runs"], ["20260801T093000.000000Z.json"])
 
+    def test_a_helper_runs_printed_lines_are_not_projected(self):
+        # A helper script's run record keeps what it printed (the weekday
+        # recap's lines: workload names and event text from the cluster). A
+        # status read carries the run's outcome, never that text.
+        self.write_latest(lines=["a recap line naming a workload", ""], outcome="ok")
+        latest = self.project()["streams"][AUDIT]["repos"][REPO]["latest"]
+        self.assertNotIn("lines", latest)
+        self.assertEqual(latest["outcome"], "ok")
+
     def test_the_phase_timers_are_projected_and_a_missing_timer_reads_null(self):
         self.write_latest(inspect_s=812.4, publish_s=21.0)
         latest = self.project()["streams"][AUDIT]["repos"][REPO]["latest"]
@@ -250,6 +259,18 @@ class TestShadowStreams(ReportStatusTestCase):
         projection = report_status.project(str(self.root), NOW, scratch=str(self.scratch), include_shadow=True)
         self.assertEqual(sorted(projection["streams"]), sorted([AUDIT, "compliance-audit-canary"]))
         self.assertEqual(projection["shadow_hidden"], 0)
+
+    def test_a_one_shot_stream_long_after_its_run_reads_completed_not_overdue(self):
+        """The onboarding stream (#5623) runs once, on first boot, and has no
+        cadence: nothing here reads one, so a year-old run is still completed."""
+        old = NOW.replace(year=NOW.year - 1).isoformat()
+        self.write_latest(audit="onboarding-canary", shadow=True, finished_at=old)
+        projection = report_status.project(str(self.root), NOW, scratch=str(self.scratch), include_shadow=True)
+        stream = projection["streams"]["onboarding-canary"]
+        self.assertEqual(stream["liveness"], "completed")
+        text = json.dumps(stream).lower()
+        for word in ("stale", "overdue", "missed", "due_at"):
+            self.assertNotIn(word, text)
 
     def test_the_cli_takes_the_opt_in(self):
         for argv, want in (([], [AUDIT]), (["--include-shadow"], sorted([AUDIT, "compliance-audit-canary"]))):

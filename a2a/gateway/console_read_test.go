@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"math/big"
 	"testing"
@@ -84,6 +85,9 @@ type fakeConsoleReader struct {
 	states map[string]ConversationState
 	// reports holds each bucket's records by key, written at FinishedAt.
 	reports map[string]map[string]*ScheduledReport
+	// revisions overrides a record's revision by key (default: its
+	// FinishedAt in nanoseconds).
+	revisions map[string]uint64
 	// tiers is the explicit tier membership, by requester.
 	tiers map[TaskRequester]string
 	// reportErr fails the key listing; readErr fails reading the record
@@ -91,6 +95,15 @@ type fakeConsoleReader struct {
 	reportErr  error
 	readErr    error
 	readErrKey string
+	// runs holds each run's events by addressee/taskID for the run op;
+	// runErr fails every run read.
+	runs   map[string][]*lib.Envelope
+	runErr error
+	// kept holds each run steps bucket's raw records by key; keptErr
+	// fails every read of one, and keptReads counts the reads by bucket.
+	kept      map[string]map[string]string
+	keptErr   error
+	keptReads map[string]int
 }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
@@ -98,8 +111,22 @@ func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]repor
 		return nil, f.reportErr
 	}
 	var out []reportKey
+	seen := map[uint64]string{}
 	for k, r := range f.reports[bucket] {
-		out = append(out, reportKey{key: k, written: r.FinishedAt})
+		// A record's revision is its write's place in the bucket: by
+		// default its FinishedAt, which every fixture keeps unique; a
+		// test that rewrites a record sets revisions.
+		rev := uint64(r.FinishedAt.UnixNano())
+		if v, ok := f.revisions[k]; ok {
+			rev = v
+		}
+		if other, dup := seen[rev]; dup || rev == 0 {
+			// A bucket's revisions are unique and above zero; a fixture
+			// that breaks that would test the fake, not the cursor.
+			panic(fmt.Sprintf("fake report bucket: %q and %q share revision %d (or it is zero)", k, other, rev))
+		}
+		seen[rev] = k
+		out = append(out, reportKey{key: k, revision: rev})
 	}
 	return out, nil
 }

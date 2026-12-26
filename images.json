@@ -15,7 +15,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/credential-proxy",
       "tagPolicy": "release",
       "override": "CREDENTIAL_PROXY_IMAGE",
-      "pulledBy": "The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod.",
+      "pulledBy": "The credential-proxy Deployment, the agent-api-auth sidecar in the agent pod, and the scope publisher's Job.",
       "description": "Envoy, the credential runtime, and the CLIs it wraps, on the Python base with a pinned package set — the only image holding real credentials."
     },
     {
@@ -137,6 +137,14 @@
       "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
     },
     {
+      "name": "persona-triage",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-triage",
+      "tagPolicy": "release",
+      "pulledBy": "No AgentProfile pulls it yet: no triage AgentProfile runs this persona. Once one does, that AgentProfile's worker pods will pull it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The triage persona (agents/triage/persona) as a persona image (a2a/Dockerfile.persona-triage): the cluster persona's skills, tools and scripts with the triage report formats in its instructions, under /files, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",
@@ -220,7 +228,7 @@
       "name": "nats",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
-      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
+      "tag": "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055",
       "override": "A2A_NATS_IMAGE",
       "pulledBy": "The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`<repository>:<version>-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin.",
       "description": "The JetStream bus behind the A2A stack, which every install runs. The chart sets the env var from a2aBus.images.nats, under global.thirdPartyImageRegistry when that is set; the operator's compiled default is the same pin, for an operator rendered outside the chart."
@@ -246,10 +254,10 @@
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
     {
-      "name": "nats-hop-2-14-10",
+      "name": "nats-hop-2-14-11",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
-      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
+      "tag": "2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055",
       "override": "A2A_NATS_HOP_IMAGES",
       "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
@@ -358,7 +366,7 @@
         "key": "HERMES_AGENT_TAG"
       },
       "buildArg": "HERMES_AGENT_IMAGE",
-      "pulledBy": "deploy/docker/Dockerfile (hermes-upstream stage).",
+      "pulledBy": "Upstream Hermes stage of the platform-agent image build.",
       "description": "The Hermes harness the agent images are built on."
     },
     {
@@ -367,7 +375,7 @@
       "repository": "docker.io/envoyproxy/envoy",
       "tag": "v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed",
       "buildArg": "ENVOY_IMAGE",
-      "pulledBy": "deploy/docker/Dockerfile (envoy-bin stage).",
+      "pulledBy": "Envoy binary stage of the credential-proxy image build.",
       "description": "Source of the envoy binary copied into the credential-proxy image."
     },
     {
@@ -376,7 +384,7 @@
       "repository": "docker.io/library/golang",
       "tag": "1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1",
       "buildArg": "GOLANG_IMAGE",
-      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, hack/ghes-proxy/Dockerfile and mocks/fleet/Dockerfile builder stages, deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages), and deploy/github-token-minter/Dockerfile (licenses-tool and minty-builder stages).",
+      "pulledBy": "Go builder stages across the repository.",
       "description": "Go toolchain for the operator, kube-proxy, k8s-api-proxy, and k8s-event-watcher builds, for the yq, helm, leeway, and tofu binaries of the agent sandbox, and for the GitHub token minter, which are compiled from source."
     },
     {
@@ -385,7 +393,7 @@
       "repository": "docker.io/library/python",
       "tag": "3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e",
       "buildArg": "PYTHON_IMAGE",
-      "pulledBy": "hack/replay-proxy/Dockerfile and mocks/llm/Dockerfile.",
+      "pulledBy": "Python-based eval and mock fixture images.",
       "description": "Runtime base for the shadow-mode replay proxy eval fixture and the mock LLM server."
     },
     {
@@ -394,7 +402,7 @@
       "repository": "gcr.io/distroless/static",
       "tag": "nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
       "buildArg": "DISTROLESS_IMAGE",
-      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, deploy/github-token-minter/Dockerfile and mocks/fleet/Dockerfile runtime stages.",
+      "pulledBy": "Runtime stages for Go binaries.",
       "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."
     },
     {
@@ -402,7 +410,7 @@
       "origin": "build-time",
       "repository": "docker.io/library/debian",
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
-      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images.",
+      "pulledBy": "AgentPlugin and persona images.",
       "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. A docker build of one of those upgrades the base's packages from the Debian archive, so the image holds the security updates published since this pin; a plugin image that an installer builds with crane does not, and holds the packages of this pin."
     },
     {
@@ -411,7 +419,7 @@
       "repository": "docker.io/library/ubuntu",
       "tag": "resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
       "buildArg": "UBUNTU_IMAGE",
-      "pulledBy": "a2a/Dockerfile.worker, deploy/docker/Dockerfile (proxy-tools stage), deploy/sandbox/Dockerfile and examples/inference-replay/replay-proxy/Dockerfile.",
+      "pulledBy": "Ubuntu-based worker, sandbox, and proxy images.",
       "description": "Ubuntu 26.04 LTS runtime base (restricted to main and universe apt components) for the session worker, credential proxy, agent sandbox and inference replay proxy images."
     }
   ]

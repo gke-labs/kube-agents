@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -27,34 +26,69 @@ const (
 )
 
 // The import's annotations for a job that waits for a person: one paused in
-// Hermes, one whose schedule was read in a time zone other than UTC (held
-// until spec.timeZone names that zone, #10035), and one whose delivery the CRD's chat and
-// local modes can't carry faithfully (its value is the original target). None
-// runs until adopted (migratedWaitsForAdoption), whatever its spec.suspend
-// says, except that the time-zone hold lifts with no adoption once
-// spec.timeZone matches its annotation and no other hold applies; the
-// provenance policy lets only the operator set them, on create, and nobody
-// change them.
+// Hermes, or one whose schedule was read in a time zone other than UTC (held
+// until spec.timeZone names that zone, #10035). Neither runs until adopted
+// (migratedWaitsForAdoption), whatever its spec.suspend says, except that the
+// time-zone hold lifts with no adoption once spec.timeZone matches its
+// annotation and no other hold applies. The import also records, without a
+// wait, a delivery the CRD can't carry yet (its value is the original target;
+// the job posts to the home channel when that was one of its targets, else
+// runs store-only, #10780), and for a store-only job why (its code), the
+// sha256 of its original Hermes record, and where that record is kept (a
+// Secret name and key, set only once it is stored). The provenance policy
+// lets only the operator set all of these, on create, and nobody change them:
+// a later release delivers to the target in the record a schedule names, so
+// moving the name would move the reports.
 const (
-	MigratedPausedAnnotation   = "kubeagents.x-k8s.io/migrated-paused"
-	MigratedTimezoneAnnotation = "kubeagents.x-k8s.io/migrated-timezone"
-	MigratedDeliverAnnotation  = "kubeagents.x-k8s.io/migrated-deliver"
+	MigratedPausedAnnotation         = "kubeagents.x-k8s.io/migrated-paused"
+	MigratedTimezoneAnnotation       = "kubeagents.x-k8s.io/migrated-timezone"
+	MigratedDeliverAnnotation        = "kubeagents.x-k8s.io/migrated-deliver"
+	MigratedStoreOnlyAnnotation      = "kubeagents.x-k8s.io/migrated-store-only"
+	MigratedOriginalAnnotation       = "kubeagents.x-k8s.io/migrated-original"
+	MigratedOriginalSHA256Annotation = "kubeagents.x-k8s.io/migrated-original-sha256"
 )
 
 // MigratedNonUTCReason is the one-line reason a migrated job whose Hermes
 // time zone isn't UTC waits, for wherever it is shown.
 const MigratedNonUTCReason = "its Hermes time zone isn't UTC; adopt it to run it"
 
-// MigratedDeliveryReason is the same for a job whose delivery can't be
-// carried over; the message adds the original target.
-const MigratedDeliveryReason = "its Hermes delivery target can't be carried over; adopt it to choose where it reports"
-
 // migratedPausedReason is the same for a job paused in Hermes.
 const migratedPausedReason = "it was paused in Hermes; adopt it to run it"
 
-// migratedDeliverShown bounds the original delivery target quoted in a
-// condition message: the value is the agent's to write.
-const migratedDeliverShown = 120
+// scheduleTriggerOriginMigrated is the trigger origin an admitted migrated
+// schedule is submitted under: a2a/lib.TriggerOriginMigrated, added by the
+// gateway's half of #9880 (a separate change), which mints it as a trigger at
+// the profile's unattended tier with no run claims, report stream or script,
+// and admits it only for a schedule that carries both marks, names no
+// creator, reads Accepted=True, and whose PlatformAgent reads
+// ProvenancePolicy=True. A gateway without that origin refuses each run.
+const scheduleTriggerOriginMigrated = "migrated"
+
+// MigratedStoreOnlyUncarriedDelivery is the store-only code of a job whose
+// delivery target a schedule can't post to yet (#10780): it runs, keeping
+// each run's report, and a later release carries the target over.
+const MigratedStoreOnlyUncarriedDelivery = "uncarried-delivery"
+
+// migratedStoreOnlyRunnable is every store-only code whose schedule may run.
+// Default deny: any other code, an unknown one or one a later release adds
+// included, is a record kept from Hermes cron that never runs
+// (MigratedKeptOnlyReason), whatever spec.suspend says and whoever adopts it:
+// a confirm that brings one back makes a new schedule from its kept record.
+var migratedStoreOnlyRunnable = map[string]bool{MigratedStoreOnlyUncarriedDelivery: true}
+
+// MigratedStoreOnlyRuns is whether a store-only schedule with code runs
+// (migratedStoreOnlyRunnable): false for every kept-only record.
+func MigratedStoreOnlyRuns(code string) bool { return migratedStoreOnlyRunnable[code] }
+
+// MigratedKeptOnlyReason starts the reason a kept-only record never runs.
+const MigratedKeptOnlyReason = "it was kept from Hermes cron and never runs"
+
+// migratedKeptOnlyCauses is why a kept-only record was kept rather than
+// imported to run, by its store-only code, for its reason; %s is its
+// spec.profileRef.name. A code with no entry gets the reason alone.
+var migratedKeptOnlyCauses = map[string]string{
+	"unlisted-profile": "its profile %s is not an AgentProfile a user schedule may name",
+}
 
 // provenancePolicyEnforcementLag is how long after the provenance policy and
 // its binding are created that a schedule must have been created to count as
@@ -90,7 +124,8 @@ var agentScheduleProvenancePolicyVariables = [][2]string{
 	{"oldAnnotations", "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"},
 	{"fromLabel", "'" + MigratedFromLabel + "'"},
 	{"jobAnnotation", "'" + MigratedJobIDAnnotation + "'"},
-	{"waitAnnotations", "['" + MigratedPausedAnnotation + "', '" + MigratedTimezoneAnnotation + "', '" + MigratedDeliverAnnotation + "']"},
+	{"importAnnotations", "['" + MigratedPausedAnnotation + "', '" + MigratedTimezoneAnnotation + "', '" + MigratedDeliverAnnotation + "', '" +
+		MigratedStoreOnlyAnnotation + "', '" + MigratedOriginalAnnotation + "', '" + MigratedOriginalSHA256Annotation + "']"},
 	{"creatorAnnotations", "['" + agentv1alpha1.AgentScheduleCreatedByBackendAnnotation + "', '" + agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation + "', '" + agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation + "']"},
 	{"marked", "variables.fromLabel in variables.newLabels || variables.jobAnnotation in variables.newAnnotations"},
 	{"wasMarked", "variables.fromLabel in variables.oldLabels || variables.jobAnnotation in variables.oldAnnotations"},
@@ -110,8 +145,8 @@ var agentScheduleProvenancePolicyValidations = []string{
 	"request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator || 'system:masters' in request.userInfo.groups || " +
 		"!('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) || ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations && " +
 		"variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])",
-	"request.operation == 'CREATE' ? (variables.isOperator || !variables.waitAnnotations.exists(k, k in variables.newAnnotations)) : " +
-		"variables.waitAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) && " +
+	"request.operation == 'CREATE' ? (variables.isOperator || !variables.importAnnotations.exists(k, k in variables.newAnnotations)) : " +
+		"variables.importAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) && " +
 		"(!(k in variables.newAnnotations) || variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 	"request.operation != 'UPDATE' || !variables.wasMarked || variables.isOperator || " +
 		"variables.creatorAnnotations.all(k, (k in variables.newAnnotations) == (k in variables.oldAnnotations) && " +
@@ -189,17 +224,33 @@ func migratedSchedule(sched *agentv1alpha1.AgentSchedule) bool {
 		sched.Annotations[MigratedJobIDAnnotation] != ""
 }
 
+// MigratedWaitsForAdoption is migratedWaitsForAdoption, for the import to
+// check a record it means never to run against the reconciler it ships with
+// (cronmigrate's apply guard, #9880 PR 2).
+func MigratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
+	return migratedWaitsForAdoption(sched)
+}
+
 // migratedWaitsForAdoption is why migrated schedule sched runs only once a
 // person adopts it, or "". The time-zone hold is the exception: it lifts
 // with no adoption once spec.timeZone matches the migrated-timezone
 // annotation, which only the operator can set on a migrated schedule, and
-// then the deliver and paused holds still apply. The import creates such a job suspended, but
+// then the paused hold still applies. The import creates such a job suspended, but
 // anyone who may write the schedule may change spec.suspend (the
 // provenance policy lets that through), and resuming a job its owner paused,
 // or one that would fire at another hour, must not run it at the profile's
 // unattended tier: so admission keys on the import's annotations, not on
 // spec.suspend.
 func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
+	if code, ok := sched.Annotations[MigratedStoreOnlyAnnotation]; ok && !MigratedStoreOnlyRuns(code) {
+		// A record kept from Hermes cron, never run: no adoption lifts it
+		// (migratedStoreOnlyRunnable). The annotation is the operator's,
+		// set on create and immutable (the provenance policy's rule 5).
+		if cause, ok := migratedKeptOnlyCauses[code]; ok {
+			return MigratedKeptOnlyReason + ": " + fmt.Sprintf(cause, sched.Spec.ProfileRef.Name)
+		}
+		return MigratedKeptOnlyReason
+	}
 	switch {
 	case sched.Annotations[MigratedTimezoneAnnotation] != "" && sched.Spec.TimeZone != sched.Annotations[MigratedTimezoneAnnotation]:
 		// Held until spec.timeZone reads the schedule in its Hermes time
@@ -209,8 +260,6 @@ func migratedWaitsForAdoption(sched *agentv1alpha1.AgentSchedule) string {
 		// merged yet) is to read this same predicate, so the Hermes copy
 		// stands down only once it fires.
 		return MigratedNonUTCReason
-	case sched.Annotations[MigratedDeliverAnnotation] != "":
-		return MigratedDeliveryReason + " (it delivered to " + strconv.Quote(truncateForCondition(sched.Annotations[MigratedDeliverAnnotation], migratedDeliverShown)) + ")"
 	case sched.Annotations[MigratedPausedAnnotation] != "":
 		return migratedPausedReason
 	}

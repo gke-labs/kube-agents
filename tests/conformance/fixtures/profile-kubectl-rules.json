@@ -4,7 +4,7 @@
   "rules": [
     {
       "id": "task-credential",
-      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential and a repository-read credential name no cluster and reach none, and a credential whose target has a namespace reaches none through the broker.",
+      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential, a repository-read credential and an audit-report-read credential name no cluster and reach none, and a credential whose target has a namespace reaches none through the broker.",
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "class ProfileTaskGate:",
@@ -12,6 +12,7 @@
           "rule:credential_proxy.RULE_TASK_CREDENTIAL",
           "rule:credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE",
           "rule:credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE",
+          "rule:credential_proxy.RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE",
           "rule:credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE",
           "branch:credential_proxy.CredentialProxyHandler._authenticated*1"
         ]
@@ -20,7 +21,7 @@
         "file": "kube-proxy/taskgate/taskgate.go",
         "symbol": "ReasonTaskCredential k8sapiproxy.RejectionReason = \"caller.task-credential\"",
         "corresponds": "stricter",
-        "how": "The gate verifies and binds the same credential, refuses one that names no cluster (a report, repository-read or claims-only one), and refuses a worker with none, which the broker admits to commands that reach no cluster."
+        "how": "The gate verifies and binds the same credential, refuses one that names no cluster (a report, repository-read, audit-report-read or claims-only one), and refuses a worker with none, which the broker admits to commands that reach no cluster."
       }
     },
     {
@@ -66,7 +67,7 @@
         "sites": [
           "rule:task_confinement.RULE_TASK_TARGET",
           "call:task_confinement.confine",
-          "branch:credential_proxy.CredentialProxyHandler.do_POST*3",
+          "branch:credential_proxy.CredentialProxyHandler.do_POST*4",
           "refusal:task_confinement._confine_kubectl: --context must name this task's cluster, {}",
           "refusal:task_confinement._confine_kubectl: --kubeconfig must name this task's cluster, {}",
           "refusal:task_confinement._confine_kubectl: the kubeconfig's context must be this task's clu",
@@ -341,7 +342,7 @@
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "WRITE_REFUSAL_KEY = \"write_refusal\"",
-        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*3"]
+        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*4"]
       },
       "counterpart": {
         "file": "deploy/sandbox/session-kubectl.sh",
@@ -583,6 +584,21 @@
           "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
         }
       }
+    },
+    {
+      "id": "tier-permissions",
+      "rule": "A task whose tier has its own permissions (the Tier's spec.permissions) reads only what those rules and the read-only policy both allow.",
+      "broker": {
+        "file": "agents/platform/scripts/tier_permissions.py",
+        "symbol": "RULE_TIER_PERMISSIONS = \"caller.tier-permissions\"",
+        "sites": ["rule:credential_proxy.RULE_TIER_PERMISSIONS", "call:self.tier_permissions.decide"]
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/tierrule.go",
+        "symbol": "ReasonTierPermissions k8sapiproxy.RejectionReason = \"caller.tier-permissions\"",
+        "corresponds": "different-mechanism",
+        "how": "The gate holds each request to the tier's rules by verb, group, resource and name. The broker sees only a kubectl command line, so it refuses such a tier's kubectl outright."
+      }
     }
   ],
   "outside": {
@@ -590,6 +606,7 @@
     "call:_sanitize_for_logging": "logging and answer plumbing, which holds no rule",
     "call:audit": "logging and answer plumbing, which holds no rule",
     "call:count": "logging and answer plumbing, which holds no rule",
+    "call:self.metrics.record_confinement": "the confinement counter (#11217), which counts each verdict and holds no rule",
     "call:self._json": "logging and answer plumbing, which holds no rule",
     "call:str": "logging and answer plumbing, which holds no rule",
     "rule:credential_proxy.RULE_GIT_ARGUMENT_REFUSED": "git, which the profile role cannot hand to /v1/exec",
@@ -597,6 +614,8 @@
     "table:credential_proxy.LISTING_FILTERED_ROLES": "gcloud's project-wide cluster listings, which stay on the broker",
     "table:credential_proxy.ROUTE_ROLES": "which routes the role reaches; a routed worker's kubectl reaches none of them",
     "refusal:task_confinement._check_embedded: {} names another cluster; a profile task reaches": "a gcloud argument's embedded cluster, not kubectl",
+    "refusal:task_confinement._check_embedded_location: {} names a location in a resource path; a profil *2": "a gcloud argument's embedded location (a zone or region segment, and a locations/ segment), not kubectl",
+    "refusal:task_confinement._check_location_policy: f'--location-policy names zone {zone[:64]}; a pr": "a gcloud capacity flag's zones, not kubectl",
     "refusal:task_confinement._check_embedded: {} names projects/{}; a profile task reaches onl": "a gcloud argument's embedded project, not kubectl",
     "call:isinstance": "type tests on the task's target that pick the project-target path; the kubeconfig refusal they lead to is the target-cluster rule, and the exclusion check is the excluded-cluster rule",
     "call:os.getenv": "reads the management project's name from the environment for the project exclusion check, which holds no rule itself",

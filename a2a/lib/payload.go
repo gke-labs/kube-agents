@@ -48,6 +48,26 @@ const (
 	// 24 bytes each in JSON, so 2048 of them are about 48 KiB of a session
 	// record that one 1 MiB bus message holds.
 	DelegateRoundsReadCeiling = 64
+
+	// UserMemoryMaxEntries bounds recalled entries per turn's userMemory part.
+	UserMemoryMaxEntries = 50
+	// UserMemoryMaxEntryBytes bounds one entry's UTF-8 text length in bytes.
+	UserMemoryMaxEntryBytes = 2000
+	// UserMemoryMaxTotalBytes bounds summed entry text bytes per userMemory part.
+	UserMemoryMaxTotalBytes = 16 * 1024
+	// UserMemoryMaxEncodedBytes bounds JSON-encoded UserMemoryPayload bytes.
+	UserMemoryMaxEncodedBytes = 32 * 1024
+
+	userMemoryKey      = "userMemory"
+	userMemoryPartKind = "data"
+
+	UserMemoryStateAttributed     = "attributed"
+	UserMemoryStateSharedSpace    = "shared-space"
+	UserMemoryStateUnattributable = "unattributable"
+	UserMemoryStateUnattended     = "unattended"
+
+	UserMemoryScopePersonal = "personal"
+	UserMemoryScopeShared   = "shared"
 )
 
 // TaskState is the A2A task state machine, plus rejected. auth-required is
@@ -653,8 +673,10 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
-// RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX). A gateway advertises at most
+// RoundsMax is how many delegate requests this turn's task may make: for a
+// script run's parent, the rounds recorded for its scope sweep (held to
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX), else the gateway's
+// A2A_DELEGATION_ROUNDS_MAX. A gateway advertises at most
 // DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
 // Absent means one, which is all a gateway built before rounds takes
 // (Rounds).
@@ -674,11 +696,13 @@ type DelegateTargets struct {
 	WidthMax       int              `json:"widthMax,omitempty"`
 	RoundsMax      int              `json:"roundsMax,omitempty"`
 	ScriptChildren bool             `json:"scriptChildren,omitempty"`
+	LeftOut        *DelegateLeftOut `json:"leftOut,omitempty"`
 }
 
 // DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
-// holds A2A_DELEGATION_ROUNDS_MAX to at most this bound, so it is the most a
-// gateway's delegateTargets part advertises. Every round reader takes up to
+// holds A2A_DELEGATION_ROUNDS_MAX and A2A_SCRIPT_DELEGATION_ROUNDS_MAX (which
+// bounds a script run's recorded rounds) to at most this bound, so it is the
+// most a gateway's delegateTargets part advertises. Every round reader takes up to
 // DelegateRoundsReadCeiling, so a release can raise this once the readers of
 // the one before take more, and a rollback to that one still reads what the
 // higher bound wrote.
@@ -764,6 +788,11 @@ func validateDelegateTargets(t DelegateTargets) error {
 	}
 	if t.WidthMax < 0 || t.WidthMax > DelegateBatchReadMax {
 		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchReadMax)
+	}
+	if t.LeftOut != nil {
+		if err := validateDelegateLeftOut(*t.LeftOut); err != nil {
+			return err
+		}
 	}
 	if !validRound(t.RoundsMax) {
 		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsReadCeiling)
@@ -955,8 +984,9 @@ func SessionTurnCredentialOf(parts []Part) (SessionTurnCredential, bool, error) 
 // the install's in-scope clusters, each one a `cluster` child delegation
 // would be accepted for, in (project, location, cluster) order. Count is
 // how many clusters are in scope in all, so Truncated is Count past the
-// page. Cursor is reserved for a later paging contract and is always empty
-// for now; a reader ignores it.
+// page. Cursor is reserved and always empty; a reader ignores it. A script
+// run that sweeps more than a page gets the clusters in a separate part,
+// ScopeClustersSweep.
 //
 // Three fields say what the page can't. Unknown is set when the gateway has
 // no full cluster list to count (the resolved scope carries none, or dropped
@@ -1138,7 +1168,9 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 // Unknown false says the gateway read a listing and nothing was admitted.
 //
 // The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
-// (worker-adapter/declaredfiles.go); no merge reads that file yet.
+// (worker-adapter/declaredfiles.go). The security-patch and waste merges
+// read it (patch_readiness.py and fleet_waste.py, --merge-records with
+// --cluster-set).
 type ScopeClusterSet struct {
 	Unknown    bool                     `json:"unknown,omitempty"`
 	Projects   []ScopeClusterSetProject `json:"projects"`
@@ -1442,7 +1474,9 @@ type PushedReport struct {
 	// IncidentSource is the incident source of the run that posted the
 	// report: IncidentSourceAlert for the post of an alert route's run, and
 	// for a report that the inject door planted with the mark of such a
-	// post. Empty for each other report, from a gateway from before the field,
+	// post; IncidentSourceTriage for a triage trigger's thread delivery that
+	// passed the gateway's gate (a completed run whose report offers
+	// options). Empty for each other report, from a gateway from before the field,
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
@@ -1544,6 +1578,108 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	}
 	if found == nil {
 		return PushedReport{}, false, nil
+	}
+	return *found, true, nil
+}
+
+// UserMemoryEntry is one recalled conversational memory note carried on a
+// session turn's submission.
+type UserMemoryEntry struct {
+	Scope string `json:"scope"`
+	Text  string `json:"text"`
+}
+
+// UserMemoryPayload is the userMemory data part attached by the gateway on a
+// human session turn's submission. Older workers ignore unknown data parts;
+// current workers frame entries as untrusted data ahead of the user prompt.
+type UserMemoryPayload struct {
+	State   string            `json:"state"`
+	Entries []UserMemoryEntry `json:"entries,omitempty"`
+}
+
+func validateUserMemory(p UserMemoryPayload) error {
+	switch p.State {
+	case UserMemoryStateAttributed, UserMemoryStateSharedSpace, UserMemoryStateUnattributable, UserMemoryStateUnattended:
+	default:
+		return fmt.Errorf("user memory: unknown state %q", p.State)
+	}
+	if len(p.Entries) > UserMemoryMaxEntries {
+		return fmt.Errorf("user memory: %d entries, at most %d", len(p.Entries), UserMemoryMaxEntries)
+	}
+	totalBytes := 0
+	for i, e := range p.Entries {
+		if e.Scope != UserMemoryScopePersonal && e.Scope != UserMemoryScopeShared {
+			return fmt.Errorf("user memory: entry %d: unknown scope %q", i, e.Scope)
+		}
+		if e.Scope == UserMemoryScopePersonal && p.State != UserMemoryStateAttributed {
+			return fmt.Errorf("user memory: entry %d carries personal scope in state %q", i, p.State)
+		}
+		if strings.TrimSpace(e.Text) == "" || len(e.Text) > UserMemoryMaxEntryBytes || !utf8.ValidString(e.Text) {
+			return fmt.Errorf("user memory: entry %d: invalid text", i)
+		}
+		totalBytes += len(e.Text)
+		if totalBytes > UserMemoryMaxTotalBytes {
+			return fmt.Errorf("user memory: total text %d bytes exceeds %d", totalBytes, UserMemoryMaxTotalBytes)
+		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("user memory: %w", err)
+	}
+	if len(raw) > UserMemoryMaxEncodedBytes {
+		return fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+	}
+	return nil
+}
+
+// UserMemoryPart is p as a data part, refused when p breaks state, scope, or size bounds.
+func UserMemoryPart(p UserMemoryPayload) (Part, error) {
+	if err := validateUserMemory(p); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]UserMemoryPayload{userMemoryKey: p})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: userMemoryPartKind, Data: data}, nil
+}
+
+// UserMemoryOf finds the userMemory part among parts, checking raw size before
+// decoding and rejecting duplicate, extra-key, unknown-field, or invalid parts.
+func UserMemoryOf(parts []Part) (UserMemoryPayload, bool, error) {
+	var found *UserMemoryPayload
+	for _, p := range parts {
+		if p.Kind != userMemoryPartKind || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[userMemoryKey]
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return UserMemoryPayload{}, true, errors.New("user memory: more than one userMemory part")
+		}
+		if len(wrap) != 1 {
+			return UserMemoryPayload{}, true, errors.New("user memory: unexpected extra wrapper keys")
+		}
+		if len(raw) > UserMemoryMaxEncodedBytes {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+		}
+		var um UserMemoryPayload
+		if err := decodeStrictJSONObject(raw, &um); err != nil {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: %w", err)
+		}
+		if err := validateUserMemory(um); err != nil {
+			return UserMemoryPayload{}, true, err
+		}
+		found = &um
+	}
+	if found == nil {
+		return UserMemoryPayload{}, false, nil
 	}
 	return *found, true, nil
 }

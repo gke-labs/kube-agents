@@ -1,32 +1,34 @@
 name: Go Tests on the self-hosted pool
 
-# Copies of three jobs on the self-hosted runner pool: `test` in
-# k8s-operator-test.yml, in a2a-test.yml and in k8sapiproxy-test.yml, each with
-# the steps of its hosted job. They put the load of these jobs on the pool and
-# find what fails or skips only there, before a job behind a required check
-# moves (.agents/rules/github_actions.md, "What may run on the self-hosted
-# runner pool"). Not required checks: the three hosted workflows still decide,
-# and a red here holds no merge.
+# A copy of one job on the self-hosted runner pool: `test` in
+# k8s-operator-test.yml, with the steps of its hosted job. It puts the load of
+# that job on the pool and finds what fails or skips only there, before the
+# job, which is behind a required check, moves
+# (.agents/rules/github_actions.md, "What may run on the self-hosted runner
+# pool"). Not a required check: the hosted workflow still decides, and a red
+# here holds no merge. The A2A and k8s-api-proxy jobs had copies here until
+# they moved to the pool.
 #
-# Each copy keeps its hosted job's change filter, and adds this file to it so
-# that a change to a copy runs the copy. Every pull request to main starts the
-# three jobs; a job whose filter matches nothing ends after the filter step.
+# The copy keeps its hosted job's change filter, and adds this file to it so
+# that a change to the copy runs the copy. Every pull request to main starts
+# the job; when its filter matches nothing, it ends after the filter step.
 #
 # A pool job writes no cache that a required check restores. `setup-go` saves
-# its cache after a job on any event, so each copy sets `cache: false` on it;
+# its cache after a job on any event, so the copy sets `cache: false` on it;
 # that is the one input a copy changes. The `actions/cache/restore` steps only
 # read, and the `actions/cache/save` steps run on a push to main, which this
-# workflow does not have. The operator and k8s-api-proxy copies therefore
-# build with no Go cache, and their time is an upper bound for a moved job.
+# workflow does not have. The copy therefore builds with no Go cache, and its
+# time is an upper bound for the moved job.
 #
 # Pull requests to main only: that is where the load is. Release branches,
 # the merge queue and pushes to main do not run it, and it has no manual
 # dispatch, so main-broken-notify.yml has nothing of this to watch.
 # The flaky-check sweep watches it: a job that a lost runner fails and a re-run
 # passes is a report about the pool.
-# tests/test_go_tests_pool_copy.py holds each copy to its hosted job. The
-# comments on the steps are in the hosted workflows.
-# Remove a job here when its hosted job moves to the pool.
+# tests/test_go_tests_pool_copy.py holds the copy to its hosted job. The
+# comments on the steps are in the hosted workflow.
+# Delete this workflow when its hosted job moves to the pool;
+# .agents/rules/github_actions.md says what goes with it.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -40,7 +42,7 @@ permissions:
   contents: read
 
 env:
-  # As in the hosted workflows: cap the wait on one cache segment.
+  # As in the hosted workflow: cap the wait on one cache segment.
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
 
 jobs:
@@ -62,14 +64,20 @@ jobs:
             operator:
               - "k8s-operator/**"
               - "a2a/authcallout/testdata/**"
+              # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
+              - "a2a/internal/envtestguard/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
+              # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
+              - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
               # platformagent_image_cron_test.go holds the operator's list of roster
               # job ids to this file.
               - "agents/platform/cron/jobs.json"
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "a2a/gateway/testdata/**"
+              - "a2a/gateway/resolved_scope.go"
               - "a2a/capability/testdata/**"
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
               - "a2a/cmd/verifier/capbucket.go"
@@ -78,6 +86,8 @@ jobs:
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"
               - "scripts/generate_docs.py"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - ".github/workflows/k8s-operator-test.yml"
               - ".github/workflows/go-tests-pool.yml"
 
@@ -146,15 +156,16 @@ jobs:
         if: steps.filter.outputs.operator == 'true'
         run: |
           set -o pipefail
+          go -C hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           link="$(mktemp -d /tmp/ko.XXXXXX)/m"
           trap 'rm -rf "$(dirname "$link")"' EXIT
           ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
           cd "$link"
-          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
+          "$RUNNER_TEMP/gosec" -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
       - name: Run Tests
         if: steps.filter.outputs.operator == 'true'
-        run: make -C k8s-operator test
+        run: make -C k8s-operator --assume-old=manifests --assume-old=generate --assume-old=fmt test
 
       - name: Save envtest binaries to the cache
         if: >-
@@ -166,265 +177,3 @@ jobs:
         with:
           path: k8s-operator/bin/k8s
           key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
-
-  a2a-pool:
-    name: A2A module tests on the pool (not required)
-    runs-on: kube-agents-ubuntu-latest
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Detect changes
-        id: filter
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        with:
-          token: ""
-          filters: |
-            a2a:
-              - "a2a/**"
-              - ".github/workflows/a2a-test.yml"
-              - ".github/workflows/go-tests-pool.yml"
-              - "k8s-operator/Makefile"
-              - "k8s-operator/go.mod"
-              - "k8s-operator/go.sum"
-              - "k8s-operator/api/v1alpha1/session_resources.go"
-              - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
-              - "k8s-operator/internal/controller/agentprofile_pool.go"
-              - "agents/platform/scripts/delegate_client.py"
-              - "charts/kube-agents/crds/kubeagents.x-k8s.io_platformagents.yaml"
-              - "agents/cluster/skills/**"
-              - "agents/tse/persona/**"
-              - "agents/tse/skills/**"
-              - "agents/tse/SOUL.md"
-              - "agents/tse/AGENTS.md"
-              - "agents/platform/scripts/command_policy.py"
-              - "agents/platform/scripts/credential_proxy.py"
-              - "hack/licenses/**"
-              - "agents/cluster/persona/**"
-              - "agents/platform/scripts/stall_report.py"
-              - "agents/platform/skills/gke-workload-security/scripts/audit_cluster.sh"
-              - "agents/platform/scripts/workload_triage.py"
-              - "agents/platform/skills/version-control/scripts/vcs.py"
-              - "agents/platform/scripts/mcp_policy.py"
-              - "agents/fleet-audit/persona/**"
-              - "agents/*/persona/**"
-              - ".github/workflows/docker-publish-ghcr.yml"
-              - "agents/platform/skills/fleet-audit/references/findings-document.md"
-              - "agents/platform/plugins/incident_context/**"
-              - "agents/platform/scripts/kanban_session_cards.py"
-              - "agents/platform/scripts/chat_message.py"
-              - "agents/platform/scripts/slack_presenter.py"
-              - "deploy/docker/patches/slack_ux_incident.py"
-              - "tests/conformance/chat/**"
-              - "tests/conformance/chat-ux/**"
-              - "tests/conformance/fixtures/credential-shapes.json"
-              - "tests/data/served_forge_keys.json"
-              - "tests/data/managed_repo_keys.json"
-              - "tests/data/github_registration_slugs.json"
-              - "docs/samples/teams-manifest.json"
-              - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
-
-      - name: Set up Go
-        if: steps.filter.outputs.a2a == 'true'
-        id: setup-go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "a2a/go.mod"
-          cache: false
-
-      - name: Resolve the Go cache key
-        if: steps.filter.outputs.a2a == 'true'
-        id: go-cache-key
-        env:
-          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
-        run: |
-          prefix="a2a-test-go-$RUNNER_OS-$RUNNER_ARCH-$GO_VERSION"
-          {
-            echo "prefix=$prefix-"
-            echo "key=$prefix-$(date -u +%G-%V)"
-            echo "gomodcache=$(go env GOMODCACHE)"
-            echo "gocache=$(go env GOCACHE)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Restore the Go module and build cache
-        if: steps.filter.outputs.a2a == 'true'
-        id: go-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.go-cache-key.outputs.gomodcache }}
-            ${{ steps.go-cache-key.outputs.gocache }}
-          key: ${{ steps.go-cache-key.outputs.key }}
-          restore-keys: ${{ steps.go-cache-key.outputs.prefix }}
-
-      - name: Resolve the pinned envtest Kubernetes version
-        if: steps.filter.outputs.a2a == 'true'
-        id: envtest
-        run: |
-          version="$(make -C k8s-operator -s --no-print-directory envtest-k8s-version)"
-          if [ -z "$version" ]; then
-            echo "::error::envtest-k8s-version printed nothing; the cache key would carry no version."
-            exit 1
-          fi
-          echo "k8s-version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Restore cached envtest binaries
-        if: steps.filter.outputs.a2a == 'true'
-        id: envtest-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: k8s-operator/bin/k8s
-          key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
-
-      - name: Install the nats CLI
-        if: steps.filter.outputs.a2a == 'true'
-        run: |
-          attempts=4; delay=5; attempt=1
-          until go install github.com/nats-io/natscli/nats@v0.5.1; do
-            if [ "$attempt" -ge "$attempts" ]; then
-              echo "::error::go install of the nats CLI failed after $attempts attempts"
-              exit 1
-            fi
-            echo "go install of the nats CLI: attempt $attempt of $attempts failed; retrying in ${delay}s"
-            sleep "$delay"; attempt=$((attempt + 1)); delay=$((delay * 2))
-          done
-
-      - name: Run gosec
-        if: steps.filter.outputs.a2a == 'true'
-        run: |
-          go -C k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
-          cd a2a
-          "$RUNNER_TEMP/gosec" ./...
-
-      - name: Compile the test binaries
-        if: steps.filter.outputs.a2a == 'true'
-        working-directory: a2a
-        run: |
-          go vet ./...
-          go test -race -exec /bin/true ./... > /dev/null
-          go test -exec /bin/true ./lib/answerscrub/ > /dev/null
-
-      - name: Save the Go module and build cache
-        if: >-
-          steps.filter.outputs.a2a == 'true'
-          && github.event_name == 'push'
-          && github.ref == 'refs/heads/main'
-          && steps.go-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.go-cache-key.outputs.gomodcache }}
-            ${{ steps.go-cache-key.outputs.gocache }}
-          key: ${{ steps.go-cache-key.outputs.key }}
-
-      - name: Run Tests
-        if: steps.filter.outputs.a2a == 'true'
-        run: |
-          ASSETS="$(make -C k8s-operator -s envtest-path)"
-          # Guarded, because the failure this prevents is silent. Every test
-          # that needs a real API server skips when KUBEBUILDER_ASSETS is unset
-          # or wrong, and the job still reports green - so an empty or
-          # multi-line value here would quietly un-arm the envtest-backed
-          # tests the step above exists to arm.
-          if [ ! -x "$ASSETS/kube-apiserver" ]; then
-            echo "::error::envtest-path gave '$ASSETS', which holds no kube-apiserver. The envtest-backed tests would skip and this job would pass regardless."
-            exit 1
-          fi
-          # The same guard for the other tool this job installs, and the same
-          # reason. natscli_test.go resolves the binary from $NATS_CLI or, if
-          # that is unset, from PATH, and SKIPS when it finds neither - so an
-          # install that landed anywhere other than the directory the tests
-          # look in un-arms its three tests and the job still reports green.
-          # Resolved the way `go install` resolves it, GOBIN first, and handed
-          # to the tests by name below: the guard and the tests then agree on
-          # one file rather than on a PATH they each work out separately.
-          GO_BIN_DIR="$(go env GOBIN)"
-          [ -n "$GO_BIN_DIR" ] || GO_BIN_DIR="$(go env GOPATH)/bin"
-          NATS_CLI="$GO_BIN_DIR/nats"
-          if [ ! -x "$NATS_CLI" ]; then
-            echo "::error::the nats CLI install did not produce an executable at '$NATS_CLI'. The three CLI-backed tests would skip and this job would pass regardless."
-            exit 1
-          fi
-          if ! command -v node >/dev/null 2>&1; then
-            echo "::error::'node' is not on PATH. The web-console page harness test would skip and this job would pass regardless."
-            exit 1
-          fi
-          cd a2a
-          go vet ./...
-          # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the slowest package has run close to that
-          # under -race on this runner: dispatch took about 580 seconds on
-          # 2026-12-04, before its tests ran in parallel. 20 minutes per
-          # package stays inside the job's 45-minute timeout (needed on cold
-          # Go cache) and leaves room for the suite to grow.
-          KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
-          # lib/answerscrub's large-input tests are CPU-heavy scans on one
-          # goroutine, where the race detector finds nothing and costs ten to
-          # twenty times the CPU: they skip under -race (largeInput in
-          # a2a/lib/answerscrub/large_input_test.go) and run here instead.
-          # tests/test_a2a_no_race_pass.py holds this line, as written, to
-          # that skip.
-          go test -timeout 20m ./lib/answerscrub/
-
-      - name: Save envtest binaries to the cache
-        if: >-
-          steps.filter.outputs.a2a == 'true'
-          && github.event_name == 'push'
-          && github.ref == 'refs/heads/main'
-          && steps.envtest-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: k8s-operator/bin/k8s
-          key: envtest-${{ runner.os }}-${{ steps.envtest.outputs.k8s-version }}
-
-  k8sapiproxy-pool:
-    name: k8s-api-proxy tests on the pool (not required)
-    runs-on: kube-agents-ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: k8s-api-proxy
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Detect changes
-        id: filter
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        with:
-          token: ""
-          filters: |
-            k8sapiproxy:
-              - "k8s-api-proxy/**"
-              - "k8s-operator/go.mod"
-              - "k8s-operator/go.sum"
-              - ".github/workflows/k8sapiproxy-test.yml"
-              - ".github/workflows/go-tests-pool.yml"
-
-      - name: Set up Go
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: "k8s-api-proxy/go.mod"
-          cache: false
-
-      - name: Check formatting
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-
-      - name: Vet
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: go vet ./...
-
-      - name: Run gosec
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: |
-          go -C ../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
-          "$RUNNER_TEMP/gosec" ./...
-
-      - name: Test
-        if: steps.filter.outputs.k8sapiproxy == 'true'
-        run: go test -race -count=1 ./...

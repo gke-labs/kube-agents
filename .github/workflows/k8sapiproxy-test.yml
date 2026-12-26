@@ -16,7 +16,7 @@ name: k8s-api-proxy Tests
 #
 # gosec runs here, inside the required check, for the reason the header of
 # k8s-operator-test.yml gives. This module declares no gosec of its own, so the
-# binary is built from k8s-operator/go.mod's pin, which makes that module's
+# binary is built from hack/gosec/go.mod's pin, which makes that module's
 # go.mod and go.sum inputs of this check: a gosec bump there runs it here,
 # instead of leaving a new finding for the next proxy pull request to inherit.
 on:
@@ -28,8 +28,8 @@ on:
     branches: [main]
     paths:
       - "k8s-api-proxy/**"
-      - "k8s-operator/go.mod"
-      - "k8s-operator/go.sum"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
       - ".github/workflows/k8sapiproxy-test.yml"
   workflow_dispatch:
 
@@ -52,7 +52,13 @@ env:
 jobs:
   test:
     name: Run k8s-api-proxy Tests
-    runs-on: ubuntu-latest
+    # On the self-hosted runner pool (.agents/rules/github_actions.md, "What
+    # may run on the self-hosted runner pool"). This is a required check, so
+    # a pool that is down holds every merge until the pool is back or this
+    # line names a GitHub-hosted runner again; the rule says how. A fork has
+    # no pool, so there the job runs on `ubuntu-24.04`, the release the pool's
+    # image has.
+    runs-on: ${{ github.repository == 'gke-labs/kube-agents' && 'kube-agents-ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -72,8 +78,8 @@ jobs:
           filters: |
             k8sapiproxy:
               - "k8s-api-proxy/**"
-              - "k8s-operator/go.mod"
-              - "k8s-operator/go.sum"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - ".github/workflows/k8sapiproxy-test.yml"
 
       - name: Set up Go
@@ -81,10 +87,10 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "k8s-api-proxy/go.mod"
-          # Both modules: the gosec step below builds from the operator's.
+          # Both modules: the gosec step below builds from hack/gosec.
           cache-dependency-path: |
             k8s-api-proxy/go.sum
-            k8s-operator/go.sum
+            hack/gosec/go.sum
 
       - name: Check formatting
         if: steps.filter.outputs.k8sapiproxy == 'true'
@@ -99,7 +105,7 @@ jobs:
       - name: Run gosec
         if: steps.filter.outputs.k8sapiproxy == 'true'
         run: |
-          go -C ../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          go -C ../hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           "$RUNNER_TEMP/gosec" ./...
 
       - name: Test

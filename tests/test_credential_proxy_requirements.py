@@ -45,7 +45,10 @@ SCRIPT_SOURCES = (
 )
 # The scripts start-services.sh runs, plus the two helpers the broker runs by
 # path (credential_proxy.py FORGE_REFRESH_HELPER_DIR, providers/credentials.py
-# TOKEN_FILE_HELPER). The import closure starts from these.
+# TOKEN_FILE_HELPER), plus the scope publisher, which the operator's Job runs
+# from this image (OPERATOR_JOB_ENTRY_MODULES). The import closure starts from
+# these.
+OPERATOR_JOB_ENTRY_MODULES = ("scope_publisher",)
 ENTRY_MODULES = (
     "credential_proxy",
     "wif_credentials",
@@ -54,7 +57,25 @@ ENTRY_MODULES = (
     "findings_listener",
     "github_token_refresh",
     "git_credential_token_file",
+    *OPERATOR_JOB_ENTRY_MODULES,
 )
+# Where the operator names the command of the scope publisher Job: the
+# interpreter and the script, both paths in this image.
+SCOPE_PUBLISHER_GO = (
+    REPO_ROOT
+    / "k8s-operator"
+    / "internal"
+    / "controller"
+    / "platformagent_scope_publisher.go"
+)
+SCOPE_PUBLISHER_PYTHON_RE = re.compile(r'^\s*scopePublisherPython\s*=\s*"([^"]+)"$', re.MULTILINE)
+SCOPE_PUBLISHER_SCRIPT_RE = re.compile(r'^\s*scopePublisherScript\s*=\s*"([^"]+)"$', re.MULTILINE)
+# The publisher, the module it takes its lookups from and the name it imports
+# that module under, and the module whose profile seeding it must not reach.
+SCOPE_PUBLISHER = REPO_ROOT / "agents" / "platform" / "scripts" / "scope_publisher.py"
+RECONCILE = REPO_ROOT / "agents" / "platform" / "scripts" / "cluster_agent_reconcile.py"
+RECONCILE_ALIAS = "rec"
+PROFILE_MODULE = "cluster_agent_profile"
 ENTRY_SCRIPT_RE = re.compile(r"/opt/defaults/scripts/(\w+)\.py")
 
 # The package that provides each third-party module the closure imports, by the
@@ -88,9 +109,17 @@ GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 # read_platform_agent and management_watch). Its fleet-scope path imports
 # fleet_scope_targets, which the agent pod runs, and its script mode imports
 # report_status, which a2a/Dockerfile.worker ships beside it in the worker image.
+# The scope publisher imports cluster_agent_reconcile for its lookups, and with
+# it cluster_agent_profile, whose profile seeding imports four helpers of
+# deploy/shared (one of them imports Hermes). The agent pod runs that seeding;
+# the publisher creates no profile.
 UNTAKEN_IMPORTS = frozenset({
     ("fleet_scope_targets", "agents/platform/scripts/sa_role_watch.py"),
     ("report_status", "agents/platform/scripts/sa_role_watch.py"),
+    ("otel_config", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("profile_overlay", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("profile_plugins", "agents/platform/scripts/cluster_agent_profile.py"),
+    ("terminal_env_pin", "agents/platform/scripts/cluster_agent_profile.py"),
 })
 
 # A pinned requirement: the name, then the version. pip-compile, which Dependabot
@@ -140,6 +169,9 @@ CLIENT_PACKAGE = "google-api-python-client"
 LOCK_INSTALL_FLAG = "--require-hashes"
 LOCK_NAME = REQUIREMENTS_LOCK.name
 HERMES_VENV_PYTHON = "/opt/hermes/.venv/bin/python3"
+# The line that makes that path a symlink to the image's interpreter, for the
+# scope publisher Job, whose command names the path.
+HERMES_VENV_SYMLINK = f"ln -s /usr/local/bin/python3 {HERMES_VENV_PYTHON}"
 
 
 def _normalise(name: str) -> str:
@@ -331,6 +363,73 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
         )
         self.assertLessEqual(launched, set(ENTRY_MODULES))
         self.assertLessEqual(set(ENTRY_MODULES), set(_local_modules()))
+
+    def test_the_closure_starts_from_the_script_the_scope_publisher_job_runs(self) -> None:
+        # The operator runs the Job from this image, so the script it names is
+        # an entry of the closure, and its interpreter is the one that holds
+        # the packages of the lock.
+        source = SCOPE_PUBLISHER_GO.read_text(encoding="utf-8")
+        (script,) = SCOPE_PUBLISHER_SCRIPT_RE.findall(source)
+        (python,) = SCOPE_PUBLISHER_PYTHON_RE.findall(source)
+        self.assertEqual(ENTRY_SCRIPT_RE.findall(script), list(OPERATOR_JOB_ENTRY_MODULES))
+        # The Job names the path every released image of this lineage has. In
+        # this image it is the symlink the proxy-tools stage makes to the
+        # interpreter that start-services uses.
+        self.assertEqual(python, HERMES_VENV_PYTHON)
+        tools = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        self.assertIn(HERMES_VENV_SYMLINK, tools)
+        self.assertIn(PYTHON3_SYMLINK, tools)
+
+    def test_the_scope_publisher_reaches_no_profile_seeding(self) -> None:
+        # The four untaken imports of cluster_agent_profile.py sit in its
+        # profile seeding. The publisher reaches that module only through the
+        # functions and classes of cluster_agent_reconcile it uses, so none of
+        # them, nor one they use in turn, may name a symbol the reconcile
+        # imports from it.
+        publisher = ast.parse(SCOPE_PUBLISHER.read_text(encoding="utf-8"))
+        reconcile = ast.parse(RECONCILE.read_text(encoding="utf-8"))
+        definitions = {
+            node.name: node
+            for node in reconcile.body
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        }
+        profile_names = {
+            alias.asname or alias.name
+            for node in reconcile.body
+            if isinstance(node, ast.ImportFrom) and node.module == PROFILE_MODULE
+            for alias in node.names
+        }
+        self.assertTrue(profile_names, f"{RECONCILE.name} imports nothing from {PROFILE_MODULE}; the walk is stale")
+        todo = [
+            node.attr
+            for node in ast.walk(publisher)
+            if isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == RECONCILE_ALIAS
+        ]
+        self.assertTrue(
+            set(todo) & set(definitions),
+            f"the publisher uses no function of {RECONCILE.name} as `{RECONCILE_ALIAS}.<name>`; the walk is stale",
+        )
+        # The two direct ways, which the walk below does not see: a symbol of
+        # the profile module taken through the reconcile's own namespace, and
+        # an import of the profile module in the publisher itself.
+        self.assertFalse(set(todo) & profile_names)
+        self.assertNotIn(
+            PROFILE_MODULE,
+            {module.split(".")[0] for node in ast.walk(publisher) for module in _imported_modules(node)},
+        )
+        reached: set[str] = set()
+        while todo:
+            name = todo.pop()
+            if name in reached or name not in definitions:
+                continue
+            reached.add(name)
+            todo += [node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name)]
+        for name in sorted(reached):
+            named = {node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name)}
+            with self.subTest(function=name):
+                self.assertFalse(named & profile_names)
 
     def test_every_third_party_import_has_a_declared_package(self) -> None:
         declared = set(_pins(REQUIREMENTS_IN))

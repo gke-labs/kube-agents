@@ -639,6 +639,11 @@ type PlatformAgentReconciler struct {
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
+	// OperatorUsername overrides how the operator learns its own username
+	// for the AgentSchedule creator policy check (creatorPolicyOperator);
+	// nil asks the API server.
+	OperatorUsername func(context.Context) (string, error)
+
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
 	// While the record is fresh the Ready writer stops gating on
@@ -718,6 +723,11 @@ type PlatformAgentReconciler struct {
 	// Cleared by an echo that carries the field, and when the CR is deleted;
 	// a restart of the operator after the CRD is applied clears it too.
 	prunedBusMigrationStatus sync.Map
+	// prunedOnboardingStatus records, per CR, when a status write carrying
+	// status.onboarding came back without it: the served CRD predates the
+	// field. Reprobed on the status.usage cadence, as prunedBusReplicasStatus
+	// is, so a CRD applied later takes the record.
+	prunedOnboardingStatus sync.Map
 	// singleServerBusWarned holds, per CR, the UID of the one-server bus pod
 	// the A2ABusSingleServer Event last named (noteA2ABusSingleServer), so
 	// the Event is written once per pod, not on every pass. Cleared when the
@@ -740,7 +750,8 @@ type PlatformAgentReconciler struct {
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
 	// (usageNewerFieldOrigins), the four stockout proposal readings as one
 	// (usageNewerFieldStockoutProposals), the three inference totals as one
-	// (usageNewerFieldInference), lastHumanActiveTime, and each other
+	// (usageNewerFieldInference), the two stockout report totals as one
+	// (usageNewerFieldStockoutReports), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
 	// the first-schema counters and not every later field. A record per field
@@ -905,10 +916,10 @@ type PlatformAgentReconciler struct {
 	// informer would never sync.
 	agentProfilesUnreadable bool
 
-	// saRoleWatchNoPolicyLogged is set once this process has logged that the
-	// sa-role-watch row is withheld for want of the admission policy
-	// (saRoleWatchVerdict): one line per operator process, no condition.
-	saRoleWatchNoPolicyLogged atomic.Bool
+	// noPinDocumentLogged is set once this process has logged that pin-gated rows are
+	// withheld for want of the chart's pin document (pinGateVerdict): one line per
+	// operator process, no condition.
+	noPinDocumentLogged atomic.Bool
 
 	// tiersUnreadable is the same for Tiers (TierAccessDenied): the Tier
 	// watch is skipped and the tiers file renders an empty list, which serves
@@ -941,6 +952,9 @@ type PlatformAgentReconciler struct {
 	// reconciler renders (builtinSchedules), whatever A2A_AGENT_SCHEDULES
 	// says. Tests set it.
 	BuiltinSchedules func(*agentv1alpha1.PlatformAgent) []builtinSchedule
+	// builtinClock is the clock the built-in renderer reads (the onboarding first-boot
+	// window); nil is time.Now. Tests only.
+	builtinClock func() time.Time
 
 	// BrokerControlClient overrides the HTTP client used to query
 	// credential-proxy /control/* and /metrics listeners in tests.
@@ -1365,11 +1379,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			result.RequeueAfter = d
 		}
 	}()
-	// 0. The sa-role-watch row, before every other stage: a withheld one is deleted
+	// 0. The pin-gated rows, before every other stage: a withheld one is deleted
 	// here, so a stage below that fails or parks the pass cannot leave it in place to
-	// fire (withdrawSARoleWatchRow). It never stops the pass; a failure asks for another
+	// fire (withdrawPinGateRows). It never stops the pass; a failure asks for another
 	// look, which an error or a sooner requeue below takes precedence over.
-	if d := r.withdrawSARoleWatchRow(ctx, instance); d > 0 {
+	if d := r.withdrawPinGateRows(ctx, instance); d > 0 {
 		defer func() {
 			if retErr != nil || result.Requeue {
 				return
@@ -2338,7 +2352,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
+	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -5076,19 +5090,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialBrokerTokenReviewRBAC(ctx c
 	return nil
 }
 
-// deleteIfManaged removes a cluster-scoped object this controller created.
-// Cluster-scoped objects cannot carry an owner reference to a namespaced agent,
-// so the managed-by label is the only evidence of provenance there is.
-func (r *PlatformAgentReconciler) deleteIfManaged(ctx context.Context, object client.Object) error {
-	if err := r.Get(ctx, client.ObjectKeyFromObject(object), object); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if object.GetLabels()[labelManagedBy] != fieldOwner {
-		return fmt.Errorf("refusing to delete unmanaged %T %s", object, object.GetName())
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, object))
-}
-
 // reasonEgressAllowlistRefused refuses the contents of an egress policy: the
 // policy is fine and still gets rendered, minus the destinations that were
 // refused.
@@ -5222,8 +5223,9 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // open one.
 //
 // The cost is a stale policy after an opt-out: the door stays shut for anything
-// the agent Pod later needs to reach. The egressPolicy CRD field description
-// carries that warning, so it reaches kubectl explain.
+// the agent Pod later needs to reach. The EgressPolicy Go doc comment carries
+// that warning (cmd/crd-trim keeps the CRD description itself to a one-sentence
+// summary).
 //
 // otlpEndpoint is the endpoint resolveOTLPEndpoint returned for this
 // reconcile; the policy's OTel rule names the namespace it reads off it, so
@@ -6109,53 +6111,47 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	noChatMsg := noChatPlatformMsg(agent)
 	// So does the sandbox pin: an old sandbox is a likely cause of the park.
 	sandboxPinnedMsg := shellSandboxImagePinnedMsg(agent)
-	if a2aGatewayConditionCurrent(agent, gatewayMsg) && busProvisionedConditionCurrent(agent, want) &&
-		profileSupervisorFormConditionCurrent(agent, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
-		a2aVerifierConditionCurrent(agent, verifierNotReady, verifierKnown) &&
-		homeChannelUnsetConditionCurrent(agent, homeMsg) &&
-		noChatPlatformConditionCurrent(agent, noChatMsg) &&
-		shellSandboxImagePinnedConditionCurrent(agent, sandboxPinnedMsg) &&
-		a2aMCPIdentityConditionCurrent(agent, a2a.mcpNotRendered) &&
-		retiredConversionRefusedAbsent(agent) &&
-		busMigratingConditionCurrent(agent) && busMigrationStatusCurrent(agent, a2a) &&
-		a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled) &&
-		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
-		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
-		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
-		a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation) &&
-		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
-		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
-		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
-		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
-		tierPermissionsConditionCurrent(agent, a2a.tierPermissions) &&
-		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
-		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
+	// Shared across the cached check and the liveAgentSatisfies re-read so a
+	// condition cannot be checked in one and omitted from the other.
+	// BusMigration and BusReplicas are mutated in place on agent during
+	// reconcileA2A, so they compare against a2a.*Persisted on agent and
+	// against agent on live.
+	conditionsCurrent := func(a *agentv1alpha1.PlatformAgent, wantProvisioned bool, home, noChat, sandboxPinned string) bool {
+		return a2aGatewayConditionCurrent(a, gatewayMsg) && busProvisionedConditionCurrent(a, wantProvisioned) &&
+			profileSupervisorFormConditionCurrent(a, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
+			a2aVerifierConditionCurrent(a, verifierNotReady, verifierKnown) &&
+			homeChannelUnsetConditionCurrent(a, home) &&
+			noChatPlatformConditionCurrent(a, noChat) &&
+			shellSandboxImagePinnedConditionCurrent(a, sandboxPinned) &&
+			a2aMCPIdentityConditionCurrent(a, a2a.mcpNotRendered) &&
+			retiredConversionRefusedAbsent(a) &&
+			busMigratingConditionCurrent(a) &&
+			a2aCalloutStalledConditionCurrent(a, a2a.calloutStalled) &&
+			a2aBusImageHeldConditionCurrent(a, a2a.busImageHeld) &&
+			a2aBusVersionConditionCurrent(a, a2a.busVersion) &&
+			a2aProvisionRetryingConditionCurrent(a, a2a.provisionRetrying) &&
+			a2aKeyRotatingConditionCurrent(a, a2a.keyRotation) &&
+			a2aBusMetaConditionCurrent(a, a2a.busMeta) &&
+			a2aIdentityMapAppliedConditionCurrent(a, a2a.calloutMap) &&
+			scopeResolvedConditionCurrent(a, a2a.scopeCondition) &&
+			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
+			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
+			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			r.onboardingStatusCurrent(a, a2a.onboarding) &&
+			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
+	}
+	if conditionsCurrent(agent, want, homeMsg, noChatMsg, sandboxPinnedMsg) &&
+		busMigrationStatusCurrent(agent, a2a) &&
+		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) {
 		return nil
 	}
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		wantLive := wantBusProvisioned(live, a2a)
-		return a2aGatewayConditionCurrent(live, gatewayMsg) && busProvisionedConditionCurrent(live, wantLive) &&
-			profileSupervisorFormConditionCurrent(live, a2a.profileSupervisorFormLatch, a2a.profileSupervisorFormHeldBy) &&
-			homeChannelUnsetConditionCurrent(live, homeChannelUnsetMessage(live, a2a.homeRecord)) &&
-			noChatPlatformConditionCurrent(live, noChatPlatformMsg(live)) &&
-			shellSandboxImagePinnedConditionCurrent(live, shellSandboxImagePinnedMsg(live)) &&
-			a2aMCPIdentityConditionCurrent(live, a2a.mcpNotRendered) &&
-			retiredConversionRefusedAbsent(live) &&
-			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) && busMigratingConditionCurrent(live) &&
-			a2aCalloutStalledConditionCurrent(live, a2a.calloutStalled) &&
-			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
-			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
-			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
-			a2aKeyRotatingConditionCurrent(live, a2a.keyRotation) &&
-			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
-			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
-			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
-			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
-			tierPermissionsConditionCurrent(live, a2a.tierPermissions) &&
-			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
-			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
-			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
+		return conditionsCurrent(live, wantBusProvisioned(live, a2a),
+			homeChannelUnsetMessage(live, a2a.homeRecord),
+			noChatPlatformMsg(live),
+			shellSandboxImagePinnedMsg(live)) &&
+			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) &&
+			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas)
 	}) {
 		return nil
 	}
@@ -6181,6 +6177,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
 	if err := r.Status().Update(ctx, agent); err != nil {
@@ -6189,6 +6186,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	return nil
 }
 
@@ -6751,7 +6749,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
-	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
+	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
 
@@ -6956,6 +6955,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setExternalModelEgressCondition(agent, externalEgressMsg, now)
@@ -6973,6 +6973,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
+	r.noteOnboardingEcho(agent, wroteOnboarding)
 	r.noteInferenceEcho(ctx, agent, wroteInference)
 	r.noteUniverseDomainEcho(ctx, agent, resolvedUniverseDomain, universeDomainSource)
 	r.noteObservedVersionEcho(ctx, agent, newObservedVersion)
@@ -7104,6 +7105,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedUsageStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusReplicasStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
+	r.prunedOnboardingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
 	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
@@ -8644,9 +8646,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	// The built-in AgentSchedules (reconcileBuiltinSchedules), so an edit to
-	// one, or its deletion, is put back. Spec and deletion only: a schedule's
-	// status moves at every slot, and the PlatformAgent pass needn't follow
-	// it. Registered only when the CRD is installed and the role reads
+	// one, or its deletion, is put back. Spec and deletion, and for the
+	// onboarding canary alone its run-now and run status too
+	// (onboardingScheduleStatusChanged): status.onboarding follows that run.
+	// Any other schedule's status moves at every slot, and the PlatformAgent
+	// pass needn't follow it. Registered only when the CRD is installed and the role reads
 	// schedules: an operator image ahead of its CRD or ClusterRole would
 	// otherwise never sync the informer, and the manager would stop. Without
 	// it the renderer reads and writes no schedule (schedulesUnreadable).
@@ -8658,7 +8662,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
 			// A migrated schedule (the Hermes cron import's, owned by no
 			// PlatformAgent) that stops firing must drop its job from the
 			// yield list at once, or the job runs nowhere until the next

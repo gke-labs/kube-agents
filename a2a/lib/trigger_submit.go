@@ -96,7 +96,9 @@ type ScheduleDelivery struct {
 	// IncidentSource, for mode thread alone, names the writer on the
 	// incident row the posted result is kept under: a2a- and up to 28 of
 	// a-z, 0-9 and - (ValidIncidentSource). Empty is
-	// ScheduleDeliveryThreadSource.
+	// ScheduleDeliveryThreadSource. IncidentSourceTriage passes that check,
+	// but the trigger ingress refuses it unless the trigger is a triage
+	// trigger (TriageIncidentTrigger).
 	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
@@ -133,7 +135,9 @@ const IncidentSourceAlert = "a2a-alert"
 
 // ValidIncidentSource reports whether s is an incident source a thread
 // delivery may write under: one of the gateway's, never the scheduled
-// reports' and never the alert runs'.
+// reports' and never the alert runs'. IncidentSourceTriage is one, but the
+// trigger ingress takes it only from a triage trigger
+// (TriageIncidentTrigger).
 func ValidIncidentSource(s string) bool {
 	return s != IncidentSourceSchedule && s != IncidentSourceAlert && incidentSourcePattern.MatchString(s)
 }
@@ -199,7 +203,8 @@ type TriggerSubmit struct {
 	// schedule/<stream>, origin builtin, stream the schedule's report
 	// stream, and script the profile script a script run executes, absent on
 	// a prompt run. An event source's (#6572): name <source>/<kind>, origin
-	// builtin, no stream or script.
+	// builtin, no stream or script. A migrated schedule's (#9880): name
+	// schedule/<name>, origin migrated, no stream or script.
 	Trigger TriggerClaim `json:"trigger"`
 	// IdempotencyKey names the run: schedule/<ns>/<name>/<slot-unix> or
 	// run-now/<ns>/<name>/<token> for a schedule, <source>/<kind>/<token>
@@ -232,8 +237,8 @@ type TriggerSubmit struct {
 	// requester the schedule tool stamped on it (its
 	// kubeagents.x-k8s.io/created-by-backend and created-by-subject
 	// annotations), the person whose tier the run goes at. Required on an
-	// origin user submission, and never on a built-in one, which runs at the
-	// unattended tier for no person.
+	// origin user submission, and never on a built-in or migrated one, which
+	// runs at the unattended tier for no person.
 	Creator *TriggerCreator `json:"creator,omitempty"`
 }
 
@@ -272,7 +277,8 @@ const (
 
 // ValidateTriggerSubmit reports the first way s is malformed for source, or
 // nil. It checks the shape and the trigger's binding to the source: for the
-// schedule source, to its schedule (validateScheduleSubmit); for any other
+// schedule source, to its schedule (validateScheduleSubmit, or
+// validateMigratedScheduleSubmit for a migrated one); for any other
 // source, an event source, to an event kind (validateEventSubmit). Whether
 // the gateway admits the source at all, and whether the profile exists and
 // admits the unattended tier, is the gateway's to answer.
@@ -281,12 +287,13 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
 	if s.Trigger.Origin == TriggerOriginMigrated {
-		// A migrated schedule's run (#9880): every holder of a trigger reads
-		// the origin (ValidateTrigger) before the gateway admits a
-		// submission of it, so a release's verifiers know it first.
-		return fmt.Errorf("a %s schedule's submission isn't admitted yet", TriggerOriginMigrated)
-	}
-	if s.Trigger.Origin == TriggerOriginUser {
+		// A migrated schedule's run (#9880): a schedule's trigger with no
+		// stream and no script, from the schedule source alone, naming no
+		// creator. Which schedules may submit it is the gateway's to check.
+		if err := validateMigratedScheduleSubmit(source, s); err != nil {
+			return err
+		}
+	} else if s.Trigger.Origin == TriggerOriginUser {
 		// A user schedule's run (#5624): its tier is its creator's, so it
 		// binds no trigger to its grant and runs no script and writes no
 		// report stream; ValidateTrigger, which every holder of a trigger
@@ -354,6 +361,27 @@ func validateScheduleSubmit(source string, s TriggerSubmit) error {
 	}
 	if s.Schedule.Name != name {
 		return fmt.Errorf("trigger %q does not name schedule %q", s.Trigger.Name, s.Schedule.Name)
+	}
+	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
+}
+
+// validateMigratedScheduleSubmit checks a migrated schedule's submission: the
+// schedule source only; a trigger ValidateTrigger admits for the migrated
+// origin (schedule/<name>, no stream, no script); the schedule it names and a
+// key for a run of it; and no creator.
+func validateMigratedScheduleSubmit(source string, s TriggerSubmit) error {
+	if source != TriggerSourceSchedule {
+		return fmt.Errorf("an origin %s submission comes from the %s source only, not %q", TriggerOriginMigrated, TriggerSourceSchedule, source)
+	}
+	if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
+		return err
+	}
+	_, name, _ := strings.Cut(s.Trigger.Name, "/")
+	if !validDNS1123Label(s.Schedule.Namespace) || s.Schedule.Name != name {
+		return fmt.Errorf("trigger %q does not name schedule %s/%s", s.Trigger.Name, s.Schedule.Namespace, s.Schedule.Name)
+	}
+	if s.Creator != nil {
+		return fmt.Errorf("a %s schedule's submission names no creator", TriggerOriginMigrated)
 	}
 	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
 }

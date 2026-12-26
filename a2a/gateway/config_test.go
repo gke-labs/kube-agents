@@ -46,6 +46,7 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_DELEGATION_DEPTH_MAX", "")
 	t.Setenv("A2A_DELEGATION_WIDTH_MAX", "")
 	t.Setenv("A2A_DELEGATION_ROUNDS_MAX", "")
+	t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", "")
 	t.Setenv("A2A_BUSY_NOTICE_AT", "")
 	t.Setenv("A2A_IDLE_TTL", "")
 	t.Setenv("A2A_DM_IDLE_TTL", "")
@@ -77,6 +78,8 @@ func setBaseEnv(t *testing.T) {
 	t.Setenv("A2A_CONSOLE_DOOR", "")
 	t.Setenv(EnvMintRunClaims, "")
 	t.Setenv(envSessionRuntimeClass, "")
+	t.Setenv(EnvAuditExport, "")
+	t.Setenv(EnvAuditDurable, "")
 }
 
 // TestFromEnvSaltPrecedence: the salt is SESSION_KV_SALT, the one the
@@ -1530,6 +1533,10 @@ func TestFromEnvTriggerEventKinds(t *testing.T) {
 	if cfg, err = FromEnv(); err != nil || !slices.Equal(cfg.TriggerEventKinds, []string{"triage/k8s-event", "triage/gitops-drift"}) {
 		t.Fatalf("listed: %v, %v", cfg.TriggerEventKinds, err)
 	}
+	t.Setenv("A2A_TRIGGER_EVENT_KINDS", "event-watcher/k8s-event,event-watcher/ccc-stockout,drift-detector/gitops-drift")
+	if cfg, err = FromEnv(); err != nil || !slices.Equal(cfg.TriggerEventKinds, []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}) {
+		t.Fatalf("operator triage list: %v, %v", cfg.TriggerEventKinds, err)
+	}
 	for _, bad := range []string{"triage", "schedule/k8s-event", "run-now/kubeagents-system", "Triage/k8s-event", "triage/k8s.event", "triage/a/b", "triage/", "triage/k8s-event,schedule/x"} {
 		t.Setenv("A2A_TRIGGER_EVENT_KINDS", bad)
 		if _, err := FromEnv(); err == nil {
@@ -1563,5 +1570,52 @@ func TestFromEnvReadsSessionRuntimeClass(t *testing.T) {
 	}
 	if cfg.SessionRuntimeClass != gvisorRuntimeClass {
 		t.Fatalf("trimmed %s gave %q, want %q", envSessionRuntimeClass, cfg.SessionRuntimeClass, gvisorRuntimeClass)
+	}
+}
+
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX: unset is the wire ceiling, a whole
+// number of at least one is taken, anything else names the variable.
+func TestScriptDelegationRoundsMaxFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil || cfg.ScriptDelegationRoundsMax != lib.DelegateRoundsCeiling {
+		t.Fatalf("unset: %v, %v; want %d", cfg, err, lib.DelegateRoundsCeiling)
+	}
+	t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", "4")
+	if cfg, err = FromEnv(); err != nil || cfg.ScriptDelegationRoundsMax != 4 {
+		t.Fatalf("=4: %v, %v", cfg, err)
+	}
+	for _, bad := range []string{"junk", "0", "-3", "2.5"} {
+		t.Setenv("A2A_SCRIPT_DELEGATION_ROUNDS_MAX", bad)
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "A2A_SCRIPT_DELEGATION_ROUNDS_MAX") {
+			t.Fatalf("=%q: err %v, want one naming the variable", bad, err)
+		}
+	}
+}
+
+func TestFromEnvMemoryMode(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil || cfg.MemoryMode != MemoryModeOff || cfg.HindsightAPIURL != "" {
+		t.Fatalf("default = (%q, %q, %v), want (%q, \"\", nil)", cfg.MemoryMode, cfg.HindsightAPIURL, err, MemoryModeOff)
+	}
+	for _, tc := range []struct {
+		raw, url, wantMode, wantURL string
+		wantErr                     bool
+	}{
+		{" FILE ", "", MemoryModeFile, "", false},
+		{"Hindsight", " http://hindsight.local:8888 ", MemoryModeHindsight, "http://hindsight.local:8888", false},
+		{"off", "", MemoryModeOff, "", false},
+		{"bogus", "", "", "", true},
+	} {
+		t.Setenv(envMemoryMode, tc.raw)
+		t.Setenv(envHindsightAPIURL, tc.url)
+		got, err := FromEnv()
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%q: err=%v, wantErr=%v", tc.raw, err, tc.wantErr)
+		}
+		if err == nil && (got.MemoryMode != tc.wantMode || got.HindsightAPIURL != tc.wantURL) {
+			t.Fatalf("%q: got (%q, %q), want (%q, %q)", tc.raw, got.MemoryMode, got.HindsightAPIURL, tc.wantMode, tc.wantURL)
+		}
 	}
 }

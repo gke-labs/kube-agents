@@ -16,6 +16,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -2103,10 +2104,10 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual({}, self.headers_for(path))
-        # A trigger at another tier, or no trigger (a claims-only credential),
-        # is no report credential: it goes on no version-control route.
+        # No trigger (a claims-only credential, or none at all) is no report
+        # credential: it goes on no version-control route. A trigger at any
+        # tier is sent (the test above); the broker checks the tier's mode.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": {"name": "schedule/s"}},
             {"type": "task", "tier": "unattended"},
             {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
             {"type": "task", "tier": "read", "requester": {"subject": "u"}, "interactive": True},
@@ -2141,11 +2142,10 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             ):
                 with self.subTest(path=path, permits=nats.get("permits")):
                     self.assertEqual({}, self.headers_for(path))
-        # Only a report credential: a trigger at another tier, no trigger, a
-        # claims-only credential and a repository-read credential go on no
-        # write verb, with a permit claim or without one.
+        # Only a report credential: no trigger, a claims-only credential and a
+        # repository-read credential go on no write verb, with a permit claim
+        # or without one.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": trigger, "permits": ["vcs:unattended-write"]},
             {"type": "task", "tier": "unattended", "permits": ["vcs:unattended-write"]},
             {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
             self.CLAIMS_ONLY_NATS,
@@ -2171,10 +2171,24 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS, verbs - credential_proxy_client.REPO_READ_VCS_VERBS)
         self.assertLessEqual(verbs, credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
 
-    def test_the_report_tier_is_the_verifiers(self):
-        import task_credential
-
-        self.assertEqual(task_credential.REPORT_TIER, credential_proxy_client.REPORT_TIER)
+    def test_a_report_credential_at_a_custom_tier_is_sent_on_the_version_control_read_verbs(self):
+        # The client reads no tier: a report credential at a custom
+        # unattended-mode tier goes where one at the built-in tier goes, and
+        # the broker, which reads the tiers file, decides. A claims-only
+        # credential at the same tier still goes on none of them.
+        trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
+        token = self.jwt_shaped({"type": "task", "tier": "nightly", "trigger": trigger})
+        self.token_path.write_text(token, encoding="utf-8")
+        sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS | credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertEqual(sent, self.headers_for("/v1/vcs/" + verb))
+        self.assertEqual(sent, self.headers_for("/v1/audit-reports"))
+        self.assertEqual({}, self.headers_for("/v1/exec"))
+        self.token_path.write_text(self.jwt_shaped({**self.CLAIMS_ONLY_NATS, "tier": "nightly"}), encoding="utf-8")
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS | credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS):
+            with self.subTest(claims_only=verb):
+                self.assertEqual({}, self.headers_for("/v1/vcs/" + verb))
 
     def test_the_repo_read_verbs_are_the_brokers(self):
         import credential_proxy
@@ -2192,6 +2206,56 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             return [(method, pattern.pattern, pattern.flags) for method, pattern in module.FINDINGS_READ_ROUTES]
 
         self.assertEqual(routes(credential_proxy), routes(credential_proxy_client))
+
+    def test_the_findings_write_routes_are_the_brokers(self):
+        # The client sends a report credential on the two write routes on
+        # which the broker's gate passes one to its findings write rule: each
+        # method, each pattern and its flags, in order.
+        import credential_proxy
+
+        def routes(module):
+            return [(method, pattern.pattern, pattern.flags) for method, pattern in module.FINDINGS_WRITE_ROUTES]
+
+        self.assertEqual(routes(credential_proxy), routes(credential_proxy_client))
+        self.assertEqual(2, len(credential_proxy_client.FINDINGS_WRITE_ROUTES))
+
+    def test_a_report_credential_is_sent_on_the_two_write_paths_of_the_findings_queue(self):
+        # docs/designs/platform-as-profile-state-homes.md, "Who may write": the
+        # surfaced mark and the snooze expiry, the two verbs of the nudge's row.
+        # The broker decides the pair and the row, which the client can't see,
+        # so a report credential goes on each of the two paths.
+        trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
+        writes = ("/v1/findings/expire-snoozes", "/v1/findings/f1/surfaced", "/v1/findings/a.b_c-d0/surfaced")
+        # The client reads no tier: a tier's mode is the broker's to check
+        # (_is_report_credential), so a trigger at any tier is sent and the
+        # broker refuses one at a tier not in unattended mode.
+        for tier in ("unattended", "read"):
+            token = self.jwt_shaped({"type": "task", "tier": tier, "trigger": trigger})
+            self.token_path.write_text(token, encoding="utf-8")
+            sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+            for path in writes:
+                with self.subTest(tier=tier, path=path):
+                    self.assertEqual(sent, self.headers_for(path))
+        # The other four write verbs, and each other spelling of the two.
+        for path in (
+            "/v1/findings/f1/verified", "/v1/findings/f1", "/v1/findings/expire-snoozes/", "/v1/findings/f1/surfaced/",
+            "/v1/findings/f1/surfaced/x", "/v1/findings/a/b/surfaced", "/v1/findings/A/surfaced",
+            "/v1/findings/a%2Fb/surfaced", "/v1/findings//surfaced", "/v1/findings/" + "a" * 101 + "/surfaced",
+            "/v1/findings/expire-snoozes/x", "/v1/findingsx/expire-snoozes", "/v1/findings/surfaced",
+            "/v1/findings/f1/surfaced\n", "/v1/Findings/expire-snoozes",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # Only a report credential.
+        for nats in (
+            {"type": "task", "tier": "unattended"},
+            self.CLAIMS_ONLY_NATS,
+            {"type": "task", "tier": "unattended", "trigger": trigger, "repo_read": True},
+        ):
+            self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
+            for path in writes:
+                with self.subTest(nats=nats, path=path):
+                    self.assertEqual({}, self.headers_for(path))
 
     FINDINGS_READ_PATHS = (
         "/v1/findings/ranked",
@@ -2222,7 +2286,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         # the path of the list route. The rule reads no method.
         for path in (
             "/v1/findings/", "/v1/findings/ranked/", "/v1/findings/ranked/x", "/v1/findingsx", "/v1/findings-ranked",
-            "/v1/findings/expire-snoozes", "/v1/findings/f1", "/v1/findings/f1/surfaced", "/v1/findings/f1/verified",
+            "/v1/findings/f1", "/v1/findings/f1/verified",
             "/v1/findings/additions/2026-12-15", "/v1/findings/publication", "/v1/findings/publication/",
             "/v1/findings/publication/a/b", "/v1/findings/publication/A", "/v1/findings/publication/-a",
             "/v1/findings/publication/a-", "/v1/findings/publication/" + "a" * 101, "/v1/findings/publication/a%2Fb",
@@ -2231,11 +2295,17 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual({}, self.headers_for(path))
-        # Only a report credential: a trigger at another tier, no trigger, a
-        # claims-only credential and a repository-read credential go on no
-        # findings route.
+        # A trigger at another tier is a report credential to the client too:
+        # the tier's mode is the broker's to check (task_credential.TaskClaims.report_only),
+        # so the credential goes and the broker refuses it there.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "trigger": trigger})
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in self.FINDINGS_READ_PATHS:
+            with self.subTest(tier="read", path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+        # Only a report credential: no trigger, a claims-only credential and a
+        # repository-read credential go on no findings route.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": trigger},
             {"type": "task", "tier": "unattended"},
             {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
             self.CLAIMS_ONLY_NATS,
@@ -3373,6 +3443,131 @@ class TestExecPreSendFallback(unittest.TestCase):
                 self.assertEqual(0, code, stderr)
                 self.assertEqual(["http://stateful:8765/v1/exec"], calls)
                 self.assertEqual(1, stderr.count(credential_proxy_client.EXEC_FALLBACK_NOTICE), stderr)
+
+
+class TestReadTimeout(unittest.TestCase):
+    """open_broker_request's opt-in read timeout (#11079), against a real
+    socket on 127.0.0.1: a broker that accepts and never answers fails the
+    read within the timeout, and without one the exchange stays unbounded."""
+
+    def serve(self, reply_after=None, body_after=None):
+        """A one-request-per-connection server. With neither delay it holds
+        every request unanswered until the test ends (or 10s pass)."""
+        released = threading.Event()
+        self.addCleanup(released.set)
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def run():
+            while not released.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(65536)
+                    if reply_after is None:
+                        released.wait(10)
+                        continue
+                    released.wait(reply_after)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+                    released.wait(body_after or 0)
+                    conn.sendall(b"{}")
+
+        threading.Thread(target=run, daemon=True).start()
+        return "http://127.0.0.1:%d/x" % listener.getsockname()[1]
+
+    def test_a_broker_that_never_answers_times_out_within_the_read_timeout(self):
+        # The server holds the request for 10s and then closes, so without the
+        # bound the read ends in a closed connection, not a timeout.
+        url = self.serve()
+        with self.assertRaises(OSError) as raised:
+            credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=0.3).read()
+        exc = raised.exception
+        self.assertTrue(
+            isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError),
+            repr(exc),
+        )
+
+    def test_the_timeout_bounds_each_wait_not_the_whole_exchange(self):
+        # Serial: only time can show a bound per wait rather than per exchange.
+        # Status line after 3s, body 3s later: 6s in all under a 5s bound,
+        # which a bound on the whole exchange would fail, with 2s of margin
+        # on each wait for a loaded runner.
+        url = self.serve(reply_after=3, body_after=3)
+        with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=5) as response:
+            self.assertEqual(b"{}", response.read())
+
+    def test_without_a_read_timeout_the_connected_socket_has_none(self):
+        # The exec shim's path: nothing but the connect is bounded.
+        url = self.serve(reply_after=0)
+        observed = []
+        real = credential_proxy_client.BrokerConnection.connect
+
+        def connect(connection):
+            real(connection)
+            observed.append(connection.sock.gettimeout())
+
+        with patch.object(credential_proxy_client.BrokerConnection, "connect", connect):
+            with credential_proxy_client.open_broker_request(urllib.request.Request(url)) as response:
+                response.read()
+            with credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=5.0) as response:
+                response.read()
+        self.assertEqual([None, 5.0], observed)
+
+    def test_the_connect_keeps_its_own_bound_with_a_read_timeout(self):
+        connection = credential_proxy_client.BrokerConnection("broker", 8765, read_timeout=0.3)
+        observed = {}
+
+        class FakeSocket:
+            def settimeout(self, value):
+                observed["after_connect"] = value
+
+        def fake_connect(self):
+            observed["during_connect"] = self.timeout
+            self.sock = FakeSocket()
+
+        with patch.object(credential_proxy_client.http.client.HTTPConnection, "connect", fake_connect):
+            connection.connect()
+        self.assertEqual(
+            (credential_proxy_client.BROKER_CONNECT_TIMEOUT_SECONDS, 0.3),
+            (observed["during_connect"], observed["after_connect"]),
+        )
+
+    def test_the_bounded_opener_does_not_follow_a_redirect_either(self):
+        # The per-call opener carries the same _NoRedirect as _BROKER_OPENER:
+        # a 302 would otherwise re-send the broker bearer to the Location.
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        followed = threading.Event()
+
+        def run():
+            for _ in range(2):
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    request = conn.recv(65536)
+                    if b"/elsewhere" in request:
+                        followed.set()
+                    conn.sendall(
+                        b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+
+        threading.Thread(target=run, daemon=True).start()
+        url = "http://127.0.0.1:%d/x" % listener.getsockname()[1]
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            credential_proxy_client.open_broker_request(urllib.request.Request(url), read_timeout=5.0)
+        raised.exception.close()
+        self.assertEqual(302, raised.exception.code)
+        self.assertFalse(followed.is_set(), "the redirect was followed")
+
+    def test_a_read_timeout_that_bounds_nothing_is_refused_before_any_connect(self):
+        with patch.object(credential_proxy_client.BrokerConnection, "connect", side_effect=AssertionError("connected")):
+            for bad in (0, -1, float("nan"), float("inf"), True, "5"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    credential_proxy_client.open_broker_request(urllib.request.Request("http://127.0.0.1:9/x"), read_timeout=bad)
 
 
 class TestBrokerUnreachable(unittest.TestCase):

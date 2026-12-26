@@ -25,6 +25,8 @@ import (
 // fleetAuditReferenceEdits applied.
 var fleetAuditVendored = map[string]string{
 	"references/findings-document.md": "../../../../agents/platform/skills/fleet-audit/references/findings-document.md",
+	// The onboarding stream's SOP (#5623): the parent's merge, ranking and document steps.
+	"references/onboarding-audit.md": "../../../../agents/platform/governance/onboarding_audit_sop.md",
 }
 
 // fleetAuditReferenceEdits is every way a vendored reference may differ from
@@ -60,8 +62,10 @@ func TestTheFleetAuditPersonaRendersWhole(t *testing.T) {
 	if want := []string{"fleet-audit"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
-	if len(p.Manifest.Parameters) != 1 || p.Manifest.Parameters[0].Name != "dry_run" || p.Manifest.Parameters[0].Required {
-		t.Errorf("parameters = %+v, want dry_run alone, not required", p.Manifest.Parameters)
+	// dry_run marks a shadow run; report_only a live built-in row's report-only finish (#11071).
+	if len(p.Manifest.Parameters) != 2 || p.Manifest.Parameters[0].Name != "dry_run" || p.Manifest.Parameters[0].Required ||
+		p.Manifest.Parameters[1].Name != "report_only" || p.Manifest.Parameters[1].Required {
+		t.Errorf("parameters = %+v, want dry_run and report_only, neither required", p.Manifest.Parameters)
 	}
 	for _, prm := range p.Manifest.Parameters {
 		if !lib.TaskParameterNameRE.MatchString(prm.Name) {
