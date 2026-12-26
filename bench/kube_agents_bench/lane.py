@@ -72,7 +72,7 @@ from typing import Any
 
 import yaml
 
-from kube_agents_bench import forges, stop_hook
+from kube_agents_bench import board_seed, forges, stop_hook
 
 __all__ = [
     "LaneSafeguardsError",
@@ -246,7 +246,8 @@ def declares_writes_alone(doc: dict[str, Any]) -> bool:
 def runs_alone(doc: dict[str, Any]) -> bool:
     """Whether a task runs alone in the lane's second phase without requesting
     a pull request: a stopped ask, or a case that declares ``writes_alone``."""
-    return stop_hook.is_stopped_ask(str(doc.get("prompt") or "")) or declares_writes_alone(doc)
+    prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+    return stop_hook.is_stopped_ask(prompt) or declares_writes_alone(doc)
 
 
 def declared_pull_requests(doc: dict[str, Any], *, where: str = TASK_FILE) -> int:

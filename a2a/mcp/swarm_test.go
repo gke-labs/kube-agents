@@ -91,6 +91,7 @@ func swarmJSON(t *testing.T, v any) []byte {
 func freshLedger() BoardLedger { return BoardLedger{} }
 
 func TestBuildSwarmStateEmpty(t *testing.T) {
+	t.Parallel()
 	snap, ledger := BuildSwarmState(SwarmInput{Now: swarmNow}, freshLedger())
 	if snap.Title != swarmDefaultTitle {
 		t.Errorf("title = %q", snap.Title)
@@ -119,6 +120,7 @@ func TestBuildSwarmStateEmpty(t *testing.T) {
 }
 
 func TestBuildSwarmStateRunningAndCompleted(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{
 		Title:         "demo",
 		Conversations: []SwarmConversation{{Alias: "ops", Token: "tok-ops", Description: "Ops", LastUsed: swarmNow.Add(-time.Minute)}},
@@ -175,6 +177,7 @@ func TestBuildSwarmStateRunningAndCompleted(t *testing.T) {
 }
 
 func TestBuildSwarmStateDelegated(t *testing.T) {
+	t.Parallel()
 	in := fixtureInput()
 	snap, _ := BuildSwarmState(in, freshLedger())
 	var in101, done101, in100 *SwarmBoardMessage
@@ -206,6 +209,7 @@ func TestBuildSwarmStateDelegated(t *testing.T) {
 }
 
 func TestBuildSwarmStateLedgerDedupe(t *testing.T) {
+	t.Parallel()
 	in := fixtureInput()
 	snap1, l1 := BuildSwarmState(in, freshLedger())
 	if len(snap1.NewMessages) == 0 {
@@ -233,6 +237,7 @@ func TestBuildSwarmStateLedgerDedupe(t *testing.T) {
 }
 
 func TestBuildSwarmStateCaps(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Title: "big", Now: swarmNow}
 	for i := 0; i < 800; i++ {
 		tok := fmt.Sprintf("tok-%04d", i)
@@ -292,6 +297,7 @@ func TestBuildSwarmStateCaps(t *testing.T) {
 }
 
 func TestBuildSwarmStateLedgerValidation(t *testing.T) {
+	t.Parallel()
 	prev := BoardLedger{
 		NextSeq: -5,
 		EventSeqs: map[string]int{
@@ -326,6 +332,7 @@ func TestBuildSwarmStateLedgerValidation(t *testing.T) {
 }
 
 func TestBuildSwarmStateHostileStrings(t *testing.T) {
+	t.Parallel()
 	// payload is under maxSwarmAliasBytes and maxSwarmHandleBytes, so an
 	// alias or addressee carrying it passes validation and reaches the
 	// sanitisers; evil adds a long tail for the fields that take one.
@@ -425,6 +432,7 @@ func TestBuildSwarmStateHostileStrings(t *testing.T) {
 }
 
 func TestBuildSwarmStateLineage(t *testing.T) {
+	t.Parallel()
 	conv := func(alias, parent string) SwarmConversation {
 		return SwarmConversation{Alias: alias, Token: "tok-" + alias, Parent: parent, LastUsed: swarmNow}
 	}
@@ -483,6 +491,7 @@ func TestBuildSwarmStateLineage(t *testing.T) {
 }
 
 func TestBuildSwarmStateDeterministic(t *testing.T) {
+	t.Parallel()
 	in := fixtureInput()
 	for i := 0; i < 40; i++ {
 		in.Conversations = append(in.Conversations, SwarmConversation{
@@ -512,6 +521,7 @@ func TestBuildSwarmStateDeterministic(t *testing.T) {
 }
 
 func TestSwarmSnapshotGolden(t *testing.T) {
+	t.Parallel()
 	snap, ledger := BuildSwarmState(fixtureInput(), freshLedger())
 	for name, v := range map[string]any{"swarm_snapshot.golden.json": snap, "swarm_ledger.golden.json": ledger} {
 		path := filepath.Join("testdata", name)
@@ -536,6 +546,7 @@ func TestSwarmSnapshotGolden(t *testing.T) {
 // types, refusing any field it does not know, and re-encodes them to the same
 // bytes: what the gateway sends is exactly what #3689's bridge reads.
 func TestSwarmGoldenBridgeCompatible(t *testing.T) {
+	t.Parallel()
 	for name, target := range map[string]any{
 		"swarm_snapshot.golden.json": &bridgeSwarmSnapshot{},
 		"swarm_ledger.golden.json":   &bridgeBoardLedger{},
@@ -736,6 +747,7 @@ type bridgeKubeAgentsOverviewState struct {
 }
 
 func TestBuildSwarmStatePrompt(t *testing.T) {
+	t.Parallel()
 	snap, _ := BuildSwarmState(fixtureInput(), freshLedger())
 	texts := boardTexts(snap)
 	for _, want := range []string{
@@ -761,6 +773,7 @@ func TestBuildSwarmStatePrompt(t *testing.T) {
 }
 
 func TestBuildSwarmStateExpiredConversationTasksSkipped(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Now: swarmNow,
 		Conversations: []SwarmConversation{
 			{Alias: "live", Token: "tok-live", LastUsed: swarmNow},
@@ -789,6 +802,7 @@ func TestBuildSwarmStateExpiredConversationTasksSkipped(t *testing.T) {
 }
 
 func TestBuildSwarmStateViewIDsUnique(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Now: swarmNow}
 	prefix := "task-0123456789-abcdefghij-0123456789-"
 	for i, alias := range []string{"investigate-payment-service-latency", "investigate-payment-service-errors", "investigate-payment-service-latency-2"} {
@@ -829,6 +843,7 @@ func TestBuildSwarmStateViewIDsUnique(t *testing.T) {
 }
 
 func TestBuildSwarmStateViewTextNeutralised(t *testing.T) {
+	t.Parallel()
 	evil := "x <img src=y onerror=alert(1)> [click](https://evil) ![i](https://evil/p.png)"
 	in := SwarmInput{Title: evil, Now: swarmNow,
 		Conversations: []SwarmConversation{{Alias: evil, Token: "tok", Description: evil, LastUsed: swarmNow}},
@@ -864,6 +879,7 @@ func TestBuildSwarmStateViewTextNeutralised(t *testing.T) {
 }
 
 func TestBuildSwarmStateLedgerClampsNextSeq(t *testing.T) {
+	t.Parallel()
 	_, l := BuildSwarmState(SwarmInput{Now: swarmNow}, BoardLedger{NextSeq: maxBoardSeq + 5, EventSeqs: map[string]int{"a": 10}})
 	if l.NextSeq != maxBoardSeq {
 		t.Errorf("NextSeq = %d, want clamped to %d (never reset to 1)", l.NextSeq, maxBoardSeq)
@@ -875,6 +891,7 @@ func TestBuildSwarmStateLedgerClampsNextSeq(t *testing.T) {
 }
 
 func TestBuildSwarmStateInputNormalisation(t *testing.T) {
+	t.Parallel()
 	// LastUsed in the future is clamped to Now.
 	convs := normalizeConversations([]SwarmConversation{{Alias: "a", LastUsed: swarmNow.Add(24 * time.Hour)}}, nil, swarmNow)
 	if !convs[0].lastUsed.Equal(swarmNow) {
@@ -909,6 +926,7 @@ func TestBuildSwarmStateInputNormalisation(t *testing.T) {
 // a field missing on either side fails, as does a changed Go type or tag.
 // The one documented omission is SwarmView.KubeAgents (omitempty).
 func TestSwarmWireTypesMatchBridge(t *testing.T) {
+	t.Parallel()
 	allowedMissing := map[string]bool{"SwarmView.KubeAgents": true}
 	compareWireTypes(t, "SwarmSnapshot", reflect.TypeOf(SwarmSnapshot{}), reflect.TypeOf(bridgeSwarmSnapshot{}), allowedMissing)
 	compareWireTypes(t, "BoardLedger", reflect.TypeOf(BoardLedger{}), reflect.TypeOf(bridgeBoardLedger{}), allowedMissing)
@@ -965,6 +983,7 @@ func compareWireTypes(t *testing.T, root string, ours, theirs reflect.Type, allo
 }
 
 func TestBuildSwarmStateMemberCarriesTheClientConversationID(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
 	in := SwarmInput{Title: "t", Now: now}
 	ids := map[string]string{
@@ -1017,6 +1036,7 @@ func TestBuildSwarmStateMemberCarriesTheClientConversationID(t *testing.T) {
 // ViaAddressee names; with no ViaAddressee it keeps the conversation-member /
 // coordinator fallback.
 func TestBuildSwarmStateDelegatedParentAbsent(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ via, wantFrom, wantTo string }{
 		{"platform", swarmMemberPlatform, swarmMemberPlatform},
 		{"", "session-triage", swarmMemberCoordinator},
@@ -1058,6 +1078,7 @@ func TestBuildSwarmStateDelegatedParentAbsent(t *testing.T) {
 }
 
 func TestBuildSwarmStateSkippedParentSortedAfterChild(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Now: swarmNow,
 		Conversations: []SwarmConversation{{Alias: "old", Token: "tok-old", LastUsed: swarmNow.Add(-3 * time.Hour)}},
 		Tasks: []SwarmTask{
@@ -1099,6 +1120,7 @@ func inputRequiredTask(id string, history ...lib.TaskState) *lib.Task {
 // The input-required post and attention item carry the question from the
 // status message, not the progress line; without one they fall back.
 func TestBuildSwarmStateInputRequiredQuestion(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Now: swarmNow, Tasks: []SwarmTask{
 		{Addressee: "platform", TaskID: "q-1", Submitted: swarmNow.Add(-time.Minute), Task: inputRequiredTask("q-1", lib.StateInputRequired),
 			Question: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: "Restart `checkout` @narrator <now>?\nmore detail " + strings.Repeat("z", 5000)}}}},
@@ -1132,6 +1154,7 @@ func TestBuildSwarmStateInputRequiredQuestion(t *testing.T) {
 // A task that asks, is answered (working) and asks again posts twice; an
 // unchanged ask stays deduped.
 func TestBuildSwarmStateInputRequiredAskedAgain(t *testing.T) {
+	t.Parallel()
 	task := func(lt *lib.Task) SwarmInput {
 		return SwarmInput{Now: swarmNow, Tasks: []SwarmTask{{Addressee: "platform", TaskID: "r-1", Submitted: swarmNow.Add(-time.Minute), Task: lt}}}
 	}
@@ -1163,6 +1186,7 @@ func TestBuildSwarmStateInputRequiredAskedAgain(t *testing.T) {
 // At the conversation input cap, a conversation running a task is kept over
 // newer idle ones, so its work stays on the board.
 func TestBuildSwarmStateConversationCapKeepsRunning(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Now: swarmNow}
 	for i := 0; i < maxSwarmInputConvs+20; i++ {
 		in.Conversations = append(in.Conversations, SwarmConversation{
@@ -1196,6 +1220,7 @@ func TestBuildSwarmStateConversationCapKeepsRunning(t *testing.T) {
 // leading '.', no "..", no Windows reserved device name; surrounding space is
 // trimmed.
 func TestSafeConversationID(t *testing.T) {
+	t.Parallel()
 	for id, want := range map[string]string{
 		"3f2b9c1e-7a4d":          "3f2b9c1e-7a4d",
 		"A.b_c-9":                "A.b_c-9",
@@ -1235,6 +1260,7 @@ func TestSafeConversationID(t *testing.T) {
 // Two copies of a task that differ only in the question, or only in the
 // question's sequence, dedupe to the same one whatever the input order.
 func TestNormalizeTasksQuestionTiebreak(t *testing.T) {
+	t.Parallel()
 	base := func(q string, seq uint64) SwarmTask {
 		return SwarmTask{Addressee: "platform", TaskID: "dup", Submitted: swarmNow, Task: &lib.Task{State: lib.StateInputRequired},
 			Question: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: q}}}, QuestionSeq: seq}
@@ -1252,6 +1278,7 @@ func TestNormalizeTasksQuestionTiebreak(t *testing.T) {
 // same seq never re-posts, a new seq re-posts even when the history count is
 // unchanged (TASKS dropped the oldest events).
 func TestBuildSwarmStateInputRequiredQuestionSeq(t *testing.T) {
+	t.Parallel()
 	call := func(seq uint64, history ...lib.TaskState) SwarmInput {
 		return SwarmInput{Now: swarmNow, Tasks: []SwarmTask{{Addressee: "platform", TaskID: "s-1", Submitted: swarmNow.Add(-time.Minute),
 			Task: inputRequiredTask("s-1", history...), QuestionSeq: seq,
@@ -1284,6 +1311,7 @@ func TestBuildSwarmStateInputRequiredQuestionSeq(t *testing.T) {
 // An input-required member's step line and workstream note show the
 // question, not the progress line.
 func TestBuildSwarmStateInputRequiredMemberShowsQuestion(t *testing.T) {
+	t.Parallel()
 	in := SwarmInput{Now: swarmNow,
 		Conversations: []SwarmConversation{{Alias: "ops", Token: "tok-ops", LastUsed: swarmNow}},
 		Tasks: []SwarmTask{{Addressee: "session-ops-pod", TaskID: "m-1", Conversation: "console:tok-ops", Submitted: swarmNow.Add(-time.Minute),

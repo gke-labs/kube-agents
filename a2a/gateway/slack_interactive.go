@@ -21,7 +21,10 @@ import (
 // clicker: its text is the choice's reply (the button's value), or its label
 // when it has none, handed to the gateway exactly like a typed message, so it
 // passes the principal map and the allowlist like one and carries no intent
-// of its own (spec-a2a-payloads.md, "choices"). Once the gateway says the
+// of its own (spec-a2a-payloads.md, "choices"). One reply is cut first: an
+// incident option that an earlier release drew still sends its label ahead of
+// its fixed option reply, and the turn is that reply alone
+// (chattext.CutLedOptionReply). Once the gateway says the
 // clicker is verified (VerifiedObserver), the clicked message is rewritten:
 // its choice buttons removed and "✓ <name>: <label>" added, the clicker
 // named by their Slack display name, never by a mention or an id. A click
@@ -562,6 +565,9 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	if text == "" {
 		text = action.Text.Text
 	}
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	text = chattext.CutLedOptionReply(text, action.Text.Text)
 	if strings.TrimSpace(text) == "" {
 		return InboundMessage{}, false
 	}
@@ -579,6 +585,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		Click:        true,
 	}
 	if gatewayOwned {
+		turn.GatewayPressOn = p.Message.TS
 		// The gateway's to answer (#8959), by the button's mark or by the
 		// adapter's record of the message (so a press whose mark was
 		// stripped is the gateway's too): the presser's message alone. No
@@ -602,6 +609,13 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	s.addPendingLocked(slackPendingKey(conversation, p.ActionTS), slackPending{conversation: conversation,
 		author: p.User.ID, text: text, click: true, label: action.Text.Text, question: q})
 	s.mu.Unlock()
+	turn.Clicked = p.Message.TS
+	// The mark of a card held to its thread's newest report rides at the end
+	// of the choice's action id (slackChatNewestOnlySuffix). It is the
+	// payload's, so it is never authority: the gateway holds the click to
+	// the stricter rule, or to the rule of each click when the mark is
+	// absent (routeTurn).
+	turn.NewestOnly = strings.HasSuffix(action.ActionID, slackChatNewestOnlySuffix)
 	return turn, true
 }
 

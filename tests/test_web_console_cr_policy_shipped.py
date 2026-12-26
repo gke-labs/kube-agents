@@ -146,7 +146,7 @@ class PolicyContentTest(unittest.TestCase):
         (condition,) = self.policy["spec"]["matchConditions"]
         self.assertIn("endsWith('-web-console')", condition["expression"])
         self.assertIn(
-            "serviceAccountName: {{ .Release.Name }}-web-console",
+            "serviceAccountName: {{ .Values.platformAgent.name }}-web-console",
             WEB_CONSOLE_TEMPLATE.read_text(encoding="utf-8"),
         )
 

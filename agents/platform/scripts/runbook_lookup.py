@@ -313,6 +313,24 @@ NOTE_LOOKUP_FAILED = (
 )
 
 
+# A lookup over this many repositories or fewer prints one `searched_repos`
+# row for each, as it always has. Over it, the printed answer keeps the rows
+# that need attention and counts the rest: at 2,000 repositories the rows of
+# the repositories that were read cleanly were about 370 KB of every answer.
+FULL_LIST_MOST = 50
+ALL_REPOSITORIES_FLAG = "--all-repositories"
+SEARCHED_REPOS_FIELD = "searched_repos"
+SEARCHED_SUMMARY_FIELD = "searched_repos_summary"
+SEARCHED_SUMMARY_LINE = (
+    "{searched:,} repositories searched, {attention}; "
+    "{quiet}; every repository that needs attention "
+    "(read without a revision, or named in a warning) has its row in searched_repos; "
+    "the quiet ones are counted, not listed. Run again with " + ALL_REPOSITORIES_FLAG + " for every row"
+)
+# Each pair is the form for a count of one, then for any other count.
+SEARCHED_ATTENTION = ("{count:,} needs attention", "{count:,} need attention")
+SEARCHED_QUIET = ("{count:,} repository searched and quiet", "{count:,} repositories searched and quiet")
+
 # --------------------------------------------------------------------------
 # Frontmatter, date, and text helpers
 # --------------------------------------------------------------------------
@@ -1479,6 +1497,56 @@ def lookup_runbooks(
     }
 
 
+def _searched_row_is_quiet(row: Any, warnings: Sequence[str]) -> bool:
+    """Whether one `searched_repos` row plainly says "read, nothing to report".
+
+    A row with no revision was not read, and a repository a warning names had
+    a path that failed or a pin that was refused. Both need attention. The
+    name is looked for anywhere in a warning, so a repository whose name is
+    part of another's is kept with it when in doubt.
+    """
+    if not isinstance(row, dict):
+        return False
+    repo = str(row.get("repo") or "")
+    if not repo or not row.get("sha"):
+        return False
+    return not any(repo in str(warning) for warning in warnings)
+
+
+def summarize_searched_repos(result: Dict[str, Any]) -> Dict[str, Any]:
+    """`result` as the command line prints it: quiet repositories counted over a long list.
+
+    Up to `FULL_LIST_MOST` rows the result is returned as it is. Over it, the
+    copy returned keeps every `searched_repos` row that needs attention, in
+    order, and says how many rows were left out in `searched_repos_summary`.
+    Matches, stale hits and warnings are never shortened.
+    """
+    rows = result.get(SEARCHED_REPOS_FIELD)
+    if not isinstance(rows, list) or len(rows) <= FULL_LIST_MOST:
+        return result
+    warnings = [str(warning) for warning in result.get("warnings") or []]
+    attention = [row for row in rows if not _searched_row_is_quiet(row, warnings)]
+    quiet = len(rows) - len(attention)
+    summary = {
+        "searched": len(rows),
+        "need_attention": len(attention),
+        "quiet": quiet,
+        "line": SEARCHED_SUMMARY_LINE.format(
+            searched=len(rows),
+            attention=SEARCHED_ATTENTION[0 if len(attention) == 1 else 1].format(count=len(attention)),
+            quiet=SEARCHED_QUIET[0 if quiet == 1 else 1].format(count=quiet),
+        ),
+    }
+    shown: Dict[str, Any] = {}
+    for key, value in result.items():
+        if key == SEARCHED_REPOS_FIELD:
+            shown[key] = attention
+            shown[SEARCHED_SUMMARY_FIELD] = summary
+        else:
+            shown[key] = value
+    return shown
+
+
 def _inject_fenced_header(framed_body: str, header_lines: Sequence[str]) -> str:
     """Insert sanitized metadata lines strictly inside the `<untrusted_runbook_data>` block."""
     if not header_lines:
@@ -1593,6 +1661,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Render Markdown summary instead of JSON.",
     )
+    parser.add_argument(
+        ALL_REPOSITORIES_FLAG,
+        action="store_true",
+        help=(
+            f"Print a searched_repos row for every repository when more than {FULL_LIST_MOST} "
+            "were searched (the default counts the quiet ones)."
+        ),
+    )
     return parser
 
 
@@ -1620,7 +1696,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.markdown:
         print(render_markdown(result))
     else:
-        print(json.dumps(result, indent=2, default=str))
+        shown = result if args.all_repositories else summarize_searched_repos(result)
+        print(json.dumps(shown, indent=2, default=str))
     return 0
 
 

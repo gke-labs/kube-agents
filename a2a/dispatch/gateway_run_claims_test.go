@@ -37,7 +37,7 @@ func TestTheGatewaysRenderedRunClaimsRoundTripThroughAdmission(t *testing.T) {
 	d, _, snap, prof, top := triggerAdmission(t)
 	v := &fakeVerifier{grantClaims: grant}
 	d.verifier = v
-	adm, ref, err := d.admit(context.Background(), &envDelivery{env: gatewayEnv(t, "cap-ok", root)}, snap, prof, top, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: gatewayEnv(t, "cap-ok", root)}, snap, prof, top, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("root: refusal %+v, err %v", ref, err)
 	}
@@ -50,7 +50,7 @@ func TestTheGatewaysRenderedRunClaimsRoundTripThroughAdmission(t *testing.T) {
 
 	// The gateway's unarmed block: no claims asked about, none handed on.
 	d2, v2, snap2, prof2, top2 := triggerAdmission(t)
-	adm2, ref2, err := d2.admit(context.Background(), &envDelivery{env: gatewayEnv(t, "cap-a", nil)}, snap2, prof2, top2, time.Now())
+	adm2, ref2, err := d2.admit(context.Background(), quietLog(), &envDelivery{env: gatewayEnv(t, "cap-a", nil)}, snap2, prof2, top2, time.Now())
 	if err != nil || ref2 != nil || adm2.claims.any() {
 		t.Fatalf("unarmed: claims %+v, refusal %+v, err %v", adm2.claims, ref2, err)
 	}
@@ -63,14 +63,14 @@ func TestTheGatewaysRenderedRunClaimsRoundTripThroughAdmission(t *testing.T) {
 	d.breakers = newBreakers()
 	child := holdKey{"tse", "read", lib.SubmitKindChild, "task-1"}
 	d.verifier = &fakeVerifier{grantClaims: map[string]capability.RunClaims{"cap-ok": {Requester: &testRequester}}}
-	adm, ref, err = d.admit(context.Background(), &envDelivery{env: gatewayEnv(t, "cap-ok", &gateway.AuthorityRunClaims{Requester: &testRequester})}, snap, prof, child, time.Now())
+	adm, ref, err = d.admit(context.Background(), quietLog(), &envDelivery{env: gatewayEnv(t, "cap-ok", &gateway.AuthorityRunClaims{Requester: &testRequester})}, snap, prof, child, time.Now())
 	if err != nil || ref != nil || adm.claims.interactive || adm.claims.requester == nil {
 		t.Fatalf("child: claims %+v, refusal %+v, err %v", adm.claims, ref, err)
 	}
 
 	v3 := &fakeVerifier{grantClaims: grant}
 	d.verifier = v3
-	_, ref, err = d.admit(context.Background(), &envDelivery{env: gatewayEnv(t, "cap-ok", root)}, snap, prof, child, time.Now())
+	_, ref, err = d.admit(context.Background(), quietLog(), &envDelivery{env: gatewayEnv(t, "cap-ok", root)}, snap, prof, child, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused || !strings.Contains(ref.detail, "interactive") {
 		t.Fatalf("interactive child: refusal %+v, err %v; want refused", ref, err)
 	}

@@ -171,11 +171,17 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		}
 	}
 	profileNS := profileNamespaceName(agent)
+	// The same agent with the schedule writer on, so its gateway Role
+	// carries create, update and delete on AgentSchedules.
+	writer := scheduleWriterOnAgent(t, agent)
 	rendered := []client.Object{
 		buildA2ACalloutClusterRoleBinding(agent),
 		buildA2ACalloutRole(agent, 1),
 		buildA2ACalloutRoleBinding(agent),
 		buildA2AGatewayRole(agent),
+		// The same Role with the schedule writer's rules, as it renders
+		// with run claims on while the creator policy's uid is known.
+		withA2AGatewayScheduleCreate(writer, buildA2AGatewayRole(writer), "creator-policy-uid"),
 		buildA2AGatewayRoleBinding(agent),
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
@@ -518,6 +524,11 @@ func TestThePolicyEnvtestCoversEveryRBACBuilder(t *testing.T) {
 		"buildLeaderRoleBinding":               "reconcileRBAC",
 		"buildCredentialBrokerTokenReviewRole": "reconcileCredentialBrokerTokenReviewRBAC",
 	}
+	// Built only to be written into a ConfigMap as YAML, never applied by the
+	// operator: the customer's provisioning applies it on a target cluster.
+	neverApplied := map[string]string{
+		"tierClusterRole": "serialized into <agent>-tier-rbac by buildTierRBACConfigMap",
+	}
 	src, err := os.ReadFile("operator_rbac_policy_envtest_test.go")
 	if err != nil {
 		t.Fatal(err)
@@ -562,6 +573,9 @@ func TestThePolicyEnvtestCoversEveryRBACBuilder(t *testing.T) {
 			found++
 			name := fn.Name.Name
 			if _, ok := throughReconcile[name]; ok {
+				continue
+			}
+			if _, ok := neverApplied[name]; ok {
 				continue
 			}
 			if !strings.Contains(listed, "\t\t"+name+"(") {

@@ -16,8 +16,15 @@ import (
 // shortenStreamWait shrinks the bind window and the wait's log and warning
 // intervals for one test, so a wait past the window takes a second, not a
 // minute.
+// swapsPackageStateEnv marks a test that swaps a package-level variable. The
+// helpers that do the swap set it with t.Setenv, which panics in a parallel
+// test, so t.Parallel() on a test that calls one fails at once and not as a
+// rare race.
+const swapsPackageStateEnv = "A2A_TEST_SWAPS_PACKAGE_STATE"
+
 func shortenStreamWait(t *testing.T, window, logEvery, warnEvery time.Duration) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	oldWindow, oldLog, oldWarn, oldBackoff := subscribeBindWindow, streamWaitLogInterval, streamWaitWarnEvery, bindBackoff
 	subscribeBindWindow, streamWaitLogInterval, streamWaitWarnEvery = window, logEvery, warnEvery
 	t.Cleanup(func() {
@@ -27,7 +34,9 @@ func shortenStreamWait(t *testing.T, window, logEvery, warnEvery time.Duration) 
 
 // fixBindBackoff spaces the bind's attempts evenly for one test, so a
 // count of what the wait logged does not depend on the jitter.
-func fixBindBackoff(d time.Duration) {
+func fixBindBackoff(t *testing.T, d time.Duration) {
+	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	bindBackoff = func(int) time.Duration { return d }
 }
 
@@ -118,7 +127,7 @@ func TestSubscribeDurable_WaitForStreamBindsAStreamThatAppearsAfterTheWindow(t *
 // until the caller's context ends: loud, not silent, and not an exit.
 func TestSubscribeDurable_WaitForStreamWarnsWhileTheStreamNeverComes(t *testing.T) {
 	shortenStreamWait(t, 100*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond)
-	fixBindBackoff(20 * time.Millisecond)
+	fixBindBackoff(t, 20*time.Millisecond)
 	s := startServer(t)
 	capture := &logCapture{}
 	c, err := Connect(context.Background(), clientURL(s), WithName("relay"), WithLogger(slog.New(capture)))
@@ -232,7 +241,7 @@ func TestSubscribeDurable_WithoutWaitForStreamAMissingStreamFailsAtTheWindow(t *
 // delivers there.
 func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 	shortenStreamWait(t, 300*time.Millisecond, time.Hour, time.Hour)
-	fixBindBackoff(50 * time.Millisecond)
+	fixBindBackoff(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -304,6 +313,7 @@ func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 // which was not bound yet; marked bound on the old connection, it would
 // consume from a drained one and never deliver.
 func TestSubscribeDurable_ABindOnAReplacedConnectionIsRetried(t *testing.T) {
+	t.Setenv(swapsPackageStateEnv, "1")
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -362,7 +372,7 @@ func TestSubscribeDurable_ABindOnAReplacedConnectionIsRetried(t *testing.T) {
 // attempt's timeout (about 10s), inside the 12s outage.
 func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *testing.T) {
 	shortenStreamWait(t, 8*time.Second, time.Hour, time.Hour)
-	fixBindBackoff(50 * time.Millisecond)
+	fixBindBackoff(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -456,6 +466,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 // uses) plus one API timeout. A shorter window would end a first bind at the
 // end of an outage.
 func TestTheBindWindowOutlastsABackoffAndAnAPITimeout(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	c, err := Connect(testCtx(t), clientURL(s), WithName("window"))
 	if err != nil {
@@ -476,7 +487,7 @@ func TestTheBindWindowOutlastsABackoffAndAnAPITimeout(t *testing.T) {
 // do not count against the window either (connectionLost).
 func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *testing.T) {
 	shortenStreamWait(t, 50*time.Millisecond, time.Hour, time.Hour)
-	fixBindBackoff(50 * time.Millisecond)
+	fixBindBackoff(t, 50*time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)

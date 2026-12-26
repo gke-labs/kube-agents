@@ -1,0 +1,550 @@
+{
+  "proposals-open": {
+    "query": {
+      "shape": "proposals-open",
+      "rows": 5,
+      "author": "platform-agent"
+    },
+    "responses": [
+      {
+        "size": 3,
+        "limit": 30,
+        "isLastPage": true,
+        "start": 0,
+        "values": [
+          {
+            "id": 10,
+            "version": 1,
+            "title": "Raise the replica floor to two",
+            "description": "Two replicas survive one eviction.",
+            "state": "OPEN",
+            "open": true,
+            "closed": false,
+            "draft": true,
+            "createdDate": 1793644407817,
+            "updatedDate": 1793644409846,
+            "fromRef": {
+              "id": "refs/heads/platform-agent/replicas-1793644386",
+              "displayId": "platform-agent/replicas-1793644386",
+              "latestCommit": "ae20e95ac2776c278e49aa1de74cb7f3839a3291",
+              "type": "BRANCH",
+              "repository": {
+                "slug": "infra",
+                "id": 1,
+                "name": "infra",
+                "hierarchyId": "5840b4a83cefa1b0580e",
+                "scmId": "git",
+                "state": "AVAILABLE",
+                "statusMessage": "Available",
+                "forkable": true,
+                "project": {
+                  "key": "ACME",
+                  "id": 1,
+                  "name": "acme",
+                  "public": false,
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/projects/ACME"
+                      }
+                    ]
+                  }
+                },
+                "public": false,
+                "archived": false,
+                "links": {
+                  "clone": [
+                    {
+                      "href": "https://bitbucket.acme.example/scm/acme/infra.git",
+                      "name": "http"
+                    },
+                    {
+                      "href": "ssh://git@bitbucket.acme.example:7999/acme/infra.git",
+                      "name": "ssh"
+                    }
+                  ],
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/browse"
+                    }
+                  ]
+                }
+              }
+            },
+            "toRef": {
+              "id": "refs/heads/main",
+              "displayId": "main",
+              "latestCommit": "adae32302776860009d732ce2599f15be92954d9",
+              "type": "BRANCH",
+              "repository": {
+                "slug": "infra",
+                "id": 1,
+                "name": "infra",
+                "hierarchyId": "5840b4a83cefa1b0580e",
+                "scmId": "git",
+                "state": "AVAILABLE",
+                "statusMessage": "Available",
+                "forkable": true,
+                "project": {
+                  "key": "ACME",
+                  "id": 1,
+                  "name": "acme",
+                  "public": false,
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/projects/ACME"
+                      }
+                    ]
+                  }
+                },
+                "public": false,
+                "archived": false,
+                "links": {
+                  "clone": [
+                    {
+                      "href": "https://bitbucket.acme.example/scm/acme/infra.git",
+                      "name": "http"
+                    },
+                    {
+                      "href": "ssh://git@bitbucket.acme.example:7999/acme/infra.git",
+                      "name": "ssh"
+                    }
+                  ],
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/browse"
+                    }
+                  ]
+                }
+              }
+            },
+            "locked": false,
+            "author": {
+              "user": {
+                "name": "access-token-user/1/1",
+                "active": true,
+                "displayName": "Access Token User - acme",
+                "emailAddress": null,
+                "id": 4,
+                "slug": "access-token-user_1_1",
+                "type": "SERVICE",
+                "links": {
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/bots/access-token-user_1_1"
+                    }
+                  ]
+                }
+              },
+              "role": "AUTHOR",
+              "approved": false,
+              "status": "UNAPPROVED"
+            },
+            "reviewers": [],
+            "participants": [],
+            "properties": {
+              "resolvedTaskCount": 0,
+              "commentCount": 1,
+              "openTaskCount": 0
+            },
+            "links": {
+              "self": [
+                {
+                  "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/pull-requests/10"
+                }
+              ]
+            }
+          },
+          {
+            "id": 8,
+            "version": 5,
+            "title": "Data 7",
+            "description": "Readings data 7.",
+            "state": "OPEN",
+            "open": true,
+            "closed": false,
+            "draft": false,
+            "createdDate": 1793643132374,
+            "updatedDate": 1793643132374,
+            "fromRef": {
+              "id": "refs/heads/acme-data-7-1793643124",
+              "displayId": "acme-data-7-1793643124",
+              "latestCommit": "ab8f16cf95be4e42a23c7addcacfb2fcdd4e4064",
+              "type": "BRANCH",
+              "repository": {
+                "slug": "infra",
+                "id": 1,
+                "name": "infra",
+                "hierarchyId": "5840b4a83cefa1b0580e",
+                "scmId": "git",
+                "state": "AVAILABLE",
+                "statusMessage": "Available",
+                "forkable": true,
+                "project": {
+                  "key": "ACME",
+                  "id": 1,
+                  "name": "acme",
+                  "public": false,
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/projects/ACME"
+                      }
+                    ]
+                  }
+                },
+                "public": false,
+                "archived": false,
+                "links": {
+                  "clone": [
+                    {
+                      "href": "https://bitbucket.acme.example/scm/acme/infra.git",
+                      "name": "http"
+                    },
+                    {
+                      "href": "ssh://git@bitbucket.acme.example:7999/acme/infra.git",
+                      "name": "ssh"
+                    }
+                  ],
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/browse"
+                    }
+                  ]
+                }
+              }
+            },
+            "toRef": {
+              "id": "refs/heads/main",
+              "displayId": "main",
+              "latestCommit": "adae32302776860009d732ce2599f15be92954d9",
+              "type": "BRANCH",
+              "repository": {
+                "slug": "infra",
+                "id": 1,
+                "name": "infra",
+                "hierarchyId": "5840b4a83cefa1b0580e",
+                "scmId": "git",
+                "state": "AVAILABLE",
+                "statusMessage": "Available",
+                "forkable": true,
+                "project": {
+                  "key": "ACME",
+                  "id": 1,
+                  "name": "acme",
+                  "public": false,
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/projects/ACME"
+                      }
+                    ]
+                  }
+                },
+                "public": false,
+                "archived": false,
+                "links": {
+                  "clone": [
+                    {
+                      "href": "https://bitbucket.acme.example/scm/acme/infra.git",
+                      "name": "http"
+                    },
+                    {
+                      "href": "ssh://git@bitbucket.acme.example:7999/acme/infra.git",
+                      "name": "ssh"
+                    }
+                  ],
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/browse"
+                    }
+                  ]
+                }
+              }
+            },
+            "locked": false,
+            "author": {
+              "user": {
+                "name": "access-token-user/1/1",
+                "active": true,
+                "displayName": "Access Token User - acme",
+                "emailAddress": null,
+                "id": 4,
+                "slug": "access-token-user_1_1",
+                "type": "SERVICE",
+                "links": {
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/bots/access-token-user_1_1"
+                    }
+                  ]
+                }
+              },
+              "role": "AUTHOR",
+              "approved": false,
+              "status": "UNAPPROVED"
+            },
+            "reviewers": [
+              {
+                "user": {
+                  "name": "example-maintainer",
+                  "emailAddress": "maintainer@acme.example",
+                  "active": true,
+                  "displayName": "Example Maintainer",
+                  "id": 2,
+                  "slug": "example-maintainer",
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/users/example-maintainer"
+                      }
+                    ]
+                  }
+                },
+                "lastReviewedCommit": "ab8f16cf95be4e42a23c7addcacfb2fcdd4e4064",
+                "role": "REVIEWER",
+                "approved": false,
+                "status": "NEEDS_WORK"
+              }
+            ],
+            "participants": [],
+            "properties": {
+              "resolvedTaskCount": 0,
+              "commentCount": 0,
+              "openTaskCount": 0
+            },
+            "links": {
+              "self": [
+                {
+                  "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/pull-requests/8"
+                }
+              ]
+            }
+          },
+          {
+            "id": 7,
+            "version": 5,
+            "title": "Data 6",
+            "description": "Readings data 6.",
+            "state": "OPEN",
+            "open": true,
+            "closed": false,
+            "draft": false,
+            "createdDate": 1793643122437,
+            "updatedDate": 1793643122437,
+            "fromRef": {
+              "id": "refs/heads/acme-data-6-1793643116",
+              "displayId": "acme-data-6-1793643116",
+              "latestCommit": "2bd043f31883205ad9dae0b25cdafbd4c42de86e",
+              "type": "BRANCH",
+              "repository": {
+                "slug": "infra",
+                "id": 1,
+                "name": "infra",
+                "hierarchyId": "5840b4a83cefa1b0580e",
+                "scmId": "git",
+                "state": "AVAILABLE",
+                "statusMessage": "Available",
+                "forkable": true,
+                "project": {
+                  "key": "ACME",
+                  "id": 1,
+                  "name": "acme",
+                  "public": false,
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/projects/ACME"
+                      }
+                    ]
+                  }
+                },
+                "public": false,
+                "archived": false,
+                "links": {
+                  "clone": [
+                    {
+                      "href": "https://bitbucket.acme.example/scm/acme/infra.git",
+                      "name": "http"
+                    },
+                    {
+                      "href": "ssh://git@bitbucket.acme.example:7999/acme/infra.git",
+                      "name": "ssh"
+                    }
+                  ],
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/browse"
+                    }
+                  ]
+                }
+              }
+            },
+            "toRef": {
+              "id": "refs/heads/main",
+              "displayId": "main",
+              "latestCommit": "adae32302776860009d732ce2599f15be92954d9",
+              "type": "BRANCH",
+              "repository": {
+                "slug": "infra",
+                "id": 1,
+                "name": "infra",
+                "hierarchyId": "5840b4a83cefa1b0580e",
+                "scmId": "git",
+                "state": "AVAILABLE",
+                "statusMessage": "Available",
+                "forkable": true,
+                "project": {
+                  "key": "ACME",
+                  "id": 1,
+                  "name": "acme",
+                  "public": false,
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/projects/ACME"
+                      }
+                    ]
+                  }
+                },
+                "public": false,
+                "archived": false,
+                "links": {
+                  "clone": [
+                    {
+                      "href": "https://bitbucket.acme.example/scm/acme/infra.git",
+                      "name": "http"
+                    },
+                    {
+                      "href": "ssh://git@bitbucket.acme.example:7999/acme/infra.git",
+                      "name": "ssh"
+                    }
+                  ],
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/browse"
+                    }
+                  ]
+                }
+              }
+            },
+            "locked": false,
+            "author": {
+              "user": {
+                "name": "access-token-user/1/1",
+                "active": true,
+                "displayName": "Access Token User - acme",
+                "emailAddress": null,
+                "id": 4,
+                "slug": "access-token-user_1_1",
+                "type": "SERVICE",
+                "links": {
+                  "self": [
+                    {
+                      "href": "https://bitbucket.acme.example/bots/access-token-user_1_1"
+                    }
+                  ]
+                }
+              },
+              "role": "AUTHOR",
+              "approved": false,
+              "status": "UNAPPROVED"
+            },
+            "reviewers": [
+              {
+                "user": {
+                  "name": "example-maintainer",
+                  "emailAddress": "maintainer@acme.example",
+                  "active": true,
+                  "displayName": "Example Maintainer",
+                  "id": 2,
+                  "slug": "example-maintainer",
+                  "type": "NORMAL",
+                  "links": {
+                    "self": [
+                      {
+                        "href": "https://bitbucket.acme.example/users/example-maintainer"
+                      }
+                    ]
+                  }
+                },
+                "lastReviewedCommit": "2bd043f31883205ad9dae0b25cdafbd4c42de86e",
+                "role": "REVIEWER",
+                "approved": true,
+                "status": "APPROVED"
+              }
+            ],
+            "participants": [],
+            "properties": {
+              "resolvedTaskCount": 0,
+              "commentCount": 1,
+              "openTaskCount": 0
+            },
+            "links": {
+              "self": [
+                {
+                  "href": "https://bitbucket.acme.example/projects/ACME/repos/infra/pull-requests/7"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "head-revision": {
+    "query": {
+      "shape": "head-revision"
+    },
+    "responses": [
+      {
+        "values": [
+          {
+            "id": "ae20e95ac2776c278e49aa1de74cb7f3839a3291",
+            "displayId": "ae20e95ac27",
+            "author": {
+              "name": "example-maintainer",
+              "emailAddress": "maintainer@acme.example",
+              "active": true,
+              "displayName": "Example Maintainer",
+              "id": 2,
+              "slug": "example-maintainer",
+              "type": "NORMAL"
+            },
+            "authorTimestamp": 1793644393000,
+            "committer": {
+              "name": "example-maintainer",
+              "emailAddress": "maintainer@acme.example",
+              "active": true,
+              "displayName": "Example Maintainer",
+              "id": 2,
+              "slug": "example-maintainer",
+              "type": "NORMAL"
+            },
+            "committerTimestamp": 1793644393000,
+            "message": "Keep one replica through an eviction",
+            "parents": [
+              {
+                "id": "a2c792f9f4a487fc0ed38d3aff35d0fff0523958",
+                "displayId": "a2c792f9f4a"
+              }
+            ]
+          }
+        ],
+        "size": 2,
+        "isLastPage": true,
+        "start": 0,
+        "limit": 100,
+        "nextPageStart": null
+      }
+    ]
+  }
+}

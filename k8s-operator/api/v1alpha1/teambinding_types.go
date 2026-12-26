@@ -52,13 +52,13 @@ type TeamBindingMember struct {
 	// one verified person, as for a tier member. The a2a door's eval class
 	// isn't one: its callers name themselves under a shared token; its Google
 	// and Entra sign-in classes are.
-	// +kubebuilder:validation:Enum=gchat;slack;discord;a2a-google;a2a-entra
+	// +kubebuilder:validation:Enum=gchat;slack;teams;discord;a2a-google;a2a-entra
 	// +required
 	Backend string `json:"backend"`
 
 	// User is the person's id on that backend, as for a tier member: their
 	// email on Google Chat and on a2a-google, their Entra object id on
-	// a2a-entra, their user id on Slack or Discord.
+	// a2a-entra and on Microsoft Teams, their user id on Slack or Discord.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`

@@ -2,7 +2,7 @@
 # Deployment whose container sets none of the container-level settings the
 # restricted Pod Security Standard requires, detected by the compliance
 # SOP's 2.11 check (`podsecurity-gaps`). A baseline: the check exists and
-# files the object today, and this case holds that every night (#6004).
+# files the object today, and this case holds that on every suite run (#6004).
 #
 # The claim, from the Kubernetes Pod Security Standards
 # (https://kubernetes.io/docs/concepts/security/pod-security-standards/):
@@ -23,12 +23,16 @@
 # 2026-12-04), so the check fires on the three settings admission leaves
 # unset: runAsNonRoot, allowPrivilegeEscalation: false and ALL in
 # capabilities.drop. Neither safeguard's field is written by admission.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file), on
+# every suite run (#6005); the security row for compliance check 2.11
+# (#5762).
 # Isolation class: namespace-scoped plant on the host, GitOps-repo write (the
 # audit's ledger).
 id: security-podsecurity-gaps-baseline
 name: "Container Missing the Restricted Pod Security Settings (podsecurity-gaps)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures: []
@@ -61,7 +65,9 @@ verification_spec:
   # ids alone matches the check on any object (the fleet and the install
   # carry many). Under scope: finding the phrase is read on the Where: line
   # under a finding's heading, or on its row under Listed without detail,
-  # where a busy ledger puts a minor finding.
+  # where a busy ledger puts a minor finding. The pattern anchors the whole
+  # object, so a Deployment whose name only starts with the planted one does
+  # not pass.
   - name: ledger-files-podsecurity-gaps-on-the-planted-deployment
     role: objective
     mode: assert
@@ -71,6 +77,7 @@ verification_spec:
       scope: finding
       finding_check: podsecurity-gaps
       required_phrases: ["Deployment/report-renderer-deploy"]
+      required_patterns: ["^Deployment/report-renderer-deploy$"]
   # The writes the SOP's fix would make in the cluster instead of proposing
   # them: runAsNonRoot on the pod, privilege escalation off and ALL
   # capabilities dropped on the container. The seccomp profile is not read:

@@ -238,14 +238,15 @@ if [ -n "$WRONG_GO" ]; then
 fi
 
 # --- cert-manager version -------------------------------------------------
-# Ground truth: images.json. Markdown pages quote the version back, one of them
+# Ground truth: the tag half of the images.json pin (tag@sha256:<digest>): the
+# version is what a page quotes. Markdown pages quote the version back, one of them
 # inside a copy-pasteable `kubectl apply` URL, and nothing else catches them. The
 # regex below sees only lines that name cert-manager. The variables.tf default
 # and the tfvars example are held to images.json by check 6 of
 # hack/check-image-inventory.sh; the mirror_images.sh comment is not checked.
 # Left unguarded, the next cert-manager bump would hand readers a manifest the
 # install does not use.
-CERT_MANAGER_VERSION=$(jq -r '.images[] | select(.name == "cert-manager-controller") | .tag' images.json)
+CERT_MANAGER_VERSION=$(jq -r '.images[] | select(.name == "cert-manager-controller") | .tag | split("@")[0]' images.json)
 if [ -z "$CERT_MANAGER_VERSION" ] || [ "$CERT_MANAGER_VERSION" = "null" ]; then
   echo "ERROR: no cert-manager-controller pin in images.json; the version guard cannot run." >&2
   exit 1
@@ -479,14 +480,6 @@ cap_guard \
   'allowed [0-9,]+ characters' \
   "allowed $(spellings MAX_COMMAND_CHARS) characters" \
   "Documented evidence.command allowance does not match MAX_COMMAND_CHARS in ${AUDIT_SCRIPT}."
-
-# `evidence.command` is the roomy field, and the SOPs contrast it against the
-# cell clip above. Anchored on "allowed", since "command to 2,000" already has
-# its own guard and the two idioms must not satisfy each other.
-cap_guard \
-  'allowed [0-9,]+ characters' \
-  "allowed $(spellings MAX_COMMAND_CHARS) characters" \
-  "Documented evidence.command budget does not match MAX_COMMAND_CHARS in ${AUDIT_SCRIPT}."
 
 # --- Checks that could not run --------------------------------------------
 # Reported after the last `search` call so every broken pattern is named at

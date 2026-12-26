@@ -147,12 +147,15 @@ function) with statements the check cannot read, under `(dynamic)` in the
 table column (so a statement that leaves the gate by becoming dynamic, or a
 new one written so, is a rise, and each target's resolution has a floor),
 `<file> <function> <table> <count>`, with the owner of the fix in a comment
-above it. A count above the entry fails (a rise), a count below fails until
-the entry is lowered or removed (a drop), an entry whose function scans the
-table no more, or executes nothing unreadable, fails (stale), an entry
-naming a file that is neither read by the run nor in `TARGETS` fails (one
-for a target a `--target` run left out is out of the run's scope and is
-left alone), a line that is not an entry
+above it. A count above the entry fails (a rise). For `(dynamic)` entries
+(which are AST-only and independent of SQLite version), a count below fails
+until the entry is lowered (a drop) and an entry whose function executes
+nothing unreadable fails (stale). For scan entries, a count below or zero
+is reported as a note on stderr rather than a failure, because query plans
+vary across SQLite versions (a newer local SQLite may use an index where
+CI's SQLite still scans). An entry naming a file that is neither read by the
+run nor in `TARGETS` fails (one for a target a `--target` run left out is
+out of the run's scope and is left alone), a line that is not an entry
 fails, and a missing baseline file fails. A site with no entry is held at
 zero. An entry is lowered or removed as the tree improves; adding one is a
 hunk on the baseline that review reads, since nothing mechanical tells a
@@ -162,8 +165,9 @@ scan, and so is a second target with the file name of a first, since a
 sibling names a module by its bare name and the second would otherwise
 replace the first unread.
 
-Exit 0 when every finding is pinned exactly; 1 otherwise. `--list` prints every
-statement the scan saw with its classification, pinned or not.
+Exit 0 when no unpinned finding, rise, or problem is found; 1 otherwise.
+`--list` prints every statement the scan saw with its classification, pinned
+or not.
 """
 
 from __future__ import annotations
@@ -488,13 +492,16 @@ BASELINE_MISSING_ERROR = "{baseline}: the baseline file is missing; restore it (
 BASELINE_MALFORMED_ERROR = "{baseline}:{line}: expected `<file> <function> <table> <count>` with a count above zero, got {text!r}"
 BASELINE_DUPLICATE_ERROR = "{baseline}:{line}: {file} {function} {table} already has an entry at line {first}"
 BASELINE_UNSCANNED_ERROR = "{baseline}:{line}: {file} is not a file this check reads; remove the entry"
-BASELINE_STALE_ERROR = "{baseline}:{line}: {file} {function} scans {table} no more; remove the entry"
+BASELINE_STALE_NOTE = (
+    "note: {baseline}:{line}: {file} {function} scans {table} no more on SQLite {sqlite}; "
+    "remove the entry if CI's SQLite agrees"
+)
 BASELINE_RISE_ERROR = (
     "{file}: {function} scans {table} {found} time(s), the entry at {baseline}:{line} allows {allowed}; index the new one"
 )
-BASELINE_DROP_ERROR = (
-    "{file}: {function} scans {table} {found} time(s), the entry at {baseline}:{line} allows {allowed}; "
-    "lower the entry to {found}"
+BASELINE_DROP_NOTE = (
+    "note: {file}: {function} scans {table} {found} time(s) on SQLite {sqlite}, the entry at {baseline}:{line} allows "
+    "{allowed}; lower the entry to {found} if CI's SQLite agrees"
 )
 DYNAMIC_STALE_ERROR = "{baseline}:{line}: {file} {function} executes no statement the check cannot read; remove the entry"
 DYNAMIC_RISE_ERROR = (
@@ -1536,15 +1543,18 @@ def reconcile(
     entries: list[BaselineEntry],
     shown: str,
     configured: Iterable[str] = TARGETS,
-) -> tuple[list[Verdict], list[str]]:
-    """Flagged scans and unreadable statements no entry covers, and the entries the source no longer matches exactly.
+) -> tuple[list[Verdict], list[str], list[str]]:
+    """Flagged scans and unreadable statements no entry covers, entries that fail, and advisory notes.
 
     A scan is keyed by (file, function, table); a statement the check cannot
-    read by (file, function, `DYNAMIC_KEY`). Both follow the same rules: a
-    rise, a drop and a stale entry each fail. An entry for a file in
-    `configured` that this run did not read (a `--target` run, or a target
-    that is missing and already reported) is out of the run's scope and is
-    left alone; one for a file in neither is stale and fails.
+    read by (file, function, `DYNAMIC_KEY`). A rise fails for both, and a
+    `(dynamic)` drop or stale entry fails because AST resolution does not
+    depend on SQLite version. A scan drop or stale entry is returned as an
+    advisory note rather than a problem, because SQLite query plans vary
+    across versions. An entry for a file in `configured` that this run did
+    not read (a `--target` run, or a target that is missing and already
+    reported) is out of the run's scope and is left alone; one for a file in
+    neither is stale and fails.
     """
     flagged: dict[tuple[str, str, str], list[Verdict]] = {}
     for verdict in verdicts:
@@ -1556,6 +1566,7 @@ def reconcile(
             continue
         flagged.setdefault(key, []).append(verdict)
     problems: list[str] = []
+    notes: list[str] = []
     covered: set[tuple[str, str, str]] = set()
     scanned = set(files)
     out_of_scope = set(configured) - scanned
@@ -1563,7 +1574,13 @@ def reconcile(
         key = (entry.file, entry.function, entry.table)
         dynamic = entry.table == DYNAMIC_KEY
         fields = dict(
-            baseline=shown, line=entry.line, file=entry.file, function=entry.function, table=entry.table, allowed=entry.count
+            baseline=shown,
+            line=entry.line,
+            file=entry.file,
+            function=entry.function,
+            table=entry.table,
+            allowed=entry.count,
+            sqlite=sqlite3.sqlite_version,
         )
         if entry.file not in scanned:
             if entry.file not in out_of_scope:
@@ -1572,13 +1589,19 @@ def reconcile(
         found = len(flagged.get(key, ()))
         covered.add(key)
         if found == 0:
-            problems.append((DYNAMIC_STALE_ERROR if dynamic else BASELINE_STALE_ERROR).format(**fields))
+            if dynamic:
+                problems.append(DYNAMIC_STALE_ERROR.format(**fields))
+            else:
+                notes.append(BASELINE_STALE_NOTE.format(**fields))
         elif found > entry.count:
             problems.append((DYNAMIC_RISE_ERROR if dynamic else BASELINE_RISE_ERROR).format(found=found, **fields))
         elif found < entry.count:
-            problems.append((DYNAMIC_DROP_ERROR if dynamic else BASELINE_DROP_ERROR).format(found=found, **fields))
+            if dynamic:
+                problems.append(DYNAMIC_DROP_ERROR.format(found=found, **fields))
+            else:
+                notes.append(BASELINE_DROP_NOTE.format(found=found, **fields))
     findings = [v for key, group in sorted(flagged.items()) if key not in covered for v in group]
-    return findings, problems
+    return findings, problems, notes
 
 
 # ---------------------------------------------------------------------------
@@ -1612,6 +1635,7 @@ def check(
     problems.extend(malformed)
     verdicts: list[Verdict] = []
     findings: list[Verdict] = []
+    notes: list[str] = []
     with tempfile.TemporaryDirectory() as directory:
         conn, schema_problems = build_schema(root, schema, Path(directory))
         problems.extend(schema_problems)
@@ -1621,7 +1645,7 @@ def check(
             finally:
                 conn.close()
             problems.extend(prepare_problems)
-            findings, baseline_problems = reconcile(verdicts, files, entries, shown, configured)
+            findings, baseline_problems, notes = reconcile(verdicts, files, entries, shown, configured)
             problems.extend(baseline_problems)
     if list_statements:
         for verdict in verdicts:
@@ -1651,6 +1675,8 @@ def check(
             print(FINDING_LINE.format(table=verdict.table, plan=verdict.plan, **fields), file=err)
     for problem in problems:
         print(problem, file=err)
+    for note in notes:
+        print(note, file=err)
     if findings or problems:
         print(SUMMARY_FAIL.format(findings=len(findings), problems=len(problems)), file=err)
         return EXIT_FAIL

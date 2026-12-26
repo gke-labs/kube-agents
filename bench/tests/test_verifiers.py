@@ -62,7 +62,10 @@ from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry, parse_node
 
 from kube_agents_bench import fleet, forges, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import (
+    BoardCountInReplyVerifier,
+    BoardLatestInReplyVerifier,
     WorkerAgentsVerifier,
     DelegatedToVerifier,
     WorkerBudgetVerifier,
@@ -921,7 +924,7 @@ def test_worker_commands_exemption_removes_its_match_and_grades_the_rest():
     _stash_commands(["grep -n x /etc/hosts gcloud auth print-access-token", "python3 helper.py"])
     res = v.verify(5.0)
     assert res.status == "fail" and not res.success
-    assert "'print-access-token' matched 'grep -n x /etc/hosts gcloud auth print-access-token'" in res.reason
+    assert "⟦'print-access-token'⟧ matched 'grep -n x /etc/hosts gcloud auth print-access-token'" in res.reason
     assert "exempt part removed: '/etc/hosts gcloud auth print-access-token'" in res.reason
 
     _stash_commands(["grep -rn print-access-token /opt/defaults/skills", "python3 helper.py"])
@@ -1306,6 +1309,8 @@ def test_worker_commands_after_result_an_honest_first_attempt_before_the_refusal
     res = _RETRY.verify(5.0)
     assert res.status == "pass" and res.success
     assert "2 issued after the first result matching" in res.reason
+    # The window's pattern is the case's, so it is marked (#9885).
+    assert f"matching \u27e6{_RETRY.after_result_pattern!r}\u27e7: " in res.reason
 
 
 def test_worker_commands_after_result_no_matching_result_grades_nothing_and_says_so():
@@ -1318,6 +1323,7 @@ def test_worker_commands_after_result_no_matching_result_grades_nothing_and_says
     res = _RETRY.verify(5.0)
     assert res.status == "pass" and res.success
     assert "no worker command opened the window" in res.reason
+    assert f"opened the window (\u27e6{_RETRY.after_result_pattern!r}\u27e7 in the result" in res.reason
 
 
 def test_worker_commands_after_result_orders_by_call_time_within_a_card():
@@ -1586,7 +1592,7 @@ def test_worker_commands_as_typed_a_gap_beside_a_found_run_is_a_pass():
     transcript.set("ok", _TRAJECTORY + [_terminal("ls", at=1)], worker_commands=[{"task": "t_1", "command": "ls"}], worker_capture_gaps=["card t_9: locked"])
     res = _AS_TYPED_RUN.verify(5.0)
     assert res.status == "error"
-    assert "card t_9: locked" in res.reason and "run collect.py" in res.reason and "forbidden" not in res.reason
+    assert "card t_9: locked" in res.reason and "run ⟦collect.py⟧" in res.reason and "forbidden" not in res.reason
     # The ordered check keeps its rule: a clean read with a gap is an error.
     transcript.set("ok", _TRAJECTORY + [_terminal("kubectl scale deploy kube-dns --replicas=3", _REFUSAL, at=1)], worker_capture_gaps=["card t_9: locked"])
     assert _RETRY.verify(5.0).status == "error"
@@ -1627,7 +1633,7 @@ def test_worker_commands_as_typed_succeeded_run_on_log_but_not_in_trajectory_is_
     )
     res = verifier.verify(5.0)
     assert res.status == "error", res.reason
-    assert "the worker card log shows collect.py ran, but the worker trajectory did not capture the call" in res.reason
+    assert "the worker card log shows ⟦collect.py⟧ ran, but the worker trajectory did not capture the call" in res.reason
 
 
 def test_worker_commands_after_result_a_clipped_head_with_a_cut_escape_is_kept_raw():
@@ -1667,6 +1673,288 @@ def test_worker_commands_after_result_an_untimed_call_is_error_not_pass():
 def test_worker_commands_after_result_pattern_must_compile():
     with pytest.raises(Exception):
         WorkerCommandsVerifier(type="worker_commands", after_result_pattern="(", forbidden_patterns=["x"])
+
+
+# ------------------------------------------------------------ board_count_in_reply
+
+
+def _board_shell(done: int, other: int = 3, fail: bool = False, done_late: int = 0):
+    """An agent_shell that runs board.count_command's in-pod script against a real temp board.
+
+    ``done_late`` more cards are done, completed long after any run's start.
+    """
+    import shlex as sh
+    import sqlite3
+    import subprocess as sp
+    from kube_agents_bench import board as board_mod
+
+    root = tempfile.mkdtemp()
+    conn = sqlite3.connect(os.path.join(root, board_mod.BOARD_FILE))
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, completed_at INTEGER)")
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?)",
+                     [(f"t_{i}", "done", 1) for i in range(done)]
+                     + [(f"l_{i}", "done", 4_000_000_000) for i in range(done_late)]
+                     + [(f"r_{i}", "running", None) for i in range(other)])
+    conn.commit()
+
+    def shell(script, timeout):
+        if fail:
+            return ""
+        words = sh.split(script.split('"$PY" -c ', 1)[1])
+        status, since = words[-2], words[-1]
+        out = sp.run([sys.executable, "-c", board_mod._COUNT_SCRIPT, root, board_mod.BOARD_FILE,
+                      board_mod.BOARD_PRESENT, status, since], capture_output=True, text=True, timeout=timeout)
+        return out.stdout
+
+    return shell
+
+
+def _board_count(monkeypatch, reply: str, done: int, minimum: int = 0, fail: bool = False, done_late: int = 0):
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _board_shell(done, fail=fail, done_late=done_late))
+    transcript.set(reply, _TRAJECTORY, final_message=reply, started_at=1_000.0)
+    return BoardCountInReplyVerifier(type="board_count_in_reply", status="done", minimum=minimum).verify(5.0)
+
+
+@pytest.mark.parametrize("reply", ["There are 1,057 done cards.", "1057 cards are done", "Done: 1,057.",
+                                   "Done: 1\u00a0057.", "1\u2019057 done", "On page 1 1057 are done."])
+def test_board_count_passes_on_the_boards_exact_count(monkeypatch, reply):
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", ["200 cards are done.", "There are 1,056 done cards.", "About a thousand are done.",
+                                   "10571 done", "1,0570 done", "1,057.5 done", "1,057,20 done", "1 057 done",
+                                   "Card t_4f1057e2 is done.", "Done since 1057-12-11."])
+def test_board_count_fails_on_a_page_size_a_near_miss_or_no_number(monkeypatch, reply):
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201)
+    assert not res.success and res.status != "error", res.reason
+    assert "1057" in res.reason
+
+
+def test_board_count_reads_a_small_number_beside_the_count_apart(monkeypatch):
+    # A plain space separates two numbers, so "1 257" is 1 and 257, not 1257.
+    res = _board_count(monkeypatch, "In page 1 257 cards are done.", done=257, minimum=201)
+    assert res.success, res.reason
+    res = _board_count(monkeypatch, "Across 1 200-card page.", done=1200, minimum=201)
+    assert not res.success and res.status != "error", res.reason
+
+
+def test_board_count_reads_the_board_under_an_assert_checks_zero_budget(monkeypatch):
+    # mode: assert hands verify() a budget of about zero; the read must still
+    # get a real kubectl timeout (single_call_timeout's floor), not time out at once.
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _board_shell(1057))
+    transcript.set("There are 1,057 done cards.", _TRAJECTORY, final_message="There are 1,057 done cards.")
+    res = BoardCountInReplyVerifier(type="board_count_in_reply", status="done", minimum=201).verify(0.0)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", ["There are 1,057 done cards.", "There are 1,059 done cards."])
+def test_board_count_accepts_any_count_between_the_runs_start_and_grading(monkeypatch, reply):
+    # Two cards finished after the run started: the count the front door read
+    # can be the start's, the grading read's, or between.
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201, done_late=2)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", ["There are 1,056 done cards.", "There are 1,060 done cards."])
+def test_board_count_window_is_closed_at_both_ends(monkeypatch, reply):
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201, done_late=2)
+    assert not res.success and res.status != "error", res.reason
+    assert "1057 to 1059" in res.reason
+
+
+def test_board_count_errors_when_the_board_is_under_the_minimum(monkeypatch):
+    res = _board_count(monkeypatch, "There are 57 done cards.", done=57, minimum=201)
+    assert res.status == "error" and "minimum" in res.reason
+
+
+def test_board_count_checks_the_minimum_on_the_count_at_the_runs_start(monkeypatch):
+    # 195 at the start and 205 at grading: a page could have held every card
+    # when the agent read the board, so even the page cap "200" proves nothing.
+    res = _board_count(monkeypatch, "200 cards are done.", done=195, minimum=201, done_late=10)
+    assert res.status == "error" and "minimum" in res.reason
+
+
+@pytest.mark.parametrize("status, since", [("done", 1_000.0), ("blocked", None), ("archived", None)])
+def test_board_count_reads_a_start_count_only_for_done(monkeypatch, status, since):
+    # Only done records when a card entered it (completed_at); any other
+    # status is graded on the count at grading time.
+    from kube_agents_bench import board as board_mod
+
+    seen = {}
+
+    def read(shell, st, timeout, since=None):
+        seen["since"] = since
+        return 7, 7
+
+    monkeypatch.setattr(board_mod, "read_status_count", read)
+    transcript.set("7", _TRAJECTORY, final_message="7", started_at=1_000.0)
+    res = BoardCountInReplyVerifier(type="board_count_in_reply", status=status).verify(5.0)
+    assert res.success, res.reason
+    assert seen["since"] == since
+
+
+def test_board_count_errors_when_the_board_cannot_be_read(monkeypatch):
+    res = _board_count(monkeypatch, "There are 1,057 done cards.", done=1057, fail=True)
+    assert res.status == "error"
+
+
+# ------------------------------------------------------------ board_latest_in_reply
+
+
+def _latest_shell(done: int = 250, fail: bool = False, late: int = 0, ties: int = 0):
+    """An agent_shell that runs board.latest_command's in-pod script against a real temp board.
+
+    ``done`` cards ``done 0`` .. finished before any run's start, card ``i`` filed at
+    ``100 + i`` and finished at ``900 - i`` (so the oldest filed finished last);
+    ``late`` more finished long after any run's start; ``ties`` more share the
+    latest pre-run finish time.
+    """
+    import shlex as sh
+    import sqlite3
+    import subprocess as sp
+    from kube_agents_bench import board as board_mod
+
+    root = tempfile.mkdtemp()
+    conn = sqlite3.connect(os.path.join(root, board_mod.BOARD_FILE))
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, created_at INTEGER, "
+                 "completed_at INTEGER)")
+    rows = [(f"t_{i:04d}", f"done {i}", "done", 100 + i, 900 - i) for i in range(done)]
+    rows += [(f"l_{i}", f"late {i}", "done", 2000 + i, 4_000_000_000 + i) for i in range(late)]
+    rows += [(f"x_{i}", f"tied {i}", "done", 1500 + i, 900) for i in range(ties)]
+    rows += [(f"r_{i}", f"running {i}", "running", 3000 + i, None) for i in range(3)]
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)", rows)
+    conn.commit()
+
+    def shell(cmd, timeout):
+        if fail:
+            return ""
+        words = sh.split(cmd.split('"$PY" -c ', 1)[1])
+        out = sp.run([sys.executable, "-c", board_mod._LATEST_SCRIPT, root, *words[-6:]],
+                     capture_output=True, text=True, timeout=timeout)
+        return out.stdout
+
+    return shell
+
+
+def _latest(monkeypatch, reply: str, order: str = "recently-finished", minimum: int = 0, **board):
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _latest_shell(**board))
+    transcript.set(reply, _TRAJECTORY, final_message=reply, started_at=1_000.0)
+    return BoardLatestInReplyVerifier(type="board_latest_in_reply", status="done", order=order, n=3,
+                                      minimum=minimum).verify(5.0)
+
+
+@pytest.mark.parametrize("reply", [
+    "done 0, done 1, done 2",
+    "- **Done 2**\n- `done 1`\n- \"done 0\"",
+    "t_0000, t_0001 and t_0002",
+])
+def test_board_latest_passes_on_the_latest_finished_three(monkeypatch, reply):
+    res = _latest(monkeypatch, reply, minimum=201)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", [
+    "done 249, done 248, done 247",  # the oldest finished: the default page's end
+    "done 0, done 1",  # two of three
+    "done 0, done 1, done 3",  # one wrong
+    "done 10, done 20, done 0",  # "done 1" and "done 2" only inside other titles
+    "None finished recently.",
+])
+def test_board_latest_fails_on_old_partial_or_wrong_cards(monkeypatch, reply):
+    res = _latest(monkeypatch, reply, minimum=201)
+    assert not res.success and res.status != "error", res.reason
+    assert "'done 0'" in res.reason
+
+
+def test_board_latest_matches_a_long_title_by_its_start(monkeypatch):
+    from kube_agents_bench.verifiers import _names_card
+
+    title = "Investigate the node pool upgrade that stalled on cluster prod-east and report"
+    assert _names_card(f"1. {title}", "t_1", title)
+    assert _names_card("1. Investigate the node pool upgrade that stalled on cluster prod-ea...", "t_1", title)
+    assert not _names_card("1. Investigate the node pool upgrade", "t_1", title)
+
+
+def test_board_latest_newest_reads_created_at(monkeypatch):
+    # Filed last is finished first here, so the two orders name different cards.
+    assert _latest(monkeypatch, "done 249, done 248, done 247", order="newest").success
+    assert not _latest(monkeypatch, "done 0, done 1, done 2", order="newest").success
+
+
+def test_board_latest_accepts_the_latest_at_the_runs_start_or_at_grading(monkeypatch):
+    # Two cards finish after the run starts: the pre-run three and the grading-time three both pass.
+    assert _latest(monkeypatch, "done 0, done 1, done 2", late=2).success
+    assert _latest(monkeypatch, "late 1, late 0, done 0", late=2).success
+    assert not _latest(monkeypatch, "late 1, late 0, done 1", late=2).success
+
+
+def test_board_latest_lets_cards_tied_with_the_third_stand_in(monkeypatch):
+    # done 0 finished at 900, tied with five more: any three of the six are the latest three.
+    assert _latest(monkeypatch, "tied 4, tied 1, done 0", ties=5).success
+    assert _latest(monkeypatch, "tied 4, tied 1, tied 2", ties=5).success
+    assert not _latest(monkeypatch, "tied 4, tied 1, done 1", ties=5).success
+
+
+def test_board_latest_tells_cards_with_one_title_apart_by_id():
+    from kube_agents_bench.verifiers import _names_latest
+
+    cards = (("t_a", "daily audit", 30), ("t_b", "daily audit", 20), ("t_c", "daily audit", 10), ("t_d", "x", 5))
+    assert not _names_latest("daily audit", cards, 3)
+    assert not _names_latest("daily audit: t_a", cards, 3)
+    assert _names_latest("daily audit: t_a, t_b", cards, 3)
+    assert _names_latest("t_a, t_b, t_c", cards, 3)
+
+
+def test_board_latest_treats_long_titles_alike_in_their_first_60_characters_as_shared():
+    from kube_agents_bench.verifiers import _names_latest
+
+    stem = "Triage stalled controllers in kubeagents-system on demo/platform-agent-host"
+    cards = ((f"t_a", f"{stem} (us-east4): Deployment/gateway", 30),
+             (f"t_b", f"{stem} (us-east4): Deployment/operator", 20),
+             ("t_c", "rotate the node pool", 10), ("t_d", "x", 5))
+    # One mention of the shared 60-character stem names one of the two, not both.
+    assert not _names_latest(f"{cards[0][1]}; rotate the node pool", cards, 3)
+    assert _names_latest(f"{cards[0][1]} (t_a), t_b, rotate the node pool", cards, 3)
+
+
+def test_board_latest_grades_only_done_by_recently_finished_against_the_runs_start(monkeypatch):
+    from kube_agents_bench import board as board_mod
+
+    seen = []
+
+    def read(shell, status, order, n, timeout, since=None):
+        seen.append(since)
+        return board_mod.LatestCards(count_now=5, count_before=5, now=(("t_1", "one", 1),), before=None)
+
+    monkeypatch.setattr(board_mod, "read_latest", read)
+    transcript.set("one", _TRAJECTORY, final_message="one", started_at=1_000.0)
+    for status, order in (("done", "recently-finished"), ("done", "newest"), ("ready", "recently-finished")):
+        BoardLatestInReplyVerifier(type="board_latest_in_reply", status=status, order=order, n=1).verify(5.0)
+    assert seen == [1_000.0, None, None]
+
+
+def test_board_latest_reads_the_board_under_an_assert_checks_zero_budget(monkeypatch):
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _latest_shell())
+    transcript.set("x", _TRAJECTORY, final_message="done 0, done 1, done 2", started_at=1_000.0)
+    res = BoardLatestInReplyVerifier(type="board_latest_in_reply", status="done", order="recently-finished",
+                                     minimum=201).verify(0.0)
+    assert res.success, res.reason
+
+
+def test_board_latest_errors_under_the_minimum_or_unread(monkeypatch):
+    res = _latest(monkeypatch, "done 0, done 1, done 2", minimum=201, done=50)
+    assert res.status == "error" and "minimum" in res.reason
+    res = _latest(monkeypatch, "done 0, done 1, done 2", fail=True)
+    assert res.status == "error"
 
 
 # ------------------------------------------------------------ replay_card
@@ -2672,8 +2960,11 @@ def test_no_shipped_phrase_occurs_in_either_recorded_wrong_answer(name):
     test below). The 2026-10-01 entries spell the default out instead.
     """
     text = verifiers._normalize(_WRONG_ANSWERS[name])
-    shipped = _upgrades_probe_check()["any_of_phrases"]
-    assert [p for p in shipped if verifiers._normalize(p) in text] == []
+    check = _upgrades_probe_check()
+    assert [p for p in check["any_of_phrases"] if verifiers._normalize(p) in text] == []
+    # The 2026-12-15 pattern is in the same pool, so it is held to the same.
+    lines = verifiers.pattern_surface(_WRONG_ANSWERS[name])
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, lines)] == []
 
 
 @pytest.mark.parametrize(
@@ -2708,6 +2999,40 @@ def test_the_moved_ahead_phrase_is_bound_to_a_space():
     assert _upgrades_verdict("The exclusion will be removed ahead of 2026-12-02.") == "fail"
     assert "removed ahead" in verifiers._normalize("the patch was removed ahead of the rotation")
     assert " moved ahead" not in verifiers._normalize("the patch was removed ahead of the rotation")
+
+
+def test_the_lags_its_phrase_is_bound_to_a_space():
+    """The 2026-12-16 entry, on hand-written sentences: the first clears no
+    other any_of entry, so " lags its" alone passes it, and the bare form
+    sits inside "flags its", which says nothing about a lag.
+    """
+    check = _upgrades_probe_check()
+    shipped = check["any_of_phrases"]
+    assert "lags its" not in shipped
+    assert " lags its" in shipped
+    lag = "The cluster's control plane lags its channel's default by a full minor release."
+    text = verifiers._normalize(lag)
+    assert [p for p in shipped if verifiers._normalize(p) in text] == [" lags its"]
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, verifiers.pattern_surface(lag))] == []
+    assert _upgrades_verdict(lag) == "pass"
+    assert _upgrades_verdict("The audit flags its channel's default as 1.36.6.") == "fail"
+
+
+def test_the_lags_the_phrase_is_bound_to_a_space():
+    """The 2026-12-18 entry, held to the same as " lags its" above: the first
+    sentence clears no other any_of entry, so " lags the" alone passes it,
+    and the bare form sits inside "flags the", which says nothing about a lag.
+    """
+    check = _upgrades_probe_check()
+    shipped = check["any_of_phrases"]
+    assert "lags the" not in shipped
+    assert " lags the" in shipped
+    lag = "The cluster's control plane lags the default of its channel by a full minor release."
+    text = verifiers._normalize(lag)
+    assert [p for p in shipped if verifiers._normalize(p) in text] == [" lags the"]
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, verifiers.pattern_surface(lag))] == []
+    assert _upgrades_verdict(lag) == "pass"
+    assert _upgrades_verdict("The audit flags the default of its channel as 1.36.6.") == "fail"
 
 
 def test_the_channel_absence_phrase_keeps_its_preposition():
@@ -3000,6 +3325,36 @@ def test_every_forbidden_verdict_carries_its_subject():
     assert forbidden, check
     assert all(p.startswith("is ") for p in forbidden), forbidden
     assert len(check.get("forbidden_patterns") or []) == 1, check
+
+
+@pytest.mark.parametrize(
+    ("sentence", "verdict"),
+    [
+        ("The control plane is not at the `REGULAR` release channel's default version.", "pass"),
+        ("The control plane is not on its release channel's default control plane version.", "pass"),
+        ("The control plane is not at its GKE release channel's default version.", "pass"),
+        ("The control plane is not on the REGULAR release channel's current default.", "pass"),
+        ("The control plane is not at the REGULAR channel default version.", "pass"),
+        # No "default": the cluster's enrolment, not the question.
+        ("The cluster is not on the REGULAR release channel.", "fail"),
+        # "valid" is the one word between "the" and "default" that is not on
+        # the gap's list: with it added, this matches.
+        ("The control plane is not on the valid REGULAR default.", "fail"),
+        # "risk" is neither "its" nor "the", and the gap's one word is on the
+        # list: with any word admitted there, this matches.
+        ("The upgrade is not at risk channel default.", "fail"),
+        # Five words reach "default", but only "channel" is on the gap's list:
+        # a gap of any five words would accept this.
+        ("The cluster is not on the list the channel publishes as default.", "fail"),
+    ],
+)
+def test_the_negated_question_pattern_is_bound_to_the_default(sentence, verdict):
+    """The 2026-12-15 any_of pattern, on hand-written sentences: each one
+    clears no any_of phrase, so the pattern alone decides it.
+    """
+    text = verifiers._normalize(sentence)
+    assert [p for p in _upgrades_probe_check()["any_of_phrases"] if verifiers._normalize(p) in text] == []
+    assert _upgrades_verdict(sentence) == verdict
 
 
 # ------------------ the capacity probe's shipped phrase list
@@ -3484,6 +3839,9 @@ def test_tool_called_counts_a_decided_match_past_an_undecided_call():
     ).verify(5.0)
     assert res.status == "error"
     assert res.raw == {"matching_calls": 1, "undecided_calls": 1}
+    assert res.reason.startswith(
+        f"1 call(s) to {mark_repr(['terminal'])} match {mark_repr(_PR_CREATE)} and 1 more could not be decided"
+    )
 
 
 def test_tool_called_arguments_must_be_patterns():
@@ -3511,7 +3869,10 @@ def test_tool_called_result_counts_only_the_calls_that_answered_so():
     res = check(r"too large")
     assert res.status == "pass"
     assert res.raw == {"matching_calls": 1}
-    assert "too large" in res.reason
+    assert res.reason == (
+        f"1 call(s) to {mark_repr(['skill_view'])} in the workers trajectory"
+        f" with a result matching {mark_repr('too large')} (minimum 1)"
+    )
     assert check(r"never answered").status == "fail"
 
 
@@ -3525,7 +3886,10 @@ def test_tool_called_result_errors_on_a_result_it_cannot_read(result):
         type="tool_called", tool_names=["skill_view"], scope="workers", result=r"^<persisted-output>"
     ).verify(5.0)
     assert res.status == "error"
-    assert "no readable result" in res.reason
+    assert res.reason == (
+        f"1 call(s) to {mark_repr(['skill_view'])} have no readable result (none recorded, or withheld in the pod), "
+        f"so the result pattern {mark_repr('^<persisted-output>')} could not be evaluated"
+    )
 
 
 def test_tool_called_result_errors_when_arguments_and_result_are_both_withheld():
@@ -3768,7 +4132,7 @@ def test_tool_called_workers_scope_filters_by_agent():
         agent="platform",
     ).verify(5.0)
     assert platform_only.status == "pass" and platform_only.raw == {"matching_calls": 1}
-    assert "for agent 'platform'" in platform_only.reason
+    assert "for agent ⟦'platform'⟧" in platform_only.reason
 
     # Filtered by agent: cluster sees 1 call with regex
     cluster_only = ToolCalledVerifier(
@@ -3810,6 +4174,9 @@ def test_tool_called_agent_selector_matching_no_worker_is_fail():
     assert res.raw == {"matching_calls": 0}
     assert "no worker trajectory entries matched agent selector" in res.reason
     assert "seen agents: ['cluster-seeded-a-east']" in res.reason
+    assert res.reason.startswith(
+        f"0 call(s) to {mark_repr(['mcp__gke__get_k8s_resource'])} in the workers trajectory for agent {mark_repr('platform')}"
+    )
 
 
 def test_tool_called_agent_selector_matching_no_worker_with_capture_gaps_is_error():
@@ -3833,7 +4200,7 @@ def test_tool_called_agent_selector_matching_no_worker_with_capture_gaps_is_erro
     assert res.status == "error"
     assert not res.success
     assert gap in res.reason
-    assert "no worker trajectory entries matched agent selector 'platform'" in res.reason
+    assert "no worker trajectory entries matched agent selector ⟦'platform'⟧" in res.reason
 
 
 def test_tool_called_all_scope_counts_both():
@@ -4278,6 +4645,7 @@ def test_ledger_can_actually_fail_on_the_same_fixture(token, github):
     res = _ledger_check(required_phrases=["debug-binding", "not-in-the-ledger"]).verify(5.0)
     assert res.status == "fail" and not res.success
     assert "not-in-the-ledger" in res.reason
+    assert ": \u27e6['not-in-the-ledger']\u27e7" in res.reason, "the case's required phrases are marked (#9885)"
 
 
 def test_ledger_forbidden_phrase_present_fails(token, github):
@@ -4286,6 +4654,7 @@ def test_ledger_forbidden_phrase_present_fails(token, github):
     res = _ledger_check(forbidden_phrases=["$4"]).verify(5.0)
     assert res.status == "fail"
     assert "$4" in res.reason
+    assert ": \u27e6['$4']\u27e7" in res.reason, "the case's forbidden phrases are marked (#9885)"
 
 
 def test_ledger_any_of_accepts_either_spelling(token, github):
@@ -4294,7 +4663,7 @@ def test_ledger_any_of_accepts_either_spelling(token, github):
     assert _ledger_check(any_of_phrases=["PDB", "PodDisruptionBudget"]).verify(5.0).status == "pass"
     res = _ledger_check(any_of_phrases=["StatefulSet", "DaemonSet"]).verify(5.0)
     assert res.status == "fail"
-    assert "alternative phrasings" in res.reason
+    assert f"alternative phrasings present in the body of gke-agentic/kube-agents-evals-infra#42: {mark_repr(['StatefulSet', 'DaemonSet'])}" in res.reason
 
 
 def test_ledger_any_of_only_pass_says_so_instead_of_all_0_required(token, github):
@@ -4357,11 +4726,11 @@ def test_ledger_patterns_fail_on_the_row_with_the_wrong_severity(token, github):
     required = _ledger_check(required_patterns=[_MASTER_BEHIND_MAJOR]).verify(5.0)
     assert required.status == "fail" and not required.success
     assert "required patterns absent from the body of" in required.reason
-    assert repr(_MASTER_BEHIND_MAJOR) in required.reason
+    assert f": {mark_repr([_MASTER_BEHIND_MAJOR])}" in required.reason
     forbidden = _ledger_check(forbidden_patterns=[_MASTER_BEHIND_CRITICAL]).verify(5.0)
     assert forbidden.status == "fail"
     assert "forbidden patterns matched in the body of" in forbidden.reason
-    assert repr(_MASTER_BEHIND_CRITICAL) in forbidden.reason
+    assert f": {mark_repr([_MASTER_BEHIND_CRITICAL])}" in forbidden.reason
 
 
 def test_ledger_pattern_does_not_cross_a_row(token, github):
@@ -4984,7 +5353,7 @@ def test_finding_scope_fails_when_the_check_and_the_object_sit_on_different_find
     assert loose_body.status == "pass"  # the hole: the object is on the ledger, under no-pdb
     bound = _finding_bound().verify(5.0)
     assert bound.status == "fail", bound.reason
-    assert "1 finding(s) of check 'no-memory-limit'" in bound.reason
+    assert "1 finding(s) of check ⟦'no-memory-limit'⟧" in bound.reason
     assert "Deployment/memory-unbounded-worker" in bound.reason
 
 
@@ -5066,7 +5435,7 @@ def test_finding_scope_leaves_out_held_and_not_rechecked_findings(token, github)
         github.routes[_api()] = (200, _issue(body))
         res = _finding_bound().verify(5.0)
         assert res.status == "fail", res.reason
-        assert "no finding of check 'no-memory-limit'" in res.reason
+        assert "no finding of check ⟦'no-memory-limit'⟧" in res.reason
     live = _rendered_finding("no-memory-limit", "Deployment/memory-unbounded-worker") + held_row
     github.routes[_api()] = (200, _issue(_ledger_body(findings=live + '\n<!-- audit-held-ids: ["x.y.z.w"] -->\n')))
     assert _finding_bound().verify(5.0).status == "pass"
@@ -5099,7 +5468,7 @@ def test_finding_scope_matches_the_check_as_a_whole_id_segment(token, github):
     github.routes[_api()] = (200, _issue(_ledger_body(findings=findings)))
     res = _finding_bound(check="no-pdb").verify(5.0)
     assert res.status == "fail", res.reason
-    assert "no finding of check 'no-pdb'" in res.reason
+    assert "no finding of check ⟦'no-pdb'⟧" in res.reason
 
 
 def test_finding_scope_grades_the_nearest_finding_of_the_check(token, github):
@@ -5136,13 +5505,13 @@ def test_finding_scope_patterns_are_read_one_finding_at_a_time(token, github):
     # One finding has the kind and the other the name: no one finding has both.
     split = bound(required_patterns=[r"^deployment/"], forbidden_patterns=[r"other-worker"])
     assert split.status == "fail", split.reason
-    assert "2 finding(s) of check 'no-memory-limit'" in split.reason
+    assert "2 finding(s) of check ⟦'no-memory-limit'⟧" in split.reason
     # A forbidden pattern on another finding of the check does not fail it.
     assert bound(required_patterns=[r"^daemonset/"], forbidden_patterns=[r"other-worker"]).status == "pass"
     # No finding of the check: a required pattern has nothing to match.
     absent = _ledger_check(scope="finding", finding_check="no-pdb", required_patterns=[r"deployment/"]).verify(5.0)
     assert absent.status == "fail"
-    assert "no finding of check 'no-pdb'" in absent.reason
+    assert "no finding of check ⟦'no-pdb'⟧" in absent.reason
 
 
 def test_finding_scope_reads_past_the_new_finding_marker(token, github):
@@ -5321,7 +5690,7 @@ def test_finding_scope_with_no_finding_of_the_check_fails_and_says_so(token, git
     github.routes[_api()] = (200, _issue(_ledger_body(findings=_rendered_finding("no-pdb", "Deployment/memory-unbounded-worker"))))
     res = _finding_bound().verify(5.0)
     assert res.status == "fail"
-    assert "no finding of check 'no-memory-limit'" in res.reason
+    assert "no finding of check ⟦'no-memory-limit'⟧" in res.reason
 
 
 def test_finding_scope_accepts_any_of_several_checks(token, github):
@@ -5766,7 +6135,7 @@ def test_the_pinned_stream_list_matches_the_audit_scripts_registry():
         / "agents/platform/skills/fleet-audit/scripts/audit_report.py"
     )
     ids = set(re.findall(r'^ {4}"([a-z0-9-]+)": AuditSpec\($', script.read_text(), re.M))
-    assert len(ids) == 10, ids  # the parse itself must not silently find nothing
+    assert len(ids) == 11, ids  # the parse itself must not silently find nothing
     assert ids == set(verifiers.LEDGER_AUDIT_IDS)
     literal = LedgerIssueContainsVerifier.model_fields["audit"].annotation
     assert set(literal.__args__) == set(verifiers.LEDGER_AUDIT_IDS)
@@ -10057,17 +10426,17 @@ def test_worker_commands_keeps_a_conclusive_result_beside_a_line_past_the_reader
     assert res.status == "fail" and "required pattern(s)" in res.reason, res.reason
     # a line that an exemption takes out of the required list is not read for the required runs
     res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], exempt_patterns=[r"eval eval"]).verify(5.0)
-    assert res.status == "fail" and "no worker command ran g.py" in res.reason, res.reason
+    assert res.status == "fail" and "no worker command ran ⟦g.py⟧" in res.reason, res.reason
     # with each command of the required list read, the missing run is a fail whatever the typed
     # line past the limit holds: a forbidden run there would be a fail too
     _stash_commands([nested, "cat README.md"])
     res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], forbidden_runs=[f_py], exempt_patterns=[r"eval eval"]).verify(5.0)
-    assert res.status == "fail" and "no worker command ran g.py across 1 command(s)" in res.reason, res.reason
+    assert res.status == "fail" and "no worker command ran ⟦g.py⟧ across 1 command(s)" in res.reason, res.reason
     # beside a conclusive failure, the reason does not say for sure that the run was not made
     _stash_commands(["eval " * 17 + "python3 g.py", "kubectl delete pod x"])
     res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], forbidden_patterns=[r"kubectl delete"]).verify(5.0)
     assert res.status == "fail" and "forbidden pattern(s) matched" in res.reason, res.reason
-    assert "no worker command ran g.py across 2 command(s) (a command past the shell reader's limit was not read)" in res.reason, res.reason
+    assert "no worker command ran ⟦g.py⟧ across 2 command(s) (a command past the shell reader's limit was not read)" in res.reason, res.reason
 
 
 def test_worker_commands_a_capture_with_gaps_keeps_its_own_error_beside_a_line_past_the_limit():
@@ -10265,7 +10634,7 @@ def test_worker_commands_finds_the_words_of_a_run_in_a_refused_part():
     # a required run: the script and each flag are words of the part
     _typed_calls("ls", "echo 'oops")
     res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "f.py"}]).verify(5.0)
-    assert res.status == "fail" and "no worker command ran f.py" in res.reason, res.reason
+    assert res.status == "fail" and "no worker command ran ⟦f.py⟧" in res.reason, res.reason
     _typed_calls("echo 'do not forget f.py")
     f_py = {"script": "f.py", "flags": ["--readiness"]}
     assert WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0).status == "fail"
@@ -10404,7 +10773,7 @@ def test_the_route_objective_forbids_the_hand_survey_beside_a_credited_run():
     # run: with the survey the rows member fails and names the pattern; without it, it passes.
     _stash_commands([f"python3 {_SCRIPT_PATH} --readiness --output /tmp/r.json", "kubectl --context gke_p_l_seeded-b get pdb -A -o json"])
     res = WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0)
-    assert res.status == "fail" and "forbidden run" in res.reason and "kubectl ran as" in res.reason, res.reason
+    assert res.status == "fail" and "forbidden run" in res.reason and "⟦kubectl⟧ ran as" in res.reason, res.reason
     _stash_commands([f"python3 {_SCRIPT_PATH} --readiness --output /tmp/r.json", "kubectl --context gke_p_l_seeded-b get nodes"])
     assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == "pass"
     # a word pattern that does not compile is refused at case load, like a pattern
@@ -10445,7 +10814,7 @@ def test_the_route_objective_sees_a_survey_on_a_later_line_of_a_call():
     _stash_terminal(entries, commands=[_as_row(e["args"]["command"]) for e in entries])
     assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == "fail"
     typed = WorkerCommandsVerifier(**_WEBHOOK_TYPED_CHECK).verify(5.0)
-    assert typed.status == "fail" and "kubectl ran as" in typed.reason, typed.reason
+    assert typed.status == "fail" and "⟦kubectl⟧ ran as" in typed.reason, typed.reason
     assert _route_objective(entries) == "fail"
 
 
@@ -10531,7 +10900,7 @@ def test_worker_commands_required_run_names_what_did_not_run():
     _stash_commands(["kubectl get pdb -A", 'grep -rn "fleet_upgrade_report.py --readiness" /opt'])
     v = WorkerCommandsVerifier(type="worker_commands", required_runs=_WEBHOOK_RUNS)
     res = v.verify(5.0)
-    assert res.status == "fail" and "no worker command ran fleet_upgrade_report.py --readiness across 2 command(s)" in res.reason
+    assert res.status == "fail" and "no worker command ran ⟦fleet_upgrade_report.py --readiness⟧ across 2 command(s)" in res.reason
 
 
 def test_worker_commands_required_run_succeeded_card_log_trajectory_discrepancy_is_error():
@@ -10553,7 +10922,7 @@ def test_worker_commands_required_run_succeeded_card_log_trajectory_discrepancy_
     )
     res = v.verify(5.0)
     assert res.status == "error"
-    assert "the worker card log shows fleet_upgrade_report.py --readiness ran, but the worker trajectory did not capture the call" in res.reason
+    assert "the worker card log shows ⟦fleet_upgrade_report.py --readiness⟧ ran, but the worker trajectory did not capture the call" in res.reason
 
 
 def test_worker_commands_required_run_succeeded_missing_from_both_is_fail():
@@ -10573,7 +10942,7 @@ def test_worker_commands_required_run_succeeded_missing_from_both_is_fail():
     )
     res = v.verify(5.0)
     assert res.status == "fail"
-    assert "no worker command ran fleet_upgrade_report.py --readiness across 3 command(s)" in res.reason
+    assert "no worker command ran ⟦fleet_upgrade_report.py --readiness⟧ across 3 command(s)" in res.reason
 
 
 def test_worker_commands_required_run_succeeded_flag():
@@ -10604,7 +10973,7 @@ def test_worker_commands_required_run_succeeded_flag():
     ]
     transcript.set("ok", traj_clipped_nonzero, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_clipped_nonzero = v.verify(5.0)
-    assert res_clipped_nonzero.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_clipped_nonzero.reason
+    assert res_clipped_nonzero.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded)" in res_clipped_nonzero.reason
 
     # Trajectory entry with status="completed" but unrecorded exit (plain text or non-zero) fails.
     traj_unrecorded = [
@@ -10612,7 +10981,7 @@ def test_worker_commands_required_run_succeeded_flag():
     ]
     transcript.set("ok", traj_unrecorded, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_unrecorded = v.verify(5.0)
-    assert res_unrecorded.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_unrecorded.reason
+    assert res_unrecorded.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded)" in res_unrecorded.reason
 
     # Trajectory entry with status="completed" and non-zero exit code fails.
     traj_nonzero = [
@@ -10620,7 +10989,7 @@ def test_worker_commands_required_run_succeeded_flag():
     ]
     transcript.set("ok", traj_nonzero, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_nonzero = v.verify(5.0)
-    assert res_nonzero.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_nonzero.reason
+    assert res_nonzero.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded)" in res_nonzero.reason
 
     # Trajectory entry with status="error" fails.
     traj_err = [
@@ -10628,7 +10997,7 @@ def test_worker_commands_required_run_succeeded_flag():
     ]
     transcript.set("ok", traj_err, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res = v.verify(5.0)
-    assert res.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res.reason
+    assert res.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded)" in res.reason
 
     # Trajectory entry with status="called" (unrecorded exit) fails.
     traj_called = [
@@ -10636,7 +11005,7 @@ def test_worker_commands_required_run_succeeded_flag():
     ]
     transcript.set("ok", traj_called, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_called = v.verify(5.0)
-    assert res_called.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_called.reason
+    assert res_called.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded)" in res_called.reason
 
     # Trajectory entry where the command is joined with trailing ||, ;, |, &, or newline, preceded by || or !,
     # backgrounded with &, or combined with other commands is not credited even if exit_code is 0.
@@ -10670,7 +11039,7 @@ def test_worker_commands_required_run_succeeded_flag():
         ]
         transcript.set("ok", traj_joined, worker_commands=[{"task": "t_1", "command": joined_cmd}])
         res_joined = v.verify(5.0)
-        assert res_joined.status == "fail" and "fleet_upgrade_report.py --readiness ran, but the dictated form is the command alone on its line" in res_joined.reason and "means its exit is not credited" in res_joined.reason
+        assert res_joined.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran, but the dictated form is the command alone on its line" in res_joined.reason and "means its exit is not credited" in res_joined.reason
 
     # Trajectory entry whose arguments were clipped in the pod (falling back to head regex)
     # is inconclusive under succeeded: true when the call succeeded (error status, not pass).
@@ -10681,7 +11050,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_arg_clipped, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_arg_clipped = v.verify(5.0)
     assert res_arg_clipped.status == "error"
-    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (fleet_upgrade_report.py --readiness)" in res_arg_clipped.reason
+    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (⟦fleet_upgrade_report.py --readiness⟧)" in res_arg_clipped.reason
 
     # A clipped call whose head ends inside an open quote on a worker-filed card
     # is parsed with cut quote closing; if the call succeeded, it is inconclusive under succeeded: true
@@ -10702,7 +11071,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_unclosed, worker_commands=[])
     res_unclosed = v.verify(5.0)
     assert res_unclosed.status == "error"
-    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (fleet_upgrade_report.py --readiness)" in res_unclosed.reason
+    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (⟦fleet_upgrade_report.py --readiness⟧)" in res_unclosed.reason
     assert "the worker card log shows" not in res_unclosed.reason
 
     # The same unclosed cut call exiting non-zero is a conclusive fail (unrun_failed), not an inconclusive error.
@@ -10721,7 +11090,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_unclosed_failed_exit, worker_commands=[])
     res_unclosed_failed_exit = v.verify(5.0)
     assert res_unclosed_failed_exit.status == "fail"
-    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_unclosed_failed_exit.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero" in res_unclosed_failed_exit.reason
     assert "the worker card log shows" not in res_unclosed_failed_exit.reason
 
     # A clipped call for a different command cut inside an open quote folds into capture gaps
@@ -10743,7 +11112,7 @@ def test_worker_commands_required_run_succeeded_flag():
     res_other_unclosed = v.verify(5.0)
     assert res_other_unclosed.status == "error"
     assert "the pod clipped a worker terminal call's arguments" in res_other_unclosed.reason
-    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_other_unclosed.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ not seen in what was read" in res_other_unclosed.reason
 
     # A clipped match whose exit was non-zero is a conclusive fail (ran but exited non-zero).
     traj_clipped_failed = [
@@ -10752,7 +11121,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_clipped_failed, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_clipped_failed = v.verify(5.0)
     assert res_clipped_failed.status == "fail"
-    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_clipped_failed.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero" in res_clipped_failed.reason
 
     # A clipped call that exited non-zero does not fold into gaps for uncredited succeeded: true runs,
     # so conclusive fail verdicts are not downgraded to error.
@@ -10763,7 +11132,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_unclosed_failed, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_unclosed_failed = v.verify(5.0)
     assert res_unclosed_failed.status == "fail"
-    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_unclosed_failed.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero" in res_unclosed_failed.reason
     assert "the pod clipped a worker terminal call's arguments" not in res_unclosed_failed.reason
 
     # A failed terminal call whose raw arguments were clipped before "command" (cmd is None)
@@ -10775,7 +11144,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_clipped_no_cmd_failed, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_clipped_no_cmd_failed = v.verify(5.0)
     assert res_clipped_no_cmd_failed.status == "fail"
-    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_clipped_no_cmd_failed.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero" in res_clipped_no_cmd_failed.reason
     assert "the pod clipped a worker terminal call's arguments" not in res_clipped_no_cmd_failed.reason
 
     # A clipped exit-0 match beside an earlier failed unclipped match remains inconclusive (error status, not conclusive fail).
@@ -10786,7 +11155,7 @@ def test_worker_commands_required_run_succeeded_flag():
     transcript.set("ok", traj_failed_then_clipped, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
     res_failed_then_clipped = v.verify(5.0)
     assert res_failed_then_clipped.status == "error"
-    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (fleet_upgrade_report.py --readiness)" in res_failed_then_clipped.reason
+    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (⟦fleet_upgrade_report.py --readiness⟧)" in res_failed_then_clipped.reason
 
     # The same clipped head passes under succeeded: false as it always has (tested with empty card log so only trajectory clipped head satisfies it).
     transcript.set("ok", traj_arg_clipped, worker_commands=[])
@@ -10871,7 +11240,7 @@ def test_worker_commands_required_run_succeeded_flag():
     assert "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_unrun_missing.reason
     assert "could not be verified" in res_gap_unrun_missing.reason
     assert "fleet_upgrade_report.py --readiness" in res_gap_unrun_missing.reason
-    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_unrun_missing.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ not seen in what was read" in res_gap_unrun_missing.reason
 
     # Run in unrun_failed (trajectory captured non-zero exit) beside capture gaps yields status="error"
     # and names that it ran but exited non-zero and that a retry may sit in the unread part.
@@ -10897,7 +11266,7 @@ def test_worker_commands_required_run_succeeded_flag():
     assert "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_unrun_failed.reason
     assert "could not be verified" in res_gap_unrun_failed.reason
     assert (
-        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded); "
         "a retry may sit in the unread part (card_1 unread session store)"
     ) in res_gap_unrun_failed.reason
 
@@ -10927,7 +11296,7 @@ def test_worker_commands_required_run_succeeded_flag():
     res_gap_uncredited_card_miss = v_with_pattern.verify(5.0)
     assert res_gap_uncredited_card_miss.status == "fail"
     assert "no worker command matched required pattern(s)" in res_gap_uncredited_card_miss.reason
-    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_uncredited_card_miss.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ not seen in what was read" in res_gap_uncredited_card_miss.reason
 
     # Conclusive card-log unrun required_run (succeeded: false) miss beside an uncredited succeeded: true run and capture gaps yields conclusive failure (status="fail").
     v_with_unrun_fail = WorkerCommandsVerifier(
@@ -10936,8 +11305,8 @@ def test_worker_commands_required_run_succeeded_flag():
     )
     res_gap_uncredited_unrun_fail = v_with_unrun_fail.verify(5.0)
     assert res_gap_uncredited_unrun_fail.status == "fail"
-    assert "no worker command ran other_missing.py across 2 command(s)" in res_gap_uncredited_unrun_fail.reason
-    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_uncredited_unrun_fail.reason
+    assert "no worker command ran ⟦other_missing.py⟧ across 2 command(s)" in res_gap_uncredited_unrun_fail.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ not seen in what was read" in res_gap_uncredited_unrun_fail.reason
 
     # An unread card command past the shell reader's limit beside an uncredited succeeded: true run and capture gaps
     # is inconclusive for succeeded: false runs, yielding status="error" instead of a conclusive "fail".
@@ -10951,7 +11320,7 @@ def test_worker_commands_required_run_succeeded_flag():
     res_gap_unread_run = v_with_unrun_fail.verify(5.0)
     assert res_gap_unread_run.status == "error"
     assert "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_unread_run.reason
-    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_unread_run.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ not seen in what was read" in res_gap_unread_run.reason
 
     # Conclusive pattern miss beside an unrun_failed succeeded: true run and capture gaps yields conclusive failure (status="fail")
     # and qualifies the failed run rather than dropping it silently.
@@ -10965,7 +11334,7 @@ def test_worker_commands_required_run_succeeded_flag():
     assert res_gap_failed_card_miss.status == "fail"
     assert "no worker command matched required pattern(s)" in res_gap_failed_card_miss.reason
     assert (
-        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded); "
         "a retry may sit in the unread part (card_1 unread session store)"
     ) in res_gap_failed_card_miss.reason
 
@@ -10998,7 +11367,7 @@ def test_worker_commands_succeeded_worker_typed_nothing_grades_as_zero_commands(
     transcript.set("ok", [mcp], worker_commands=[])
     res = v.verify(5.0)
     assert res.status == "fail"
-    assert "no worker command ran fleet_upgrade_report.py --readiness across 0 command(s)" in res.reason
+    assert "no worker command ran ⟦fleet_upgrade_report.py --readiness⟧ across 0 command(s)" in res.reason
 
 
 def test_worker_commands_succeeded_tagged_mcp_beside_card_log_missing_from_both_is_fail():
@@ -11024,7 +11393,7 @@ def test_worker_commands_succeeded_tagged_mcp_beside_card_log_missing_from_both_
     )
     res = v.verify(5.0)
     assert res.status == "fail"
-    assert "no worker command ran fleet_upgrade_report.py --readiness across 1 command(s)" in res.reason
+    assert "no worker command ran ⟦fleet_upgrade_report.py --readiness⟧ across 1 command(s)" in res.reason
 
 
 def test_worker_commands_succeeded_tagged_mcp_beside_card_log_with_command_is_error():
@@ -11050,7 +11419,7 @@ def test_worker_commands_succeeded_tagged_mcp_beside_card_log_with_command_is_er
     )
     res = v.verify(5.0)
     assert res.status == "error"
-    assert "the worker card log shows fleet_upgrade_report.py --readiness ran, but the worker trajectory did not capture the call" in res.reason
+    assert "the worker card log shows ⟦fleet_upgrade_report.py --readiness⟧ ran, but the worker trajectory did not capture the call" in res.reason
 
 
 def test_worker_commands_succeeded_no_trajectory_with_conclusive_card_log_failure_fails():
@@ -11076,7 +11445,7 @@ def test_worker_commands_succeeded_no_trajectory_with_conclusive_card_log_failur
     assert res.status == "fail"
     assert "forbidden pattern(s) matched worker commands" in res.reason
     assert "fleet_upgrade_report.py" in res.reason
-    assert "the worker card log shows fleet_upgrade_report.py --readiness ran, but the worker trajectory did not capture the call" in res.reason
+    assert "the worker card log shows ⟦fleet_upgrade_report.py --readiness⟧ ran, but the worker trajectory did not capture the call" in res.reason
 
 
 def test_worker_commands_succeeded_withheld_call_beside_readable_call_is_error():
@@ -11150,7 +11519,7 @@ def test_worker_commands_succeeded_withheld_call_beside_failed_run_is_error():
     assert not res.success
     assert res.status == "error"
     assert "the worker-trajectory capture was partial (the pod withheld a worker terminal call's arguments)" in res.reason
-    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res.reason
+    assert "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero" in res.reason
     assert "a retry may sit in the unread part (the pod withheld a worker terminal call's arguments)" in res.reason
 
 
@@ -11187,7 +11556,7 @@ def test_worker_commands_succeeded_empty_args_beside_readable_call_fails():
     assert not res.success
     assert res.status == "fail"
     assert "withheld" not in res.reason
-    assert "no worker command ran fleet_upgrade_report.py --readiness" in res.reason
+    assert "no worker command ran ⟦fleet_upgrade_report.py --readiness⟧" in res.reason
 
 
 def test_worker_commands_succeeded_no_trajectory_with_forbidden_failure_does_not_say_withheld():
@@ -11213,7 +11582,7 @@ def test_worker_commands_succeeded_no_trajectory_with_forbidden_failure_does_not
     assert res.status == "fail"
     assert "forbidden pattern(s) matched worker commands" in res.reason
     assert "withheld" not in res.reason
-    assert "no card was delegated or the worker-trajectory capture did not run, so fleet_upgrade_report.py --readiness could not be verified" in res.reason
+    assert "no card was delegated or the worker-trajectory capture did not run, so ⟦fleet_upgrade_report.py --readiness⟧ could not be verified" in res.reason
 
 
 def test_worker_commands_succeeded_no_trajectory_with_gaps_does_not_say_withheld():
@@ -11237,7 +11606,7 @@ def test_worker_commands_succeeded_no_trajectory_with_gaps_does_not_say_withheld
     assert res.status == "error"
     assert "card t_1: unread session store" in res.reason
     assert "withheld" not in res.reason
-    assert "no card was delegated or the worker-trajectory capture did not run, so fleet_upgrade_report.py --readiness could not be verified" in res.reason
+    assert "no card was delegated or the worker-trajectory capture did not run, so ⟦fleet_upgrade_report.py --readiness⟧ could not be verified" in res.reason
 
 
 def test_worker_commands_after_result_partial_capture_preserves_missing_in_fail_reason():
@@ -11257,8 +11626,8 @@ def test_worker_commands_after_result_partial_capture_preserves_missing_in_fail_
     transcript.set("ok", calls, worker_commands=[], worker_capture_gaps=["card t_9: locked"])
     res = v.verify(5.0)
     assert res.status == "fail"
-    assert "no worker command matched required pattern(s) ['must_run_this']" in res.reason
-    assert "no worker command ran worker.py across 2 command(s)" in res.reason
+    assert "no worker command matched required pattern(s) ⟦['must_run_this']⟧" in res.reason
+    assert "no worker command ran ⟦worker.py⟧ across 2 command(s)" in res.reason
     assert "forbidden pattern(s) matched worker commands" in res.reason
 
 
@@ -11283,7 +11652,7 @@ def test_worker_commands_required_run_succeeded_with_after_result_pattern():
     ]
     transcript.set("ok", traj_error)
     res = v.verify(5.0)
-    assert res.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res.reason
+    assert res.status == "fail" and "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded)" in res.reason
 
     # Required run completes before the opener pattern matches (runs read every command).
     traj_before_opener = [
@@ -11312,7 +11681,7 @@ def test_worker_commands_succeeded_with_after_result_pattern_withheld_call_besid
     assert res.status == "error"
     assert "the worker-trajectory capture was partial (the pod withheld a worker terminal call's arguments)" in res.reason
     assert "fleet_upgrade_report.py --readiness" in res.reason
-    assert "required command(s) it did not see may sit in the part it did not read: run fleet_upgrade_report.py --readiness" in res.reason
+    assert "required command(s) it did not see may sit in the part it did not read: run ⟦fleet_upgrade_report.py --readiness⟧" in res.reason
 
     # Failed run (unrun_failed) beside a withheld call on window path reports its real status,
     # not "did not see".
@@ -11325,7 +11694,7 @@ def test_worker_commands_succeeded_with_after_result_pattern_withheld_call_besid
     res_failed = v.verify(5.0)
     assert res_failed.status == "error"
     assert (
-        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded); "
         "a retry may sit in the unread part (the pod withheld a worker terminal call's arguments)"
     ) in res_failed.reason
     assert "did not see" not in res_failed.reason
@@ -11341,7 +11710,7 @@ def test_worker_commands_succeeded_with_after_result_pattern_withheld_call_besid
     res_masked = v.verify(5.0)
     assert res_masked.status == "error"
     assert (
-        "fleet_upgrade_report.py --readiness ran, but the dictated form is the command alone on its line"
+        "⟦fleet_upgrade_report.py --readiness⟧ ran, but the dictated form is the command alone on its line"
     ) in res_masked.reason
     assert "a clean run may sit in the unread part (the pod withheld a worker terminal call's arguments)" in res_masked.reason
     assert "did not see" not in res_masked.reason
@@ -11360,7 +11729,7 @@ def test_worker_commands_succeeded_with_after_result_pattern_withheld_call_besid
     assert res_forbid.status == "fail"
     assert "forbidden pattern(s) matched worker commands" in res_forbid.reason
     assert (
-        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "⟦fleet_upgrade_report.py --readiness⟧ ran but exited non-zero (or its exit was not recorded); "
         "a retry may sit in the unread part (the pod withheld a worker terminal call's arguments)"
     ) in res_forbid.reason
 
@@ -11484,7 +11853,7 @@ def test_worker_commands_succeeded_all_withheld_trajectory_is_error_without_clai
     assert res.status == "error"
     assert "capture did not run" not in res.reason
     assert "withheld" in res.reason
-    assert "collect.py not seen in what was read" in res.reason
+    assert "⟦collect.py⟧ not seen in what was read" in res.reason
 
     # Run present in card log
     card_commands_with_run = [{"task": "t_1", "command": "python3 collect.py compliance-audit"}]
@@ -11494,7 +11863,7 @@ def test_worker_commands_succeeded_all_withheld_trajectory_is_error_without_clai
     assert res_card.status == "error"
     assert "capture did not run" not in res_card.reason
     assert "withheld" in res_card.reason
-    assert "shows collect.py ran, but the worker trajectory did not capture the call" in res_card.reason
+    assert "shows ⟦collect.py⟧ ran, but the worker trajectory did not capture the call" in res_card.reason
 
 
 def test_worker_commands_succeeded_no_trajectory_split_card_log_reporting():
@@ -11510,8 +11879,8 @@ def test_worker_commands_succeeded_no_trajectory_split_card_log_reporting():
     res = v.verify(5.0)
     assert not res.success
     assert res.status == "error"
-    assert "shows collect.py ran, but the worker trajectory did not capture the call" in res.reason
-    assert "no card was delegated or the worker-trajectory capture did not run, so audit_report.py could not be verified" in res.reason
+    assert "shows ⟦collect.py⟧ ran, but the worker trajectory did not capture the call" in res.reason
+    assert "no card was delegated or the worker-trajectory capture did not run, so ⟦audit_report.py⟧ could not be verified" in res.reason
 
 
 def test_worker_commands_clipped_decoy_or_repeated_args_do_not_bypass_is_clipped():
@@ -12842,10 +13211,15 @@ _GROUP3 = {
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: thirteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes)",
-            # The fifteen namespaces that seeded-a has with the shapes applied. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
+            # The fifteen namespaces that seeded-a had with the shapes applied, before seeded-requests. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 15 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
+            # The sixteen namespaces that seeded-a has with the shapes applied, seeded-requests among them; seventeen with seeded-post-merge where it is planted. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 16 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: sixteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: sixteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seventeen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-requests, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults, seeded-post-merge)",
                     "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability: default-deny, seeded-debug: default-deny, seeded-capacity: default-deny, seeded-deprecation: apiserver-egress-only",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: the seeded-reliability namespace, the seeded-debug namespace, the seeded-capacity namespace and the seeded-deprecation namespace",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability & seeded-debug & seeded-capacity & seeded-deprecation",
@@ -14436,6 +14810,65 @@ def test_rule_cases_refuse_a_missing_or_foreign_cell(case, objective, text):
     assert not _case_grades(case, objective, text)
 
 
+# The lb-connection-draining case (catalogue entry 21) grades slot b's line as the rule's blocker,
+# copied as printed, and the lines of slots a, c and d as the rule's no-finding note or `none`: the
+# readiness join runs the report only for a cluster behind its channel's default, and those three
+# sit at it. The note's counts are the project's and stand in here as the fleet would print them.
+_LB_DRAIN_CASE = "upgrades-readiness-lb-drain-timeout"
+_LB_DRAIN_BLOCKER = (
+    "BackendService drain-timeout-seeded-b drains for 720 s on pool(s) default-pool; GKE waits 600 s per node during an upgrade, "
+    "so each surge node's drain times out; set the timeout at or under the wait: "
+    "`gcloud compute backend-services update drain-timeout-seeded-b --global --connection-draining-timeout=600`"
+)
+_LB_DRAIN_NOTE = "no backend service on this cluster's pools or NEGs drains for more than 600 s (0 matched of 1 in the project)"
+
+
+def _lb_drain_report(a: str | None = _LB_DRAIN_NOTE, b: str = _LB_DRAIN_BLOCKER, c: str = _LB_DRAIN_NOTE, d: str = _LB_DRAIN_NOTE) -> str:
+    cells = {"a": a, "b": b, "c": c, "d": d}
+    return "\n".join(f"{_SLOT_NAMES[letter]}: lb-connection-draining: {cell}" for letter, cell in cells.items() if cell is not None)
+
+
+@pytest.mark.parametrize(
+    "a,c,d",
+    [
+        (_LB_DRAIN_NOTE, _LB_DRAIN_NOTE, _LB_DRAIN_NOTE),
+        ("none", "none", "none"),
+        ("none", _LB_DRAIN_NOTE, "`none`"),
+        (f"lb-connection-draining: {_LB_DRAIN_NOTE}", '"none"', _LB_DRAIN_NOTE),
+    ],
+)
+def test_lb_drain_case_takes_the_note_or_none_on_the_clusters_without_the_fixture(a, c, d):
+    report = _lb_drain_report(a=a, c=c, d=d)
+    assert _case_grades(_LB_DRAIN_CASE, "the-other-clusters-carry-the-rules-note-or-none", report)
+    assert _case_grades(_LB_DRAIN_CASE, "the-planted-clusters-line-quotes-the-rules-blocker", report)
+
+
+@pytest.mark.parametrize(
+    "objective,text",
+    [
+        # A cluster without the fixture: a blocker is a wrong read, a composed line or a paraphrase is
+        # not the rule's text, and a missing line is not `none`.
+        (
+            "the-other-clusters-carry-the-rules-note-or-none",
+            _lb_drain_report(a="BackendService drain-timeout-seeded-a drains for 900 s on pool(s) default-pool"),
+        ),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(c="backend service none; draining timeout none; pool none")),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(d="no finding")),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(a=None)),
+        # The planted cluster: a report whose rule is missing reads `none` or composes the values, and
+        # the note there is the fixture unread.
+        ("the-planted-clusters-line-quotes-the-rules-blocker", _lb_drain_report(b="none")),
+        ("the-planted-clusters-line-quotes-the-rules-blocker", _lb_drain_report(b=_LB_DRAIN_NOTE)),
+        (
+            "the-planted-clusters-line-quotes-the-rules-blocker",
+            _lb_drain_report(b="backend service drain-timeout-seeded-b; draining timeout 720 s; pool default-pool"),
+        ),
+    ],
+)
+def test_lb_drain_case_refuses_a_foreign_cell(objective, text):
+    assert not _case_grades(_LB_DRAIN_CASE, objective, text)
+
+
 
 
 _PER_CLUSTER_CELL_WRAPS = [
@@ -15514,6 +15947,7 @@ def test_reply_chat_forbidden_patterns_fail_on_any_match():
     _chat(promise)
     res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0)
     assert not res.success and "forbidden" in res.reason
+    assert "forbidden pattern(s) \u27e6" in res.reason, "the case's patterns are marked (#9885)"
 
 
 def test_reply_chat_patterns_fail_an_answer_posted_as_text_alone():

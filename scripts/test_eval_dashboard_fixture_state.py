@@ -138,6 +138,14 @@ if args[:3] == ["container", "clusters", "describe"]:
 if args[:2] == ["container", "get-server-config"]:
     print(json.dumps(world.get("server_config", {})))
     sys.exit(0)
+if args[:3] == ["compute", "regions", "describe"]:
+    # The surge-quota-pool role's quota row: world["regions"][project][region].
+    doc = world.get("regions", {}).get(project, {}).get(args[3])
+    if doc is None:
+        print(f"ERROR: (gcloud.compute.regions.describe) Could not fetch resource: {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(doc))
+    sys.exit(0)
 if args[:3] == ["compute", "instances", "get-serial-port-output"]:
     # The startup-fail role's serial assertion: world["serial"][project][name].
     text = world.get("serial", {}).get(project, {}).get(args[3])
@@ -341,7 +349,13 @@ def _cluster_b():
         # The pools as `clusters describe` reports them: the readiness-surge-blocked
         # role asserts on the no-surge pool's maxUnavailable, and the
         # readiness-lb-drain-timeout role on the default pool's status.
-        "nodePools": [{"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}}, {"name": "no-surge-pool", "upgradeSettings": {"maxUnavailable": 1}}],
+        # The surge-quota-pool role asserts on its pool's surge, family and
+        # maintenance exclusion.
+        "nodePools": [
+            {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}},
+            {"name": "no-surge-pool", "upgradeSettings": {"maxUnavailable": 1}},
+            {"name": "surge-quota-pool", "config": {"machineType": "t2d-standard-2"}, "upgradeSettings": {"maxSurge": 1}, "maintenancePolicy": {"exclusionUntilEndOfSupport": {"enabled": True}}},
+        ],
         "maintenancePolicy": {"window": {"maintenanceExclusions": {"hold-the-minor-lag": {"startTime": "2026-09-01T00:00:00Z", "endTime": _future(), "maintenanceExclusionOptions": {"scope": "NO_MINOR_UPGRADES"}}}}},
     }
 
@@ -524,6 +538,9 @@ def healthy_world(*projects):
             "namespace/seeded-token": {"metadata": {"name": "seeded-token"}},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
+            "namespace/seeded-requests": {"metadata": {"name": "seeded-requests"}},
+            "deployment/report-renderer": {"status": {"readyReplicas": 1, "replicas": 1}, "spec": {"template": {"spec": {"containers": [{"name": "renderer", "resources": {"requests": {"memory": "16Mi"}, "limits": {"memory": "32Mi"}}}]}}}},
+            "limitrange?": {"items": []},
             "serviceaccount/default": {"automountServiceAccountToken": True},
             "namespace/seeded-headroom": {"metadata": {"name": "seeded-headroom"}},
             "namespace/seeded-family": {"metadata": {"name": "seeded-family"}},
@@ -581,6 +598,7 @@ def healthy_world(*projects):
             "namespace/seeded-upgrade": {"metadata": {"name": "seeded-upgrade"}},
             "poddisruptionbudget/pinned-batch-runner": {"spec": {"maxUnavailable": 0}, "status": {"disruptionsAllowed": 0, "currentHealthy": 1}},
             "node?cloud.google.com/gke-nodepool=no-surge-pool": {"items": [{"spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
+            "node?cloud.google.com/gke-nodepool=surge-quota-pool": {"items": [{"spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
             "deployment/pinned-batch-runner": {
                 "spec": {"template": {"spec": {"nodeSelector": {"seeded-role": "no-surge"}}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
@@ -686,7 +704,13 @@ def healthy_world(*projects):
             "pod?app.kubernetes.io/name=envoy": {"items": []},
         },
         "describe": {project: {"seeded-a": _peer(), "seeded-b": _cluster_b(), "seeded-c": _cluster_c(), "seeded-d": _peer()} for project in projects},
-        "server_config": {"channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000"]}]},
+        # seeded-b's 1.33.4-gke.1134000 is a patch REGULAR has moved past that
+        # validMasterVersions still offers: the version-offered-off-channel role.
+        "server_config": {
+            "channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1200000"]}],
+            "validMasterVersions": ["1.34.1-gke.1", "1.33.4-gke.1200000", "1.33.4-gke.1134000"],
+        },
+        "regions": {project: {"us-central1": {"quotas": [{"metric": "T2D_CPUS", "limit": 3.0, "usage": 2.0}]}} for project in projects},
     }
 
 
@@ -813,6 +837,28 @@ class NoReapplyDrift(unittest.TestCase):
         # An unset channel is the stack's to restore.
         line = runner.evaluate(entry, [{"currentMasterVersion": "1.34.12-gke.1011000"}], channel_valid=lambda name: offered)
         self.assertIsNone(fixture_state.no_reapply_op(line))
+
+    def test_the_runners_own_offered_off_channel_lines_are_read(self):
+        # Offered by no route, the next reconcile's pin step can clear it, so
+        # that line keeps the re-apply advice and names its condition. On the
+        # roster is not drift at all: the runner raises NotReady.
+        spec = importlib.util.spec_from_file_location("fleet_fixture_state", REPO / "hack" / "fleet-fixture-state.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        entry = {"subject": "cluster", "path": "currentMasterVersion", "op": runner.OP_OFFERED_OFF_CHANNEL, "value": None,
+                 "steps": runner.parse_path("currentMasterVersion"), "why": "the case reads a master its channel dropped"}
+        regular = ["1.35.10-gke.1204000"]
+        master = {"currentMasterVersion": "1.35.10-gke.1204000", "releaseChannel": {"channel": "REGULAR"}}
+        with self.assertRaises(runner.NotReady):
+            runner.evaluate(entry, [master], channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
+        problem = runner.evaluate(entry, [dict(master, currentMasterVersion="1.35.8-gke.1975000")],
+                                  channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
+        line = runner.with_why(problem, entry)
+        self.assertIn(" (why: ", line, "the report's line carries the reason, as a real scan writes it")
+        self.assertIsNone(fixture_state.no_reapply_op(line))
+        self.assertTrue(fixture_state.offered_by_no_route(line), "the runner's own no-route line is read, so the advice names its condition")
+        self.assertTrue(fixture_state.offered_by_no_route(problem), "and without a reason too")
+        self.assertFalse(fixture_state.offered_by_no_route(problem + " and more"))
 
 
 class ProjectList(unittest.TestCase):

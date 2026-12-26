@@ -547,7 +547,7 @@ func TestTheRegistryIsTheProvidersTheAgentServes(t *testing.T) {
 	// ForgeSpec.Provider grow together with the agent-side provider. If this
 	// fails, check that the CRD enum was widened to match.
 	names := GitProviderNames()
-	expected := []string{GitProviderBitbucket, GitProviderBitbucketDataCenter, GitProviderGitea, GitProviderGitHub, GitProviderGitLab}
+	expected := []string{GitProviderAzureDevOps, GitProviderBitbucket, GitProviderBitbucketDataCenter, GitProviderGitea, GitProviderGitHub, GitProviderGitLab}
 	if strings.Join(names, ",") != strings.Join(expected, ",") {
 		t.Errorf("GitProviderNames() = %v, expected %v", names, expected)
 	}
@@ -1018,7 +1018,7 @@ func TestForgeEgressPatternsNeverDropGitHub(t *testing.T) {
 			Forges: []ForgeSpec{ghForge("github", "gke-labs")},
 			GitHub: &GitHubSpec{GitRepo: "other/repo"},
 		},
-		"unregistered provider": {Forges: []ForgeSpec{{Name: "gg", Provider: "gogs"}}},
+		"unregistered provider":      {Forges: []ForgeSpec{{Name: "gg", Provider: "gogs"}}},
 		"gitlab with no credentials": {Forges: []ForgeSpec{{Name: "gl", Provider: "gitlab"}}},
 		"host github does not serve": {Forges: []ForgeSpec{{Name: "gh", Host: "registry.gitlab.com"}}},
 		"github's own service host":  {Forges: []ForgeSpec{{Name: "gh", Host: "acme.ghe.com"}}},

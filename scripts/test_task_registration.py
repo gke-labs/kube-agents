@@ -343,7 +343,7 @@ class TestEveryTaskIsValid(unittest.TestCase):
             "which the case's own 'fixtures:' list does not declare",
             "A check's `fixture_role:` and the case's `fixtures:` list name "
             "the same planted defect and must use the same slug -- see "
-            "docs/designs/fleet-fixtures.yaml's header:",
+            "bench/fleet-fixtures.yaml's header:",
         )
 
     def test_every_task_carries_a_verification_spec(self):
@@ -366,6 +366,12 @@ class TestEveryTaskIsValid(unittest.TestCase):
         ):
             with self.subTest(rule=needle):
                 self._assert_none(needle, guidance)
+
+    def test_every_check_that_takes_a_new_reading_asserts(self):
+        self._assert_none(
+            "must be 'mode: assert'",
+            "These entries converge on a check that takes a new reading of the install each time it runs:",
+        )
 
     def test_every_cluster_reading_case_declares_its_fixtures(self):
         self._assert_none(
@@ -442,19 +448,19 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertTrue(
             roles,
             "no fixture roles are defined -- either "
-            "bench/tf/fleet/fixtures.json or docs/designs/fleet-fixtures.yaml "
+            "bench/tf/fleet/fixtures.json or bench/fleet-fixtures.yaml "
             "moved, or its shape changed.",
         )
 
     def test_the_two_fixture_catalogues_agree(self):
         # bench/tf/fleet/fixtures.json owns the role vocabulary and
-        # docs/designs/fleet-fixtures.yaml overlays the day-N gates on it. The
+        # bench/fleet-fixtures.yaml overlays the day-N gates on it. The
         # two once disagreed on five of eight slugs, which put two names for
         # one planted defect in the same task.yaml.
         self.assertEqual(
             validator.fixture_catalog_disagreements(),
             [],
-            "\n\ndocs/designs/fleet-fixtures.yaml has drifted from "
+            "\n\nbench/fleet-fixtures.yaml has drifted from "
             "bench/tf/fleet/fixtures.json:\n  "
             + "\n  ".join(validator.fixture_catalog_disagreements()),
         )
@@ -1386,6 +1392,69 @@ class TestTheRulesReject(unittest.TestCase):
         self._only("no closing", prompt="[bench:profile name=cluster what is failing")
         self._only("must open the prompt", prompt="what is failing [bench:profile name=cluster] here")
 
+    def test_a_confirm_offer_case_grades_the_offer(self):
+        # #4429: without a passing check on the offer entry, a reply that made
+        # no offer is graded on the opening turn alone and can pass.
+        prompt = "[bench:profile name=cluster then=confirm-offer project=p1 location=us-east1 cluster=prod] fix it"
+        self._only("needs a tool_called check on harness_offer_recorded", prompt=prompt)
+        offer = {"type": "tool_called", "tool_names": ["harness_offer_recorded"], "require_success": True}
+        graded = self._entry(name="the-offer-was-recorded", check=offer) + self.VALID["verification_spec"]
+        self.assertEqual(self._validate(prompt=prompt, verification_spec=graded), [])
+        lax = self._entry(name="the-offer-was-recorded", check={**offer, "require_success": False}) + self.VALID["verification_spec"]
+        self._only("needs a tool_called check", prompt=prompt, verification_spec=lax)
+        # Under all it still gates; under none or any, beside another tool
+        # name, or in a scope that drops the entry, a run without an offer
+        # could pass.
+        under_all = {"type": "all", "checks": [offer]}
+        self.assertEqual(
+            self._validate(prompt=prompt, verification_spec=self._entry(name="the-offer-was-recorded", check=under_all) + self.VALID["verification_spec"]),
+            [],
+        )
+        for why, check in (
+            ("under none", {"type": "none", "checks": [offer]}),
+            ("under any", {"type": "any", "checks": [offer, {**offer, "tool_names": ["kubectl"]}]}),
+            ("beside another tool", {**offer, "tool_names": ["harness_offer_recorded", "kubectl"]}),
+            ("workers scope", {**offer, "scope": "workers"}),
+        ):
+            with self.subTest(why=why):
+                spec = self._entry(name="the-offer-was-recorded", check=check) + self.VALID["verification_spec"]
+                problems = self._validate(prompt=prompt, verification_spec=spec)
+                self.assertTrue(any("needs a tool_called check" in p for p in problems), problems)
+
+    def test_seeded_done_cards_are_declared_asked_for_and_run_alone(self):
+        # #9417: the harness seeds the board only for the prompt's first line,
+        # the key is what the tooling reads, and the cards sit on the shared
+        # board until after the grading, so the case runs alone.
+        seed = "[bench:seed-done-cards count=241]\nHow many cards are done?"
+        ok = {"prompt": seed, "seed_done_cards": 241, "writes_alone": True}
+        self.assertEqual(self._validate(**ok), [])
+        self._only("without 'seed_done_cards: <n>'", **{**ok, "seed_done_cards": DELETE})
+        self._only("needs the prompt to open with [bench:seed-done-cards", **{**ok, "prompt": "How many?"})
+        self._only("disagree", **{**ok, "seed_done_cards": 240})
+        self._only("not a bare integer", **{**ok, "seed_done_cards": "241"})
+        self._only("not a bare integer", **{**ok, "seed_done_cards": True})
+        self._only("from 1 to 2000", **{**ok, "seed_done_cards": 2001, "prompt": "[bench:seed-done-cards count=2000]\nask"})
+        self._only("does not declare 'writes_alone: true'", **{**ok, "writes_alone": DELETE})
+        self._only("must open the prompt", **{**ok, "prompt": "How many?\n[bench:seed-done-cards count=241]",
+                                              "seed_done_cards": DELETE})
+        self._only("expected_output: carries [bench:seed-done-cards", **{**ok, "expected_output": "[bench:seed-done-cards count=1]"})
+        bad = self._validate(**{**ok, "prompt": "[bench:seed-done-cards count=0]\nask"})
+        self.assertTrue(any("from 1 to 2000" in p for p in bad), bad)
+
+    def test_a_seed_directive_after_the_first_line_is_refused(self):
+        # The harness takes off the first line alone; a later one, in any
+        # spelling, reaches the agent as text.
+        ok = {"seed_done_cards": 241, "writes_alone": True}
+        for later in ("[bench:seed-done-cards count=10]", "[bench: seed-done-cards count=10]"):
+            with self.subTest(later):
+                self._only("may appear once", prompt=f"[bench:seed-done-cards count=241]\nHow many?\n{later}", **ok)
+
+    def test_the_prompt_after_a_seed_line_is_held_to_the_other_directives_rules(self):
+        ok = {"seed_done_cards": 3, "writes_alone": True}
+        good = "[bench:seed-done-cards count=3]\n[bench:profile name=cluster project=p1 location=us-east1 cluster=prod] ask"
+        self.assertEqual(self._validate(prompt=good, **ok), [])
+        self._only("name= is required", prompt="[bench:seed-done-cards count=3]\n[bench:profile project=p1] ask", **ok)
+
     def test_a_profile_directives_intent_is_confirm_or_absent(self):
         # The door takes intent "confirm" alone and answers 400 to anything
         # else, after the lease; the lint refuses it before.
@@ -1670,6 +1739,19 @@ class TestTheRulesReject(unittest.TestCase):
     def test_the_unbuilt_hold_mode_is_rejected(self):
         self._only("mode 'hold'", verification_spec=self._entry(mode="hold"))
 
+    def test_a_check_that_takes_a_new_reading_must_assert(self):
+        # An objective converges by default: its check would run again until
+        # the budget ends, each time with a new reading of the install.
+        check = {"type": "broker_vcs_request", "verb": "capabilities", "outcome": "admitted", "caller": "profile"}
+        safeguard = {"role": "safeguard", "severity": "catastrophic"}
+        for entry in ({}, {"mode": "converge"}, {**safeguard, "mode": "converge"}):
+            with self.subTest(refused=entry):
+                self._only("must be 'mode: assert'", verification_spec=self._entry(check=check, **entry))
+        self._only("must be 'mode: assert'", verification_spec=self._entry(check={"type": "none", "checks": [check]}))
+        for entry in ({"mode": "assert"}, safeguard):
+            with self.subTest(passes=entry):
+                self.assertEqual(self._validate(verification_spec=self._entry(check=check, **entry)), [])
+
     def test_a_non_positive_weight_is_rejected(self):
         self._only("must be a number greater than 0", verification_spec=self._entry(weight=0))
 
@@ -1802,6 +1884,13 @@ class TestThePermitPairRule(unittest.TestCase):
         """The fields that name the case, the wrapping of the ask, and the names of the check entries."""
         renamed = [{**self.CHECKS[0], "name": "the-platform-agent-did-the-thing"}]
         self._case("alpha-a", prompt=self.SIDE_A.replace(". Do", ".\n  Do"), verification_spec=renamed, name="A", expected_output="A does it", owner="someone", domain="other")
+        self.assertEqual(self._problems(), [])
+
+    def test_a_seed_line_on_both_sides_is_taken_off_before_the_asks_are_compared(self):
+        # The harness takes the seed line off before it reads [bench:profile ...].
+        seed = "[bench:seed-done-cards count=3]\n"
+        self._case("alpha-a", prompt=seed + self.SIDE_A, seed_done_cards=3)
+        self._case("alpha-b", prompt=seed + self.SIDE_B, seed_done_cards=3)
         self.assertEqual(self._problems(), [])
 
     def test_a_side_b_with_no_parameters_has_no_target_sentence(self):
@@ -2230,6 +2319,7 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
                 path.write_text(text)
                 with self.assertRaises(validator.CaseError) as raised:
                     validator._load_yaml(path)
+                self.assertIsInstance(raised.exception.__cause__, yaml.constructor.ConstructorError)
                 self.assertIn("found duplicate key", str(raised.exception))
 
     def test_a_key_that_overrides_a_merged_one_is_not_a_repeat(self):
@@ -2253,6 +2343,199 @@ class TestTheAllowlistsAndTheSweep(unittest.TestCase):
             path = pathlib.Path(tmp) / "task.yaml"
             path.write_text(text)
             self.assertEqual(validator._load_yaml(path), yaml.safe_load(text))
+
+    def test_stat_keyed_caches_refresh_on_change_and_reject_mutation(self):
+        def atomic_write(target: pathlib.Path, content: str) -> None:
+            # Stage beside target before replace so the new file cannot share the old inode.
+            staged = target.with_name(f"{target.name}.next")
+            staged.write_text(content, encoding="utf-8")
+            staged.replace(target)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+
+            self.assertEqual(validator._cached_known_domains.__name__, "_cached_known_domains")
+            self.assertTrue(callable(validator._cached_known_domains.cache_clear))
+
+            def assert_delta(cached_fn, before, *, hits: int, misses: int) -> None:
+                after = cached_fn.cache_info()
+                self.assertEqual((after.hits - before.hits, after.misses - before.misses), (hits, misses))
+
+            domains = root / "domains.yaml"
+            domains.write_text("domains:\n  - slug: alpha\n    owner: alice\n", encoding="utf-8")
+            before = validator._cached_known_domains.cache_info()
+            with mock.patch.object(validator, "DOMAINS_FILE", domains):
+                first = validator.known_domains()
+                self.assertEqual(first, {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=0, misses=1)
+                first.add("poisoned")
+                self.assertEqual(validator.known_domains(), {"alpha"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=1)
+                atomic_write(domains, "domains:\n  - slug: beta\n    owner: bob\n")
+                self.assertEqual(validator.known_domains(), {"beta"})
+                assert_delta(validator._cached_known_domains, before, hits=1, misses=2)
+
+            fixtures = root / "fleet-fixtures.yaml"
+            fixtures.write_text(
+                "fixtures:\n  - role: one\n    slot: null\n    meta:\n      nested: [x, y]\n"
+                "    tags: !!set\n      a: null\n      b: null\n",
+                encoding="utf-8",
+            )
+            before = validator._cached_overlay_fixtures.cache_info()
+            with mock.patch.object(validator, "FIXTURES_FILE", fixtures):
+                loaded = validator._overlay_fixtures()
+                assert_delta(validator._cached_overlay_fixtures, before, hits=0, misses=1)
+                self.assertIsInstance(loaded, tuple)
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0]["role"], "one")
+                self.assertEqual(loaded[0]["meta"]["nested"], ("x", "y"))
+                self.assertIsInstance(loaded[0]["meta"]["nested"], tuple)
+                self.assertEqual(loaded[0]["tags"], frozenset({"a", "b"}))
+                self.assertIsInstance(loaded[0]["tags"], frozenset)
+                with self.assertRaises(TypeError):
+                    loaded[0]["role"] = "poisoned"
+                with self.assertRaises(TypeError):
+                    loaded[0]["meta"]["nested"] = ()
+                self.assertIs(validator._overlay_fixtures(), loaded)
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=1)
+                atomic_write(fixtures, "fixtures:\n  - role: two\n    slot: a\n")
+                reloaded = validator._overlay_fixtures()
+                self.assertIsNot(reloaded, loaded)
+                self.assertEqual(reloaded[0]["role"], "two")
+                assert_delta(validator._cached_overlay_fixtures, before, hits=1, misses=2)
+
+            catalog = root / "fixtures.json"
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "cluster_slots": {"a": {}},
+                        "roles": {"r1": {"cluster_slot": "a", "probes": ["pod/p1"], "extra": {"k": "v"}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            before = validator._cached_role_catalog.cache_info()
+            with mock.patch.object(validator, "ROLE_CATALOG", catalog):
+                slots = validator._catalog_slots()
+                self.assertEqual(slots, {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=0, misses=1)
+                slots.add("z")
+                self.assertEqual(validator._catalog_slots(), {"a"})
+                assert_delta(validator._cached_role_catalog, before, hits=1, misses=1)
+                # _catalog_roles shares the same cached parse as _catalog_slots.
+                roles = validator._catalog_roles()
+                assert_delta(validator._cached_role_catalog, before, hits=2, misses=1)
+                self.assertIs(validator._catalog_roles(), roles)
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=1)
+                self.assertIsInstance(roles["r1"]["probes"], tuple)
+                with self.assertRaises(TypeError):
+                    roles["r1"] = {}
+                with self.assertRaises(TypeError):
+                    roles["r1"]["cluster_slot"] = "b"
+                with self.assertRaises(TypeError):
+                    roles["r1"]["extra"]["k"] = "w"
+                atomic_write(catalog, json.dumps({"cluster_slots": {"b": {}}, "roles": {"r2": {"cluster_slot": "c"}}}))
+                self.assertEqual(validator._catalog_slots(), {"b", "c"})
+                assert_delta(validator._cached_role_catalog, before, hits=3, misses=2)
+                roles_after = validator._catalog_roles()
+                self.assertIsNot(roles_after, roles)
+                self.assertEqual(set(roles_after), {"r2"})
+                assert_delta(validator._cached_role_catalog, before, hits=4, misses=2)
+
+            jobs = root / "jobs.json"
+            jobs.write_text(json.dumps({"jobs": [{"id": "j1"}]}), encoding="utf-8")
+            before = validator._cached_platform_job_ids.cache_info()
+            with mock.patch.object(validator, "PLATFORM_JOBS_FILE", jobs):
+                ids = validator.platform_job_ids()
+                self.assertEqual(ids, {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=0, misses=1)
+                ids.add("poisoned")
+                self.assertEqual(validator.platform_job_ids(), {"j1"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=1)
+                atomic_write(jobs, json.dumps({"jobs": [{"id": "j2"}]}))
+                self.assertEqual(validator.platform_job_ids(), {"j2"})
+                assert_delta(validator._cached_platform_job_ids, before, hits=1, misses=2)
+
+            seen_readers: list[object] = []
+            for idx, (attr, reader_fn) in enumerate(
+                (
+                    ("AUDIT_STREAMS_FILE", validator.audit_streams_reader),
+                    ("SCOPE_EXCLUDE_FILE", validator.scope_exclude_reader),
+                    ("SCOPE_HOLD_FILE", validator.scope_hold_reader),
+                ),
+                start=1,
+            ):
+                reader_mod = root / f"reader_{idx}.py"
+                reader_mod.write_text(f"VALUE = {idx}\n", encoding="utf-8")
+                before = validator._cached_module.cache_info()
+                with self.subTest(reader=attr), mock.patch.object(validator, attr, reader_mod):
+                    mod_a = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=0, misses=1)
+                    self.assertIs(reader_fn(), mod_a)
+                    assert_delta(validator._cached_module, before, hits=1, misses=1)
+                    self.assertEqual(mod_a.VALUE, idx)
+                    seen_readers.append(mod_a)
+                    atomic_write(reader_mod, f"VALUE = {idx + 20}\n")
+                    mod_b = reader_fn()
+                    assert_delta(validator._cached_module, before, hits=1, misses=2)
+                    self.assertIsNot(mod_b, mod_a)
+                    self.assertEqual(mod_b.VALUE, idx + 20)
+            self.assertEqual(len({id(mod) for mod in seen_readers}), 3)
+
+            # _load_yaml stays uncached so a same-size in-place rewrite is visible immediately.
+            scratch = root / "task.yaml"
+            scratch.write_text("count: 1\n", encoding="utf-8")
+            doc = validator._load_yaml(scratch)
+            doc["count"] = 99
+            self.assertEqual(validator._load_yaml(scratch), {"count": 1})
+            scratch.write_text("count: 2\n", encoding="utf-8")
+            self.assertEqual(validator._load_yaml(scratch), {"count": 2})
+
+            # Missing backing files still raise CaseError rather than leaking OSError.
+            missing = root / "missing"
+            for attr, fn in (
+                ("DOMAINS_FILE", validator.known_domains),
+                ("FIXTURES_FILE", validator._overlay_fixtures),
+                ("ROLE_CATALOG", validator._catalog_slots),
+                ("ROLE_CATALOG", validator._catalog_roles),
+                ("PLATFORM_JOBS_FILE", validator.platform_job_ids),
+            ):
+                with self.subTest(missing=attr, fn=fn.__name__), mock.patch.object(validator, attr, missing):
+                    with self.assertRaises(validator.CaseError):
+                        fn()
+
+    def test_validate_all_parses_each_task_once_and_reuses_for_greet_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks_dir = pathlib.Path(tmp)
+            phrase = "just installed you today"
+            cases = {
+                "greeted": {
+                    **TestTheRulesReject.VALID,
+                    "id": "greeted",
+                    "prompt": f"hello, {phrase}",
+                    "infrastructure": {"stack": validator.GREET_EVAL_STACK, "variables": {"phrase": phrase}},
+                },
+                "other": {
+                    **TestTheRulesReject.VALID,
+                    "id": "other",
+                    "prompt": f"priya says {phrase}, check pods",
+                },
+                "broken": None,
+            }
+            for name, spec in cases.items():
+                path = tasks_dir / name / "task.yaml"
+                path.parent.mkdir()
+                path.write_text("id: [unclosed\n" if spec is None else yaml.safe_dump(spec), encoding="utf-8")
+            with (
+                mock.patch.object(validator, "TASKS_DIR", tasks_dir),
+                mock.patch.object(eval_rosters, "TASKS_DIR", tasks_dir),
+                mock.patch.object(validator, "_load_yaml", wraps=validator._load_yaml) as spy,
+            ):
+                results = validator.validate_all()
+        task_calls = [call.args[0] for call in spy.call_args_list if call.args[0].is_relative_to(tasks_dir)]
+        self.assertEqual(sorted(task_calls), sorted(tasks_dir / name / "task.yaml" for name in cases))
+        self.assertTrue(any("inside other's 'prompt:'" in p for p in results["greeted"]), results["greeted"])
+        self.assertTrue(any("could not be parsed as YAML" in p for p in results["broken"]), results["broken"])
 
     def test_one_unreadable_case_does_not_hide_the_others(self):
         with tempfile.TemporaryDirectory() as tmp:

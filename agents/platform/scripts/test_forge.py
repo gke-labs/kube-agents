@@ -48,6 +48,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import forge  # noqa: E402
 import sandbox_exec  # noqa: E402
 import vcs_client  # noqa: E402
+from providers import AVAILABLE as AVAILABLE_FORGES  # noqa: E402
+from providers import validate as provider_validate  # noqa: E402
 
 
 def protocol_members() -> set[str]:
@@ -364,6 +366,12 @@ class IsAgentPullRequestTest(unittest.TestCase):
 class CallTest(BrokerCase):
     """`forge.call`: one verb, one repository, one exception type above it."""
 
+    def test_an_install_wide_verb_goes_to_the_broker_with_no_repository(self):
+        """With no sandbox this is already across the boundary, as `call` is."""
+        self.broker.answers["proposal-listing"] = {"repositories": []}
+        self.assertEqual(forge.call_install("proposal-listing", {}), {"repositories": []})
+        self.assertEqual(self.broker.one("proposal-listing"), {})
+
     def test_the_repository_travels_with_the_verb(self):
         self.broker.answers["capabilities"] = {"acknowledge": True}
         forge.call("capabilities", {}, REPO)
@@ -562,6 +570,31 @@ class ForwardTest(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv, ["python3", forge.SANDBOX_FORGE, "call", "identity", "--repository", REPO])
 
+    def test_an_install_wide_verb_crosses_with_no_repository(self):
+        """`proposal-listing` answers for every managed repository, so it names none."""
+        run = self._run(stdout=json.dumps({"answer": {"repositories": []}}))
+        answer = forge.call_install("proposal-listing", {"maxAge": 60}, timeout_s=7)
+        self.assertEqual(answer, {"repositories": []})
+        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(run.call_args.args[0], ["python3", forge.SANDBOX_FORGE, "call-install", "proposal-listing"])
+        self.assertEqual(json.loads(run.call_args.kwargs["stdin"]), {"maxAge": 60})
+        self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
+    def test_an_install_wide_refusal_keeps_its_code(self):
+        self._run(
+            stdout=json.dumps({"refusal": {"message": "off", "code": "PROPOSAL_LISTING_UNAVAILABLE", "detail": "the listing is off"}})
+        )
+        with self.assertRaises(forge.ForgeError) as ctx:
+            forge.call_install("proposal-listing", {})
+        self.assertEqual(ctx.exception.reason, "PROPOSAL_LISTING_UNAVAILABLE")
+        self.assertEqual(ctx.exception.value, "the listing is off")
+
+    def test_an_install_wide_call_takes_only_the_install_wide_verbs(self):
+        run = self._run(stdout=json.dumps({"answer": {}}))
+        with self.assertRaises(ValueError):
+            forge.call_install("proposal-list", {})
+        run.assert_not_called()
+
     def test_the_payload_travels_on_stdin_never_on_the_command_line(self):
         """A comment body is a reviewer's own words, thousands of characters of them.
 
@@ -759,6 +792,21 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out), {"answer": {"identity": {"login": VIEWER}}})
         self.assertEqual(self.broker.one("identity")["repository"], REPO)
+
+    def test_an_install_wide_verb_is_sent_with_no_repository(self):
+        self.broker.answers["proposal-listing"] = {"repositories": []}
+        rc, out = self._main(["call-install", "proposal-listing"], json.dumps({"maxAge": 60}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out), {"answer": {"repositories": []}})
+        self.assertEqual(self.broker.one("proposal-listing"), {"maxAge": 60})
+
+    def test_the_install_wide_command_refuses_any_other_verb(self):
+        stderr = mock.patch.object(sys, "stderr", io_text(""))
+        stderr.start()
+        self.addCleanup(stderr.stop)
+        with self.assertRaises(SystemExit):
+            self._main(["call-install", "proposal-create"], json.dumps({}))
+        self.assertEqual(self.broker.calls, [])
 
     def test_the_payload_is_forwarded_verbatim(self):
         rc, _ = self._main(
@@ -1291,7 +1339,11 @@ class ListCommentsTest(BrokerCase):
         sent = self.broker.one("proposal-view")
         self.assertEqual(sent["number"], 12)
         self.assertTrue(sent["comments"])
-        self.assertEqual(sent["limit"], forge.PAGE_SIZE)
+        self.assertEqual(sent["limit"], forge.MAX_CONVERSATION_SIZE)
+
+    def test_conversation_limit_matches_broker_ceiling(self):
+        """Sandbox-side `forge.py` cannot import `providers.validate`, so pin them together."""
+        self.assertEqual(forge.MAX_CONVERSATION_SIZE, provider_validate.MAX_CONVERSATION_SIZE)
 
     def test_rows_are_normalised(self):
         provider = self._provider(
@@ -1411,6 +1463,84 @@ class ListCommentsTest(BrokerCase):
             }
         )
         self.assertEqual(len(provider.list_comments(REPO, self.pr)), 1)
+
+    def _github_proposal_view_for(self, comment_count: int):
+        """Wire `proposal-view` to `GitHubForge` over a paginated fake GitHub API."""
+        issue_comments = [
+            {
+                "id": idx,
+                "user": {"login": "reviewer", "type": "User"},
+                "body": f"comment {idx}",
+                "created_at": f"2026-09-01T00:{idx // 60:02d}:{idx % 60:02d}Z",
+            }
+            for idx in range(1, comment_count + 1)
+        ]
+
+        def fake_api(_method, path, params=None, **_kwargs):
+            if path == f"repos/{REPO}/pulls/12":
+                return {
+                    "number": 12,
+                    "title": "a change",
+                    "state": "open",
+                    "user": {"login": VIEWER, "type": "Bot"},
+                    "head": {
+                        "ref": "platform-agent/fix-1",
+                        "sha": "a" * 40,
+                        "repo": {"full_name": REPO},
+                    },
+                    "base": {"ref": "main"},
+                    "labels": [],
+                    "html_url": f"https://github.com/{REPO}/pull/12",
+                }
+            if path == f"repos/{REPO}/issues/12/comments":
+                per_page = int((params or {}).get("per_page") or 30)
+                page = int((params or {}).get("page") or 1)
+                start = (page - 1) * per_page
+                return issue_comments[start : start + per_page]
+            return []
+
+        gh = next(cls for cls in AVAILABLE_FORGES if cls.name == "github")()
+        return lambda payload: gh.proposal_view(fake_api, REPO, payload)
+
+    def test_a_150_comment_conversation_pages_through_github_forge_without_truncation(self):
+        """A PR thread past 100 comments pages up to the 1,000-comment broker ceiling."""
+        observed = []
+
+        def handle_view(payload):
+            ans = self._github_proposal_view_for(150)(payload)
+            observed.append(ans)
+            return ans
+
+        provider = self.provider(
+            **{
+                "proposal-view": handle_view,
+                "identity": {"identity": {"login": VIEWER, "canWrite": True}},
+            }
+        )
+        comments = provider.list_comments(REPO, self.pr)
+        self.assertEqual(len(comments), 150)
+        self.assertFalse(observed[0]["commentsTruncated"])
+
+    def test_a_1000_comment_conversation_still_fails_closed(self):
+        """At `MAX_CONVERSATION_SIZE` comments, `list_comments` still refuses with `CONVERSATION_TRUNCATED`."""
+        observed = []
+
+        def handle_view(payload):
+            ans = self._github_proposal_view_for(provider_validate.MAX_CONVERSATION_SIZE)(payload)
+            observed.append(ans)
+            return ans
+
+        provider = self.provider(
+            **{
+                "proposal-view": handle_view,
+                "identity": {"identity": {"login": VIEWER, "canWrite": True}},
+            }
+        )
+        with self.assertRaises(forge.ForgeError) as caught:
+            provider.list_comments(REPO, self.pr)
+        self.assertTrue(observed[0]["commentsTruncated"])
+        self.assertEqual(caught.exception.reason, forge.REASON_CONVERSATION_TRUNCATED)
+        self.assertIn(str(forge.MAX_CONVERSATION_SIZE), str(caught.exception))
 
 
 class PostCommentTest(BrokerCase):

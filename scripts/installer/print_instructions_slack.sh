@@ -6,9 +6,9 @@ set -e
 
 # The Slack app setup page: the manifest the A2A gateway takes, how to move an
 # app made for the Hermes Slack platform onto it, and the home channel.
-readonly SLACK_GATEWAY_APP_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#for-the-a2a-gateway"
-readonly SLACK_GATEWAY_MOVE_APP_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#moving-an-app-made-for-the-hermes-listener"
-readonly SLACK_GATEWAY_HOME_CHANNEL_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#home-channel"
+readonly SLACK_GATEWAY_APP_DOC="https://kubeagents.dev/install/slack-app/#for-the-a2a-gateway"
+readonly SLACK_GATEWAY_MOVE_APP_DOC="https://kubeagents.dev/install/slack-app/#moving-an-app-made-for-the-hermes-listener"
+readonly SLACK_GATEWAY_HOME_CHANNEL_DOC="https://kubeagents.dev/install/slack-app/#home-channel"
 
 # Any position, as common.sh reads its own flags: `-y --help` is still a
 # request for this text, not a run.

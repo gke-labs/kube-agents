@@ -109,6 +109,10 @@
           "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
         },
         {
+          "check": "heavy-list-caller",
+          "reason": "Undetermined: the cluster listing carried no `loggingConfig`, so whether API server request logs are on was not established. This check cleared nothing on this cluster."
+        },
+        {
           "check": "pid-exhaustion",
           "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
         }
@@ -288,6 +292,10 @@
         {
           "check": "boot-disk-log-throughput",
           "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
+        },
+        {
+          "check": "heavy-list-caller",
+          "reason": "Undetermined: the cluster listing carried no `loggingConfig`, so whether API server request logs are on was not established. This check cleared nothing on this cluster."
         },
         {
           "check": "pid-exhaustion",

@@ -194,7 +194,7 @@ grep_status=0
 bad_line="$(LC_ALL=C grep -Eavn "${DURATIONS_LINE_RE}" <"${candidate_entries}")" || grep_status=$?
 if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   echo "❌ ERROR: the re-recorded durations file holds a line the recorder does not write:" >&2
-  printf '%s\n' "${bad_line}" | head -n 1 >&2
+  printf '%s\n' "${bad_line%%$'\n'*}" >&2
   exit 1
 fi
 # Fail closed in the same way: grep reads every line, and only "no line selected" passes.
@@ -202,7 +202,7 @@ outside_status=0
 outside_line="$(LC_ALL=C grep -Ean "${PATH_OUTSIDE_REPOSITORY_RE}" <"${candidate_entries}")" || outside_status=$?
 if [ "${outside_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   echo "❌ ERROR: the re-recorded durations file names a path outside the repository:" >&2
-  printf '%s\n' "${outside_line}" | head -n 1 >&2
+  printf '%s\n' "${outside_line%%$'\n'*}" >&2
   exit 1
 fi
 # The lines have the recorder's form; now the file is one the recorder writes. The recorder of this
@@ -298,7 +298,7 @@ Open a pull request that holds that one file, with the title \`${ISSUE_TITLE}\`.
 
 The file on main no longer matches the time the test files take. The Python test sweep in \`python-tests.yml\` splits its files into shards by the seconds this file records for each test file. With the re-recorded durations, the split that main's file gives has a slowest shard that is past the margin (\`REFRESH_MARGIN_PERCENT\` in \`${RECORDER_SCRIPT}\`). The slowest shard sets the time of the required \`Run Python Unit Tests\` check.
 
-The table gives the predicted wall seconds of each shard, with ${workers} worker(s) to a shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations. A shard's wall time is not the sum of its files' seconds: the workers share the files, and the shard cannot end before its longest file does. These are predicted sweep seconds from the recorded medians; a job's step takes longer, because it also joins and reports the coverage, and one run can sit tens of seconds off the prediction.
+The table gives the predicted wall seconds of each shard, with ${workers} worker(s) to a shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations. A shard's wall time is not the sum of its files' seconds: the workers share the files, and the shard cannot end before its longest file does. These are predicted sweep seconds from the recorded medians; a job's step takes longer, because it also combines its coverage data, and one run can sit tens of seconds off the prediction.
 
 ${table}
 
@@ -316,7 +316,7 @@ fi
 open_issues="$(gh api --method GET --paginate "repos/${REPOSITORY}/issues" \
   -f "state=open" -f "creator=${ISSUE_CREATOR}" -f "per_page=${ISSUES_PER_PAGE}" \
   --jq "${ISSUE_LIST_JQ}")"
-existing="$(printf '%s\n' "${open_issues}" | head -n 1)"
+existing="${open_issues%%$'\n'*}"
 if [ -n "${existing}" ]; then
   if [[ ! "${existing}" =~ ${ISSUE_NUMBER_RE} ]]; then
     echo "❌ ERROR: the listing of open issues gave a line that is not an issue number." >&2

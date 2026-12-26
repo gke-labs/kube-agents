@@ -1,2 +1,0 @@
-change: "the dispatcher reads the child-script claim"
-meets: "Every install. The dispatcher reads a child submission's child-script claim. When the capability verifier says it compared the claim with the grant's, the dispatcher runs that one profile script at the `read` tier, on the child's own Job, and puts the script on its credential-proxy task credential. Any other script run at `read` stays refused. Nothing writes the claim yet, so nothing changes. A rollback is safe while nothing writes it."

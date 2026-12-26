@@ -353,7 +353,7 @@ func (a *GoogleChatAdapter) runBoardTap(ev *gchatEvent, claim gchatBoardClaim, v
 	// copy.
 	if moved {
 		a.releaseBoardTap(claim)
-		a.log.Info(gchatBoardRowMoved, "message", message, "row", n, "outcome", outcome)
+		a.log.Info(gchatBoardRowMoved, "message", message, "row", n, "tasks", strings.Join(tasks, gchatBoardTaskSeparator), "outcome", outcome)
 		return
 	}
 	if !remembered {
@@ -362,7 +362,7 @@ func (a *GoogleChatAdapter) runBoardTap(ev *gchatEvent, claim gchatBoardClaim, v
 	row, ok := gchatBoardRowOf(base, remembered, tap, tasks)
 	if !ok {
 		a.releaseBoardTap(claim)
-		a.log.Info(gchatBoardRowMoved, "message", message, "row", n, "outcome", outcome)
+		a.log.Info(gchatBoardRowMoved, "message", message, "row", n, "tasks", strings.Join(tasks, gchatBoardTaskSeparator), "outcome", outcome)
 		return
 	}
 	layout := gchatBoardRowLayout(base, row, line, settled)
@@ -374,7 +374,7 @@ func (a *GoogleChatAdapter) runBoardTap(ev *gchatEvent, claim gchatBoardClaim, v
 		// The edit may have landed though Chat's answer did not, so the
 		// next rewrite builds from the event's copy of the message.
 		a.forgetLayout(message)
-		a.log.Warn("gchat: editing a board row failed", "message", message, "err", err)
+		a.log.Warn("gchat: editing a board row failed", "message", message, "tasks", strings.Join(tasks, gchatBoardTaskSeparator), "err", err)
 		return
 	}
 	a.rememberLayout(message, layout)

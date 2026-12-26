@@ -9,8 +9,8 @@ comment above its `hermes-cleaned` stage has the reasoning):
 - `hermes-pruned`'s copy of the Hermes files excludes them and checks the copy;
 - `mcp-remote-builder` removes them from the tree it builds and checks it;
 - the root `.dockerignore` keeps this repository's own test modules out of
-  the build context, so no `COPY` of a directory brings one in. Its `testdata`
-  fixtures ship: an eval case has the agent read one from the image;
+  the build context, so no `COPY` of a directory brings one in, nor a
+  `testdata/` directory. The fixture an eval case reads (`fixtures/`) ships;
 - `proxy-tools` removes gsutil's tests in the layer that installs gsutil, and
   then starts gsutil;
 - the last `RUN` of `platform` and of `credential-proxy` looks over the
@@ -55,6 +55,7 @@ _DOCKERIGNORE = _REPO / ".dockerignore"
 _EXCLUDES = (
     "--exclude=./opt/hermes/pyproject.toml",
     "--exclude=./opt/hermes/uv.lock",
+    "--exclude=./opt/hermes/web/package.json",
     "--exclude=package-lock.json",
     "--exclude=pnpm-lock.yaml",
     "--exclude=yarn.lock",
@@ -170,10 +171,12 @@ _GUARDS = {
                 "'test_*.py'",
                 "'*_test.py'",
                 "conftest.py",
+                "'requirements*.txt'",
             ),
             f"{_GSUTIL} \\( -type d \\( -name tests -o -name test -o -name testdata"
             " -o -name tests_async -o -name system_tests \\)"
-            " -o -type f \\( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py \\) \\)"
+            " -o -type f \\( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py"
+            " -o -name 'requirements*.txt' \\) \\)"
             " -print | head -n 5",
         ),
     ),
@@ -198,10 +201,27 @@ _SHIPPED = ("agent-base", "platform", "credential-proxy")
 
 # A file of this repository that is a test, by its own name or by a directory
 # above it. `*_test.py` is not one: Hermes' approvals_test.py is a command. A
-# `testdata` directory is not one either: its fixtures ship.
+# `testdata` directory holds the unit tests' input, which no image runs; a
+# `fixtures` directory is not one: an eval case has the agent read from it.
 _TEST_FILE = re.compile(r"(^|/)(test_[^/]*\.py|conftest\.py)$")
-_TEST_DIRECTORY = re.compile(r"(^|/)(tests|__tests__)/")
-_TEST_IMPORT = re.compile(r"^\s*(?:from|import)\s+(test_\w+|conftest)\b", re.MULTILINE)
+_TEST_DIRECTORY = re.compile(r"(^|/)(tests|__tests__|testdata)/")
+# Shared test-only support modules under agents/platform/scripts/ whose names do
+# not start with test_. Excluded by .dockerignore and .gcloudignore.
+_TEST_SUPPORT_MODULES = (
+    "chat_cases",
+    "credential_proxy_test_support",
+    "no_live_google_auth",
+    "no_live_kubectl",
+)
+_TEST_SUPPORT_FILES = frozenset(
+    f"agents/platform/scripts/{module}.py" for module in _TEST_SUPPORT_MODULES
+)
+_TEST_IMPORT = re.compile(
+    r"^\s*(?:from|import)\s+(test_\w+|conftest|"
+    + "|".join(_TEST_SUPPORT_MODULES)
+    + r")\b",
+    re.MULTILINE,
+)
 
 # Each .dockerignore line, and a path only that line keeps out.
 _IGNORE_LINES = {
@@ -209,13 +229,15 @@ _IGNORE_LINES = {
     "agents/**/conftest.py\n": "agents/platform/skills/x/scripts/conftest.py",
     "agents/**/tests\n": "agents/platform/skills/x/tests/data.json",
     "agents/**/__tests__\n": "agents/chat/plugins/x/__tests__/x.test.ts",
+    "agents/**/testdata\n": "agents/platform/skills/x/scripts/testdata/a.json",
+    **{f"{path}\n": path for path in sorted(_TEST_SUPPORT_FILES)},
 }
 
-# The pattern that once left the fixtures out, and the fixture an eval case
-# has the agent read from the image.
+# The pattern that leaves the unit tests' input out, and the fixture an eval
+# case has the agent read from the image.
 _FIXTURE_PATTERN = "agents/**/testdata"
 _FIXTURE = (
-    "agents/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json"
+    "agents/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json"
 )
 
 # Where a name is looked for: the files under agents/ that an image holds, and
@@ -343,9 +365,15 @@ def dockerfile_problems(text: str) -> list[str]:
     for exclude in _EXCLUDES:
         if f" {exclude} " not in pruned:
             found.append(f"hermes-pruned's copy has no {exclude}")
-    for path in ("/out/opt/hermes/pyproject.toml", "/out/opt/hermes/uv.lock"):
+    for path in (
+        "/out/opt/hermes/pyproject.toml",
+        "/out/opt/hermes/uv.lock",
+        "/out/opt/hermes/web/package.json",
+    ):
         if f"test ! -e {path} " not in pruned:
             found.append(f"hermes-pruned does not check that {path} is absent")
+    if '"dependencies" not in d and "devDependencies" not in d' not in pruned:
+        found.append("hermes-pruned does not strip dependencies from /out/opt/hermes/ui-tui/package.json")
 
     for stage, guards in _GUARDS.items():
         runs = _runs(stages.get(stage, []))
@@ -541,7 +569,11 @@ def copied_directories(text: str) -> list[str]:
 
 
 def is_test(path: str) -> bool:
-    return bool(_TEST_FILE.search(path) or _TEST_DIRECTORY.search(path))
+    return bool(
+        _TEST_FILE.search(path)
+        or _TEST_DIRECTORY.search(path)
+        or path in _TEST_SUPPORT_FILES
+    )
 
 
 def _tracked(directories: list[str]) -> list[str]:
@@ -656,9 +688,18 @@ def naming_problems(
     rules = ignore_rules(dockerignore)
     files = _tracked([_AGENTS]) if files is None else files
     left_out = _left_out(files, rules)
+    # A tail a shipped file or directory also ends in does not say which one
+    # a rooted name means (testdata/providers/github beside providers/github).
+    shipped_tails = {
+        "/".join(parts[n - _TAIL_PARTS : n])
+        for parts in (path.split("/") for path in files if path not in left_out)
+        for n in range(_TAIL_PARTS, len(parts) + 1)
+    }
     by_tail: dict[str, list[str]] = defaultdict(list)
     for path in sorted(left_out):
-        by_tail["/".join(path.split("/")[-_TAIL_PARTS:])].append(path)
+        tail = "/".join(path.split("/")[-_TAIL_PARTS:])
+        if tail not in shipped_tails:
+            by_tail[tail].append(path)
     if texts is None:
         texts = {
             path: (_REPO / path).read_text(encoding="utf-8", errors="replace")
@@ -837,8 +878,8 @@ class DockerfileTest(unittest.TestCase):
             (
                 "credential-proxy",
                 _GSUTIL,
-                'a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \\\n',
-                'a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } || true && \\\n',
+                'a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \\\n',
+                'a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } || true && \\\n',
             ),
             # hermes-pruned and mcp-remote-builder: the test of the output replaced.
             (
@@ -894,6 +935,18 @@ class DockerfileTest(unittest.TestCase):
         self.assertIn(
             "hermes-pruned does not check that /out/opt/hermes/pyproject.toml is absent",
             dockerfile_problems(changed),
+        )
+
+    def test_web_or_ui_tui_package_json_check_dropped_is_caught(self) -> None:
+        changed_web = self._changed("test ! -e /out/opt/hermes/web/package.json && \\\n    ", "")
+        self.assertIn(
+            "hermes-pruned does not check that /out/opt/hermes/web/package.json is absent",
+            dockerfile_problems(changed_web),
+        )
+        changed_tui = self._changed('and "dependencies" not in d and "devDependencies" not in d', "")
+        self.assertIn(
+            "hermes-pruned does not strip dependencies from /out/opt/hermes/ui-tui/package.json",
+            dockerfile_problems(changed_tui),
         )
 
     def test_mcp_remote_keeping_a_lockfile_or_its_tests_is_caught(self) -> None:
@@ -1085,28 +1138,31 @@ class DockerignoreTest(unittest.TestCase):
 
     def test_a_shipped_module_that_imports_a_test_is_caught(self) -> None:
         shipped = "agents/chat/scripts/imports_a_test.py"
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / shipped
-            path.parent.mkdir(parents=True)
-            path.write_text(
-                "import os\nfrom test_session_kv_server import helper\n",
-                encoding="utf-8",
-            )
-            found = context_problems(
-                self.dockerfile,
-                self.dockerignore,
-                files=[shipped],
-                root=Path(directory),
-            )
-        self.assertEqual(
-            [f"{shipped} ships and imports test_session_kv_server, which does not"],
-            found,
-        )
+        for statement, module in (
+            ("from test_session_kv_server import helper\n", "test_session_kv_server"),
+            ("import chat_cases\n", "chat_cases"),
+            ("from no_live_kubectl import install\n", "no_live_kubectl"),
+            ("from credential_proxy_test_support import _FakeClock\n", "credential_proxy_test_support"),
+            ("import no_live_google_auth\n", "no_live_google_auth"),
+        ):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / shipped
+                path.parent.mkdir(parents=True)
+                path.write_text(f"import os\n{statement}", encoding="utf-8")
+                found = context_problems(
+                    self.dockerfile,
+                    self.dockerignore,
+                    files=[shipped],
+                    root=Path(directory),
+                )
+                self.assertEqual(
+                    [f"{shipped} ships and imports {module}, which does not"],
+                    found,
+                )
 
     def test_the_fixtures_ship(self) -> None:
         self.assertTrue((_REPO / _FIXTURE).is_file(), _FIXTURE)
         self.assertFalse(ignored(_FIXTURE, ignore_rules(self.dockerignore)))
-        self.assertNotIn(_FIXTURE_PATTERN, self.dockerignore.split())
         self.assertFalse(is_test(_FIXTURE))
 
     def test_nothing_that_ships_names_a_path_the_patterns_leave_out(self) -> None:
@@ -1131,7 +1187,8 @@ class DockerignoreTest(unittest.TestCase):
         fixture = "agents/platform/skills/x/scripts/testdata/a.json"
         test = "agents/platform/skills/x/scripts/test_a.py"
         files = [fixture, test, "agents/platform/skills/x/SKILL.md"]
-        ignore = self.dockerignore + f"\n{_FIXTURE_PATTERN}\n"
+        ignore = self.dockerignore
+        self.assertIn(_FIXTURE_PATTERN, ignore.split())
         cases = (
             # An eval case names the path in the image.
             (
@@ -1176,16 +1233,16 @@ class DockerignoreTest(unittest.TestCase):
                     ],
                     naming_problems(ignore, files=files, texts={reader: text}),
                 )
-        # The same fixture, named with the patterns as they are: it ships.
+        # The same fixture, named with no pattern leaving `testdata` out: it ships.
+        kept = ignore.replace(f"{_FIXTURE_PATTERN}\n", "", 1)
+        self.assertNotEqual(kept, ignore)
         for reader, text, name, target in cases:
             if target == test:
                 continue
-            with self.subTest(reader=reader, name=name, patterns="as they are"):
+            with self.subTest(reader=reader, name=name, patterns="testdata kept"):
                 self.assertEqual(
                     [],
-                    naming_problems(
-                        self.dockerignore, files=files, texts={reader: text}
-                    ),
+                    naming_problems(kept, files=files, texts={reader: text}),
                 )
 
     def test_a_name_that_is_not_a_path_to_a_left_out_file_passes(self) -> None:
@@ -1222,6 +1279,35 @@ class DockerignoreTest(unittest.TestCase):
             ],
             naming_problems(
                 self.dockerignore, files=files, texts={case: f"prompt: run {named}\n"}
+            ),
+        )
+
+    def test_a_rooted_name_whose_last_two_parts_also_ship_passes(self) -> None:
+        # testdata/providers/github is left out; providers/github ships.
+        files = [
+            "agents/platform/scripts/providers/github/forge.py",
+            "agents/platform/scripts/testdata/providers/github/a.json",
+            "agents/platform/scripts/testdata/providers/gitea-only/a.json",
+        ]
+        reader = "agents/platform/skills/x/SKILL.md"
+        self.assertEqual(
+            [],
+            naming_problems(
+                self.dockerignore,
+                files=files,
+                texts={reader: "run /opt/defaults/scripts/providers/github"},
+            ),
+        )
+        # A rooted name whose last two parts only a left-out path has still fails.
+        named = "/opt/defaults/scripts/testdata/providers/gitea-only"
+        self.assertEqual(
+            [
+                f"{reader} names {named}, and .dockerignore leaves"
+                " agents/platform/scripts/testdata/providers/gitea-only"
+                " out of the images"
+            ],
+            naming_problems(
+                self.dockerignore, files=files, texts={reader: f"run {named}"}
             ),
         )
 

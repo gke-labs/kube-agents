@@ -15,19 +15,21 @@ import (
 // server running the shipped nats.conf and the fullest rendered map: every
 // other principal, narrowed ones with their attested pods included, publishes
 // the subject and is refused, or (sys, in its own account) is heard by no
-// one; and the revocation principal publishes nothing and subscribes to
-// nothing else.
-func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
+// one; and the revocation principal publishes only the schedule asks (cron
+// epic #4685, piece 4) and its own inbox, and subscribes to nothing beyond the
+// turn-end subject and the schedule answers.
+func TestOnlyTheGatewayReachesTheBrokerPrincipal(t *testing.T) {
+	t.Parallel()
 	h, others := connectEveryRenderedPrincipal(t)
 
 	var reader *scheduledReportsPrincipal
 	for i := range others {
-		if others[i].name == "session-revocations" {
+		if others[i].name == "broker" {
 			reader = &others[i]
 		}
 	}
 	if reader == nil {
-		t.Fatal("the render carries no session-revocations principal")
+		t.Fatal("the render carries no broker principal")
 	}
 	heard := make(chan string, 64)
 	if _, err := reader.nc.Subscribe(lib.SessionTurnEndSubject, func(m *nats.Msg) { heard <- string(m.Data) }); err != nil {
@@ -42,17 +44,22 @@ func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 
-	// The revocation principal's own surface: no publish anywhere, its own
-	// inbox and the subject included, and no subscription beyond the one.
-	t.Run("session-revocations", func(t *testing.T) {
+	// The revocation principal's own surface: it publishes the schedule asks
+	// and its own inbox (which nothing reads) and nothing else, the answers
+	// and the turn-end subject included, and subscribes to nothing beyond the
+	// turn-end subject and the schedule answers.
+	t.Run("broker", func(t *testing.T) {
 		checkPublish(t, reader.nc, reader.v, map[string]bool{
 			lib.SessionTurnEndSubject:              true,
-			"_INBOX.session-revocations.x":         true,
+			lib.ScheduleAskPrefix + "pod-a":        false,
+			lib.ScheduleReplyPrefix + "r1":         true,
+			"_INBOX.broker.x":                      false,
+			"credential.schedule.other":            true,
 			"a2a.tasks.chat-otter-0001.task-1.in":  true,
 			"$JS.API.STREAM.INFO.TASKS":            true,
 			"credential.session.turnend.something": true,
 		})
-		for _, subject := range []string{"a2a.>", "credential.>", "_INBOX.session-revocations.>", "$JS.API.>", ">"} {
+		for _, subject := range []string{"a2a.>", "credential.>", lib.ScheduleAskWildcard, "_INBOX.broker.>", "$JS.API.>", ">"} {
 			if !subscribeRefused(t, reader.nc, reader.v, subject) {
 				t.Errorf("the revocation principal may subscribe to %s", subject)
 			}
@@ -60,7 +67,7 @@ func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
 	})
 
 	for _, p := range others {
-		if p.name == "session-revocations" {
+		if p.name == "broker" {
 			continue
 		}
 		t.Run(p.name, func(t *testing.T) {

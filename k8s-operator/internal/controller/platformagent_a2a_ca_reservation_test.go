@@ -123,10 +123,10 @@ func TestTheBusCABundleVolumeAndPathCannotBeShadowed(t *testing.T) {
 	}
 
 	// And the CR says what was left out, on VolumesDropped, entry by entry.
-	if got := volumesDroppedReason(agent); got != caBundleDroppedReason {
+	if got := volumesDroppedReason(agent, noPluginVolumes); got != caBundleDroppedReason {
 		t.Errorf("VolumesDropped reason = %q, want %q", got, caBundleDroppedReason)
 	}
-	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, noPluginVolumes)
 	for _, want := range []string{
 		`spec.deployment.extraVolumes[1] "a2a-nats-ca"`,
 		`spec.deployment.sidecarVolumes[0] "a2a-nats-ca"`,

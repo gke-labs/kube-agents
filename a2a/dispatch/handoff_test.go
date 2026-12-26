@@ -14,6 +14,7 @@ import (
 // renewed, finished; the submission is acked and the record deleted, and the
 // only terminal is the worker's.
 func TestATaskRunsToCompletion(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 2500*time.Millisecond)
@@ -64,6 +65,7 @@ func TestATaskRunsToCompletion(t *testing.T) {
 // recorded, it goes back to the queue unfailed, and it runs once a worker
 // that answers appears. A decline is the same.
 func TestNoAcceptPutsTheTaskBackOnTheQueue(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1", "tse-2")
 	b.ensure("tse", 2, 0, "read")
 	silent := b.worker("tse", "read", "tse-0", answerSilent, 0)
@@ -96,6 +98,7 @@ func TestNoAcceptPutsTheTaskBackOnTheQueue(t *testing.T) {
 // publishes on its own subject for a task offered elsewhere is not taken
 // (and is answered with an abandon), and no lease is written for it.
 func TestAnAcceptFromAnotherPodIsNotTaken(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "intruder")
 	b.ensure("tse", 2, 0, "read")
 	target := b.worker("tse", "read", "tse-0", answerSilent, 0)
@@ -135,6 +138,7 @@ func TestAnAcceptFromAnotherPodIsNotTaken(t *testing.T) {
 // A renewal is the subject's pod's: one from another pod for a task handed
 // to tse-0 is ignored, so tse-0's silence still expires the lease.
 func TestARenewalFromAnotherPodIsIgnored(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "intruder")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -164,6 +168,7 @@ func TestARenewalFromAnotherPodIsIgnored(t *testing.T) {
 // An expired lease is a terminal failure, and the task is never run again:
 // one offer ever, the submission acked, the record gone.
 func TestAnExpiredLeaseIsTerminalAndNeverReRun(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w0 := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -197,6 +202,7 @@ func TestAnExpiredLeaseIsTerminalAndNeverReRun(t *testing.T) {
 // Past lifecycle.activeDeadlineSeconds a task is failed even while its
 // worker renews, and the worker is told to abandon it.
 func TestAPassedDeadlineIsTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -220,6 +226,7 @@ func TestAPassedDeadlineIsTerminal(t *testing.T) {
 // gets a lease-expired terminal after its own; the fold keeps the worker's
 // and counts the dispatcher's as dropped after final.
 func TestAWorkersTerminalSurvivesALateLeaseExpiry(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 1500*time.Millisecond)
@@ -249,6 +256,7 @@ func TestAWorkersTerminalSurvivesALateLeaseExpiry(t *testing.T) {
 // purge every lease); the whole lifecycle still works, because the
 // dispatcher writes each renewal it hears into the record.
 func TestOnlyTheDispatcherWritesLeases(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 5*time.Second)
@@ -283,6 +291,7 @@ func TestOnlyTheDispatcherWritesLeases(t *testing.T) {
 // doesn't hold its task (a previous instance handed it out and the
 // redelivery hasn't come): a new task goes to a pod with no lease.
 func TestAPodHoldingALeaseIsNotOffered(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	busy := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -310,6 +319,7 @@ func TestAPodHoldingALeaseIsNotOffered(t *testing.T) {
 // A config change applies to new offers only: a task already handed out
 // keeps the lease and renewal its offer carried.
 func TestAConfigChangeAppliesToNewOffersOnly(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w0 := b.worker("tse", "read", "tse-0", answerAccept, 6*time.Second)
@@ -342,6 +352,7 @@ func TestAConfigChangeAppliesToNewOffersOnly(t *testing.T) {
 // stay on the stream, while a task already held runs to its end and is
 // settled.
 func TestADroppedProfileIsUnbound(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 3*time.Second)
@@ -378,6 +389,7 @@ func TestADroppedProfileIsUnbound(t *testing.T) {
 // any redelivery, so the task's slot and its pod are freed when the task
 // ends all the same, not held until the dispatcher restarts.
 func TestADeletedDurablesHeldTaskFreesItsSlot(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 2*time.Second)

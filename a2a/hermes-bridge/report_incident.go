@@ -23,7 +23,8 @@ import (
 // holding session-kv's bearer, stores it with POST /v1/incidents, the
 // endpoint the kanban notifier writes, under the address getIncident reads,
 // replacing the thread's earlier report (replace: true) so a reply reads
-// the day's newest.
+// the day's newest. A report under lib.IncidentSourceTriage is written
+// without replace, so the thread keeps its first.
 // A reply in that thread is then answered with the report as
 // <untrusted_report>, so the bridge writes only into a thread of a channel
 // this install's chat backend serves, its home channel or a channel the
@@ -50,11 +51,12 @@ const (
 	// incidentReportMaxBytes bounds the decoded report: the gateway cuts one
 	// at 24KiB plus a note, so anything past this is not one of its reports.
 	incidentReportMaxBytes = 32 << 10
-	// incidentStoreSource names this writer on the rows it stores: session-kv
+	// incidentStoreSource names this writer on the rows it stores when the
+	// request names no source of its own (lib.IncidentKeep.Source): session-kv
 	// lets a replace update only a row the same source wrote, so a report
 	// the relay, the kanban notifier or a triage card stored in a home
 	// thread is never overwritten by a scheduled report.
-	incidentStoreSource = "a2a-schedule"
+	incidentStoreSource = lib.IncidentSourceSchedule
 	// incidentStoreKept is session-kv's answer when the thread's row is
 	// another writer's and was left as it was.
 	incidentStoreKept = "kept"
@@ -147,7 +149,21 @@ func (b *Bridge) keepIncident(data []byte) error {
 			"platform", keep.Platform, "chat", addr.chatID, "thread", addr.threadID)
 		return errIncidentNotHosted
 	}
-	return b.storeIncident(addr, keep.Report)
+	source := incidentStoreSource
+	if keep.Source != "" {
+		if !lib.ValidKeptIncidentSource(keep.Source) {
+			return fmt.Errorf("incident source %q is not one of the gateway's (a2a- and up to 28 of a-z, 0-9 and -)", keep.Source)
+		}
+		source = keep.Source
+	}
+	// A triage report is held to the standard of a source an apply acts on
+	// (lib.IncidentApplySources, which it is not on yet), so it is checked
+	// here as the gateway checks it before asking: a gateway from before
+	// that check can't store a report that offers nothing.
+	if source == lib.IncidentSourceTriage && !lib.ActionableReport(keep.Report) {
+		return fmt.Errorf("a report kept under %s must offer options; this one offers none", source)
+	}
+	return b.storeIncident(addr, keep.Report, source)
 }
 
 // incidentStoreAddress is the (chat_id, thread_id) getIncident reads for a
@@ -237,10 +253,14 @@ func readHomeFile(path string) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// incidentStoreBody is POST /v1/incidents' request. Replace is always set,
-// with this writer's source: a schedule posts every report of its UTC day
-// into one thread, and a reply there is answered with the newest, aged from
-// when it was stored. session-kv replaces only a row this source wrote.
+// incidentStoreBody is POST /v1/incidents' request. Replace is set, with
+// this writer's source, for every source but lib.IncidentSourceTriage: a
+// schedule posts every report of its UTC day into one thread, and a reply
+// there is answered with the newest, aged from when it was stored.
+// session-kv replaces only a row this source wrote. A triage report is
+// written without it, so the thread keeps its first, as the kanban
+// notifier's do: the report an apply under the alert would act on, once
+// the source is on the apply list, can't be swapped for a later one.
 type incidentStoreBody struct {
 	ChatID   string `json:"chat_id"`
 	ThreadID string `json:"thread_id"`
@@ -250,9 +270,11 @@ type incidentStoreBody struct {
 }
 
 // storeIncident writes report at addr with session-kv's POST /v1/incidents,
-// replacing the thread's earlier report.
-func (b *Bridge) storeIncident(addr incidentAddress, report string) error {
-	body, err := json.Marshal(incidentStoreBody{ChatID: addr.chatID, ThreadID: addr.threadID, Report: report, Replace: true, Source: incidentStoreSource})
+// replacing the thread's earlier report when source wrote it, except under
+// lib.IncidentSourceTriage (incidentStoreBody).
+func (b *Bridge) storeIncident(addr incidentAddress, report, source string) error {
+	replace := source != lib.IncidentSourceTriage
+	body, err := json.Marshal(incidentStoreBody{ChatID: addr.chatID, ThreadID: addr.threadID, Report: report, Replace: replace, Source: source})
 	if err != nil {
 		return err
 	}

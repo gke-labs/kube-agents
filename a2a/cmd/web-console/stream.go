@@ -189,6 +189,10 @@ func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	}
 	// Released when Hermes' stream ends, which may be after the browser left.
 	defer s.release(sid)
+	if s.door != nil && !agentSession {
+		s.doorTurnStream(w, r, sid, msg)
+		return
+	}
 
 	created := false
 	beforeID, exists := s.latestMessageID(r.Context(), sid)

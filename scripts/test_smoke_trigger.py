@@ -5,6 +5,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
+import urllib.error
 
 _HERE = pathlib.Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -332,6 +333,151 @@ class DecideAndMaybeTriggerTest(unittest.TestCase):
         )
         self.assertIn("posted /test pull-kube-agents-smoke-test (approved)", msg)
         self.assertEqual(len(ok_api.posts), 1)
+
+
+class _TestCommentAPI:
+    """A reader or poster for `post_test_comment`; `error` is raised by every call."""
+
+    def __init__(self, pull=None, error=None):
+        self.repo = "gke-labs/kube-agents"
+        self.pull = pull
+        self.error = error
+        self.gets = []
+        self.posts = []
+
+    def get(self, path):
+        self.gets.append(path)
+        if self.error is not None:
+            raise self.error
+        return self.pull
+
+    def post(self, path, payload):
+        if self.error is not None:
+            raise self.error
+        self.posts.append((path, payload))
+        return {}
+
+
+def _open_pull(login="octocat", state="open"):
+    return {"state": state, "user": {"login": login}}
+
+
+def _http_error(code):
+    return urllib.error.HTTPError("https://api.github.com/x", code, "refused", {}, None)
+
+
+class PostTestCommentTest(unittest.TestCase):
+    def test_body_has_no_line_prow_reads_as_a_command(self):
+        for line in st.TEST_COMMENT_BODY.splitlines():
+            self.assertFalse(line.lstrip().startswith("/"), line)
+        self.assertFalse(st.has_command_line(st.TEST_COMMENT_BODY))
+        self.assertNotIn(SMOKE_CONTEXT, st.TEST_COMMENT_BODY)
+        self.assertNotIn("<!--", st.TEST_COMMENT_BODY)
+
+    def test_has_command_line_sees_a_slash_at_any_line_start(self):
+        for body in ("/test all", "fine\n/retest", "fine\r\n  /hold", "\t/lgtm"):
+            with self.subTest(body=body):
+                self.assertTrue(st.has_command_line(body))
+        for body in ("", "a path like a/b", "see https://example.com/x\nnot a /command"):
+            with self.subTest(body=body):
+                self.assertFalse(st.has_command_line(body))
+
+    def test_a_body_with_a_command_line_is_refused_before_any_call(self):
+        api, poster = _TestCommentAPI(pull=_open_pull()), _TestCommentAPI()
+        original = st.TEST_COMMENT_BODY
+        st.TEST_COMMENT_BODY = "a test\n/test all"
+        try:
+            line, ok = st.post_test_comment(api, poster, "7", "octocat")
+        finally:
+            st.TEST_COMMENT_BODY = original
+        self.assertFalse(ok)
+        self.assertIn("#7: refused", line)
+        self.assertEqual((api.gets, poster.posts), ([], []))
+
+    def test_number_must_be_a_positive_integer(self):
+        for raw in ("", " ", "0", "-5", "+5", "1.0", "07", "12a", "1 2", "#12", "１２", "/test", None):
+            with self.subTest(raw=raw):
+                api, poster = _TestCommentAPI(pull=_open_pull()), _TestCommentAPI()
+                line, ok = st.post_test_comment(api, poster, raw, "octocat")
+                self.assertFalse(ok)
+                self.assertIn("must be a positive integer", line)
+                self.assertEqual((api.gets, poster.posts), ([], []))
+
+    def test_unknown_actor_is_refused_before_any_call(self):
+        for actor in ("", "  ", None):
+            with self.subTest(actor=actor):
+                api, poster = _TestCommentAPI(pull=_open_pull("")), _TestCommentAPI()
+                line, ok = st.post_test_comment(api, poster, "7", actor)
+                self.assertFalse(ok)
+                self.assertIn("#7: refused", line)
+                self.assertEqual((api.gets, poster.posts), ([], []))
+
+    def test_closed_missing_or_someone_elses_pull_request_is_refused(self):
+        for label, pull, expected in (
+            ("closed", _open_pull(state="closed"), "is not open"),
+            ("no payload", None, "is not open"),
+            ("another author", _open_pull("someone-else"), "author is 'someone-else', not 'octocat'"),
+            ("no author", {"state": "open", "user": None}, "author is ''"),
+        ):
+            with self.subTest(label=label):
+                api, poster = _TestCommentAPI(pull=pull), _TestCommentAPI()
+                line, ok = st.post_test_comment(api, poster, "7", "octocat")
+                self.assertFalse(ok)
+                self.assertIn("#7: refused", line)
+                self.assertIn(expected, line)
+                self.assertEqual(poster.posts, [])
+
+    def test_posts_once_with_the_poster_and_never_with_the_reader(self):
+        api, poster = _TestCommentAPI(pull=_open_pull("OctoCat")), _TestCommentAPI()
+        line, ok = st.post_test_comment(api, poster, " 7 ", "octocat")
+        self.assertEqual((line, ok), ("#7: posted the smoke-trigger test comment", True))
+        self.assertEqual(api.gets, ["/repos/gke-labs/kube-agents/pulls/7"])
+        self.assertEqual(api.posts, [])
+        self.assertEqual(
+            poster.posts,
+            [("/repos/gke-labs/kube-agents/issues/7/comments", {"body": st.TEST_COMMENT_BODY})],
+        )
+        self.assertEqual(poster.gets, [])
+
+    def test_dry_run_logs_the_body_and_posts_nothing(self):
+        for poster in (_TestCommentAPI(), None):
+            with self.subTest(poster=poster):
+                api = _TestCommentAPI(pull=_open_pull())
+                line, ok = st.post_test_comment(api, poster, "7", "octocat", dry_run=True)
+                self.assertTrue(ok)
+                self.assertIn("#7: would post the smoke-trigger test comment", line)
+                self.assertIn(st.TEST_COMMENT_BODY, line)
+                self.assertEqual(api.posts, [])
+                if poster is not None:
+                    self.assertEqual(poster.posts, [])
+        # The guards hold on a dry run too.
+        api = _TestCommentAPI(pull=_open_pull("someone-else"))
+        self.assertFalse(st.post_test_comment(api, None, "7", "octocat", dry_run=True)[1])
+
+    def test_missing_token_is_refused(self):
+        api = _TestCommentAPI(pull=_open_pull())
+        line, ok = st.post_test_comment(api, None, "7", "octocat")
+        self.assertFalse(ok)
+        self.assertIn("SMOKE_TRIGGER_TOKEN is required", line)
+        self.assertEqual(api.posts, [])
+
+    def test_github_refusals_are_reported_not_raised(self):
+        for code in (403, 404, 422):
+            with self.subTest(code=code, call="post"):
+                api, poster = _TestCommentAPI(pull=_open_pull()), _TestCommentAPI(error=_http_error(code))
+                line, ok = st.post_test_comment(api, poster, "7", "octocat")
+                self.assertFalse(ok)
+                self.assertIn(f"posting the smoke-trigger test comment failed (HTTP {code})", line)
+            with self.subTest(code=code, call="read"):
+                api, poster = _TestCommentAPI(error=_http_error(code)), _TestCommentAPI()
+                line, ok = st.post_test_comment(api, poster, "7", "octocat")
+                self.assertFalse(ok)
+                self.assertIn(f"reading the pull request failed (HTTP {code})", line)
+                self.assertEqual(poster.posts, [])
+        api, poster = _TestCommentAPI(pull=_open_pull()), _TestCommentAPI(error=OSError("connection reset"))
+        line, ok = st.post_test_comment(api, poster, "7", "octocat")
+        self.assertFalse(ok)
+        self.assertIn("connection reset", line)
 
 
 if __name__ == "__main__":

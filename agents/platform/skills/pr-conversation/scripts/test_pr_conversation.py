@@ -332,7 +332,7 @@ class PollTest(_Harness):
     def test_one_unreadable_conversation_does_not_end_the_whole_poll(self):
         """The watcher skips such a pull request; this must skip the same one.
 
-        `list_comments` refuses a conversation past one page with
+        `list_comments` refuses a conversation past `MAX_CONVERSATION_SIZE` with
         `CONVERSATION_TRUNCATED`, which is a permanent property of one busy
         thread rather than a fault that clears. `sweep_pr_comments` files it
         under unreadable and goes on; before this, `poll` let it out of the

@@ -29,9 +29,10 @@ the ``incidents`` row below.
 
 A button's text is the option's title, with `` (recommended)`` after the
 recommended one's (the single-fix shape has none); its value is the reply the
-report's call to action asks for, ``apply Option B: <title>`` (``apply:
-<title>`` for the single-fix shape), and that is what ``slack_ux_clicks``
-sends as the clicker's message in the thread. When the report's ``To
+report's call to action asks for, ``apply Option B`` (``apply`` for the
+single-fix shape), and that is what ``slack_ux_clicks`` sends as the
+clicker's message in the thread. The title is display only: it is never
+part of what a click sends. When the report's ``To
 authorize:`` bullet states that the recommended or single fix's Pull Request is
 already being opened automatically (``INCIDENT_TRIAGE_OPEN_PULL_REQUEST=true``), :func:`parse_triage` strips that recommended or single choice from
 ``choices`` so Slack renders buttons only for non-recommended alternatives (or
@@ -52,13 +53,16 @@ diff of the changed field.
 Any other alert records neither.
 
 Only the first report in a thread takes the alert. ``POST /v1/incidents``
-keeps the first report per thread, and a second one edited over it would
+keeps the notifier's first report per thread (it takes over only a row that
+names no source), and a second one edited over it would
 show options the stored row does not have and erase the first from Slack; a
 thread that already has a row gets the reply upstream posts. That row is a
 best-effort write after the send, so this process also remembers the alerts
 it edited and never edits one twice; only a failed write followed by a
 gateway restart leaves a thread open to a second edit. A report with no
-"What's wrong" sentence, an option named but not parsed, a fold
+"What's wrong" sentence, an option named but not parsed, an
+:func:`_indented_fence` line outside a code fence from its "What to do"
+heading on, two results from the two fence rules (:func:`parse_triage`), a fold
 ``block_kit`` cannot render or that would hold a block outside
 ``FOLD_CHILD_TYPES``, or any failure to edit, also falls back to that reply,
 and a refused fold logs why. The fold stops at the report's first divider
@@ -76,9 +80,9 @@ is a ``kube-agents.chat/v1`` message (:func:`chat_triage`) sent with the
 thread as :func:`alert_title` finds it), so the gateway edits the alert in place. The
 fold is the report's markdown up to the same divider, laid out by the
 renderer. Each button is the option's title, the recommended one primary, and
-its reply starts with that title: "<title> — apply Option B" (or "<title> —
-apply" for the single fix), so a click both names what was clicked and asks
-for what the report's call to action asks for.
+its reply is the same fixed text: "apply Option B" (or "apply" for the single
+fix), which asks for what the report's call to action asks for and holds no
+word of the title.
 """
 
 from __future__ import annotations
@@ -134,9 +138,12 @@ FOLD_TITLE_DRIFT = "diff"
 OPTION_LABEL = "{title}"
 SINGLE_LABEL = "{title}"
 RECOMMENDED_SUFFIX = " (recommended)"
-#: What a click sends, and what the fallback text offers to type.
-OPTION_REPLY = "apply Option {letter}: {title}"
-SINGLE_REPLY = "apply: {title}"
+#: What a click sends: the report's call to action, naming the option and nothing else. The
+#: option's title is display only and is never part of it.
+OPTION_REPLY = "apply Option {letter}"
+SINGLE_REPLY = "apply"
+#: What the fallback text offers to type: the reply, then the option's title.
+OFFER = "{reply}: {title}"
 #: Where ``session_kv_server._record_alert_title`` puts the thread's session title.
 ALERT_TITLE_KEY = "title"
 #: Where it marks a drift alert (``session_kv_server.ALERT_KIND_KEY`` / ``ALERT_KIND_DRIFT``).
@@ -236,67 +243,118 @@ def _next_fence(line: str, fence: str | None) -> str | None:
     return _presenter.next_fence(line, fence)
 
 
-def _sections(report: str) -> list[tuple[str, str]]:
-    """``(heading, body)`` for each markdown heading in ``report``, in order."""
-    out: list[tuple[str, str]] = []
-    heading, body = None, []
-    fence = None
+def _indented_fence(line: str) -> bool:
+    """Whether :data:`BLOCK_KIT_FENCE` matches ``line`` and the presenter's ``FENCE`` does not:
+    the blanks in front of the marker are four or more spaces, or hold a tab or another blank
+    that is no space."""
+    return bool(BLOCK_KIT_FENCE.match(line)) and not _presenter.FENCE.match(line)
+
+
+def _part(heading: str, marked: list[tuple[str, bool]]) -> tuple[str, str, list[str], bool]:
+    """One section of ``_parts``, from its lines and the mark of each: outside a code fence or not.
+
+    The body is the lines without the blank lines at its two ends, the lead of its first line and
+    the tail of its last. Its prose is the lines that the pass over the whole report marked as
+    outside a code fence.
+    """
+    kept = [i for i, (line, _outside) in enumerate(marked) if line.strip()]
+    if not kept:
+        return heading, "", [""], False
+    rows = marked[kept[0]:kept[-1] + 1]
+    lines = "\n".join(line for line, _outside in rows).strip().split("\n")
+    prose = [line for line, (_raw, outside) in zip(lines, rows) if outside]
+    return heading, "\n".join(lines), prose, any(outside and _indented_fence(raw) for raw, outside in rows)
+
+
+def _parts(report: str, plugin: bool = False) -> list[tuple[str, str, list[str], bool]]:
+    """``(heading, body, prose, indented)`` for each markdown heading in ``report``, in order.
+
+    ``prose`` holds the lines of ``body`` outside code fences, fence lines dropped. ``indented``
+    says that one of them was an :func:`_indented_fence` line in the report, before the body
+    lost the lead of its first line. With ``plugin``, a line is outside a code fence by
+    :func:`_block_kit_fence`, read from the start of the report; the headings are the same.
+    """
+    out: list[tuple[str, str, list[str], bool]] = []
+    heading, marked = None, []
+    fence = drawn = None
     for line in report.split("\n"):
         was, fence = fence, _next_fence(line, fence)
+        was_drawn, drawn = drawn, _block_kit_fence(line, drawn)
         match = None if (was or fence) else HEADING.match(line)
         if match:
             if heading is not None:
-                out.append((heading, "\n".join(body).strip()))
-            heading, body = match.group(1).strip(), []
+                out.append(_part(heading, marked))
+            heading, marked = match.group(1).strip(), []
         elif heading is not None:
-            body.append(line)
+            outside = (was_drawn is None and drawn is None) if plugin else (was is None and fence is None)
+            marked.append((line, outside))
     if heading is not None:
-        out.append((heading, "\n".join(body).strip()))
+        out.append(_part(heading, marked))
     return out
+
+
+def _sections(report: str) -> list[tuple[str, str]]:
+    """``(heading, body)`` for each markdown heading in ``report``, in order."""
+    return [(heading, body) for heading, body, _prose, _indented in _parts(report)]
 
 
 def _section(sections: list[tuple[str, str]], name: re.Pattern) -> str:
     return next((body for heading, body in sections if name.search(heading)), "")
 
 
-def _unfenced(text: str) -> list[str]:
-    """The lines of ``text`` outside code fences, fence lines dropped."""
-    out, fence = [], None
-    for line in text.split("\n"):
-        was, fence = fence, _next_fence(line, fence)
-        if was is None and fence is None:
-            out.append(line)
-    return out
+def _own_title(title: str) -> str:
+    """``title`` without a trailing recommended suffix of its own.
+
+    A click strips the suffix from any incident label, and could not tell a
+    title's own from the one :func:`_option_choice` adds.
+    """
+    while title.endswith(RECOMMENDED_SUFFIX):
+        title = title.removesuffix(RECOMMENDED_SUFFIX)
+    return title
 
 
 def _option_choice(letter: str, title: str, recommended: bool) -> tuple[str, str, bool]:
     """A lettered option's ``(label, reply, recommended)``; the title is clipped before the suffix, so it shows.
 
-    A title's own trailing suffix is dropped: a click strips the suffix from any
-    incident label, and could not tell that one from the one added here.
+    The label alone carries the title (:func:`_own_title`); the reply names the option by its letter.
     """
-    while title.endswith(RECOMMENDED_SUFFIX):
-        title = title.removesuffix(RECOMMENDED_SUFFIX)
-    label = OPTION_LABEL.format(title=title)
+    label = OPTION_LABEL.format(title=_own_title(title))
     if recommended:
         label = _presenter._clip(label, _presenter.BUTTON_TEXT_MAX - len(RECOMMENDED_SUFFIX)) + RECOMMENDED_SUFFIX
-    return label, OPTION_REPLY.format(letter=letter, title=title), recommended
+    return label, OPTION_REPLY.format(letter=letter), recommended
 
 
 def parse_triage(report: str) -> dict | None:
     """The headline, choices and links of a triage report, or None if it has no option.
 
-    ``choices`` are ``(label, reply, recommended)`` triples in the report's order.
+    ``a2a/lib/chatanswer/triage.go`` ports this function and :func:`chat_triage` to Go for the
+    card of an alert run, with bounds of its own; a change of the form here goes there too.
+
+    ``choices`` are ``(label, reply, recommended)`` triples in the report's order, and
+    ``titles`` holds each choice's whole title, for display. None too when the lines read as
+    prose by the presenter's fence rule and the lines read as prose by ``block_kit``'s
+    (:func:`_block_kit_fence`) give two results: such a report keeps the threaded reply.
     """
-    sections = _sections(report)
+    triage = _triage(_parts(report))
+    if triage is not None and triage != _triage(_parts(report, plugin=True)):
+        return None
+    return triage
+
+
+def _triage(parts: list[tuple[str, str, list[str], bool]]) -> dict | None:
+    """:func:`parse_triage` for one reading of the report's lines (:func:`_parts`)."""
+    sections = [(heading, body) for heading, body, _prose, _indented in parts]
     starts = [i for i, (heading, _body) in enumerate(sections) if WHAT_TO_DO.search(heading)]
     if len(starts) > 1:
         # Buttons from one section under a fold showing both would misstate the report.
         return None
     # "What to do" runs to the end of the report, so a stray `#` line cannot cut it short, and a
-    # fenced block may quote the option shape, so only prose lines count.
-    rest = "\n".join(body for _heading, body in sections[starts[0]:]) if starts else ""
-    lines = _unfenced(rest)
+    # fenced block may quote the option shape, so only prose lines count. Each line is prose or
+    # not as the pass over the whole report read it.
+    lines = [line for _heading, _body, prose, _indented in parts[starts[0]:] for line in prose] if starts else [""]
+    if starts and any(indented for _heading, _body, _prose, indented in parts[starts[0]:]):
+        # A report with such a line keeps the threaded reply.
+        return None
     what_to_do = "\n".join(lines)
     options: list[tuple[str, str]] = []
     recommended = RECOMMENDED.search(what_to_do)
@@ -309,6 +367,7 @@ def parse_triage(report: str) -> dict | None:
             options.append((letter, _presenter._plain(option.group(2))))
     choices = [_option_choice(letter, title, bool(recommended) and recommended.group(1) == letter)
                for letter, title in options]
+    titles = [_own_title(title) for _letter, title in options]
     # Fenced lines and headings count here: neither may hide an option from the guard.
     named = "\n".join(f"{heading}\n{body}" for heading, body in sections[starts[0]:]) if starts else ""
     if not set(OPTION_NAMED.findall(named)) <= seen:
@@ -322,7 +381,8 @@ def parse_triage(report: str) -> dict | None:
         fixes = [m for m in map(PROPOSED_FIX_LINE.match, lines) if m]
         if len(fixes) == 1 and len(PROPOSED_FIX_NAMED.findall(named)) == 1:
             title = _presenter._plain(fixes[0].group(1))
-            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY.format(title=title), True))
+            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY, True))
+            titles.append(title)
     if not choices:
         return None
     headline, _body = _presenter.split_answer(_section(sections, WHATS_WRONG))
@@ -330,10 +390,12 @@ def parse_triage(report: str) -> dict | None:
         return None
     fold_title = FOLD_TITLE_OPTIONS if len(choices) > 1 else FOLD_TITLE_SINGLE
     if OPENING_PULL_REQUEST.search(what_to_do):
-        choices = [choice for choice in choices if not choice[2]]
+        kept = [i for i, choice in enumerate(choices) if not choice[2]]
+        choices, titles = [choices[i] for i in kept], [titles[i] for i in kept]
     return {
         "headline": headline,
         "choices": choices,
+        "titles": titles,
         # A link the presenter would not make a button of is dropped, an overlong one included,
         # since a clipped url is a dead one; the fold still has it.
         "links": [
@@ -431,9 +493,9 @@ def drift_triage(triage: dict, report: str) -> dict:
         **triage,
         "fold_title": FOLD_TITLE_DRIFT,
         "detail": _presenter._clip(detail, _presenter.ROW_TEXT_MAX) if detail else "",
-        # Rebuilt from the reply's title: the recommended label was clipped short to fit the suffix.
-        "choices": [(_presenter._clip(reply.split(": ", 1)[-1], _presenter.BUTTON_TEXT_MAX), reply, recommended)
-                    for _label, reply, recommended in triage["choices"]],
+        # Rebuilt from the whole title: the recommended label was clipped short to fit the suffix.
+        "choices": [(_presenter._clip(title, _presenter.BUTTON_TEXT_MAX), reply, recommended)
+                    for (_label, reply, recommended), title in zip(triage["choices"], triage["titles"])],
     }
 
 
@@ -466,10 +528,11 @@ def blocks_triage(triage: dict, fold_blocks: list[dict]) -> list[dict]:
 
 
 def fallback_text(triage: dict) -> str:
-    """The headline, any detail, the links and the replies, as mrkdwn; :func:`message_text` starts with it."""
+    """The headline, any detail, the links and each reply with its option's title, as mrkdwn; :func:`message_text` starts with it."""
+    offers = [OFFER.format(reply=reply, title=title)
+              for (_label, reply, _rec), title in zip(triage["choices"], triage["titles"])]
     return _presenter.fallback_text(
-        triage["headline"], links=triage["links"], choices=[reply for _label, reply, _rec in triage["choices"]],
-        after_rows=triage.get("detail") or "",
+        triage["headline"], links=triage["links"], choices=offers, after_rows=triage.get("detail") or "",
     )
 
 

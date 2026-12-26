@@ -9,6 +9,7 @@ code that decides whether a `clusters` entry reaches the raw report."""
 import io
 import json
 import os
+import re
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -100,9 +101,11 @@ def _page(items):
 class FakeRun:
     """Answers the collector's argv like the credential proxy would."""
 
-    def __init__(self, *, credentials_rc=0, describe=DESCRIBE, fail_kinds=()):
+    def __init__(self, *, credentials_rc=0, describe=DESCRIBE, fail_kinds=(), workloads=None, governance=None):
         self.credentials_rc = credentials_rc
         self.describe = describe
+        self.workloads = WORKLOADS if workloads is None else workloads
+        self.governance = GOVERNANCE if governance is None else governance
         self.fail_kinds = set(fail_kinds)
         self.calls = []
         self.timeouts = []
@@ -121,7 +124,7 @@ class FakeRun:
             kind = path.rsplit("/", 1)[-1]
             if kind in self.fail_kinds:
                 return collector_run.Run(argv, 1, "", "Forbidden", 0.1)
-            items = WORKLOADS.get(kind, GOVERNANCE.get(kind, []))
+            items = self.workloads.get(kind, self.governance.get(kind, []))
             return collector_run.Run(argv, 0, _page(items), "", 0.1)
         raise AssertionError(f"unexpected command {argv}")
 
@@ -436,6 +439,16 @@ class SweepFile(unittest.TestCase):
                 cic.main(["--project", PROJECT, "--location", LOCATION, "--cluster", CLUSTER, "--sweep-dir", str(Path(tmp) / "sweep")])
         self.assertEqual(fake2.calls, [])
 
+    def test_a_card_from_the_environment_that_is_not_a_bare_name_is_refused(self):
+        fake = FakeRun()
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(cic, "default_run", fake), \
+                patch.dict(os.environ, {cic.SWEEP_CARD_ENV: "../t card"}), redirect_stderr(io.StringIO()):
+            sweep_dir = Path(tmp) / "sweep"
+            with self.assertRaises(SystemExit):
+                cic.main(["--project", PROJECT, "--location", LOCATION, "--cluster", CLUSTER, "--sweep-dir", str(sweep_dir)])
+            self.assertFalse(sweep_dir.exists())
+        self.assertEqual(fake.calls, [])
+
     def test_an_identity_that_is_not_a_bare_name_is_refused_before_any_read(self):
         fake = FakeRun()
         with patch.object(cic, "default_run", fake), redirect_stderr(io.StringIO()):
@@ -482,6 +495,496 @@ class Cli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(meta["gaps"]), 1)
         self.assertIn("1 gap(s)", err.getvalue())
+
+
+def _record_main(argv, fake=None):
+    """``main(argv)``'s stdout, return code and the sweep dir it was given none of."""
+    fake = fake or FakeRun()
+    out = io.StringIO()
+    with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(cic, "default_run", fake), \
+            patch.object(cic, "SWEEP_DIR", str(Path(tmp) / "INVENTORY.sweep")), patch.dict(os.environ, {cic.SWEEP_CARD_ENV: "t_card"}), \
+            patch("sys.stdout", out), redirect_stderr(io.StringIO()):
+        rc = cic.main(argv)
+        swept = (Path(tmp) / "INVENTORY.sweep").exists()
+    return out.getvalue(), rc, swept, fake
+
+
+
+def _split(manifest):
+    """A merge manifest as (collected entries by name, gate-failed reasons by name)."""
+    collected = {e["name"]: e for e in manifest["clusters"] if e["outcome"] == "collected"}
+    failed = {e["name"]: e["error"] for e in manifest["clusters"] if e["outcome"] == "gate-failed"}
+    return collected, failed
+
+RECORD_ARGV = ["--record", "--project", PROJECT, "--location", LOCATION, "--cluster", CLUSTER]
+TARGET = f"{PROJECT}/{LOCATION}/{CLUSTER}"
+
+
+class ProfileRecord(unittest.TestCase):
+    """`--record` (a child) and `--merge-records` (the parent), #5623."""
+
+    def test_record_prints_one_sealed_line_and_writes_no_sweep_file(self):
+        text, rc, swept, _ = _record_main(RECORD_ARGV)
+        self.assertEqual(rc, 0)
+        self.assertFalse(swept)
+        [line] = text.splitlines()
+        self.assertTrue(line.startswith(cic.RECORD_PREFIX))
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        meta, _ = _collect()
+        want = {k: v for k, v in json.loads(json.dumps(meta)).items() if k in cic.RECORD_INVENTORY_KEYS}
+        rank = {sev: i for i, sev in enumerate(cic.SEVERITY_ORDER)}
+        grade = {sev: i for i, sev in enumerate((cic.DOCUMENT_CRITICAL, cic.DOCUMENT_MAJOR, cic.DOCUMENT_MINOR))}
+        want["findings"] = sorted(
+            ({k: v for k, v in f.items() if k != "recommendation"} for f in want["findings"]),
+            key=lambda f: (grade[cic.candidate_severity(f)], rank[f["severity"]]),
+        )
+        coverage = inventory.pop("coverage")
+        self.assertEqual(inventory, want)
+        # Every read answered on this Standard cluster: each check ran, on the read that decided it.
+        self.assertEqual([e["check"] for e in coverage["run"]], list(cic.ROSTER))
+        self.assertEqual((coverage["not_applicable"], coverage["unevaluated"]), ([], []))
+        by_check = {e["check"]: e for e in coverage["run"]}
+        self.assertTrue(by_check["shielded-nodes"]["command"].startswith("gcloud container clusters describe"))
+        self.assertIn("deployments", by_check["probes-startup"]["command"])
+        self.assertIn("resourcequotas", by_check["no-resourcequota"]["command"])
+        self.assertEqual(by_check["no-otel-collector"]["command"], by_check["probes-startup"]["command"])
+        self.assertNotEqual(inventory["findings"], meta["findings"], "the fixture should exercise the severity order")
+        # The parent's object is the hand-off's: the same validators take it.
+        self.assertTrue(bootstrap_handoff._named(inventory))
+        self.assertEqual(bootstrap_handoff._malformed(inventory), [])
+
+    def test_record_takes_no_file_flag(self):
+        for extra in (["--out", "x.json"], ["--sweep-dir", "d"], ["--sweep-id", "t_x"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                _record_main(RECORD_ARGV + extra)
+
+    def test_record_needs_its_cluster(self):
+        with self.assertRaises(SystemExit):
+            _record_main(["--record", "--project", PROJECT, "--location", LOCATION])
+
+    def test_record_text_is_redacted_and_escaped_before_its_seal(self):
+        token = "ghp" + "_" + "A" * 36  # built here, so no token shape sits in the source
+        meta, _ = _collect()
+        meta["findings"][0]["workload"] = f"app-{token}"
+        meta["findings"][0]["issue"] = "a <!-- hidden --> note"
+        line = cic.seal_record(cic.inventory_record(meta))
+        self.assertNotIn(token, line)
+        self.assertNotIn("<!--", line)
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        self.assertTrue(any("[redacted" in f["workload"] for f in inventory["findings"]))
+
+    def test_a_record_past_the_cap_is_cut_to_fit_with_a_gap(self):
+        meta, _ = _collect()
+        row = dict(meta["findings"][0])
+        meta["findings"] = [dict(row, workload=f"job-{i:05d}") for i in range(2000)]
+        line = cic.seal_record(cic.inventory_record(meta))
+        self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        [gap] = [g for g in inventory["gaps"] if g.startswith("findings: ")]
+        self.assertIn("so the record fits a child's result's cap", gap)
+
+    def test_a_cut_record_keeps_its_most_severe_findings(self):
+        meta, _ = _collect()
+        base = dict(meta["findings"][0])
+        low = [dict(base, severity=cic.SEVERITY_LOW, workload=f"low-{i:05d}") for i in range(1500)]
+        high = [dict(base, severity=cic.SEVERITY_HIGH, workload=f"high-{i}") for i in range(3)]
+        meta["workloads"] = []
+        meta["findings"] = low + high  # the collector appends credential findings last
+        inventory, reason = cic.parse_record(cic.seal_record(cic.inventory_record(meta))[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        kept = inventory["findings"]
+        self.assertLess(len(kept), len(low) + len(high))
+        self.assertEqual([f["workload"] for f in kept[:3]], ["high-0", "high-1", "high-2"])
+        [gap] = [g for g in inventory["gaps"] if g.startswith("findings: ")]
+        self.assertEqual(int(gap.split()[1]), len(low) + len(high) - len(kept))
+
+    def test_a_cut_record_keeps_a_critical_finding_ahead_of_major_ones(self):
+        meta, _ = _collect()
+        base = dict(meta["findings"][0])
+        major = [dict(base, check="added-capabilities", severity=cic.SEVERITY_HIGH, workload=f"cap-{i:05d}") for i in range(1500)]
+        critical = [dict(base, check=cic.CHECK_STATIC_SA_KEY, severity=cic.SEVERITY_HIGH, workload=f"key-{i}") for i in range(3)]
+        meta["workloads"] = []
+        meta["findings"] = major + critical  # static-key findings come after the workload findings
+        inventory, reason = cic.parse_record(cic.seal_record(cic.inventory_record(meta))[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        kept = inventory["findings"]
+        self.assertLess(len(kept), len(major) + len(critical))
+        self.assertEqual([f["workload"] for f in kept[:3]], ["key-0", "key-1", "key-2"])
+
+    def test_a_record_too_long_to_cut_prints_nothing_and_says_why(self):
+        huge = dict(DESCRIBE, nodePools=[dict(DESCRIBE["nodePools"][0], name=f"pool-{i:05d}") for i in range(3000)])
+        err = io.StringIO()
+        out = io.StringIO()
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(cic, "default_run", FakeRun(describe=huge)), \
+                patch("sys.stdout", out), redirect_stderr(err):
+            rc = cic.main(RECORD_ARGV)
+        self.assertEqual(rc, cic.EXIT_RECORD_TOO_LONG)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("no record printed", err.getvalue())
+
+    def test_coverage_counts_only_checks_whose_reads_answered(self):
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(fail_kinds={"resourcequotas"}), reads=reads)
+        coverage = cic.check_coverage(reads)
+        self.assertEqual(coverage["unevaluated"], [{"check": "no-resourcequota", "reason": "the governance read did not answer (see the gaps)"}])
+        self.assertEqual(len(coverage["run"]), len(cic.ROSTER) - 1)
+        self.assertEqual(reads[cic.READ_GOVERNANCE]["ok"], False)
+
+    def test_coverage_with_no_credentials_runs_only_the_topology_checks(self):
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(credentials_rc=1), reads=reads)
+        coverage = cic.check_coverage(reads)
+        self.assertEqual({e["check"] for e in coverage["run"]}, {"shielded-nodes", "datapath-provider", "managed-prometheus", "no-autoupgrade"})
+        self.assertNotIn(cic.READ_WORKLOADS, reads)
+
+    def test_autopilot_takes_the_node_checks_out_as_not_applicable(self):
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(describe=dict(DESCRIBE, autopilot={"enabled": True})), reads=reads)
+        coverage = cic.check_coverage(reads)
+        self.assertEqual([e["check"] for e in coverage["not_applicable"]], list(cic.STANDARD_ONLY_CHECKS))
+
+    def test_a_coverage_that_misstates_a_check_is_refused(self):
+        meta, _ = _collect()
+        good = cic.check_coverage({n: {"command": "c", "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)})
+        for name, coverage in (
+            ("a check missing", {**good, "run": good["run"][1:]}),
+            ("a check twice", {**good, "unevaluated": [{"check": good["run"][0]["check"], "reason": "x"}]}),
+            ("a failed read counted as run", {**good, "run": [{**good["run"][0], "rc": 1}] + good["run"][1:]}),
+            ("an unknown part", {**good, "skipped": []}),
+        ):
+            with self.subTest(name):
+                line = cic.seal_record(cic.inventory_record(meta, coverage))
+                inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+                self.assertIsNone(inventory)
+                self.assertIn("coverage", reason)
+
+    def test_a_cut_record_counts_its_coverage_in_the_budget(self):
+        meta, _ = _collect()
+        row = dict(meta["findings"][0])
+        meta["findings"] = [dict(row, workload=f"job-{i:05d}") for i in range(2000)]
+        long_command = "kubectl get --raw /apis/apps/v1/deployments?limit=500 " + "x" * 600
+        reads = {n: {"command": long_command, "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
+        inventory, reason = cic.parse_record(line[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        self.assertTrue(any(g.startswith("findings: ") for g in inventory["gaps"]))
+
+    def test_an_unreachable_cluster_is_a_record_with_its_gap(self):
+        text, rc, _, _ = _record_main(RECORD_ARGV, FakeRun(credentials_rc=1))
+        self.assertEqual(rc, 0)
+        inventory, reason = cic.parse_record(text.strip()[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+        self.assertEqual(len(inventory["gaps"]), 1)
+
+    def test_the_merge_takes_one_good_record_per_cluster_and_gaps_the_rest(self):
+        meta, _ = _collect()
+        good = cic.seal_record(cic.inventory_record(meta))
+        other = cic.seal_record(cic.inventory_record(dict(meta, cluster="other-c")))
+        changed = good.replace(f'"cluster":"{CLUSTER}"', '"cluster":"seeded-d"', 1)
+        self.assertNotEqual(changed, good)
+        t = lambda name: f"{PROJECT}/{LOCATION}/{name}"  # noqa: E731
+        merged = cic.merge_records([
+            (t("ok"), "The line above is the record.\n" + cic.seal_record(cic.inventory_record(dict(meta, cluster="ok"))) + "\nDone."),
+            (t("none"), "I could not run it."),
+            (t("two"), good + "\n" + good),
+            (t("wrong"), other),
+            (t(CLUSTER), changed),
+            (t("cut"), good[: len(good) // 2]),
+        ])
+        self.assertEqual(merged["audit"], "onboarding")
+        collected, failed = _split(merged)
+        self.assertEqual(list(collected), [t("ok")])
+        self.assertEqual(failed, {
+            t("none"): "the child's result carried no record",
+            t("two"): "the child's result carried 2 records, not one",
+            t("wrong"): "the record names another cluster than the one its child was delegated",
+            t(CLUSTER): "the record failed its digest check (changed or cut short on the way)",
+            t("cut"): "the record is not JSON (cut short on the way?)",
+        })
+
+    def test_a_collected_entry_carries_the_reads_that_ran_and_their_findings(self):
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(fail_kinds={"resourcequotas"}), reads=reads)
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        [entry] = cic.merge_records([(TARGET, line)])["clusters"]
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertNotIn("no-resourcequota", [c["check"] for c in entry["commands"]])
+        self.assertEqual([c["check"] for c in entry["checks_unevaluated"]], ["no-resourcequota"])
+        self.assertTrue(all(c["rc"] == 0 for c in entry["commands"]))
+        self.assertIn("governance", entry["limitations"].lower() + entry["checks_unevaluated"][0]["reason"])
+        self.assertTrue(entry["candidates"])
+        commands = {c["check"]: c["command"] for c in entry["commands"]}
+        for candidate in entry["candidates"]:
+            self.assertEqual(candidate["command"], commands[candidate["check"]])
+            self.assertEqual(candidate["cluster"], TARGET)
+        severities = {c["check"]: c["severity"] for c in entry["candidates"]}
+        self.assertEqual(severities["static-sa-key"], "critical")
+        self.assertEqual(severities["added-capabilities"], "major")
+        self.assertEqual(severities["probes-startup"], "minor")
+        self.assertTrue(entry["notes"].startswith("GKE 1.34"))
+
+    def test_two_results_for_one_cluster_count_as_neither(self):
+        meta, _ = _collect()
+        good = cic.seal_record(cic.inventory_record(meta))
+        merged = cic.merge_records([(TARGET, good), (TARGET, good)])
+        self.assertEqual(_split(merged), ({}, {TARGET: "the parent holds two results for this cluster"}))
+
+    def test_a_resealed_record_of_the_wrong_shape_is_refused(self):
+        meta, _ = _collect()
+        body = cic.inventory_record(meta)
+        for name, broken in (
+            ("extra key", {**body, "note": "x"}),
+            ("extra inventory key", {**body, "inventory": {**body["inventory"], "sweep_id": "t"}}),
+            ("inventory names another cluster", {**body, "inventory": {**body["inventory"], "cluster": "other"}}),
+            ("findings not objects", {**body, "inventory": {**body["inventory"], "findings": ["x"]}}),
+            ("gaps not text", {**body, "inventory": {**body["inventory"], "gaps": [1]}}),
+            ("old version", {**body, "version": 0}),
+            # A version-1 child carried the rows and no finding's kind or pool.
+            ("version 1", {**body, "version": 1}),
+            ("version 1's rows", {**body, "inventory": {**body["inventory"], "workloads": [], "namespace_governance": []}}),
+        ):
+            with self.subTest(name):
+                inventory, reason = cic.parse_record(cic.seal_record(broken)[len(cic.RECORD_PREFIX):], TARGET)
+                self.assertIsNone(inventory)
+                self.assertTrue(reason)
+
+    def test_merge_records_reads_no_cluster_and_prints_the_merge(self):
+        meta, _ = _collect()
+        with TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "child.txt"
+            saved.write_text(cic.seal_record(cic.inventory_record(meta)) + "\n", encoding="utf-8")
+            text, rc, swept, fake = _record_main(["--merge-records", f"{TARGET}={saved}", f"{PROJECT}/{LOCATION}/gone={Path(tmp) / 'missing.txt'}"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(swept)
+        self.assertEqual(fake.calls, [])
+        merged = json.loads(text)
+        collected, failed = _split(merged)
+        self.assertEqual(list(collected), [TARGET])
+        self.assertEqual(failed, {f"{PROJECT}/{LOCATION}/gone": "the child's result carried no record"})
+
+    def test_the_allowlist_entry_is_this_record_in_its_exact_form(self):
+        """verbatim-results.json returns `--record`'s line verbatim only in
+        the form the onboarding prompt gives, with the names the argument
+        guard takes; a file flag or anything appended takes it off the list."""
+        entries = json.loads((Path(__file__).parent / "verbatim-results.json").read_text())["commands"]
+        [entry] = [e for e in entries if e["script"].endswith("/cluster_inventory_collect.py")]
+        self.assertEqual((entry["flag"], entry["prefix"]), ("--record", cic.RECORD_PREFIX))
+        name = cic.IDENTITY_COMPONENT_RE.pattern
+        self.assertEqual(entry["args"], f"--record --project {name} --location {name} --cluster {name}")
+        exact = re.compile(f"(?:{entry['args']})")
+        self.assertTrue(exact.fullmatch(" ".join(RECORD_ARGV)))
+        for argv in (RECORD_ARGV + ["--out", "x"], RECORD_ARGV[1:] + ["--record"], ["--merge-records", f"{TARGET}=f"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(exact.fullmatch(" ".join(argv)))
+
+    def test_the_roster_is_the_onboarding_streams(self):
+        import audit_report  # noqa: PLC0415
+        self.assertEqual(cic.ROSTER, audit_report.AUDITS[cic.MANIFEST_AUDIT].checks)
+        self.assertEqual(set(cic.CHECK_READS), set(cic.ROSTER))
+        self.assertLessEqual(
+            {cic.DOCUMENT_CRITICAL, cic.DOCUMENT_MAJOR, cic.DOCUMENT_MINOR}, set(audit_report.SEVERITIES)
+        )
+
+    def test_audit_report_drafts_a_valid_document_from_the_merge(self):
+        """The merge is a collector manifest audit_report takes: `draft`
+        (`assemble --manifest-file`) builds a document the validator passes
+        once each recommendation is filled, a failed child a skipped cluster."""
+        import audit_report  # noqa: PLC0415
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(fail_kinds={"resourcequotas"}), reads=reads)
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        manifest = cic.merge_records([(TARGET, line), (f"{PROJECT}/{LOCATION}/gone", "")])
+        document = audit_report.draft_findings(manifest, cic.MANIFEST_AUDIT)
+        [cluster] = document["scope"]["clusters"]
+        self.assertEqual(cluster["name"], TARGET)
+        self.assertNotIn("no-resourcequota", [c["check"] for c in cluster["checks_run"]])
+        self.assertIn("no-resourcequota", cluster["limitations"])
+        self.assertEqual(document["scope"]["skipped"], [{"cluster": f"{PROJECT}/{LOCATION}/gone", "reason": "the child's result carried no record"}])
+        self.assertTrue(document["findings"])
+        for finding in document["findings"]:
+            finding["recommendation"] = {"action": "Fix it.", "rationale": "B 2 x L 1 x (2 + 2) x C 0.9 = 7", "risk": "Low."}
+        audit_report.validate_findings(document, cic.MANIFEST_AUDIT)
+
+    def test_a_well_sealed_record_the_document_refuses_gate_fails_only_its_cluster(self):
+        """The digest proves a record arrived as written, not that it is well
+        formed: a record whose findings the document's validator refuses is its
+        own cluster's gate-failed entry, and its peers' document still drafts."""
+        import audit_report  # noqa: PLC0415
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(PROJECT, LOCATION, CLUSTER, run=FakeRun(), reads=reads)
+        coverage = cic.check_coverage(reads)
+        self.assertTrue(coverage["run"])
+        t = lambda name: f"{PROJECT}/{LOCATION}/{name}"  # noqa: E731
+        twice = cic.inventory_record(dict(meta, cluster="twice"), coverage)
+        twice["inventory"]["findings"] = twice["inventory"]["findings"][:1] * 2
+        bad_command = cic.inventory_record(dict(meta, cluster="bad-command"), coverage)
+        bad_command["coverage"]["run"][0]["command"] = "echo trust me"
+        # A finding whose check is not text fails building the manifest entry itself.
+        list_check = cic.inventory_record(dict(meta, cluster="list-check"), coverage)
+        list_check["inventory"]["findings"] = [dict(list_check["inventory"]["findings"][0], check=[])]
+        merged = cic.merge_records([
+            (t("ok"), cic.seal_record(cic.inventory_record(dict(meta, cluster="ok"), coverage))),
+            (t("twice"), cic.seal_record(twice)),
+            (t("bad-command"), cic.seal_record(bad_command)),
+            (t("list-check"), cic.seal_record(list_check)),
+        ])
+        collected, failed = _split(merged)
+        self.assertEqual(sorted(collected), [t("ok")])
+        self.assertEqual(sorted(failed), [t("bad-command"), t("list-check"), t("twice")])
+        for name in ("bad-command", "list-check", "twice"):
+            self.assertTrue(failed[t(name)].startswith("the record's findings would not pass the findings document's checks: "), failed[t(name)])
+        document = audit_report.draft_findings(merged, cic.MANIFEST_AUDIT)
+        audit_report.validate_findings(audit_report._with_pending_recommendations(document), cic.MANIFEST_AUDIT)
+
+    def test_a_read_that_passed_its_gate_but_exited_nonzero_runs_no_check(self):
+        reads = {n: {"command": "kubectl get --raw /x", "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
+        reads[cic.READ_GOVERNANCE]["rc"] = 1
+        coverage = cic.check_coverage(reads)
+        self.assertEqual(coverage["unevaluated"], [{"check": "no-resourcequota", "reason": "the governance read did not answer (see the gaps)"}])
+        meta, _ = _collect()
+        inventory, reason = cic.parse_record(cic.seal_record(cic.inventory_record(meta, coverage))[len(cic.RECORD_PREFIX):], TARGET)
+        self.assertEqual(reason, "")
+
+    def test_merge_records_out_writes_the_manifest_whole_or_not_at_all(self):
+        meta, _ = _collect()
+        with TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "child.txt"
+            saved.write_text(cic.seal_record(cic.inventory_record(meta)) + "\n", encoding="utf-8")
+            out = Path(tmp) / "manifest.json"
+            text, rc, _, _ = _record_main(["--merge-records", f"{TARGET}={saved}", "--out", str(out)])
+            self.assertEqual((rc, text), (0, ""))
+            self.assertEqual(json.loads(out.read_text())["audit"], "onboarding")
+            self.assertEqual([p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")], [])
+            blocked = Path(tmp) / "blocked"
+            blocked.write_text("a file, not a directory")
+            text, rc, _, _ = _record_main(["--merge-records", f"{TARGET}={saved}", "--out", str(blocked / "manifest.json")])
+            self.assertEqual((rc, text), (cic.EXIT_WRITE_FAILED, ""))
+            self.assertFalse((blocked / "manifest.json").exists())
+
+    def test_a_candidates_impact_is_its_area_not_its_issue_again(self):
+        meta, _ = _collect()
+        [entry] = cic.merge_records([(TARGET, cic.seal_record(cic.inventory_record(meta, cic.check_coverage(
+            {n: {"command": "kubectl get --raw /x", "rc": 0, "ok": True} for n in (cic.READ_TOPOLOGY, cic.READ_WORKLOADS, cic.READ_GOVERNANCE)}
+        ))))])["clusters"]
+        for candidate in entry["candidates"]:
+            self.assertNotEqual(candidate["impact"], candidate["excerpt"])
+            self.assertIn(candidate["impact"], cic.AREA_IMPACT.values())
+
+    def test_merge_records_takes_no_other_flag_and_only_target_file_pairs(self):
+        for argv in (
+            ["--merge-records", f"{TARGET}=f", "--project", PROJECT],
+            ["--merge-records", "not-a-target=f"],
+            ["--merge-records", f"{TARGET}"],
+            ["--merge-records", f"{TARGET}=f", "--record"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                _record_main(argv)
+
+    def test_two_pools_and_a_cross_kind_name_clash_draft_a_valid_document(self):
+        """Two node pools with auto-upgrade off, and a Deployment and a Job of
+        one name in one namespace, are four findings with four ids: the
+        validator refuses a whole document over an id derived twice."""
+        import audit_report  # noqa: PLC0415
+        pool = DESCRIBE["nodePools"][0]
+        describe = dict(DESCRIBE, nodePools=[dict(pool, name="pool-a"), dict(pool, name="pool-b")])
+        workloads = {
+            "deployments": [_workload("Deployment", "shop", "web", startup=False)],
+            "jobs": [_workload("Job", "shop", "web", startup=False)],
+        }
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(
+                PROJECT, LOCATION, CLUSTER, run=FakeRun(describe=describe, workloads=workloads), reads=reads
+            )
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        manifest = cic.merge_records([(TARGET, line)])
+        document = audit_report.draft_findings(manifest, cic.MANIFEST_AUDIT)
+        for finding in document["findings"]:
+            finding["recommendation"] = {"action": "Fix it.", "rationale": "B 2 x L 1 x (2 + 2) x C 0.9 = 7", "risk": "Low."}
+        audit_report.validate_findings(document, cic.MANIFEST_AUDIT)
+        objects = sorted(f["object"] for f in document["findings"] if f["check"] in ("no-autoupgrade", "probes-startup"))
+        self.assertEqual(objects, ["Deployment/web", "Job/web", "NodePool/pool-a", "NodePool/pool-b"])
+        rows = sorted(
+            audit_report.summary_row(f, cic.MANIFEST_AUDIT) for f in document["findings"] if f["check"] == "no-autoupgrade"
+        )
+        self.assertEqual([r.split(": ", 1)[1] for r in rows], [
+            "pool-a node pool has auto-upgrade off", "pool-b node pool has auto-upgrade off",
+        ])
+        probes = [audit_report.summary_row(f, cic.MANIFEST_AUDIT) for f in document["findings"] if f["check"] == "probes-startup"]
+        self.assertEqual([r.split(": ", 1)[1] for r in probes], ["web has no startup probe"] * 2)
+
+    def _many_namespaces_entry(self, count):
+        """The merge's entry for a cluster of ``count`` namespaces, each with
+        no quota and a NET_ADMIN Deployment: a high finding and a low one each."""
+        namespaces = [f"team-{i:04d}" for i in range(count)]
+        workloads = {"deployments": [_workload("Deployment", ns, "app", add=["NET_ADMIN"]) for ns in namespaces]}
+        governance = {"namespaces": [{"kind": "Namespace", "metadata": {"name": ns}} for ns in namespaces]}
+        reads = {}
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            meta = cic.collect_cluster_inventory(
+                PROJECT, LOCATION, CLUSTER, run=FakeRun(workloads=workloads, governance=governance), reads=reads
+            )
+        line = cic.seal_record(cic.inventory_record(meta, cic.check_coverage(reads)))
+        self.assertLessEqual(len(line[len(cic.RECORD_PREFIX):].encode()), cic.RECORD_MAX_BYTES)
+        [entry] = cic.merge_records([(TARGET, line)])["clusters"]
+        self.assertEqual(entry["outcome"], "collected")
+        return entry
+
+    def test_a_record_of_many_namespaces_keeps_every_high_finding(self):
+        """The record carries the findings, not the workload and governance
+        rows no merge reads, so on 200 namespaces every high finding reaches
+        the manifest and only low ones are cut."""
+        count = 200
+        entry = self._many_namespaces_entry(count)
+        added = [c for c in entry["candidates"] if c["check"] == "added-capabilities"]
+        self.assertEqual(len({c["namespace"] for c in added}), count)
+        self.assertIn("findings: ", entry["limitations"])
+
+    def test_a_record_too_full_for_its_high_findings_cuts_no_high_before_a_low(self):
+        """The reviewer's 600 namespaces: more high findings than 48 KiB holds.
+        The cut takes every low one first, then highs from the end, and the
+        gap counts them; the rows no merge reads used to leave nine findings."""
+        count = 600
+        entry = self._many_namespaces_entry(count)
+        kept = entry["candidates"]
+        self.assertEqual({c["check"] for c in kept}, {"added-capabilities"})
+        self.assertGreater(len(kept), count // 3)
+        [cut] = [g for g in entry["limitations"].split("; ") if g.startswith("findings: ")]
+        _, cut_count, _, total, *_ = cut.split()
+        self.assertGreater(int(total), 2 * count)
+        self.assertEqual(int(cut_count) + len(kept), int(total))
+
+    def test_a_record_carries_only_what_the_merge_reads(self):
+        meta, _ = _collect()
+        body = cic.inventory_record(meta)
+        self.assertEqual(set(body["inventory"]), cic.RECORD_INVENTORY_KEYS)
+        self.assertNotIn("workloads", body["inventory"])
+        self.assertNotIn("namespace_governance", body["inventory"])
+        self.assertTrue(body["inventory"]["findings"])
+        for finding in body["inventory"]["findings"]:
+            self.assertNotIn("recommendation", finding)
+
+    def test_record_logs_the_redacted_gaps(self):
+        token = "ghp" + "_" + "B" * 36  # built here, so no token shape sits in the source
+        meta, _ = _collect()
+        meta["gaps"] = [f"cluster description: `gcloud ...` failed (rc=1): {token}"]
+        err = io.StringIO()
+        with patch.object(cic, "collect_cluster_inventory", lambda *a, **k: json.loads(json.dumps(meta))), \
+                patch("sys.stdout", io.StringIO()), redirect_stderr(err):
+            rc = cic.main(RECORD_ARGV)
+        self.assertEqual(rc, 0)
+        self.assertIn("cluster description", err.getvalue())
+        self.assertNotIn(token, err.getvalue())
 
 
 if __name__ == "__main__":

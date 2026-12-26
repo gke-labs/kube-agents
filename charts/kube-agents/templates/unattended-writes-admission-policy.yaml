@@ -1,0 +1,65 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/unattended-writes-policy.yaml — do not edit by hand; run `make chart-sync`.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-unattended-writes
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["platformagents"]
+  variables:
+    - name: newList
+      expression: >-
+        has(object.spec) && has(object.spec.schedules) && has(object.spec.schedules.unattendedWrites) ?
+        object.spec.schedules.unattendedWrites : []
+    - name: oldList
+      expression: >-
+        request.operation == 'UPDATE' && has(oldObject.spec) && has(oldObject.spec.schedules) &&
+        has(oldObject.spec.schedules.unattendedWrites) ? oldObject.spec.schedules.unattendedWrites : []
+    - name: unchecked
+      expression: >-
+        variables.newList.filter(e, !variables.oldList.exists(o,
+            o.name == e.name && has(o.setBy) && has(e.setBy) && o.setBy == e.setBy &&
+            (has(o.families) ? o.families : []).all(f, f in (has(e.families) ? e.families : [])) &&
+            (has(e.families) ? e.families : []).all(f, f in (has(o.families) ? o.families : [])) &&
+            (has(o.repositories) ? o.repositories : []) == (has(e.repositories) ? e.repositories : [])) &&
+          !(has(e.setBy) && e.setBy == request.userInfo.username))
+    - name: isWebConsole
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.split(':').size() == 4 &&
+        request.userInfo.username.split(':')[2] == request.namespace &&
+        request.userInfo.username.split(':')[3].endsWith('-web-console')
+  validations:
+    - expression: "!variables.isWebConsole || variables.newList == variables.oldList"
+      message: "the web console may not change spec.schedules.unattendedWrites on a PlatformAgent"
+      reason: Forbidden
+    - expression: "size(variables.unchecked) == 0"
+      message: "a new or changed entry of spec.schedules.unattendedWrites must carry the requester's user name in setBy"
+      messageExpression: >-
+        'spec.schedules.unattendedWrites: the entry ' + string(variables.unchecked[0].name) +
+        ' is new or changed and its setBy is ' +
+        (has(variables.unchecked[0].setBy) ? '"' + string(variables.unchecked[0].setBy) + '"' : 'not set') +
+        ', but the requester is "' + request.userInfo.username +
+        '"; setBy must be the user name of the account that makes the write'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-unattended-writes
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-unattended-writes
+  validationActions: ["Deny"]
+{{- end }}

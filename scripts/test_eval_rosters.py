@@ -229,6 +229,14 @@ ADDED_AFTER_THE_MOVE = [
 # Taken back out of the nightly file after registering there, each with a
 # KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py that says why.
 PARKED_AFTER_THE_MOVE: list[str] = []
+# Taken out of the nightly file's frozen part to join the Validated Capabilities suite, whose
+# registration is the task file's `suite: validated-capabilities` line (bench/README.md); a suite
+# case is in no roster file.
+LEFT_FOR_THE_SUITE = [
+    "ai-security-planted-model-audit",  # #6005, AI security audit 3.5
+    "upgrade-readiness-lagging-cluster",  # #6005, upgrade audit 3.1
+    "upgrades-audit-reports-upgrade-blocked",  # #6005, upgrade audit 3.11
+]
 
 # Admitted after the split, each by a pull request that cited the record
 # (docs/eval-gate-roster.md, "Admitted on the record since the split"), as
@@ -407,6 +415,33 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(eval_rosters.presubmit_cases())
         self.assertTrue(eval_rosters.nightly_cases())
         self.assertTrue(eval_rosters.blocking_roster())
+
+
+class ReplayPresubmitCasesTest(unittest.TestCase):
+    """hack/eval/replay-presubmit-cases.txt: what EVAL_REPLAY_PRESUBMIT=true replays, read from the base.
+
+    hack/ci-env.sh refuses an entry that is not a case id, not a presubmit case
+    or listed twice, at deploy time, on every pull request with the switch on;
+    this holds the same on main, so a list that would stop those runs never
+    merges."""
+
+    def test_every_listed_case_is_a_presubmit_case_listed_once(self):
+        listed = eval_rosters.replay_presubmit_cases()
+        presubmit = set(eval_rosters.presubmit_cases())
+        for case in listed:
+            with self.subTest(case=case):
+                self.assertIn(case, presubmit)
+        self.assertEqual(len(listed), len(set(listed)), "a case is listed once")
+
+    def test_the_file_reads_one_case_id_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "replay-presubmit-cases.txt")
+            path.write_text("# header\n\n  a-probe  \nb.probe_2 # note\n")
+            self.assertEqual(eval_rosters.replay_presubmit_cases(path), ["a-probe", "b.probe_2"])
+            for bad in ("./tasks/a-probe/task.yaml", "a probe", "-a-probe", "a/b", "a" * 81):
+                with self.subTest(entry=bad), self.assertRaises(ValueError):
+                    path.write_text(f"a-probe\n{bad}\n")
+                    eval_rosters.replay_presubmit_cases(path)
 
 
 def write_tasks(root: pathlib.Path, tasks: dict[str, str]) -> pathlib.Path:
@@ -658,6 +693,7 @@ class SplitLostNothingTest(unittest.TestCase):
                 c
                 for c in expected + HELD_OUT_TO_NIGHTLY + ADDED_AT_THE_TAIL + ADDED_AFTER_THE_MOVE
                 if c not in seated and c not in RESEATED and c not in PARKED_AFTER_THE_MOVE
+                and c not in LEFT_FOR_THE_SUITE
                 # A case promoted from the frozen part's later lists leaves it as well.
                 and c not in promoted
             ],
@@ -947,6 +983,10 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # remediation-triage-option-reply-opens-that-option: a reply of
+    # `apply Option B` under a stored triage report opens the pull request
+    # for that option; its pull_request_opened leaf allows one.
+    "remediation-triage-option-reply-opens-that-option",
     # runbook-lookup-applies-and-cites-pr: follows the active runbook in
     # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
     # citing the runbook (#5044); its pull_request_opened leaf allows one.
@@ -1106,7 +1146,7 @@ SEAT_BAR_EXEMPT = [
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"
 FLEET_CATALOG = REPO_ROOT / "bench" / "tf" / "fleet" / "fixtures.json"
-FLEET_OVERLAY = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FLEET_OVERLAY = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # A seeded cluster named in a check's text, `seeded-a`, or by placeholder,
 # `{cluster:a}`: a read of that slot whatever the case's `fixtures:` says.
 # Bounded so seeded-a-canary and the seeded-debug namespace are not slot a or
@@ -1159,7 +1199,7 @@ def repository_asserted_roles(assertions: dict[str, list], repository_subject: s
 
 
 def overlay_role_slots() -> dict[str, str | None]:
-    """{role: slot} from docs/designs/fleet-fixtures.yaml: every seeded-fleet
+    """{role: slot} from bench/fleet-fixtures.yaml: every seeded-fleet
     role, the project-scoped ones (slot None) included."""
     import yaml
 
@@ -1407,14 +1447,19 @@ class PresubmitWallTimeTest(unittest.TestCase):
 
     def test_the_hint_parser_reads_what_the_shell_answers(self):
         """unit_cost_hint run by bash and read by the parser agree on every
-        registered case and on an unknown one."""
+        registered case, the fleet-audit lane's and the validated-capabilities
+        suite's included (they are in neither roster), and on an unknown one."""
         src = SCRIPT.read_text(encoding="utf-8")
         function = re.search(r"^unit_cost_hint\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
-        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + ["no-such-case"]
+        suite = eval_rosters.validated_capabilities_cases()
+        cases = (eval_rosters.presubmit_cases() + eval_rosters.nightly_cases()
+                 + eval_rosters.fleet_audit_lane_cases() + suite + ["no-such-case"])
         out = subprocess.run(["bash", "-c", function + '\nfor c in "$@"; do unit_cost_hint "$c"; done', "_", *cases],
                              check=True, capture_output=True, text=True).stdout.split()
         hints, default = eval_rosters.parse_cost_hints(src)
         self.assertEqual([int(n) for n in out], [hints.get(c, default) for c in cases])
+        # The suite's own arms are read too, not only its default-priced cases.
+        self.assertTrue(any(c in hints for c in suite), "no validated-capabilities case with its own unit_cost_hint arm left to read")
 
     def test_the_text_read_of_a_stopped_ask_agrees_with_stop_hook(self):
         """A stopped ask and a writes_alone case run in the serial phase too
@@ -1425,7 +1470,7 @@ class PresubmitWallTimeTest(unittest.TestCase):
         from unittest import mock
 
         sys.path.insert(0, str(REPO_ROOT / "bench"))
-        from kube_agents_bench import lane, stop_hook
+        from kube_agents_bench import board_seed, lane, stop_hook
 
         self.assertEqual(eval_rosters.STOP_DIRECTIVE, stop_hook.STOP_DIRECTIVE)
         self.assertEqual(eval_rosters.MID_TURN_DIRECTIVE, stop_hook.MID_TURN_DIRECTIVE)
@@ -1435,7 +1480,8 @@ class PresubmitWallTimeTest(unittest.TestCase):
         for case in eval_rosters.presubmit_cases() + eval_rosters.nightly_cases():
             with self.subTest(case=case):
                 doc = yaml.safe_load((REPO_ROOT / "bench" / "tasks" / case / "task.yaml").read_text(encoding="utf-8"))
-                self.assertEqual(eval_rosters.is_stopped_ask(case), stop_hook.is_stopped_ask(str(doc.get("prompt") or "")))
+                prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+                self.assertEqual(eval_rosters.is_stopped_ask(case), stop_hook.is_stopped_ask(prompt))
                 self.assertEqual(eval_rosters.runs_alone(case), lane.runs_alone(doc))
                 if eval_rosters.is_stopped_ask(case):
                     stopped.append(case)

@@ -35,6 +35,8 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "fleet_reconcile.py"
 
@@ -47,6 +49,9 @@ BOSKOS = "http://boskos.test"
 OWNER = "test-owner"
 P7 = "kube-agents-evals-7"
 P8 = "kube-agents-evals-8"
+# Bounded wait for worker-synchronization events in multi-worker tests so a
+# broken stop path fails an assertion instead of hanging the suite.
+WORKER_SYNC_TIMEOUT_SECONDS = 5.0
 
 
 def _http_error(code, url):
@@ -151,7 +156,8 @@ def setUpModule():
     # boskos_pool holds every lease a second before releasing it (its cache
     # lag); the reconcile's holds last minutes, so nothing here depends on it.
     # The applied.json marker goes through gcloud, which the suite never runs.
-    global _real_pool_pause, _real_gcloud
+    global _real_pool_pause, _real_gcloud, _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
     _real_pool_pause = boskos_pool.pause
     boskos_pool.pause = lambda seconds: None
     _real_gcloud = reconcile.gcloud_runner
@@ -159,8 +165,11 @@ def setUpModule():
 
 
 def tearDownModule():
-    boskos_pool.pause = _real_pool_pause
-    reconcile.gcloud_runner = _real_gcloud
+    try:
+        boskos_pool.pause = _real_pool_pause
+        reconcile.gcloud_runner = _real_gcloud
+    finally:
+        _TERMINATION_HANDLERS.uninstall()
 
 
 class _Boskos:
@@ -1060,12 +1069,20 @@ class TofuRunnerTest(unittest.TestCase):
     """The real runner: the ceiling interrupts tofu rather than leaving it, and a tofu that ignores the interrupt is killed."""
 
     def test_the_ceiling_interrupts_the_child_and_raises(self):
-        # The child installs the default handler itself, so the test does
-        # not depend on the disposition it inherited from the runner.
-        script = "import signal, time; signal.signal(signal.SIGINT, signal.default_int_handler); time.sleep(30)"
+        # A child that inherits SIGINT ignored drops an interrupt that lands
+        # before it installs a handler of its own, so a child slower to start
+        # than the ceiling would sleep on (#9644). A test process started in
+        # the background by a non-interactive shell has it ignored. Exec
+        # resets a caught signal to its default, so a handler here gives the
+        # child the default disposition from its first instruction.
+        script = "import time; time.sleep(30)"
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         started = time.monotonic()
-        with self.assertRaises(subprocess.TimeoutExpired):
-            reconcile.tofu_runner([sys.executable, "-c", script], timeout=1.0)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                reconcile.tofu_runner([sys.executable, "-c", script], timeout=1.0)
+        finally:
+            signal.signal(signal.SIGINT, previous)
         self.assertLess(time.monotonic() - started, 6)
 
     def test_a_child_that_ignores_the_interrupt_is_killed_after_the_grace(self):
@@ -1781,8 +1798,8 @@ class ConvergedTest(unittest.TestCase):
 class AllowlistTest(unittest.TestCase):
     """What a re-apply may delete or replace is declared in the fleet directory, not in this script."""
 
-    def test_the_committed_allowlist_carries_its_five_standing_entries(self):
-        # The no-surge pool's replace on a minor roll, the scaled-zero
+    def test_the_committed_allowlist_carries_its_six_standing_entries(self):
+        # The no-surge pool's replace on a minor roll, the surge-quota pool's on any pin move, the scaled-zero
         # gateway fixture's status writer, replaced when its Gateway or route
         # is, seeded-a's ConfigConnector writer, replaced when its script,
         # its object or the cluster changes, or after a failed run tainted it,
@@ -1794,7 +1811,7 @@ class AllowlistTest(unittest.TestCase):
         standing = [e for e in entries if e.standing]
         self.assertEqual(
             [e.address for e in standing],
-            ["google_container_node_pool.no_surge_pool", "terraform_data.scaled_zero_status", "terraform_data.config_connector", "terraform_data.orphan_snapshots", "terraform_data.post_merge_repo_sync"],
+            ["google_container_node_pool.no_surge_pool", "google_container_node_pool.surge_quota_pool", "terraform_data.scaled_zero_status", "terraform_data.config_connector", "terraform_data.orphan_snapshots", "terraform_data.post_merge_repo_sync"],
         )
         self.assertTrue(all(e.why for e in entries), "every entry says why")
         self.assertFalse(hasattr(reconcile, "REPLACE_ALLOWED_ADDRESSES"), "one list, in the file")
@@ -3137,24 +3154,56 @@ class WorkersTest(unittest.TestCase):
         # Popen was in flight is not in the snapshot, so the runner itself
         # interrupts it as soon as it is registered.
         script = "import signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); time.sleep(30)"
+        # A child inherits an ignored SIGINT, and Python keeps it ignored until
+        # the handler above is installed, so the interrupt would be dropped
+        # and the child sleep on (#9618). A test process started in the
+        # background by a non-interactive shell has it ignored. Exec resets a
+        # caught signal to its default, so a handler here gives the child the
+        # default disposition whatever this process inherited.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         reconcile._TERMINATING.set()
         started = time.monotonic()
         try:
             result = reconcile.tofu_runner([sys.executable, "-c", script], timeout=60)
         finally:
             reconcile._TERMINATING.clear()
-        # The interrupt may land before the child installs its handler, in
-        # which case the default action ends it (-2); either way it ends now,
-        # not at the drain's kill.
-        self.assertIn(result.returncode, (130, -signal.SIGINT))
+            signal.signal(signal.SIGINT, previous)
+        # The interrupt may land before the child installs its handler. Before
+        # Python has installed its own, the default action ends it (-2). Once
+        # Python has, but at any point while the interpreter is still starting
+        # (initialising its streams, importing site, importing the modules this
+        # script names), the KeyboardInterrupt ends the start with exit 1 and a
+        # KeyboardInterrupt on stderr, sometimes under a "Fatal Python error"
+        # header (#10734). Either way it ends now, not at the drain's kill. A
+        # KeyboardInterrupt on stderr means a SIGINT reached the child, so this
+        # can't pass for a runner that never interrupted it; the timing bound
+        # below catches that too.
+        started_up = result.returncode in (130, -signal.SIGINT)
+        cut_short = result.returncode == 1 and "KeyboardInterrupt" in result.stderr
+        self.assertTrue(started_up or cut_short, (result.returncode, result.stderr))
         self.assertLess(time.monotonic() - started, 10)
 
     def test_a_termination_reaches_the_live_tofu_children_of_the_workers(self):
         # Real children this time: each worker's apply is a process that
         # exits 130 on SIGINT. Signals reach the main thread only, so it is
         # the forward in _run_workers that must stop them.
+        #
+        # Timing: on a loaded runner the two children can take many seconds
+        # to start. fire() waits up to CHILD_START_S for both, and the exit is
+        # timed from the moment it sent the interrupt, not from the test's
+        # start, so a slow start is not read as a slow exit. A child the
+        # interrupt missed sleeps out CHILD_SLEEP_S before the run returns
+        # (tofu_runner waits for it), so the exit-time assertion catches it
+        # only while the sleep outlasts the latest fire plus the exit bound:
+        # hence the sleep is derived from the two, with a margin.
+        CHILD_START_S, EXIT_BOUND_S = 60, 20
+        CHILD_SLEEP_S = CHILD_START_S + EXIT_BOUND_S + 10
         with tempfile.TemporaryDirectory() as tmp:
-            script = "import os, signal, sys, time; open(os.path.join(%r, str(os.getpid())), 'w').close(); signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); time.sleep(30)" % tmp
+            # The handler goes in before the pidfile, so a pidfile means the
+            # child is ready for the interrupt: a child started with SIGINT
+            # ignored (as a backgrounded run inherits it) would otherwise drop
+            # an interrupt that lands between the two.
+            script = "import os, signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); open(os.path.join(%r, str(os.getpid())), 'w').close(); time.sleep(%d)" % (tmp, CHILD_SLEEP_S)
 
             def tofu(argv, **kw):
                 if argv[1] == "apply":
@@ -3165,30 +3214,49 @@ class WorkersTest(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, UPDATE_ONLY, "")
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
+            fired_at = []
+            # Set once the run returns, so fire() stops polling instead of
+            # outliving the test (and the temporary directory it reads).
+            stop = threading.Event()
+
             def fire():
-                for _ in range(750):
+                deadline = time.monotonic() + CHILD_START_S
+                while time.monotonic() < deadline and not stop.wait(0.02):
                     if len(os.listdir(tmp)) >= 2:
+                        fired_at.append(time.monotonic())
                         os.kill(os.getpid(), signal.SIGINT)
                         return
-                    time.sleep(0.02)
 
             boskos = _Boskos(free=[P7, P8])
             previous = signal.signal(signal.SIGINT, boskos_pool.terminate)
             outcomes = {}
-            started = time.monotonic()
             fire_thread = threading.Thread(target=fire, daemon=True)
+            terminated = False
+            started = time.monotonic()
             try:
                 fire_thread.start()
                 with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()):
-                    with self.assertRaises(boskos_pool.Terminated):
+                    try:
                         reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu, known=KNOWN, run=reconcile.Run(workers=2), outcomes=outcomes)
+                    except boskos_pool.Terminated:
+                        terminated = True
             finally:
+                ended = time.monotonic()
+                stop.set()
                 signal.signal(signal.SIGINT, previous)
                 reconcile._TERMINATING.clear()
                 boskos_pool._DEFERRED.clear()
                 boskos_pool._HOLD_DEPTH = 0
                 fire_thread.join(timeout=5)
-            self.assertLess(time.monotonic() - started, 20, "the children exited on the interrupt, not on the 30 s sleep")
+            # In this order, so a slow start (or a run that ended before its
+            # children started) is named as one rather than surfacing as a
+            # run that wasn't terminated.
+            if not fired_at and ended - started < CHILD_START_S:
+                self.fail("the run ended before both children started, so no interrupt was sent")
+            self.assertTrue(fired_at, f"both children didn't start within {CHILD_START_S} s, so no interrupt was sent")
+            self.assertTrue(terminated, "the run didn't stop on the interrupt (Terminated not raised)")
+            self.assertLess(time.monotonic() - fired_at[0], EXIT_BOUND_S,
+                            f"the children exited on the interrupt, not on the {CHILD_SLEEP_S} s sleep")
             pids = [int(name) for name in os.listdir(tmp)]
             self.assertEqual(len(pids), 2)
             for pid in pids:
@@ -3201,15 +3269,148 @@ class WorkersTest(unittest.TestCase):
         p9 = "kube-agents-evals-9"
         boskos = _Boskos_failing_one(free=[P7, P8, p9])
         slow = _Tofu({P7: UPDATE_ONLY, P8: UPDATE_ONLY, p9: UPDATE_ONLY})
+        run = reconcile.Run(workers=2)
+        stopped = threading.Event()
+        real_stop = run.stop
+
+        def record_stop(reason):
+            try:
+                real_stop(reason)
+            finally:
+                stopped.set()
+
+        run.stop = record_stop
+
+        def synced_tofu(argv, **kwargs):
+            if argv[1] == "apply":
+                stopped.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+            return slow(argv, **kwargs)
+
         outcomes = {}
         with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(urllib.error.HTTPError):
-                reconcile.reconcile_pool(BOSKOS, OWNER, runner=slow, known=KNOWN | {p9}, run=reconcile.Run(workers=2), outcomes=outcomes)
+                reconcile.reconcile_pool(BOSKOS, OWNER, runner=synced_tofu, known=KNOWN | {p9}, run=run, outcomes=outcomes)
+        self.assertTrue(stopped.is_set(), "the Boskos fault stopped the run before P7 finished")
         self.assertEqual(outcomes[P8][0], reconcile.OUTCOME_FAILED)
         self.assertIn("500", outcomes[P8][1])
         self.assertEqual(outcomes[p9][0], reconcile.OUTCOME_NOT_REACHED, "the other worker stopped rather than leasing on under a failing Boskos")
         self.assertIn("error", outcomes[p9][1])
         self.assertEqual(sorted(boskos.released), [P7])
+
+    def test_a_stop_recorded_between_stop_reason_and_the_queue_lock_still_drains_pending(self):
+        # Regression: worker() checks run.stop_reason() outside run.lock; if a
+        # sibling calls run.stop() before worker() acquires run.lock, the
+        # re-check under the lock must drain pending instead of leasing p9.
+        p9 = "kube-agents-evals-9"
+        entered_window = threading.Event()
+        sibling_stopped = threading.Event()
+
+        class _Boskos_failing_after_window(_Boskos):
+            def __call__(self, request, timeout=None):
+                if "/acquirebystate?" in request.full_url and "names=%s" % P8 in request.full_url:
+                    entered_window.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+                    raise _http_error(500, request.full_url)
+                return super().__call__(request, timeout)
+
+        boskos = _Boskos_failing_after_window(free=[P7, P8, p9])
+        tofu = _Tofu({P7: UPDATE_ONLY, P8: UPDATE_ONLY, p9: UPDATE_ONLY})
+        run = reconcile.Run(workers=2)
+        real_stop = run.stop
+        real_stop_reason = run.stop_reason
+        count_lock = threading.Lock()
+        stop_calls = [0]
+        window_result = []
+
+        def record_stop(reason):
+            try:
+                real_stop(reason)
+            finally:
+                sibling_stopped.set()
+
+        def paused_stop_reason():
+            result = real_stop_reason()
+            with count_lock:
+                stop_calls[0] += 1
+                call_no = stop_calls[0]
+            if call_no == 3:
+                window_result.append(result)
+                entered_window.set()
+                sibling_stopped.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+            return result
+
+        run.stop = record_stop
+        run.stop_reason = paused_stop_reason
+
+        outcomes = {}
+        with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(urllib.error.HTTPError):
+                reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu, known=KNOWN | {p9}, run=run, outcomes=outcomes)
+        self.assertEqual(window_result, [None], "worker saw None from stop_reason() before the sibling stopped the run")
+        self.assertTrue(sibling_stopped.is_set(), "sibling recorded the stop before the paused worker acquired run.lock")
+        self.assertEqual(outcomes[P8][0], reconcile.OUTCOME_FAILED)
+        self.assertEqual(outcomes[p9][0], reconcile.OUTCOME_NOT_REACHED)
+        self.assertIn("error", outcomes[p9][1])
+        self.assertNotIn(p9, boskos.acquired)
+        self.assertEqual(sorted(boskos.released), [P7])
+
+    def test_a_termination_between_stop_reason_and_the_queue_lock_drains_without_leasing(self):
+        # Regression: if a termination lands (_TERMINATING set, run._stop still
+        # None) after stop_reason() returns None and before worker() acquires
+        # run.lock, the under-lock terminating() check drains pending without
+        # acquiring another Boskos lease. Runs with two workers so _run_workers
+        # (where _begin_termination sets _TERMINATING) drives the worker loop.
+        p9 = "kube-agents-evals-9"
+        p9_resolved = threading.Event()
+        stop_at_p9 = []
+
+        class _Boskos_holding_p8(_Boskos):
+            def __call__(self, request, timeout=None):
+                if "/acquirebystate?" in request.full_url and "names=%s" % P8 in request.full_url:
+                    p9_resolved.wait(timeout=WORKER_SYNC_TIMEOUT_SECONDS)
+                return super().__call__(request, timeout)
+
+        class _WatchingOutcomes(dict):
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                if key == p9:
+                    stop_at_p9.append(run._stop)
+                    p9_resolved.set()
+
+        boskos = _Boskos_holding_p8(free=[P7, P8, p9])
+        tofu = _Tofu({P7: UPDATE_ONLY, P8: UPDATE_ONLY, p9: UPDATE_ONLY})
+        run = reconcile.Run(workers=2)
+        real_stop_reason = run.stop_reason
+        count_lock = threading.Lock()
+        stop_calls = [0]
+        window_result = []
+
+        def terminating_after_stop_reason():
+            result = real_stop_reason()
+            with count_lock:
+                stop_calls[0] += 1
+                call_no = stop_calls[0]
+            if call_no == 3:
+                window_result.append(result)
+                reconcile._TERMINATING.set()
+            return result
+
+        run.stop_reason = terminating_after_stop_reason
+        outcomes = _WatchingOutcomes()
+        try:
+            with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(boskos_pool.Terminated):
+                    reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu, known=KNOWN | {p9}, run=run, outcomes=outcomes)
+        finally:
+            reconcile._TERMINATING.clear()
+        self.assertTrue(p9_resolved.is_set(), "p9 was drained before P8 finished waiting")
+        self.assertEqual(window_result, [None])
+        self.assertEqual(stop_at_p9, [None], "run._stop was still None when terminating() drained p9")
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_APPLIED)
+        self.assertEqual(outcomes[P8][0], reconcile.OUTCOME_INTERRUPTED)
+        self.assertEqual(outcomes[p9], (reconcile.OUTCOME_NOT_REACHED, reconcile.REASON_NOT_REACHED_TERMINATED))
+        self.assertNotIn(p9, boskos.acquired, "p9 was not leased once termination landed")
+        self.assertEqual(sorted(boskos.acquired), [P7, P8])
+        self.assertEqual(sorted(boskos.released), [P7, P8])
 
     def test_a_termination_inside_the_stop_check_still_lists_the_rest_on_the_named_path(self):
         run = reconcile.Run()
