@@ -10933,6 +10933,73 @@ Mutation(
         "parent's child is held to its parent's scope",
     ),
     Mutation(
+        "C-triage-terms-policy-rule-dropped",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            '    - expression: "variables.newTriageTerms == variables.oldTriageTerms"',
+            '    - expression: "true"',
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the builtin admission policy stops refusing a writer's triage-terms "
+        "annotation, so anyone who may update a schedule sets a built-in's "
+        "triage terms until the operator's next pass (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-reasserted",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\t\treturn has && terms == row.TriageTerms.annotation()",
+            "\t\treturn true",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the operator stops comparing a row's triage-terms annotation, so an "
+        "edited one is never put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-absent-reads-as-empty",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            "        object.metadata.annotations[variables.triageTermsKey] : null\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : null",
+            "        object.metadata.annotations[variables.triageTermsKey] : ''\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : ''",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the policy reads an absent triage-terms annotation as an empty one, "
+        "on both sides, so a writer may add an empty annotation (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-edit-queues-no-pass",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        (
+            "onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))",
+            "onboardingScheduleStatusChanged())))",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the PlatformAgent's schedule watch drops the triage-terms predicate, "
+        "so an edited annotation, which bumps no generation, waits for an "
+        "unrelated pass to be put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-an-owned-annotation",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\tbuiltinStoredReportAnnotation,\n\tbuiltinTriageTermsAnnotation,\n}",
+            "\tbuiltinStoredReportAnnotation,\n}",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the owned-annotations predicate stops watching the triage terms, so "
+        "an edit to them waits for an unrelated pass to be put back (#10779)",
+    ),
+    Mutation(
         "C-canary-report-no-schedule-check",
         "a2a/gateway/report_store.go",
         (

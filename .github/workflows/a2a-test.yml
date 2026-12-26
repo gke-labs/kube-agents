@@ -135,6 +135,7 @@ on:
       # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
       # across the module line, so a fixture-only change has to run it.
       - "tests/conformance/fixtures/credential-shapes.json"
+      - "tests/conformance/fixtures/triage-terms-v1.json"
       # memory's served-forge and broker-key tests read these shared tables
       # across the module line, as the broker's tests do.
       - "tests/data/served_forge_keys.json"
@@ -246,6 +247,7 @@ jobs:
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
+              - "tests/conformance/fixtures/triage-terms-v1.json"
               - "tests/data/served_forge_keys.json"
               - "tests/data/managed_repo_keys.json"
               - "tests/data/github_registration_slugs.json"

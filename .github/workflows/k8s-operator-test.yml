@@ -52,6 +52,9 @@ on:
       # TestTheCompiledHopsMatchTheInventory holds the operator's compiled NATS
       # hop images to this file's nats-hop-* rows.
       - "images.json"
+      # platformagent_builtin_triage_terms_test.go renders the triage terms against
+      # the fixture the gateway's parser reads too.
+      - "tests/conformance/fixtures/triage-terms-v1.json"
       # agentprofile_model_key_test.go reads the AI workload audit's patterns
       # from this file.
       - "agents/platform/skills/fleet-audit/scripts/collect.py"
@@ -157,6 +160,7 @@ jobs:
               # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
               - "a2a/internal/envtestguard/**"
               - "images.json"
+              - "tests/conformance/fixtures/triage-terms-v1.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
               # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
               - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
