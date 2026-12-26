@@ -73,6 +73,7 @@ var seedParty = Party{Session: "seed"}
 // TestAssertion16 - topic-update payloads are valid Artifacts and topic tokens
 // contain no dots.
 func TestAssertion16(t *testing.T) {
+	t.Parallel()
 	c := topicsClient(t)
 	ctx := testCtx(t)
 
@@ -169,6 +170,7 @@ func TestAssertion16(t *testing.T) {
 // TestAssertion17 - reading a state-class topic returns the latest entry per
 // subject without replaying history.
 func TestAssertion17(t *testing.T) {
+	t.Parallel()
 	c := topicsClient(t)
 	ctx := testCtx(t)
 
@@ -236,6 +238,7 @@ func TestAssertion17(t *testing.T) {
 // TestTopicRegistry - the provisioned streams are the topic registry, and a
 // bare name resolves through them.
 func TestTopicRegistry(t *testing.T) {
+	t.Parallel()
 	c := topicsClient(t)
 	ctx := testCtx(t)
 
@@ -310,6 +313,7 @@ func TestTopicRegistry(t *testing.T) {
 // TestSessionNames - <profile>-<animal>, and the pieces are subject-legal
 // because a session name is an addressee token.
 func TestSessionNames(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 50; i++ {
 		name := NewSessionName("worker")
 		if !validDNS1123Label(name) {

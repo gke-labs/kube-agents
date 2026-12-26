@@ -3461,6 +3461,127 @@ class StaleScannerCleanupTest(unittest.TestCase):
         self.assertTrue((tmp / "elsewhere" / self._NAME).exists())
 
 
+_SHUTDOWN_DIAG_CLEANUP_OPENER = (
+    'for shutdown_diag in "$TARGET_DIR/logs/$SHUTDOWN_DIAG_LOG" '
+    '"$TARGET_DIR"/profiles/*/logs/"$SHUTDOWN_DIAG_LOG"; do'
+)
+_SHUTDOWN_DIAG_FORENSICS_APPLIER = _REPO / "deploy" / "docker" / "patches" / "apply_shutdown_diag_names.py"
+
+
+class ShutdownDiagCleanupTest(unittest.TestCase):
+    """Step 4.4c removes a shutdown diagnostic log an earlier image wrote command lines into.
+
+    The block runs extracted. The log sits on a volume the agent's workers can write, so
+    the block only reads it, and only a regular file of the exact name goes.
+    """
+
+    NAME = "gateway-shutdown-diag.log"
+    HEADER = "--- ps auxf (top 60 by cpu) ---"
+    OLD = (
+        "=== shutdown diagnostic @ SIGTERM ===\n"
+        "--- ps auxf (top 60 by cpu) ---\n"
+        "USER PID COMMAND\nhermes 1 ssh -o BatchMode=yes sandbox -- some-command --flag value\n"
+        "=== end ===\n"
+    )
+    NEW = (
+        "=== shutdown diagnostic @ SIGTERM ===\n"
+        "--- ps, names only (top 60 by cpu) ---\n"
+        "USER PID COMMAND\nhermes 1 ssh\n"
+        "=== end ===\n"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls._BLOCK = _extract_shell_block(_SHUTDOWN_DIAG_CLEANUP_OPENER, closer="done")
+
+    def _run(self, seed, primary="1"):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        target = tmp / "data"
+        target.mkdir()
+        seed(target, tmp)
+        proc = subprocess.run(
+            ["sh", "-c", f"set -e\n{self._BLOCK}\necho REACHED-EXEC\n"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **os.environ,
+                "TARGET_DIR": str(target),
+                "IS_BOOTSTRAP_PRIMARY": primary,
+                "SHUTDOWN_DIAG_LOG": self.NAME,
+                "SHUTDOWN_DIAG_ARGV_HEADER": self.HEADER,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+        return proc, target, tmp
+
+    def _plant(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def _seed_old(self, target, tmp):
+        self._plant(target / "logs" / self.NAME, self.OLD)
+        self._plant(target / "profiles" / "cluster-a" / "logs" / self.NAME, self.NEW + self.OLD)
+
+    def test_the_entrypoint_names_the_log_and_header_this_test_runs_with(self):
+        text = _ENTRYPOINT.read_text(encoding="utf-8")
+        self.assertIn(f"readonly SHUTDOWN_DIAG_LOG={self.NAME}\n", text)
+        self.assertIn(f'readonly SHUTDOWN_DIAG_ARGV_HEADER="{self.HEADER}"\n', text)
+
+    def test_the_header_is_the_one_the_patch_replaces(self):
+        """The header is upstream's; the applier's anchor is the shipped record of it."""
+        applier = _SHUTDOWN_DIAG_FORENSICS_APPLIER.read_text(encoding="utf-8")
+        self.assertIn(f'PS_HEADER_ANCHOR = "echo \'{self.HEADER}\'; "', applier)
+
+    def test_a_log_with_the_old_listing_is_removed_and_logged(self):
+        proc, target, _ = self._run(self._seed_old)
+        self.assertFalse((target / "logs" / self.NAME).exists())
+        self.assertFalse((target / "profiles" / "cluster-a" / "logs" / self.NAME).exists())
+        self.assertEqual(
+            proc.stdout.count("Removed a shutdown diagnostic log that lists process command lines:"), 2, proc.stdout
+        )
+
+    def test_a_log_this_image_wrote_stays(self):
+        def seed(target, tmp):
+            self._plant(target / "logs" / self.NAME, self.NEW)
+
+        proc, target, _ = self._run(seed)
+        self.assertEqual((target / "logs" / self.NAME).read_text(), self.NEW)
+        self.assertNotIn("Removed", proc.stdout)
+
+    def test_other_logs_stay(self):
+        def seed(target, tmp):
+            self._plant(target / "logs" / "gateway.log", self.OLD)
+            self._plant(target / "logs" / (self.NAME + ".1"), self.OLD)
+
+        _, target, _ = self._run(seed)
+        self.assertTrue((target / "logs" / "gateway.log").exists())
+        self.assertTrue((target / "logs" / (self.NAME + ".1")).exists())
+
+    def test_a_non_primary_replica_leaves_it(self):
+        _, target, _ = self._run(self._seed_old, primary="0")
+        self.assertTrue((target / "logs" / self.NAME).exists())
+        self.assertTrue((target / "profiles" / "cluster-a" / "logs" / self.NAME).exists())
+
+    def test_a_symlink_and_its_target_stay(self):
+        def seed(target, tmp):
+            real = self._plant(tmp / "elsewhere" / "keep.log", self.OLD)
+            link = target / "logs" / self.NAME
+            link.parent.mkdir(parents=True)
+            link.symlink_to(real)
+
+        _, target, tmp = self._run(seed)
+        self.assertTrue((target / "logs" / self.NAME).is_symlink())
+        self.assertTrue((tmp / "elsewhere" / "keep.log").exists())
+
+    def test_no_logs_directory_is_not_an_error(self):
+        proc, _, _ = self._run(lambda target, tmp: None)
+        self.assertNotIn("Removed", proc.stdout)
+
+
 _NPM_CACHE_SHARE_OPENER = 'if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] && [ -f "$SCAFFOLD" ]; then'
 _PROFILE_SCAFFOLD = _REPO / "agents" / "platform" / "scripts" / "profile_scaffold.py"
 
@@ -3681,7 +3802,7 @@ class _JournalModeCase(unittest.TestCase):
     def pin(self, text=_DELETE_PIN):
         (self.managed / "config.yaml").write_text(text, encoding="utf-8")
 
-    def env(self, managed=True, script=None):
+    def env(self, managed=True, script=None, session_kv=None):
         env = {
             **os.environ,
             "TARGET_DIR": str(self.target),
@@ -3689,8 +3810,11 @@ class _JournalModeCase(unittest.TestCase):
             "SQLITE_JOURNAL_MIGRATE_SCRIPT": str(script or _JOURNAL_SCRIPT),
         }
         env.pop("HERMES_MANAGED_DIR", None)
+        env.pop("SESSION_KV_DB_PATH", None)
         if managed:
             env["HERMES_MANAGED_DIR"] = str(self.managed)
+        if session_kv is not None:
+            env["SESSION_KV_DB_PATH"] = str(session_kv)
         return env
 
 
@@ -3719,6 +3843,25 @@ class JournalModeConversionStepTest(_JournalModeCase):
         self.assertEqual(_header_versions(db), (1, 1), proc.stderr)
         self.assertIn("converted to delete", proc.stderr, "the conversion has to reach the container log")
         self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_the_owner_converts_the_session_kv_store_named_by_its_env(self):
+        """It lives on the system-metadata volume, outside the agent home the scan covers."""
+        session_kv = _wal_database(self.tmp / "session" / "session_kv.db")
+        unnamed = _wal_database(self.tmp / "elsewhere" / "session_kv.db")
+        self.pin()
+        proc = self._run(session_kv=session_kv)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header_versions(session_kv), (1, 1), proc.stderr)
+        self.assertEqual(_header_versions(unnamed), (2, 2), "only the env's path is named")
+        self.assertIn("REACHED-EXEC", proc.stdout)
+
+    def test_without_a_session_kv_path_the_step_still_converts_the_volume(self):
+        """Images with no Session KV store (no SESSION_KV_DB_PATH) keep the scan alone."""
+        db = _wal_database(self.target / "state.db")
+        self.pin()
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(_header_versions(db), (1, 1), proc.stderr)
 
     def test_no_pin_leaves_the_database_in_wal(self):
         db = _wal_database(self.target / "state.db")
@@ -3937,6 +4080,16 @@ class JournalModeWaitTest(_JournalModeCase):
         self.assertIn("REACHED-EXEC", proc.stdout)
         self.assertEqual(_header_versions(db), (2, 2), "the waiter converted the database itself")
 
+    def test_the_wait_covers_the_session_kv_store(self):
+        """A sidecar holds off while the Session KV store, named by its env, still reads WAL."""
+        session_kv = _wal_database(self.tmp / "session" / "session_kv.db")
+        self.pin()
+        proc, _ = self._run(wait_secs=2, session_kv=session_kv)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("still reads WAL after 2s", proc.stderr)
+        self.assertIn("REACHED-EXEC", proc.stdout)
+        self.assertEqual(_header_versions(session_kv), (2, 2), "the waiter converted the database itself")
+
     def test_no_pin_means_no_wait_however_many_databases_read_wal(self):
         _wal_database(self.target / "state.db")
         self.pin("model:\n  default: x\n")
@@ -3971,6 +4124,29 @@ class JournalModeWaitTest(_JournalModeCase):
         gate_end = text.index("# 1.55 Check the image's skill trees")
         self.assertLess(disowns, wait)
         self.assertLess(wait, gate_end)
+
+
+class SessionKvServerStepTest(unittest.TestCase):
+    """Step 5 starts the session store's server under masked_log.py, the
+    image's copy, and never redirects its output onto the log file itself."""
+
+    def _step(self) -> str:
+        text = _ENTRYPOINT.read_text()
+        start = text.index("# 5. Start background microservices")
+        return text[start : text.index("\nfi\n", start)]
+
+    def test_the_server_runs_under_the_masking_wrapper(self):
+        step = self._step()
+        self.assertIn(
+            '"$INSTALL_DIR/.venv/bin/python3" /opt/defaults/scripts/masked_log.py "$TARGET_DIR/logs/session_kv_server.log" -- \\\n',
+            step,
+        )
+        self.assertIn("-m uvicorn scripts.session_kv_server:app", step)
+
+    def test_no_redirect_writes_the_log_directly(self):
+        step = self._step()
+        self.assertNotRegex(step, r">>?\s*\"?\$TARGET_DIR/logs/session_kv_server\.log")
+        self.assertNotIn("--append", step)  # truncated per boot, as the old > was
 
 
 if __name__ == "__main__":

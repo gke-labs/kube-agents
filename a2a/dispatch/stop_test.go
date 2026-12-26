@@ -37,6 +37,7 @@ func (b *bus) stop(profile, taskID string) {
 // A stop record names one task of one profile: the subject's profile and
 // task, a version-1 body naming the same task. Anything else stops nothing.
 func TestStopRecordsAreRead(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		subject, body string
 		want          string
@@ -58,6 +59,7 @@ func TestStopRecordsAreRead(t *testing.T) {
 // A task stopped while it waits over a cap ends canceled (reason stopped)
 // when it comes back, is tombstoned, and is never offered.
 func TestAQueuedTaskStoppedIsCanceled(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	withStopStream(t, b)
 	b.ensure("tse", 2, 0, "read")
@@ -85,6 +87,7 @@ func TestAQueuedTaskStoppedIsCanceled(t *testing.T) {
 // A stop published while no dispatcher runs is found on the stream when the
 // task's submission is admitted: canceled, never offered.
 func TestAStopMissedLiveIsFoundOnTheStream(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	withStopStream(t, b)
 	b.ensure("tse", 1, 0, "read")
@@ -107,6 +110,7 @@ func TestAStopMissedLiveIsFoundOnTheStream(t *testing.T) {
 // subscription and nowhere else, and the submission that follows is
 // canceled from what it heard.
 func TestAStopHeardLiveCountsWithoutTheStream(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 1, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -137,6 +141,7 @@ func TestAStopHeardLiveCountsWithoutTheStream(t *testing.T) {
 // A running task whose worker doesn't stop within stopGraceSeconds is
 // abandoned on its worker and ends canceled (reason stopped), tombstoned.
 func TestARunningTaskThatDoesNotStopIsAbandoned(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	withStopStream(t, b)
 	b.ensure("tse", 1, 0, "read")
@@ -172,6 +177,7 @@ func TestARunningTaskThatDoesNotStopIsAbandoned(t *testing.T) {
 // eviction) can't make the stopped task end failed: the canceled terminal
 // is written before the abandon is sent.
 func TestAStopEndsCanceledWhenTheWorkerEvictsOnTheAbandon(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	withStopStream(t, b)
 	b.ensure("tse", 1, 0, "read")
@@ -215,6 +221,7 @@ func TestAStopEndsCanceledWhenTheWorkerEvictsOnTheAbandon(t *testing.T) {
 
 // A stopped unattended task's Job is deleted once the task is canceled.
 func TestAStoppedJobIsDeleted(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	withStopStream(t, b)
 	b.ensure("inv", 1, 0, "unattended")
@@ -234,6 +241,7 @@ func TestAStoppedJobIsDeleted(t *testing.T) {
 // A running task whose executor ends it within the grace ends as its
 // executor says, with no terminal of the dispatcher's and no abandon.
 func TestATaskEndingWithinTheStopGraceKeepsItsOwnEnd(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	withStopStream(t, b)
 	b.ensure("tse", 1, 0, "read")
@@ -263,6 +271,7 @@ func TestATaskEndingWithinTheStopGraceKeepsItsOwnEnd(t *testing.T) {
 // so the worker never starts, and the task ends canceled, tombstoned, not
 // offered to anyone else.
 func TestAStopDuringTheOfferAbandonsThePod(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	withStopStream(t, b)
 	b.ensure("tse", 1, 0, "read")
@@ -312,6 +321,7 @@ func TestAStopDuringTheOfferAbandonsThePod(t *testing.T) {
 // other pod: it ends canceled where it was found, never put back in the
 // queue.
 func TestAStopDuringAnUnansweredOfferOffersNoOneElse(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse-1")
 	withStopStream(t, b)
 	b.ensure("tse", 1, 0, "read")
@@ -356,6 +366,7 @@ func (b *bus) noRedelivery(profile, tier string) {
 // deleted, nothing is offered, and the task ends canceled, not no-worker,
 // and doesn't count against the breaker.
 func TestAStopWhileTheJobStartsDeletesIt(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	withStopStream(t, b)
 	b.ensure("inv", 1, 0, "unattended")
@@ -382,6 +393,7 @@ func TestAStopWhileTheJobStartsDeletesIt(t *testing.T) {
 // With no stop stream the dispatcher says so, in Health and once in its log,
 // rather than taking every task as not stopped in silence.
 func TestAMissingStopStreamIsReported(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 1, 0, "read")
 	b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -408,6 +420,7 @@ func TestAMissingStopStreamIsReported(t *testing.T) {
 // get with a server error status, and counts them. (A 503 would not do:
 // nats.go turns it into ErrNoResponders, the error path.)
 func TestAFailedStopReadBacksOff(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	b.worker("tse", "read", "tse-0", answerAccept, 100*time.Millisecond)
@@ -463,6 +476,7 @@ func (v *stopDuringVerify) CheckProfileRun(_ context.Context, _ capability.Ref, 
 // reservation still counts: the new holding is marked from what was heard,
 // so no offer goes out and the task ends canceled.
 func TestAStopHeardDuringAdmissionIsNotLost(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 1, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -485,6 +499,7 @@ func TestAStopHeardDuringAdmissionIsNotLost(t *testing.T) {
 // running task that is stopped: recheckStops finds the record on the
 // stream.
 func TestAStopTheLiveSubscriptionMissesIsFoundOnTheStream(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, []*natsserver.User{{Username: "disp-nostop", Password: dispPass, Permissions: &natsserver.Permissions{
 		Subscribe: &natsserver.SubjectPermission{Allow: []string{">"}, Deny: []string{lib.DispatchStopPrefix + ">"}}}}}, "tse-0")
 	withStopStream(t, b)
@@ -520,6 +535,7 @@ func TestAStopTheLiveSubscriptionMissesIsFoundOnTheStream(t *testing.T) {
 // through every retry: the next offer round doesn't drop the entry while
 // it runs, so health and the breaker's olderWaiting keep seeing it.
 func TestAFailedHandOffStaysShownWaiting(t *testing.T) {
+	t.Parallel()
 	noLeases := []*natsserver.User{{Username: "disp-nokv", Password: dispPass, Permissions: &natsserver.Permissions{
 		Publish: &natsserver.SubjectPermission{Allow: []string{">"}, Deny: []string{"$KV." + lib.ProfileLeaseBucket + ".>"}}}}}
 	b := newBusWith(t, noLeases, "tse-0")
@@ -547,6 +563,7 @@ func TestAFailedHandOffStaysShownWaiting(t *testing.T) {
 // A read that finds the connection closed (mid-reconnect or regrant) is the
 // connection's fault, not the stream's: no backoff and no stream report.
 func TestAClosedConnectionDoesNotBackTheStopStreamOff(t *testing.T) {
+	t.Parallel()
 	b := newBus(t)
 	c := b.connect("dispatcher")
 	c.Close()
@@ -563,6 +580,7 @@ func TestAClosedConnectionDoesNotBackTheStopStreamOff(t *testing.T) {
 // One bucket's good read must not clear another bucket's failure, and each
 // failing bucket shows in Health.
 func TestAStopStreamFailureIsKeptPerBucket(t *testing.T) {
+	t.Parallel()
 	d := &Dispatcher{cfg: testConfig(), now: time.Now, buckets: make([]*lib.Client, lib.DispatcherBuckets)}
 	log := slog.New(slog.DiscardHandler)
 	d.stopStreamFailed(log, 3, "no responders")

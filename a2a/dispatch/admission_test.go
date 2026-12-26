@@ -15,6 +15,7 @@ import (
 // carrying its reason code, and terminates the submission: it is never
 // offered and never redelivered.
 func TestAdmissionRefusalsAreVisibleAndTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 4, 0, "read", "unattended")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -30,7 +31,7 @@ func TestAdmissionRefusalsAreVisibleAndTerminal(t *testing.T) {
 	b.submitWith("tse", "read", lib.SubmitKindTop, "task-stale", "cap-ok", map[string]string{"repo": "r"})
 	time.Sleep(2500 * time.Millisecond)
 	v := &fakeVerifier{refuse: map[string]bool{"cap-bad": true}}
-	b.runDispatcher(testConfig(), ti, v)
+	disp, _ := b.runDispatcher(testConfig(), ti, v)
 	waitFor(t, 10*time.Second, "the stale task refused", func() bool { return len(b.terminalsOf("task-stale")) == 1 })
 	// A tier that leaves the profile is now listed draining, so its queued
 	// submissions end tier-withdrawn (drain_tier_test.go); tier-not-allowed
@@ -63,6 +64,14 @@ func TestAdmissionRefusalsAreVisibleAndTerminal(t *testing.T) {
 	}
 	if n := w.offerCount(); n != 0 {
 		t.Errorf("a refused task was offered (%d offers)", n)
+	}
+	// The queue timeout is the dispatcher's failure to place the task, the
+	// rest its refusals: each counted once under its own end.
+	if n := endsOf(t, disp.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedQueue); n != 1 {
+		t.Errorf("failed_queue_timeout ends = %v, want 1 (task-stale)", n)
+	}
+	if n := endsOf(t, disp.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 5 {
+		t.Errorf("rejected ends = %v, want 5", n)
 	}
 	for _, d := range []string{lib.ProfileDurableName("tse", "read", lib.SubmitKindTop), lib.ProfileDurableName("tse", "unattended", lib.SubmitKindTop)} {
 		if ack, num := b.pending(d); ack != 0 || num != 0 {
@@ -113,6 +122,7 @@ func (v *unreachableVerifier) callCount() int {
 // and is asked about again, and runs once the verifier answers. It is never
 // rejected for the outage.
 func TestAnUnreachableVerifierHoldsTheSubmission(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -139,13 +149,14 @@ func TestAnUnreachableVerifierHoldsTheSubmission(t *testing.T) {
 // tier (as before #5479; the dispatcher now derives that set), so on the bus this is only the moment between a
 // config change and the unbind; admit is where the check lives.
 func TestAdmissionRefusesATierTheProfileDoesNotAllow(t *testing.T) {
+	t.Parallel()
 	v := &fakeVerifier{}
 	d := &Dispatcher{verifier: v, verified: map[holdKey]permit{}}
 	prof := testProfile("tse", 1, "read")
 	snap := lib.DispatchConfig{Namespace: "kubeagents-system", Profiles: []lib.DispatchProfile{prof}}
 	hk := holdKey{"tse", "unattended", lib.SubmitKindTop, "task-tier"}
 	del := &envDelivery{env: submissionEnv(t, "tse", "task-tier", "cap-ok", map[string]string{"repo": "r"})}
-	_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	_, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonTierNotAllowed {
 		t.Fatalf("refusal %+v, err %v; want %s", ref, err, ReasonTierNotAllowed)
 	}

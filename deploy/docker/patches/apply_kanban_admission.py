@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wire ``hermes_cli/kanban_admission.py`` into the kanban dispatcher.
 
-Five edits (six anchors) across two files plus one import trailer, applied
+Six edits (eight anchors) across two files plus one import trailer, applied
 after ``apply_kanban_scheduling.py`` and before ``apply_kanban_fanout_reaper.py``
 in the Dockerfile; every anchor is upstream v2026.9.14 text that both of those
 leave in place. Why the change is needed is in the module docstring of
@@ -30,6 +30,10 @@ leave in place. Why the change is needed is in the module docstring of
        run, so the refusal leaves out the cards it noticed this tick
        (``result.queued_noticed``) and a thread reads the queued line at
        least one tick before the refusal.
+
+    3c. ``_dispatch_once_locked``, ready and review loops — on a drain-burst
+        tick, only an ungated child of a waiting coordinator may take the
+        borrowed slot (``drain_slot_allows``, gke-labs/kube-agents#9257).
 
 ``hermes_cli/kanban_db.py``
 
@@ -141,6 +145,32 @@ FINAL_RETURN_PATCHED = (
     "    )\n"
 ) + FINAL_RETURN_ANCHOR
 
+# --- 3c. _dispatch_once_locked: drain-burst slot reserved for children of waiting parents ---
+DRAIN_READY_ANCHOR = (
+    '        row_assignee = row["assignee"]\n'
+    "        if not row_assignee:\n"
+)
+DRAIN_READY_PATCHED = (
+    '        row_assignee = row["assignee"]\n'
+    "        # kube-agents patch: on a drain-burst tick, only a child of a waiting\n"
+    "        # coordinator may take the borrowed slot (#9257).\n"
+    f'        if not {MODULE_ALIAS}.drain_slot_allows(conn, result, row["id"]):\n'
+    "            continue\n"
+    "        if not row_assignee:\n"
+)
+
+DRAIN_REVIEW_ANCHOR = (
+    "    for row in review_rows:\n"
+    "        if spawn_budget is not None and spawned >= spawn_budget:\n"
+    "            break\n"
+)
+DRAIN_REVIEW_PATCHED = DRAIN_REVIEW_ANCHOR + (
+    "        # kube-agents patch: on a drain-burst tick, only a child of a waiting\n"
+    "        # coordinator may take the borrowed slot (#9257).\n"
+    f'        if not {MODULE_ALIAS}.drain_slot_allows(conn, result, row["id"]):\n'
+    "            continue\n"
+)
+
 # --- 4. VALID_BLOCK_KINDS: the capacity kind --------------------------------
 KINDS_ANCHOR = 'VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}\n'
 
@@ -166,6 +196,8 @@ EDITS = (
     (DISPATCH_RELATIVE, "_tick_spawn_budget headroom cap", HEADROOM_ANCHOR, HEADROOM_PATCHED),
     (DISPATCH_RELATIVE, "_run_reclaim_phase RSS cap", RSS_CAP_ANCHOR, RSS_CAP_PATCHED),
     (DISPATCH_RELATIVE, "_dispatch_once_locked early return", EARLY_RETURN_ANCHOR, EARLY_RETURN_PATCHED),
+    (DISPATCH_RELATIVE, "_dispatch_once_locked drain ready guard", DRAIN_READY_ANCHOR, DRAIN_READY_PATCHED),
+    (DISPATCH_RELATIVE, "_dispatch_once_locked drain review guard", DRAIN_REVIEW_ANCHOR, DRAIN_REVIEW_PATCHED),
     (DISPATCH_RELATIVE, "_dispatch_once_locked final return", FINAL_RETURN_ANCHOR, FINAL_RETURN_PATCHED),
     (DB_RELATIVE, "VALID_BLOCK_KINDS capacity", KINDS_ANCHOR, KINDS_PATCHED),
 )
@@ -179,6 +211,7 @@ PRESSURE_BUILD_MARKER = f"pressure = {MODULE_ALIAS}.pressure_level_for_tick(resu
 HEADROOM_BUILD_MARKER = f"spawn_budget = {MODULE_ALIAS}.cap_spawn_budget(result, spawn_budget, conn=conn)"
 RSS_CAP_BUILD_MARKER = f"result.auto_blocked.extend({MODULE_ALIAS}.enforce_worker_rss_caps(conn))"
 REFUSE_BUILD_MARKER = f"{MODULE_ALIAS}.refuse_overdue_ready("
+DRAIN_SLOT_BUILD_MARKER = f"{MODULE_ALIAS}.drain_slot_allows("
 TRAILER_BUILD_MARKER = f"from hermes_cli import kanban_admission as {MODULE_ALIAS}"
 KINDS_BUILD_MARKER = f'"transient", "{_admission.CAPACITY_KIND}"}}'
 BUILD_MARKERS = (
@@ -186,6 +219,7 @@ BUILD_MARKERS = (
     HEADROOM_BUILD_MARKER,
     RSS_CAP_BUILD_MARKER,
     REFUSE_BUILD_MARKER,
+    DRAIN_SLOT_BUILD_MARKER,
     TRAILER_BUILD_MARKER,
     KINDS_BUILD_MARKER,
 )
@@ -199,6 +233,7 @@ DISPATCH_MARKERS = (
     HEADROOM_BUILD_MARKER,
     RSS_CAP_BUILD_MARKER,
     REFUSE_BUILD_MARKER,
+    DRAIN_SLOT_BUILD_MARKER,
     TRAILER_BUILD_MARKER,
 )
 DB_MARKERS = (KINDS_BUILD_MARKER,)

@@ -64,6 +64,17 @@ variable "workload_names" {
   default     = ["eval-alert-history-api", "eval-alert-history-worker"]
 }
 
+variable "event_count" {
+  type        = number
+  description = "The watcher's repeat count on each record, which the daemon stores as the row's occurrences. The recap ranks its held-back list by it, so a case that grades the recap sets it high enough to rank among the install's noisiest groups."
+  default     = 3
+
+  validation {
+    condition     = var.event_count >= 1 && floor(var.event_count) == var.event_count
+    error_message = "event_count must be a whole number of at least 1."
+  }
+}
+
 variable "event_reason" {
   type        = string
   description = "Event reason of both records. Any reason is Info on a Normal-type event (get_severity_details in session_kv_server.py)."

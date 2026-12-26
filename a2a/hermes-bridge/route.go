@@ -635,3 +635,13 @@ func (b *Bridge) recordOrigin(ctx context.Context, sessionID string, env *lib.En
 		b.cfg.Logger.Warn("session origin not recorded", "session", sessionID, "err", err)
 	}
 }
+
+// routeConversationOf is the conversation env's authority names, for a log
+// line; "" when the authority names none or can't be read.
+func routeConversationOf(env *lib.Envelope) string {
+	auth, err := parseRouteAuthority(env)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(auth.Audience.Conversation)
+}

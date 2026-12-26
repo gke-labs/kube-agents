@@ -11,6 +11,7 @@ import (
 // credential broker's, for the session role alone. The callout trusts the
 // task-signing key, so it refuses one in either audience, for the key.
 func TestTheCalloutRefusesASessionKeyCredential(t *testing.T) {
+	t.Parallel()
 	_, taskPub := taskSigningKey(t)
 	sessionKP, _ := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{taskPub}, 0)

@@ -332,6 +332,7 @@ jobs:
           # every reconcile, so a line added to that file by hand does not survive
           # to the next run and this variable is the only durable opt-out.
           ENABLE_DRIFT_DETECTOR: ${{ vars.ENABLE_DRIFT_DETECTOR }}
+          LITELLM_REDACTION_ENABLED: ${{ vars.LITELLM_REDACTION_ENABLED }}
           # The same shape, for a vertex_ai install: unset enables the Vertex AI
           # API and grants the gateway's role on the serving project, and false
           # is the only durable way to decline when this environment cannot

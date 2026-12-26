@@ -161,8 +161,11 @@ const (
 // not carry: the routes that read it are refused on an exec pod (§12), and
 // the relays are not started there.
 var credentialProxyExecTierEnvDropped = map[string]bool{
-	"TOKEN_BROKER_URL":              true,
-	execTierDroppedMinterEnv:        true,
+	"TOKEN_BROKER_URL":       true,
+	execTierDroppedMinterEnv: true,
+	// The minter's organization: only the minter routes read it, and they
+	// are the stateful broker's.
+	"GITHUB_ORG":                    true,
 	"GOOGLE_CHAT_PROJECT_ID":        true,
 	googleChatServiceAccountEnvVar:  true,
 	"GOOGLE_CHAT_SUBSCRIPTION_NAME": true,
@@ -195,12 +198,22 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// refuses anyway; moving Teams between the gateway and Hermes must not roll
 	// every exec replica.
 	credentialProxyTeamsA2ACallerEnvVar: true,
+	// The table of streams for findings writes: an exec pod answers each
+	// findings path 404 and relays no write, so it gets no copy.
+	credentialProxyFindingsWriteStreamsEnv: true,
 	// The broker's revocation process (credential_proxy_session_revocations.go):
 	// start-services.sh runs it in the broker role only, and an exec pod
 	// carries no bus token for it.
 	credentialProxySessionRevocationsEnvVar: true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
+	a2aBusUserEnv:                           true,
+	// The schedule tool's switch: its calls relay through the revocation
+	// process, which an exec pod doesn't run.
+	a2aMintRunClaimsEnvVar: true,
+	// The external MCP server list: the relay is the stateful broker's, and
+	// an exec pod mounts no credential of a server.
+	externalMCPServersEnv: true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {
@@ -279,8 +292,8 @@ func credentialProxyExecTierResources(broker corev1.ResourceRequirements) corev1
 		list[corev1.ResourceCPU] = resource.MustParse(credentialProxyExecTierCPU)
 		list[corev1.ResourceMemory] = resource.MustParse(credentialProxyExecTierMemory)
 	}
-	// Declared on the limit, as the broker's is, so the API server defaults
-	// the request to it; a request the broker's override set follows it.
+	// The broker's request (withEphemeralStorageRequest, or its override's)
+	// follows the tier's limit.
 	out.Limits[corev1.ResourceEphemeralStorage] = resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)
 	if _, ok := out.Requests[corev1.ResourceEphemeralStorage]; ok {
 		out.Requests[corev1.ResourceEphemeralStorage] = resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)
@@ -454,7 +467,9 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 		c.EnvFrom = envFrom
 		mounts := c.VolumeMounts[:0]
 		for _, m := range c.VolumeMounts {
-			if !dropped[m.Name] && !forgeMounts[m.MountPath] {
+			// The external MCP server list is a SubPath of the policy volume
+			// too; its credentials are Secret volumes, dropped by source.
+			if !dropped[m.Name] && !forgeMounts[m.MountPath] && m.MountPath != externalMCPServersMountPath {
 				mounts = append(mounts, m)
 			}
 		}

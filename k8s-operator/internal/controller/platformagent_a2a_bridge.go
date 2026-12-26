@@ -190,7 +190,9 @@ func a2aBridgeDeclared(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent == nil || agent.Spec.Deployment == nil {
 		return false
 	}
-	return slices.ContainsFunc(agent.Spec.Deployment.Sidecars, a2aIsBridgeSidecar)
+	// Only the sidecars the render keeps: one left out under an operator
+	// container's name is not in the pod, so it is no bridge (#9120).
+	return slices.ContainsFunc(keptCRSidecars(agent), a2aIsBridgeSidecar)
 }
 
 // a2aIsBridgeSidecar reports whether a declared sidecar is the bridge: by its
@@ -351,7 +353,7 @@ func a2aBridgeSidecarsInPod(agent *agentv1alpha1.PlatformAgent) []corev1.Contain
 func a2aBridgeSidecarsWhen(agent *agentv1alpha1.PlatformAgent, withRendered bool) []corev1.Container {
 	var out []corev1.Container
 	if agent != nil && agent.Spec.Deployment != nil {
-		out = append(out, agent.Spec.Deployment.Sidecars...)
+		out = append(out, keptCRSidecars(agent)...)
 	}
 	if withRendered {
 		out = append(out, corev1.Container{Name: a2aBridgeContainerName, Env: a2aRenderedBridgeSettings()})

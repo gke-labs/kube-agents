@@ -306,6 +306,15 @@ class GenerateReleaseVexTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.output.exists())
 
+    def test_statement_at_or_above_applies_before_is_left_out(self):
+        self._write(dict(STATEMENT, applies_from="0.1.0", applies_before=VERSION))
+        docker_log = self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
     def test_a_digest_the_registry_did_not_report_is_refused(self):
         # get_image_manifest_digest would hash this raw manifest text into a
         # digest of its own; a signed statement takes the registry's or none.

@@ -80,6 +80,11 @@ type Options struct {
 	// IntegrityManifestFile. Without it such a persona loads with
 	// IntegrityUnverified. A manifest that is present is checked either way.
 	RequireIntegrity bool
+	// StrictOptional refuses a key in the manifest's optional block that
+	// isn't one of OptionalKeys, as validating a persona does. Without it,
+	// as in a profile worker, such a key is ignored and reported in
+	// Persona.IgnoredOptional: the persona is ahead of the worker.
+	StrictOptional bool
 }
 
 // checkIntegrity compares every file under the persona directory with its

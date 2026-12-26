@@ -996,8 +996,8 @@ func TestBuildDeployment(t *testing.T) {
 	if fbContainer.Name != "fluent-bit" {
 		t.Errorf("expected container name fluent-bit, got %s", fbContainer.Name)
 	}
-	if fbContainer.Image != "fluent/fluent-bit:5.2.1" {
-		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.2.1, got %s", fbContainer.Image)
+	if fbContainer.Image != "fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa" {
+		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa, got %s", fbContainer.Image)
 	}
 	if fbContainer.SecurityContext == nil || fbContainer.SecurityContext.ReadOnlyRootFilesystem == nil || !*fbContainer.SecurityContext.ReadOnlyRootFilesystem {
 		t.Errorf("expected SecurityContext.ReadOnlyRootFilesystem true on fluent-bit container")
@@ -1380,6 +1380,21 @@ func TestSafeSandboxEnvOverridesPassesTheEvalRunTagSwitchAsALiteralOnly(t *testi
 	}
 }
 
+func TestSafeSandboxEnvOverridesPassesThePullRequestSweepListingSwitch(t *testing.T) {
+	// PR_AGENT_SHARED_LISTING decides whether the pull request comment sweep
+	// reads the broker's kept listing; it reaches the agent only through this
+	// allowlist, and only as a literal value.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{
+		{Name: "PR_AGENT_SHARED_LISTING", Value: "off"},
+		{Name: "PR_AGENT_SHARED_LISTING", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{Key: "listing"},
+		}},
+	})
+	if len(got) != 1 || got[0].Name != "PR_AGENT_SHARED_LISTING" || got[0].Value != "off" || got[0].ValueFrom != nil {
+		t.Fatalf("expected only the literal PR_AGENT_SHARED_LISTING=off to pass, got %#v", got)
+	}
+}
+
 func TestSafeSandboxEnvOverridesPassesThePostMergeReadCap(t *testing.T) {
 	// POST_MERGE_READS_PER_TICK bounds how many records one post-merge check
 	// step reads; it reaches the agent only through this allowlist, and only
@@ -1707,6 +1722,22 @@ func TestSafeSandboxEnvOverridesPassesWorkloadDedupWindow(t *testing.T) {
 	got := safeSandboxEnvOverrides([]corev1.EnvVar{{Name: "INCIDENT_WORKLOAD_DEDUP_SECONDS", Value: "900"}})
 	if len(got) != 1 || got[0].Name != "INCIDENT_WORKLOAD_DEDUP_SECONDS" || got[0].Value != "900" {
 		t.Errorf("expected INCIDENT_WORKLOAD_DEDUP_SECONDS=900 to pass, got %#v", got)
+	}
+}
+
+func TestSafeSandboxEnvOverridesPassesKanbanAdmissionMemoryLimitMiB(t *testing.T) {
+	// Installs on cgroup v1 (such as GKE Sandbox) opt in to drain-headroom
+	// burst by setting the container's real hard memory limit in MiB here.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{{Name: "KANBAN_ADMISSION_MEMORY_LIMIT_MIB", Value: "8192"}})
+	if len(got) != 1 || got[0].Name != "KANBAN_ADMISSION_MEMORY_LIMIT_MIB" || got[0].Value != "8192" {
+		t.Errorf("expected KANBAN_ADMISSION_MEMORY_LIMIT_MIB=8192 to pass, got %#v", got)
+	}
+	got = safeSandboxEnvOverrides([]corev1.EnvVar{{
+		Name:      "KANBAN_ADMISSION_MEMORY_LIMIT_MIB",
+		ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.memory"}},
+	}})
+	if len(got) != 0 {
+		t.Errorf("a ValueFrom KANBAN_ADMISSION_MEMORY_LIMIT_MIB must not pass, got %#v", got)
 	}
 }
 
@@ -2255,10 +2286,10 @@ func TestImageEnvOverrides(t *testing.T) {
 }
 
 func TestFluentBitImageEnvOverride(t *testing.T) {
-	if got := fluentBitImage(); got != "fluent/fluent-bit:5.2.1" {
+	if got := fluentBitImage(); got != "fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa" {
 		t.Fatalf("unexpected default fluent-bit image: %s", got)
 	}
-	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.2.1")
+	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.2.2")
 
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-agent", Namespace: "my-ns"},
@@ -2268,7 +2299,7 @@ func TestFluentBitImageEnvOverride(t *testing.T) {
 	for _, c := range dep.Spec.Template.Spec.Containers {
 		if c.Name == "fluent-bit" {
 			found = true
-			if c.Image != "registry.corp/mirror/fluent-bit:5.2.1" {
+			if c.Image != "registry.corp/mirror/fluent-bit:5.2.2" {
 				t.Fatalf("expected FLUENT_BIT_IMAGE override on sidecar, got %s", c.Image)
 			}
 		}
@@ -2287,7 +2318,7 @@ func TestFluentBitImageEnvOverride(t *testing.T) {
 func TestNoPublicRegistryWhenMirrored(t *testing.T) {
 	const mirror = "registry.corp/mirror"
 	t.Setenv("PLATFORM_AGENT_IMAGE", mirror+"/platform-agent:v1.2.3")
-	t.Setenv("FLUENT_BIT_IMAGE", mirror+"/fluent-bit:5.2.1")
+	t.Setenv("FLUENT_BIT_IMAGE", mirror+"/fluent-bit:5.2.2")
 	// CREDENTIAL_PROXY_IMAGE deliberately left unset: the sidecar must derive
 	// its registry from PLATFORM_AGENT_IMAGE, not fall back to ghcr.io.
 
@@ -2957,6 +2988,39 @@ func TestFluentBitKeepsItsCursorsOnTheMetadataClaim(t *testing.T) {
 		if mode := fluentBitField(section, "DB.journal_mode"); mode != "delete" {
 			t.Errorf("the %s input's DB.journal_mode is %q, want delete:\n%s", tag, mode, section)
 		}
+	}
+}
+
+// The logs input tails every *.log under logs/ except the gateway's shutdown
+// diagnostic file, which keeps process listings for the volume and is not a log
+// (gke-labs/kube-agents#9235). The name is the one the entrypoint's cleanup and
+// the Hermes patch use, so a rename on either side fails here.
+func TestFluentBitLogsInputLeavesOutTheShutdownDiagnosticLog(t *testing.T) {
+	fbConf := buildFluentBitConfigMap(&agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+	}).Data["fluent-bit.conf"]
+	var logs string
+	for _, section := range fluentBitSections(fbConf, "[INPUT]") {
+		if fluentBitField(section, "Tag") == "agent.logs" {
+			logs = section
+		}
+	}
+	if logs == "" {
+		t.Fatalf("fluent-bit.conf has no agent.logs input:\n%s", fbConf)
+	}
+	if got, want := fluentBitValues(logs, "Exclude_Path"), []string{"/opt/data/logs/gateway-shutdown-diag.log"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the logs input's Exclude_Path is %v, want %v:\n%s", got, want, logs)
+	}
+	if path := fluentBitField(logs, "Path"); path != "/opt/data/logs/*.log" {
+		t.Errorf("the logs input's Path is %q, want /opt/data/logs/*.log:\n%s", path, logs)
+	}
+
+	entrypoint, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "shared", "docker-entrypoint.sh"))
+	if err != nil {
+		t.Fatalf("read the entrypoint: %v", err)
+	}
+	if want := "readonly SHUTDOWN_DIAG_LOG=" + shutdownDiagLogName + "\n"; !strings.Contains(string(entrypoint), want) {
+		t.Errorf("deploy/shared/docker-entrypoint.sh does not carry %q", strings.TrimSpace(want))
 	}
 }
 
@@ -4247,7 +4311,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 	// the next test), the PVC's directory mode, the mode pin (always next), the three
 	// earned-autonomy switches, the scope path, the resolved scope's path, the empty
 	// management-project override, the dial's admin list, empty, the stall watch's three
-	// knobs, empty, the
+	// knobs, empty, the incident count's two settings, empty, the
 	// Pub/Sub platform relay URL, empty, and the project that qualifies its routes.
 	bare := renderManagedEnv(newTestPlatformAgent())
 	want := "API_SERVER_KEY=" + loopbackAgentAPIKey + "\n" +
@@ -4258,11 +4322,14 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		envDial + "=off\n" +
 		scopeFileEnvKey + "=" + scopeDir + "/" + scopeFileName + "\n" +
 		resolvedScopeFileEnvKey + "=" + resolvedScopeDir + "/" + scopeResolvedDataKey + "\n" +
+		scopeClustersFileEnvKey + "=" + scopeClustersDir + "/" + scopeClustersDataKey + "\n" +
 		reconcileProjectEnvKey + "=\n" +
 		dialAdminsEnvKey + "=\n" +
 		stallWatchExcludeNamespacesEnvKey + "=\n" +
 		stallWatchMinAgeEnvKey + "=\n" +
 		stallWatchKindsEnvKey + "=\n" +
+		envIncidentTriageOpenPullRequest + "=\n" +
+		envIncidentTriageMaxOpenPullRequests + "=\n" +
 		pubsubRelayURLEnvVar + "=\n" +
 		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n"
 	if bare != want {
@@ -4328,6 +4395,14 @@ func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
 		}
 		assertManagedEnvAgrees(t, agent)
 	})
+	t.Run("incident count set", func(t *testing.T) {
+		agent := teamsAgent(false)
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: envIncidentTriageOpenPullRequest, Value: "true"},
+			{Name: envIncidentTriageMaxOpenPullRequests, Value: "2"},
+		}}
+		assertManagedEnvAgrees(t, agent)
+	})
 }
 
 func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
@@ -4362,6 +4437,12 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 		key, want, _ := strings.Cut(line, "=")
 		got, found := envValue(gateway, key)
 		if !found && pinnedOnly[key] {
+			continue
+		}
+		// The incident count's two settings are pinned empty where spec.deployment.env
+		// does not set them, and the container env then has no entry: every reader
+		// takes the two as the same answer. A value pinned with no entry is a drift.
+		if !found && isIncidentCountEnv(key) && want == "" {
 			continue
 		}
 		if !found {
@@ -4551,7 +4632,7 @@ func TestRWOStoragePerReplica(t *testing.T) {
 		t.Errorf("expected 1 standalone PVC on the capped Deployment, got %d", len(pvcs))
 	}
 
-	vols := buildCustomStorageVolumes(agent)
+	vols := buildCustomStorageVolumes(agent, noPluginVolumes)
 	if len(vols) != 1 {
 		t.Errorf("expected 1 custom storage volume in the capped pod spec, got %d", len(vols))
 	}
@@ -8019,7 +8100,7 @@ func TestBuildPluginStagingInitContainer_AssertsNonEmptyAndFailsOnErrors(t *test
 			Image: "busybox:musl",
 		},
 	}
-	c := buildPluginStagingInitContainer("/home/agent", plugin)
+	c := buildPluginStagingInitContainer("/home/agent", plugin, false)
 	if len(c.Command) != 3 || c.Command[0] != "/bin/sh" || c.Command[1] != "-c" {
 		t.Fatalf("unexpected command: %v", c.Command)
 	}

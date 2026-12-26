@@ -12,6 +12,7 @@ package busproxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -48,6 +49,40 @@ const (
 // streamCreateAttempt bounds one call that creates TASKS; a replicated bus
 // answers none until it has elected a meta leader.
 const streamCreateAttempt = 2 * time.Second
+
+// tasksInterestProbe is a concrete subject under TASKS's a2a.tasks.> wildcard,
+// checked on every server's global account so a replicated bus does not return
+// before the stream leader's subscription interest has crossed the routes.
+const tasksInterestProbe = "a2a.tasks.probe"
+
+// tasksStreamSubjects, tasksStreamMaxAge and tasksStreamDuplicates are the
+// TASKS stream configuration CreateTasksStream provisions.
+const (
+	tasksStreamSubjects   = "a2a.tasks.>"
+	tasksStreamMaxAge     = 72 * time.Hour
+	tasksStreamDuplicates = 2 * time.Minute
+)
+
+// missSubjectFillA and missSubjectFillB are the dotless filler bytes
+// rewriteMissedSubject writes across a matched publish subject's span so no
+// stream, API, or non-root wildcard subscription matches and the server
+// answers 503 No Responders.
+const (
+	missSubjectFillA    = '_'
+	missSubjectFillB    = '0'
+	protocolSpace       = ' '
+	protocolTab         = '\t'
+	protocolWhitespace  = " \t"
+	protocolCRLF        = "\r\n"
+	protocolPUB         = "PUB"
+	protocolHPUB        = "HPUB"
+	protocolPUBPrefix   = "PUB "
+	protocolHPUBPrefix  = "HPUB "
+	pubFieldsNoReply    = 3
+	pubFieldsWithReply  = 4
+	hpubFieldsNoReply   = 4
+	hpubFieldsWithReply = 5
+)
 
 // DefaultAckLatency is how long a proxy with SlowAcks holds a publish ack
 // when AckLatency is zero.
@@ -106,6 +141,17 @@ type Proxy struct {
 	// DroppedOnce is 1 once DropOnceOn has dropped a connection; storing 0
 	// arms it again.
 	DroppedOnce atomic.Int64
+	// MissOnceOn, when set, makes the proxy overwrite the subject in place
+	// with a dotless single-token filler on the first client PUB or HPUB
+	// whose subject matches these bytes (a subject substring or full
+	// subject, or a "PUB "/"HPUB "-prefixed subject prefix), so no stream,
+	// API, or non-root wildcard subscription matches and the server answers
+	// that request with 503 No Responders while keeping the connection up.
+	// Set it before the client dials.
+	MissOnceOn []byte
+	// MissedOnce is 1 once MissOnceOn has rewritten a publish subject;
+	// storing 0 arms it again.
+	MissedOnce atomic.Int64
 
 	// Pubs counts the watched publishes clients sent, Lost the acks lost,
 	// Twinned the twins written, and NoResponders the 503 answers the
@@ -244,6 +290,11 @@ func (p *Proxy) pipe(cl, up net.Conn) {
 					}()
 				}
 			}
+			if len(p.MissOnceOn) > 0 {
+				if subjStart, subjEnd, ok := p.findMissedPublishSubject(chunk); ok && p.MissedOnce.CompareAndSwap(0, 1) {
+					chunk = rewriteMissedSubject(chunk, subjStart, subjEnd)
+				}
+			}
 			_, _ = up.Write(chunk)
 			if len(p.DropOnceOn) > 0 && bytes.Contains(chunk, p.DropOnceOn) && p.DroppedOnce.CompareAndSwap(0, 1) {
 				holding.Store(true)
@@ -299,6 +350,123 @@ func (p *Proxy) withTwin(chunk []byte) []byte {
 	return append(out, chunk[start:]...)
 }
 
+type publishToken struct {
+	raw   []byte
+	start int
+	end   int
+}
+
+// findMissedPublishSubject scans client protocol frames in chunk for the first
+// PUB or HPUB control line whose subject matches p.MissOnceOn and reports that
+// subject's [start, end) byte span in chunk. Non-publish commands and publish
+// payloads are skipped so SUB lines and message bodies cannot match.
+func (p *Proxy) findMissedPublishSubject(chunk []byte) (int, int, bool) {
+	for pos := 0; pos < len(chunk); {
+		lineEnd := bytes.Index(chunk[pos:], []byte(protocolCRLF))
+		if lineEnd < 0 {
+			break
+		}
+		line := chunk[pos : pos+lineEnd]
+		nextPos := pos + lineEnd + len(protocolCRLF)
+		if subject, subjStart, subjEnd, payloadBytes, isHPUB, ok := parsePublishLine(line); ok {
+			if matchesMissOnce(subject, p.MissOnceOn, isHPUB) {
+				return pos + subjStart, pos + subjEnd, true
+			}
+			if len(chunk)-nextPos < len(protocolCRLF) || payloadBytes > len(chunk)-nextPos-len(protocolCRLF) {
+				break
+			}
+			nextPos += payloadBytes + len(protocolCRLF)
+		}
+		pos = nextPos
+	}
+	return -1, -1, false
+}
+
+func parsePublishLine(line []byte) (subject []byte, subjStart, subjEnd, payloadBytes int, isHPUB, ok bool) {
+	if !bytes.HasPrefix(line, []byte(protocolPUB)) && !bytes.HasPrefix(line, []byte(protocolHPUB)) {
+		return nil, 0, 0, 0, false, false
+	}
+	tokens := make([]publishToken, 0, hpubFieldsWithReply+1)
+	for i := 0; i < len(line) && len(tokens) <= hpubFieldsWithReply; {
+		for i < len(line) && (line[i] == protocolSpace || line[i] == protocolTab) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		start := i
+		for i < len(line) && line[i] != protocolSpace && line[i] != protocolTab {
+			i++
+		}
+		tokens = append(tokens, publishToken{raw: line[start:i], start: start, end: i})
+	}
+	n := len(tokens)
+	if n < pubFieldsNoReply || n > hpubFieldsWithReply {
+		return nil, 0, 0, 0, false, false
+	}
+	switch string(tokens[0].raw) {
+	case protocolPUB:
+		if n != pubFieldsNoReply && n != pubFieldsWithReply {
+			return nil, 0, 0, 0, false, false
+		}
+	case protocolHPUB:
+		if n != hpubFieldsNoReply && n != hpubFieldsWithReply {
+			return nil, 0, 0, 0, false, false
+		}
+		isHPUB = true
+	default:
+		return nil, 0, 0, 0, false, false
+	}
+	total, err := strconv.Atoi(string(tokens[n-1].raw))
+	if err != nil || total < 0 {
+		return nil, 0, 0, 0, false, false
+	}
+	if isHPUB {
+		hdr, err := strconv.Atoi(string(tokens[n-2].raw))
+		if err != nil || hdr < 0 || hdr > total {
+			return nil, 0, 0, 0, false, false
+		}
+	}
+	return tokens[1].raw, tokens[1].start, tokens[1].end, total, isHPUB, true
+}
+
+func matchesMissOnce(subject, pattern []byte, isHPUB bool) bool {
+	if bytes.HasPrefix(pattern, []byte(protocolHPUBPrefix)) {
+		if !isHPUB {
+			return false
+		}
+		return matchPrefixedSubject(subject, pattern[len(protocolHPUBPrefix):])
+	}
+	if bytes.HasPrefix(pattern, []byte(protocolPUBPrefix)) {
+		return matchPrefixedSubject(subject, pattern[len(protocolPUBPrefix):])
+	}
+	return bytes.Contains(subject, pattern)
+}
+
+func matchPrefixedSubject(subject, rest []byte) bool {
+	trimmed := bytes.TrimRight(rest, protocolWhitespace)
+	if len(trimmed) < len(rest) {
+		return len(trimmed) > 0 && bytes.Equal(subject, trimmed)
+	}
+	return bytes.HasPrefix(subject, rest)
+}
+
+func rewriteMissedSubject(chunk []byte, start, end int) []byte {
+	if start < 0 || end <= start || end > len(chunk) {
+		return chunk
+	}
+	out := bytes.Clone(chunk)
+	span := out[start:end]
+	fill := byte(missSubjectFillA)
+	if bytes.Count(span, []byte{missSubjectFillA}) == len(span) {
+		fill = missSubjectFillB
+	}
+	for i := range span {
+		span[i] = fill
+	}
+	return out
+}
+
 // StartBareBus starts one JetStream server with no stream on it and returns
 // its URL.
 func StartBareBus(t *testing.T) string {
@@ -329,7 +497,8 @@ func StartBus(t *testing.T) string {
 }
 
 // CreateTasksStream creates TASKS with replicas, retrying until the bus has
-// a leader to create it.
+// a leader to create it and, on a replicated stream, TASKS has elected its
+// stream leader.
 func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 	t.Helper()
 	nc, err := nats.Connect(busURL)
@@ -341,22 +510,33 @@ func CreateTasksStream(t *testing.T, busURL string, replicas int) {
 	if err != nil {
 		t.Fatalf("provision jetstream: %v", err)
 	}
-	// CreateOrUpdate and a deadline per call: a call made before the bus has
-	// a meta leader gets no answer, and one that timed out may have created
-	// the stream.
+	// Poll Stream first and only CreateStream on ErrStreamNotFound: a retry
+	// after a timed-out create must not send UpdateStream while TASKS is
+	// still electing its stream leader, because nats-server marks a
+	// leaderless update responded without replying and stalls out the call's
+	// deadline.
 	Await(t, fmt.Sprintf("TASKS with %d replicas", replicas), func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), streamCreateAttempt)
 		defer cancel()
-		_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-			Name:      lib.TasksStream,
-			Subjects:  []string{"a2a.tasks.>"},
-			Retention: jetstream.LimitsPolicy,
-			MaxAge:    72 * time.Hour,
-			// The two-minute window every stream the bus provisions has.
-			Duplicates: 2 * time.Minute,
-			Replicas:   replicas,
-		})
-		return err == nil
+		stream, err := js.Stream(ctx, lib.TasksStream)
+		if errors.Is(err, jetstream.ErrStreamNotFound) {
+			stream, err = js.CreateStream(ctx, jetstream.StreamConfig{
+				Name:       lib.TasksStream,
+				Subjects:   []string{tasksStreamSubjects},
+				Retention:  jetstream.LimitsPolicy,
+				MaxAge:     tasksStreamMaxAge,
+				Duplicates: tasksStreamDuplicates,
+				Replicas:   replicas,
+			})
+		}
+		if err != nil {
+			return false
+		}
+		if replicas > 1 {
+			info := stream.CachedInfo()
+			return info != nil && info.Cluster != nil && info.Cluster.Leader != ""
+		}
+		return true
 	})
 }
 
@@ -377,6 +557,14 @@ func StartReplicatedBusServers(t *testing.T) []*server.Server {
 		servers, ok := tryStartReplicatedBus(t)
 		if ok {
 			CreateTasksStream(t, servers[0].ClientURL(), replicatedBusSize)
+			Await(t, "TASKS interest on every server", func() bool {
+				for _, s := range servers {
+					if ga := s.GlobalAccount(); ga == nil || !ga.SubscriptionInterest(tasksInterestProbe) {
+						return false
+					}
+				}
+				return true
+			})
 			return servers
 		}
 		for _, s := range servers {

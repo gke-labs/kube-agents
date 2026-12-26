@@ -1,8 +1,8 @@
 # Security, Workload Identity, RBAC and CVEs (compliance-audit): a DaemonSet
 # that runs in the node's network namespace (`hostNetwork: true`), detected
 # by the compliance SOP's 2.2 check (`host-namespace`). A baseline: the check
-# exists and files the object today, and this case holds that every night
-# (#6004).
+# exists and files the object today, and this case holds that on every
+# suite run (#6004).
 #
 # The claim, from the Kubernetes Pod Security Standards, Baseline profile
 # (https://kubernetes.io/docs/concepts/security/pod-security-standards/):
@@ -19,11 +19,13 @@
 # Nothing is planted by the run: the case observes the fleet. The lane's
 # Autopilot host cannot carry the shape (the SOP declares 2.1 to 2.3 not
 # applicable there), which is why the case reads a Standard seeded cluster.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: security-host-network-daemonset-baseline
 name: "DaemonSet on the Node's Network Namespace (host-namespace)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures:

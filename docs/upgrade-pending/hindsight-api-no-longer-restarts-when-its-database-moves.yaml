@@ -1,2 +1,0 @@
-change: "hindsight's API no longer restarts when its database moves"
-meets: "Only installs with Hindsight enabled. `hindsight-api`'s liveness probe now reads `/metrics`, which the API serves without its database, not `/health`, which fails while `hindsight-postgresql` is unavailable. A database move, such as GKE Autopilot's autoscaler moving the postgres pod during scale-down, now takes the API out of rotation through its readiness probe instead of restarting it. `hindsight-api` rolls once."

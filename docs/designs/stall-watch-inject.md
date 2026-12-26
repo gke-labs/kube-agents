@@ -147,8 +147,10 @@ namespace, no cluster or no objects is rejected with 400 before any alert is pos
 producer is ours, and an alert for an unnamed namespace helps nobody. Heuristic names outside the
 four `stall_report.py` emits and durations not in its format are rendered as `unknown`. Names
 (objects, namespace, cluster, project, location) go through `_defang_drift_field`, the drift path's
-defence against a value escaping its backtick span inside the copy-verbatim block; the assignee is
-used only when it matches the profile-name pattern.
+defence against a value escaping its backtick span inside the copy-verbatim block, and the composed
+query then goes through `_guard_copy_query`, which blunts the common spellings of the copy markers in
+every line but the template's own; the assignee is used only when it matches the profile-name
+pattern.
 
 ### 3.8 The end-of-day recap excludes stall rows
 
@@ -225,10 +227,12 @@ Two shapes of read, because the broker has two rules. The kinds in the broker's 
 allowlist (`command_policy.KUBECTL_RAW_COLLECTIONS`: the workload kinds, Jobs, Services and the
 like, and the events) are paged through `kubectl get --raw <collection>?limit=500`, following
 `continue`, the way the fleet collectors read: each reply is one page, and a page the broker
-cuts is asked for again at half the size, down to a floor. Every other kind, the Gateway API and
-cert-manager kinds and every Config Connector kind among them, is a raw path the broker refuses,
-so it is read with one chunked `kubectl get <kind> --all-namespaces --chunk-size=500`, which
-pages the requests kubectl makes but prints one reply the broker can cut at its output cap.
+cuts is asked for again at half the size, down to a floor. Every other kind is read with one
+chunked `kubectl get <kind> --all-namespaces --chunk-size=500`, which
+pages the requests kubectl makes but prints one reply the broker can cut at its output cap. The
+Gateway API and cert-manager kinds take that read because the broker refuses a raw path for them;
+a Config Connector kind takes it although the broker admits its group by suffix
+(`KUBECTL_RAW_GROUP_SUFFIXES`), because the scan's raw table is fixed and does not read discovery.
 `scripts/check_cluster_reads.py` names that read `unresolved-kinds` (its kind is the CR's, not
 a literal) and the allowlist pins it with the reason below.
 

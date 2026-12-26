@@ -93,6 +93,7 @@ func connectEveryRenderedPrincipalWith(t *testing.T, tweaks ...harnessOption) (*
 // script's info-then-add guard, asserted as allowed so that losing it fails
 // here; it returns stream state, never a record.
 func TestTheScheduledReportsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
 	assertGatewayOnlyBucket(t, lib.ScheduledReportsBucket, "compliance-audit.task-0123456789abcdef")
 }
 
@@ -101,7 +102,58 @@ func TestTheScheduledReportsBucketIsTheGatewaysAlone(t *testing.T) {
 // write a day's thread would steer every later report of that schedule into
 // a thread of its choosing, and one that could read it would learn where.
 func TestTheScheduleThreadsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
 	assertGatewayOnlyBucket(t, lib.ScheduleThreadsBucket, "compliance-audit.2026-11-16")
+}
+
+// TestTheNotifyThreadsBucketIsTheGatewaysAlone is the same measurement for
+// NOTIFY_THREADS (a2a/gateway/notify_threads.go): a principal that could
+// write a thread onto the record would let a trigger's thread delivery post
+// into a thread the gateway never opened.
+func TestTheNotifyThreadsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
+	assertGatewayOnlyBucket(t, lib.NotifyThreadsBucket, "slack.0123456789abcdef0123456789abcdef01234567")
+}
+
+// TestTheScheduleProposalsBucketIsTheGatewaysAlone is the same measurement
+// for SCHEDULE_PROPOSALS: a principal that could write a proposal
+// could change the schedule a person is about to confirm, or mark it used
+// so the confirm fails, and one that could read it would see another
+// conversation's pending schedule.
+func TestTheScheduleProposalsBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
+	assertGatewayOnlyBucket(t, lib.ScheduleProposalsBucket, "schedule.0123456789abcdef0123456789abcdef")
+}
+
+// TestTheEventReportsBucketIsTheGatewaysAlone is the same measurement for
+// EVENT_REPORTS: a principal that could write a record could plant or
+// overwrite an event run's report that a reader shows as the gateway's, and
+// one that could read it would see every event run's report.
+func TestTheEventReportsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.EventReportsBucket, "k8s-event.task-0123456789abcdef")
+}
+
+// TestTheScheduledRunStepsBucketIsTheGatewaysAlone is the same measurement
+// for SCHEDULED_RUN_STEPS: a principal that could write a record could plant
+// steps or a result the console shows as a scheduled run's, and one that
+// could read it would see every scheduled run's steps past the report's
+// visibility rule.
+func TestTheScheduledRunStepsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.ScheduledRunStepsBucket, "compliance-audit.task-0123456789abcdef")
+}
+
+// TestTheEventRunStepsBucketIsTheGatewaysAlone is the same measurement for
+// EVENT_RUN_STEPS, for an event trigger's runs.
+func TestTheEventRunStepsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.EventRunStepsBucket, "k8s-event.task-0123456789abcdef")
+}
+
+// TestTheUserMemoryBucketIsTheGatewaysAlone is the same measurement for
+// user-memory: session pods, profile workers, and every other principal must
+// hold no read or write access to personal conversational memory.
+func TestTheUserMemoryBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
+	assertGatewayOnlyBucket(t, lib.UserMemoryBucket, "u.alice_0123456789ab")
 }
 
 // assertGatewayOnlyBucket holds bucket, at key, to the gateway alone: see

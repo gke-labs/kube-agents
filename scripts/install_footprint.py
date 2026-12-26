@@ -387,7 +387,7 @@ def _session_share_sentence() -> str:
         f" On an install whose `KUBEAGENTS_KUBECTL_COST_TIER` is `fleet`, each session pod's memory limit"
         f" defaults to {memory(_session_pod()['memoryBytesLimitFleet'])} instead, with the request unchanged,"
         " so its cluster-wide `kubectl` lists fit the kubectl admission"
-        " ([What each pod needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight"
+        " ([What each pod needs](/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight"
         " counts that limit."
     )
 

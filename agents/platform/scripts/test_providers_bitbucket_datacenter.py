@@ -777,6 +777,59 @@ class WriteTest(DataCenterCase):
                           "reviewers": [{"user": {"name": "jdoe"}}, {"user": {"name": "asmith"}}]},
                          self.mock.requests[1]["body"])
 
+    def test_draft_mode_reads_the_release_and_refuses_before_opening_on_one_without_drafts(self):
+        for release, opens in (("8.17.2", False), ("7.21.0", False), ("8.18.0", True), ("8.19.1", True), ("9.0.0", True)):
+            self.mock.requests.clear()
+            self.mock.routes[("GET", WHO_ANSWERS)] = {"version": release}
+            self.mock.routes[("POST", PRS)] = pull(7, draft=True)
+            with self.subTest(release=release), mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+                call = lambda: self.verb("proposal-create", title="t", source="fix/a", target="main")
+                if opens:
+                    self.assertIs(True, call()["proposal"]["draft"])
+                    self.assertIs(True, self.mock.requests[-1]["body"]["draft"])
+                else:
+                    self.assertEqual("DRAFT_UNSUPPORTED", self.refused(call).fields["code"])
+                    self.assertEqual(["GET"], [request["method"] for request in self.mock.requests])
+
+    def test_two_hosts_on_different_releases_are_remembered_apart(self):
+        broker = self.broker()
+        old, new = forge(host="old.bitbucket.example"), forge(host="new.bitbucket.example")
+        calls: list[str] = []
+
+        def bound(instance, release):
+            def api(*args, **kwargs):
+                calls.append(instance.hosts[0])
+                return {"version": release}
+
+            return mock.Mock(forge=instance, api=api, repo="ACME/infra")
+
+        with self.assertLogs(vcs_broker.LOGGER, "WARNING") as logged:
+            self.assertIs(False, broker._makes_drafts(bound(old, "8.9.0")))
+        self.assertIn("old.bitbucket.example", logged.output[0])
+        self.assertIs(True, broker._makes_drafts(bound(new, "8.19.1")))
+        # Each answer is kept for its own host, and neither is asked again.
+        self.assertIs(False, broker._makes_drafts(bound(old, "8.9.0")))
+        self.assertIs(True, broker._makes_drafts(bound(new, "8.19.1")))
+        self.assertEqual(["old.bitbucket.example", "new.bitbucket.example"], calls)
+
+    def test_a_release_that_cannot_be_read_is_not_an_answer(self):
+        instance = forge()
+        for answer in ({}, {"version": "unknown"}, {"version": None}, None):
+            with self.subTest(answer=answer):
+                self.assertIsNone(instance.makes_drafts(lambda *args, **kwargs: answer, "ACME/infra"))
+
+        def down(*args, **kwargs):
+            raise WorkspaceError("down", status=502)
+
+        self.assertIsNone(instance.makes_drafts(down, "ACME/infra"))
+
+    def test_update_of_a_draft_sends_draft_back(self):
+        # So new text cannot mark a draft ready.
+        self.mock.routes[("GET", self.BASE)] = pull(7, version=5, draft=True)
+        self.mock.routes[("PUT", self.BASE)] = pull(7, version=6, draft=True)
+        self.verb("proposal-update", number=7, title="New")
+        self.assertEqual({"version": 5, "title": "New", "reviewers": [], "draft": True}, self.mock.requests[1]["body"])
+
     def test_an_update_with_nothing_to_change_only_reads(self):
         self.mock.routes[("GET", self.BASE)] = pull(7)
         self.verb("proposal-update", number=7)

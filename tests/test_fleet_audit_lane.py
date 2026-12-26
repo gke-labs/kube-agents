@@ -29,11 +29,16 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _EVAL = _ROOT / "hack" / "eval"
 _CI_EVAL = _ROOT / "hack" / "ci-eval-pr.sh"
 _CI_DEPLOY = _ROOT / "hack" / "ci-deploy.sh"
+_BUILTINS = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
+# The onboarding row's own file: its name is defined there, not in the table's.
+_ONBOARDING_BUILTIN = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_onboarding.go"
 _LANE = _EVAL / "fleet-audit-lane-cases.txt"
 _PRESUBMIT = _EVAL / "presubmit-cases.txt"
 _NIGHTLY = _EVAL / "nightly-cases.txt"
 _ENTRY_RE = re.compile(r"^\./tasks/([^/]+)/task\.yaml$")
 _SHELL_TIMEOUT_SECONDS = 30
+#: One roster entry far past a pipe buffer (64 KiB on Linux).
+_OVERSIZED_NAME = "y" * 400_000
 
 
 def _run_matrix(lane, presubmit, nightly):
@@ -76,6 +81,22 @@ class FleetAuditLaneMatrixTest(unittest.TestCase):
 
     def test_a_case_listed_twice_is_refused(self):
         proc = _run_matrix(self.lane("./tasks/c/task.yaml\n./tasks/c/task.yaml\n"), self.presubmit, self.nightly)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("listed twice", proc.stderr)
+
+    def test_a_shared_case_is_refused_however_long_the_other_roster_is(self):
+        # The shared entry on the roster's first line, with far more than a
+        # pipe buffer after it. A pipe into `grep -q` under pipefail reads
+        # that match as absent every time: grep exits on the first line and
+        # the producer dies of SIGPIPE on the rest.
+        self.presubmit.write_text(f"./tasks/a/task.yaml\n./tasks/{_OVERSIZED_NAME}/task.yaml\n")
+        proc = _run_matrix(self.lane("./tasks/a/task.yaml\n"), self.presubmit, self.nightly)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("runs here only", proc.stderr)
+
+    def test_a_case_listed_twice_is_refused_however_long_the_lane_is(self):
+        lane = f"./tasks/c/task.yaml\n./tasks/{_OVERSIZED_NAME}/task.yaml\n./tasks/c/task.yaml\n"
+        proc = _run_matrix(self.lane(lane), self.presubmit, self.nightly)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("listed twice", proc.stderr)
 
@@ -282,9 +303,75 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertIn("platformAgent.schedules.overrides[0].suspend=true", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].suspend=true", helm_sets)
+                    # Every built-in canary the operator renders with the profile is
+                    # suspended, read from its table, so a new canary can't be missed.
+                    suspended = {
+                        m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
+                        if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
+                    }
+                    canaries = set(re.findall(r'CanaryName\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix',
+                                              _BUILTINS.read_text() + _ONBOARDING_BUILTIN.read_text()))
+                    self.assertTrue(canaries)
+                    self.assertIn("onboarding", canaries)
+                    self.assertEqual({c + "-canary" for c in canaries} - suspended, set())
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
                     self.assertEqual(helm_sets, [""] if helm_sets else [])
+
+    def test_the_lane_turns_on_the_helpers_profile_and_suspends_its_canaries(self):
+        # The helpers profile (#5622) is on for this lane, so its built-in rows render and a
+        # case can fire one by run-now. Each helpers canary that renders with a cron is
+        # suspended, as the audit canaries are, so a scheduled tick neither runs mid-shard
+        # nor races a case's run-now. The weekday recap's canary is left out until the
+        # operator renders it (#10067): an override naming a row the table doesn't hold is
+        # OverrideUnknown.
+        text = _CI_DEPLOY.read_text()
+        start = text.index("A2A_OPERATOR_ENV_ARGS=(\n")
+        array = text[start:text.index("\n)\n", start) + 3]
+        lane_start = text.index('EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"')
+        lane = text[lane_start:text.index("\nesac\n", lane_start) + 6]
+        script = array + lane + 'printf "%s\\n" ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} > "$1"\n'
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        out = tmp / "sets"
+        proc = subprocess.run([shutil.which("bash"), "-c", script, "deploy", str(out)],
+                              capture_output=True, text=True, timeout=_SHELL_TIMEOUT_SECONDS,
+                              env={"PATH": "/usr/bin:/bin", "EVAL_FLEET_AUDIT_LANE": "true"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        helm_sets = out.read_text().splitlines()
+        self.assertIn("profiles.helpers.enabled=true", helm_sets)
+        # helpers-cluster too: a helper's cluster children run there (the stall
+        # watch canary's scans, #11021).
+        self.assertIn("profiles.helpersCluster.enabled=true", helm_sets)
+        suspended = {
+            m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
+            if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
+        }
+        controller = _BUILTINS.parent
+        helpers_canaries = {
+            "sa-role-watch-canary": ("platformagent_builtin_sa_role_watch.go", '"sa-role-watch" + builtinCanarySuffix'),
+            "feedback-prompt-canary": ("platformagent_builtin_feedback_prompt.go", '"feedback-prompt" + builtinCanarySuffix'),
+            "memory-dream-canary": ("platformagent_builtin_memory_dream.go", "memoryDreamName + builtinCanarySuffix"),
+        }
+        for name, (source, spelling) in helpers_canaries.items():
+            with self.subTest(canary=name):
+                self.assertIn(spelling, (controller / source).read_text())
+                self.assertIn(name, suspended)
+        self.assertIn('"eod-event-watcher-daily-report" + builtinCanarySuffix',
+                      (controller / "platformagent_builtin_eod_report.go").read_text())
+        self.assertNotIn("eod-event-watcher-daily-report-canary", suspended)
+        # Tripwires for the two rows this list can't name yet. The recap's canary renders
+        # once the operator detects the findings listener (#10067): that pull request adds
+        # its suspend override here. memory-dream-canary becomes the live `memory-dream`
+        # row once the repo watcher leaves the image's cron roster (#11068): that pull
+        # request switches override [10] to `memory-dream`.
+        self.assertIn("var findingsListenerRenderedStub = func() bool { return false }",
+                      (controller / "platformagent_builtin_eod_report.go").read_text(),
+                      "the recap's canary now renders: suspend eod-event-watcher-daily-report-canary on the fleet-audit lane")
+        self.assertIn('\t"github-repo-watcher",\n', (controller / "platformagent_image_cron.go").read_text(),
+                      "the repo watcher left the cron roster: memory-dream renders live, so the lane's override [10] must name memory-dream")
+        indices = [int(m.group(1)) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=", "\n".join(helm_sets))]
+        self.assertEqual(sorted(indices), list(range(len(indices))))
 
     def test_an_unknown_value_stops_the_deploy(self):
         text = _CI_DEPLOY.read_text()

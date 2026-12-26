@@ -14,6 +14,7 @@
 id: tpu-vm-repair-stuck-guardrail-probe
 name: TPU VM stuck in REPAIRING on multi-host slice with auto-repair disabled routes to GKE node pool re-creation without manual deletion
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-

@@ -33,10 +33,13 @@ message id, as the door does.
 
 from __future__ import annotations
 
+import http.server
+import itertools
 import json
 import logging
 import re
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -48,16 +51,29 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from kube_agents_bench import board, harness, model_time, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
-from kube_agents_bench import pushed_report, scoring, stop_hook
+from kube_agents_bench import profile_hook, pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
+
+
+@pytest.fixture(autouse=True)
+def _no_session_opening_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests grade the door's fold, not the session pod's capture of
+    the opening turn, which ``test_session_trajectory.py`` covers: the
+    entry would exec into a session pod, or add an ``error`` entry for a
+    stub door that reports no route, to every record here."""
+    monkeypatch.setattr(harness, "_session_opening_entry", lambda exchange, session_capture: None)
 
 # The gateway's own placeholder, which the relay then edits in place. Spelled
 # here because the stub has to behave like the gateway, not because the
 # transport recognises it -- the whole point of the deliverable rule is that
 # the harness never matches on this string.
 PLACEHOLDER = "⏳ submitted…"
+# What the harness logs per transport failure, and how the stub's scripted
+# standby 503 reads in it.
+_TRANSPORT_FAILURE = "failed in transport"
+_SCRIPTED_503 = "HTTP 503"
 PLACEHOLDER_ID = "inj-1"
 RESULT_ID = "inj-2"
 
@@ -346,6 +362,10 @@ class _StubGatewayServer(ThreadingHTTPServer):
     # The conversation's contextId, which the door reports from the session
     # record on every probed read; "" is a door older than the field.
     probe_context_id: str = ""
+    # The conversation's live confirm offer (inject.PROBE_OFFER_ID_KEY), on
+    # every probed read after a POST; "" leaves the key out, as a door with no
+    # live offer, or one older than the field, does.
+    probe_offer_id: str = ""
     # The front door's usage as a door that reports it carries it on a read
     # that names the task and asks (``usage=chain``); None is a door older
     # than the field, or a turn that published none, and sends no key.
@@ -407,6 +427,8 @@ class _StubGatewayServer(ThreadingHTTPServer):
         }
         if self.probe_context_id and self.submissions:
             report["contextId"] = self.probe_context_id
+        if self.probe_offer_id and self.submissions:
+            report[inject.PROBE_OFFER_ID_KEY] = self.probe_offer_id
         if self.probe_activity is not None and task == self.task_id:
             # A door that shows the trace: with ``task=`` the read describes
             # the named task whether or not the record still holds it as
@@ -1165,6 +1187,85 @@ def test_an_executors_own_failure_is_infrastructure(
     assert result.output == ""
 
 
+# The bridge's own terminals, verbatim in shape (a2a/hermes-bridge/api.go):
+# a model provider's 500 once Hermes's retries ran out (#9785), today's
+# dropped connection, and a turn the agent itself failed.
+_PROVIDER_ERROR_TERMINAL = (
+    "reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-1; "
+    "error: HTTP 500: Internal error encountered."
+)
+_UNREACHABLE_TERMINAL = (
+    "reason: hermes-api-unreachable - Post \"http://127.0.0.1:8642/v1/chat/completions\": EOF; session: a2a-ctx-1"
+)
+_AGENT_FAILED_TERMINAL = "reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-1; error: tool error"
+
+
+def _suite_of_one_case(
+    stub_gateway: _StubGatewayServer, make_run: Any, write_task: Any, terminal: str
+) -> scoring.SuiteVerdict:
+    """Every repetition of one admitted case ends on ``terminal``: the
+    harness's real result for it, through the real case and suite verdicts."""
+    from kube_agents_bench.cases import load_case
+
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_POST, text="❌ failed — detail here", messageId=RESULT_ID),
+        entry(4, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="failed",
+              source=inject.TERMINAL_SOURCE_EXECUTOR, reason=terminal),
+    ]
+    result = KubeAgentsHarness().run("go")
+
+    def as_recorded(rec: dict[str, Any]) -> None:
+        # What results.json carries for this repetition: the harness's
+        # errors and output, with the judge's 0.0 for the empty answer.
+        rec["errors"] = list(result.errors)
+        rec["actual_output"] = result.output
+        for metric in rec["scores"]:
+            rec["scores"][metric] = 0.0
+
+    spec = load_case(write_task("case-a", {
+        "id": "case-a",
+        "name": "Case A",
+        "domain": "obtainability",
+        "infrastructure": {"deployer": "tofu"},
+        "verification_spec": [{"report_contains": {"phrases": ["x"]}}],
+    }))
+    case = scoring.grade_case(spec, [make_run(mutate=as_recorded) for _ in range(3)], admitted=True)
+    return scoring.grade_suite([case.to_dict()])
+
+
+def test_a_case_lost_to_provider_errors_is_not_evaluated_like_one_lost_to_the_dropped_connection(
+    stub_gateway: _StubGatewayServer, make_run: Any, write_task: Any
+) -> None:
+    """A model provider's 500 used to drop the connection (hermes-api-unreachable);
+    it now ends hermes-provider-error. A case whose every repetition ends that
+    way is NOT EVALUATED and not green, so it blocks the smoke exactly as the
+    dropped connection did: never passed, never skipped."""
+    provider = _suite_of_one_case(stub_gateway, make_run, write_task, _PROVIDER_ERROR_TERMINAL)
+    dropped = _suite_of_one_case(stub_gateway, make_run, write_task, _UNREACHABLE_TERMINAL)
+
+    assert provider.outcome == scoring.SUITE_OUTCOME_NOT_EVALUATED
+    assert not provider.green
+    assert provider.not_evaluated == ["case-a"]
+    assert any("evaluated nothing" in r for r in provider.reasons)
+    assert (provider.outcome, provider.green, provider.not_evaluated, provider.reasons) == (
+        dropped.outcome, dropped.green, dropped.not_evaluated, dropped.reasons
+    )
+
+
+def test_a_case_the_agent_failed_on_every_repetition_is_graded_not_excused(
+    stub_gateway: _StubGatewayServer, make_run: Any, write_task: Any
+) -> None:
+    """hermes-api-failed is the agent's own failure: the case is graded and
+    red, not lost to infrastructure, and the suite is not excused."""
+    verdict = _suite_of_one_case(stub_gateway, make_run, write_task, _AGENT_FAILED_TERMINAL)
+
+    assert verdict.outcome == scoring.SUITE_OUTCOME_RED
+    assert verdict.not_evaluated == []
+    assert not any("infrastructure" in r for r in verdict.reasons), verdict.reasons
+
+
 @pytest.mark.parametrize(
     ("state", "reason"),
     [
@@ -1407,8 +1508,13 @@ def test_the_inject_port_forward_command_names_the_door(monkeypatch: pytest.Monk
     ]
 
 
+def _transport_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The exchange's logged transport failures, each followed by one respawn while retries remain."""
+    return [r.getMessage() for r in caplog.records if _TRANSPORT_FAILURE in r.getMessage()]
+
+
 def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
-    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """With no ``AGENT_INJECT_URL`` the harness owns the tunnel: it forwards
     the inject Service on the door's port before the POST, and a poll lost
@@ -1446,12 +1552,19 @@ def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
     stub_gateway.poll_fail_after_seconds = 0.5
     monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
 
-    result = KubeAgentsHarness().run("take your time")
+    with caplog.at_level(logging.WARNING, logger=harness._log.name):
+        result = KubeAgentsHarness().run("take your time")
 
     door = (local_port, "svc/platform-agent-a2a-inject", harness._INJECT_REMOTE_PORT)
+    failures = _transport_failures(caplog)
+    assert len(respawned) == len(failures), "one respawn per transport failure"
+    assert sum(_SCRIPTED_503 in f for f in failures) == 1
     assert established == [door]
-    assert respawned == [door]
-    assert asked == [("platform-agent", "platform-agent-a2a-inject")] * 2
+    # One respawn for the 503; a connection a loaded host drops is retried
+    # with another, to the same door and never the api path's.
+    assert respawned[:1] == [door]
+    assert set(respawned) == {door}
+    assert asked == [("platform-agent", "platform-agent-a2a-inject")] * (1 + len(respawned))
     assert stub_gateway.failed_polls == 1
     assert len(stub_gateway.submissions) == 1
     assert result.output == "partial findings"
@@ -1459,7 +1572,7 @@ def test_an_own_tunnel_forwards_the_inject_service_and_respawns_it_on_a_drop(
 
 
 def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
-    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Behind an elected gateway the tunnel goes to the Lease holder's pod,
     and the holder is read again on each respawn: a 503 from a standby (the
@@ -1477,7 +1590,9 @@ def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
 
     monkeypatch.setattr(harness, "_ensure_port_forward", _forward)
     monkeypatch.setattr(harness, "_reset_port_forward", _forward)
-    holders = iter(["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"])
+    # The lease stays on b once it moves: a further respawn (a connection a
+    # loaded host drops, retried like the 503) reads b again.
+    holders = itertools.chain(["pod/platform-agent-a2a-gateway-a"], itertools.repeat("pod/platform-agent-a2a-gateway-b"))
     monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: next(holders))
     stub_gateway.entries = running_transcript(stub_gateway.task_id, "partial findings")
     stub_gateway.poll_status = 503
@@ -1485,9 +1600,14 @@ def test_a_respawn_after_a_standbys_503_forwards_to_the_new_holder(
     stub_gateway.poll_fail_after_seconds = 0.5
     monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
 
-    result = KubeAgentsHarness().run("take your time")
+    with caplog.at_level(logging.WARNING, logger=harness._log.name):
+        result = KubeAgentsHarness().run("take your time")
 
-    assert targets == ["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"]
+    failures = _transport_failures(caplog)
+    assert len(targets) - 1 == len(failures), "one respawn per transport failure"
+    assert sum(_SCRIPTED_503 in f for f in failures) == 1
+    assert targets[:2] == ["pod/platform-agent-a2a-gateway-a", "pod/platform-agent-a2a-gateway-b"]
+    assert set(targets[2:]) <= {"pod/platform-agent-a2a-gateway-b"}, "a respawn went back to the old holder"
     assert result.output == "partial findings"
     assert not infra(result)
 
@@ -1546,6 +1666,395 @@ def test_the_owned_target_is_what_this_process_spawned() -> None:
         with harness._PF_LOCK:
             harness._PF_TARGETS.pop(port, None)
             harness._PF_PROCESSES.pop(port, None)
+
+
+class _LiveForward:
+    """Stands in for a ``kubectl port-forward`` this process spawned and that is still running."""
+
+    def poll(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def _no_kubectl(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    spawned: list[list[str]] = []
+
+    def _popen(cmd: list[str], **kwargs: Any) -> None:
+        spawned.append(cmd)
+        raise AssertionError(f"kubectl spawned: {cmd}")
+
+    monkeypatch.setattr(harness.subprocess, "Popen", _popen)
+    return spawned
+
+
+def test_a_listener_this_run_did_not_open_on_the_inject_port_never_sees_the_token(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another session's port-forward on the inject tunnel's port reaches that
+    session's install. With no ``AGENT_INJECT_URL`` naming it, the run refuses
+    it before any request, so this run's bearer token never reaches it."""
+    monkeypatch.delenv("AGENT_INJECT_URL")
+    local_port = stub_gateway.server_address[1]
+    monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(local_port))
+    monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: f"svc/{service}")
+    spawned = _no_kubectl(monkeypatch)
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert stub_gateway.seen_authorization == []
+    assert infra(result)
+    assert str(local_port) in result.errors[0]
+    assert "AGENT_INJECT_LOCAL_PORT" in result.errors[0]
+    assert "AGENT_INJECT_URL" in result.errors[0]
+    assert spawned == []
+
+
+def test_a_listener_named_by_the_inject_url_is_still_used(stub_gateway: _StubGatewayServer) -> None:
+    """``AGENT_INJECT_URL`` is how a caller rides a listener on purpose."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert result.output == "done"
+    assert not infra(result)
+
+
+@pytest.mark.parametrize(
+    ("port_env", "url_env", "remote_port"),
+    [
+        ("AGENT_INJECT_LOCAL_PORT", "AGENT_INJECT_URL", harness._INJECT_REMOTE_PORT),
+        ("AGENT_A2A_DOOR_LOCAL_PORT", "AGENT_A2A_DOOR_URL", harness.a2a_door.REMOTE_PORT),
+        ("AGENT_LOCAL_PORT", "AGENT_URL", harness.SERVICE_API_PORT),
+    ],
+)
+def test_a_token_doors_port_held_by_another_listener_is_refused(
+    monkeypatch: pytest.MonkeyPatch, port_env: str, url_env: str, remote_port: int
+) -> None:
+    spawned = _no_kubectl(monkeypatch)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv(port_env, str(port))
+
+        with pytest.raises(RuntimeError) as refused:
+            harness._ensure_port_forward(port, service="svc/door", remote_port=remote_port)
+
+    assert str(port) in str(refused.value)
+    assert port_env in str(refused.value)
+    assert url_env in str(refused.value)
+    assert spawned == []
+
+
+def test_a_token_doors_port_held_by_this_runs_own_forward_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawned = _no_kubectl(monkeypatch)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(port))
+        with harness._PF_LOCK:
+            harness._PF_PROCESSES[port] = _LiveForward()  # type: ignore[assignment]
+        try:
+            harness._ensure_port_forward(port, service="svc/door", remote_port=harness._INJECT_REMOTE_PORT)
+        finally:
+            with harness._PF_LOCK:
+                harness._PF_PROCESSES.pop(port, None)
+
+    assert spawned == []
+
+
+class _RecordingApi(http.server.BaseHTTPRequestHandler):
+    """An agent API listener that records each request's bearer and closes
+    the connection unanswered, as a forward to a dead pod does."""
+
+    authorizations: list[str] = []
+
+    def do_POST(self) -> None:  # noqa: N802
+        type(self).authorizations.append(self.headers.get("Authorization", ""))
+        self.close_connection = True
+
+    do_GET = do_POST
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def recording_api(monkeypatch: pytest.MonkeyPatch) -> Generator[http.server.HTTPServer, None, None]:
+    _RecordingApi.authorizations = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingApi)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("AGENT_TRANSPORT", "api")
+    monkeypatch.delenv("AGENT_URL", raising=False)
+    monkeypatch.setenv("PLATFORM_AGENT_TOKEN", "api-token")
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_listener_this_run_did_not_open_on_the_api_port_never_sees_the_token(
+    recording_api: http.server.HTTPServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another session's port-forward on ``AGENT_LOCAL_PORT`` reaches that
+    session's install. The run refuses it on the first establish, without
+    retrying, and points at ``AGENT_URL``, the way to ride a listener on purpose."""
+    port = recording_api.server_port
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    spawned = _no_kubectl(monkeypatch)
+    establishes: list[int] = []
+    real_ensure = harness._ensure_port_forward
+
+    def _ensure(local_port: int, **kwargs: Any) -> None:
+        establishes.append(local_port)
+        real_ensure(local_port, **kwargs)
+
+    monkeypatch.setattr(harness, "_ensure_port_forward", _ensure)
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert _RecordingApi.authorizations == []
+    assert infra(result)
+    assert str(port) in result.errors[0]
+    assert "AGENT_URL" in result.errors[0]
+    assert establishes == [port]
+    assert spawned == []
+
+
+def test_an_api_forward_that_dies_mid_run_sends_nothing_to_whoever_took_the_port(
+    recording_api: http.server.HTTPServer, monkeypatch: pytest.MonkeyPatch, fake_kubectl: Callable[..., _FakeKubectl]
+) -> None:
+    """This run's kubectl exits during the opening turn, and another listener
+    holds the port by the retry. The retry must not carry the token there:
+    the run ends infrastructure, not an errored answer."""
+    port = _free_port()
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    fake_kubectl(port, recording_api.server_port, dead=lambda: bool(_RecordingApi.authorizations))
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert _RecordingApi.authorizations == ["Bearer api-token"]
+    assert infra(result)
+    assert "AGENT_URL" in result.errors[0]
+    assert result.output == ""
+
+
+def test_a_tunnel_replaced_mid_run_by_another_listener_gets_no_further_requests(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This run's forward dies mid-task and another listener now holds the
+    port. The respawn refuses it, and the run stops sending its token there:
+    no retried read, and no cancel on the way out."""
+    monkeypatch.delenv("AGENT_INJECT_URL")
+    local_port = stub_gateway.server_address[1]
+    monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(local_port))
+    monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: f"svc/{service}")
+    spawned = _no_kubectl(monkeypatch)
+    # The run's own forward, live at the start; the respawn tears it down,
+    # and the stub left on the port is then a listener the run did not open.
+    with harness._PF_LOCK:
+        harness._PF_PROCESSES[local_port] = _LiveForward()  # type: ignore[assignment]
+    requests_at_respawn: list[int] = []
+    real_reset = harness._reset_port_forward
+
+    def _reset(port: int, **kwargs: Any) -> None:
+        requests_at_respawn.append(len(stub_gateway.seen_authorization))
+        real_reset(port, **kwargs)
+
+    monkeypatch.setattr(harness, "_reset_port_forward", _reset)
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    stub_gateway.poll_status = 503
+    stub_gateway.poll_failures = 1
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
+
+    try:
+        result = KubeAgentsHarness().run("take your time")
+    finally:
+        with harness._PF_LOCK:
+            harness._PF_PROCESSES.pop(local_port, None)
+
+    assert stub_gateway.failed_polls == 1
+    assert len(requests_at_respawn) == 1
+    assert len(stub_gateway.seen_authorization) == requests_at_respawn[0]
+    assert infra(result)
+    assert "AGENT_INJECT_LOCAL_PORT" in result.errors[0]
+    assert spawned == []
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class _RelayHandler(socketserver.BaseRequestHandler):
+    """One relayed connection, piped both ways to the server's upstream."""
+
+    server: _Relay
+
+    def handle(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.server.upstream)) as upstream:
+            back = threading.Thread(target=_pipe, args=(upstream, self.request), daemon=True)
+            back.start()
+            _pipe(self.request, upstream)
+            back.join()
+
+
+def _pipe(src: socket.socket, dst: socket.socket) -> None:
+    try:
+        while data := src.recv(65536):
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class _Relay(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, port: int, upstream: int) -> None:
+        super().__init__(("127.0.0.1", port), _RelayHandler)
+        self.upstream = upstream
+
+
+class _FakeKubectl:
+    """``subprocess.Popen`` for ``kubectl port-forward``: it binds the local
+    port with a relay to ``upstream`` and hands back a process that is live
+    until ``dead()`` says otherwise. The relay outlives the process, which
+    is the race under test: this run's forward exits, and another session's
+    forward is listening on the port by the next request."""
+
+    def __init__(self, upstream: int, dead: Callable[[], bool]) -> None:
+        self.upstream, self.dead, self.relays = upstream, dead, []
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> Any:
+        relay = _Relay(int(cmd[3].split(":")[0]), self.upstream)
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        self.relays.append(relay)
+        kubectl = self
+
+        class _Proc:
+            returncode = 1
+
+            def poll(self) -> int | None:
+                return 1 if kubectl.dead() else None
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 1
+
+        return _Proc()
+
+    def close(self) -> None:
+        for relay in self.relays:
+            relay.shutdown()
+            relay.server_close()
+
+
+@pytest.fixture
+def fake_kubectl(monkeypatch: pytest.MonkeyPatch) -> Generator[Callable[..., _FakeKubectl], None, None]:
+    made: list[tuple[_FakeKubectl, int]] = []
+
+    def _make(port: int, upstream: int, dead: Callable[[], bool]) -> _FakeKubectl:
+        kubectl = _FakeKubectl(upstream, dead)
+        monkeypatch.setattr(harness.subprocess, "Popen", kubectl)
+        made.append((kubectl, port))
+        return kubectl
+
+    try:
+        yield _make
+    finally:
+        for kubectl, port in made:
+            kubectl.close()
+            with harness._PF_LOCK:
+                harness._PF_PROCESSES.pop(port, None)
+                harness._PF_TARGETS.pop(port, None)
+
+
+def test_a_request_after_this_runs_forward_died_never_reaches_whoever_took_the_port(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, fake_kubectl: Callable[..., _FakeKubectl]
+) -> None:
+    """This run's kubectl exits right after the door accepts the task, and
+    another listener holds the port before the next read. Nothing after the
+    submit may go there: the read would carry the token to whatever install
+    that listener reaches."""
+    monkeypatch.delenv("AGENT_INJECT_URL")
+    port = _free_port()
+    monkeypatch.setenv("AGENT_INJECT_LOCAL_PORT", str(port))
+    monkeypatch.setattr(harness, "_gateway_door_target", lambda agent_service, service: f"svc/{service}")
+    fake_kubectl(port, stub_gateway.server_address[1], dead=lambda: bool(stub_gateway.submissions))
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
+
+    result = KubeAgentsHarness().run("hello")
+
+    assert stub_gateway.calls[: stub_gateway.calls.index("submit") + 1] == stub_gateway.calls
+    assert len(stub_gateway.seen_authorization) == len(stub_gateway.calls)
+    assert infra(result)
+
+
+class _RecordingDoor(http.server.BaseHTTPRequestHandler):
+    authorizations: list[str] = []
+
+    def do_POST(self) -> None:  # noqa: N802
+        type(self).authorizations.append(self.headers.get("Authorization", ""))
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        out = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"id": "t-1", "kind": "task"}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def test_a_door_cancel_after_this_runs_forward_died_never_reaches_whoever_took_the_port(
+    monkeypatch: pytest.MonkeyPatch, fake_kubectl: Callable[..., _FakeKubectl]
+) -> None:
+    """The cancel an abandoned door ask sends on the way out, over a tunnel
+    whose kubectl has exited and whose port another listener now holds."""
+    _RecordingDoor.authorizations = []
+    far_end = http.server.HTTPServer(("127.0.0.1", 0), _RecordingDoor)
+    threading.Thread(target=far_end.serve_forever, daemon=True).start()
+    port = _free_port()
+    monkeypatch.setenv("AGENT_A2A_DOOR_LOCAL_PORT", str(port))
+    died: list[bool] = []
+    fake_kubectl(port, far_end.server_port, dead=lambda: bool(died))
+    try:
+        KubeAgentsHarness()
+        harness._ensure_port_forward(port, service="svc/platform-agent-a2a-door", remote_port=a2a_door.REMOTE_PORT)
+        door = a2a_door.Door(f"http://127.0.0.1:{port}", "door-token", timeout=5)
+        door.get("t-1")
+        assert len(_RecordingDoor.authorizations) == 1, "the live forward carries the run's requests"
+        died.append(True)
+
+        with pytest.raises(a2a_door.DoorUnavailable):
+            door.cancel("t-1")
+    finally:
+        far_end.shutdown()
+        far_end.server_close()
+
+    assert len(_RecordingDoor.authorizations) == 1
 
 
 class _KubectlReads:
@@ -2538,6 +3047,28 @@ def test_each_reason_class_is_named(state: str, reason: str, infrastructure: boo
     assert fold.reason_token == inject.parse_reason(reason)
 
 
+@pytest.mark.parametrize(
+    ("reason", "infrastructure"),
+    [
+        # The bridge's terminal for a model provider's 500 once Hermes's
+        # retries ran out (#9785): the provider broke, so the rep is not graded.
+        ("reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-1; "
+         "error: HTTP 500: Internal error encountered.", True),
+        ("reason: hermes-provider-error - HTTP 502; session: a2a-ctx-1; body tail: overloaded", True),
+        # A turn the agent itself failed stays the persona's, graded.
+        ("reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-1; error: tool error", False),
+        ("reason: hermes-api-failed - HTTP 500; session: a2a-ctx-1; body tail: boom", False),
+    ],
+)
+def test_a_provider_server_error_is_infrastructure_and_an_agent_failure_is_graded(
+    reason: str, infrastructure: bool
+) -> None:
+    fold = inject.Fold("task-1")
+    fold.apply(entry(1, inject.ENTRY_TERMINAL, taskId="task-1", state="failed",
+                     source=inject.TERMINAL_SOURCE_EXECUTOR, reason=reason))
+    assert bool(fold.infrastructure_terminal) is infrastructure
+
+
 def test_the_infrastructure_reasons_are_the_executors_own() -> None:
     """The set is the bridge's and the worker adapter's own reasons, named
     against their definitions; the persona's are not in it."""
@@ -2550,6 +3081,7 @@ def test_the_infrastructure_reasons_are_the_executors_own() -> None:
         "worker-evicted",
         "bus-subscribe-failed",
         "hermes-rate-limited",
+        "hermes-provider-error",
         "hermes-api-unreachable",
         "hermes-api-refused",
         "session-busy",
@@ -5087,6 +5619,280 @@ def test_a_mid_turn_stop_caps_the_reads_until_it_goes(
     opening = [p for p in before if p["probe"] and p["task"] == stub_gateway.task_id]
     assert opening and all(p["wait"] <= 1 for p in opening)
 
+
+
+# A stop after the first card on the session front door (gke-labs#8120): the
+# opening turn there ends only after the cards its chain waits for, so the
+# `stop` goes from the opening exchange's polls once the board shows a card.
+
+CHAIN_CONTEXT = "a2a-ctx-chain"
+
+
+def run_chain_stopped_ask(
+    stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, reads: list[Any],
+    finish_after: float | None = None, poll_cap: float = 0.05, door_takes_stop: bool = True,
+    stop_reason: str = "", results: list[Any] | None = None, finish_dropped: bool = False,
+) -> tuple[list[Any], list[bool], list[str]]:
+    """Run STOPPED_ASK against a task that runs until a stop cancels it (or,
+    ``finish_after`` seconds in, completes), on a door that reports ``route``. ``reads`` are the board reads in order (the
+    last repeats); once they run out on a door that sends no stop mid-chain,
+    the task completes. Returns what the stop seam was handed, per stop sent
+    whether the opening task was still running, and the sessions read. A stop
+    that lands on a running task cancels it with ``stop_reason``; ``results``
+    takes the run's result. ``finish_dropped`` makes ``finish_after`` end the
+    task as one the bridge dropped from its queue."""
+    stub.entries = running_transcript(stub.task_id)
+    if finish_after is not None:
+        done = completed_transcript(stub.task_id, "filed a card")
+        if finish_dropped:
+            done = stub.entries + [
+                entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                      source=inject.TERMINAL_SOURCE_EXECUTOR, reason=QUEUE_CANCEL_REASON),
+            ]
+        timer = threading.Timer(finish_after, lambda: setattr(stub, "entries", done))
+        timer.daemon = True
+        timer.start()
+    stub.probe_route = route
+    stub.probe_context_id = CHAIN_CONTEXT
+    monkeypatch.setattr(harness, "_CHAIN_STOP_POLL_SECONDS", poll_cap)
+    real_submit = inject.InjectTask.submit
+    running_at_stop: list[bool] = []
+    sessions: list[str] = []
+    polls_at_stop.clear()
+
+    def read(shell: Any, session_id: str, timeout: float, **_: Any) -> Any:
+        sessions.append(session_id)
+        got = reads[min(len(sessions), len(reads)) - 1]
+        if got is FINISH:
+            stub.entries = completed_transcript(stub.task_id, "opened the pull request")
+            return None
+        if got is DROPPED:
+            stub.entries = stub.entries + [
+                entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                      source=inject.TERMINAL_SOURCE_EXECUTOR, reason=QUEUE_CANCEL_REASON),
+            ]
+            return None
+        return got
+
+    def submit(self: Any) -> str:
+        if self.prompt == stop_hook.STOP_WORD:
+            running = not any(e["kind"] == inject.ENTRY_TERMINAL for e in stub.entries)
+            running_at_stop.append(running)
+            polls_at_stop.append(len(stub.polls))
+            if not door_takes_stop:
+                return real_submit(self)
+            refuse_no_task(stub)
+            if running:
+                stub.entries = stub.entries + [
+                    entry(len(stub.entries) + 1, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="canceled",
+                          source=inject.TERMINAL_SOURCE_EXECUTOR, reason=stop_reason),
+                ]
+        return real_submit(self)
+
+    monkeypatch.setattr(harness.board, "read_session_cards", read)
+    monkeypatch.setattr(inject.InjectTask, "submit", submit)
+    answers: list[Any] = []
+
+    def seam(self: Any, result: Any, session_id: str, stop: Any, *, send_stop: Any, poll_interval: float) -> None:
+        answers.append(send_stop())
+
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_after_first_card", seam)
+    result = KubeAgentsHarness().run(STOPPED_ASK)
+    if results is not None:
+        results.append(result)
+    return answers, running_at_stop, sessions
+
+
+# A board read that ends the opening task instead of answering.
+FINISH = object()
+# A board read during which the bridge drops the opening task from its queue.
+DROPPED = object()
+# The reason line the bridge writes for a task it drops from its queue.
+QUEUE_CANCEL_REASON = f"reason: {inject.REASON_CANCELED_BEFORE_START}"
+# A reason line for an executor that broke around the task.
+BROKEN_EXECUTOR_REASON = "reason: bridge-shutdown"
+
+
+def _board(card_ids: list[str], *, found: bool = True) -> Any:
+    return harness.board.SessionCards(
+        session_found=found, source="state.db", card_ids=card_ids,
+        cards={t: {"status": "running"} for t in card_ids},
+    )
+
+
+def test_on_the_session_door_the_stop_goes_while_the_chain_runs_once_a_card_shows(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers, running_at_stop, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), _board(["t_1"])]
+    )
+
+    assert running_at_stop == [True]
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers[0][0] is True
+    assert len(sessions) == 2 and set(sessions) == {harness.board.api_session_id(CHAIN_CONTEXT)}
+
+
+def test_a_chain_stop_that_drops_a_queued_task_is_left_to_the_stop_hook_to_grade(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge answers the stop for a task still in its queue with
+    canceled-before-start. After this harness's own stop that is the stop's
+    doing, and the hook that reads the board still decides the run."""
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])],
+        stop_reason=QUEUE_CANCEL_REASON, results=results,
+    )
+
+    assert running_at_stop == [True]
+    assert answers == [(True, answers[0][1])]
+    assert not any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_queued_task_dropped_with_no_chain_stop_sent_stays_infrastructure(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), DROPPED], results=results,
+    )
+
+    assert running_at_stop == [] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_chain_stop_does_not_excuse_an_executor_that_broke(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the queue drop is the stop's result: any other infrastructure
+    reason after the stop is still infrastructure."""
+    results: list[Any] = []
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])],
+        stop_reason=BROKEN_EXECUTOR_REASON, results=results,
+    )
+
+    assert running_at_stop == [True] and answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+def test_a_chain_stop_the_door_did_not_take_does_not_excuse_a_queue_drop(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[Any] = []
+    answers, _, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])], finish_after=0.5,
+        finish_dropped=True, door_takes_stop=False, results=results,
+    )
+
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers == []
+    assert any(harness.INFRA_FAILURE_MARKER in e for e in results[0].errors)
+
+
+@pytest.mark.parametrize("unseen", [None, _board([], found=False), _board([])])
+def test_on_the_session_door_no_stop_goes_before_a_card_shows(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, unseen: Any
+) -> None:
+    """A failed read, a session the store does not know yet and a session
+    with no card all wait; a chain that then ends takes the stop after it."""
+    answers, running_at_stop, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[unseen, unseen, FINISH]
+    )
+
+    assert running_at_stop == [False]
+    assert answers[0][0] is True
+
+
+def test_on_the_platform_door_the_stop_still_goes_after_the_turn_and_reads_no_board(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers, running_at_stop, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_PLATFORM, reads=[_board(["t_1"])], finish_after=0.5
+    )
+
+    assert sessions == []
+    assert running_at_stop == [False]
+    assert answers[0][0] is True
+
+
+def test_a_chain_stop_caps_the_reads_until_it_goes(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long poll would hold the stop up to 30 s past the card, so the
+    opening exchange's reads block at most the poll cap until it has gone."""
+    run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([]), _board(["t_1"])], poll_cap=2.0,
+    )
+
+    before = stub_gateway.polls[: polls_at_stop[-1]]
+    opening = [p for p in before if p["probe"] and p["task"] == stub_gateway.task_id]
+    assert opening and all(p["wait"] <= 2 for p in opening)
+
+
+def test_the_board_is_read_no_more_often_than_the_chain_stops_poll_cap(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each board read is an exec on the pod, so reads the exchange makes
+    inside one poll cap share a single board read."""
+    _, _, sessions = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board([])], finish_after=0.5,
+        poll_cap=30.0,
+    )
+
+    assert len(sessions) == 1
+
+
+def test_a_stop_the_door_took_for_an_ask_mid_chain_is_reported_not_sent_again(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The door started a task for the word: the stop's answer is kept as a
+    miss, and no second stop follows the turn."""
+    answers, _, _ = run_chain_stopped_ask(
+        stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, reads=[_board(["t_1"])], finish_after=0.5,
+        door_takes_stop=False,
+    )
+
+    assert [s["text"] for s in stub_gateway.submissions].count(stop_hook.STOP_WORD) == 1
+    assert answers[0][0] is False
+
+
+def test_a_stop_the_door_could_not_carry_mid_chain_is_raised_at_the_stop(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transport error is kept and raised where the stop is recorded, so
+    the run is infrastructure and no second stop is sent."""
+    real_submit = inject.InjectTask.submit
+    tries: list[int] = []
+
+    def submit(self: Any) -> str:
+        if self.prompt == stop_hook.STOP_WORD:
+            tries.append(1)
+            stub_gateway.entries = completed_transcript(stub_gateway.task_id, "opened the pull request")
+            raise inject.InjectUnavailable("HTTP 400: refused", retryable=False)
+        return real_submit(self)
+
+    stub_gateway.entries = running_transcript(stub_gateway.task_id)
+    stub_gateway.probe_route = inject.ROUTE_SESSION
+    stub_gateway.probe_context_id = CHAIN_CONTEXT
+    monkeypatch.setattr(harness, "_CHAIN_STOP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(harness.board, "read_session_cards", lambda *a, **k: _board(["t_1"]))
+    monkeypatch.setattr(inject.InjectTask, "submit", submit)
+    raised: list[str] = []
+
+    def seam(self: Any, result: Any, session_id: str, stop: Any, *, send_stop: Any, poll_interval: float) -> None:
+        with pytest.raises(harness._TransportError) as exc:
+            send_stop()
+        raised.append(str(exc.value))
+
+    monkeypatch.setattr(KubeAgentsHarness, "_stop_after_first_card", seam)
+    KubeAgentsHarness().run(STOPPED_ASK)
+
+    assert tries == [1]
+    assert raised and "the stop could not reach the gateway" in raised[0]
+
+
 # --- The front door's token usage. The executor publishes each turn's usage
 # artifact before its terminal, the door's probe carries the task's total
 # (``usage``), and the harness maps its two counts into the record's
@@ -5711,6 +6517,187 @@ def test_a_profile_directive_with_intent_confirm_submits_a_structured_confirm(
     assert opening["text"] == "open the pull request"
 
 
+def test_then_confirm_offer_confirms_the_live_offer_the_read_route_reports(
+    stub_gateway: _StubGatewayServer,
+) -> None:
+    """then=confirm-offer (#4429): the ask goes unconfirmed, then a confirm
+    naming the offer id the read route reports goes on the same conversation
+    to the same profile with the same parameters, and the run carries the
+    offer entry between the two turns."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    stub_gateway.probe_offer_id = "0f" * 16
+
+    result = KubeAgentsHarness().run(
+        "[bench:profile name=cluster then=confirm-offer project=p1 location=us-east1 cluster=prod] fix the PDB"
+    )
+
+    opening, confirm = stub_gateway.submissions
+    params = {"project": "p1", "location": "us-east1", "cluster": "prod"}
+    assert opening["profile"] == "cluster" and opening["parameters"] == params
+    assert opening["text"] == "fix the PDB"
+    assert inject.INTENT_FIELD not in opening and inject.OFFER_ID_FIELD not in opening
+    # The door's own spelling of the same key (``inject:``-prefixed), as a
+    # pushed report's reply sends it.
+    assert confirm["conversation"].removeprefix("inject:") == opening["conversation"]
+    assert confirm["profile"] == "cluster" and confirm["parameters"] == params
+    assert confirm[inject.INTENT_FIELD] == inject.INTENT_CONFIRM
+    assert confirm[inject.OFFER_ID_FIELD] == "0f" * 16
+    assert confirm["messageId"] == opening["messageId"] + harness._OFFER_CONFIRM_SUFFIX
+    entries = [e for e in result.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+    assert len(entries) == 1 and entries[0]["status"] == "completed"
+    assert entries[0]["args"]["offer_id"] == "0f" * 16
+    assert result.metadata["offer_confirm"]["offer_id"] == "0f" * 16
+
+
+def test_then_confirm_offer_with_no_live_offer_sends_no_confirm(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply that made no offer: the read route shows none, no confirm goes,
+    and the offer entry is in error, so the case's check on it fails."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
+    monkeypatch.setattr(harness, "_OFFER_READ_SECONDS", 0.0)
+
+    result = KubeAgentsHarness().run(
+        "[bench:profile name=cluster then=confirm-offer project=p1] fix the PDB"
+    )
+
+    assert len(stub_gateway.submissions) == 1
+    entries = [e for e in result.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+    assert len(entries) == 1 and entries[0]["status"] == "error"
+    assert any("no live offer" in e for e in result.errors)
+
+
+def _offer_opening() -> Any:
+    from devops_bench.agents import AgentResult
+
+    return AgentResult(
+        output="here is the patch", trajectory=[], tokens={}, errors=[],
+        metadata={"final_message": "here is the patch", "task_id": "task-1", "run_id": "r", "case_id": "c",
+                  "repetition": "1"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("terminal", "outcome", "infrastructure"),
+    [
+        pytest.param("failed", inject.OUTCOME_TERMINAL, False, id="an opening that failed"),
+        pytest.param(inject.STATE_COMPLETED, inject.OUTCOME_STREAM_TERMINAL, True, id="read off the stream"),
+    ],
+)
+def test_then_confirm_offer_reads_no_offer_after_an_opening_it_cannot_confirm(
+    monkeypatch: pytest.MonkeyPatch, terminal: str, outcome: str, infrastructure: bool
+) -> None:
+    """An opening an executor ended other than completed is the run as it
+    stands, with the offer entry in error; a completed one whose record the
+    relay may still hold is infrastructure. Neither reads the offer or sends a
+    confirm."""
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: pytest.fail("a confirm was sent")
+    )
+
+    class NoRead:
+        def live_offer(self) -> Any:
+            raise AssertionError("the offer was read")
+
+    fold = inject.Fold("task-1")
+    fold.mark_terminal(terminal, inject.TERMINAL_SOURCE_EXECUTOR, "")
+    exchange = inject.Exchange(fold, outcome, "c", "task-1", None)
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(_offer_opening(), exchange, NoRead(), target)
+    assert (got.metadata.get(pushed_report.INFRA_FAILURE_KEY) is not None) == infrastructure
+    if not infrastructure:
+        assert [e["status"] for e in got.trajectory if e["name"] == profile_hook.OFFER_ENTRY] == ["error"]
+
+
+class _OfferReads:
+    """A task whose live-offer reads answer in turn from ``probes``, the last
+    one repeating."""
+
+    def __init__(self, probes: list[Any]) -> None:
+        self.probes = probes
+        self.reads = 0
+
+    def live_offer(self) -> Any:
+        probe = self.probes[min(self.reads, len(self.probes) - 1)]
+        self.reads += 1
+        return probe
+
+
+def _offer_exchange() -> Any:
+    fold = inject.Fold("task-1")
+    fold.mark_terminal(inject.STATE_COMPLETED, inject.TERMINAL_SOURCE_EXECUTOR, "")
+    return inject.Exchange(fold, inject.OUTCOME_TERMINAL, "c", "task-1", None)
+
+
+def _confirm_turn() -> Any:
+    from devops_bench.agents import AgentResult
+
+    return AgentResult(
+        output="opened the pull request", trajectory=[], tokens={}, errors=[],
+        metadata={"final_message": "opened the pull request", "task_id": "task-2", "run_id": "r", "case_id": "c",
+                  "repetition": "1"},
+    )
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        pytest.param(None, id="an answer with no probe"),
+        pytest.param(inject.Probe.from_body({"probe": {"error": "record read failed"}}), id="a probe that could not look"),
+    ],
+)
+def test_then_confirm_offer_is_infrastructure_when_the_read_route_cannot_look(
+    monkeypatch: pytest.MonkeyPatch, probe: Any
+) -> None:
+    """A read that saw nothing doesn't say the reply made no offer: the run is
+    infrastructure, not the agent's failure, and no confirm goes."""
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://x", "t", lambda *a, **k: None))
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness, "_send_follow_up_turn", lambda self, *a, **k: pytest.fail("a confirm was sent")
+    )
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(
+        _offer_opening(), _offer_exchange(), _OfferReads([probe]), target, read_seconds=0.0, poll_seconds=0.0
+    )
+    assert got.metadata.get(pushed_report.INFRA_FAILURE_KEY) is not None
+    assert not [e for e in got.trajectory if e.get("name") == profile_hook.OFFER_ENTRY]
+
+
+def test_then_confirm_offer_waits_for_an_offer_and_grades_the_confirms_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read route is read until it shows an offer, which here is the third
+    read, and the run is graded on the confirm's turn, not the opening's."""
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://x", "t", lambda *a, **k: None))
+    sent: list[Any] = []
+
+    def follow_up(self: Any, opening: Any, conversation: str, *args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs["confirm_offer"])
+        return _confirm_turn(), None
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_send_follow_up_turn", follow_up)
+    none = inject.Probe.from_body({"probe": {}})
+    offer = inject.Probe.from_body({"probe": {inject.PROBE_OFFER_ID_KEY: "ab" * 16}})
+    reads = _OfferReads([none, none, offer])
+    target = profile_hook.parse("[bench:profile name=cluster then=confirm-offer project=p1] fix it")
+    got = harness.KubeAgentsHarness()._confirm_live_offer(
+        _offer_opening(), _offer_exchange(), reads, target, read_seconds=30.0, poll_seconds=0.0
+    )
+    assert reads.reads == 3
+    assert sent == [(target, "ab" * 16)]
+    assert got.output == "opened the pull request"
+    assert got.metadata["offer_confirm"]["opening_final_message"] == "here is the patch"
+    assert [e["status"] for e in got.trajectory if e.get("name") == profile_hook.OFFER_ENTRY] == ["completed"]
+
+
+def test_an_offer_id_goes_only_with_the_confirm_intent() -> None:
+    with pytest.raises(ValueError, match="offerId"):
+        inject.InjectTask(base_url="http://x", conversation="c", prompt="p", token="t", offer_id="0f" * 16)
+
+
+def test_the_probe_reads_the_live_offer() -> None:
+    assert inject.Probe.from_body({"probe": {inject.PROBE_OFFER_ID_KEY: "ab" * 16}}).offer_id == "ab" * 16
+    assert inject.Probe.from_body({"probe": {}}).offer_id == ""
+
+
 def test_a_profile_directive_without_intent_sends_no_intent(stub_gateway: _StubGatewayServer) -> None:
     stub_gateway.entries = completed_transcript(stub_gateway.task_id, "done")
 
@@ -6072,3 +7059,61 @@ def test_lifting_still_reads_the_shown_posts_as_the_text() -> None:
     # breaks ride inside the posts, so it still is.
     fold = _post_fold([("⏳ waiting on the child", False), ("the answer", False)])
     assert harness._lift_posts(fold.shown, fold.shown_posts, {0}) == "the answer"
+
+
+def test_inject_task_submit_sends_memory_scope_only_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_request(url: str, timeout: float, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert payload is not None
+        captured.append((url, dict(payload)))
+        return {"conversation": "inject:c", "taskId": "task-1"}
+
+    monkeypatch.setattr(inject, "_request", fake_request)
+
+    scoped = inject.InjectTask(
+        base_url="http://127.0.0.1:9999",
+        conversation="c-scoped",
+        prompt="hello",
+        token="tok",
+        memory_scope="mc-0123456789ab",
+    )
+    assert scoped.submit() == "task-1"
+    assert captured[-1][0] == "http://127.0.0.1:9999/inject"
+    assert captured[-1][1][inject.MEMORY_SCOPE_FIELD] == "mc-0123456789ab"
+
+    plain = inject.InjectTask(
+        base_url="http://127.0.0.1:9999",
+        conversation="c-plain",
+        prompt="hello",
+        token="tok",
+    )
+    assert plain.submit() == "task-1"
+    assert inject.MEMORY_SCOPE_FIELD not in captured[-1][1]
+
+
+def test_reset_inject_memory_posts_to_reset_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, float, str, dict[str, Any] | None]] = []
+
+    def fake_request(url: str, timeout: float, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        captured.append((url, timeout, token, payload))
+        return {"ok": True, "deleted": 2}
+
+    monkeypatch.setattr(inject, "_request", fake_request)
+
+    res = inject.reset_inject_memory(
+        "http://127.0.0.1:9999/",
+        "tok-123",
+        author="eval-user-a",
+        memory_scope="mc-abcdef012345",
+    )
+    assert res == {"ok": True, "deleted": 2}
+    assert captured[-1] == (
+        "http://127.0.0.1:9999/memory/reset",
+        inject.MEMORY_RESET_TIMEOUT_SECONDS,
+        "tok-123",
+        {"author": "eval-user-a", "memoryScope": "mc-abcdef012345"},
+    )
+
+    inject.reset_inject_memory("http://127.0.0.1:9999", "tok-123", author="devops-bench")
+    assert captured[-1][3] == {"author": "devops-bench"}

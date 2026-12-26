@@ -25,7 +25,7 @@ from typing import Any, NamedTuple
 
 import automation_rules
 
-SETUP_DOC_URL = "https://gke-labs.github.io/kube-agents/reference/automation-rules/"
+SETUP_DOC_URL = "https://kubeagents.dev/reference/automation-rules/"
 STATUS_CLEAR = "clear"
 STATUS_BLOCKED = "blocked"
 STATUS_UNREADABLE = "unreadable"

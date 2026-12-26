@@ -381,7 +381,8 @@ func TestTheVersionControlSkillUsesTheNamedRepositoryAndStopsAtARefusal(t *testi
 // open a pull request or reach the repository: instructions.md §2 lets it
 // publish the change a task asks for, and a skill loaded for the
 // investigation that says otherwise contradicts it with nothing to say which
-// wins.
+// wins. Exception: gke-stockout-investigator is intentionally diagnosis-only
+// and states explicitly that it takes precedence over instructions.md §2.
 func TestNoPersonaSkillForbidsWhatThePersonaAllows(t *testing.T) {
 	absolutes := []string{
 		"no Pull Requests opened",

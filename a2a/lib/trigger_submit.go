@@ -2,7 +2,9 @@ package lib
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -72,30 +74,116 @@ func ParseTriggerSubmitSubject(subject string) (string, error) {
 // section 4): the AgentSchedule's spec.delivery, carried on the submission
 // and recorded on the task's session record for the relay (Track 3).
 type ScheduleDelivery struct {
-	// Mode is chat (the install's home channel) or local (kept, not posted).
+	// Mode is chat (the install's home channel), local (kept, not posted),
+	// or thread (into a home-channel thread the gateway opened, named by
+	// Platform, ChatID and ThreadID).
 	Mode string `json:"mode"`
 	// SilentWhenClean posts nothing for a run that found nothing.
 	SilentWhenClean bool `json:"silentWhenClean,omitempty"`
 	// JobKey groups a schedule's posts into one thread per UTC day; it is
-	// part of KV keys and subjects, so a DNS-1123 label.
+	// part of KV keys and subjects, so a DNS-1123 label. A thread delivery
+	// keeps it as the run's record key and opens no day thread. An alert
+	// route's chat delivery groups its posts into one thread under it alone.
 	JobKey string `json:"jobKey"`
+	// Platform, ChatID and ThreadID name, for mode thread alone, the
+	// existing thread the result posts into: a thread the gateway itself
+	// opened with a keyed home post (NotifyThreadsBucket). The gateway
+	// refuses the mode at ingress unless it trusts the submitting source
+	// for it, the chat is its home channel and the thread is on its record.
+	Platform string `json:"platform,omitempty"`
+	ChatID   string `json:"chatId,omitempty"`
+	ThreadID string `json:"threadId,omitempty"`
+	// IncidentSource, for mode thread alone, names the writer on the
+	// incident row the posted result is kept under: a2a- and up to 28 of
+	// a-z, 0-9 and - (ValidIncidentSource). Empty is
+	// ScheduleDeliveryThreadSource. IncidentSourceTriage passes that check,
+	// but the trigger ingress refuses it unless the trigger is a triage
+	// trigger (TriageIncidentTrigger).
+	IncidentSource string `json:"incidentSource,omitempty"`
 }
 
-// The two delivery modes.
+// The three delivery modes.
 const (
-	ScheduleDeliveryChat  = "chat"
-	ScheduleDeliveryLocal = "local"
+	ScheduleDeliveryChat   = "chat"
+	ScheduleDeliveryLocal  = "local"
+	ScheduleDeliveryThread = "thread"
 )
 
+// ScheduleDeliveryThreadSource is a thread delivery's incident source when
+// the submission names none.
+const ScheduleDeliveryThreadSource = "a2a-trigger"
+
+// scheduleDeliveryTargetMaxLen bounds a thread delivery's platform, chat
+// and thread ids: a Google Chat thread name is the longest, well under it.
+const scheduleDeliveryTargetMaxLen = 256
+
+// incidentSourcePattern is the gateway's incident sources: session-kv's rule
+// (1-32 of a-z, 0-9 and -) inside an a2a- prefix, so a source a trigger names
+// can only ever be one of the gateway's own writers, and session-kv's
+// replace (same source only) never reaches a row another writer stored.
+var incidentSourcePattern = regexp.MustCompile(`^a2a-[a-z0-9-]{1,28}$`)
+
+// IncidentSourceSchedule is the scheduled reports' incident source, the
+// bridge's default (a2a/hermes-bridge/report_incident.go): reserved, so a
+// thread delivery's rows never replace a scheduled report's.
+const IncidentSourceSchedule = "a2a-schedule"
+
+// IncidentSourceAlert is the incident source of an alert route's posted
+// report (the gateway's keepIncident): reserved as IncidentSourceSchedule
+// is, so a thread delivery never writes or replaces a row under it.
+const IncidentSourceAlert = "a2a-alert"
+
+// ValidIncidentSource reports whether s is an incident source a thread
+// delivery may write under: one of the gateway's, never the scheduled
+// reports' and never the alert runs'. IncidentSourceTriage is one, but the
+// trigger ingress takes it only from a triage trigger
+// (TriageIncidentTrigger).
+func ValidIncidentSource(s string) bool {
+	return s != IncidentSourceSchedule && s != IncidentSourceAlert && incidentSourcePattern.MatchString(s)
+}
+
+// ValidKeptIncidentSource reports whether s is an incident source a keep of
+// the gateway may name (IncidentKeep.Source): a thread delivery's
+// (ValidIncidentSource), or the alert runs' own, which only the gateway's
+// post of an alert run names.
+func ValidKeptIncidentSource(s string) bool {
+	return s == IncidentSourceAlert || ValidIncidentSource(s)
+}
+
+// IncidentSourceOf is d's incident source: its own, or the default.
+func (d ScheduleDelivery) IncidentSourceOf() string {
+	if d.IncidentSource != "" {
+		return d.IncidentSource
+	}
+	return ScheduleDeliveryThreadSource
+}
+
 // ValidateScheduleDelivery is the check the gateway makes at ingress and a
-// reader of the recorded copy may repeat: a mode that is exactly chat or
-// local, never empty, and a job key that is a DNS-1123 label.
+// reader of the recorded copy may repeat: a mode that is exactly chat,
+// local or thread, never empty, and a job key that is a DNS-1123 label. A
+// thread delivery names its platform, chat and thread, and the others name
+// none of them. Whether the gateway takes a thread delivery from a given
+// source, chat and thread is its own check, beyond this one.
 func ValidateScheduleDelivery(d ScheduleDelivery) error {
-	if d.Mode != ScheduleDeliveryChat && d.Mode != ScheduleDeliveryLocal {
-		return fmt.Errorf("delivery mode %q is not %q or %q", d.Mode, ScheduleDeliveryChat, ScheduleDeliveryLocal)
+	if d.Mode != ScheduleDeliveryChat && d.Mode != ScheduleDeliveryLocal && d.Mode != ScheduleDeliveryThread {
+		return fmt.Errorf("delivery mode %q is not %q, %q or %q", d.Mode, ScheduleDeliveryChat, ScheduleDeliveryLocal, ScheduleDeliveryThread)
 	}
 	if !validDNS1123Label(d.JobKey) {
 		return fmt.Errorf("delivery job key %q is not a DNS-1123 label", d.JobKey)
+	}
+	if d.Mode != ScheduleDeliveryThread {
+		if d.Platform != "" || d.ChatID != "" || d.ThreadID != "" || d.IncidentSource != "" {
+			return fmt.Errorf("delivery mode %q names a thread; only mode %q does", d.Mode, ScheduleDeliveryThread)
+		}
+		return nil
+	}
+	for _, f := range []struct{ name, v string }{{"platform", d.Platform}, {"chat", d.ChatID}, {"thread", d.ThreadID}} {
+		if f.v == "" || len(f.v) > scheduleDeliveryTargetMaxLen || strings.TrimSpace(f.v) != f.v || strings.ContainsFunc(f.v, unicode.IsControl) {
+			return fmt.Errorf("thread delivery %s %q is empty, longer than %d bytes, or not a plain id", f.name, f.v, scheduleDeliveryTargetMaxLen)
+		}
+	}
+	if d.IncidentSource != "" && !ValidIncidentSource(d.IncidentSource) {
+		return fmt.Errorf("thread delivery incident source %q is not a2a- and up to 28 of a-z, 0-9 and -", d.IncidentSource)
 	}
 	return nil
 }
@@ -115,7 +203,8 @@ type TriggerSubmit struct {
 	// schedule/<stream>, origin builtin, stream the schedule's report
 	// stream, and script the profile script a script run executes, absent on
 	// a prompt run. An event source's (#6572): name <source>/<kind>, origin
-	// builtin, no stream or script.
+	// builtin, no stream or script. A migrated schedule's (#9880): name
+	// schedule/<name>, origin migrated, no stream or script.
 	Trigger TriggerClaim `json:"trigger"`
 	// IdempotencyKey names the run: schedule/<ns>/<name>/<slot-unix> or
 	// run-now/<ns>/<name>/<token> for a schedule, <source>/<kind>/<token>
@@ -148,8 +237,8 @@ type TriggerSubmit struct {
 	// requester the schedule tool stamped on it (its
 	// kubeagents.x-k8s.io/created-by-backend and created-by-subject
 	// annotations), the person whose tier the run goes at. Required on an
-	// origin user submission, and never on a built-in one, which runs at the
-	// unattended tier for no person.
+	// origin user submission, and never on a built-in or migrated one, which
+	// runs at the unattended tier for no person.
 	Creator *TriggerCreator `json:"creator,omitempty"`
 }
 
@@ -188,7 +277,8 @@ const (
 
 // ValidateTriggerSubmit reports the first way s is malformed for source, or
 // nil. It checks the shape and the trigger's binding to the source: for the
-// schedule source, to its schedule (validateScheduleSubmit); for any other
+// schedule source, to its schedule (validateScheduleSubmit, or
+// validateMigratedScheduleSubmit for a migrated one); for any other
 // source, an event source, to an event kind (validateEventSubmit). Whether
 // the gateway admits the source at all, and whether the profile exists and
 // admits the unattended tier, is the gateway's to answer.
@@ -196,11 +286,18 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(source) {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
-	if s.Trigger.Origin == TriggerOriginUser {
+	if s.Trigger.Origin == TriggerOriginMigrated {
+		// A migrated schedule's run (#9880): a schedule's trigger with no
+		// stream and no script, from the schedule source alone, naming no
+		// creator. Which schedules may submit it is the gateway's to check.
+		if err := validateMigratedScheduleSubmit(source, s); err != nil {
+			return err
+		}
+	} else if s.Trigger.Origin == TriggerOriginUser {
 		// A user schedule's run (#5624): its tier is its creator's, so it
 		// binds no trigger to its grant and runs no script and writes no
 		// report stream; ValidateTrigger, which every holder of a trigger
-		// shares, stays builtin-only.
+		// shares, takes builtin and migrated but never the user origin.
 		if err := validateUserScheduleSubmit(source, s); err != nil {
 			return err
 		}
@@ -264,6 +361,27 @@ func validateScheduleSubmit(source string, s TriggerSubmit) error {
 	}
 	if s.Schedule.Name != name {
 		return fmt.Errorf("trigger %q does not name schedule %q", s.Trigger.Name, s.Schedule.Name)
+	}
+	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
+}
+
+// validateMigratedScheduleSubmit checks a migrated schedule's submission: the
+// schedule source only; a trigger ValidateTrigger admits for the migrated
+// origin (schedule/<name>, no stream, no script); the schedule it names and a
+// key for a run of it; and no creator.
+func validateMigratedScheduleSubmit(source string, s TriggerSubmit) error {
+	if source != TriggerSourceSchedule {
+		return fmt.Errorf("an origin %s submission comes from the %s source only, not %q", TriggerOriginMigrated, TriggerSourceSchedule, source)
+	}
+	if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
+		return err
+	}
+	_, name, _ := strings.Cut(s.Trigger.Name, "/")
+	if !validDNS1123Label(s.Schedule.Namespace) || s.Schedule.Name != name {
+		return fmt.Errorf("trigger %q does not name schedule %s/%s", s.Trigger.Name, s.Schedule.Namespace, s.Schedule.Name)
+	}
+	if s.Creator != nil {
+		return fmt.Errorf("a %s schedule's submission names no creator", TriggerOriginMigrated)
 	}
 	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
 }
@@ -505,7 +623,9 @@ type TriggerStatusReply struct {
 	Found bool `json:"found"`
 	// State is the task's A2A state, and Terminal whether it has ended. A
 	// completed run the gateway fails for want of its stored report answers
-	// failed, with Reason no-stored-report; until such a run's record has
+	// failed, with Reason no-stored-report (no-cluster-in-scope when the
+	// install's scope definitely holds no cluster, scope-listing-unavailable
+	// when the run's cluster listing was unavailable); until such a run's record has
 	// decided, its terminal is held back for at most three minutes
 	// (working, not Terminal). See a2a/gateway/trigger_ingress.go
 	// handleTriggerStatus.
@@ -523,8 +643,10 @@ type TriggerStatusReply struct {
 	// Reason is why a Terminal task ended: the bare token of the executor's
 	// `reason: <token>[ - detail]` terminal message, never its detail, and
 	// only a token the gateway knows (its reason tables); or, on a completed
-	// run the gateway fails for want of its stored report, no-stored-report.
-	// Omitted otherwise.
+	// run the gateway fails for want of its stored report, no-stored-report,
+	// or in its place no-cluster-in-scope when the install's scope definitely
+	// holds no cluster and scope-listing-unavailable when the run's cluster
+	// listing was unavailable. Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
 	// DeliveryReason is why the report was not posted, or may not have been:
@@ -558,7 +680,8 @@ const (
 	// reached, timed out, or answered with a server error.
 	ScheduleReportPlatformUnavailable = "platform_unavailable"
 	// ScheduleReportRouteUnavailable: the gateway's own notify route did not
-	// take the post (stopping, not started, or its queue full).
+	// take the post (stopping, not started, its queue full, or no check
+	// for a schedule's destination).
 	ScheduleReportRouteUnavailable = "route_unavailable"
 	// ScheduleReportNoAnswer: the post was handed to the route and no answer
 	// came back in time (post_unknown).

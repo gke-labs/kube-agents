@@ -91,6 +91,10 @@ const (
 	usageCounterInputTokens  = "inputTokensTotal"
 	usageCounterOutputTokens = "outputTokensTotal"
 	usageCounterSpendMicros  = "spendMicrosUSDTotal"
+	// The two ComputeClass stockout report totals, read from the A2A gateway's
+	// event_reports_total under trigger event-watcher/ccc-stockout.
+	usageCounterStockoutReportsPosted       = "stockoutReportsPostedTotal"
+	usageCounterStockoutReportsStoredNoHome = "stockoutReportsStoredNoHomeTotal"
 	// The two counters an earlier release kept for the proposals merged and
 	// closed unmerged, which are readings now (usageReadingSpecs): a document
 	// that carries them has their totals and pod entries dropped on read
@@ -129,14 +133,20 @@ var (
 	usageChatCounters    = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback}
 	// usageA2AChatCounters are the counters the A2A gateway's body feeds: the
 	// chat counter, the chat sessions, the errored turns, the two answer
-	// ratings and the two post ratings through its own families, and not the
+	// ratings, the two post ratings and the two stockout report counters
+	// through its own families, and not the
 	// board's gave_up cards, which the chat_metrics listener alone serves;
 	// asking would seed an idle entry per A2A pod and name the field in that
-	// pod's Warning. The thumbs-ups and the post ratings are the A2A
+	// pod's Warning. The thumbs-ups, the post ratings and the stockout report
+	// counters are the A2A
 	// gateway's alone: the Hermes gateway's reaction hook counts thumbs-downs
 	// on answers only, so usageChatCounters does not ask for them.
-	usageA2AChatCounters = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback}
-	usageBrokerCounters  = []string{usageCounterToolExecutions, usageCounterRemediationsProposed, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures}
+	usageA2AChatCounters = []string{usageCounterChatMessagesInbound, usageCounterSessionsChat, usageCounterChatTurnsErrored, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}
+	// usageStockoutReportCounters are the two ComputeClass stockout report
+	// counters that share one pruning record (usageNewerFieldStockoutReports),
+	// since they arrived in one release.
+	usageStockoutReportCounters = []string{usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}
+	usageBrokerCounters         = []string{usageCounterToolExecutions, usageCounterRemediationsProposed, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures}
 	// usageExecTierCounters are the broker counters the exec tier's pods move:
 	// the commands they run, refuse or fail. The version-control counters are
 	// the stateful broker's alone, because /v1/vcs is not served on an exec pod.
@@ -146,7 +156,7 @@ var (
 	// (usageNewerFieldInference), since they arrived in one release.
 	usageLiteLLMCounters = []string{usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros}
 	// usageCounters is every counter the document keeps and the status seeds.
-	usageCounters = []string{usageCounterToolExecutions, usageCounterEventsIngested, usageCounterRemediationsProposed, usageCounterChatMessagesInbound, usageCounterSessionsTriage, usageCounterSessionsChat, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros}
+	usageCounters = []string{usageCounterToolExecutions, usageCounterEventsIngested, usageCounterRemediationsProposed, usageCounterChatMessagesInbound, usageCounterSessionsTriage, usageCounterSessionsChat, usageCounterToolExecutionsBlocked, usageCounterBrokerFailures, usageCounterChatTurnsErrored, usageCounterBackgroundTasksGaveUp, usageCounterNegativeFeedback, usageCounterPositiveFeedback, usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterInputTokens, usageCounterOutputTokens, usageCounterSpendMicros, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}
 	// usageRetiredCounters are the counters an earlier release kept and this
 	// one does not: migrateUsageDocument drops them from a document.
 	usageRetiredCounters = []string{usageCounterRemediationsMerged, usageCounterRemediationsClosedUnmerged}
@@ -454,6 +464,10 @@ type usageScrapedPod struct {
 	// Clusters is the watcher's cluster gauges, nil for any pod but a gateway's.
 	// Not folded: the poll projects the largest reading as it stands.
 	Clusters *usageClusterGauges
+	// FleetShape is the watcher's fleet-shape probe totals (nodes, node pools,
+	// controllers, pods, largest cluster pods), non-nil when at least one
+	// cluster was counted.
+	FleetShape *usageFleetShape
 	// Readings and ReadingsPresent are the readings the pod's target asked
 	// for: the broker's proposal readings or the A2A gateway's people reading,
 	// nil for any other pod. Not folded either: the poll projects the largest
@@ -474,6 +488,11 @@ type usageScrapedPod struct {
 	// pod but that broker's. Not folded either: the poll projects it into the
 	// ForgeConnected condition as it stands (usageForgesForPoll).
 	Forges *usageForgeReading
+	// Pace is the stateful broker's pace reading, nil for any other pod and
+	// for a broker that predates the series. Not folded either: a poll that
+	// reads none leaves the two pace conditions as they stand
+	// (usageForgePaceForPoll).
+	Pace *usageForgePaceReading
 	// SlackConnected is the A2A gateway's kubeagents_a2a_gateway_slack_connected
 	// gauge reading; nil when the body did not export the series.
 	SlackConnected *bool

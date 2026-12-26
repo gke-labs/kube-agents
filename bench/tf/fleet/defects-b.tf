@@ -692,7 +692,8 @@ resource "kubernetes_pod_disruption_budget_v1" "drain_blocked" {
 # drain before the old VM goes, which is the mechanism the entry describes and
 # is what the readiness report must flag. Compute Engine holds the delete for
 # the full drainingTimeoutSec, not GKE's 600 seconds. The reconcile pays it
-# whenever the pool's version moves, at a minor roll and after GKE's own
+# whenever the pool's version moves, at a minor roll, at the pin's step off a
+# withdrawn patch (which also replaces surge_quota_pool), and after GKE's own
 # auto-upgrade moves the master, because the default pool follows
 # local.lagging_version (main.tf); GKE's node auto-upgrade, which a REGULAR
 # cluster cannot turn off, pays it too. So the value has to stay inside what that roll survives, and 3600

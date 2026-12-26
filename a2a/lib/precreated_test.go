@@ -34,6 +34,7 @@ func operatorDurable(t *testing.T, js jetstream.JetStream, name, filter string) 
 }
 
 func TestPrecreated_BindsTheOperatorsDurableWithoutChangingIt(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	admin, err := Connect(context.Background(), clientURL(s), WithName("provision"))
 	if err != nil {
@@ -123,6 +124,7 @@ func TestPrecreated_WaitsForTheOperatorToCreateIt(t *testing.T) {
 }
 
 func TestPrecreated_RefusesADurableMadeDifferently(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	s := startServer(t)
 	admin, err := Connect(context.Background(), clientURL(s), WithName("provision"))
 	if err != nil {
@@ -166,6 +168,7 @@ func createTasksStreamIfAbsent(t *testing.T, js jetstream.JetStream) {
 }
 
 func TestPrecreated_RefusesADurableTheServerWouldReap(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	admin, err := Connect(context.Background(), clientURL(s), WithName("provision"))
 	if err != nil {
@@ -196,6 +199,7 @@ func TestPrecreated_RefusesADurableTheServerWouldReap(t *testing.T) {
 }
 
 func TestPrecreated_RefusesAHeadersOnlyDurable(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	admin, err := Connect(context.Background(), clientURL(s), WithName("provision"))
 	if err != nil {

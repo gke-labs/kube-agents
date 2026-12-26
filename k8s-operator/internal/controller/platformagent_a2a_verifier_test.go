@@ -420,7 +420,7 @@ func TestReconcileA2AVerifierRendersAnEvictableBudget(t *testing.T) {
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 
-	if err := r.reconcileA2AVerifier(ctx, agent); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, ""); err != nil {
 		t.Fatalf("reconcileA2AVerifier: %v", err)
 	}
 
@@ -464,7 +464,7 @@ func TestTheVerifierBudgetLetsAnUnreadyPodBeEvicted(t *testing.T) {
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	if err := r.reconcileA2AVerifier(ctx, agent); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, ""); err != nil {
 		t.Fatalf("reconcileA2AVerifier: %v", err)
 	}
 	applied := &policyv1.PodDisruptionBudget{}
@@ -510,7 +510,7 @@ func TestReconcileA2AVerifierRecoversFromAForeignBudgetField(t *testing.T) {
 		Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 
-	if err := r.reconcileA2AVerifier(ctx, agent); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, ""); err != nil {
 		t.Fatalf("reconcileA2AVerifier did not recover from a foreign budget field: %v", err)
 	}
 	pdb := &policyv1.PodDisruptionBudget{}

@@ -33,6 +33,8 @@ from unittest import mock
 import apply_kanban_origin as applier
 import kanban_origin
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 SCRIPTS = REPO / "agents" / "platform" / "scripts"
@@ -766,7 +768,7 @@ class SessionRecordTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_address[1]}"
         with mock.patch.object(kanban_origin, "SESSION_KV_URL", url), \
@@ -804,7 +806,7 @@ class SessionRecordTest(unittest.TestCase):
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_address[1]}"
         with socket.socket() as closed:

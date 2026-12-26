@@ -42,6 +42,8 @@ from kube_agents_bench.verifiers import (
     PullRequestOpenedVerifier,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HOST = "ghes.eval.internal"
 REPO = "gke-agentic/kube-agents-evals-4-infra"
@@ -342,7 +344,7 @@ def private_ca_server(tmp_path):
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certs / "tls.crt", certs / "tls.key")
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
     thread.start()
     yield f"https://localhost:{server.server_address[1]}", certs / "ca.crt"
     # tls.crt sits beside ca.crt; the leaf test below reads it from there.

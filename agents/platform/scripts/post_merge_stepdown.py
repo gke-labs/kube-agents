@@ -26,8 +26,8 @@ Safe to run again: the branches are named after the fix's number, an existing
 pull request on either is reused, and the comment is written once, found again
 by `MARKER`.
 
-`post_merge_followups.run_followups` calls this, at most
-`FOLLOWUP_ATTEMPTS` times per fix, from the `post-merge-check` cron job. The reference page
+`post_merge_followups.run_followups` calls this from the `post-merge-check` cron job, until
+`FOLLOWUP_ATTEMPTS` runs have failed on something other than a rate-limit refusal. The reference page
 (`docs/site/src/content/docs/reference/automation-rules.md`) describes it to users.
 """
 
@@ -53,6 +53,27 @@ MARKER = "<!-- kube-agents:post-merge-step-down -->"
 REVERT_BRANCH = "platform-agent/revert-{number}"
 STEP_DOWN_BRANCH = "platform-agent/automerge-step-down-{number}"
 COMMENTS_LIMIT = 100
+# The broker's draft-mode refusals of a `proposal-create` (`vcs_broker.DRAFT_NOT_MADE_CODE`,
+# `DRAFT_UNSUPPORTED_CODE`). Each repeats on every run, so it is said in the comment, not retried.
+DRAFT_MODE_REFUSAL_CODES = frozenset({"DRAFT_NOT_MADE", "DRAFT_UNSUPPORTED"})
+# The one of the two that leaves a pull request open on the forge, ready for review.
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
+# The two pull requests a run opens, as `step_down`'s answer names them. The answer's
+# `draftRefused` lists those whose create the broker refused after the forge had opened the
+# pull request ready for review; the driver hands the list to the next attempt (`--draft-refused`),
+# so a retry does not take that pull request for one this opened as asked.
+DRAFT_REFUSED_NAMES = ("revert", "stepDown")
+OPENED_NOT_A_DRAFT = (
+    "KUBEAGENTS_PROPOSAL_DRAFT is on and the forge opened the pull request ready for review, not as a "
+    "draft. It is open at {url}"
+)
+# The code of a rate-limit refusal, the forge's own or the broker's hold
+# (`forge_budget.RATE_LIMITED_CODE`). An attempt that failed on nothing else answers with it under
+# `CODE_KEY`, and under `RETRY_AT_KEY` with the latest time to try again the refusals named (epoch
+# seconds, `vcs_client.VcsError.retry_at`), so the driver waits and does not count the attempt.
+RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
+CODE_KEY = "code"
+RETRY_AT_KEY = "retryAt"
 _TRUNCATED = "\0truncated"
 
 Forge = Callable[[str, dict], dict]
@@ -60,6 +81,23 @@ Forge = Callable[[str, dict], dict]
 
 class StepDownError(RuntimeError):
     pass
+
+
+class DraftRefused(StepDownError):
+    """The broker's draft-mode refusal of a create; `opened` when the forge opened the pull request all the same."""
+
+    def __init__(self, message: str, *, opened: bool = False) -> None:
+        super().__init__(message)
+        self.opened = opened
+
+
+def rate_limit_fields(failures: list[BaseException]) -> dict:
+    """What a `retry` answer adds when every one of `failures` is a rate-limit refusal, else nothing."""
+    if not failures or any(getattr(exc, "code", None) != RATE_LIMITED_CODE for exc in failures):
+        return {}
+    named = [exc.retry_at for exc in failures
+             if isinstance(getattr(exc, "retry_at", None), int) and not isinstance(exc.retry_at, bool)]
+    return {CODE_KEY: RATE_LIMITED_CODE, **({RETRY_AT_KEY: max(named)} if named else {})}
 
 
 def _forge(repo: str) -> Forge:
@@ -72,6 +110,11 @@ def _existing_proposal(forge: Forge, branch: str) -> dict | None:
     answer = forge("proposal-list", {"source": branch, "state": "all", "limit": 1})
     proposals = answer.get("proposals") or []
     return proposals[0] if proposals else None
+
+
+def open_not_a_draft(proposal: dict) -> bool:
+    """Whether `proposal` is open and ready for review: not one to take where a draft was required."""
+    return proposal.get("state") == "open" and proposal.get("draft") is not True
 
 
 def _login(login: object) -> str:
@@ -91,6 +134,18 @@ def _marker_comment(forge: Forge, number: int, viewer: str, marker: str = MARKER
     return None
 
 
+def _create(forge: Forge, payload: dict) -> str:
+    """Open the pull request and return its url; a draft-mode refusal is a `DraftRefused`."""
+    try:
+        answer = forge("proposal-create", payload)
+    except Exception as exc:  # noqa: BLE001 -- only the two codes are caught; the rest is raised as it came
+        code = getattr(exc, "code", None)
+        if code in DRAFT_MODE_REFUSAL_CODES:
+            raise DraftRefused(str(exc), opened=code == DRAFT_NOT_MADE_CODE) from exc
+        raise
+    return str(answer["proposal"]["url"])
+
+
 def _open(forge: Forge, repo: str, branch: str, base: str, title: str, body: str,
           write: Callable[[Path, Any, str, str], None], *, draft: bool = False) -> str:
     """Cut `branch` from `base`, let `write` change the copy, publish, and open the pull request."""
@@ -100,8 +155,7 @@ def _open(forge: Forge, repo: str, branch: str, base: str, title: str, body: str
     if held.get("exists"):
         # An earlier run published the branch and stopped before the pull
         # request; open it from what is there rather than refuse forever.
-        answer = forge("proposal-create", {"title": title, "body": body, "source": branch, "target": base, "draft": draft or None})
-        return str(answer["proposal"]["url"])
+        return _create(forge, {"title": title, "body": body, "source": branch, "target": base, "draft": draft or None})
     try:
         # Of `base`, the branch the fix merged into, which need not be the default.
         cloned = vcs_client.clone(repo, branch=base, force=True, key=branch)
@@ -116,8 +170,7 @@ def _open(forge: Forge, repo: str, branch: str, base: str, title: str, body: str
             vcs_client.discard(repo, key=branch)
         except vcs_client.VcsError:
             pass
-    answer = forge("proposal-create", {"title": title, "body": body, "source": branch, "target": base, "draft": draft or None})
-    return str(answer["proposal"]["url"])
+    return _create(forge, {"title": title, "body": body, "source": branch, "target": base, "draft": draft or None})
 
 
 def _merge_commit(fix: dict) -> str:
@@ -222,8 +275,13 @@ def step_down(
     automerge: str | None = None,
     forge: Forge | None = None,
     open_proposal: Callable[..., str] | None = None,
+    draft_refused: tuple[str, ...] = (),
 ) -> dict:
-    """Act on one post-merge outcome. Returns what was done, as the CLI prints it."""
+    """Act on one post-merge outcome. Returns what was done, as the CLI prints it.
+
+    `draft_refused` names the pull requests (`DRAFT_REFUSED_NAMES`) an earlier
+    attempt's answer listed under `draftRefused`.
+    """
     if automerge is None:
         import kubeagents_switches
 
@@ -257,12 +315,21 @@ def step_down(
     # comment, whose marker ends the retries, waits for it.
     refused: dict[str, str] = {}
     errors: list[str] = []
+    failures: list[BaseException] = []
+    # Kept from an earlier attempt and added to by this one; see DRAFT_REFUSED_NAMES.
+    opened_ready = {name for name in draft_refused if name in DRAFT_REFUSED_NAMES}
+
+    def reuse(name: str, existing: dict) -> str | None:
+        """The url of the pull request already on the branch, unless it is the one a draft-mode refusal left."""
+        if name in opened_ready and open_not_a_draft(existing):
+            raise DraftRefused(OPENED_NOT_A_DRAFT.format(url=existing.get("url")), opened=True)
+        return existing.get("url")
 
     revert_branch = REVERT_BRANCH.format(number=number)
     try:
         existing = _existing_proposal(forge, revert_branch)
         if existing:
-            result["revert"] = existing.get("url")
+            result["revert"] = reuse("revert", existing)
         else:
             diff = str(forge("proposal-view", {"number": number, "diff": True}).get("diff") or "")
             result["revert"] = open_proposal(
@@ -275,8 +342,11 @@ def step_down(
             )
     except StepDownError as exc:
         refused["revert"] = str(exc)
+        if getattr(exc, "opened", False):
+            opened_ready.add("revert")
     except Exception as exc:  # noqa: BLE001 -- one failure must not stop the other pull request
         errors.append(f"revert: {exc}")
+        failures.append(exc)
 
     reason_code = automation_rules.risk_reason_code(kind)
     step_down_branch = STEP_DOWN_BRANCH.format(number=number)
@@ -285,7 +355,7 @@ def step_down(
             raise StepDownError(f"KUBEAGENTS_AUTOMERGE is {automerge}, so nothing else merges on its own")
         existing = _existing_proposal(forge, step_down_branch)
         if existing:
-            result["stepDown"] = existing.get("url")
+            result["stepDown"] = reuse("stepDown", existing)
         else:
             if reason_code:
                 pr_title = f"Stop auto-merging {reason_code} changes in {environment}"
@@ -311,14 +381,20 @@ def step_down(
             )
     except StepDownError as exc:
         refused["stepDown"] = str(exc)
+        if getattr(exc, "opened", False):
+            opened_ready.add("stepDown")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"step-down: {exc}")
+        failures.append(exc)
 
     if refused:
         result["refused"] = refused
+    if opened_ready:
+        result["draftRefused"] = [name for name in DRAFT_REFUSED_NAMES if name in opened_ready]
     if errors:
         result["errors"] = errors
         result["action"] = "retry"
+        result.update(rate_limit_fields(failures))
         return result
     opened = []
     if result.get("revert"):
@@ -336,6 +412,7 @@ def step_down(
     except Exception as exc:  # noqa: BLE001 -- retried; the pull requests opened are kept in the answer
         result["errors"] = [f"comment: {exc}"]
         result["action"] = "retry"
+        result.update(rate_limit_fields([exc]))
         return result
     result["comment"] = (answer.get("comment") or {}).get("url")
     return result
@@ -348,11 +425,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kind", required=True, help="the fix type, e.g. no-pdb")
     parser.add_argument("--environment", required=True)
     parser.add_argument("--outcome", required=True)
+    parser.add_argument("--draft-refused", default="",
+                        help="comma-separated `draftRefused` of an earlier attempt's answer, from the driver")
     args = parser.parse_args(argv)
     try:
-        result = step_down(args.repo, args.number, args.kind, args.environment, args.outcome)
+        result = step_down(args.repo, args.number, args.kind, args.environment, args.outcome,
+                           draft_refused=tuple(name.strip() for name in args.draft_refused.split(",")))
     except Exception as exc:  # noqa: BLE001 -- a forge call outside the per-PR blocks: the driver retries
-        result = {"action": "retry", "reason": f"{type(exc).__name__}: {exc}"}
+        result = {"action": "retry", "reason": f"{type(exc).__name__}: {exc}", **rate_limit_fields([exc])}
     print(json.dumps(result, indent=2))
     return 1 if result["action"] == "retry" else 0
 

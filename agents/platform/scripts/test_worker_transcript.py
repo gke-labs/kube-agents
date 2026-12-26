@@ -688,7 +688,8 @@ class TestScrubStepText(unittest.TestCase):
     def test_a_quoted_or_equals_flag_value_after_a_masked_key_value_is_masked(self):
         # The redactor's bare value runs on through `=` and an unquoted
         # `user:` and ends at the first whitespace, quote, `,{}]` or
-        # backslash escape, so how much of the flag its marker took depends
+        # backslash escape (or, #9277, at a glued credential flag whose value
+        # is unquoted, which it then masks), so how much of the flag its marker took depends
         # on the spelling. A quoted value ends at its closing quote, whatever
         # follows it.
         shapes = (

@@ -17,6 +17,7 @@ import (
 // every listed durable is bound, false again while a durable the config
 // added isn't there yet, naming it, and true once it binds.
 func TestReadyWaitsForEveryListedDurable(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -115,6 +116,7 @@ func TestAStallForWantOfAWorkerIsNamedAsOne(t *testing.T) {
 
 // A pool with no pods at all is named the same way.
 func TestAStallOnAnEmptyPoolIsNamedAsOne(t *testing.T) {
+	t.Parallel()
 	b := newBus(t)
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2) // no pods

@@ -16,10 +16,12 @@ checked in the code and what was not. Nothing here is a proposal.
   #7278 turns them on and removes `kubectl` from the profile role on `/v1/exec`; it is not
   merged. [The proxy and its gate](#the-proxy-and-its-gate) has the facts of the proxy.
 - The task credential names the target as project, location and cluster, or as a project alone
-  (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
-  target yet; every consumer of the target refuses one.
-- The profile role reaches four routes: `/v1/exec`, the documentation relay, the audit-report
-  store and the version-control verbs. The Cloud API relay is closed to the role today.
+  (#6667). Both verifiers refuse another key and any other key set, and only a built-in
+  schedule's own run on a project-shaped profile is minted one (#10275). `kube-proxy` and the worker's loopback refuse one; the broker confines one to its
+  project (rows 5 to 8 of [`profile-reads-with-no-cluster.md`](profile-reads-with-no-cluster.md)).
+- The profile role reaches five routes: `/v1/exec`, the documentation relay, the audit-report
+  store, the version-control verbs, and the Cloud API relay for six reads on the project of the
+  task. The relay is later than the check that this document records.
 - On `/v1/exec` the role runs `kubectl` and `gcloud` only. A flag must be on a fixed list.
   `--namespace`, `-n`, `--all-namespaces` and `-A` are on it, and no security rule reads their
   values. The memory estimate of the next bullets reads `-A`.
@@ -263,11 +265,10 @@ checked in the code and what was not. Nothing here is a proposal.
   that a `Tier` resource defines. A person who is not listed runs at `read`; the code fixes
   that. A person cannot be listed two times, and the list holds 200 entries at most. The list
   reaches the gateway as an environment value, so a change of it rolls the gateway.
-- The backends that can carry a member are Google Chat, Slack, Discord, and the Google and
-  Entra sign-in classes of the A2A door.
-- A Teams user, the A2A console's shared principal, the inject door and the shared-token class
-  of the A2A door cannot be listed. Each runs at `read`. The A2A console cannot tell its users
-  apart.
+- The backends that can carry a member are Google Chat, Slack, Teams, Discord, and the Google
+  and Entra sign-in classes of the A2A door.
+- The A2A console's shared principal, the inject door and the shared-token class of the A2A
+  door cannot be listed. Each runs at `read`. The A2A console cannot tell its users apart.
 - The install has two consoles. The A2A console is on each install. It uses the gateway's
   console door, reads the bus, and has no login; its gate is `pods/portforward`. The web
   console of the chart is off by default. It calls the Hermes API of the platform agent, with
@@ -358,7 +359,7 @@ with a hard boundary at the namespace edge.
 each role and a pinned profile for a special case; it gives a profile no scope below the
 cluster. [`profile-broker-surface.md`](profile-broker-surface.md) is merged with the status
 "draft for review". Its rule 1 says that a verb of the profile role is a grant to each profile,
-and its rule 2 says that the hold is a fact of the task credential. It plans the Monitoring, Trace and
+and its rule 2 says that the hold is a fact of the task credential. It grants the Monitoring, Trace and
 Logging reads of the Cloud API relay for "Each profile". Its open question 11 asks if the
 conformance suite takes `cryptography` as a dependency. The module that parses the identity map
 needs it, and the suite does not import that module today.

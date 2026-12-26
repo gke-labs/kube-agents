@@ -66,6 +66,9 @@ SINK_NAME="${STOCKOUT_SINK:-gke-stockout-alerts-sink}"
 # Both spellings of the label are matched. Real autoscaler entries carry the monitored
 # resource, so the cluster name is at `resource.labels`; the synthetic `test-stockout`
 # entries the scenarios write are `global`-resourced, and carry it inside the payload.
+#
+# terraform/examples/full-install/main.tf holds the same filter, and its
+# tftests/stockout_pubsub.tftest.hcl compares the two against this line as it is written.
 FILTER="(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\")) AND (resource.labels.cluster_name=\"${CLUSTER_NAME}\" OR jsonPayload.resource.labels.cluster_name=\"${CLUSTER_NAME}\") AND (jsonPayload.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\") OR jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\"))"
 
 echo "============================================================"

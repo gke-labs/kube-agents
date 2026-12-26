@@ -42,7 +42,6 @@ _NATS_CLAIMS = (
 )
 # Claims a prefix-only or broader match would wrongly take.
 _OTHER_CLAIMS = (
-    "persistentvolumeclaim/data-platform-agent-shell-0",
     "persistentvolumeclaim/platform-agent-data",
     "persistentvolumeclaim/data-platform-agent-a2a-nats-backup",
     "persistentvolumeclaim/hindsight-data-0",

@@ -1,0 +1,16 @@
+# The tests that stand in for the replay key's pin on the call-log hook
+# (charts/kube-agents/files/litellm_call_log_callback.py, which
+# hack/replay-proxy/litellm_key.py leaves out of the answer key whatever its
+# bytes): test_litellm_call_log.py holds what the hook may do, and
+# test_litellm_replay_key.py that no keyed file imports it. Loosening either
+# lets an edit to the hook change answers replay still serves under the old
+# key, so a change to them needs an eval-crew approver and a root approver does
+# not count (no_parent_owners), as for the hook (charts/kube-agents/files/OWNERS)
+# and hack/replay-proxy/ (hack/OWNERS). Everything else under tests/ matches no
+# filter and falls through to the root OWNERS.
+filters:
+  '^test_litellm_(call_log|replay_key)\.py$':
+    approvers:
+    - eval-crew
+options:
+  no_parent_owners: true
