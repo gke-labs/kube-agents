@@ -329,6 +329,32 @@ claim holds no session stores and stays at `size` or the default. A namespace
 `requests.storage` quota counts the raised agent claim, and the chart's quota preflight
 counts it the same way.
 
+## Single-install limits
+
+Beyond pod and volume sizing, one PlatformAgent installation has hard CRD, runtime, and Kubernetes
+object caps. Full field semantics live on the [PlatformAgent CRD](/operator/platformagent-crd/) and
+[PlatformAgent fields](/operator/platformagent-fields/#spec) pages.
+
+| Surface                                          | Limit                                          | Behaviour at the cap                                                                                                                                              |
+| ------------------------------------------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec.integration.repositories`                  | 2,000 entries (at most one `role: gitops`)     | Refused by CRD validation; see [`spec.integration.repositories`](/operator/platformagent-crd/#specintegrationrepositories)                                        |
+| `spec.schedules.unattendedWrites[].repositories` | 32 entries per schedule entry (64 entries max) | Refused by CRD validation; see [Unattended writes of a schedule](/operator/platformagent-crd/#unattended-writes-of-a-schedule)                                    |
+| `spec.scope.maxProjects`                         | Default 100, range 1 to 5,000                  | Counts the management project too; extra projects read `over-cap` with existing profiles kept and none created                                                    |
+| Explicit lists under `spec.scope`                | 100 entries per list                           | Covers `projects`, `folders`, `organizations`, `sharedVpcHosts`, `metricsScopes`, and `exclude` lists; see [`spec.scope`](/operator/platformagent-crd/#specscope) |
+| Cluster Agent profile creation rate              | 100 profiles per reconcile run (default)       | Set by `BOOTSTRAP_MAX_CREATES_PER_TICK` in `platformAgent.deployment.env` (CR: `spec.deployment.env`); remaining clusters wait for later hourly runs              |
+| Pull request conversation reads                  | 1,000 comments per pull request                | Threads past the ceiling return truncated and the sweep holds rather than acting on a partial conversation                                                        |
+| Fleet-sized ConfigMaps                           | 1 MiB data, 256 KiB annotations (Kubernetes)   | Bounds `<agent>-a2a-dispatch`, `<agent>-a2a-profile-names`, and each token-minter shard                                                                           |
+
+Use folder, organization, Shared VPC host, or Metrics Scope selectors instead of hand-listing more
+than 100 projects, and raise `spec.scope.maxProjects` to match the resolved project count. Each
+ConfigMap is individually capped at Kubernetes' 1 MiB data limit (and 256 KiB of annotations).
+Token-minter policies shard across `github-token-minter-config` and `-1` to `-8`, while the
+single-object `<agent>-a2a-dispatch` and `<agent>-a2a-profile-names` ConfigMaps grow with the
+`AgentProfile` count.
+
+When an estate approaches these single-install caps, split it across multiple kube-agents installs
+by environment, region, or line of business rather than pushing one installation past them.
+
 ## The fleet values file
 
 [`charts/kube-agents/examples/values-fleet.yaml`](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/examples/values-fleet.yaml)
