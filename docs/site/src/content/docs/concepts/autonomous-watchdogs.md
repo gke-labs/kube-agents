@@ -120,6 +120,7 @@ The entries that share the Platform Agent's roster without being audits. The tab
 | `sa-role-watch` | script, `sa_role_watch.py` | Hourly at :25 | Service Account Role Watch |
 | `leeway-watch` | script, `leeway_watch.py` | Daily 08:30 | Topology Skew & Leeway Watch |
 | `chat-delivery-watch` | script, `chat_delivery_watch.py` | Every 30 minutes | Chat Delivery Watch |
+| `self-update-watch` | script, `self_update_watch.py` | Daily 08:15 | Kube-Agents Self-Update Watch |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: cron-helper-jobs -->
@@ -155,6 +156,9 @@ The entries that share the Platform Agent's roster without being audits. The tab
   A run with a finding due writes its report to `latest.json` and the topic, even when it read only part of the fleet. Any other refresh waits for a run that reads every project in full without a failure. On a fleet too big for one run, the report and the topic change only when a finding comes due. Otherwise they keep the previous report.
 
 - `chat-delivery-watch`: keeps a per-job count of scheduled reports that failed to reach chat and, past a threshold, opens a GitHub ledger issue and writes an `ALERT` line that fluent-bit ships to Cloud Logging, the two channels that still work when chat does not. [The relay design](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/cron-report-relay.md) explains why it uses neither chat nor a `PlatformAgent` condition. It reads the reports Hermes schedules. A report an `AgentSchedule` runs is watched by the PlatformAgent's `ChatDeliveryHealthy` condition instead, which the operator writes from each run's recorded delivery.
+- `self-update-watch`: runs daily in the root-owned shell sandbox closure (enabled by default). It calls `POST /v1/releases/check` through the credential broker using conditional `ETag` requests and checks post-merge rollout tasks on any tracked pull request. `KUBE_AGENTS_AUTO_UPDATE_MODE` defaults to `notify`, which posts one home-channel chat notice when a newer stable release exists and opens no pull request.
+
+  Setting `KUBE_AGENTS_AUTO_UPDATE_MODE=on` opens or updates at most one pull request on `platform-agent/kube-agents-update-<cluster>` in the managed GitOps repository when a matching declarative `kube-agents` chart manifest already exists, bumping only its version field. Single-resource official chart bumps are graded `KUBE_AGENTS_VERSION_BUMP` (`risk:medium`, `disruptive`, `moderate` revertability; see [automation rules](/reference/automation-rules/#the-auto-merge-labels)). It falls back to a home-channel notice when no repo is attached, no declarative manifest matches, the layout is ambiguous or unsupported, or `KUBEAGENTS_WRITE_MODE=none`. Setting `KUBE_AGENTS_AUTO_UPDATE_MODE=off` disables it; unrecognized values fail closed to `notify`.
 
 ### Pollers file cards; watchdogs deliver reports
 

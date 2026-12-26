@@ -56,6 +56,7 @@ var imageCronJobIDs = []string{
 	"post-merge-check",
 	"sa-role-watch",
 	"security-patch-orchestrator",
+	"self-update-watch",
 	"session-retention",
 	"stall-watch",
 	"stockout-prevention",

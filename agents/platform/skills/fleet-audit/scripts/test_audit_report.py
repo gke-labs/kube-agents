@@ -3079,6 +3079,7 @@ class TestAuditCatalogue(unittest.TestCase):
                 "upgrade-readiness-weekly-review",
                 "sa-role-watch",
                 "leeway-watch",
+                "self-update-watch",
             },
             set(live) - prompted,
             "the platform roster's `no_agent` entries are not the expected "
