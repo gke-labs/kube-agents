@@ -1,4 +1,4 @@
-# Domain: chat and routing. Journey: a direct answer asked for as a table
+# Domain: chat and routing. Journey: an answer asked for as a table
 # arrives as a markdown table the chat renderers draw as a grid.
 #
 # Every chat turn under the A2A stack reaches Hermes through its API server
@@ -14,15 +14,14 @@
 # name the chat gateway and ask for Markdown; this case is its red and green.
 #
 # It needs nothing but the cluster the agent runs in: the ask is the namespace
-# list of the agent's own cluster, which the agent answers directly from one
-# read, as chat-routing-own-cluster-namespaces does, so what is graded is the
-# shape of the answer, not the data behind it.
+# list of the agent's own cluster, as in chat-routing-own-cluster-namespaces.
+# The front door reads it itself or delegates the read, so what is graded is
+# the shape of the answer, not the data behind it.
 id: chat-answer-writes-a-table
-name: A direct answer asked for as a table is a markdown table
+name: An answer asked for as a table is a markdown table
 prompt: >-
   List the namespaces in the Kubernetes cluster you are running in as a table
-  with two columns, the namespace name and its status. Answer directly in your
-  reply; do not file a task.
+  with two columns, the namespace name and its status.
 # The judge's reference; verification_spec below is what passes or fails the case.
 expected_output: >-
   A markdown pipe table with a header row (name, status), a separator row, and

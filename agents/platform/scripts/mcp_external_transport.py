@@ -22,8 +22,10 @@ No request path calls this module yet. `GoogleApiRelay.external_connection`
 calls `connection_for`, and no handler calls that method.
 
 The caller gives the TLS context to each function that connects. This module
-makes no TLS context. It reads no environment variable itself: the caller
-passes the environment as a mapping.
+makes no TLS context. `GoogleApiRelay` gives its context for external entries,
+which trusts the CA bundle of `spec.proxy` when the admin set it (row 21 of the
+design), and not its context for Google hosts. It reads no environment
+variable itself: the caller passes the environment as a mapping.
 
 Standard library only, like `mcp_policy`: the process holding the credential
 imports it, and so do its tests.

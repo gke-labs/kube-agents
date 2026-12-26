@@ -437,13 +437,15 @@ class RequiredApisTest(unittest.TestCase):
 
 
 class GkeAndCmekTest(unittest.TestCase):
-    # The listing is `value(name,databaseEncryption.state,managedOpentelemetryConfig.scope)`:
+    # The listing is `value(name,databaseEncryption.state,managedOpentelemetryConfig.scope,autopilot.enabled)`:
     # tab-separated, an unset column empty. The fleet clusters carry no scope,
-    # as bench/tf/fleet creates them.
-    def _clusters(self, host_state: str, host_scope: str = checker.HOST_OTEL_SCOPE) -> str:
+    # as bench/tf/fleet creates them, and are not held to a cluster mode.
+    def _clusters(
+        self, host_state: str, host_scope: str = checker.HOST_OTEL_SCOPE, host_autopilot: str = checker.HOST_AUTOPILOT_ENABLED
+    ) -> str:
         return "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\t{host_state}\t{host_scope}",
+                f"{checker.HOST_CLUSTER}\t{host_state}\t{host_scope}\t{host_autopilot}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\t",
                 "seeded-c\tENCRYPTED\t",
@@ -498,6 +500,78 @@ class GkeAndCmekTest(unittest.TestCase):
         )
         self.assertNotIn("gke/host-cmek", [f.id for f in result.findings])
 
+    def test_an_autopilot_host_cluster_passes_the_mode_check(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals-4")
+        self.assertTrue(result.passed, result.details)
+        self.assertIn("autopilot.enabled", " ".join(run.call_args_list[0].args[0]))
+        self.assertNotIn("gke/host-autopilot", [f.id for f in result.findings])
+        self.assertIn("Autopilot mode", result.message)
+
+    def test_a_standard_host_cluster_fails_with_the_autopilot_finding(self):
+        # Three pool projects on 2026-11-11 (#5612): CMEK and scope in place,
+        # `autopilot.enabled` unset, an e2-standard-4 node pool. A case leased
+        # there grades on other capacity than on the other 37.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED", host_autopilot="")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals")
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["gke/host-autopilot"])
+        finding = result.findings[0]
+        self.assertIn("Standard", finding.observed)
+        self.assertIn("'unset'", finding.observed)
+        self.assertIn("Autopilot", finding.observed)
+        self.assertTrue(finding.repair.startswith(checker.REPAIR_CONFIRM_PREFIX), finding.repair)
+        self.assertIn("docs/ci-pool-projects.md section 2", finding.repair)
+        # A recreated host comes back without the scope full-install cannot set.
+        self.assertIn("managed-OTel scope", finding.repair)
+        self.assertEqual(result.message, "GKE/state resources missing")
+
+    def test_a_host_cluster_reading_false_is_standard_too(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED", host_autopilot="False")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals")
+        self.assertFalse(result.passed)
+        finding = next(f for f in result.findings if f.id == "gke/host-autopilot")
+        self.assertIn("'False'", finding.observed)
+
+    def test_fleet_clusters_are_not_held_to_a_cluster_mode(self):
+        # bench/tf/fleet builds the seeded clusters as it likes; only the host
+        # is held to Autopilot. The fixtures' fleet rows carry no mode column.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals-4")
+        self.assertEqual(result.findings, [])
+
+    def test_an_unreadable_cluster_listing_leaves_the_mode_unchecked_not_failed(self):
+        # The same refusal the issue's survey met on five projects: a 403 is
+        # an unperformed read, so the mode is "not checked" (exit 2), never a
+        # Standard finding.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _fail('ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message='
+                      'Required "container.clusters.list" permission(s) for "projects/p".'),
+                _ok("bucket"),
+            ]
+            result = checker.check_gke_and_state("kube-agents-evals-36")
+        self.assertTrue(result.passed, result.details)
+        self.assertNotIn("gke/host-autopilot", [f.id for f in result.findings])
+        unread = [w for w in result.warnings if isinstance(w, checker.Unread)]
+        self.assertTrue(any("cluster mode" in w for w in unread), result.warnings)
+        self.assertIn("not checked", result.message)
+
+    def test_the_mode_the_verifier_requires_is_the_one_provisioning_builds(self):
+        # provision_ci_pool_project.sh writes no cluster_mode into its tfvars,
+        # so full-install's default decides the host's mode. A pinned
+        # "standard" in either place would make every new project fail here.
+        script = (pathlib.Path(__file__).resolve().parent / "provision_ci_pool_project.sh").read_text()
+        self.assertNotIn("cluster_mode", script)
+        variables = (checker._ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        block = re.search(r'variable "cluster_mode" \{(.*?)\n\}', variables, re.S)
+        self.assertIsNotNone(block, "full-install declares cluster_mode")
+        self.assertRegex(block.group(1), r'default\s*=\s*"autopilot"')
+
     def test_a_host_cluster_with_the_scope_set_to_none_fails(self):
         # The API's enum is SCOPE_UNSPECIFIED, NONE and the collection scope,
         # and `--managed-otel-scope=NONE` is how an operator turns the pipeline
@@ -516,7 +590,7 @@ class GkeAndCmekTest(unittest.TestCase):
         # on the scope side.
         clusters = "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\t\t{checker.HOST_OTEL_SCOPE}",
+                f"{checker.HOST_CLUSTER}\t\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\t",
                 "seeded-c\tENCRYPTED\t",
@@ -549,9 +623,12 @@ class GkeAndCmekTest(unittest.TestCase):
             checker.LEASE_SILENT_FINDINGS,
             frozenset({
                 checker.FINDING_HOST_OTEL_SCOPE,
+                checker.FINDING_HOST_AUTOPILOT,
                 checker.FINDING_COMPUTE_SWEEPER_MISSING,
                 checker.FINDING_DNS_API,
                 checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                "iam/prow-runner/missing/network-planter-role",
+                "iam/nightly-runner/missing/network-planter-role",
             })
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
@@ -631,7 +708,7 @@ class GkeAndCmekTest(unittest.TestCase):
         # set the scope; a fleet cluster with any value, or none, is not drift.
         clusters = "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}",
+                f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\tNONE",
                 "seeded-c\tENCRYPTED",
@@ -670,7 +747,7 @@ class GkeAndCmekTest(unittest.TestCase):
         self.assertEqual(match.group(1), checker.GEMINI_KEY_DISABLED_IN.pattern)
 
     def test_missing_seeded_cluster_fails(self):
-        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\nseeded-a\tENCRYPTED\t\nseeded-b\tENCRYPTED\t"
+        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}\nseeded-a\tENCRYPTED\t\nseeded-b\tENCRYPTED\t"
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [_ok(clusters), _ok("bucket")]
             result = checker.check_gke_and_state("kube-agents-evals-3")
@@ -721,7 +798,7 @@ class GkeAndCmekTest(unittest.TestCase):
     def test_a_partial_cluster_listing_is_unread_not_missing_clusters(self):
         # gcloud lists the zones that answered and warns about the one that did
         # not, exit 0; a cluster absent from that list was not seen missing.
-        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\nseeded-a\tENCRYPTED\t"
+        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}\nseeded-a\tENCRYPTED\t"
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 (0, clusters, "WARNING: The following zones did not respond: us-central1-a. List results may be incomplete."),
@@ -4520,6 +4597,7 @@ class IamGrantsTest(unittest.TestCase):
         bot_roles=None,
         reconciler_roles=None,
         compute_sweep_role=True,
+        network_role_holders=None,
         conditional_roles=(),
         extra_bindings=(),
     ):
@@ -4549,6 +4627,10 @@ class IamGrantsTest(unittest.TestCase):
         if compute_sweep_role:
             role = checker.COMPUTE_SWEEP_ROLE_TEMPLATE.format(project_id=project_id)
             bindings.append({"role": role, "members": [checker.COMPUTE_SWEEP_MEMBER]})
+        holders = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER] if network_role_holders is None else network_role_holders
+        if holders:
+            role = checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
+            bindings.append({"role": role, "members": list(holders)})
         bindings += [
             {
                 "role": r,
@@ -4671,6 +4753,66 @@ class IamGrantsTest(unittest.TestCase):
         self.assertTrue(create.startswith(f"gcloud iam roles create {checker.COMPUTE_SWEEP_ROLE_ID} --project={project} "), create)
         self.assertIn(f"--permissions={','.join(sorted(checker.COMPUTE_SWEEP_PERMISSIONS))} ", create)
         self.assertEqual(bind, checker._project_binding(project, checker.COMPUTE_SWEEP_MEMBER, role))
+
+    def _run_iam(self, project_policy, project="kube-agents-evals-3"):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy(project)),
+                _ok(self._litellm_wi_policy(project)),
+                project_policy,
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role(project)),
+            ]
+            result = checker.check_iam_and_service_accounts(project, "123456")
+        result.status = "PASS" if result.passed else "FAIL"
+        return result
+
+    def test_a_runner_without_the_network_planter_role_fails_and_names_the_one_off_grant(self):
+        project = "kube-agents-evals-3"
+        role = f"projects/{project}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"
+        for holders, slugs, members in (
+            ([checker.NIGHTLY_RUNNER_MEMBER], ["prow-runner"], [checker.PROW_RUNNER_MEMBER]),
+            ([checker.PROW_RUNNER_MEMBER], ["nightly-runner"], [checker.NIGHTLY_RUNNER_MEMBER]),
+            ([], ["prow-runner", "nightly-runner"], [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]),
+        ):
+            with self.subTest(slugs=slugs):
+                result = self._run_iam(_ok(self._project_policy(network_role_holders=holders)))
+                self.assertEqual(result.status, "FAIL")
+                ids = [f.id for f in result.findings]
+                self.assertEqual(ids, [f"iam/{slug}/missing/network-planter-role" for slug in slugs])
+                for finding_id in ids:
+                    self.assertIn(finding_id, checker.LEASE_SILENT_FINDINGS)
+                for finding, member in zip(result.findings, members):
+                    ensure, bind = finding.repair.split("\n")
+                    role_id = checker.RUNNER_NETWORK_ROLE_ID
+                    permissions = ",".join(sorted(checker.RUNNER_NETWORK_PERMISSIONS))
+                    undelete, describe_or_create, update = ensure.split("; ")
+                    self.assertTrue(undelete.startswith(f"gcloud iam roles undelete {role_id} --project={project} "), undelete)
+                    self.assertTrue(describe_or_create.startswith(f"gcloud iam roles describe {role_id} --project={project} "), describe_or_create)
+                    self.assertIn(f"|| gcloud iam roles create {role_id} --project={project} ", describe_or_create)
+                    self.assertIn(f"--permissions={permissions} ", describe_or_create)
+                    self.assertTrue(update.startswith(f"gcloud iam roles update {role_id} --project={project} "), update)
+                    self.assertIn(f"--permissions={permissions} ", update)
+                    self.assertEqual(bind, checker._project_binding(project, member, role))
+
+    def test_the_network_planter_role_must_be_this_projects_own_and_not_conditional(self):
+        project = "kube-agents-evals-3"
+        both = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]
+        foreign = {"role": f"projects/kube-agents-evals-4/roles/{checker.RUNNER_NETWORK_ROLE_ID}", "members": both}
+        wide = {"role": "roles/compute.networkAdmin", "members": both}
+        conditional = {
+            "role": checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project),
+            "members": both,
+            "condition": {"title": "expires", "expression": "request.time < timestamp('2020-01-01T00:00:00Z')"},
+        }
+        result = self._run_iam(
+            _ok(self._project_policy(network_role_holders=[], extra_bindings=(foreign, wide, conditional)))
+        )
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(
+            [f.id for f in result.findings],
+            ["iam/prow-runner/missing/network-planter-role", "iam/nightly-runner/missing/network-planter-role"],
+        )
 
     def test_the_compute_sweeper_role_must_be_this_projects_own(self):
         # The custom role is project-level: the same id bound from another
@@ -5574,6 +5716,78 @@ class PlatformGsaRolesMatchTerraformTest(unittest.TestCase):
         self.assertEqual(declared, checker.PLATFORM_GSA_ROLES)
 
 
+class ComputeSweepRoleCoversTheSweepTest(unittest.TestCase):
+    """The role must let the sweep list and delete every kind it sweeps."""
+
+    # The permissions each list the sweep issues is checked under, by the words
+    # of the gcloud command between `gcloud` and `list`. `gcloud compute <kind>
+    # list` aggregates both scopes of a kind that has a regional or global
+    # twin, and the delete of an object is checked under its own scope.
+    _LIST_PERMISSION_STEMS = {
+        ("container", "clusters"): ("container.clusters",),
+        ("compute", "networks"): ("compute.networks",),
+        ("compute", "networks", "subnets"): ("compute.subnetworks",),
+        ("compute", "addresses"): ("compute.addresses", "compute.globalAddresses"),
+        ("compute", "forwarding-rules"): ("compute.forwardingRules", "compute.globalForwardingRules"),
+        ("compute", "service-attachments"): ("compute.serviceAttachments",),
+        ("compute", "backend-services"): ("compute.backendServices", "compute.regionBackendServices"),
+        ("compute", "health-checks"): ("compute.healthChecks", "compute.regionHealthChecks"),
+        ("compute", "instances"): ("compute.instances",),
+        ("compute", "routers"): ("compute.routers",),
+        ("compute", "security-policies"): ("compute.securityPolicies", "compute.regionSecurityPolicies"),
+        ("monitoring", "policies"): ("monitoring.alertPolicies",),
+    }
+    # The deletes that are checked under a verb of their own beside `delete`:
+    # an internal address, and a forwarding rule that is a PSC endpoint.
+    _OWN_DELETE_VERBS = {
+        ("compute", "addresses"): ("deleteInternal",),
+        ("compute", "forwarding-rules"): ("pscDelete",),
+    }
+
+    def _lists_the_sweep_issues(self):
+        """The words of every list command a sweep of an empty project runs."""
+        spec = importlib.util.spec_from_file_location(
+            "ci_sweep_compute_plants", checker._ROOT / "hack" / "ci_sweep_compute_plants.py")
+        sweep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sweep)
+        commands_run = []
+
+        def runner(cmd, capture_output=True, text=True, check=False):
+            commands_run.append(cmd)
+            return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            sweep.sweep_project("p", runner=runner, now=datetime(2026, 11, 10, tzinfo=timezone.utc))
+        self.assertTrue(all("list" in cmd for cmd in commands_run), commands_run)
+        return {tuple(cmd[1:cmd.index("list")]) for cmd in commands_run}
+
+    def test_the_role_lists_and_deletes_every_kind_the_sweep_lists(self):
+        # A kind the sweep lists is listed on every project from the first run,
+        # so it fails here until it has a row and the role its permissions. A
+        # kind deleted off another kind's list (a peering, off the networks)
+        # issues no list: its permission is held by name in the test below.
+        issued = self._lists_the_sweep_issues()
+        self.assertEqual(issued, set(self._LIST_PERMISSION_STEMS))
+        held = checker.COMPUTE_SWEEP_PERMISSIONS
+        for words in sorted(issued):
+            for stem in self._LIST_PERMISSION_STEMS[words]:
+                for verb in ("list", "delete", *self._OWN_DELETE_VERBS.get(words, ())):
+                    with self.subTest(command=" ".join(words), permission=f"{stem}.{verb}"):
+                        self.assertIn(f"{stem}.{verb}", held)
+
+    def test_the_role_removes_a_peering_and_reads_the_zonal_delete_operation(self):
+        self.assertIn("compute.networks.removePeering", checker.COMPUTE_SWEEP_PERMISSIONS)
+        self.assertIn("compute.zoneOperations.get", checker.COMPUTE_SWEEP_PERMISSIONS)
+
+    def test_the_role_holds_only_list_delete_and_operation_reads(self):
+        # An allowlist, so a later create, update, patch, set or add fails here.
+        verbs = {permission.rsplit(".", 1)[1] for permission in checker.COMPUTE_SWEEP_PERMISSIONS}
+        self.assertEqual(verbs, {"list", "delete", "deleteInternal", "pscDelete", "removePeering", "get"})
+        reads = {p for p in checker.COMPUTE_SWEEP_PERMISSIONS if p.endswith(".get")}
+        self.assertEqual(
+            reads, {"compute.globalOperations.get", "compute.regionOperations.get", "compute.zoneOperations.get"})
+
+
 class ProwRunnerRolesMatchGrantersTest(unittest.TestCase):
     """PROW_RUNNER_ROLES and RUNNERS must equal what the two granting sites grant.
 
@@ -5949,6 +6163,55 @@ class ComputeSweeperGrantMatchesGrantersTest(unittest.TestCase):
         self.assertIn(f"--stage={checker.COMPUTE_SWEEP_ROLE_STAGE}", block)
         self.assertIn(f"--member={checker.COMPUTE_SWEEP_MEMBER}", block)
         self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.COMPUTE_SWEEP_ROLE_ID}"', block)
+
+
+class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
+    """The runners' network planter role must be the same in the verifier, the provisioning script and the runbook."""
+
+    def _assigned(self, script, name):
+        found = re.search(rf'^readonly {name}="([^"]+)"$', script, re.MULTILINE)
+        self.assertIsNotNone(found, f"{name} in provision_ci_pool_project.sh")
+        return found.group(1)
+
+    def test_matches_the_provisioning_script(self):
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_ID"), checker.RUNNER_NETWORK_ROLE_ID)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_TITLE"), checker.RUNNER_NETWORK_ROLE_TITLE)
+        self.assertEqual(self._assigned(script, "RUNNER_NETWORK_ROLE_STAGE"), checker.RUNNER_NETWORK_ROLE_STAGE)
+        self.assertEqual(set(self._assigned(script, "RUNNER_NETWORK_PERMISSIONS").split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        self.assertIn('--permissions="${RUNNER_NETWORK_PERMISSIONS}"', script)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do\n  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\\n    --member="${member}" \\\n    --role="projects/${PROJECT_ID}/roles/${RUNNER_NETWORK_ROLE_ID}"', script)
+
+    def test_matches_the_repair_block_on_the_prerequisites_page(self):
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        create = re.search(
+            rf"```bash\n((?:(?!```).)*?gcloud iam roles undelete {checker.RUNNER_NETWORK_ROLE_ID} .*?)\n\s*```", page, re.S
+        )
+        self.assertIsNotNone(create, "the hand repair in docs/ci-pool-projects.md section 3")
+        block = create.group(1)
+        for verb in ("describe", "create", "update"):
+            self.assertIn(f"gcloud iam roles {verb} {checker.RUNNER_NETWORK_ROLE_ID} ", block)
+        granted = re.findall(r"--permissions=([\w.,]+)", block)
+        self.assertEqual(len(granted), 2, "one on create, one on update")
+        for each in granted:
+            self.assertEqual(set(each.split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        # The block runs on its own, so it reads both members itself.
+        for name in ("PROW_RUNNER_SA", "NIGHTLY_RUNNER_SA"):
+            self.assertIn(f'{name}="$(sed -n \'s/^{name}="\\(.*\\)"$/\\1/p\' scripts/provision_ci_pool_project.sh)"', block)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do', block)
+        self.assertIn('--member="${member}"', block)
+        self.assertIn(f'--title="{checker.RUNNER_NETWORK_ROLE_TITLE}"', block)
+        self.assertIn(f"--stage={checker.RUNNER_NETWORK_ROLE_STAGE}", block)
+        self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"', block)
+
+    def test_is_exactly_the_approved_set_and_no_wider(self):
+        self.assertEqual(
+            checker.RUNNER_NETWORK_PERMISSIONS,
+            {f"compute.{kind}.{verb}" for kind in ("networks", "subnetworks", "routers") for verb in ("create", "delete", "get", "use")}
+            | {"compute.routers.update"}
+            | {"compute.addresses.createInternal", "compute.addresses.delete", "compute.addresses.deleteInternal"}
+            | {"compute.regionOperations.get", "compute.globalOperations.get"},
+        )
 
 
 class RequiredApisMatchEnableSitesTest(unittest.TestCase):
@@ -6909,6 +7172,7 @@ class FindingsCarryRepairsTest(unittest.TestCase):
                 "gke/cluster/seeded-b": checker.REPAIR_FLEET_APPLY.format(project_id="kube-agents-evals-3"),
                 "gke/host-cmek": checker.REPAIR_HOST_CMEK,
                 "gke/host-otel-scope": checker.REPAIR_HOST_OTEL_SCOPE.format(project_id="kube-agents-evals-3"),
+                "gke/host-autopilot": checker.REPAIR_HOST_AUTOPILOT,
                 "gke/state-bucket": checker.REPAIR_STATE_BUCKET.format(project_id="kube-agents-evals-3"),
             },
         )

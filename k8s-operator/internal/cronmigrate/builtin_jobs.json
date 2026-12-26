@@ -2,7 +2,7 @@
  {
   "roster": "agents/platform/cron/jobs.json",
   "id": "compliance-audit",
-  "prompt": "Run the daily fleet security and RBAC posture audit. Read the SOP at '/opt/data/profiles/platform/governance/compliance_audit_sop.md' — all 552 lines of it, before you run anything. Its twenty-two checks are section 2, lines 90-480, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/collect.py compliance-audit`) in the foreground with the terminal tool's timeout: 600 (the foreground maximum), --workspace set to the workspace start returned and --out /opt/data/scratch/manifest_compliance-audit.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, and pass the same file to precheck and then to finish as --manifest-file (if the collector wrote none, section 2 says what to pass instead). This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
+  "prompt": "Run the daily fleet security and RBAC posture audit. Read the SOP at '/opt/data/profiles/platform/governance/compliance_audit_sop.md' — all 554 lines of it, before you run anything. Its twenty-two checks are section 2, lines 90-482, so a read that stops early skips almost the entire audit and reports a clean fleet it never looked at. Section 2 opens by running the collector (`/opt/data/profiles/platform/skills/fleet-audit/scripts/collect.py compliance-audit`) in the foreground with the terminal tool's timeout: 600 (the foreground maximum), --workspace set to the workspace start returned and --out /opt/data/scratch/manifest_compliance-audit.json: run it before evaluating any check by hand, run precheck on it, read the manifest the way section 2 says, and pass the same file to precheck and then to finish as --manifest-file (if the collector wrote none, section 2 says what to pass instead). This is a scheduled run, so pass --scheduled to precheck and finish (and to no other command): only a scheduled run can get silent_ok true, and only a scheduled run is closed by precheck when the collector finds the fleet unchanged since the last one. Then execute it exactly, using the fleet-audit skill to open and close the audit run.",
   "skills": [
    "fleet-audit"
   ],
@@ -200,6 +200,15 @@
   "prompt": "",
   "skills": [],
   "script": "chat_delivery_watch.py"
+ },
+ {
+  "roster": "agents/platform/cron/jobs.json",
+  "id": "upgrade-preflight-check",
+  "prompt": "Run the scheduled GKE upgrade preflight check across all in-scope clusters using the upgrade-preflight-check skill. For each cluster, invoke the GKE OneMCP run_preflight_check tool, verify any returned findings against live cluster workloads (read-only), hand off verified declarative fixes in the managed GitOps repo to submit-suggestion (skipping if an open remediation PR already exists), and report verified blockers or warnings with their remediation steps and any PR links. If no issues are found across the checked clusters, reply with [SILENT]. Never mutate live clusters or start an upgrade.",
+  "skills": [
+   "upgrade-preflight-check"
+  ],
+  "script": ""
  },
  {
   "roster": "agents/chat/defaults/cron/jobs.json",

@@ -46,11 +46,11 @@ type platformReporter struct {
 func (p *platformReporter) homeChannel() string { return p.home }
 func (p *platformReporter) Backend() string     { return p.name }
 
-func (p *platformReporter) postHomeReport(_ context.Context, home, thread, text string, _ json.RawMessage) (homePost, error) {
+func (p *platformReporter) postHomeReport(_ context.Context, home, thread, text string, _ json.RawMessage, incidentSource string) (homePost, error) {
 	return p.take(destPost{home, thread, text, false})
 }
 
-func (p *platformReporter) postDestinationReport(_ context.Context, channel, thread, text string, _ json.RawMessage) (homePost, error) {
+func (p *platformReporter) postDestinationReport(_ context.Context, channel, thread, text string, _ json.RawMessage, incidentSource string) (homePost, error) {
 	return p.take(destPost{channel, thread, text, true})
 }
 
@@ -379,7 +379,7 @@ func TestADestinationPassesThePlatformsCheckBeforeEachPost(t *testing.T) {
 		asked = append(asked, channel)
 		return "", nil
 	})
-	post, err := n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil)
+	post, err := n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil, "")
 	if err != nil || post.ChatID != destGchat || post.Platform != lib.NotifyPlatformGchat {
 		t.Fatalf("post = %+v (%v), want it in the destination", post, err)
 	}
@@ -387,34 +387,34 @@ func TestADestinationPassesThePlatformsCheckBeforeEachPost(t *testing.T) {
 		t.Fatalf("posts %+v, asked %v, home checks %d", got, asked, *homeChecks)
 	}
 	// A thread is held to the destination, as a home request's is to home.
-	if _, err := n.postDestinationReport(ctx, destGchat, testHome+"/threads/t1", "Elsewhere.", nil); err == nil || len(p.all()) != 1 {
+	if _, err := n.postDestinationReport(ctx, destGchat, testHome+"/threads/t1", "Elsewhere.", nil, ""); err == nil || len(p.all()) != 1 {
 		t.Fatalf("a thread of another channel was replied on: %v, posts %+v", err, p.all())
 	}
-	if post, err := n.postDestinationReport(ctx, destGchat, destGchat+"/threads/t1", "In its thread.", nil); err != nil || post.ThreadID != destGchat+"/threads/t1" {
+	if post, err := n.postDestinationReport(ctx, destGchat, destGchat+"/threads/t1", "In its thread.", nil, ""); err != nil || post.ThreadID != destGchat+"/threads/t1" {
 		t.Fatalf("post = %+v (%v), want it in the destination's thread", post, err)
 	}
 
 	n, p, homeChecks = mk(func(context.Context, string) (string, error) { return homeRefusedDirectMessage, nil })
-	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil)
+	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil, "")
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportChannelRefused || len(p.all()) != 0 || *homeChecks != 0 ||
 		!strings.Contains(err.Error(), homeRefusedDirectMessage) {
 		t.Fatalf("a refused destination: err = %v, reason %q, posts %d, home checks %d", err, got, len(p.all()), *homeChecks)
 	}
 
 	n, p, _ = mk(func(context.Context, string) (string, error) { return "", timeoutError{} })
-	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil)
+	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil, "")
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportPlatformUnavailable || len(p.all()) != 0 {
 		t.Fatalf("a check that could not be made: err = %v, reason %q, posts %d", err, got, len(p.all()))
 	}
 
 	n, p, _ = mk(func(context.Context, string) (string, error) { return "", errors.New(platformText) })
-	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil)
+	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil, "")
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportOther || len(p.all()) != 0 {
 		t.Fatalf("a check that failed with no class: err = %v, reason %q, posts %d", err, got, len(p.all()))
 	}
 
 	n, p, _ = mk(nil)
-	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil)
+	_, err = n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil, "")
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportRouteUnavailable || len(p.all()) != 0 {
 		t.Fatalf("a route with no check: err = %v, reason %q, posts %d", err, got, len(p.all()))
 	}
@@ -426,7 +426,7 @@ func TestADestinationPassesThePlatformsCheckBeforeEachPost(t *testing.T) {
 		asked = append(asked, channel)
 		return "", nil
 	})
-	if _, err := n.postHomeReport(ctx, testHome, "", "Two findings.", nil); err == nil || *homeChecks != 1 || len(asked) != 0 || len(p.all()) != 0 {
+	if _, err := n.postHomeReport(ctx, testHome, "", "Two findings.", nil, ""); err == nil || *homeChecks != 1 || len(asked) != 0 || len(p.all()) != 0 {
 		t.Fatalf("a home post: err = %v, home checks %d, destination checks %v, posts %d", err, *homeChecks, asked, len(p.all()))
 	}
 }
@@ -443,7 +443,7 @@ func TestATeamsDestinationIsNotChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	armedNotifier(t, n)
-	post, err := n.postDestinationReport(ctx, destTeams, "", "Two findings.", nil)
+	post, err := n.postDestinationReport(ctx, destTeams, "", "Two findings.", nil, "")
 	if err != nil || post.ChatID != destTeams || post.Platform != lib.NotifyPlatformTeams || len(p.all()) != 1 {
 		t.Fatalf("post = %+v (%v), posts %+v", post, err, p.all())
 	}
@@ -561,7 +561,7 @@ func TestADestinationCheckEndsWithTheRequestersWait(t *testing.T) {
 	armedNotifier(t, n)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil); err == nil {
+	if _, err := n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil, ""); err == nil {
 		t.Fatal("a destination that was not checked was posted to")
 	}
 	select {
@@ -592,9 +592,9 @@ func TestARefusedDestinationPostDoesNotBlameTheHomeChannel(t *testing.T) {
 		n.SetDestinationVerifier(func(context.Context, string) (string, error) { return "", nil })
 		armedNotifier(t, n)
 		if destination {
-			_, err = n.postDestinationReport(ctx, destSlack, "", "Two findings.", nil)
+			_, err = n.postDestinationReport(ctx, destSlack, "", "Two findings.", nil, "")
 		} else {
-			_, err = n.postHomeReport(ctx, "C0HOME", "", "Two findings.", nil)
+			_, err = n.postHomeReport(ctx, "C0HOME", "", "Two findings.", nil, "")
 		}
 		if err == nil {
 			t.Fatal("the refused post was not an error")

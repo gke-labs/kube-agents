@@ -48,7 +48,6 @@ import (
 )
 
 const (
-	credentialProxyControlSecretSuffix = "-credential-proxy-control"           // #nosec G101 -- Secret name suffix, not a credential.
 	credentialProxyControlDataKey      = "token"                               // #nosec G101 -- Secret data map key, not a credential.
 	credentialProxyControlVolume       = "credential-proxy-control"            // #nosec G101 -- Volume name, not a credential.
 	credentialProxyControlMountPath    = "/var/run/secrets/kubeagents/control" // #nosec G101 -- Mount directory path, not a credential.
@@ -119,7 +118,7 @@ type brokerControlSnapshot struct {
 }
 
 func credentialProxyControlSecretName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + credentialProxyControlSecretSuffix
+	return agentv1alpha1.CredentialProxyControlSecretName(agent.Name)
 }
 
 func credentialProxyControlFilePath() string {

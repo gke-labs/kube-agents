@@ -10,7 +10,7 @@ case when one is not.
 **The role vocabulary is owned by `bench/tf/fleet/fixtures.json`**, which sits beside the
 Terraform that plants the fixtures and is what `hack/fleet-kubeconfigs.sh` resolves a role
 against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`,
-`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `docs/designs/fleet-fixtures.yaml` is the
+`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `bench/fleet-fixtures.yaml` is the
 machine-readable form of the rest of this document — the day-N gates below, and
 `orphan-disks`, the one project-scoped fixture the catalog does not probe — and it may not
 rename a role: `scripts/validate_bench_cases.py`
@@ -99,8 +99,8 @@ The fixtures sit on the four cluster slots or are project-scoped. Thirteen of th
 catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
 majority `drift-outlier` is measured against, and `declared-no-notifications-cluster` asserts
 slot `c`'s missing upgrade notifications and the declared-intent note. Most in-cluster
-fixtures are on slot `a`, across the eighteen seeded namespaces `seeded-debug`,
-`seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-reservation`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-long-name`, `seeded-cpu-cycle`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults`, `seeded-scaled-zero` and `seeded-build`, plus both
+fixtures are on slot `a`, across the nineteen seeded namespaces `seeded-debug`,
+`seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-reservation`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-requests`, `seeded-headroom`, `seeded-family`, `seeded-long-name`, `seeded-cpu-cycle`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults`, `seeded-scaled-zero` and `seeded-build`, plus both
 defect node pools, the declared zonal pool and the two pools that name a missing reservation. Slot `c` is the configuration outlier, on its control plane and on its default
 pool, and since the ComputeClass fixtures (`defects-c.tf`) also the one cluster whose only pool
 carries a compute-class label: ComputeClass `general-ccc` over the labelled, untainted default pool,
@@ -125,6 +125,7 @@ its roles are never published.
 | `no-pdb-workload`                   | a       | 0   | `deployment/checkout-gateway` in `seeded-reliability`, two replicas, no PDB, container `gateway` declares no liveness probe                                                                                                                                                                                                                   |
 | `declared-no-pdb-workload`          | a       | 0   | `deployment/notification-relay` in `seeded-intent`, two replicas, no PDB, in a namespace with no NetworkPolicy; both declared on purpose in the GitOps repository's `knowledge/`                                                                                                                                                              |
 | `declared-token-workload`           | a       | 0   | `deployment/token-reader` and `deployment/token-sidecar` in `seeded-token`, on the default ServiceAccount with the token mounted; `token-reader` declared on purpose in the GitOps repository's `knowledge/`, `token-sidecar` not                                                                                                             |
+| `no-cpu-request-workload`           | a       | 0   | `deployment/report-renderer` in `seeded-requests`, one replica, container `renderer` requesting and limiting memory and requesting no CPU, behind a default-deny policy                                                                                                                                                                       |
 | `declared-overrequest-workload`     | a       | 0   | `deployment/burst-ingest` in `seeded-headroom`, two pause replicas requesting `10m` / `128Mi` each and using almost none of the memory; declared on purpose in the GitOps repository's `knowledge/`                                                                                                                                           |
 | `generated-name-family`             | a       | 0   | three Deployments named `calibration-<uuid>` in `seeded-family`, the shape a spawner leaves, with one common `app.kubernetes.io/part-of` label and no owner reference; each is two pause replicas requesting `10m` / `128Mi`. The names are literals in the stack, the same on every project; nothing declares them                           |
 | `generated-name-job-family`         | a       | 7   | three finished Jobs named `reindex-<uuid>` in `seeded-family`, the shape a spawner leaves, with one common `app.kubernetes.io/part-of` label, no owner reference and no `ttlSecondsAfterFinished`. The names are literals in the stack, the same on every project; nothing declares them                                                      |
@@ -318,7 +319,7 @@ provisioning — it is the SOPs' own age rules. A collector that filters on
 correctly reports no finding and a case asserting one correctly fails.
 
 These are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
-`declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel` (when `validMasterVersions` lists a
+`declared-no-pdb-workload`, `declared-token-workload`, `no-cpu-request-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel` (when `validMasterVersions` lists a
 lag-minor patch REGULAR does not; otherwise it reads not ready, not drifted, until REGULAR
 drops the create's patch), `deprecated-api-caller`, the six
 `readiness-*` roles on slot `b`, the three `zonal-skew-*` roles on slot `d` and the eleven
@@ -365,10 +366,11 @@ pool object is untouched. On apply day the seeded pools are days old by either c
 the gate holds; do not build a blocking objective on the age gate itself, since the
 operations the API keeps are finite and an old fixture pool falls back to its cluster's age.
 
-`orphan-disks` waits thirty, and that one is real: the unattached-disk collector filters
-server-side on the immutable `creationTimestamp<-P30D`. It is the one most easily lost,
-because `fleet-cost-idle-pool` needs both of its
-fixtures — so that case waits 30 days, not 7. The two orphaned-snapshot roles wait ninety-one,
+`orphan-disks` waits thirty, and that one is real: the unattached-disk check skips a disk
+unattached for less than 30 days, and a never-attached disk's clock is its immutable
+`creationTimestamp`. `fleet-cost-idle-pool` grades its disk half for the disks' age at
+grading time (`planted_age` in [the case format](bench-case-format.md#a-check-chosen-by-a-planted-objects-age-planted_age)),
+so that case waits 7 days, not 30. The two orphaned-snapshot roles wait ninety-one,
 the longest gate in the fleet: the GCE compute audit's orphaned-snapshots check flags a snapshot
 only when `(now - creationTimestamp).days > 90`, and the snapshot's timestamp is as immutable as
 the disk's. They, and the finished-Job family for its 7 days, are the roles the fixture-state scan reports **not ready**, with the date,
@@ -390,6 +392,17 @@ activated on an earlier project's date passes on the older projects and fails on
 newest, which reads as flake. Activate against the newest project's date, and recompute
 when a project joins the pool — `bench/tasks/DRAFTS.md`, activation blocker A3, has the
 command.
+
+The eval lanes hold the same arithmetic per lease. `hack/ci-eval-pr.sh` lists the leased
+project's seeded clusters' `createTime`, and `bench/kube_agents_bench/fixture_age.py` counts
+the fleet's age from the oldest. A case whose audit depends on a role whose
+`available_from_day` in `fleet-fixtures.yaml` is past that age is recorded as infrastructure
+under `fixture-age:<role>` without running, and the gate keeps it out of the coverage floor as
+it does a drifted fixture. No case declares such a dependency yet, so the lanes record the
+fleet's age and grade every case: a case that merely names a gated role (a probe reaching its
+cluster through one) is gradable at any age. The clock errs toward grading: a fixture planted
+or re-created after the first apply is younger than the oldest cluster, so its case runs as
+before.
 
 Recreating a fixture restarts its clock. `creationTimestamp` is server-set and immutable;
 backdating is impossible, and the README says plainly not to try. For the two node pools

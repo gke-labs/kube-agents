@@ -29,7 +29,7 @@ the fetch is allowed both ways. Install-time model and agent identity defaults
 are passed in as env; when `webConsole.environment.enabled` is true, the
 console also gets and lists `AgentProfile` resources in its namespace (for
 `@`-mention autocomplete and the Agents drawer) and reads and patches the
-`PlatformAgent` resource (for repository topology, preferred model annotations,
+`PlatformAgent` resource (for the repository list and its topology, preferred model annotations,
 applied PR annotations, and the status.usage block behind the banner's totals
 and the feedback attachment). The console has no credentials to read cloud IAM.
 */ -}}
@@ -70,6 +70,12 @@ see is refused here.
 {{- if eq .namespace $.Release.Namespace }}
 {{- fail (printf "webConsole.gateway.ingressFrom: %q is the release's own namespace; name the namespace the ingress gateway's pods run in" .namespace) }}
 {{- end }}
+{{- end }}
+{{- /* The schema refuses a "$" too. A render that skips the schema is refused
+here, because the console cannot do it: Kubernetes rewrites the value first. */}}
+{{- $signOutUrl := toString ($gateway.signOutUrl | default "") }}
+{{- if contains "$" $signOutUrl }}
+{{- fail (printf "webConsole.gateway.signOutUrl: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another address than the one written. Write the dollar sign as %%24" $signOutUrl) }}
 {{- end }}
 {{- end }}
 {{- /*
@@ -166,6 +172,19 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            {{- if .Values.webConsole.gatewayTurns }}
+            {{- /* The bus (#9346): address, CA and principal, as the
+                   operator gives its own bus clients (a2aNATSClientURL,
+                   a2aNATSCABundleVolume, A2A_BUS_USER). */}}
+            - name: WEB_CONSOLE_GATEWAY_TURNS
+              value: "true"
+            - name: NATS_URL
+              value: {{ printf "tls://%s-a2a-nats.%s.svc:4222" $agentName .Release.Namespace | quote }}
+            - name: NATS_CA_FILE
+              value: /etc/a2a-nats-ca/ca.crt
+            - name: A2A_BUS_USER
+              value: web-console
+            {{- end }}
             {{- if $gateway }}
             - name: GATEWAY_HOSTS
               value: {{ join "," $gateway.hosts | quote }}
@@ -173,6 +192,11 @@ spec:
             - name: GATEWAY_IDENTITY_TOKEN
               value: {{ toJson $identityToken | quote }}
             {{- end }}
+            {{- end }}
+            {{- /* Where the page's "Sign out" link goes; unset shows no link. */}}
+            {{- with ($gateway | default dict).signOutUrl }}
+            - name: GATEWAY_SIGN_OUT_URL
+              value: {{ . | quote }}
             {{- end }}
             - name: HERMES_URL
               value: {{ printf "http://%s.%s.svc.cluster.local:8642" $agentName .Release.Namespace | quote }}
@@ -206,7 +230,16 @@ spec:
             list them. Informational only: access comes from the credential
             proxy, never from this list. The deprecated github.gitRepo alias
             renders as one gitops repository on the github forge.
+
+            Only a console with no Kubernetes client gets the list this way
+            (webConsole.environment.enabled false). A console with one reads
+            it from the PlatformAgent, so a long list costs its pod nothing.
+            Linux refuses to start a process with one environment string over
+            131072 bytes, name included, so a list too long for the variable
+            is refused here, where the message can say what to change.
             */}}
+            {{- if not .Values.webConsole.environment.enabled }}
+            {{- $maxGitOpsReposBytes := 131000 }}
             {{- $forgeByName := dict }}
             {{- range ($integ.forges | default list) }}
             {{- $_ := set $forgeByName .name (dict "provider" (.provider | default "github") "host" (.host | default "") "namespace" (.namespace | default "")) }}
@@ -224,8 +257,13 @@ spec:
             {{- if and (not $repoList) $integ.github $integ.github.gitRepo }}
             {{- $repoList = append $repoList (dict "forge" "github" "provider" "github" "host" "" "repository" $integ.github.gitRepo "role" "gitops") }}
             {{- end }}
+            {{- $repoListJSON := toJson $repoList }}
+            {{- if gt (len $repoListJSON) $maxGitOpsReposBytes }}
+            {{- fail (printf "platformAgent.integration.repositories is too long for a web console with webConsole.environment.enabled false: the console is given the list in one environment variable, which holds %d bytes, and this list takes %d. Set webConsole.environment.enabled to true, so the console reads the list from the PlatformAgent, or shorten the list" $maxGitOpsReposBytes (len $repoListJSON)) }}
+            {{- end }}
             - name: GITOPS_REPOS
-              value: {{ toJson $repoList | quote }}
+              value: {{ $repoListJSON | quote }}
+            {{- end }}
             {{- /*
             What GET /api/environment reports as the kube-agents version and
             release: versions and a revision number, nothing that names the
@@ -308,6 +346,11 @@ spec:
             - name: a2a-bus-token
               mountPath: /var/run/secrets/a2a-bus
               readOnly: true
+            {{- if .Values.webConsole.gatewayTurns }}
+            - name: a2a-nats-ca
+              mountPath: /etc/a2a-nats-ca
+              readOnly: true
+            {{- end }}
       volumes:
         {{- /* The console's bus token (#9208): audience a2a-bus, which only the
                bus's auth callout accepts, refreshed by the kubelet. Not read
@@ -319,6 +362,12 @@ spec:
                   audience: a2a-bus
                   expirationSeconds: 3600
                   path: token
+        {{- if .Values.webConsole.gatewayTurns }}
+        {{- /* The bus's CA, the operator's bundle for its clients. */}}
+        - name: a2a-nats-ca
+          configMap:
+            name: {{ printf "%s-a2a-nats-ca-bundle" $agentName }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -419,7 +468,7 @@ Kubernetes API access for GET /api/environment and PlatformAgent state: the
 ClusterRole counts nodes, namespaces, pods and controllers with list calls and
 discards the items; the namespaced Role lists ReplicaSets for the last rollout,
 gets/lists AgentProfiles for @-mention autocomplete and the Agents drawer, and
-gets/patches the named PlatformAgent resource (recording repository topology,
+gets/patches the named PlatformAgent resource (reading and saving the repository list, recording repository topology,
 preferred model annotations, and applied PR annotations; reading status.usage
 for the banner's totals and the feedback attachment, and the resource for the
 block /feedback summary prints). No secrets or configmaps are read or modified.

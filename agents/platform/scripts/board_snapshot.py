@@ -185,7 +185,10 @@ def scope_clusters(profiles_dir: Path | None = None) -> fleet_scope_targets.Scop
     )
     management = fleet_scope_targets.management_project_id(home) if fallback.strip().isdigit() else None
     try:
-        return fleet_scope_targets.list_scope_clusters(home, management_project=management)
+        # The Home tab is built inside a request, so it never waits for the two mounted
+        # files to agree: just after a publisher run it can show members unread for up to
+        # the kubelet's sync period, and the next open reads them (#10680).
+        return fleet_scope_targets.list_scope_clusters(home, management_project=management, settle_seconds=0)
     except fleet_scope_targets.ScopeRenderUnreadable as exc:
         raise BoardError(f"the scope render could not be read: {exc}") from None
 

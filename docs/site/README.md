@@ -10,7 +10,7 @@ npm install
 npm run dev
 ```
 
-Open <http://localhost:4321/kube-agents/> in a browser. Edits to `src/content/docs/**/*.{md,mdx}` hot-reload.
+Open <http://localhost:4321/> in a browser. Edits to `src/content/docs/**/*.{md,mdx}` hot-reload.
 
 ## Build
 
@@ -24,6 +24,7 @@ npm run preview       # serve dist/ locally on port 4321
 ```text
 docs/site/
 ├── astro.config.mjs         # base URL, sidebar, theme wiring
+├── install-bootstrap.sh     # lightweight installer bootstrapper stamped into public/install.sh at deploy
 ├── package.json
 ├── src/
 │   ├── components/          # Hero, ThemeProvider (light default + dark toggle), ChatDemo, WebConsoleDemos
@@ -84,7 +85,7 @@ once both `svgo` and its `css-select` declare `^8.1.0` or later.
 Two GitHub Actions workflows:
 
 - **[`.github/workflows/docs-build.yml`](../../.github/workflows/docs-build.yml)** — starts on every PR and builds the site when `docs/site/**`, the upgrade-table fragments (`docs/upgrade-pending/**`, rendered by `scripts/render_upgrade_pending.py` with `scripts/check_upgrade_table_releases.py`) or the workflow itself changed, to catch Astro build errors and bad frontmatter (link and route validation runs in `make docs-check` / `.github/workflows/docs-check.yml`). Doesn't publish.
-- **[`.github/workflows/docs-deploy.yml`](../../.github/workflows/docs-deploy.yml)** — publishes to GitHub Pages on push to `main` touching `docs/site/**`, `docs/upgrade-pending/**`, `scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py` or `.github/workflows/docs-deploy.yml`, and via `workflow_dispatch` (including automatic post-release dispatch from `.github/workflows/release-publish.yml`; see [`scripts/release/README.md`](../../scripts/release/README.md)). During the build, it stages `install.sh`, `uninstall.sh`, and `upgrade.sh` from the numerically highest published `X.Y.Z` GA GitHub Release (falling back to upstream releases on forks that publish none of their own) and verifies `BAKED_RELEASE_VERSION="<X.Y.Z>"` in `dist/`. See below.
+- **[`.github/workflows/docs-deploy.yml`](../../.github/workflows/docs-deploy.yml)** — publishes to GitHub Pages on push to `main` touching `docs/site/**`, `docs/upgrade-pending/**`, `scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py`, `scripts/stage_validated_capabilities.py` or `.github/workflows/docs-deploy.yml`, and via `workflow_dispatch` (including automatic post-release dispatch from `.github/workflows/release-publish.yml`; see [`scripts/release/README.md`](../../scripts/release/README.md)). During the build, it stamps `docs/site/install-bootstrap.sh` into `public/install.sh` (with the numerically highest published `X.Y.Z` GA GitHub Release, its `install.sh` SHA-256, and its source repository slug), extracts `uninstall.sh` and `upgrade.sh` verbatim from that same release (falling back to upstream releases on forks that publish none of their own), and verifies the stamps in `dist/`. It also stages the Validated Capabilities page's data (`scripts/stage_validated_capabilities.py`): the list the newest GA release carries, or the newest one that carries one. A local build or `docs-build.yml` stages nothing, and the page then says no list was staged. See below.
 
 ## Publish from your fork
 
@@ -94,14 +95,14 @@ The deploy workflow will happily run on your fork, once you tell GitHub to accep
 2. **Trigger the workflow.** Go to the **Actions** tab, pick **Docs Deploy**, click **Run workflow** on the `main` branch. Or just push a commit that touches `docs/site/**` — the workflow watches that path.
 3. **Visit the site** at `https://<your-github-username>.github.io/kube-agents/` after the deploy completes (usually under 2 minutes).
 
-The `astro.config.mjs` sets `base: '/kube-agents'`, matching the default Pages URL when the repo is named `kube-agents`. If you renamed the fork, edit `base` in `astro.config.mjs` to match the new URL segment.
+The `astro.config.mjs` serves from the root custom domain (`https://kubeagents.dev/`, `base: '/'`), and site pages and assets use root-absolute paths (`/...`). Publishing a fork under a GitHub Pages project subpath (`https://<your-github-username>.github.io/kube-agents/`) requires both setting `BASE` in `astro.config.mjs` and rewriting root-absolute links and asset paths in `docs/site/src/content/docs/` (or configuring a root custom domain on the fork).
 
 ## Published site
 
-The upstream site is live at **<https://gke-labs.github.io/kube-agents/>**, published by
+The upstream site is live at **<https://kubeagents.dev/>**, published by
 `docs-deploy.yml` on pushes to `main` touching `docs/site/**`, `docs/upgrade-pending/**`,
-`scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py` or
-`.github/workflows/docs-deploy.yml`, and on manual or post-release `workflow_dispatch`.
+`scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py`,
+`scripts/stage_validated_capabilities.py` or `.github/workflows/docs-deploy.yml`, and on manual or post-release `workflow_dispatch`.
 
 ## Prettier
 

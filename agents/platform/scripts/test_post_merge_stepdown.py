@@ -305,6 +305,129 @@ def _git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+class Refused(RuntimeError):
+    """A refusal as `vcs_client.VcsError` carries it: a code, and a time to try again when one is named."""
+
+    def __init__(self, message, code=None, retry_at=None):
+        super().__init__(message)
+        self.code, self.retry_at = code, retry_at
+
+
+class RefusingForge(FakeForge):
+    def __init__(self, refuse, **kwargs):
+        super().__init__(**kwargs)
+        self.refuse = refuse
+
+    def __call__(self, verb, payload):
+        refusal = self.refuse.get(payload.get("source") if verb == "proposal-list" else verb)
+        if refusal is not None:
+            raise refusal
+        return super().__call__(verb, payload)
+
+
+class TestRateLimitRefusal(unittest.TestCase):
+    """A run that failed on rate-limit refusals alone says so by the code, with the time when one is named."""
+
+    REVERT, STEP_DOWN = "platform-agent/revert-7", "platform-agent/automerge-step-down-7"
+
+    def test_the_code_is_the_brokers(self):
+        import forge_budget
+
+        self.assertEqual(pms.RATE_LIMITED_CODE, forge_budget.RATE_LIMITED_CODE)
+
+    def test_refused_pull_requests_answer_the_code_and_the_latest_time(self):
+        forge = RefusingForge({self.REVERT: Refused("wait", "FORGE_RATE_LIMITED", 1_800_000_100),
+                               self.STEP_DOWN: Refused("wait", "FORGE_RATE_LIMITED", 1_800_000_900)})
+        result = run(forge)
+        self.assertEqual((result["action"], result["code"], result["retryAt"]),
+                         ("retry", "FORGE_RATE_LIMITED", 1_800_000_900))
+        self.assertEqual(result["errors"], ["revert: wait", "step-down: wait"])
+        self.assertNotIn("proposal-comment", forge.verbs())
+
+    def test_a_refusal_that_names_no_time_answers_the_code_alone(self):
+        for retry_at in (None, True, "1800000100", 1.5):
+            with self.subTest(retry_at=retry_at):
+                result = run(RefusingForge({self.REVERT: Refused("wait", "FORGE_RATE_LIMITED", retry_at)}),
+                             automerge="off")
+                self.assertEqual((result["action"], result["code"]), ("retry", "FORGE_RATE_LIMITED"))
+                self.assertNotIn("retryAt", result)
+
+    def test_a_refusal_beside_another_failure_is_an_attempt_like_any_other(self):
+        forge = RefusingForge({self.REVERT: Refused("wait", "FORGE_RATE_LIMITED", 1_800_000_100),
+                               self.STEP_DOWN: Refused("502", "FORGE_UNAVAILABLE")})
+        result = run(forge)
+        self.assertEqual(result["action"], "retry")
+        self.assertNotIn("code", result)
+        self.assertNotIn("retryAt", result)
+
+    def test_a_failure_is_not_read_as_a_refusal_by_its_text(self):
+        for failure in (RuntimeError("FORGE_RATE_LIMITED: the forge is rate-limiting this install"),
+                        Refused("rate limit exceeded", "FORGE_CALL_FAILED", 1_800_000_100),
+                        Refused("rate limit exceeded")):
+            with self.subTest(failure=failure):
+                result = run(RefusingForge({self.REVERT: failure}))
+                self.assertEqual(result["action"], "retry")
+                self.assertNotIn("code", result)
+                self.assertNotIn("retryAt", result)
+
+    def test_a_refused_comment_answers_the_code_and_keeps_what_opened(self):
+        forge = RefusingForge({"proposal-comment": Refused("wait", "FORGE_RATE_LIMITED", 1_800_000_100)})
+        result = run(forge)
+        self.assertEqual((result["action"], result["code"], result["retryAt"]),
+                         ("retry", "FORGE_RATE_LIMITED", 1_800_000_100))
+        self.assertTrue(result["revert"].startswith("https://"))
+        self.assertEqual(result["errors"], ["comment: wait"])
+
+    def test_a_run_that_did_not_fail_answers_no_code(self):
+        for forge, opener in ((FakeForge(), FakeOpen()), (FakeForge(), FakeOpen(fail={self.REVERT}))):
+            result = run(forge, opener)
+            self.assertEqual(result["action"], "stepped-down")
+            self.assertNotIn("code", result)
+
+    def test_the_cli_answers_the_code_for_a_refusal_outside_the_pull_requests(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        argv = ["--repo", REPO, "--number", "7", "--kind", "no-pdb", "--environment", "dev", "--outcome", "still_broken"]
+        for refusal, fields in ((Refused("wait", "FORGE_RATE_LIMITED", 1_800_000_100),
+                                 {"code": "FORGE_RATE_LIMITED", "retryAt": 1_800_000_100}),
+                                (Refused("wait", "FORGE_RATE_LIMITED"), {"code": "FORGE_RATE_LIMITED"}),
+                                (Refused("identity: 502", "FORGE_UNAVAILABLE", 1_800_000_100), {})):
+            out = io.StringIO()
+            with self.subTest(fields=fields), mock.patch.object(pms, "step_down", side_effect=refusal), \
+                    redirect_stdout(out):
+                self.assertEqual(pms.main(argv), 1)
+            answer = json.loads(out.getvalue())
+            self.assertEqual(answer.pop("action"), "retry")
+            answer.pop("reason")
+            self.assertEqual(answer, fields)
+
+    def test_the_brokers_refusal_reaches_the_answer_through_the_client(self):
+        # The whole path in the sandbox: the broker's 429 body, `vcs_client`'s error, this script's answer.
+        import os
+        from unittest import mock
+
+        import forge_budget
+        import vcs_client
+
+        held = forge_budget.held(1_800_000_100.2)
+        body = {"error": str(held), **held.fields}
+        refused = vcs_client.credential_proxy_client.WorkspaceRequestError(held.status, body)
+        with mock.patch.dict(os.environ, {vcs_client.BROKER_ENDPOINT_VAR: "http://127.0.0.1:1"}), \
+                mock.patch.object(vcs_client.credential_proxy_client, "vcs_call", side_effect=refused):
+            self.assertEqual(pms.rate_limit_fields([self._raised(pms._forge(REPO))]),
+                             {"code": "FORGE_RATE_LIMITED", "retryAt": 1_800_000_101})
+
+    @staticmethod
+    def _raised(forge):
+        try:
+            forge("proposal-view", {"number": 7})
+        except Exception as exc:  # noqa: BLE001 -- the refusal is what the test reads
+            return exc
+        raise AssertionError("the forge call was not refused")
+
+
 class FakeVcsClient:
     """The two `vcs_client` calls the writers make, against a real local repository."""
 

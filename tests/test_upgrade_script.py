@@ -5,6 +5,7 @@ piped stdin execution, and source ref alignment in upgrade.sh.
 """
 
 import base64
+import datetime
 import json
 import os
 import pathlib
@@ -4612,7 +4613,7 @@ class DowngradeCheckTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, out)
         self.assertIn(f"{self._short('bang')} feat(operator)!: drop the old field", out)
         self.assertIn("--allow-breaking-downgrade", out)
-        self.assertIn("https://gke-labs.github.io/kube-agents/deploy/rollback/", out)
+        self.assertIn("https://kubeagents.dev/deploy/rollback/", out)
         self.assertNotIn("CONTINUED", out)
 
     def test_a_breaking_change_footer_is_refused_and_named(self):
@@ -4891,6 +4892,293 @@ class DowngradeCheckWiringTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(proc.stdout.startswith("true\n"), proc.stdout)
         self.assertIn("--allow-breaking-downgrade", proc.stdout.split("\n", 1)[1])
+
+
+class UpgradeWindowCheckTest(unittest.TestCase):
+    """check_upgrade_window: a forward move from outside the 30-day window is refused and names the stepping stone."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = pathlib.Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.sources = self.tmp / "sources"
+        (self.sources / "scripts" / "release").mkdir(parents=True)
+        self.today = datetime.datetime.now(datetime.timezone.utc).date()
+
+    def _dates(self, **ages):
+        """Writes the dates file: each keyword is a release (0_40_0) and its age in days."""
+        lines = ["# a comment line, as the shipped file has"]
+        for name, age in ages.items():
+            lines.append(f"{name.replace('_', '.')} {(self.today - datetime.timedelta(days=age)).isoformat()}")
+        (self.sources / "scripts" / "release" / "release-dates.txt").write_text("\n".join(lines) + "\n")
+
+    def _run(self, body, plan=False, bin_dir=None):
+        setup = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'PARAM_PLAN={"true" if plan else "false"}\n'
+            f"{body}"
+            "echo CONTINUED\n"
+        )
+        proc = subprocess.run(
+            ["bash", "-c", setup], capture_output=True, text=True, cwd=str(self.tmp),
+            env=get_isolated_test_env(bin_dir=bin_dir) if bin_dir else get_isolated_test_env(),
+        )
+        return proc, proc.stdout + proc.stderr
+
+    def _check(self, target, installed, plan=False):
+        return self._run(
+            f"check_upgrade_window {shlex.quote(str(self.sources))} {shlex.quote(target)} {shlex.quote(installed)}\n",
+            plan=plan,
+        )
+
+    def test_a_move_from_inside_the_window_says_nothing(self):
+        self._dates(**{"0_60_0": 10})
+        proc, out = self._check("0.70.0", "0.60.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_the_last_day_of_the_window_passes_and_the_next_is_refused(self):
+        self._dates(**{"0_60_0": 30, "0_61_0": 31})
+        proc, out = self._check("0.70.0", "0.60.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+        proc, out = self._check("0.70.0", "0.61.0")
+        self.assertEqual(proc.returncode, 1, out)
+        published = (self.today - datetime.timedelta(days=31)).isoformat()
+        self.assertIn(f"runs 0.61.0, published {published}, 31 days ago", out)
+        self.assertIn("outside the 30-day upgrade window", out)
+        self.assertIn(
+            "Upgrade to 0.63.0 first with that release's own upgrade.sh "
+            "(https://raw.githubusercontent.com/gke-labs/kube-agents/0.63.0/upgrade.sh, or the 0.63.0 release bundle), "
+            "then run 0.70.0's again.",
+            out,
+        )
+        self.assertIn("https://kubeagents.dev/install/upgrade/", out)
+        self.assertNotIn("CONTINUED", out)
+
+    def test_a_release_older_than_the_stepping_stone_is_sent_through_it(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("0.90.0", "0.40.0")
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("Upgrade to 0.63.0 first", out)
+        # The hop the refusal names, and any move short of it, goes through.
+        for target in ("0.63.0", "0.50.0"):
+            with self.subTest(target=target):
+                proc, out = self._check(target, "0.40.0")
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_a_move_from_the_stepping_stone_or_newer_is_not_held_until_there_is_a_later_stone(self):
+        self._dates(**{"0_63_0": 90, "0_64_0": 80})
+        for installed in ("0.63.0", "0.64.0"):
+            with self.subTest(installed=installed):
+                proc, out = self._check("0.90.0", installed)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_the_window_resets_at_a_major_version(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("1.0.0", "0.40.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_a_release_the_dates_file_does_not_list_is_not_checked(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("0.70.0", "0.41.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("gives no publish date for 0.41.0, so the upgrade window is not checked", out)
+        (self.sources / "scripts" / "release" / "release-dates.txt").unlink()
+        proc, out = self._check("0.70.0", "0.40.0")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("gives no publish date for 0.40.0", out)
+
+    def test_a_last_line_without_a_newline_is_read(self):
+        dates = self.sources / "scripts" / "release" / "release-dates.txt"
+        dates.write_text(f"0.40.0 {(self.today - datetime.timedelta(days=200)).isoformat()}")
+        proc, out = self._check("0.70.0", "0.40.0")
+        self.assertEqual(proc.returncode, 1, out)
+        self.assertIn("outside the 30-day upgrade window", out)
+
+    def test_a_malformed_date_is_not_checked(self):
+        (self.sources / "scripts" / "release" / "release-dates.txt").write_text("0.40.0 2026-13-01\n0.41.0 soon\n")
+        for installed in ("0.40.0", "0.41.0"):
+            with self.subTest(installed=installed):
+                proc, out = self._check("0.70.0", installed)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertIn(f"gives no publish date for {installed}", out)
+
+    def test_a_plan_warns_and_continues(self):
+        self._dates(**{"0_40_0": 200})
+        proc, out = self._check("0.70.0", "0.40.0", plan=True)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("outside the 30-day upgrade window", out)
+        self.assertIn("A real run refuses to move it to 0.70.0. Upgrade to 0.63.0 first", out)
+        self.assertIn("CONTINUED", out)
+
+    def test_a_rollback_the_same_tag_and_a_commit_build_say_nothing(self):
+        self._dates(**{"0_40_0": 200, "0_41_0": 199})
+        for target, installed in (("0.40.0", "0.41.0"), ("0.40.0", "0.40.0"), ("0.70.0", "a" * 40), ("a" * 40, "0.40.0")):
+            with self.subTest(target=target, installed=installed):
+                proc, out = self._check(target, installed)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertEqual(proc.stdout.strip(), "CONTINUED", out)
+
+    def test_each_mode_holds_the_tag_of_the_component_it_moves(self):
+        self._dates(**{"0_40_0": 200, "0_69_0": 1})
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        for mode, agent, operator, refused in (
+            ("operator", "0.69.0", "0.40.0", True),
+            ("operator", "0.40.0", "0.69.0", False),
+            ("harness", "0.40.0", "0.69.0", True),
+            ("harness", "0.69.0", "0.40.0", False),
+            ("full", "0.69.0", "0.40.0", True),
+        ):
+            with self.subTest(mode=mode, agent=agent, operator=operator):
+                kubectl = bin_dir / "kubectl"
+                kubectl.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'case "$3" in\n'
+                    f'  platform-agent-gateway) echo "ghcr.io/x/platform-agent:{agent}" ;;\n'
+                    f'  kube-agents-controller-manager) echo "ghcr.io/x/k8s-operator:{operator}" ;;\n'
+                    "  *) exit 1 ;;\n"
+                    "esac\n"
+                )
+                kubectl.chmod(0o755)
+                proc, out = self._run(
+                    f"check_downgrade_for_mode ns {mode} 0.70.0 {shlex.quote(str(self.sources))}\n", bin_dir=str(bin_dir),
+                )
+                self.assertEqual(proc.returncode, 1 if refused else 0, out)
+                if refused:
+                    self.assertIn("runs 0.40.0", out)
+
+    def test_the_day_number_matches_the_calendar(self):
+        dates = ["1970-01-01", "2000-02-29", "2024-02-29", "2026-03-01", "2026-12-31", "2100-03-01", "1969-12-31"]
+        script = "".join(f"civil_day_number {d}\n" for d in dates)
+        proc, out = self._run(script)
+        self.assertEqual(proc.returncode, 0, out)
+        epoch = datetime.date(1970, 1, 1)
+        want = [str((datetime.date.fromisoformat(d) - epoch).days) for d in dates]
+        self.assertEqual(proc.stdout.split()[:-1], want)
+        for bad in ("2026-00-10", "2026-12-32", "26-12-01", "", "2026-1-01"):
+            with self.subTest(bad=bad):
+                proc, out = self._run(f"civil_day_number {shlex.quote(bad)} && echo PARSED\n")
+                self.assertNotIn("PARSED", out)
+
+    def test_the_shipped_dates_file_lists_every_release_oldest_first_and_the_stone(self):
+        lines = [
+            line for line in (_REPO_ROOT / "scripts" / "release" / "release-dates.txt").read_text().splitlines()
+            if line and not line.startswith("#")
+        ]
+        versions = []
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r"^\d+\.\d+\.\d+ \d{4}-\d{2}-\d{2}$")
+                version, date = line.split()
+                datetime.date.fromisoformat(date)
+                versions.append(tuple(int(x) for x in version.split(".")))
+        self.assertEqual(versions, sorted(versions))
+        self.assertEqual(len(versions), len(set(versions)))
+        stone = re.search(r'^readonly UPGRADE_STEPPING_STONE="([^"]+)"$', _UPGRADE_SH.read_text(), re.M).group(1)
+        self.assertIn(tuple(int(x) for x in stone.split(".")), versions)
+        # The release bundle carries it: scripts/ is one of the directories it packs.
+        common = (_REPO_ROOT / "scripts" / "release" / "common.sh").read_text()
+        bundle_dirs = re.search(r"RELEASE_BUNDLE_DIRECTORIES=\(([^)]*)\)", common).group(1)
+        self.assertIn('"scripts"', bundle_dirs.split())
+
+
+class TargetImageCheckWiringTest(unittest.TestCase):
+    """upgrade.sh asks the registry for the target's images
+    (check_target_images_exist, scripts/installer/installer_common.sh) after it
+    knows the tag and before anything is written. The block runs from the
+    source with the check and the reads stubbed."""
+
+    def setUp(self):
+        self.text = _UPGRADE_SH.read_text()
+        self.main = self.text[self.text.index("main() {"):]
+
+    def _run(self, mode="full", plan="false", skip="false", check="refuses", registry_prefix="", served="served.example.com/kube-agents"):
+        start = self.main.index('  if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then')
+        block = self.main[start:self.main.index("\n  fi\n", start) + len("\n  fi\n")]
+        checks = {
+            "refuses": 'check_target_images_exist() { echo "CHECK $*"; return 1; }',
+            "passes": 'check_target_images_exist() { echo "CHECK $*"; }',
+            # An older target's installer_common.sh, which lacks the check.
+            "absent": "unset -f check_target_images_exist",
+        }
+        script = (
+            f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"\n'
+            f'source "{_REPO_ROOT}/scripts/installer/installer_common.sh"\n'
+            f'running_image_registry() {{ echo "ASKED_SERVED $*" >&2; echo "{served}"; }}\n{checks[check]}\n'
+            "trap 'echo \"GATE=$UPGRADE_APPLY_STARTED\"' EXIT\n"
+            f'PARAM_UPGRADE_MODE={mode}; PARAM_PLAN={plan}; PARAM_SKIP_IMAGE_CHECK={skip}; PARAM_IMAGE_TAG=1.2.3\n'
+            f'REGISTRY_PREFIX="{registry_prefix}"; DEFAULT_REGISTRY_PREFIX=default.example.com/kube-agents\n'
+            'repo_dir=/tree; target_namespace=kube-agents\n'
+            f"_block() {{\n{block}\n}}\n_block\necho WENT_ON\n"
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=get_isolated_test_env(), cwd=str(_REPO_ROOT))
+
+    def test_it_runs_before_the_first_write_to_the_cluster(self):
+        call = self.main.index('check_target_images_exist "$repo_dir"')
+        self.assertLess(self.main.index('PARAM_IMAGE_TAG="$(running_image_tag "$target_namespace")"'), call)
+        self.assertLess(call, self.main.index('backfill_session_kv_keys "$target_namespace"'))
+        self.assertLess(call, self.main.index('ensure_clean_helm_release "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace"'))
+        self.assertLess(call, self.main.index('UPGRADE_APPLY_STARTED="true"'))
+
+    def test_a_refusal_stops_the_run_with_the_gate_down(self):
+        for mode in ("operator", "harness", "full"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode=mode)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("GATE=false", proc.stdout)
+                self.assertNotIn("WENT_ON", proc.stdout)
+
+    def test_a_full_apply_asks_the_registry_the_configuration_renders(self):
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n",
+                      self._run(check="passes", registry_prefix="mirror.example.com/x").stdout)
+        # No prefix recorded: the apply renders the default registry, whatever the install serves.
+        self.assertIn("CHECK /tree default.example.com/kube-agents 1.2.3 kube-agents refuse\n", self._run(check="passes").stdout)
+
+    def test_a_retag_asks_the_registry_the_install_serves(self):
+        for mode in ("operator", "harness"):
+            with self.subTest(mode=mode):
+                proc = self._run(mode=mode, check="passes", registry_prefix="mirror.example.com/x")
+                # "served": the refusal then does not send the reader to REGISTRY_PREFIX, which a retag ignores.
+                self.assertIn("CHECK /tree served.example.com/kube-agents 1.2.3 kube-agents refuse served\n", proc.stdout, proc.stderr)
+                # The mode goes with the question: operator mode reads the operator Deployment.
+                self.assertIn(f"ASKED_SERVED kube-agents {mode}\n", proc.stderr)
+        # An install whose registry cannot be read falls back to the configuration's.
+        proc = self._run(mode="operator", check="passes", registry_prefix="mirror.example.com/x", served="")
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents refuse\n", proc.stdout, proc.stderr)
+
+    def test_a_plan_asks_in_warn_mode_and_ends_on_the_summary(self):
+        proc = self._run(plan="true", check="passes", registry_prefix="mirror.example.com/x")
+        self.assertIn("CHECK /tree mirror.example.com/x 1.2.3 kube-agents warn\n", proc.stdout, proc.stderr)
+        plan = self.main[self.main.index('print_step "4. Planning (read-only)"'):self.main.index('exit "$plan_status"')]
+        self.assertIn("print_target_image_check_summary", plan)
+        self.assertLess(plan.index("run_lifecycle"), plan.index("print_target_image_check_summary"))
+
+    def test_the_skip_flag_and_an_older_target_go_on_unchecked(self):
+        proc = self._run(skip="true")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("CHECK", proc.stdout)
+        self.assertIn("--skip-image-check: not asking the registry", proc.stdout)
+        self.assertIn("WENT_ON", proc.stdout)
+        proc = self._run(check="absent")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("WENT_ON", proc.stdout)
+
+    def test_the_flag_is_parsed_and_documented(self):
+        proc = subprocess.run(
+            ["bash", "-c", f'KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"; '
+                           'echo "$PARAM_SKIP_IMAGE_CHECK"; parse_args --skip-image-check; echo "$PARAM_SKIP_IMAGE_CHECK"; show_help'],
+            capture_output=True, text=True, env=get_isolated_test_env(),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [l for l in proc.stdout.splitlines() if "Sourced upgrade.sh" not in l]
+        self.assertEqual(lines[:2], ["false", "true"], proc.stdout)
+        self.assertIn("--skip-image-check", "\n".join(lines[2:]))
 
 
 class UpgradeSizingProfileAndScanTest(unittest.TestCase):

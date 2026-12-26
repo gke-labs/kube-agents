@@ -5,6 +5,7 @@ A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 """
 
 import ast
+import datetime
 import io
 import json
 import os
@@ -109,6 +110,12 @@ The node pool is sized for 832Mi of payments requests.
 """
 
 
+GIT_FIXTURE_CONFIG = (
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+)
+
+
 def sh(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
@@ -121,6 +128,8 @@ class Repo:
         self.path = Path(self.tmp.name) / "repo"
         self.path.mkdir()
         sh(self.path, "init", "-q", "-b", "main")
+        for key, value in GIT_FIXTURE_CONFIG:
+            sh(self.path, "config", key, value)
         sh(self.path, "config", "user.email", "t@example.com")
         sh(self.path, "config", "user.name", "t")
         self.write("clusters/prod-eu/payments/checkout.yaml", DEPLOY.format(mem="64Mi"))
@@ -167,6 +176,10 @@ class RecordTests(unittest.TestCase):
         rc, out = self.r.run("validate")
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["records"], 2)
+
+    def test_fixture_disables_git_auto_maintenance(self):
+        self.assertEqual(sh(self.r.path, "config", "--local", "--get", "maintenance.auto").strip(), "false")
+        self.assertEqual(sh(self.r.path, "config", "--local", "--get", "gc.auto").strip(), "0")
 
     def test_load_records_and_external_docs_skip_log_md(self):
         self.r.write(".kube-agents/intent.yaml", "paths:\n  - knowledge\n")
@@ -585,6 +598,213 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(dm.yaml_get(doc, "spec.containers[name=app].x"), 2)
         self.assertIsNone(dm.yaml_get(doc, "spec.containers[name=nope].x"))
 
+    def test_evaluate_guard_valueless_text_and_yaml_ops_match_okf_guard(self):
+        import okf_guard  # noqa: PLC0415
+
+        plain_deploy = DEPLOY.format(mem="256Mi")
+        host_net_deploy = plain_deploy.replace(
+            "    spec:\n      containers:",
+            "    spec:\n      hostNetwork: true\n      containers:",
+        )
+        cases = [
+            (
+                "text-present",
+                {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "present"},
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": "<text>", "ok": True}],
+            ),
+            (
+                "text-absent",
+                {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "absent"},
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": "<text>", "ok": False}],
+            ),
+            (
+                "yaml-absent-holds",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "absent",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": None, "ok": True}],
+            ),
+            (
+                "yaml-absent-violated",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "absent",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": host_net_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": True, "ok": False}],
+            ),
+            (
+                "yaml-present-holds",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "present",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": host_net_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": True, "ok": True}],
+            ),
+            (
+                "yaml-present-violated",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "present",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": None, "ok": False}],
+            ),
+        ]
+        for label, expect, files, want in cases:
+            with self.subTest(case=label):
+                got_dm = dm.evaluate_guard(expect, files)
+                got_okf = okf_guard.evaluate_guard(expect, files)
+                self.assertEqual(got_dm, want)
+                self.assertEqual(got_dm, got_okf)
+
+    def test_guard_passes_on_head_accepts_valueless_ops(self):
+        repo = Repo()
+        self.addCleanup(repo.close)
+        self.assertTrue(
+            dm._guard_passes_on_head(
+                repo.path,
+                {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "present"}},
+                [],
+            )
+        )
+        self.assertTrue(
+            dm._guard_passes_on_head(
+                repo.path,
+                {
+                    "expect": {
+                        "file": "clusters/*/payments/checkout.yaml",
+                        "path": "spec.template.spec.hostNetwork",
+                        "op": "absent",
+                    }
+                },
+                [],
+            )
+        )
+        self.assertFalse(
+            dm._guard_passes_on_head(
+                repo.path,
+                {
+                    "expect": {
+                        "file": "clusters/*/payments/checkout.yaml",
+                        "path": "spec.template.spec.hostNetwork",
+                        "op": "present",
+                    }
+                },
+                [],
+            )
+        )
+        self.assertFalse(
+            dm._guard_passes_on_head(
+                repo.path,
+                {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": "=="}},
+                [],
+            )
+        )
+
+    def test_valueless_value_requiring_ops_fail_closed_and_falsy_values_hold(self):
+        plain_deploy = DEPLOY.format(mem="256Mi")
+        files = {"clusters/prod-eu/payments/checkout.yaml": plain_deploy}
+
+        # Direct compare() fails closed when expected is None for value-requiring ops.
+        for op in ("!=", "==", "regex", ">=", ">", "<=", "<"):
+            with self.subTest(direct_op=op):
+                self.assertFalse(dm.compare("None", op, None))
+                self.assertFalse(dm.compare(3, op, None))
+
+        # evaluate_guard fails closed on omitted or None value for value-requiring ops (both $text and YAML).
+        for op in ("!=", "==", "regex"):
+            for path_expr in ("$text", "spec.replicas"):
+                for extra in ({}, {"value": None}):
+                    with self.subTest(op=op, path=path_expr, extra=extra):
+                        exp = {"file": "clusters/*/payments/checkout.yaml", "path": path_expr, "op": op, **extra}
+                        res = dm.evaluate_guard(exp, files)
+                        self.assertEqual(len(res), 1)
+                        self.assertFalse(res[0]["ok"])
+
+        def _rec(expect):
+            return dm.Record(
+                path="knowledge/decisions/DEC-2026-099.md",
+                meta={
+                    "type": "decision",
+                    "id": "DEC-2026-099",
+                    "title": "Guard validation test",
+                    "status": "active",
+                    "scope": {"paths": ["clusters/*/payments/checkout.yaml"]},
+                    "guard": {"rule": "test", "severity": "block", "expect": expect},
+                },
+                body="",
+            )
+
+        # validate_record rejects omitted or None value for value-requiring ops.
+        for op in ("!=", "==", "regex"):
+            for extra in ({}, {"value": None}):
+                with self.subTest(validate_op=op, extra=extra):
+                    errs = dm.validate_record(
+                        _rec({"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": op, **extra})
+                    )
+                    self.assertIn("guard.expect needs file, path, op, value", errs)
+
+        # validate_record omits 'value' from the missing-fields error for valueless ops.
+        missing_path_errs = dm.validate_record(
+            _rec({"file": "clusters/*/payments/checkout.yaml", "op": "absent"})
+        )
+        self.assertIn("guard.expect needs file, path, op", missing_path_errs)
+
+        # validate_record rejects non-string or blank file/path.
+        bad_file_errs = dm.validate_record(
+            _rec({"file": ["clusters/*/payments/checkout.yaml"], "path": "spec.replicas", "op": "absent"})
+        )
+        self.assertIn("guard.expect.file must be a non-empty string", bad_file_errs)
+        bad_path_errs = dm.validate_record(
+            _rec({"file": "clusters/*/payments/checkout.yaml", "path": "  ", "op": "absent"})
+        )
+        self.assertIn("guard.expect.path must be a non-empty string", bad_path_errs)
+
+        # Explicit falsy values (0, False, "") remain valid and pass evaluation.
+        falsy_manifest = (
+            "apiVersion: apps/v1\n"
+            "kind: Deployment\n"
+            "metadata:\n"
+            "  name: checkout\n"
+            "  namespace: payments\n"
+            "spec:\n"
+            "  replicas: 0\n"
+            "  paused: false\n"
+            "  note: \"\"\n"
+        )
+        repo = Repo()
+        self.addCleanup(repo.close)
+        repo.write("clusters/prod-eu/payments/falsy.yaml", falsy_manifest)
+        repo.commit("test: add falsy-value manifest")
+        for path_expr, val in (("spec.replicas", 0), ("spec.paused", False), ("spec.note", "")):
+            with self.subTest(falsy_path=path_expr, val=val):
+                exp = {"file": "clusters/*/payments/falsy.yaml", "path": path_expr, "op": "==", "value": val}
+                self.assertEqual(dm.validate_record(_rec(exp)), [])
+                self.assertTrue(dm.evaluate_guard(exp, {"clusters/prod-eu/payments/falsy.yaml": falsy_manifest})[0]["ok"])
+                self.assertTrue(dm._guard_passes_on_head(repo.path, {"expect": exp}, []))
+
+        # _guard_passes_on_head rejects omitted or None value on value-requiring ops (incl. != and regex).
+        for op in ("!=", "==", "regex"):
+            for extra in ({}, {"value": None}):
+                with self.subTest(head_op=op, extra=extra):
+                    self.assertFalse(
+                        dm._guard_passes_on_head(
+                            repo.path,
+                            {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": op, **extra}},
+                            [],
+                        )
+                    )
+
 
 class CheckTests(unittest.TestCase):
     def setUp(self):
@@ -660,6 +880,67 @@ class CheckTests(unittest.TestCase):
         rc, out = self.r.run("check", "--base", "main")
         self.assertEqual([f["id"] for f in out["findings"]], ["DEC-2026-001"])
 
+    def test_valueless_text_and_yaml_guards_validate_and_check(self):
+        sh(self.r.path, "checkout", "-q", "main")
+        self.r.write(
+            "knowledge/decisions/DEC-2026-004-checkout-text-present.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-004\n"
+            "title: Keep checkout manifest present\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: checkout manifest text must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: \"$text\"\n"
+            "    op: present\n"
+            "---\n\nKeep the checkout manifest.\n",
+        )
+        self.r.write(
+            "knowledge/decisions/DEC-2026-005-no-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-005\n"
+            "title: Forbid hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "---\n\nNever enable hostNetwork on checkout.\n",
+        )
+        self.r.commit("knowledge: add valueless text and yaml guards")
+        rc, val = self.r.run("validate")
+        self.assertEqual(rc, 0, val)
+
+        sh(self.r.path, "checkout", "-q", "-b", "enable-host-net")
+        self.r.write(
+            "clusters/prod-eu/payments/checkout.yaml",
+            DEPLOY.format(mem="256Mi").replace(
+                "    spec:\n      containers:",
+                "    spec:\n      hostNetwork: true\n      containers:",
+            ),
+        )
+        self.r.commit("chore: enable hostNetwork on checkout")
+        rc, out = self.r.run("check", "--base", "main")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["verdict"], "block")
+        by_id = {f["id"]: f for f in out["findings"]}
+        self.assertEqual(by_id["DEC-2026-004"]["verdict"], "consistent")
+        self.assertEqual(by_id["DEC-2026-005"]["verdict"], "violates")
+        self.assertEqual(by_id["DEC-2026-005"]["severity"], "block")
+
 
 class WhyAndOutcomeTests(unittest.TestCase):
     def setUp(self):
@@ -699,8 +980,13 @@ class WhyAndOutcomeTests(unittest.TestCase):
     def test_why_resolves_repo_slug_via_vcs_root(self):
         import shutil
         vcs_root = self.r.path.parent / "vcs_root"
+        vcs_root.mkdir(parents=True, exist_ok=True)
         checkout = vcs_root / "github__acme__gitops__main"
-        shutil.copytree(self.r.path, checkout)
+        clone_cmd = ["git", "clone", "-q", "--local"]
+        for key, value in GIT_FIXTURE_CONFIG:
+            clone_cmd.extend(["-c", f"{key}={value}"])
+        clone_cmd.extend([str(self.r.path), str(checkout)])
+        subprocess.run(clone_cmd, check=True, capture_output=True, text=True)
         old_env = os.environ.get("KUBE_AGENTS_VCS_ROOT")
         os.environ["KUBE_AGENTS_VCS_ROOT"] = str(vcs_root)
         try:
@@ -941,6 +1227,179 @@ class DreamTests(unittest.TestCase):
         self.r.commit("payments: quota moved to fleet/ (#90)")
         rc, out = self.r.run("dream")
         self.assertEqual(out["obsolete"][0]["id"], "DEC-2026-001")
+
+    def test_dream_handles_valueless_guards_and_conflicts(self):
+        self.r.write(
+            "knowledge/decisions/DEC-2026-004-checkout-text-present.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-004\n"
+            "title: Keep checkout manifest present\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: checkout manifest text must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: \"$text\"\n"
+            "    op: present\n"
+            "---\n\nKeep checkout manifest.\n",
+        )
+        self.r.write(
+            "knowledge/decisions/DEC-2026-005-no-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-005\n"
+            "title: Forbid hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "---\n\nNever enable hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add valueless active guards")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertIn("DEC-2026-004", out["verified"])
+        self.assertIn("DEC-2026-005", out["verified"])
+        self.assertEqual(out["conflicts"], [])
+        self.assertTrue(out["silent"], out)
+
+        # A second active record with op: absent and an explicit value: true has the same semantics.
+        self.r.write(
+            "knowledge/decisions/DEC-2026-006-no-host-network-explicit-val.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-006\n"
+            "title: Forbid hostNetwork with explicit boolean value\n"
+            "status: active\n"
+            "date: 2026-09-13\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "    value: true\n"
+            "---\n\nNever enable hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add equivalent explicit-value absent guard")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["conflicts"], [])
+
+        # A contradicting valueless guard (op: present vs op: absent) is flagged cleanly without KeyError.
+        self.r.write(
+            "knowledge/decisions/DEC-2026-007-require-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-007\n"
+            "title: Require hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-14\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: present\n"
+            "---\n\nRequire hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add conflicting valueless present guard")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out["conflicts"]), 1)
+        by_id = {r["id"]: r["expect"] for r in out["conflicts"][0]["records"]}
+        self.assertEqual(by_id["DEC-2026-005"], "absent")
+        self.assertEqual(by_id["DEC-2026-006"], "absent")
+        self.assertEqual(by_id["DEC-2026-007"], "present")
+        self.assertEqual(dm._format_expect({"op": "present", "value": False}), "present")
+        self.assertEqual(dm._format_expect({"op": "==", "value": 0}), "== 0")
+        self.assertFalse(out["silent"])
+
+    def test_dream_skips_invalid_and_valueless_malformed_guards(self):
+        # 1. Invalid active record with unhashable list guard.expect.file
+        self.r.write(
+            "knowledge/decisions/DEC-2026-008-list-file.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-008\n"
+            "title: Malformed list file guard\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: malformed file list.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file:\n"
+            "      - \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.replicas\n"
+            "    op: absent\n"
+            "---\n\nMalformed list file.\n",
+        )
+        # 2. Invalid active record with op: == omitting value on same (file, path) as DEC-2026-001
+        self.r.write(
+            "knowledge/decisions/DEC-2026-009-missing-val-eq.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-009\n"
+            "title: Malformed eq guard without value\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/quota.yaml\"]\n"
+            "guard:\n"
+            "  rule: missing value on eq.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/quota.yaml\"\n"
+            "    path: 'spec.hard.requests\\.memory'\n"
+            "    op: \"==\"\n"
+            "---\n\nMissing value.\n",
+        )
+        # 3. Lesson with malformed non-dict guard.expect
+        self.r.write(
+            "knowledge/lessons/LES-2026-010-non-dict-expect.md",
+            "---\n"
+            "type: lesson\n"
+            "id: LES-2026-010\n"
+            "title: Malformed non-dict expect\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: malformed expect.\n"
+            "  severity: warn\n"
+            "  expect: not-a-mapping\n"
+            "evidence:\n"
+            "  pull_request: https://github.com/acme/gitops/pull/99\n"
+            "---\n\nMalformed expect.\n",
+        )
+        self.r.commit("knowledge: add malformed records")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(out["verified"]), ["DEC-2026-001", "LES-2026-001"])
+        self.assertEqual(out["conflicts"], [])
+        self.assertTrue(out["silent"], out)
 
 
 class FakeHindsight(BaseHTTPRequestHandler):
@@ -1489,6 +1948,50 @@ class IndexTests(unittest.TestCase):
         )
 
 
+class FakeClock:
+    """Stands in for decision_memory's ``time`` module; ``monotonic`` reads ``now``."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+
+class FakeVcsClient:
+    """Answers the vcs_client verbs bootstrap's walk sends, and records them.
+
+    With a ``clock``, each ``proposal-view`` moves it on by ``view_seconds``.
+    """
+
+    def __init__(self, proposals, clock=None, view_seconds=0):
+        self.proposals = proposals
+        self.clock = clock
+        self.view_seconds = view_seconds
+        self.calls = []
+
+    def forge(self, verb, payload, repository=None, **_):
+        self.calls.append((verb, payload))
+        if verb == "proposal-list":
+            return {"proposals": self.proposals, "truncated": False}
+        if verb == "issue-list":
+            return {"issues": []}
+        if verb == "proposal-view":
+            if self.clock is not None:
+                self.clock.now += self.view_seconds
+            return {"comments": [{"author": "reviewer", "body": "Rejected: over the ceiling."}], "diff": ""}
+        if verb == "identity":
+            return {"identity": {"canWrite": True}}
+        raise AssertionError(f"unexpected verb {verb}")
+
+    def viewed(self):
+        return [payload["number"] for verb, payload in self.calls if verb == "proposal-view"]
+
+
+def days_ago(days):
+    return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+
+
 class MultiForgeTests(unittest.TestCase):
     def setUp(self):
         self.r = Repo()
@@ -1610,6 +2113,46 @@ class MultiForgeTests(unittest.TestCase):
         self.assertIn("clusters/prod-eu/payments/namespace-quota.yaml", dec.scope["paths"])
         self.assertEqual(dec.guard["severity"], "warn")
         self.assertIn("!15", str(dec.evidence.get("breaking_pr", "")))
+
+    def test_bootstrap_views_no_closed_proposal_outside_since(self):
+        forge = FakeVcsClient([
+            {"number": 1, "title": "feat: raise the quota", "state": "closed", "created": days_ago(3 * 365), "body": ""},
+            {"number": 2, "title": "feat: raise the quota again", "state": "closed", "created": days_ago(30), "body": ""},
+            {"number": 3, "title": "feat: an undated proposal", "state": "closed", "body": ""},
+        ])
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge):
+            rc, out = self.r.run("bootstrap", "--github-repo", "acme/gitops", "--since", "2y", "--no-llm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.viewed(), [2, 3])
+        self.assertEqual(out["prs_scanned"], 2)
+        self.assertEqual(out["triage"]["routine"], 2)
+
+    def test_walk_lists_every_proposal_and_views_none_past_its_deadline(self):
+        forge = FakeVcsClient([
+            {"number": 2, "title": "feat: raise the quota", "state": "closed", "created": days_ago(30), "body": ""},
+        ])
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge):
+            prs, issues = dm._vcs_fetch_all(self.r.path, "acme/gitops", deadline=float("-inf"))
+        self.assertEqual(forge.viewed(), [])
+        self.assertEqual([p["number"] for p in prs], [2])
+        self.assertEqual(issues, [])
+
+    def test_bootstrap_stops_viewing_and_recording_at_one_deadline(self):
+        clock = FakeClock()
+        forge = FakeVcsClient(
+            [
+                {"number": 2, "title": "feat: raise the quota", "state": "closed", "created": days_ago(30), "body": ""},
+                {"number": 3, "title": "feat: raise the quota again", "state": "closed", "created": days_ago(20), "body": ""},
+            ],
+            clock=clock,
+            view_seconds=61,
+        )
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge), mock.patch.object(dm, "time", clock):
+            rc, out = self.r.run("bootstrap", "--github-repo", "acme/gitops", "--budget-minutes", "1", "--no-llm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.viewed(), [2])
+        self.assertEqual(out["prs_scanned"], 2)
+        self.assertEqual(out["triage"], {"revert-lesson": 0, "decision": 0, "superseded": 0, "routine": 0})
 
 
 class FakeLLM(BaseHTTPRequestHandler):

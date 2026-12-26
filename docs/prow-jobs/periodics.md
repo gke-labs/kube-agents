@@ -1,7 +1,8 @@
 # Periodics (`kube-agents-periodics.yaml`)
 
 Notes extracted from `prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml`
-in `GoogleCloudPlatform/oss-test-infra` at commit `dfbce025`.
+in `GoogleCloudPlatform/oss-test-infra` at commit `dfbce025`; the `ci-kube-agents-validated-capabilities-*`
+sections follow the lane's twelve-job form and its publish job.
 Repeated blocks live once in [README.md](README.md#shared-notes).
 
 ## Jobs
@@ -15,6 +16,17 @@ Repeated blocks live once in [README.md](README.md#shared-notes).
 - [`ci-kube-agents-eval-nightly-main-b`](#ci-kube-agents-eval-nightly-main-b)
 - [`ci-kube-agents-validated-capabilities-1`](#ci-kube-agents-validated-capabilities-1)
 - [`ci-kube-agents-validated-capabilities-2`](#ci-kube-agents-validated-capabilities-2)
+- [`ci-kube-agents-validated-capabilities-3`](#ci-kube-agents-validated-capabilities-3)
+- [`ci-kube-agents-validated-capabilities-4`](#ci-kube-agents-validated-capabilities-4)
+- [`ci-kube-agents-validated-capabilities-5`](#ci-kube-agents-validated-capabilities-5)
+- [`ci-kube-agents-validated-capabilities-6`](#ci-kube-agents-validated-capabilities-6)
+- [`ci-kube-agents-validated-capabilities-7`](#ci-kube-agents-validated-capabilities-7)
+- [`ci-kube-agents-validated-capabilities-8`](#ci-kube-agents-validated-capabilities-8)
+- [`ci-kube-agents-validated-capabilities-9`](#ci-kube-agents-validated-capabilities-9)
+- [`ci-kube-agents-validated-capabilities-10`](#ci-kube-agents-validated-capabilities-10)
+- [`ci-kube-agents-validated-capabilities-11`](#ci-kube-agents-validated-capabilities-11)
+- [`ci-kube-agents-validated-capabilities-12`](#ci-kube-agents-validated-capabilities-12)
+- [`ci-kube-agents-validated-capabilities-publish`](#ci-kube-agents-validated-capabilities-publish)
 - [`ci-kube-agents-eval-nightly-main-c`](#ci-kube-agents-eval-nightly-main-c)
 - [`ci-kube-agents-eval-nightly-main-d`](#ci-kube-agents-eval-nightly-main-d)
 - [`ci-kube-agents-eval-nightly-main-e`](#ci-kube-agents-eval-nightly-main-e)
@@ -450,26 +462,27 @@ ci-kube-agents-eval-nightly runs main-a and -main-c, -main-d and
 
 ## ci-kube-agents-validated-capabilities-1
 
-Shared notes: [s68](README.md#s68), [s15](README.md#s15), [s69](README.md#s69), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s70](README.md#s70), [s71](README.md#s71), [s20](README.md#s20), [s72](README.md#s72), [s73](README.md#s73), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s74](README.md#s74), [s53](README.md#s53), [s75](README.md#s75), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s76](README.md#s76), [s14](README.md#s14), [s12](README.md#s12)
+Shared notes: [s15](README.md#s15), [s16](README.md#s16), [s53](README.md#s53), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s20](README.md#s20), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s14](README.md#s14), [s12](README.md#s12)
 
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, slice 1 (gke-labs/kube-agents#3978): the
-cases behind the Validated Capabilities page, graded on a lane of their
-own. The tier export below makes hack/ci-eval-pr.sh run the suite's cases
-alone, and the part export its part 1; no presubmit or nightly case runs
-here, and no suite case runs anywhere else, so each case holds one record
-on one lane. The blocking roster is a subset of the presubmit, so rung 4
-is disarmed by construction: a failing suite case is a record for the
-page, never a red. Otherwise this is ci-kube-agents-eval-nightly-main-b's
-spec, copied, as the other parts are: the same lease pool, provisioning,
-deploy, eval, teardown, identity and log bucket, so its logs land beside
-the nightlies' under logs/ci-kube-agents-validated-capabilities-1/ for
-the page's fetcher. The Boskos owner, log path and build identity all derive from
-JOB_NAME and BUILD_ID. Like the nightlies it grades spec.mode next
-(EVAL_MODE_NEXT=1 below; hack/ci-deploy.sh admits this job by name, so
-the job runs only on a release whose copy of that script holds the name).
+The Validated Capabilities lane, job 1 of 12 (gke-labs/kube-agents#3978):
+the cases behind the Validated Capabilities page, graded on a lane of
+their own. The tier export below makes hack/ci-eval-pr.sh run the suite's
+cases alone, and EVAL_VALIDATED_CAPABILITIES_PART=all every one of them;
+no presubmit or nightly case runs here, and no suite case runs anywhere
+else. Jobs -1 to -12 are the same job twelve times over, each on a leased
+project of its own, so a week gives every case 12 runs (12 jobs x 1
+repetition), each from a different project. Jobs -2 to -12 reuse this job's decoration and spec by YAML
+anchor; their names, and so their Boskos owners, log paths and build
+identities, which all derive from JOB_NAME and BUILD_ID, are what differ.
+The blocking roster is a subset of the presubmit, so rung 4 is disarmed by
+construction: a failing suite case is a record for the page, never a red.
+Otherwise this is ci-kube-agents-eval-nightly-main-b's spec, copied: the
+same lease pool, provisioning, deploy, eval, teardown, identity and log
+bucket, so its logs land beside the nightlies' under
+logs/ci-kube-agents-validated-capabilities-<N>/ for the page's fetcher.
 
 What it grades: a RELEASE, not main's head. The script below resolves the
 newest GA version tag (0.24.0, ...) to the commit whose published images
@@ -477,102 +490,367 @@ the release promoted (scripts/release/common.sh resolve_source_image_commit:
 the stamp commit's parent), checks the tree out there and hands the commit
 to hack/ci-deploy.sh as RC_COMMIT_SHA, which installs the published
 ghcr.io images at that commit and builds nothing, the way
-post-kube-agents-eval-rc measures a candidate. The suite's roster,
-bench and tier are therefore the release's own: a release whose tree has
-no suite case (no roster line and no task file with the suite
-line; every release before the suite's first case merged) is logged and
-skipped with exit 0, so the page reads "No run" for it rather than the
-lane reading red. The tag, the commit and the registry
-are written to artifacts/release-under-test.json for the page's fetcher,
-which groups repetitions by release.
+post-kube-agents-eval-rc measures a candidate. The suite's cases, bench
+and tier are therefore the release's own: a release whose tree has no
+suite case (every release before the suite's first case merged) is
+logged and skipped with exit 0, so the page reads "No run" for it rather
+than the lane reading red. The tag, the commit and the registry are
+written to artifacts/release-under-test.json for the page's fetcher,
+which groups repetitions by release, and for the Sunday backup below.
 
-EVAL_REPETITIONS=3 and EVAL_TASK_PARALLELISM=1 while the suite is built
-out. One window per release, scored by the page's 57-of-60 rule (a Wilson
-95 percent lower bound of 0.85) over every scored repetition of that
-release across builds; a repetition the harness records as infrastructure
-(KUBE_AGENTS_INFRA_FAILURE) sits outside the scored count. At 3 per build
-no release reaches 60, so every page cell reads "n of 60, not enough
-runs" and no cell is validated; the count rises on measured unit times
-once the roster's parts are sized (the harness writes a case's record
-only after its last repetition, grade_case in hack/ci-eval-pr.sh, so a
-build must finish every case it starts: a deadline-cut build records
-nothing for the case it was in). The later shape, once the harness
-writes the case record per repetition: one 60-repetition build under a
-longer timeout. The lane is serial under the harness's infrastructure
-lock, so the parallelism buys nothing and 1 keeps one plant on the host
-at a time.
+EVAL_REPETITIONS=1 and EVAL_TASK_PARALLELISM=1. One window per release,
+scored by the page's rule over every scored repetition of that release
+across builds; a repetition the harness records as infrastructure
+(KUBE_AGENTS_INFRA_FAILURE) sits outside the scored count. The harness
+writes a case's record only after its last repetition (grade_case in
+hack/ci-eval-pr.sh), so a build must finish every case it starts: a
+deadline-cut build records nothing for the case it was in. The lane is
+serial under the harness's infrastructure lock, so the parallelism buys
+nothing and 1 keeps one plant on the host at a time.
 
-Saturday and Sunday 14:00 UTC (09:00 EST): after the nightlies end and in
-the window the pool is idle (the pool-pressure reading over the week
-before this job landed: 1 to 2 free projects at the nightlies' hour on a
-weeknight, about 30 on a weekend morning). Horologium creates the run on
-the cron, which is what gives Deck a ProwJob to Rerun from: a periodic
-whose schedule never fires has no run and no Rerun button. One release a
-week is graded, the newest GA at each cron (both days read the same tag
-unless a release lands between them, when Sunday's build starts the next
-release's window); a Rerun grades the newest GA of its day. This job
-runs the suite's part 1; ci-kube-agents-validated-capabilities-2 below runs
-part 2 (EVAL_CERTIFICATION_PART=2).
+Saturday 14:00 UTC (09:00 EST): after the nightlies end and in the window
+the pool is idle (about 30 free projects on a weekend morning, against 1
+to 2 at the nightlies' hour on a weeknight); twelve jobs lease twelve
+projects. Sunday 14:00 UTC is a backup for Saturday: it grades
+Saturday's release, even when a GA was cut since, and exits 0 before its
+lease when this job's Saturday build graded that release to a verdict. Horologium creates the run on
+the cron, which is what gives Deck a ProwJob to Rerun from. A Rerun on
+any day but Sunday always runs, and grades the newest GA of its day; a
+Rerun on Sunday follows the backup rule and may exit 0 having graded
+nothing.
 ```
 
-### `timeout: 900m`
+### `max_concurrency: 1`
 
 ```text
-Sized from build 2122395161064378368 with margin under this limit.
-A build the deadline cuts inside a case records
-nothing for it (the job comment above), so the margin is kept wide.
-The repetition count and the suite's size, as they rise, split the
-suite into parts rather than raise this again.
+A Rerun pressed while the weekly run is still going must queue, not
+stack a second lease and a second full provisioning behind the first.
+```
+
+### `timeout: 1200m`
+
+```text
+The whole suite at 1 repetition, sized from build 2122395161064378368 with margin under
+this limit. Past the limit a build is cut inside its last cases, which then record nothing
+(the job comment above), so the suite takes sections again rather
+than a longer limit. A Sunday backup near the ceiling holds its twelve pool projects into
+Monday morning, over Monday's nightlies and first presubmits.
 [Per-repetition timing details scrubbed per public_surfaces.md.]
+```
+
+### `testgrid-create-test-group: "false"`
+
+```text
+No TestGrid tab on purpose: the team reads this run through the
+Validated Capabilities page and the eval dashboard
+(gke-labs/kube-agents#1335) rather than a second UI, so the
+googleoss-kube-agents dashboard keeps only the pool-pressure tab.
+```
+
+### `source scripts/release/common.sh`
+
+```text
+The release under test: the newest GA version tag, resolved to the
+commit whose published images the release promoted. Resolved before
+the lease, so a release with nothing to grade holds no project, and
+before the tool installs, so a Sunday backup with nothing to add
+skips without depending on apt, uv or the Go proxy. The
+checkout follows hack/ci-eval-rc.sh's order (resolve, detach, then
+the RELEASE's scripts run), and RC_COMMIT_SHA makes the release's
+hack/ci-deploy.sh install the published images at that commit.
+```
+
+### `NEWEST_GA_TAG="$(get_latest_ga_tag)"`
+
+```text
+Which release a run grades: the newest GA tag. This one line is the
+input; a change to which release the lane grades replaces it.
+```
+
+### `LANE_DECISION="$(python3 hack/validated_capabilities_release.py --newest-ga "${NEWEST_GA_TAG}" --job "${JOB_NAME}" --build "${BUILD_ID}")"`
+
+```text
+─── Sunday backup ──────────────────────────────────────────────────
+Saturday's build grades the week; Sunday's is its backup, so it
+grades Saturday's release, not a GA cut since, and exits 0 here,
+before any lease, when this job's Saturday build graded that release
+to a verdict, red or green. kube-agents' hack/validated_capabilities_release.py
+(main's copy, read before the checkout moves to the release; the
+kube-agents change that adds it merges before this job) holds
+the rule and its tests: it prints `grade <tag>` or `skip <tag>
+<build>`, grades the newest GA on any other day (a Rerun), and
+treats an unreadable record as absent. max_concurrency: 1 queues a
+Sunday build behind a Saturday build still running, so it reads a
+finished one.
+```
+
+### `mkdir -p "${ARTIFACTS:-/logs/artifacts}"`
+
+```text
+The CI health watch reads a job's latest finished build; this
+marker sends it to Saturday's build, so a red Saturday stays a note
+(kube-agents scripts/eval_dashboard/periodics.py). It exits before
+release-under-test.json is written, so the page's reader, which
+reads only builds carrying that file, never takes it for a run.
 ```
 
 ### `export EVAL_TIER="certification"`
 
 ```text
-The tier switch: hack/ci-eval-pr.sh runs hack/eval/certification-cases.txt
-alone on the first value and its `# part 1` section on the second;
-it refuses anything it does not recognise. These two exports are the
-whole difference between this job and the nightly's eval step.
+The tier switch: hack/ci-eval-pr.sh runs the suite's cases alone
+under it, and refuses a tier it does not recognise. The release
+check below sets the tier's name and the part (all) to the names the
+release's tree uses.
+```
+
+### `export EVAL_MODE_NEXT="1"`
+
+```text
+─── spec.mode next ─────────────────────────────────────────────────
+As ci-kube-agents-eval-nightly above: hack/ci-deploy.sh flips the
+install to spec.mode next after the today-mode install has passed
+its own gates, and hack/ci-eval-pr.sh runs the suite through the
+gateway's inject door, less hack/eval/inject-lane-exclusions.txt.
+The release's hack/ci-deploy.sh no longer reads this flag or admits
+jobs by name; it stays for releases older than that. bench-gate
+reads the inject transport as the version key's next mode.
+```
+
+### `export REGISTRY_PREFIX="us-docker.pkg.dev/kube-agents-prow/kube-agents-candidates"`
+
+```text
+─── Where the release's commit images are ───────────────────────────
+The release's images by commit tag, which hack/ci-deploy.sh checks
+(check_commit_images_exist) and installs from: since
+gke-labs/kube-agents#7411 (first release 0.53.0) CI no longer pushes
+commit-tagged images to GHCR, so unset, the check reads
+ghcr.io/gke-labs/kube-agents and fails. The candidate repository
+holds the releases' commit images, as post-kube-agents-eval-rc
+reads them. Needs this job's identity (eval-baseline-recorder) to
+hold roles/artifactregistry.reader on that repository; the leased
+pool projects' nodes already pull from it.
+```
+
+### `export EVAL_TASK_PARALLELISM="1"`
+
+```text
+1, not the nightly's 6: every suite case carries a stack and the
+harness runs stack-bearing units one at a time under its
+infrastructure lock, so a wider fan-out buys nothing here. 1
+repetition per build, twelve jobs a week (the job comment above).
+```
+
+### `export EVAL_BASELINE_STORE="gs://kube-agents-evals-bench/evidence"`
+
+```text
+─── Baseline evidence store: read only ─────────────────────────────
+Exported for the read, like a presubmit. hack/ci-eval-pr.sh sets
+EVAL_IS_MAIN_RUN=false under EVAL_TIER=certification, so this lane
+appends nothing to the store; its record is the logs bucket above,
+which the certified-capabilities page reads. The identity still
+holds objectCreator because the spec is the nightly's, copied; the
+script's opt-out is what keeps the write from happening.
+```
+
+### `if git grep -q '^suite: validated-capabilities$' "${RELEASE_COMMIT}" -- 'bench/tasks/*/task.yaml'; then`
+
+```text
+A release carries the suite when its roster file lists a case or, once
+the roster is generated from the task files, when any task.yaml carries
+the suite line; either form admits the release. A release that names
+the suite `validated-capabilities` reads the tier and the part under
+that name, so the job hands its own scripts the names its tree uses.
+```
+
+### `( "${BOSKOSCTL[@]}" heartbeat --resource "${RESOURCE}" --period=30s --retries=8 --timeout=1220m || true`
+
+```text
+The abort fallback fires only while the eval is still running. Once
+cleanup() has touched the sentinel the resource is on its way back
+to the pool, so an expiring heartbeat is expected and must not
+signal a script that is mid-teardown. `$$` is still this script's
+PID inside the subshell, which is what the comment below is about.
+
+--timeout outlives the job, and ANY exit of the heartbeat aborts the
+run, exit 0 included. boskosctl stops beating at its --timeout (5h by
+default) and exits 0; four kube-agents smoke runs held past that point
+on 2026-10-14 lost their leases while still running, the reaper handed
+their projects to other runs, and at the ceiling their teardowns
+uninstalled the new tenants (gke-labs/kube-agents#3129). This job's
+timeout is 1200m, so a heartbeat that stops before then means the
+project is about to be taken away, whatever its exit status says.
 ```
 
 ## ci-kube-agents-validated-capabilities-2
 
-Shared notes: [s68](README.md#s68), [s15](README.md#s15), [s69](README.md#s69), [s16](README.md#s16), [s01](README.md#s01), [s13](README.md#s13), [s04](README.md#s04), [s05](README.md#s05), [s02](README.md#s02), [s06](README.md#s06), [s70](README.md#s70), [s71](README.md#s71), [s20](README.md#s20), [s72](README.md#s72), [s73](README.md#s73), [s07](README.md#s07), [s08](README.md#s08), [s03](README.md#s03), [s74](README.md#s74), [s53](README.md#s53), [s75](README.md#s75), [s09](README.md#s09), [s10](README.md#s10), [s11](README.md#s11), [s76](README.md#s76), [s14](README.md#s14), [s12](README.md#s12)
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 2 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-2/.
+```
+
+## ci-kube-agents-validated-capabilities-3
 
 ### `cluster: build-kube-agents`
 
 ```text
-The Validated Capabilities lane, slice 2 (gke-labs/kube-agents#3978):
-the suite's part 2, the cases whose task file carries the part line for
-2. This is ci-kube-agents-validated-capabilities-1's spec, copied, and
-that job's comments hold the reasons. The differences are the name, this
-comment, the description and EVAL_CERTIFICATION_PART=2 below. A case is
-in one part, so the two jobs grade disjoint cases, each on a leased
-project of its own, and this job's logs land under
-logs/ci-kube-agents-validated-capabilities-2/.
-
-The job runs the release's own hack/ci-deploy.sh, which admits a job
-under EVAL_MODE_NEXT by name (EVAL_MODE_NEXT_JOB_NAMES). On a release
-that does not hold this job's name the deploy refuses the run, after the
-lease and the cleanup, and the build fails with no case graded.
+The Validated Capabilities lane, job 3 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-3/.
 ```
 
-### `timeout: 900m`
+## ci-kube-agents-validated-capabilities-4
+
+### `cluster: build-kube-agents`
 
 ```text
-Slice 1's limit, kept. Part 2's 9 cases at 3 repetitions need about
-5 hours at slice 1's measured pace, but no case of this part has run
-in the lane, so its pace is an estimate. A build the deadline cuts
-inside a case records nothing for it, so the margin is kept wide.
+The Validated Capabilities lane, job 4 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-4/.
 ```
 
-### `export EVAL_TIER="certification"`
+## ci-kube-agents-validated-capabilities-5
+
+### `cluster: build-kube-agents`
 
 ```text
-The tier switch: hack/ci-eval-pr.sh runs hack/eval/certification-cases.txt
-alone on the first value and its `# part 2` section on the second;
-it refuses anything it does not recognise. These two exports are the
-whole difference between this job and the nightly's eval step.
+The Validated Capabilities lane, job 5 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-5/.
+```
+
+## ci-kube-agents-validated-capabilities-6
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 6 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-6/.
+```
+
+## ci-kube-agents-validated-capabilities-7
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 7 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-7/.
+```
+
+## ci-kube-agents-validated-capabilities-8
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 8 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-8/.
+```
+
+## ci-kube-agents-validated-capabilities-9
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 9 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-9/.
+```
+
+## ci-kube-agents-validated-capabilities-10
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 10 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-10/.
+```
+
+## ci-kube-agents-validated-capabilities-11
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 11 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-11/.
+```
+
+## ci-kube-agents-validated-capabilities-12
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane, job 12 of 12 (gke-labs/kube-agents#3978):
+ci-kube-agents-validated-capabilities-1's decoration and spec by YAML
+anchor, and that job's comments hold the reasons. The whole suite at 1
+repetition on a leased project of its own; its logs land under
+logs/ci-kube-agents-validated-capabilities-12/.
+```
+
+## ci-kube-agents-validated-capabilities-publish
+
+### `cluster: build-kube-agents`
+
+```text
+The Validated Capabilities lane's publish job: no lease, the lane's
+identity (eval-baseline-recorder) and its log bucket. It runs
+scripts/eval_dashboard/publish_validated_list.py publish from main,
+which finds the newest release the lane jobs' newest builds name, copies
+every lane build of it, and writes validated-capabilities.json into this
+build's artifacts. Each release's packaging (release-publish.yml, through
+package_release_bundle.sh) carries the newest passed build's list into its
+signed assets. It goes red, and writes nothing, until every lane job's
+newest build names that release (the error names the jobs behind), on
+anything the fetch or the write refuses, while a job's newest build of
+that release evaluated no case (not_evaluated), and on a validated case
+id the carry would refuse; a Rerun once the lane has caught up publishes
+then. A weekday lane Rerun grades the newest GA, so catching up takes the
+next weekend's builds or a Rerun of all twelve jobs. A release with a lane build that began grading and did not finish gets no list; the next release the lane grades gets one. The reads are the ones
+the lane jobs already make of the same bucket, and the only write is
+this build's own artifacts upload.
+```
+
+### `cron: "0 12 * * 1"`
+
+```text
+Monday 12:00 UTC: after the latest a Sunday backup build can end, so the
+week's grading is in the bucket before it is read.
+```
+
+### `git fetch --quiet --tags https://github.com/gke-labs/kube-agents.git`
+
+```text
+The graded release's commit is read for its commit time. A patch cut on
+a release line has its commit off main, reachable only through its tag,
+so the job fetches the tags as the lane jobs do. By URL: clonerefs builds
+the checkout with `git init` and a fetch by URL, so it has no remote
+named origin.
 ```
 
 ## ci-kube-agents-eval-nightly-main-c

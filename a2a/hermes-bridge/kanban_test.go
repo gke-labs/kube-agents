@@ -478,6 +478,9 @@ func TestSynthesizeCardAnswer_RunCapRefusalIsRetried(t *testing.T) {
 		if c.idempotency != "task-synth-runcap/synth-1" {
 			t.Errorf("request %d Idempotency-Key = %q, want task-synth-runcap/synth-1 on every attempt", i, c.idempotency)
 		}
+		if c.relay != apiRelayValue {
+			t.Errorf("request %d %s = %q, want %q: a synthesis turn is relayed, not a person's", i, apiRelayHeader, c.relay, apiRelayValue)
+		}
 	}
 }
 

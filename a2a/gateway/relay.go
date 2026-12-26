@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
@@ -44,9 +43,9 @@ const progressCap = 300
 // parentheses are outside that set. No prefix logs an empty reason, the
 // harness's "no token".
 const (
-	reasonPrefix         = "reason: "
-	reasonTokenCap       = 64 // the longest executor token today is 34 bytes
-	reasonTokenMalformed = "(malformed)"
+	reasonPrefix         = lib.ReasonPrefix
+	reasonTokenCap       = lib.ReasonTokenCap
+	reasonTokenMalformed = lib.ReasonTokenMalformed
 	// reasonDetailSeparator is what the executors put between the token
 	// and the detail.
 	reasonDetailSeparator = " - "
@@ -227,8 +226,13 @@ type relayState struct {
 	// line as submitted. Cosmetic, and the next state replaces it anyway.
 	busyShown bool
 	// notices wait for the task's terminal and post after its deliverable:
-	// a delegation refusal follows the turn's "delegated to platform".
+	// a delegation refusal posts there, in place of the turn's bare
+	// "delegated to platform" (refusedHandOff).
 	notices []string
+	// refusedLine is the hand-off line of the request the held refusal
+	// answers, as the worker writes it (lib.DelegateRequest.HandOffLine): the
+	// turn's result is held back only when it is exactly this.
+	refusedLine string
 	// lagSeen is when this gateway first saw the task final on the stream
 	// with its delegate request unrelayed, for a terminal the replay could
 	// not time (relayLagStart). Zero otherwise.
@@ -242,6 +246,11 @@ type relayState struct {
 	// work to kanban cards that report into the conversation themselves
 	// (#3258).
 	handoff bool
+	// cardsReported is set once the task published lib.ArtifactHandoff with
+	// lib.HandoffCardsReported: a delegated child whose answer is its
+	// settled cards' reports alone, which the kanban notifier posts into the
+	// conversation too, so the relay does not post that answer (#10338).
+	cardsReported bool
 	// local is set when this gateway started the task (startTaskWith), so
 	// every event of it reached this process's relay: an event acked and
 	// lost before its batch takes a crash, and a restart starts the task's
@@ -617,7 +626,7 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 	defer cancel()
 
 	var rec *SessionRecord
-	err := withRetry(kvRetryAttempts, func() error {
+	err := withRetry(ctx, kvRetryAttempts, func() error {
 		var e error
 		rec, e = g.reg.Get(ctx, sessionKey)
 		return e
@@ -792,7 +801,7 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 		return
 	}
 
-	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+	if err := withRetry(ctx, kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		if errors.Is(err, ErrFenced) {
 			// A newer gateway term owns the record: this gateway has been
 			// deposed. Acked, the events would reach neither gateway's
@@ -1181,6 +1190,7 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		// The task handed its work to kanban cards (#3258); read with the
 		// terminal's mark by a delegated child's wake, never rendered.
 		rs.handoff = rs.handoff || lastTextPart(a.Artifact.Parts) == lib.HandoffCards
+		rs.cardsReported = rs.cardsReported || lastTextPart(a.Artifact.Parts) == lib.HandoffCardsReported
 	case lib.ArtifactDelegate:
 		// A request to the gateway, never rendered to chat.
 		rs.sawDelegate = true
@@ -1378,6 +1388,9 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			if foldHandedOff(task) {
 				rs.handoff = true
 			}
+			if foldCardsReported(task) {
+				rs.cardsReported = true
+			}
 			if needDelegate {
 				g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 			}
@@ -1424,6 +1437,15 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	if recordsEventRun(rec, ref, muted) {
 		g.recordEventReport(ctx, rec, ref, taskID, s, result)
 	}
+	// A run with a report record keeps its steps as long (#10231): written
+	// off this path, best effort, once the report is settled. A delivery
+	// handed back for another try returned above. A redelivered terminal
+	// whose report was already settled gets here too: the write is a
+	// create, so it stops on the record an earlier pass wrote, or writes
+	// the one an earlier pass failed to.
+	if keepsRunSteps(rec, ref, muted) {
+		g.recordRunSteps(rec, ref, taskID, s, result)
+	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
 	// terminal without one takes the default (applyTerminalMark), drawn below
@@ -1462,6 +1484,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// leaves it be, and any other completed task ends it as lineDoneMark.
 	doneLine := g.answerLineFor(rec, taskID)
 	lineAnswered := false
+	// A session turn's line on a backend that shows task status itself
+	// (fixedStatusLine) ends on the end's glyph alone (lineEndText): the
+	// notice of an end that isn't an answer posts on its own, so it
+	// notifies, and the line doesn't repeat it above it.
+	fixedLine := g.fixedStatusLine(rec, taskID)
+	if fixedLine {
+		rs.lineChat = nil
+	}
 	// A completed child's answer held back for its waiting profile parent,
 	// posted below after all if the parent isn't sent it.
 	var heldForParent *OutMessage
@@ -1515,6 +1545,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			g.log.Info("child result left to its waiting profile parent", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "parent", ref.ParentTaskID)
 			heldForParent, heldChat = &answer, answerChat
 			answerChat = chatmsg.Reading{}
+		} else if cardsReportedPost(rec, ref, rs) {
+			// A delegated child that waited on its cards answered with
+			// their reports alone, and the kanban notifier posts those
+			// reports into this conversation itself, in either order with
+			// this terminal: posted here as well, the answer showed twice
+			// (#10338). The wake below still reads it.
+			g.log.Info("child result not posted: its cards' reports post to the conversation", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
+			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
 				// The heal already posted the status card; skip completedNonTextResult.
@@ -1526,6 +1564,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// ahead of an answer whose opening the person had fixed
 				// (#8908).
 				g.log.Info("hand-off line not posted: the turn delegated", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
+			} else if rec.refusedHandOff(taskID) && g.heldRefusalLine(rs, result) {
+				// The gateway refused the turn's request, so nothing was
+				// delegated: the refusal's notice, posted below
+				// (flushNotices), is the turn's one post, without a
+				// "delegated to platform" above it that says otherwise.
+				g.log.Info("hand-off line not posted: the delegation was refused", lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits
@@ -1539,7 +1583,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// the acknowledgement is followed by the plan and the
 				// report, which do. The stand-in for a non-text result is
 				// a notice, not an answer, and posts.
-				lineAnswered = g.answerOnLine(rec.Key, doneLine, answer)
+				lineAnswered = g.answerOnLine(rec.Key, doneLine, answer, taskID, ref.CorrelationID)
 			} else {
 				g.postMessage(rec.Key, answer)
 			}
@@ -1607,16 +1651,15 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		if active.StatusMsgID != "" && !lineAnswered {
 			// The same display gate as the rolling line: under default the
 			// terminal edit carries the state and never the narration.
-			progress := rs.progress
-			if g.cfg.DisplayMode == displayModeDefault {
-				progress = ""
-			}
-			// On a backend that shows task status itself, the only line is a
-			// delegated profile child's (childKeepsLine): done, it closes to
-			// the bare mark, as a line that took its answer does, rather than
-			// leaving a "completed" header above the answer for good.
+			progress := g.lineProgress(rec, taskID, rs)
+			// On a backend that shows task status itself, the only lines are
+			// a delegated profile child's (childKeepsLine) and a session
+			// turn's (sessionTurnKeepsLine): done, each closes to the bare
+			// mark, as a line that took its answer does, rather than leaving
+			// a "completed" header above the answer for good.
 			onLine := doneLine != "" || g.showsTaskStatus(rec.Key)
-			g.renderLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(endState, progress, onLine), active.LineNote), rs, "")
+			line := withLineNote(lineEndText(endState, progress, onLine, fixedLine && !muted), active.LineNote)
+			g.renderLine(rec.Key, active.StatusMsgID, line, rs, "")
 		}
 		unmarkOnSupervisorTerminal(rec, taskID, source)
 		if !active.Detached && rec.fanOutPending(taskID) && !rec.profileTask(taskID) {
@@ -1656,11 +1699,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// activity for the session-thread rule all the same; LastActivity
 		// stays the active task's business.
 		if !lineAnswered {
-			progress := rs.progress
-			if g.cfg.DisplayMode == displayModeDefault {
-				progress = ""
-			}
-			g.renderLine(rec.Key, parent.StatusMsgID, withLineNote(doneTerminalLine(endState, progress, doneLine != ""), parent.LineNote), rs, "")
+			progress := g.lineProgress(rec, taskID, rs)
+			// The bare mark on a backend that shows task status itself, as
+			// for the active task above: a session turn's line there
+			// (sessionTurnKeepsLine) ends here once its child holds the
+			// conversation.
+			onLine := doneLine != "" || g.showsTaskStatus(rec.Key)
+			line := withLineNote(lineEndText(endState, progress, onLine, fixedLine && !muted), parent.LineNote)
+			g.renderLine(rec.Key, parent.StatusMsgID, line, rs, "")
 		}
 		setParentLine(rec, taskID, "")
 		if source == TerminalFromExecutor {
@@ -1944,35 +1990,10 @@ func runReasonTokens() []string {
 }
 
 // reasonToken is the token of an executor's `reason: <token>[ - detail]`
-// terminal message, safe to log: bounded, one line, no detail. See
-// reasonPrefix for the rule and why the detail stays out.
+// terminal message, safe to log: bounded, one line, no detail. Delegates to
+// lib.ReasonToken so gateway logs and audit export share one parser.
 func reasonToken(reason string) string {
-	rest, ok := strings.CutPrefix(reason, reasonPrefix)
-	if !ok {
-		return ""
-	}
-	if end := strings.IndexFunc(rest, unicode.IsSpace); end >= 0 {
-		rest = rest[:end]
-	}
-	if rest == "" || len(rest) > reasonTokenCap {
-		return reasonTokenMalformed
-	}
-	for i := 0; i < len(rest); i++ {
-		if !isReasonTokenByte(rest[i]) {
-			return reasonTokenMalformed
-		}
-	}
-	return rest
-}
-
-func isReasonTokenByte(c byte) bool {
-	switch {
-	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		return true
-	case c == '-', c == '_', c == '.':
-		return true
-	}
-	return false
+	return lib.ReasonToken(reason)
 }
 
 // updateRollingLine edits the task's single status message in place. Under
@@ -1987,9 +2008,11 @@ func (g *Gateway) updateRollingLine(rec *SessionRecord, taskID string, rs *relay
 	if rs.busyShown && lineStillSubmitted(rs) {
 		return
 	}
-	progress := rs.progress
-	if g.cfg.DisplayMode == displayModeDefault {
-		progress = ""
+	progress := g.lineProgress(rec, taskID, rs)
+	if g.fixedStatusLine(rec, taskID) {
+		// Text alone, as the state alone: a progress chat message would
+		// lay the session's own words out on the line.
+		rs.lineChat = nil
 	}
 	line := withLineNote(statusLine(rs.state, progress), active.LineNote)
 	// The progress chat message is laid out under every display mode: it is
@@ -2014,13 +2037,34 @@ func (g *Gateway) updateRollingLine(rec *SessionRecord, taskID string, rs *relay
 	}
 }
 
+// fixedStatusLine reports whether taskID's line is a session turn's on a
+// backend that shows task status itself, as recorded when the task started
+// (TaskRef.SessionLine, from sessionTurnKeepsLine). Such a line shows the
+// turn's state and never its progress,
+// whatever the display mode: the session's progress is its model's prose,
+// which on that backend would otherwise be the thread's one live text, and
+// re-edit the line on every batch.
+func (g *Gateway) fixedStatusLine(rec *SessionRecord, taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.SessionLine
+}
+
+// lineProgress is the progress taskID's line shows: none under the default
+// display mode or on a fixed line (fixedStatusLine), the newest otherwise.
+func (g *Gateway) lineProgress(rec *SessionRecord, taskID string, rs *relayState) string {
+	if g.cfg.DisplayMode == displayModeDefault || g.fixedStatusLine(rec, taskID) {
+		return ""
+	}
+	return rs.progress
+}
+
 // editLine edits one status message and reports whether the edit landed.
 // stop names the task when its line is still a running task's, which keeps
 // the Stop control a backend draws on it (OutMessage.Stop); the terminal
 // edit passes none and takes it off.
 func (g *Gateway) editLine(conversation, messageID, line, stop string) bool {
 	if err := g.adapter.EditMessage(conversation, messageID, OutMessage{Text: truncateRunes(line, pieceSizeOf(g.adapter, conversation)), Stop: stop}); err != nil {
-		g.log.Warn("rolling line edit failed", "conversation", conversation, "err", err)
+		g.log.Warn("rolling line edit failed", "conversation", conversation, taskAttr(stop), "err", err)
 		return false
 	}
 	return true
@@ -2065,14 +2109,29 @@ func doneTerminalLine(state lib.TaskState, progress string, onLine bool) string 
 	return terminalLine(state, progress)
 }
 
-func terminalLine(state lib.TaskState, progress string) string {
-	icon := map[lib.TaskState]string{
+// lineEndText is the line a task's terminal edit writes: doneTerminalLine,
+// or on a fixed line (a session turn's on a backend that shows task status
+// itself, ended other than by its requester's stop) the end's glyph alone,
+// since every end there but an answer posts its notice beside it.
+func lineEndText(state lib.TaskState, progress string, onLine, glyphOnly bool) string {
+	if glyphOnly {
+		return terminalGlyph(state)
+	}
+	return doneTerminalLine(state, progress, onLine)
+}
+
+// terminalGlyph is the mark that opens a task's terminal line.
+func terminalGlyph(state lib.TaskState) string {
+	return map[lib.TaskState]string{
 		lib.StateCompleted: "✅",
 		lib.StateFailed:    "❌",
 		lib.StateCanceled:  "🛑",
 		lib.StateRejected:  "🚫",
 	}[state]
-	line := fmt.Sprintf("%s **%s**", icon, state)
+}
+
+func terminalLine(state lib.TaskState, progress string) string {
+	line := fmt.Sprintf("%s **%s**", terminalGlyph(state), state)
 	// No tail on completed: the result is posted as its own message right
 	// before this edit on every backend that posts one at all (the console
 	// does not - it reads answers off TASKS), and the worker adapter's
@@ -2158,18 +2217,52 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID str
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause. A
-// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
-// once.
-func withRetry(n int, f func() error) error {
+// withRetry runs f up to n times with a linear backoff based on kvRetryPause
+// between failed attempts. A refusal another try can't change (ErrFenced,
+// ErrRecordChanged) returns at once, and a canceled ctx stops retries
+// without waiting out the backoff.
+func withRetry(ctx context.Context, n int, f func() error) error {
+	return withRetryWith(ctx, n, kvRetryPause, retrySleep, f)
+}
+
+func withRetryWith(ctx context.Context, n int, pause time.Duration, sleep func(context.Context, time.Duration) error, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
-		time.Sleep(time.Duration(i+1) * kvRetryPause)
+		if i+1 >= n {
+			return err
+		}
+		cerr := ctx.Err()
+		if cerr == nil {
+			cerr = sleep(ctx, time.Duration(i+1)*pause)
+		}
+		if cerr != nil {
+			if errors.Is(err, cerr) {
+				return err
+			}
+			return cerr
+		}
 	}
 	return err
+}
+
+func retrySleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // dropStoppedBatch records a batch a stopping gateway won't render: the one

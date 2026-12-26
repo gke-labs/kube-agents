@@ -78,6 +78,45 @@
       }
     ]
   },
+  "issues-unlabelled": {
+    "query": {
+      "shape": "issues-unlabelled",
+      "rows": 5,
+      "excludeLabels": [
+        "agent:delivery-watch",
+        "status:in-progress"
+      ]
+    },
+    "responses": [
+      {
+        "r0": {
+          "issues": {
+            "nodes": [
+              {
+                "iid": "1",
+                "title": "[audit] proto ledger",
+                "state": "opened",
+                "updatedAt": "2026-10-01T14:57:35.497Z",
+                "labels": {
+                  "nodes": [
+                    {
+                      "title": "agent:audit"
+                    },
+                    {
+                      "title": "audit:proto"
+                    },
+                    {
+                      "title": "status:held"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
   "proposals-open": {
     "query": {
       "shape": "proposals-open",

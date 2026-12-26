@@ -751,7 +751,9 @@ and the daemon's, which cards every late row of a principal with fewer than thre
 digest. What is left without a card of its own is the late non-kubectl changes of a principal
 with three or more rows in the digest, late `kubectl` writes to the product's CRDs under the
 next section's rule, and late writes to the release's objects made inside that principal's Helm
-upgrade; the digest names them under that principal. On an install with no chat platform enabled
+upgrade; the digest names them under that principal (a chat digest leaves out the Helm rows and
+the CRD rows an upgrade of the same principal explains:
+[The install's own release](#the-installs-own-release)). On an install with no chat platform enabled
 the digest is one card on the
 task board, unassigned and blocked, so no agent acts on it and it stays in view. The daily board
 health report names it while it stays blocked; that report reaches a person once the install
@@ -805,14 +807,14 @@ update `own_release_revision_end`.
 The daemon digests a live `release` row only when its change was made inside an upgrade of its
 own principal: from the time of that create to the time of that revision's first update after it,
 two seconds either way, or for fifteen minutes when no update has been seen. It reads the two from
-the same digest or from the ledger, and the digest names the principal, the release and the
+the same digest or from the ledger, and the board card names the principal, the release and the
 revision. Outside an upgrade it cards each live `release` row, whatever the principal's count,
 when the digest closes: about a minute later than a card sent straight away. So a hand fix after
 an upgrade ended, failed or not, is carded. A late `release` row with no upgrade follows the rule
 of three, as any late row does.
 
-A `crd` row needs no upgrade, because the installer applies the CRDs before Helm starts, by a gap
-with no bound; the rule of three decides for it as for a late row.
+A `crd` row needs no upgrade to be digested, because the installer applies the CRDs before Helm
+starts; the rule of three decides for it as for a late row.
 
 The decision is the daemon's, and by the records' own times, because Pub/Sub delivers in no order:
 on a measured upgrade the detector handled 13 of the first 20 Helm records before the Secret's
@@ -823,8 +825,14 @@ This chart has no upgrade hooks; if it gains one, check whether Helm updates the
 hook runs, because the window would then end at that update and the rows made after it would be
 carded.
 
-An upgrade is seldom one digest. The installer applies the CRDs before Helm starts, and a digest
-closes 60 seconds after its newest row, so the CRD rows and the Helm rows usually make a digest
+A chat digest leaves out the rows digested inside an upgrade, and the `crd` rows of a principal
+with an upgrade, read the same way, that started at most 15 minutes after the CRD was written and
+had not ended when it was: the installer applies the CRDs just before Helm starts. Late `crd` rows
+are matched the same way, since the detector often restarts during an upgrade. It posts nothing when no other row is left. A `crd` row
+with no such upgrade, such as a person's burst of three or more by hand, is posted. The rows left
+out are still marked digested, and the feed lists them. On an install with no chat platform enabled the board card keeps every row.
+An upgrade is seldom one digest there: the installer applies the CRDs before Helm starts, and a
+digest closes 60 seconds after its newest row, so the CRD rows and the Helm rows usually make a card
 each, and a long upgrade can make more.
 
 Everything else is carded as before. The `DRIFT` line carries `own_release=<kind>`, on the
@@ -835,11 +843,14 @@ PlatformAgent, so a kustomize or hand install runs without the rule.
 What this takes from a person who edits by hand, on the cluster the install runs in. Nothing when
 they use `kubectl` on anything but the product's CRDs. Nothing when they use another client and no
 Helm upgrade of theirs is under way: each change is carded. Three or more `kubectl` writes to the
-product's CRDs in one burst get one digest line and no card each. A change they make by another
+product's CRDs in one burst get no card each but one line in the digest, which is posted to chat
+unless a Helm upgrade of theirs is seen that started at most 15 minutes after they were written and
+had not ended when they were. A change they make by another
 client while their own Helm upgrade runs goes to the digest with the upgrade's rows. And a person
 who creates a Secret with the release record's name, by a client other than `kubectl`, opens a
 window for their own changes to the install's objects until they update it, or for fifteen
-minutes; the digest then names them as the one who started the upgrade. Inside a window, real or
+minutes; the board card then names them as the one who started the upgrade, and on an install
+with chat no message names them. Inside a window, real or
 made that way, the annotation test also takes any object the join can read that the person
 stamps with the release's two annotations, whatever its namespace. The user agent, a name and
 the annotations are the writer's to choose, as the user agent in the kubectl rule above is.

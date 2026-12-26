@@ -34,6 +34,7 @@ const testAPIKey = "loopback-key"
 // apiCall is what the stub API server saw of one request.
 type apiCall struct {
 	auth, sessionKey, sessionID, idempotency string
+	relay                                    string
 	prompt                                   string
 }
 
@@ -81,6 +82,7 @@ func (s *apiStub) serve(w http.ResponseWriter, r *http.Request) {
 		sessionKey:  r.Header.Get(apiSessionKeyHeader),
 		sessionID:   r.Header.Get(apiSessionIDHeader),
 		idempotency: r.Header.Get(apiIdempotencyHeader),
+		relay:       r.Header.Get(apiRelayHeader),
 	}
 	if len(req.Messages) > 0 {
 		c.prompt = req.Messages[len(req.Messages)-1].Content
@@ -220,6 +222,9 @@ func TestAPI_AConversationIsOneSession(t *testing.T) {
 		}
 		if got.auth != "Bearer "+testAPIKey {
 			t.Errorf("request %d Authorization = %q", i, got.auth)
+		}
+		if got.relay != apiRelayValue {
+			t.Errorf("request %d %s = %q, want %q: the agent counts an unmarked turn as a person's", i, apiRelayHeader, got.relay, apiRelayValue)
 		}
 	}
 }

@@ -201,6 +201,23 @@ data:
           contents: 'read'
           pull_requests: 'read'
           issues: 'read'
+# Hashed policy shards 1 to 8. The operator writes each active repository's
+# policy here as well as to shard 0 while shard 0 has room, and only here once
+# it does not (k8s-operator/internal/controller/platformagent_minter_shards.go).
+# The chart renders them with no data, so an upgrade keeps what the operator
+# wrote, and a rollback to a release without them deletes them: no copy
+# outlives the operator that keeps it in step.
+{{- range $n := until 8 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-{{ add1 $n }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" $ | nindent 4 }}
+    kubeagents.x-k8s.io/minter-policy-shard: {{ add1 $n | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -268,6 +285,19 @@ spec:
             # ConfigMap has no policy for is refused.
             - name: REF
               value: "no-repository-policy.."
+            # minty keeps each policy it has read for this many seconds, 900 by
+            # default, and reads the file again only after that. The operator
+            # rewrites a repository's policy when its role changes and deletes
+            # it when the repository is unregistered, so at the default a
+            # granted scope was refused, and a revoked one honoured, for up to
+            # 15 minutes. minty v2.7.1 reads the seconds from
+            # CONFIG_CACHE_MINUTES (pkg/server/config.go, pkg/server/runner.go);
+            # upstream's main names the variable CONFIG_CACHE_SECONDS, so both
+            # are set, and a move to a later minty keeps the value.
+            - name: CONFIG_CACHE_MINUTES
+              value: "30"
+            - name: CONFIG_CACHE_SECONDS
+              value: "30"
             - name: ISSUER_ALLOWLIST
               value: "https://container.{{ $universeDomain }}/v1/projects/{{ $projectId }}/locations/{{ $location }}/clusters/{{ $clusterName }},https://accounts.google.com"
             {{- if ne $universeDomain "googleapis.com" }}
@@ -336,9 +366,23 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        # The operator writes the policies across these ConfigMaps, each one
+        # under the API server's object size limit: shard 0 first, then
+        # hashed shards 1 to 8, each optional, so a shard deleted by hand,
+        # or not applied yet, doesn't stop the minter starting. A policy on two of them has the
+        # same bytes on both, so the order a path is written in can't change
+        # what the minter reads (k8s-operator/internal/controller/
+        # platformagent_minter_shards.go).
         - name: config-volume
-          configMap:
-            name: github-token-minter-config
+          projected:
+            sources:
+              - configMap:
+                  name: github-token-minter-config
+              {{- range $n := until 8 }}
+              - configMap:
+                  name: github-token-minter-config-{{ add1 $n }}
+                  optional: true
+              {{- end }}
         {{- if and $gheHost $gheCA.name }}
         # The one key, as ca.crt, from the Secret the GitHub forge's
         # caBundleRef names: the same Secret the operator mounts into the

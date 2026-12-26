@@ -90,5 +90,7 @@ python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo 
 python3 "$HERMES_HOME"/skills/decision-memory/scripts/decision_memory.py --repo <clone> index [--extra-repo <read-only-adr-clone>]
 ```
 
+When more than 50 repositories were searched, the lookup's JSON (and `decision_memory.py runbook`'s) lists in `searched_repos` only the repositories that need attention and counts the rest in `searched_repos_summary`; `--all-repositories` prints every row.
+
 Pass `--hindsight-url` (or set `HINDSIGHT_API_URL`) to query or update the `kube-agents-decisions` Hindsight bank over HTTP.
 Without Hindsight, `check`, `why`, `runbook`, and `dream` operate from git alone.

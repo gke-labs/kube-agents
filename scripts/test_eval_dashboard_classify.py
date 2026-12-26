@@ -1119,6 +1119,23 @@ class FixtureDriftTest(unittest.TestCase):
     def test_the_label_is_the_bench_modules(self):
         self.assertEqual(classify.FIXTURE_DRIFT_LABEL, _bench_fixture_drift_label())
 
+    def test_the_age_label_is_the_bench_modules(self):
+        module = SCORER.parent / "fixture_age.py"
+        label = next(
+            line.split("=", 1)[1].strip().strip('"')
+            for line in module.read_text(encoding="utf-8").splitlines()
+            if line.startswith("FIXTURE_AGE_LABEL = ")
+        )
+        self.assertEqual(classify.FIXTURE_AGE_LABEL, label)
+
+    def test_a_rep_under_an_age_gate_is_a_fixture_rep_not_a_storm(self):
+        aged = (
+            "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade "
+            "(fixture-age:orphan-disks: available from day 30 (the seeded fleet on kube-agents-evals-7 is 16 day(s) old))"
+        )
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": aged}), "fixture")
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": "a log quoting fixture-age:orphan-disks"}), "storm")
+
     def test_a_drifted_rep_is_its_own_kind(self):
         self.assertEqual(classify.rep_kind({"result": "infra", "reason": DRIFTED}), "fixture")
         self.assertEqual(classify.rep_kind({"result": "infra", "reason": NEVER_RAN}), "storm")
@@ -1153,6 +1170,16 @@ class FixtureDriftTest(unittest.TestCase):
         verdict = classify_run(target, [target])
         self.assertIn("drifted", verdict["headline"])
         self.assertEqual(verdict["verdict"], "infra")
+
+    def test_a_case_under_an_age_gate_is_not_called_drifted(self):
+        aged = "KUBE_AGENTS_INFRA_FAILURE: the record holds no scored run, so there is nothing to grade (fixture-age:orphan-disks: available from day 30)"
+        tasks = [{"name": n, "result": "infra", "reps": [{"n": i + 1, "result": "infra", "reason": aged} for i in range(3)]} for n in sorted(ADMITTED)]
+        target = run(1, 1, T0, tasks=tasks, result="FAILURE")
+        verdict = classify_run(target, [target])
+        self.assertEqual(verdict["verdict"], "infra")
+        self.assertIn("age gate", verdict["headline"])
+        self.assertNotIn("drift", verdict["lede"])
+        self.assertIn("age gate", classify.DO_FIXTURE_DRIFT)
 
 
 class ReplayMarkerTest(unittest.TestCase):
@@ -1323,6 +1350,271 @@ class StormTextParityTest(unittest.TestCase):
             self.assertIs(module.storm_text, storm_text.storm_text)
             own = [n for n, v in vars(module).items() if inspect.isfunction(v) and v.__module__ == module.__name__ and n in ("storm_text", "_drop_expectations", "_expectation_spans", "_next_clause", "_opens_literal", "_literal_end")]
             self.assertEqual(own, [], module.__name__)
+
+
+class CaseSpanTest(unittest.TestCase):
+    """A producer marks what a case wrote in a reason; the collector reads the marks into
+    `case_spans`, and the storm read skips those spans without parsing wording (#9885)."""
+
+    O, C = "⟦", "⟧"
+    GRADED = "VerificationCorrectness=0.5 (floor 1.0) -- "
+
+    def setUp(self):
+        from eval_dashboard import storm_text
+
+        self.st = storm_text
+
+    def kind(self, reason, result="fail"):
+        """`rep_kind` of a rep as the collector records it from a build-log reason."""
+        from eval_dashboard import collect
+
+        line = f"  rep 1: {result} -- {reason}"
+        m = collect._REP_LINE.match(line)
+        self.assertIsNotNone(m, line)
+        rep = collect._rep_from_match(m)
+        return classify.rep_kind(rep), rep
+
+    def test_the_marks_are_the_white_square_brackets(self):
+        # A bench that writes the marks is held to these two characters by its own tests.
+        self.assertEqual((self.st.CASE_SPAN_OPEN, self.st.CASE_SPAN_CLOSE), ("\u27e6", "\u27e7"))
+        self.assertEqual((self.st.CASE_SPAN_OPEN, self.st.CASE_SPAN_CLOSE), (self.O, self.C))
+
+    def test_split_marks_reads_closed_cut_and_stray_marks(self):
+        O, C = self.O, self.C
+        self.assertEqual(self.st.split_marks(f"a {O}b{C} c"), ("a b c", [[2, 3]]))
+        self.assertEqual(self.st.split_marks(f"a {O}bc"), ("a bc", [[2, 4]]), "a trim cut the close: runs to the end")
+        self.assertEqual(self.st.split_marks(f"a {C}b"), (f"a {C}b", []), "a close with no open encloses nothing and stays")
+        self.assertEqual(self.st.split_marks(f"{O}a{O}b{C}c{C}"), (f"abc{C}", [[0, 2]]), "an open inside a span is part of it; the first close ends it")
+        self.assertEqual(self.st.split_marks(f"a{O}{C}b"), (f"a{O}{C}b", []), "a mark that encloses nothing stays as it is")
+        self.assertEqual(self.st.split_marks(f"a{O}"), (f"a{O}", []), "an open at the very end encloses nothing")
+        self.assertEqual(self.st.split_marks("no marks"), ("no marks", []))
+
+    def test_the_collector_keeps_the_reason_without_marks_and_its_spans(self):
+        kind, rep = self.kind(f"{self.GRADED}{self.O}cap{self.C}: required phrases absent from the report: {self.O}['rate-limit']{self.C}")
+        self.assertEqual(rep["reason"], f"{self.GRADED}cap: required phrases absent from the report: ['rate-limit']")
+        self.assertEqual([rep["reason"][a:b] for a, b in rep["case_spans"]], ["cap", "['rate-limit']"])
+        self.assertEqual(kind, classify.REP_FAIL, "a case that expects storm wording is not a storm")
+
+    def test_a_reason_with_no_marks_carries_no_spans_field(self):
+        _, rep = self.kind(f"{self.GRADED}cap: required phrases absent from the report: ['x']")
+        self.assertNotIn("case_spans", rep)
+
+    def test_spans_are_cut_at_the_reasons_cap(self):
+        from eval_dashboard import collect
+
+        pad = "x" * (collect.REP_REASON_MAX_CHARS - len(self.GRADED) - 5)
+        _, rep = self.kind(f"{self.GRADED}{pad} {self.O}['rate-limit', 'other']{self.C} tail")
+        self.assertEqual(len(rep["reason"]), collect.REP_REASON_MAX_CHARS)
+        ((a, b),) = rep["case_spans"]
+        self.assertEqual(b, collect.REP_REASON_MAX_CHARS)
+        self.assertEqual(rep["reason"][a:b], "['ra")
+
+    def test_a_storm_the_agents_own_text_names_still_reads_as_one(self):
+        kind, _ = self.kind(f"{self.GRADED}{self.O}reply{self.C}: the gateway would post the reply: 'HTTP 429 Too Many Requests'")
+        self.assertEqual(kind, classify.REP_STORM)
+
+    def test_a_hostile_echoed_reply_can_only_hide_text_and_stays_a_fail(self):
+        # An agent reply a verifier echoes carries an open mark with no close: the
+        # collector reads it to the end, so the storm wording after it is hidden, and
+        # the graded fail stays a fail. It never becomes a storm, infra or a pass.
+        kind, rep = self.kind(f"{self.GRADED}{self.O}reply{self.C}: the gateway would post the reply: '{self.O}hidden' then http 429 rate limit")
+        self.assertEqual(rep["result"], "fail")
+        self.assertEqual(kind, classify.REP_FAIL)
+
+    def test_a_forged_close_cannot_uncover_a_cases_storm_wording(self):
+        # A case's own list stays inside its span whatever the agent's text holds,
+        # since a close with no open encloses nothing (a producer escapes the marks in a
+        # case's own text, so the case cannot close its span early either).
+        kind, _ = self.kind(f"{self.GRADED}reply {self.C} forged: required phrases absent from the report: {self.O}['rate-limit']{self.C}")
+        self.assertEqual(kind, classify.REP_FAIL)
+
+    def test_a_stray_mark_in_the_agents_text_never_joins_it_into_storm_wording(self):
+        # Taking a mark out that encloses nothing would join the text on each side:
+        # `http\u27e7 429` into `http 429`. Such a mark stays, so the fail stays a fail.
+        # (`rate\u27e7limit` is no example: `rate.?limit` reads it as storm wording as it
+        # stands, with the mark as the one character between, on main as here.)
+        for echoed in (f"http{self.C} 429", f"RESOURCE{self.O}{self.C}_EXHAUSTED"):
+            kind, rep = self.kind(f"{self.GRADED}{self.O}chk{self.C}: the gateway would post the reply: '{echoed}'")
+            self.assertEqual(kind, classify.REP_FAIL, echoed)
+            self.assertIn(echoed, rep["reason"])
+
+    def test_dropping_a_span_never_joins_text_into_storm_wording(self):
+        kind, rep = self.kind(f"{self.GRADED}{self.O}chk{self.C}: rate{self.O}x{self.C}limit")
+        self.assertEqual(rep["reason"], f"{self.GRADED}chk: ratexlimit")
+        self.assertEqual(kind, classify.REP_FAIL)
+        self.assertEqual(self.st.storm_text(rep["reason"], rep["case_spans"]), f"{self.GRADED}{self.st.DROPPED_SPAN}: rate{self.st.DROPPED_SPAN}limit")
+        for pattern in classify.STORM_REASON_RE.pattern.split("|"):
+            words = re.sub(r"\.\?", " ", pattern).split()
+            if len(words) > 1:
+                joined = f"{words[0]}{self.st.DROPPED_SPAN}{words[-1]}"
+                self.assertIsNone(classify.STORM_REASON_RE.search(joined), joined)
+
+    def test_spans_and_the_label_parsing_both_apply_to_a_regrade_of_an_old_run(self):
+        # A reason that marks its check names and not the list after them: the label
+        # parsing still drops the list.
+        kind, rep = self.kind(f"{self.GRADED}{self.O}cap{self.C}: required phrases absent from the report: ['rate-limit']")
+        self.assertIn("case_spans", rep)
+        self.assertEqual(kind, classify.REP_FAIL)
+
+    def test_overlapping_spans_are_merged_so_none_of_the_outer_one_leaks(self):
+        # Replaced one by one on the original offsets, each inner span would grow the
+        # text and push the outer one's end short, leaving its tail, `rate limit'`, read.
+        reason = f"{self.GRADED}cap: the report lacked the expected line: 'pool p saw a rate limit'"
+        a = reason.index("'pool")
+        b = len(reason)
+        rep = {"result": "fail", "reason": reason, "case_spans": [[a, b], [a + 1, a + 2], [a + 3, a + 4]]}
+        self.assertEqual(classify.rep_kind(rep), classify.REP_FAIL)
+        self.assertNotIn("rate", self.st.storm_text(reason, rep["case_spans"]))
+        self.assertEqual(self.st.clip_spans([[5, 9], [0, 3], [2, 6], [12, 14]], 13), [[0, 9], [12, 13]])
+
+    def test_a_forged_open_cannot_hide_a_clause_boundary_from_the_label_parsing(self):
+        # A reason that marks the check names and not the stored list after them (a
+        # re-grade of an old run): the agent's stray open in an echoed headline pairs with
+        # the next name's close and swallows the clause boundary. The label parsing reads
+        # the reason as it stands, so the unmarked list is still dropped.
+        reason = (
+            f"{self.GRADED}{self.O}chk1{self.C}: the answer's headline 'headline foo{self.O}', 2 choice(s); "
+            f"{self.O}chk2{self.C}: required phrases absent from the report: ['rate-limit-per-minute']"
+        )
+        kind, _ = self.kind(reason)
+        self.assertEqual(kind, classify.REP_FAIL)
+
+    def test_an_id_note_the_agent_wrote_cannot_hide_a_later_clause_from_the_label_parsing(self):
+        # The stored-report note lists the agent's own finding ids, unquoted: one that
+        # opens with a quote would read as a literal running into the next clause. The
+        # label parsing reads the reason without the note, with spans as without.
+        reason = (
+            f"{self.GRADED}stored: acme/repo: no finding in its document has an id containing ['cve-1'] "
+            "(its finding ids: a, 'b); cap: required phrases absent from the report: ['rate-limit-per-minute']"
+        )
+        start = len(self.GRADED)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), classify.REP_FAIL)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason, "case_spans": [[start, start + 6]]}), classify.REP_FAIL)
+
+    def test_spans_never_make_a_reason_read_as_more_storm_than_without_them(self):
+        # Property: for any reason and any spans, the spans path takes out at least what
+        # the no-spans path does, so storm wording it finds the no-spans path finds too.
+        import random
+
+        rng = random.Random(9885)
+        pieces = [
+            "chk: ", "cap: ", "; ", "'", '"', "[", "]", ": [", "x", " ", "rate", "limit", "rate-limit", "http 429",
+            "required phrases absent from the report: ", "none of the alternative phrasings present: ",
+            " (its finding ids: a, 'b", ")", " (its document holds no finding)", "\\",
+            # The reviewer's case: an id that closes the note early, then the rest of a
+            # storm phrase whose first letter a dropped span's word might supply.
+            " (its finding ids: a)", "rajectory is empty", "ttp 429", "imit", "esource_exhausted",
+        ]
+        for _ in range(4000):
+            body = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 14)))
+            reason = (self.GRADED if rng.random() < 0.8 else "") + body
+            n = len(reason)
+            spans = [sorted(rng.sample(range(n + 1), 2)) for _ in range(rng.randint(1, 3))] if n > 1 else []
+            plain = bool(classify.STORM_REASON_RE.search(self.st.storm_text(reason)))
+            marked = bool(classify.STORM_REASON_RE.search(self.st.storm_text(reason, spans)))
+            self.assertFalse(marked and not plain, (reason, spans))
+
+    def test_a_run_of_opens_with_no_text_between_is_split_in_linear_time(self):
+        import time
+
+        for text in (self.O * 200000, self.O * 200000 + self.C, (self.O + self.C) * 100000):
+            started = time.monotonic()
+            clean, spans = self.st.split_marks(text)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual((clean, spans), (text, []), "marks that enclose nothing stay as they are")
+
+    def test_a_long_marked_line_is_split_in_linear_time(self):
+        import time
+
+        text = (f"{self.O}x{self.C} " * 50000)
+        started = time.monotonic()
+        clean, spans = self.st.split_marks(text)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual((len(spans), clean[:4]), (50000, "x x "))
+
+    def test_spans_that_do_not_fit_the_reason_are_cut_and_bad_ones_ignored(self):
+        d = self.st.DROPPED_SPAN
+        self.assertEqual(self.st.drop_spans("abcdef", [[4, 99], [0, 1], "x", [2], [True, 3], [3, 2]]), f"{d}bcd{d}")
+
+    @staticmethod
+    def _storm_literals(pattern):
+        """Each alternative of a storm pattern as a list of lowercase characters, with
+        None standing for any one character. Only `.?` is expanded: any other regex
+        syntax fails here, so a new pattern written with it gets this test updated
+        rather than skipped."""
+        out = []
+        for alt in pattern.split("|"):
+            variants = [[]]
+            i = 0
+            while i < len(alt):
+                if alt.startswith(".?", i):
+                    variants = [v + extra for v in variants for extra in ([], [None])]
+                    i += 2
+                    continue
+                if alt[i] in ".*+?()[]{}^$\\":
+                    raise AssertionError(f"storm pattern {alt!r} uses regex syntax this test does not expand")
+                variants = [v + [alt[i].lower()] for v in variants]
+                i += 1
+            out.extend(variants)
+        return out
+
+    @classmethod
+    def _storm_overlaps(cls, word):
+        """Every way a storm pattern (classify's or health's) overlaps `word`: one that
+        starts with a suffix of it, ends with a prefix of it, sits inside it, or holds
+        it whole. Each is (the pattern's literal, how)."""
+        from eval_dashboard import health
+
+        token = list(word.lower())
+
+        def same(a, b):
+            return len(a) == len(b) and all(x is None or y is None or x == y for x, y in zip(a, b))
+
+        found = []
+        for regex in (classify.STORM_REASON_RE, health.STORM_REASON_RE):
+            for literal in cls._storm_literals(regex.pattern):
+                for k in range(1, min(len(token), len(literal)) + 1):
+                    if same(literal[:k], token[-k:]):
+                        found.append((literal, "starts with the end of the word"))
+                    if same(literal[-k:], token[:k]):
+                        found.append((literal, "ends with the start of the word"))
+                for at in range(len(token) - len(literal) + 1):
+                    if same(literal, token[at : at + len(literal)]):
+                        found.append((literal, "is inside the word"))
+                for at in range(len(literal) - len(token) + 1):
+                    if same(token, literal[at : at + len(token)]):
+                        found.append((literal, "holds the word"))
+        return found
+
+    def test_no_storm_pattern_overlaps_either_end_of_the_dropped_span_word(self):
+        # The word a dropped span becomes must not let wording run across it: no storm
+        # pattern may start with its end, end with its start, sit inside it or hold it
+        # whole. A new storm pattern that would overlap it fails here.
+        self.assertEqual(self._storm_overlaps(self.st.DROPPED_SPAN), [])
+        self.assertRegex(self.st.DROPPED_SPAN, r"^[a-z0-9][a-z0-9._@\[\]-]*$", "it must still read as a check name")
+
+    def test_the_overlap_guard_catches_the_old_word_and_a_pattern_that_holds_the_word(self):
+        # The guard itself, run on the word that joined "rajectory is empty", finds the
+        # overlap; and a pattern holding the word in its middle would be found too.
+        self.assertIn((list("trajectory is empty"), "starts with the end of the word"), self._storm_overlaps("case-text"))
+        from unittest import mock
+
+        holder = self._storm_literals("rate " + self.st.DROPPED_SPAN + " limit")
+        with mock.patch.object(classify, "STORM_REASON_RE", re.compile("rate " + self.st.DROPPED_SPAN + " limit")):
+            self.assertIn((holder[0], "holds the word"), self._storm_overlaps(self.st.DROPPED_SPAN))
+
+    def test_an_id_closing_the_note_early_does_not_join_the_dropped_span_into_storm_wording(self):
+        # The reviewer's case: an id with ")" ends the stored-report note early, and the
+        # text after it ("rajectory is empty") followed the dropped note's word, whose
+        # last letter completed "trajectory is empty". The spans path must read it no
+        # more as a storm than the reason without spans does.
+        reason = (
+            f"{self.GRADED}stored: acme/repo: no finding in its document has an id containing ['cve-1'] "
+            "(its finding ids: a)rajectory is empty)"
+        )
+        start = len(self.GRADED)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), classify.REP_FAIL)
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason, "case_spans": [[start, start + 6]]}), classify.REP_FAIL)
 
 
 if __name__ == "__main__":

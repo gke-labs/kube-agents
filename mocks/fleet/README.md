@@ -3,7 +3,8 @@
 `mocks/fleet` is a scale-test fixture: one process that stands in for a fleet of GKE clusters and
 the Google Cloud and GitHub APIs around them. It lets the kube-agents control plane run against
 thousands of synthetic clusters without a GKE cluster or a GitHub repository. An install never
-deploys it.
+deploys it. [`mock-fleet-scale-twin.md`](../../docs/designs/mock-fleet-scale-twin.md) has the design
+of the scale twin it is part of: the [mock LLM](../llm/README.md), the profiles and the runner.
 
 ## What it serves
 
@@ -18,6 +19,12 @@ these hosts:
   STS token endpoints, and the GCE metadata server.
 - `api.github.com`, `github.com` and `github.<cluster_domain>`: the GitHub REST API for issues,
   pull requests, comments, labels and search.
+
+The Container API also describes each real cluster that the config names under `host_clusters`,
+a map from a cluster name to the JSON of `gcloud container clusters describe`. The mock refuses an entry with an empty name or with no object. A get of that name
+at any location returns the JSON, and the list does not include the cluster. An install that sends its Container
+API calls to the mock reads its own host cluster this way
+([Put an install behind the mocks](../../docs/designs/mock-fleet-scale-twin.md#put-an-install-behind-the-mocks)).
 
 A request for any other host, as a `CONNECT` or as a plain HTTP proxy request, gets `502`, and
 `mock_egress_unmocked_total` counts it. That includes a cluster name past the cluster count. Applying a
@@ -93,6 +100,6 @@ request has different text on `/issues/N` and `/pulls/N`, and search matches the
 go -C mocks/fleet test -race ./...
 ```
 
-`make verify` runs `go vet` and the tests of the module, and `make gosec` scans it.
+`make verify` runs `go build`, `go vet` and the tests of the module, and `make gosec` scans it.
 [`mock-fleet-test.yml`](../../.github/workflows/mock-fleet-test.yml) runs `gofmt`, `go vet`, gosec
 and the tests with the race detector on a pull request that touches the module.

@@ -94,7 +94,7 @@ func TestAnOptionClickOnTheSessionRouteWithNoKeptReportStartsNothing(t *testing.
 				t.Fatalf("the conversation got %q, want the one refusal line alone", got)
 			}
 			if lib.ThreadKeyedConversation(tc.conv) {
-				if got, _, ok := r.g.reports.latest(tc.conv); !ok || got != clickTestSecondReport {
+				if got, _, ok := r.g.reports.latest(tc.conv); !ok || got.text != clickTestSecondReport {
 					t.Fatalf("the thread's kept report after the refusal = %q %v, want it kept", got, ok)
 				}
 			}

@@ -587,6 +587,73 @@ func TestTheEventReportsBucketIsCountedAndProvisionedOnUpgrade(t *testing.T) {
 	}
 }
 
+// An upgrade onto the release that adds SCHEDULED_RUN_STEPS and
+// EVENT_RUN_STEPS: the bus the older provision Job made has every stream but
+// the two new buckets, so BusStreamsPresent reads them missing, the Job runs
+// again and creates them, and the condition goes True counting them.
+func TestTheRunStepsBucketsAreCountedAndProvisionedOnUpgrade(t *testing.T) {
+	added := []string{a2aKVStreamPrefix + a2aScheduledRunStepsBucket, a2aKVStreamPrefix + a2aEventRunStepsBucket}
+	for _, s := range added {
+		if !slices.Contains(a2aProvisionedStreams, s) {
+			t.Fatalf("a2aProvisionedStreams has no %s", s)
+		}
+	}
+	agent := busStreamsAgent(1)
+	rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobComplete))
+	rig.serve(1, allStreamsBut(added...)...)
+	for range 3 {
+		rig.poll()
+	}
+	c := rig.condition()
+	if c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v, want False naming both new buckets", c)
+	}
+	for _, s := range added {
+		if !strings.Contains(c.Message, s) {
+			t.Fatalf("condition = %+v, want False naming %s", c, s)
+		}
+	}
+	if rig.jobExists() {
+		t.Fatalf("the completed provision Job is still there; the new buckets would never be made")
+	}
+	rig.recreateJob(batchv1.JobComplete)
+	rig.serve(1, a2aProvisionedStreams...)
+	rig.poll()
+	c = rig.condition()
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, fmt.Sprintf("All %d streams", len(a2aProvisionedStreams))) {
+		t.Fatalf("condition after the re-run = %+v, want True counting all %d", c, len(a2aProvisionedStreams))
+	}
+}
+
+// An upgrade onto the release that adds user-memory: the bus
+// the older provision Job made has every stream but the new bucket, so the
+// walk's gate (BusStreamsPresent) reads it missing, the Job runs again and
+// creates it, and the condition goes True counting it.
+func TestTheUserMemoryBucketIsCountedAndProvisionedOnUpgrade(t *testing.T) {
+	if !slices.Contains(a2aProvisionedStreams, a2aKVStreamPrefix+a2aUserMemoryBucket) {
+		t.Fatalf("a2aProvisionedStreams has no %s%s", a2aKVStreamPrefix, a2aUserMemoryBucket)
+	}
+	agent := busStreamsAgent(1)
+	rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobComplete))
+	rig.serve(1, allStreamsBut(a2aKVStreamPrefix+a2aUserMemoryBucket)...)
+	for range 3 {
+		rig.poll()
+	}
+	if c := rig.condition(); c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, a2aKVStreamPrefix+a2aUserMemoryBucket) {
+		t.Fatalf("condition = %+v, want False naming %s%s", c, a2aKVStreamPrefix, a2aUserMemoryBucket)
+	}
+	if rig.jobExists() {
+		t.Fatalf("the completed provision Job is still there; the new bucket would never be made")
+	}
+	rig.recreateJob(batchv1.JobComplete)
+	rig.serve(1, a2aProvisionedStreams...)
+	rig.poll()
+	c := rig.condition()
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, fmt.Sprintf("All %d streams", len(a2aProvisionedStreams))) {
+		t.Fatalf("condition after the re-run = %+v, want True counting all %d", c, len(a2aProvisionedStreams))
+	}
+}
+
 // TASKS has the two fixed durables, and their readers don't recreate them on
 // their own: once TASKS is back, both clients running since before the loss
 // are restarted, once.

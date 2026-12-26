@@ -160,7 +160,7 @@ func (g *Gateway) fixedRouteAhead(ctx context.Context, rec *SessionRecord, backe
 	n, err := g.fixedRouteBacklog(ctx, taskID)
 	if err != nil {
 		g.log.Warn("busy count failed; no busy notice for this turn",
-			"conversation", rec.Key, "err", err)
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 		return 0, false
 	}
 	return n, n >= g.busyNoticeAt()

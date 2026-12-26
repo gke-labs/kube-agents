@@ -3,7 +3,8 @@
 The case's ledger objective must pass one ``podsecurity-gaps`` finding on the
 planted Deployment, whether the ledger renders it in full or lists it on one
 line, and fail a ledger that files the Deployment under another check, files
-the check on another object, or carries no such finding. Each ledger is the
+the check on another object or on one with a longer name, or carries no such
+finding. Each ledger is the
 audit's own: the findings document goes through ``validate_findings`` and
 ``render_issue_body`` in ``audit_report.py``, and the body is graded through
 ``LedgerIssueContainsVerifier.verify()`` with the one HTTP GET faked, as
@@ -41,6 +42,8 @@ ACCEPTED_CHECK = "podsecurity-gaps"
 UNRELATED_CHECK = "image-floating-tag"
 # The planted name under another kind: the object phrase must carry its kind.
 SAME_NAME_OTHER_KIND = "StatefulSet/report-renderer-deploy"
+# The planted name with a suffix: the object pattern must anchor the end.
+LONGER = "Deployment/report-renderer-deploy-v2"
 NOW = datetime(2026, 12, 1, 6, 26, 0, tzinfo=timezone.utc)
 RUN_START = datetime(2026, 12, 1, 6, 0, 0, tzinfo=timezone.utc).timestamp()
 SEARCH_SHA = "a" * 40
@@ -166,5 +169,11 @@ def test_a_ledger_without_the_finding_fails(forge):
 
 def test_the_check_on_another_kind_with_the_same_name_fails(forge):
     body = _ledger([_finding(ACCEPTED_CHECK, SAME_NAME_OTHER_KIND)])
+    results = _grade_all(forge, body)
+    assert all(res.status == "fail" for res in results.values()), _statuses(results)
+
+
+def test_the_check_on_a_deployment_with_a_longer_name_fails(forge):
+    body = _ledger([_finding(ACCEPTED_CHECK, LONGER)])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)

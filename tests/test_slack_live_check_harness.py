@@ -1362,7 +1362,7 @@ class UnitTest(unittest.TestCase):
         self.assertIn("g.post(rec.Key, ackSteerSession)", gateway)
         self.assertIn("g.post(rec.Key, ackSteerQueued)", gateway)
         self.assertIn('line := fmt.Sprintf("%s **%s**", icon, label)', relay)
-        self.assertIn('line := fmt.Sprintf("%s **%s**", icon, state)', relay)
+        self.assertIn('line := fmt.Sprintf("%s **%s**", terminalGlyph(state), state)', relay)
         self.assertEqual(relay.count('line += " — " + progress'), 2)
         for state, icon in harness.STATUS_ICONS.items():
             const = "lib.State" + "".join(part.capitalize() for part in state.split("-"))

@@ -1806,6 +1806,9 @@ class TestCompare(StoreTestCase):
             ["prod-us-east: host-namespace", "prod-us-east: hostpath-mount"],
         )
         self.assertEqual(payload["live"]["checks_short"]["total"], 0)
+        # Covered is ran plus not applicable, over every audited cluster (#10249).
+        self.assertEqual(payload["canary"]["checks_covered"], 1)
+        self.assertEqual(payload["live"]["checks_covered"], 3)
 
     def test_a_cluster_both_runs_skipped_is_not_short(self):
         skipped = [{"cluster": "dr-west", "reason": "unreachable"}]

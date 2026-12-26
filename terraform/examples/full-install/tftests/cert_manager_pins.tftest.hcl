@@ -85,7 +85,7 @@ run "a_default_install_pulls_each_cert_manager_image_by_tag_and_digest" {
   }
 }
 
-# Helm fetches the same chart for 1.21.3 as for v1.21.3, so the version
+# Helm fetches the same chart for 1.21.4 as for v1.21.4, so the version
 # written without the v gets the pins too.
 run "the_pinned_version_without_its_v_gets_the_pins" {
   command = apply

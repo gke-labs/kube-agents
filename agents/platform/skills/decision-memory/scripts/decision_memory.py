@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -124,6 +125,10 @@ EXTERNAL_DOC_STATUS_MAP = {
 }
 SEVERITIES = ("block", "warn", "info")
 VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", "absent", "present", "regex")
+VALUELESS_OPS = ("absent", "present")
+TEXT_GUARD_PATH = "$text"
+EXPECT_BASE_FIELDS = ("file", "path", "op")
+EXPECT_VALUE_FIELDS = ("file", "path", "op", "value")
 SKIP_FILENAMES = frozenset({"index.md", "log.md", "readme.md", "template.md", "state_of_being.md"})
 SKIP_EXTERNAL_DOC_FILENAMES = SKIP_FILENAMES | frozenset({"0000-template.md"})
 RECORD_STRATEGY = "record"
@@ -140,6 +145,7 @@ MAX_CONTEXT_LENGTH = 200
 MAX_SEMANTIC_TEXT_SNIPPET = 160
 MAX_COMMIT_BODY_SNIPPET = 600
 MAX_SLUG_LENGTH = 60
+ISO_DATE_LENGTH = 10  # "YYYY-MM-DD", the prefix of a forge timestamp that --since compares
 COMMIT_SHORT_SHA_LENGTH = 12
 DEFAULT_VCS_ROOT = "/opt/data/scratch/vcs"
 DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
@@ -1004,15 +1010,21 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         if exp is not None and not isinstance(exp, dict):
             errs.append("guard.expect must be a mapping")
         elif exp:
-            req_keys = ("file", "path", "op") if exp.get("op") in ("absent", "present") else ("file", "path", "op", "value")
-            if not all(k in exp for k in req_keys):
-                errs.append("guard.expect needs file, path, op, value")
+            op = exp.get("op")
+            req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+            missing_value = op not in VALUELESS_OPS and exp.get("value") is None
+            if not all(k in exp for k in req_fields) or missing_value:
+                errs.append(f"guard.expect needs {', '.join(req_fields)}")
             else:
-                if exp.get("op") not in VALID_OPS:
+                if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+                    errs.append("guard.expect.file must be a non-empty string")
+                if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+                    errs.append("guard.expect.path must be a non-empty string")
+                if op not in VALID_OPS:
                     errs.append(f"guard.expect.op must be one of {VALID_OPS}")
-                if exp.get("path") != "$text":
+                if isinstance(exp.get("path"), str) and exp["path"].strip() and exp["path"] != TEXT_GUARD_PATH:
                     try:
-                        _path_tokens(str(exp["path"]))
+                        _path_tokens(exp["path"])
                     except ValueError as exc:
                         errs.append(f"guard.expect.path is invalid: {exc}")
     raw_ev = rec.meta.get("evidence")
@@ -1095,7 +1107,7 @@ def load_records(repo: Path) -> List[Record]:
 def _plan_record_dirs(repo: Path) -> List[str]:
     """<root>/plan and <root>/plans for each knowledge root, as the curator's
     LoadPlanRecords finds them: the roots intent.yaml names (knowledge when it
-    names none), each with a trailing decision or lesson leaf dropped."""
+    names none or its decode fails, as on a list or mapping entry in paths), each with a trailing decision or lesson leaf dropped."""
     roots: List[str] = []
     intent_file = repo / ".kube-agents" / "intent.yaml"
     if intent_file.is_file():
@@ -1103,8 +1115,11 @@ def _plan_record_dirs(repo: Path) -> List[str]:
             loaded = yaml.safe_load(intent_file.read_text(encoding="utf-8", errors="replace"))
         except yaml.YAMLError:
             loaded = None
-        if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
-            for raw_p in loaded["paths"]:
+        paths = loaded.get("paths") if isinstance(loaded, dict) else None
+        # The curator decodes paths into []string, so a list or mapping entry fails the file,
+        # which reads as knowledge.
+        if isinstance(paths, list) and not any(isinstance(raw_p, (list, dict)) for raw_p in paths):
+            for raw_p in paths:
                 # In intentRoots' order: trim, then the ".." guard and the
                 # leaf strip on that raw string; only the joined directory
                 # is cleaned below, as filepath.Join cleans it.
@@ -1559,7 +1574,7 @@ def compare(actual: Any, op: str, expected: Any) -> bool:
         return actual is None
     if op == "present":
         return actual is not None
-    if actual is None:
+    if actual is None or expected is None:
         return False
     if op == "regex":
         return bool(re.search(str(expected), str(actual), re.M | re.S))
@@ -1624,14 +1639,16 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
                    scope_resources: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Evaluate a guard over {path: content}. One result per matching document."""
     results = []
-    op = expect["op"]
+    op = str(expect["op"])
     path_expr = str(expect["path"])
+    file_glob = str(expect["file"])
+    expected = expect.get("value")
     for fpath, content in sorted(files.items()):
-        if not _match_glob(str(expect["file"]), fpath):
+        if not _match_glob(file_glob, fpath):
             continue
-        if path_expr == "$text":
+        if path_expr == TEXT_GUARD_PATH:
             results.append({"file": fpath, "actual": "<text>",
-                            "ok": compare(content, op, expect["value"])})
+                            "ok": compare(content, op, expected)})
             continue
         try:
             docs = [d for d in yaml.safe_load_all(content) if d is not None]
@@ -1654,12 +1671,28 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
                 docs = applicable
         for doc in docs:
             actual = yaml_get(doc, path_expr)
-            if actual is None and op not in ("absent", "present"):
+            if actual is None and op not in VALUELESS_OPS:
                 results.append({"file": fpath, "actual": None, "ok": False})
                 continue
             results.append({"file": fpath, "actual": actual,
-                            "ok": compare(actual, op, expect["value"])})
+                            "ok": compare(actual, op, expected)})
     return results
+
+
+def _expect_signature(exp: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    op = str(exp["op"])
+    if op in VALUELESS_OPS:
+        return (op, None)
+    val = exp.get("value")
+    return (op, None if val is None else str(val))
+
+
+def _format_expect(exp: Dict[str, Any]) -> str:
+    op = str(exp["op"])
+    val = exp.get("value")
+    if op in VALUELESS_OPS or val is None:
+        return op
+    return f"{op} {val}"
 
 
 # --------------------------------------------------------------------------
@@ -2824,16 +2857,24 @@ def _guard_passes_on_head(repo: Path, guard: Dict[str, Any], resources: List[str
     exp = (guard or {}).get("expect")
     if not isinstance(exp, dict):
         return False
-    if not all(k in exp for k in ("file", "path", "op", "value")):
+    op = exp.get("op")
+    req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+    if not all(k in exp for k in req_fields):
         return False
-    if exp.get("op") not in VALID_OPS:
+    if op not in VALUELESS_OPS and exp.get("value") is None:
         return False
-    if exp.get("path") != "$text":
+    if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+        return False
+    if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+        return False
+    if op not in VALID_OPS:
+        return False
+    if exp["path"] != TEXT_GUARD_PATH:
         try:
-            _path_tokens(str(exp["path"]))
+            _path_tokens(exp["path"])
         except ValueError:
             return False
-    matched_files = worktree_files(repo, [str(exp["file"])])
+    matched_files = worktree_files(repo, [exp["file"]])
     if not matched_files:
         return False
     results = evaluate_guard(exp, matched_files, resources)
@@ -3113,11 +3154,13 @@ def cmd_dream(a) -> Dict[str, Any]:
     # what decides which one is "the fact" — precedence has to be written down.
     guarded: Dict[Tuple[str, str], List[Record]] = {}
     for rec in records:
+        if rec.status != STATUS_ACTIVE or validate_record(rec):
+            continue
         exp = rec.guard.get("expect")
-        if rec.status == "active" and isinstance(exp, dict) and exp.get("file") and exp.get("path"):
-            guarded.setdefault((exp["file"], exp["path"]), []).append(rec)
+        if isinstance(exp, dict) and exp.get("file") and exp.get("path") and exp.get("op"):
+            guarded.setdefault((str(exp["file"]), str(exp["path"])), []).append(rec)
     for (fglob, fpath), recs in sorted(guarded.items()):
-        exps = {(r.guard["expect"]["op"], str(r.guard["expect"]["value"])) for r in recs}
+        exps = {_expect_signature(r.guard["expect"]) for r in recs}
         if len(recs) > 1 and len(exps) > 1:
             linked = any(
                 o.id in (r.meta.get("supersedes") if isinstance(r.meta.get("supersedes"), list) else [])
@@ -3129,7 +3172,7 @@ def cmd_dream(a) -> Dict[str, Any]:
                 report["conflicts"].append({
                     "file": fglob, "path": fpath,
                     "records": [{"id": r.id, "date": str(r.meta.get("date", "")),
-                                 "expect": f"{r.guard['expect']['op']} {r.guard['expect']['value']}"}
+                                 "expect": _format_expect(r.guard["expect"])}
                                 for r in recs],
                     "proposal": f"newest is {newest.id}; propose it supersede the others, or narrow their scopes"})
     groups: Dict[str, List[Record]] = {}
@@ -3138,7 +3181,7 @@ def cmd_dream(a) -> Dict[str, Any]:
             continue
         keys = [f"check:{c}" for c in rec.scope["checks"]]
         exp = rec.guard.get("expect")
-        if exp:
+        if isinstance(exp, dict) and isinstance(exp.get("path"), str) and exp["path"].strip():
             keys.append(f"field:{exp['path']}")
         for k in keys:
             groups.setdefault(k, []).append(rec)
@@ -3415,8 +3458,27 @@ def _load_vcs_client() -> Any:
     return vcs_client
 
 
-def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client."""
+def _vcs_fetch_all(
+    repo: Path,
+    repo_spec: str,
+    cutoff_date: Optional[str] = None,
+    deadline: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client.
+
+    Each closed, unmerged proposal costs a ``proposal-view`` and an ``identity``
+    call per new comment author, so the views, not the listing, spend the forge
+    quota. They stop at the two bounds ``cmd_bootstrap`` applies after the walk:
+    ``cutoff_date`` (``--since``) and ``deadline`` (``--budget-minutes``, a
+    ``time.monotonic`` value). No record reads a skipped view: a proposal outside
+    the window is dropped before the records are built, and past the deadline the
+    record loop stops at its first proposal. For the same forge answers, a run
+    that ends inside the budget therefore writes the same records with or without
+    the skips; a run the budget cuts short spends less of it on the walk, so its
+    record loop can reach more proposals. The listing stays unbounded (at most 20
+    pages), because a proposal merged inside the window can sit behind older ones
+    in the forge's order.
+    """
     vc = _load_vcs_client()
     prs: List[Dict[str, Any]] = []
     seen_nums = set()
@@ -3470,7 +3532,12 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
         pr = _normalize_proposal(raw_pr, by_pr, by_sha)
         is_closed_unmerged = not pr.get("merged_at") and pr.get("state") == "closed"
         is_eval_noise = bool(re_eval_noise.search(f"{pr.get('title', '')} {pr.get('body', '')}"))
-        if is_closed_unmerged and (int(pr["number"]) in referenced_rejected or not is_eval_noise):
+        if (
+            is_closed_unmerged
+            and (int(pr["number"]) in referenced_rejected or not is_eval_noise)
+            and _in_since_window(pr, cutoff_date)
+            and (deadline is None or time.monotonic() <= deadline)
+        ):
             try:
                 view = vc.forge(
                     "proposal-view",
@@ -3528,6 +3595,12 @@ def _parse_since_cutoff(since_spec: Optional[str]) -> Optional[str]:
     return None
 
 
+def _in_since_window(pr: Dict[str, Any], cutoff_date: Optional[str]) -> bool:
+    """Whether ``bootstrap --since`` keeps ``pr``: dated by its merge, else its creation; an undated one stays."""
+    when = pr.get("merged_at") or pr.get("created_at")
+    return not cutoff_date or not when or str(when)[:ISO_DATE_LENGTH] >= cutoff_date
+
+
 def _infer_quota_ceiling(repo: Path, target_file: str, comments_and_body: str) -> Tuple[str, str]:
     """Infer ResourceQuota ceiling field and value from the target YAML or reviewer comments."""
     if target_file and (repo / target_file).is_file():
@@ -3548,9 +3621,9 @@ def _infer_quota_ceiling(repo: Path, target_file: str, comments_and_body: str) -
 
 def cmd_bootstrap(a) -> Dict[str, Any]:
     """First Two Hours Bootstrap: harvest historical PRs/MRs, reverts, rejected proposals, and issues."""
-    import time
-    t_start = time.monotonic()
     budget_sec = float(getattr(a, "budget_minutes", 120) or 120) * 60.0
+    # One deadline for the walk's views and the record loop, so the two stop together.
+    deadline = time.monotonic() + budget_sec
     cutoff_date = _parse_since_cutoff(getattr(a, "since", None))
 
     repo = _resolve_repo_dir(a.repo)
@@ -3560,15 +3633,9 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
         prs = [_normalize_proposal(p, by_pr, by_sha) for p in json.loads(Path(a.prs_json).read_text(encoding="utf-8"))]
         issues = [_normalize_issue(i) for i in json.loads(Path(a.issues_json).read_text(encoding="utf-8"))]
     else:
-        prs, issues = _vcs_fetch_all(repo, gh_repo)
+        prs, issues = _vcs_fetch_all(repo, gh_repo, cutoff_date=cutoff_date, deadline=deadline)
 
-    prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE]
-    if cutoff_date:
-        prs = [
-            p for p in prs
-            if not (p.get("merged_at") or p.get("created_at"))
-            or str(p.get("merged_at") or p.get("created_at"))[:10] >= cutoff_date
-        ]
+    prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE and _in_since_window(p, cutoff_date)]
     pr_by_num = {int(p["number"]): p for p in prs}
     issue_by_num = {int(i["number"]): i for i in issues}
 
@@ -3623,7 +3690,7 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
 
     # Sort PRs chronologically by number
     for pr in sorted(prs, key=lambda x: int(x["number"])):
-        if (time.monotonic() - t_start) > budget_sec:
+        if time.monotonic() > deadline:
             break
         num = int(pr["number"])
         title = pr.get("title") or ""
@@ -4136,6 +4203,9 @@ def cmd_runbook(a) -> Dict[str, Any]:
         )
     except ValueError as exc:
         return {"error": str(exc), "exit_code": runbook_lookup.EXIT_INVALID_ARGS}
+    if not getattr(a, "all_repositories", False):
+        # Over a long list the quiet repositories are counted, not listed.
+        result = runbook_lookup.summarize_searched_repos(result)
     result["markdown"] = runbook_lookup.render_markdown(result)
     return result
 
@@ -4192,6 +4262,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--limit", type=int, default=DEFAULT_RUNBOOK_LIMIT)
     p.add_argument("--as-of", default=None, help="Optional UTC date override (YYYY-MM-DD)")
     p.add_argument("--markdown", action="store_true", help="print only the markdown summary")
+    p.add_argument("--all-repositories", action="store_true",
+                   help="print a searched_repos row for every repository, however many were searched")
     p = sub.add_parser("from-outcome")
     p.add_argument("outcome", help="outcome JSON file")
     p.add_argument("--write", action="store_true")

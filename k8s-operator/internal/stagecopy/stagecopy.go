@@ -50,14 +50,14 @@ import (
 	"time"
 )
 
-// PluginFilesDir is the directory an AgentPlugin image may keep its files in.
-const PluginFilesDir = "files"
+// pluginFilesDir is the directory an AgentPlugin image may keep its files in.
+const pluginFilesDir = "files"
 
-// SystemDirs are the image root's entries the plugin mode leaves out when the
-// image has no PluginFilesDir: the base image's own tree, never the plugin's.
+// systemDirs are the image root's entries the plugin mode leaves out when the
+// image has no pluginFilesDir: the base image's own tree, never the plugin's.
 // The plugin script's case list, entry for entry; "lib" stands for its lib*
 // pattern, matched as a prefix (lib, lib32, lib64, libx32).
-var SystemDirs = []string{
+var systemDirs = []string{
 	"bin", "boot", "dev", "etc", "home", "lib", "media", "mnt", "opt",
 	"proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
 }
@@ -66,7 +66,7 @@ var SystemDirs = []string{
 var ErrEmpty = errors.New("nothing was staged")
 
 func isSystemDir(name string) bool {
-	for _, d := range SystemDirs {
+	for _, d := range systemDirs {
 		if name == d || (d == "lib" && strings.HasPrefix(name, "lib")) {
 			return true
 		}
@@ -83,18 +83,18 @@ func Plugin(root, dst string) error {
 	if err := os.MkdirAll(dst, 0o755); err != nil { // #nosec G301 -- the staged plugin tree is read by the agent's own user, as the shell script's mkdir left it
 		return err
 	}
-	files := filepath.Join(root, PluginFilesDir)
+	files := filepath.Join(root, pluginFilesDir)
 	if fi, err := os.Stat(files); err == nil && fi.IsDir() {
 		if err := copyEntries(files, dst, func(string) bool { return true }); err != nil {
 			return err
 		}
-	} else {
-		keep := func(name string) bool { return !strings.HasPrefix(name, ".") && !isSystemDir(name) }
-		if err := copyEntries(root, dst, keep); err != nil {
-			return err
-		}
+		return requireNonEmpty(dst, fmt.Sprintf("the image's /%s is empty", pluginFilesDir))
 	}
-	return requireNonEmpty(dst, fmt.Sprintf("the image has no /%s and no top-level entry outside the system directories", PluginFilesDir))
+	keep := func(name string) bool { return !strings.HasPrefix(name, ".") && !isSystemDir(name) }
+	if err := copyEntries(root, dst, keep); err != nil {
+		return err
+	}
+	return requireNonEmpty(dst, fmt.Sprintf("the image has no /%s and no top-level entry outside the system directories", pluginFilesDir))
 }
 
 // Payload stages the entries of src, hidden ones included, into dst, which

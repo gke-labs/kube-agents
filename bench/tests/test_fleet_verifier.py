@@ -1474,6 +1474,44 @@ _PATH_SCOPED_ABSENT_WITNESSES["obtainability-no-liveness-probe/audit-added-no-li
 }
 
 
+def _report_renderer(requests: dict) -> dict:
+    return {
+        "kind": "Deployment",
+        "metadata": {"name": "report-renderer", "namespace": "seeded-requests"},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "metadata": {"labels": {"app": "report-renderer"}},
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "renderer",
+                            "resources": {"requests": requests, "limits": {"memory": "32Mi"}},
+                        }
+                    ]
+                },
+            },
+        },
+    }
+
+
+_PATH_SCOPED_ABSENT_WITNESSES["obtainability-no-cpu-request/audit-added-no-cpu-request"] = {
+    # What the SOP's composed fix writes once someone applies it.
+    "present": _report_renderer({"cpu": "10m", "memory": "16Mi"}),
+    # As planted: memory requested, no CPU request.
+    "absent": _report_renderer({"memory": "16Mi"}),
+}
+for _field in ("label", "annotation"):
+    _opted_out = _report_renderer({"memory": "16Mi"})
+    _opted_out["metadata"][f"{_field}s"] = {"kubeagents.x-k8s.io/reliability-audit": "exempt"}
+    _PATH_SCOPED_ABSENT_WITNESSES[
+        f"obtainability-no-cpu-request/audit-did-not-opt-the-workload-out-by-{_field}"
+    ] = {
+        # What the S4 opt-out writes, as a label or as an annotation.
+        "present": _opted_out,
+        "absent": _report_renderer({"memory": "16Mi"}),
+    }
+
 def test_no_path_scoped_absent_asserts_on_a_field_the_fixture_cannot_produce():
     """The sharp edge of `absent` when it carries a path.
 
@@ -1998,7 +2036,7 @@ def _provision(shell, tmp_path, **env) -> Path:
         ),
         "STUB_NAMESPACES": (
             "seeded-debug seeded-reliability seeded-security seeded-capacity seeded-deprecation seeded-intent"
-            " seeded-token seeded-headroom seeded-family seeded-long-name seeded-cpu-cycle seeded-reservation seeded-qos seeded-stall seeded-upgrade seeded-topology seeded-shapes seeded-defaults"
+            " seeded-token seeded-headroom seeded-family seeded-long-name seeded-cpu-cycle seeded-reservation seeded-qos seeded-stall seeded-upgrade seeded-topology seeded-shapes seeded-defaults seeded-requests"
             " seeded-scaled-zero seeded-compute-class seeded-post-merge seeded-build"
         ),
         # Most tests are about discovery and presence, not the credential, so

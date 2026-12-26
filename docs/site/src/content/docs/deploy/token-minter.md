@@ -6,7 +6,7 @@ sidebar:
 ---
 
 :::note
-Only an install whose GitOps repository is on GitHub uses Minty. A GitLab, Gitea or Bitbucket install has no GitHub App, no token minter and no Cloud KMS key: the credential broker holds the forge's access token in a Kubernetes Secret. See [GitLab as the GitOps forge](/kube-agents/install/gitlab/), [Gitea as the GitOps forge](/kube-agents/install/gitea/) and [Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/).
+Only an install whose GitOps repository is on GitHub uses Minty. A GitLab, Gitea or Bitbucket install has no GitHub App, no token minter and no Cloud KMS key: the credential broker holds the forge's access token in a Kubernetes Secret. See [GitLab as the GitOps forge](/install/gitlab/), [Gitea as the GitOps forge](/install/gitea/) and [Bitbucket as the GitOps forge](/install/bitbucket/).
 :::
 
 Minty is the GitHub Token Minter — an in-cluster service that mints short-lived (1-hour) repository-scoped GitHub App installation tokens on demand for the Platform Agent's `submit-suggestion`, `fleet-audit`, and `github-issue-resolver` skills, and read-only tokens for the credential broker's own clones of the repositories registered as context. The GitHub App's private key never leaves GCP KMS.
@@ -31,9 +31,18 @@ Create the repo under an organization, or transfer an existing one into it. A fr
 
 ## Single-organization scoping boundary
 
-Minty's rule ConfigMap is mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered under `managed_repos` in the `gitops-state` ConfigMap must belong to this primary organization, and so must the repositories registered under its `context_repos` and `project_repos` keys. The operator renders one `<repo>.yaml` policy per same-organization repository, listing that repository alone, and the credential broker mints a write token per repository to match. A policy listing every managed repository would grow the ConfigMap with the square of the count, past the API server's object size limit.
+Minty's rule ConfigMaps are mounted in-container at `/etc/minty/<GITHUB_ORG>`. A single PlatformAgent instance and its associated Minty deployment manage multiple repositories within the primary GitHub Organization where the GitHub App is installed. Additional repositories registered under `managed_repos` in the `gitops-state` ConfigMap must belong to this primary organization, and so must the repositories registered under its `context_repos` and `project_repos` keys. The operator renders one `<repo>.yaml` policy per same-organization repository, listing that repository alone, and the credential broker mints a write token per repository to match. A policy listing every managed repository would grow the ConfigMap with the square of the count, past the API server's object size limit.
 
-Even one key per repository grows the ConfigMap by roughly 0.8 KB each. Past 75% of the API server's limits (1 MiB of data, 256 KiB of annotations), the PlatformAgent carries the `MinterPolicyNearLimit` condition. Past a limit, a repository the ConfigMap holds no policy for yet gets none, and `Degraded` reads `MinterPolicyOverLimit` with the count. The policies it holds are still pruned, and are rewritten too unless the rewrites would not fit either.
+Even one key per repository takes roughly 0.8 KB, and one ConfigMap holds at most 1 MiB of data and 256 KiB of annotations. So the policies are spread across nine ConfigMaps, which Minty reads through one projected volume:
+
+- `github-token-minter-config`, shard 0, holds `default.yaml` and, while it has room, every repository's policy, exactly as a single ConfigMap held them before.
+- `github-token-minter-config-1` to `-8`, the hashed shards, each hold the policies of the repositories whose name (in lower case) hashes to them, about one in eight. A policy on shard 0 and on its hashed shard has the same bytes on both, so the order Minty reads them in changes nothing.
+
+The chart and the Kustomize manifests render the hashed shards with no data, and the operator fills them: chart-rendered, operator-filled. An upgrade keeps what the operator wrote. A Helm rollback to a release without them deletes them, so no copy outlives the operator that keeps it in step, and the next upgrade renders them empty again. A Kustomize install going back to such a release deletes them by hand, in the namespace it applied to: `kubectl delete configmap -n kubeagents-system github-token-minter-config-1 github-token-minter-config-2 github-token-minter-config-3 github-token-minter-config-4 github-token-minter-config-5 github-token-minter-config-6 github-token-minter-config-7 github-token-minter-config-8`.
+
+After a rollback, either way, the repositories past shard 0's room (about 1,300) have no policy again, since the older release reads shard 0 alone and withholds them there. The operator writes only the policies it tracks on a hashed shard, and removes any other key there, so edit shard 0's `default.yaml`, never a hashed shard.
+
+That holds about 10,000 repositories. Past 75% of the API server's limits on the ConfigMap that bounds what Minty serves (shard 0 while Minty reads it alone, else the fullest hashed shard), the PlatformAgent carries the `MinterPolicyNearLimit` condition. Past a limit, a repository that ConfigMap holds no policy for yet gets none, and `Degraded` reads `MinterPolicyOverLimit` with the count. If a hashed shard the minter reads is missing, the repositories only it would serve get none, and `Degraded` reads `MinterPolicyShardMissing` with its name. The policies it holds are still pruned, and are rewritten too unless the rewrites would not fit either.
 
 ## Read-only tokens for context repositories
 
@@ -70,7 +79,7 @@ When the install's GitHub forge is at a GitHub Enterprise Server host, Minty min
 
 ## Behind an outbound proxy
 
-With [`platformAgent.proxy`](/kube-agents/operator/platformagent-crd/#specproxy) set, the chart gives Minty the proxy variables, adds the rules in `platformAgent.proxy.egress` to its NetworkPolicy, and, with `caBundleRef`, mounts the proxy's CA at `/etc/kube-agents/outbound-ca/ca.crt` and adds that directory to `SSL_CERT_DIR`. Minty's outside calls then go through the proxy, and the proxy must admit these hosts: `api.github.com` (or the GitHub Enterprise Server host), `cloudkms.googleapis.com`, and `accounts.google.com` and `www.googleapis.com`, which it reads to verify the caller's Google token.
+With [`platformAgent.proxy`](/operator/platformagent-crd/#specproxy) set, the chart gives Minty the proxy variables, adds the rules in `platformAgent.proxy.egress` to its NetworkPolicy, and, with `caBundleRef`, mounts the proxy's CA at `/etc/kube-agents/outbound-ca/ca.crt` and adds that directory to `SSL_CERT_DIR`. Minty's outside calls then go through the proxy, and the proxy must admit these hosts: `api.github.com` (or the GitHub Enterprise Server host), `cloudkms.googleapis.com`, and `accounts.google.com` and `www.googleapis.com`, which it reads to verify the caller's Google token.
 
 Minty reads its key from Cloud KMS when it starts. If it cannot reach the proxy, or refuses its certificate, the new pods do not become ready and the rollout stops. At the default two replicas, one earlier pod keeps serving; with one replica, none does. The pod log names the cause.
 
@@ -171,7 +180,7 @@ On the other paths, Terraform owns these objects: the [`github-minter`](https://
 
    If you used other names in items 2 to 4, set `githubMinter.ksaName`, `githubMinter.gsaName` and the `githubMinter.kms` values to match. When `appId` is empty, the chart renders no `github-app-credentials` Secret, and one with the key `app-id` must exist in the release namespace.
 
-   The `githubMinter` values configure the minter only. Declare the repositories for the agent in `platformAgent.integration.forges` and `repositories` ([`spec.integration`](/kube-agents/operator/platformagent-crd/#specintegration)). Without that declaration, the minter works and the agent has no GitOps repository.
+   The `githubMinter` values configure the minter only. Declare the repositories for the agent in `platformAgent.integration.forges` and `repositories` ([`spec.integration`](/operator/platformagent-crd/#specintegration)). Without that declaration, the minter works and the agent has no GitOps repository.
 
 7. A check. Wait for the minter with `kubectl rollout status deployment/github-token-minter -n kubeagents-system`. Then ask it for a token as [Manual testing](#manual-testing) shows, with your release namespace and the broker's ServiceAccount name in the commands. A 200 answer with a token shows that each item is in place for that repository.
 
@@ -206,7 +215,7 @@ That is why the install pre-provisions GSAs and Workload Identity bindings (the 
 
 An estate that grants cloud access to in-cluster workloads as `principal://` members can keep that model for everything except the GSA itself. The token the credential broker presents to Minty must be issued by `accounts.google.com` and carry a GSA's `email`, so the broker needs a GSA it can obtain an ID token for.
 
-Two routes reach one. The default is the GKE Workload Identity binding on the broker's ServiceAccount (`kubeagents-platform-agent` by default), which `kube-agents-iam` creates, with the `iam.gke.io/gcp-service-account` annotation the operator applies ([Security and IAM](/kube-agents/reference/security-and-iam/)). The other is `spec.security.workloadIdentityFederation`, under which the broker exchanges its projected token through a Workload Identity pool and impersonates the same GSA. That route adds a second `roles/iam.workloadIdentityUser` binding on the GSA, for the `principal://` member of the broker's ServiceAccount; the default binding and the annotation stay ([Credential isolation](/kube-agents/reference/credential-isolation/#running-the-shell-in-its-own-pod)). On either route the GSA needs no project role for minting: the rule checks its email, and Minty signs with its own identity.
+Two routes reach one. The default is the GKE Workload Identity binding on the broker's ServiceAccount (`kubeagents-platform-agent` by default), which `kube-agents-iam` creates, with the `iam.gke.io/gcp-service-account` annotation the operator applies ([Security and IAM](/reference/security-and-iam/)). The other is `spec.security.workloadIdentityFederation`, under which the broker exchanges its projected token through a Workload Identity pool and impersonates the same GSA. That route adds a second `roles/iam.workloadIdentityUser` binding on the GSA, for the `principal://` member of the broker's ServiceAccount; the default binding and the annotation stay ([Credential isolation](/reference/credential-isolation/#running-the-shell-in-its-own-pod)). On either route the GSA needs no project role for minting: the rule checks its email, and Minty signs with its own identity.
 
 ## The minter image
 
@@ -263,5 +272,5 @@ A 200 response whose body is the short-lived, repository-scoped GitHub installat
 
 ## Where to go next
 
-- [Declarative workflow](/kube-agents/concepts/declarative-workflow/) — the `submit-suggestion` skill that uses Minty.
+- [Declarative workflow](/concepts/declarative-workflow/) — the `submit-suggestion` skill that uses Minty.
 - [`k8s-operator/config/integrations/github/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/integrations/github/README.md) — the kustomize overlay's reference notes.

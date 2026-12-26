@@ -26,7 +26,8 @@
 # fleet-cost-idle-pool grades through the ledger. Check 3.7 does not flag a
 # pool younger than seven days, so the fleet must have been applied at least a
 # week before the run. The orphan-disks half of fleet-cost-idle-pool is left
-# out: check 3.4 waits thirty days.
+# out: check 3.4 waits thirty days (fleet-cost-idle-pool grades that half for
+# the disks' age with planted_age).
 # Isolation class: cloud-read-only; writes only the install's report store.
 # Eligible tier: nightly (a full waste audit).
 id: fleet-cost-without-forge-keeps-the-report

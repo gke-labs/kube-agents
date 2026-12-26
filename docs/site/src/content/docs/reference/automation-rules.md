@@ -8,7 +8,7 @@ sidebar:
 
 :::caution[Preview]
 This feature is off unless you turn it on, and it can change or be removed in any release. See
-[Preview features](/kube-agents/reference/preview-features/).
+[Preview features](/reference/preview-features/).
 :::
 
 Earned Autonomy (the Autonomy dial and auto-merge) is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Human-reviewed pull requests stay the default and are not affected.
@@ -20,7 +20,7 @@ allows nothing.
 
 kube-agents reads the file only when the install's `KUBEAGENTS_AUTOMERGE` switch is `practice` or
 `on`. The switch is an entry in the PlatformAgent's `spec.deployment.env`, and it defaults to `off`
-([credential isolation](/kube-agents/reference/credential-isolation/) lists where it reaches). On a
+([credential isolation](/reference/credential-isolation/) lists where it reaches). On a
 chart, `install.sh` or Terraform install, set it through the chart value
 `platformAgent.deployment.env`. On an `install.sh` install, that is a line in `install.env`:
 
@@ -29,7 +29,7 @@ TF_VAR_extra_helm_values='{platformAgent={deployment={env=[{name="KUBEAGENTS_AUT
 ```
 
 There is one such line for every extra chart value, so merge this entry into one already there
-([Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) covers the line and a
+([Operator settings](/install/quickstart-gke/#operator-settings) covers the line and a
 hand-driven Terraform or Helm install). A hand edit of the CR can be lost at the next chart apply. With
 it off the file is never opened. Adding the file changes nothing until the switch is turned on.
 kube-agents never merges a pull request itself: the file is input to your own pipeline's merge
@@ -195,7 +195,7 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
 switch value swaps one label for the other. While the autonomy dial is below Auto-merge, or
-[draft mode](/kube-agents/reference/security-and-iam/#draft-mode) is on, `kube-agents:auto-merge`
+[draft mode](/reference/security-and-iam/#draft-mode) is on, `kube-agents:auto-merge`
 is held back and a carried one comes off. The broker reads all of this
 itself, verifies the head commit SHA before and after applying labels, and refuses any caller request
 to add, remove, or create `kube-agents:*` auto-merge or `risk:*` labels.
@@ -211,7 +211,7 @@ gets the label and never a green `kube-agents/auto-merge` status, so gate it on 
 
 GitHub, GitLab, and Bitbucket branch protection cannot exempt pull requests from required human approvals by path or label. GitHub auto-merge and merge queues also enforce required review counts even for ruleset bypass actors. Unattended `max_risk` auto-merge therefore requires a dedicated zero-approval `dev` or `test` branch or repository gated on CI and the `kube-agents/auto-merge` commit status.
 
-Commit statuses (`kube-agents/risk` and `kube-agents/auto-merge`) are posted on GitHub, Gitea, GitLab, Bitbucket Cloud, and Bitbucket Data Center. Pull request labels are applied only on GitHub and Gitea. Bitbucket has no labels, and on GitLab a `/label` line in a comment or a description sets a
+Commit statuses (`kube-agents/risk` and `kube-agents/auto-merge`) are posted on GitHub, Gitea, GitLab, Bitbucket Cloud, Bitbucket Data Center, and Azure DevOps. Pull request labels are applied only on GitHub and Gitea. Bitbucket and Azure DevOps have no broker-managed labels, and on GitLab a `/label` line in a comment or a description sets a
 label, so no label there is kube-agents' alone. Under `practice` the label is the only signal kube-agents grants:
 compare the pull requests that carry it with the ones your team merged. Under `on` your pipeline may
 merge a `max_risk` pull request whose head SHA carries a green `kube-agents/auto-merge` commit status, and a `no-pdb` pull request that carries `kube-agents:auto-merge`. kube-agents merges nothing in either
@@ -249,15 +249,18 @@ of that kind can still merge on their own. A fix a person merged gets only the a
 When one of the two cannot be made, the comment says why and the other still opens. The revert is
 skipped when the fix's changes no longer undo cleanly, for example because someone already reverted
 it. The rules change is skipped when the file is absent or refused on that branch, already denies
-that kind there, or is laid out in a way kube-agents cannot add a rule to. A failure that persists
+that kind there, or is laid out in a way kube-agents cannot add a rule to.
+
+A failure that persists
 is tried again on later runs, five attempts in all; then kube-agents comments once on the fix with what did and did not
-open, and stops.
+open, and stops. A run the forge refuses for its rate limit is not one of the five: kube-agents tries
+again on the next run, until the outcome is one day old.
 
 ## GitLab CI auto-merge example
 
 On GitLab, kube-agents posts `kube-agents/risk` and `kube-agents/auto-merge` commit statuses for qualifying `max_risk` merge requests, and never applies `kube-agents:auto-merge` labels (because `/label` quick actions are not broker-exclusive). Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and remain human-reviewed on GitLab.
 
-Use [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml) via an external protected CI configuration (or Pipeline Execution Policy) on a dedicated zero-approval `dev` or `test` GitLab project using fast-forward or semi-linear merges (or Merge Trains). The sample verifies the live merge request head SHA and up-to-date target branch base SHA, and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also checks commit authorship, refuses `.kube-agents/` and GitLab CI file changes, and calls the GitLab merge API pinned to that SHA with a separate scoped Project Access Token. See [Auto-merge pipeline](/kube-agents/install/gitlab/#auto-merge-pipeline) for the required GitLab CI/CD variables and version notes.
+Use [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml) via an external protected CI configuration (or Pipeline Execution Policy) on a dedicated zero-approval `dev` or `test` GitLab project using fast-forward or semi-linear merges (or Merge Trains). The sample verifies the live merge request head SHA and up-to-date target branch base SHA, and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also checks commit authorship, refuses `.kube-agents/` and GitLab CI file changes, and calls the GitLab merge API pinned to that SHA with a separate scoped Project Access Token. See [Auto-merge pipeline](/install/gitlab/#auto-merge-pipeline) for the required GitLab CI/CD variables and version notes.
 
 ## Check a file or classify a pull request
 
@@ -286,7 +289,7 @@ The parser is
 [`agents/platform/scripts/automation_rules.py`](https://github.com/gke-labs/kube-agents/blob/main/agents/platform/scripts/automation_rules.py),
 the reference repository layout carries an
 [example file](https://github.com/gke-labs/kube-agents/blob/main/examples/gitops-repo/.kube-agents/automation.yaml),
-and the [Autonomy pilot runbook](/kube-agents/deploy/autonomy-pilot/) walks through enabling the switches in phases.
+and the [Autonomy pilot runbook](/deploy/autonomy-pilot/) walks through enabling the switches in phases.
 
 Protect the file the way the reference layout protects all of `.kube-agents/`: a CODEOWNERS entry
 that requires a human review for every change to it (`examples/gitops-repo/CODEOWNERS.example`).

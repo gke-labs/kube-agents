@@ -5,7 +5,9 @@ sidebar:
   order: 14
 ---
 
-A `ScheduleRunners` object names the A2A gateway that may write a person's AgentSchedules for them in its namespace. The operator writes one in each namespace that holds a PlatformAgent, named `kube-agents-schedule-runners`, and keeps it current as agents and their gateways come and go. It names the A2A gateway ServiceAccount, `<agent>-a2a-gateway`, of the namespace's active PlatformAgent alone: the oldest, the one the operator runs when a namespace holds more than one. It names it only while that gateway's Deployment and ServiceAccount are the agent's own, and none while the agent is being deleted. It never names the main agent pod's account, where the model runs. With no gateway to name, the list names no one:
+A `ScheduleRunners` object names the A2A gateway that may write a person's AgentSchedules for them in its namespace. The operator writes one in each namespace that holds a PlatformAgent, named `kube-agents-schedule-runners`, and keeps it current as agents and their gateways come and go. It names the A2A gateway ServiceAccount, `<agent>-a2a-gateway`, of the cluster's active PlatformAgent alone, and only in that agent's namespace: the oldest, the one the operator runs when the cluster holds more than one.
+
+A namespace whose agent is parked names no one. It names it only while that gateway's Deployment and ServiceAccount are the agent's own, and none while the agent is being deleted. It never names the main agent pod's account, where the model runs. With no gateway to name, the list names no one:
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -30,4 +32,4 @@ The policy's binding refuses every AgentSchedule write in a namespace that has n
 
 Only the operator. Its namespaced Role, in the install and profiles namespaces, is the only role that may write the kind (its ClusterRole only reads it), and no aggregated role grants it, so a namespace's admin can't list another identity. The operator watches the list, so an edit or a deletion requeues the namespace's agents, and their pass puts it back. It owns the object through an owner reference to each PlatformAgent object in the namespace, a terminating one included, so the object goes when the last of them does.
 
-[ScheduleRunners fields](/kube-agents/operator/schedulerunners-fields/) lists the field and its limits.
+[ScheduleRunners fields](/operator/schedulerunners-fields/) lists the field and its limits.

@@ -212,7 +212,7 @@ class TargetsFileTest(Base):
         targets = tool.load_targets()
         self.assertIn(TARGET, [t.address for t in targets])
         allow = fleet.load_allowlist(tool.ALLOW_FILE)
-        self.assertEqual([(entry.address, entry.standing) for entry in allow], [(GATE, True)], "the one update allowed until a change adds its entry")
+        self.assertEqual([(entry.address, entry.standing) for entry in allow], [(GATE, True), (SINK, True)], "the updates allowed until a change adds its entry")
 
     def test_a_resource_and_a_module_address_are_accepted(self):
         loaded = self._load([self._entry("google_pubsub_topic.stockout_alerts[0]"), self._entry(TARGET)])
@@ -350,6 +350,13 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self._refusals(["delete", "create"], GATE, committed), [tool.REFUSAL_DESTROY])
         verdicts = tool.judge([_change(["create"], TOPIC), _change(["update"], GATE)], committed)
         self.assertEqual([v.refusal for v in verdicts], [None, None])
+
+    def test_the_drift_audit_sink_is_updated_only_with_its_committed_entry(self):
+        self.assertEqual(self._refusals(["update"], SINK), [tool.REFUSAL_UPDATE])
+        committed = fleet._allowed(fleet.load_allowlist(tool.ALLOW_FILE))
+        self.assertEqual(self._refusals(["update"], SINK, committed), [None])
+        self.assertEqual(self._refusals(["update"], TOPIC, committed), [tool.REFUSAL_UPDATE])
+        self.assertEqual(self._refusals(["delete", "create"], SINK, committed), [tool.REFUSAL_DESTROY])
 
     def test_a_delete_or_a_replace_is_refused_whatever_the_allow_file_says(self):
         for actions in (["delete"], ["delete", "create"], ["create", "delete"]):

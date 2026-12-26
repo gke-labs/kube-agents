@@ -217,6 +217,47 @@ class DecideOutcomesTest(unittest.TestCase):
         self.assertEqual(seen[post_merge_outcome.STILL_BROKEN], [])
         self.assertEqual(self.outcome(1)[0], post_merge_outcome.VERIFIED_FIXED)
 
+    def test_recorded_budget_is_passed_to_recheck_and_handmade_pdb_is_not_verified(self):
+        import json
+        import subprocess
+        import types
+
+        self.add(
+            1,
+            budget="checkout-pdb",
+            merged_at=NOW.isoformat(),
+            merge_commit=MERGE,
+            applied_at=NOW.isoformat(),
+            health_result="passed",
+        )
+        dump = {
+            "items": [
+                {
+                    "kind": "Deployment",
+                    "metadata": {"name": "checkout", "namespace": "shop"},
+                    "spec": {"replicas": 2, "template": {"metadata": {"labels": {"app": "checkout"}}}},
+                },
+                {
+                    "kind": "PodDisruptionBudget",
+                    "metadata": {"name": "handmade-pdb", "namespace": "shop"},
+                    "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "checkout"}}},
+                },
+            ]
+        }
+        stall = types.ModuleType("stall_watch")
+        stall.fetch_credentials = lambda *key: "/k/test"
+        stall.run_sandbox = lambda argv, timeout, kubeconfig: subprocess.CompletedProcess(
+            argv, 0, json.dumps(dump), ""
+        )
+        with mock.patch.dict(sys.modules, {"stall_watch": stall}):
+            recheck = post_merge_scope.sandbox_recheck(scope=None)
+            seen = post_merge_outcome.decide_outcomes(self.conn, recheck, NOW + timedelta(minutes=10))
+        self.assertEqual(seen[post_merge_outcome.APPLIED_NOT_RECHECKED], [f"{REPO}/pull/1"])
+        outcome, detail = self.outcome(1)
+        self.assertEqual(outcome, post_merge_outcome.APPLIED_NOT_RECHECKED)
+        self.assertIn("PodDisruptionBudget/checkout-pdb", detail)
+        self.assertIn("handmade-pdb", detail)
+
     def test_a_pull_request_closed_without_a_merge_never_ends_not_applied(self):
         # #5800: past CLOSED_GRACE it ends with no outcome, never as a fix that was not applied.
         self.add(1, closed_at=NOW.isoformat())

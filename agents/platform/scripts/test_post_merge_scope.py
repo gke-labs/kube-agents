@@ -109,7 +109,10 @@ class SandboxRecheckTest(unittest.TestCase):
             run_one = post_merge_scope.sandbox_recheck(scope=None)
             self.assertEqual(run_one(RECORD), {"outcome": "clean"})
             self.assertEqual(calls["target"]["cluster"], "p/l/c")
+            self.assertEqual(calls["target"]["budget"], "")
             self.assertEqual((calls["run"].rc, calls["kubeconfig"]), (0, "/k/p_c_l"))
+            self.assertEqual(run_one(dict(RECORD, budget="x-pdb")), {"outcome": "clean"})
+            self.assertEqual(calls["target"]["budget"], "x-pdb")
             calls["answer"] = {"outcome": "unchecked", "reason": "the read failed its gate (rc=1: x)"}
             with self.assertRaises(post_merge_scope.RecheckUnread):
                 run_one(RECORD)

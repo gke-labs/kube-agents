@@ -470,6 +470,26 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(rr.reviewers_by_changed_files(CONFIG, [path], "author"), EVAL_CREW)
                 self.assertIn(self.select([path])[0], EVAL_CREW)
 
+    def test_the_call_log_hook_the_replay_key_leaves_out_and_its_guard_need_eval_crew(self):
+        # hack/replay-proxy/litellm_key.py leaves the call-log hook out of the
+        # answer key whatever its bytes, and two test files stand in for the pin,
+        # so only eval-crew can /approve any of the three
+        # (charts/kube-agents/files/OWNERS, tests/OWNERS, no_parent_owners). The
+        # files beside them stay with the root approvers. Read from the tree.
+        crew = {login.lower() for login in rr.load_owners_aliases(REPO_ROOT)["eval-crew"]}
+        root = set(rr.approvers_by_file(["README.md"], root=REPO_ROOT)["README.md"])
+        gated = ["charts/kube-agents/files/litellm_call_log_callback.py", "tests/test_litellm_call_log.py",
+                 "tests/test_litellm_replay_key.py"]
+        beside = ["charts/kube-agents/files/litellm_redaction_callback.py", "charts/kube-agents/files/litellm_thinking_replay_callback.py", "charts/kube-agents/values.yaml",
+                  "tests/test_litellm_redaction.py", "tests/test_litellm_call_log.py.bak", "tests/test_values_schema.py"]
+        by_file = rr.approvers_by_file(gated + beside, root=REPO_ROOT)
+        for path in gated:
+            with self.subTest(path=path):
+                self.assertEqual(set(by_file[path]), crew)
+        for path in beside:
+            with self.subTest(path=path):
+                self.assertEqual(set(by_file[path]), root)
+
     def test_what_the_reconcile_grants_the_pool_needs_eval_crew_and_nothing_beside_it_does(self):
         # scripts/pool_requirements.py holds the lists the fleet reconcile
         # applies to every pool project and hack/fleet_reconcile.py applies

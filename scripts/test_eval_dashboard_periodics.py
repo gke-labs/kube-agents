@@ -107,14 +107,15 @@ def archive(job, builds, podinfo=None, log=None):
     return objects
 
 
-# The lane's six jobs each grade the whole suite on the same release; the
+# The lane's twelve jobs each grade the whole suite on the same release; the
 # names are the Prow job names in oss-test-infra.
-LANE_JOB_COUNT = 6
+LANE_JOB_COUNT = 12
 LANE_JOB_NAMES = tuple(f"ci-kube-agents-validated-capabilities-{n}" for n in range(1, LANE_JOB_COUNT + 1))
 LANE = tuple(periodics.WATCHED_BY_JOB[name] for name in LANE_JOB_NAMES if name in periodics.WATCHED_BY_JOB)
 CERT = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-1"]
 CERT_2 = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-2"]
 REPLAY_LANE = periodics.WATCHED_BY_JOB["ci-kube-agents-eval-replay-lane"]
+REPLAY_RERECORD = periodics.WATCHED_BY_JOB["ci-kube-agents-replay-rerecord"]
 
 
 def archive_at(root, builds):
@@ -140,7 +141,7 @@ class FetchTest(unittest.TestCase):
         # nightlies, so their builds live under EVAL_NIGHTLY_LOGS_ROOT; a read
         # under the periodic-logs root would find nothing and the lane would be
         # unwatched without anyone knowing.
-        for job in (*LANE, REPLAY_LANE):
+        for job in (*LANE, REPLAY_LANE, REPLAY_RERECORD):
             with self.subTest(job=job.job):
                 root = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{job.job}"
                 # The newest build is still running (no finished.json), so the read
@@ -160,20 +161,21 @@ class FetchTest(unittest.TestCase):
         for slice_ in LANE:
             self.assertEqual(slice_.stale_after, timedelta(days=8), "a week between runs plus a day: a missed Saturday with no Sunday backup reads STALE on the Monday")
 
-    def test_each_lane_job_grades_the_whole_suite_at_two_repetitions_under_its_own_name(self):
-        # Six jobs x 2 repetitions make 12 runs a case a week. Every job
+    def test_each_lane_job_grades_the_whole_suite_at_one_repetition_under_its_own_name(self):
+        # Twelve jobs x 1 repetition make 12 runs a case a week. Every job
         # runs the whole suite, so no note may speak of a part; a note still
         # has to say which job stopped recording, or one silent job hides
-        # behind five that record.
-        self.assertEqual([job.job for job in LANE], list(LANE_JOB_NAMES), "all six lane jobs are watched")
+        # behind eleven that record.
+        self.assertEqual([job.job for job in LANE], list(LANE_JOB_NAMES), "all twelve lane jobs are watched")
         for words in ("label", "absence", "presence"):
             self.assertEqual(len({getattr(job, words) for job in LANE}), LANE_JOB_COUNT, f"each lane job's {words} names it")
         for job in LANE:
             with self.subTest(job=job.job):
                 for words in (job.label, job.absence, job.presence, job.does, job.effect):
                     self.assertNotRegex(words, r"\bpart\b|\bslice\b", "every job grades the whole suite")
-                self.assertIn("2 repetitions", job.does)
-                self.assertNotIn("3 repetitions", job.does)
+                self.assertIn("at 1 repetition against", job.does)
+                self.assertNotRegex(job.does, r"\b[0-9]+ repetitions\b")
+                self.assertIn("1 run a week", job.effect)
                 self.assertIn("Saturday", job.does)
                 self.assertEqual((job.logs_root, job.artifact, job.runbook), (CERT.logs_root, CERT.artifact, CERT.runbook))
 
@@ -195,6 +197,8 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(sorted(readings), [CERT.job])
         self.assertEqual(periodics.assess(readings, NOW, {}, watched=(CERT, CERT_2)), {})
         self.assertEqual(REPLAY_LANE.stale_after, timedelta(hours=36), "a daily run: one missed morning reads STALE")
+        self.assertEqual(REPLAY_RERECORD.stale_after, timedelta(hours=4),
+                         "half-hourly ticks, a recording of about two hours: four hours with no finished build reads STALE")
 
     LANE_ROOT = f"{periodics.EVAL_NIGHTLY_LOGS_ROOT}/{CERT.job}"
     SKIP_MARKER_PATH = f"{LANE_ROOT}/301/{periodics.ARTIFACTS_DIR}/lane-skip.json"
@@ -1260,8 +1264,15 @@ class WorkflowWiring(unittest.TestCase):
         self.assertEqual(
             [p.job for p in periodics.WATCHED],
             ["ci-kube-agents-pull-sweep", "ci-kube-agents-fleet-reconcile-daily", "post-kube-agents-fleet-reconcile",
-             *LANE_JOB_NAMES, "ci-kube-agents-eval-replay-lane"],
+             *LANE_JOB_NAMES, "ci-kube-agents-validated-capabilities-publish", "ci-kube-agents-eval-replay-lane",
+             "ci-kube-agents-replay-rerecord"],
         )
+        # The publish job runs weekly after the lane and reads the lane's bucket: late, or red, on the lane's terms.
+        publish = periodics.WATCHED_BY_JOB[periodics.VALIDATED_CAPABILITIES_PUBLISH_JOB]
+        lane_slice = periodics.WATCHED_BY_JOB["ci-kube-agents-validated-capabilities-1"]
+        self.assertEqual(publish.stale_after, timedelta(days=8))
+        self.assertEqual(publish.stale_after, lane_slice.stale_after)
+        self.assertEqual(publish.logs_root, periodics.EVAL_NIGHTLY_LOGS_ROOT)
         for periodic in periodics.WATCHED:
             self.assertTrue(periodic.stale_after is None or periodic.stale_after >= timedelta(hours=1))
         self.assertIsNone(POST.stale_after, "a job that runs on merges has no cadence to be late against")

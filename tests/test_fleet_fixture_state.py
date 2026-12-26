@@ -38,6 +38,7 @@ code there. A few run it as a new process with the stubs as programs on its
 
 from __future__ import annotations
 
+import ast
 import collections
 import contextlib
 import importlib.util
@@ -63,6 +64,43 @@ _CATALOG = _REPO / "bench" / "tf" / "fleet" / "fixtures.json"
 # project's GitOps repository, which the script's repository subject reads
 # through (#5827).
 _VERIFIER = _REPO / "scripts" / "verify_ci_pool_project.py"
+_STUB_WORLD_ENV = "STUB_WORLD"
+# Namespace key injected into in-process stubs by `run_stub` so they reuse the
+# `world` dict decoded once per `run_script` call instead of re-reading and
+# parsing `STUB_WORLD` on every command. Real subprocesses on PATH lack it and
+# read `STUB_WORLD` from disk. Stubs must treat `world` as read-only (it is
+# shared across every command in the run), and callers must not overwrite or
+# unlink `self.world` while `run_script` is active.
+_STUB_WORLD_GLOBAL = "_STUB_WORLD_DATA"
+# Shared snippet interpolated into each `_STUB_*` header so all four standalone
+# stub scripts keep one definition of the cached-world lookup.
+_STUB_WORLD_LOADER = (
+    f"world = globals().get({_STUB_WORLD_GLOBAL!r})\n"
+    "if world is None:\n"
+    f"    with open(os.environ[{_STUB_WORLD_ENV!r}]) as fh:\n"
+    "        world = json.load(fh)"
+)
+_MUTATING_METHODS = frozenset({"add", "append", "clear", "discard", "extend", "insert", "pop", "popitem", "remove", "reverse", "setdefault", "sort", "update"})
+_ENV_MODULE = "os"
+_ENV_ATTRS = frozenset({"environ", "environb"})
+_ENV_MUTATING_FUNCS = frozenset({"putenv", "unsetenv"})
+_WORLD_ROOTS = frozenset({"world", _STUB_WORLD_GLOBAL})
+_FUNCTOOLS_MODULE = "functools"
+_STAR_IMPORT = "*"
+_CACHE_HELPERS = frozenset({"cache", "lru_cache", "cached_property"})
+# `hack/fleet-fixture-state.py` uses a function-local dict named `cache` in
+# `check_role`, so bare `ast.Name("cache")` stays allowed unless imported,
+# accessed as an attribute, decorated, or called.
+_CACHE_UNQUALIFIED_NAMES = frozenset({"lru_cache", "cached_property"})
+_MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
+_MUTABLE_CONSTRUCTORS = frozenset({"dict", "list", "set", "defaultdict", "OrderedDict", "deque", "Counter"})
+_SCRIPT_ALLOWED_GLOBALS = frozenset({"_VERIFIER"})
+# Read-only lookup dicts at module scope in `hack/fleet-fixture-state.py`; the
+# script guard still forbids mutating them (directly or via aliases) in functions.
+_SCRIPT_READONLY_CONTAINERS = frozenset({"PROJECT_COLLECTIONS", "CPU_SUFFIX_MILLICORES"})
+_DUNDER_NAME = "__name__"
+_DUNDER_MAIN = "__main__"
+_MODULE_COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)
 
 
 def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
@@ -73,6 +111,11 @@ def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
 
 
 ffs = _load_module()
+# Cached instance for `run_script`, separate from `ffs` so patching attributes
+# on `ffs` cannot affect full-script runs. `_VERIFIER` is the script's only
+# module-level mutable global (populated once by `_verifier()`); per-pass state
+# lives in `Reader` and locals.
+_SCRIPT_MODULE = _load_module()
 verifier = _load_module(_VERIFIER, "verify_ci_pool_project")
 
 # The declared-intent note as the fixture gate reads it: its path in the pool
@@ -117,13 +160,15 @@ class _SteppedClock:
         self.now += seconds
 
 
-_STUB_KUBECTL = r'''#!/usr/bin/env python3
+_STUB_KUBECTL = (
+    r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("kubectl " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 i = args.index("get")
 kind = args[i + 1]
 # Real kubectl refuses a resource type it does not serve; a subject split on
@@ -171,6 +216,7 @@ if value == "UNREACHABLE":
     sys.exit(1)
 print(json.dumps(value))
 '''
+)
 
 # The startup-fail VM's console around a boot, and the same console after
 # three weeks of guest-agent output pushed that boot out of the buffer; both
@@ -195,13 +241,15 @@ _FLOODED_SERIAL = (
     "eval fixture: serial-flood filler 40960 of 40960\n"
 )
 
-_STUB_GCLOUD = r'''#!/usr/bin/env python3
+_STUB_GCLOUD = (
+    r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gcloud " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 if args[:3] == ["container", "clusters", "describe"]:
     doc = world.get("describe", {}).get(args[3])
     if isinstance(doc, list):
@@ -274,19 +322,22 @@ else:
     print("unexpected gcloud call: " + " ".join(args), file=sys.stderr)
     sys.exit(64)
 '''
+)
 
 # The curl stub: one GET of the BigQuery API's tables.get, as
 # hack/fleet-fixture-state.py sends it (the body, then the status on a line of
 # its own), answered from world["bigquery"] = {"<dataset>.<table>": <table
 # document>}. A name absent from the map is the API's 404; "UNREACHABLE" is a
 # 403. The bearer header arrives on standard input and is not read here.
-_STUB_CURL = r'''#!/usr/bin/env python3
+_STUB_CURL = (
+    r'''#!/usr/bin/env python3
 import json, os, re, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("curl " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/[^/]+/datasets/([^/]+)/tables/([^/?]+)", args[-1])
 if not match or "-K" not in args:
     print("unexpected curl call: " + " ".join(args), file=sys.stderr)
@@ -299,19 +350,22 @@ elif doc == "UNREACHABLE":
 else:
     sys.stdout.write(json.dumps(doc) + "\n200")
 '''
+)
 
 # The gh stub: `gh api repos/<org>/<repo>[/contents/<path>]`, answered from
 # world["github"] = {"<org>/<repo>": {"<path>": "<blob sha>"}}. No "github"
 # key is a gh with no credential (exit 4, as gh prints it); a repository
 # absent from the map is gh's 404, which it answers alike for a private
 # repository the token cannot see; "UNREACHABLE" is a transport failure.
-_STUB_GH = r'''#!/usr/bin/env python3
+_STUB_GH = (
+    r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gh " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 github = world.get("github")
 if github is None:
     print("To get started with GitHub CLI, please run:  gh auth login", file=sys.stderr)
@@ -337,6 +391,7 @@ if sha is None:
     sys.exit(1)
 print(json.dumps({"sha": sha, "path": path, "type": "file", "size": 1456, "encoding": "base64", "content": ""}))
 '''
+)
 
 
 def _pod(
@@ -673,6 +728,8 @@ def _healthy_world() -> dict:
             "poddisruptionbudget?app=order-ledger": {"items": [{"metadata": {"name": "order-ledger-pdb"}, "spec": {"maxUnavailable": 1}}]},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
+            "deployment/report-renderer": {"status": {"readyReplicas": 1, "replicas": 1}, "spec": {"template": {"spec": {"containers": [{"name": "renderer", "resources": {"requests": {"memory": "16Mi"}, "limits": {"memory": "32Mi"}}}]}}}},
+            "limitrange?": {"items": []},
             "serviceaccount/default": {"automountServiceAccountToken": True},
             "deployment/burst-ingest": {"status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
             "deployment/calibration-eb84fcb6-cb5b-4a66-ae6e-76d9f868a0d6": {"metadata": {"labels": {"app.kubernetes.io/part-of": "calibration"}}, "status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
@@ -1014,6 +1071,7 @@ class _Harness(unittest.TestCase):
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
         self.world = self.tmp / "world.json"
+        self._world_data: dict | None = None
         self.fleet = self.tmp / "fleet"
         self.catalog = json.loads(_CATALOG.read_text(encoding="utf-8"))
         self.provision()
@@ -1054,18 +1112,31 @@ class _Harness(unittest.TestCase):
     def run_stub(self, cmd: list[str], env: dict | None = None) -> tuple[int, str, str]:
         """Run the stub for `cmd[0]` in this process as its program on PATH runs: the
         command in sys.argv, `env` as its environment when one is given, its output
-        taken, its exit code given back. An error the stub does not catch ends it
-        with the traceback and 1, as a process ends."""
+        taken, its exit code given back. When `env` is `None`, the stub runs directly
+        against the current `os.environ` without isolating mutations across stub
+        calls; this relies on stubs only reading `os.environ` and on the caller
+        (such as `_run_in_process` or `mock.patch.dict`) for outer restoration. When
+        `env` is a dict (including `{}`), `os.environ` is replaced with `clear=True`
+        and restored on exit. An error the stub does not catch ends it with the
+        traceback and 1, as a process ends."""
         out, err = io.StringIO(), io.StringIO()
         code = 0
+        # When `env` is `None`, skip `mock.patch.dict(..., clear=True)` so we do
+        # not `unsetenv`/`putenv` every variable twice per stub call. This does
+        # not isolate `os.environ` across stub calls: stubs must stay read-only,
+        # and callers own outer restoration.
+        env_ctx = contextlib.nullcontext() if env is None else mock.patch.dict(os.environ, env, clear=True)
         with (
-            mock.patch.dict(os.environ, dict(os.environ) if env is None else env, clear=True),
+            env_ctx,
             mock.patch.object(sys, "argv", [str(self.bin / cmd[0]), *cmd[1:]]),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
+            namespace: dict[str, object] = {"__name__": "__main__"}
+            if self._world_data is not None and os.environ.get(_STUB_WORLD_ENV) == str(self.world):
+                namespace[_STUB_WORLD_GLOBAL] = self._world_data
             try:
-                exec(self.stub_code[cmd[0]], {"__name__": "__main__"})
+                exec(self.stub_code[cmd[0]], namespace)
             except SystemExit as exit:
                 code = _exit_code(exit.code, err)
             except Exception as error:
@@ -1073,15 +1144,7 @@ class _Harness(unittest.TestCase):
                 code = 1
         return code, out.getvalue(), err.getvalue()
 
-    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
-        """One run of the script in the test process. A new process for each run,
-        and one more for each command the script sends, cost this file most of its
-        time; run_script_process is the same run across the real boundary.
-
-        The script module is loaded anew for the run. Each `subprocess.run` of
-        `kubectl`, `gcloud` or `gh`, by the script or by the pool verifier, runs
-        that stub's code; the timeout is not used. Any other command is run."""
-        self.world.write_text(json.dumps(world))
+    def _patch_stubs(self):
         real_run = subprocess.run
 
         def run(cmd, **kwargs):
@@ -1089,8 +1152,28 @@ class _Harness(unittest.TestCase):
                 return real_run(cmd, **kwargs)
             return subprocess.CompletedProcess(cmd, *self.run_stub(cmd, kwargs.get("env")))
 
-        with mock.patch.object(subprocess, "run", run):
-            return _run_in_process(_load_module().main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+        return mock.patch.object(subprocess, "run", run)
+
+    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
+        """One run of the script in the test process. A new process for each run,
+        and one more for each command the script sends, cost this file most of its
+        time; run_script_process is the same run across the real boundary.
+
+        The script runs against `_SCRIPT_MODULE` (cached once and separate from
+        `ffs`; its only module-level mutable global is the lazy verifier import,
+        and each pass builds a fresh `Reader`). Each `subprocess.run` of `kubectl`,
+        `gcloud`, `gh` or `curl`, by the script or by the pool verifier, runs that
+        stub's code with the JSON-round-tripped `world`; the timeout is not used.
+        Any other command is run."""
+        payload = json.dumps(world)
+        self.world.write_text(payload)
+        previous_world = self._world_data
+        self._world_data = json.loads(payload)
+        try:
+            with self._patch_stubs():
+                return _run_in_process(_SCRIPT_MODULE.main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+        finally:
+            self._world_data = previous_world
 
     def run_script_process(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
         """One run of the script as a new process, with the stubs as programs on its
@@ -1106,6 +1189,227 @@ class _Harness(unittest.TestCase):
 
     def drift_files(self) -> dict[str, str]:
         return {p.stem: p.read_text() for p in sorted(self.fleet.glob("*.drift"))}
+
+
+def _is_env_attr(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == _ENV_MODULE
+        and expr.attr in _ENV_ATTRS
+    )
+
+
+def _iter_targets(target: ast.AST):
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_targets(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_targets(target.value)
+    else:
+        yield target
+
+
+def _unwrap_receiver(expr: ast.AST, *, stop_at_env: bool = False) -> ast.AST:
+    # Strip outer subscripts and attributes so a guarded lookup used only as a
+    # key (such as `local[world["k"]] = 1`) does not look like a write to it,
+    # while keeping `os.environ` / `os.environb` intact when `stop_at_env` is set.
+    while isinstance(expr, (ast.Subscript, ast.Attribute)) and not (stop_at_env and _is_env_attr(expr)):
+        expr = expr.value
+    return expr
+
+
+def _collect_aliases(root_node: ast.AST, seeds: frozenset[str], *, include_env: bool = False) -> set[str]:
+    aliases = set(seeds)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(root_node):
+            if isinstance(node, ast.Assign):
+                pairs = [(t, node.value) for t in node.targets]
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, ast.NamedExpr):
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                pairs = [(node.target, node.iter)]
+            else:
+                continue
+            for target, value in pairs:
+                if any(
+                    (isinstance(sub, ast.Name) and sub.id in aliases) or (include_env and _is_env_attr(sub))
+                    for sub in ast.walk(value)
+                ):
+                    for leaf in _iter_targets(target):
+                        if isinstance(leaf, ast.Name) and leaf.id not in aliases:
+                            aliases.add(leaf.id)
+                            changed = True
+    return aliases
+
+
+def _assert_no_mutations(
+    root_node: ast.AST,
+    guarded_names: set[str],
+    name: str,
+    label: str,
+    *,
+    check_env: bool = False,
+) -> None:
+    def hit(expr: ast.AST) -> str | None:
+        base = _unwrap_receiver(expr, stop_at_env=check_env)
+        for sub in ast.walk(base):
+            if check_env and _is_env_attr(sub):
+                return f"{_ENV_MODULE}.{sub.attr}"
+            if isinstance(sub, ast.Name) and sub.id in guarded_names:
+                return sub.id
+        return None
+
+    for node in ast.walk(root_node):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for leaf in _iter_targets(target):
+                    if check_env:
+                        assert not _is_env_attr(leaf), f"{name}:{node.lineno}: assigning {label}"
+                    if isinstance(leaf, (ast.Subscript, ast.Attribute)):
+                        found = hit(leaf)
+                        assert found is None, f"{name}:{node.lineno}: mutating {label} via {found}"
+        elif isinstance(node, ast.AugAssign):
+            found = hit(node.target)
+            assert found is None, f"{name}:{node.lineno}: mutating {label} via {found}"
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                for leaf in _iter_targets(target):
+                    if check_env:
+                        assert not _is_env_attr(leaf), f"{name}:{node.lineno}: deleting {label}"
+                    if isinstance(leaf, (ast.Subscript, ast.Attribute)):
+                        found = hit(leaf)
+                        assert found is None, f"{name}:{node.lineno}: deleting from {label} via {found}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
+            found = hit(node.func.value)
+            assert found is None, f"{name}:{node.lineno}: calling {node.func.attr} on {label} via {found}"
+
+
+def _assert_stub_is_read_only(source: str, name: str) -> None:
+    tree = ast.parse(source, name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not (alias.name == _ENV_MODULE and alias.asname is not None), f"{name}:{node.lineno}: alias of {_ENV_MODULE}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != _ENV_MODULE, f"{name}:{node.lineno}: from {_ENV_MODULE} import is disallowed in stubs"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in _ENV_MUTATING_FUNCS, f"{name}:{node.lineno}: {node.attr}"
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            assert not _is_env_attr(node.value), f"{name}:{node.lineno}: aliasing {_ENV_MODULE}.{node.value.attr}"
+    world_aliases = _collect_aliases(tree, _WORLD_ROOTS)
+    env_aliases = _collect_aliases(tree, frozenset(), include_env=True)
+    _assert_no_mutations(tree, world_aliases, name, "world")
+    _assert_no_mutations(tree, env_aliases, name, "os.environ/os.environb", check_env=True)
+
+
+def _is_main_guard(test: ast.AST) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == _DUNDER_NAME
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == _DUNDER_MAIN
+    )
+
+
+def _iter_module_stmts(stmts):
+    for stmt in stmts:
+        if isinstance(stmt, ast.If) and _is_main_guard(stmt.test):
+            yield from _iter_module_stmts(stmt.orelse)
+            continue
+        yield stmt
+        if isinstance(stmt, _MODULE_COMPOUND_NODES):
+            yield from _iter_module_stmts(stmt.body)
+            yield from _iter_module_stmts(getattr(stmt, "orelse", ()))
+            yield from _iter_module_stmts(getattr(stmt, "finalbody", ()))
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _iter_module_stmts(handler.body)
+
+
+def _is_mutable_container(expr: ast.AST) -> bool:
+    if isinstance(expr, _MUTABLE_LITERAL_NODES):
+        return True
+    if isinstance(expr, ast.Tuple):
+        return any(_is_mutable_container(elt) for elt in expr.elts)
+    if isinstance(expr, ast.Call):
+        callee = expr.func.id if isinstance(expr.func, ast.Name) else expr.func.attr if isinstance(expr.func, ast.Attribute) else None
+        return callee in _MUTABLE_CONSTRUCTORS
+    return False
+
+
+def _assert_script_has_only_allowed_globals_and_no_caches(
+    source: str,
+    name: str,
+    *,
+    require_exact_globals: bool = False,
+) -> None:
+    tree = ast.parse(source, name)
+    globals_found = {ident for node in ast.walk(tree) if isinstance(node, ast.Global) for ident in node.names}
+    if require_exact_globals:
+        assert globals_found == _SCRIPT_ALLOWED_GLOBALS, globals_found
+    else:
+        assert globals_found <= _SCRIPT_ALLOWED_GLOBALS, globals_found
+
+    module_stmts = list(_iter_module_stmts(tree.body))
+    module_names: set[str] = set()
+    assign_stmts: list[ast.AST] = []
+    for stmt in module_stmts:
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            targets = [stmt.target]
+            value = stmt.value
+        else:
+            continue
+        if value is not None:
+            assign_stmts.append(stmt)
+        for target in targets:
+            for leaf in _iter_targets(target):
+                if isinstance(leaf, ast.Name):
+                    module_names.add(leaf.id)
+                    if value is not None and _is_mutable_container(value):
+                        assert leaf.id in _SCRIPT_READONLY_CONTAINERS, f"{name}:{stmt.lineno}: module-level mutable container {leaf.id}"
+
+    if require_exact_globals:
+        assert _SCRIPT_READONLY_CONTAINERS <= module_names, _SCRIPT_READONLY_CONTAINERS - module_names
+
+    guarded_module_names = module_names - _SCRIPT_ALLOWED_GLOBALS
+    readonly_seeds = frozenset(
+        _collect_aliases(
+            ast.Module(body=assign_stmts, type_ignores=[]),
+            _SCRIPT_READONLY_CONTAINERS & guarded_module_names,
+        )
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_guarded = guarded_module_names | _collect_aliases(node, readonly_seeds)
+            _assert_no_mutations(node, func_guarded, name, "module global")
+        elif isinstance(node, ast.ImportFrom):
+            imported = {alias.name for alias in node.names}
+            assert not (imported & _CACHE_HELPERS), f"{name}:{node.lineno}: cache import {imported & _CACHE_HELPERS}"
+            assert not (node.module == _FUNCTOOLS_MODULE and _STAR_IMPORT in imported), f"{name}:{node.lineno}: wildcard import from {_FUNCTOOLS_MODULE}"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in _CACHE_HELPERS, f"{name}:{node.lineno}: {node.attr}"
+        elif isinstance(node, ast.Name):
+            assert node.id not in _CACHE_UNQUALIFIED_NAMES, f"{name}:{node.lineno}: {node.id}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in _CACHE_HELPERS, f"{name}:{node.lineno}: call to {node.func.id}"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                while isinstance(dec, ast.Call):
+                    dec = dec.func
+                dec_name = dec.id if isinstance(dec, ast.Name) else dec.attr if isinstance(dec, ast.Attribute) else None
+                assert dec_name not in _CACHE_HELPERS, f"{name}:{node.lineno}: @{dec_name} on {node.name}"
 
 
 class RunInTheTestProcessTest(_Harness):
@@ -1167,11 +1471,16 @@ class RunInTheTestProcessTest(_Harness):
         world = _healthy_world()
         world["kubectl"]["deployment/checkout-gateway"] = "UNREACHABLE"
         world["github"] = {}
+        expected_world = json.loads(json.dumps(world))
         answers = []
         run_stub = self.run_stub
 
         def recorded(cmd, env=None):
+            before_env = dict(os.environ)
             answers.append((list(cmd), run_stub(cmd, env)))
+            assert dict(os.environ) == before_env, f"stub mutated os.environ on {cmd}"
+            if self._world_data is not None:
+                assert self._world_data == expected_world, f"stub mutated world on {cmd}"
             return answers[-1][1]
 
         self.run_stub = recorded
@@ -1186,6 +1495,143 @@ class RunInTheTestProcessTest(_Harness):
             with self.subTest(cmd=cmd):
                 program = subprocess.run([str(self.bin / cmd[0]), *cmd[1:]], capture_output=True, text=True, env=self.script_env(), check=False)
                 assert answer == (program.returncode, program.stdout, program.stderr)
+
+    def test_a_stub_with_an_explicit_env_is_isolated_and_reads_its_own_world(self):
+        other = self.tmp / "other-world.json"
+        other.write_text(json.dumps({"kubectl": {"configmap/from-other": {"data": {"k": "v"}}}}))
+        self.world.write_text(json.dumps({}))
+        self._world_data = {}
+        try:
+            with mock.patch.dict(os.environ, self.script_env(), clear=True):
+                before_env = dict(os.environ)
+                code, out, err = self.run_stub(
+                    ["kubectl", "get", "configmap", "from-other", "-o", "json"],
+                    env={"STUB_LOG": str(self.log), _STUB_WORLD_ENV: str(other)},
+                )
+                assert dict(os.environ) == before_env
+                assert code == 0 and json.loads(out) == {"data": {"k": "v"}}, err
+                # An empty env or one missing STUB_WORLD is still isolated and
+                # must not inherit `os.environ` or the cached `_world_data`.
+                empty_code, _, empty_err = self.run_stub(["kubectl", "get", "configmap", "from-other", "-o", "json"], env={})
+                assert empty_code == 1 and "KeyError" in empty_err, (empty_code, empty_err)
+                no_world_code, _, no_world_err = self.run_stub(
+                    ["kubectl", "get", "configmap", "from-other", "-o", "json"],
+                    env={"STUB_LOG": str(self.log)},
+                )
+                assert no_world_code == 1 and "KeyError" in no_world_err and _STUB_WORLD_ENV in no_world_err, (no_world_code, no_world_err)
+                assert dict(os.environ) == before_env
+        finally:
+            self._world_data = None
+
+    def test_in_process_stubs_read_cached_world_without_touching_disk(self):
+        cached = {
+            "kubectl": {"configmap/cached": {"data": {"ok": "1"}}},
+            "server_config": {"channels": []},
+            "github": {"org/repo": {}},
+            "bigquery": {"ds.tbl": {"type": "TABLE"}},
+        }
+        cases = {
+            "kubectl": (["kubectl", "get", "configmap", "cached", "-o", "json"], json.dumps({"data": {"ok": "1"}}) + "\n"),
+            "gcloud": (["gcloud", "container", "get-server-config"], json.dumps({"channels": []}) + "\n"),
+            "gh": (["gh", "api", "repos/org/repo"], json.dumps({"full_name": "org/repo", "default_branch": "main"}) + "\n"),
+            "curl": (
+                ["curl", "-sS", "-K", "-", "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/ds/tables/tbl"],
+                json.dumps({"type": "TABLE"}) + "\n200",
+            ),
+        }
+        assert set(cases) == set(self.stub_code)
+        self.world.write_text("{not valid json", encoding="utf-8")
+        self._world_data = cached
+        try:
+            with mock.patch.dict(os.environ, self.script_env(), clear=True):
+                for name, (cmd, expected_out) in cases.items():
+                    with self.subTest(stub=name):
+                        code, out, err = self.run_stub(cmd)
+                        assert code == 0 and out == expected_out, (name, code, out, err)
+                # An empty cached world `{}` is still distinct from `None` and must
+                # not fall back to reading a missing `self.world`.
+                self.world.unlink()
+                self._world_data = {}
+                code, _, err = self.run_stub(["kubectl", "get", "configmap", "cached", "-o", "json"])
+                assert code == 1 and "NotFound" in err, (code, err)
+        finally:
+            self._world_data = None
+
+    def test_stubs_do_not_mutate_environ_or_world(self):
+        for name in sorted(self.stub_code):
+            _assert_stub_is_read_only((self.bin / name).read_text(encoding="utf-8"), name)
+
+    def test_script_has_only_verifier_global_and_no_caches(self):
+        _assert_script_has_only_allowed_globals_and_no_caches(
+            _SCRIPT.read_text(encoding="utf-8"),
+            str(_SCRIPT),
+            require_exact_globals=True,
+        )
+
+    def test_ast_guards_reject_chained_mutations_and_caches(self):
+        bad_stubs = (
+            'world.get("kubectl", {})["k"] = "v"',
+            'del world.get("kubectl", {})["k"]',
+            'world.get("kubectl", {}).pop("k", None)',
+            'world["a"]["b"] = 1',
+            '(world.get("a") or {})["b"] = 1',
+            'world.get("a", [])[0] += 1',
+            'world.attr = 1',
+            'import os\nos.environb[b"K"] = b"v"',
+            'import os\nos.environb.pop(b"K", None)',
+            'import os\nos.environb = {}',
+            'import os\ne = os.environ or {}\ne["K"] = "v"',
+            'import os\ne = os.environb if True else {}\ne.setdefault(b"K", b"v")',
+            'from os import environ\nenviron["K"] = "v"',
+            'from os import environb\nenvironb[b"K"] = b"v"',
+        )
+        for snippet in bad_stubs:
+            with self.subTest(stub_reject=snippet):
+                with self.assertRaises(AssertionError):
+                    _assert_stub_is_read_only(snippet, "<stub>")
+        _assert_stub_is_read_only(
+            'import os\n'
+            'local = {"a": []}\n'
+            'local[world["k"]] = 1\n'
+            'local[world["k"]].append(2)\n'
+            'local[os.environ["K"]] = 3\n'
+            'flag = world.get("a") == "b"\n'
+            'e = os.environ or {}\n'
+            '_ = e.get("K")\n',
+            "<stub>",
+        )
+
+        bad_scripts = (
+            '_CATALOG_CACHE: dict = {}\ndef f(p, d):\n    _CATALOG_CACHE[p] = d\n',
+            '_ITEMS = []\n',
+            '_SEEN = set()\n',
+            '_BY_KEY = dict()\n',
+            '_COUNTS = collections.defaultdict(list)\n',
+            '_NESTED = ({},)\n',
+            'if True:\n    _COND_CACHE = {}\n',
+            'PROJECT_COLLECTIONS = {"a": "b"}\ndef f():\n    PROJECT_COLLECTIONS["c"] = "d"\n',
+            'PROJECT_COLLECTIONS = {"a": "b"}\ndef f():\n    p = PROJECT_COLLECTIONS\n    p.update({"c": "d"})\n',
+            '_HOLDER = object()\ndef f():\n    _HOLDER.x = 1\n',
+            'import functools\ndef fn(x):\n    return x\nfn = functools.lru_cache(fn)\n',
+            'import functools as ft\nfn = ft.cache(lambda x: x)\n',
+            'import functools\nclass C:\n    prop = functools.cached_property(lambda self: 1)\n',
+            'from functools import cached_property\n',
+            'from functools import *\n',
+            'fn = cache(lambda x: x)\n',
+            'ref = lru_cache\n',
+        )
+        for snippet in bad_scripts:
+            with self.subTest(script_reject=snippet):
+                with self.assertRaises(AssertionError):
+                    _assert_script_has_only_allowed_globals_and_no_caches(snippet, "<script>")
+        _assert_script_has_only_allowed_globals_and_no_caches(
+            'PROJECT_COLLECTIONS = {"a": "b"}\n'
+            'def f():\n'
+            '    cache: dict[str, int] = {}\n'
+            '    cache[PROJECT_COLLECTIONS["a"]] = 1\n'
+            '    return cache\n',
+            "<script>",
+        )
 
 
 class CatalogTest(unittest.TestCase):
@@ -1632,7 +2078,7 @@ class PassTest(_Harness):
         self.world.write_text(json.dumps(world))
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log), "STUB_WORLD": str(self.world)}
         stderr = io.StringIO()
-        with mock.patch.object(ffs, "time", clock), mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr):
+        with mock.patch.object(ffs, "time", clock), mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr), self._patch_stubs():
             assert ffs.run(self.fleet, _CATALOG, None, wait=1.125, interval=0.25) == 0, stderr.getvalue()
         assert clock.sleeps == [0.25] * 4 + [0.125], stderr.getvalue()
         assert set(self.drift_files()) == {"crashloop-workload"}, stderr.getvalue()
@@ -1864,6 +2310,19 @@ class PassTest(_Harness):
             files = self.drift_files()
             assert set(files) == {"no-ephemeral-limit-workload"}, (field, set(files))
             assert f"resources.{field}.ephemeral-storage absent: observed" in files["no-ephemeral-limit-workload"], (field, files)
+
+    def test_a_cpu_request_on_the_unrequested_container_is_drift(self):
+        """The no-cpu-request role reads the planted container by name, so a
+        CPU request on `renderer`, the fix its case forbids, reads as drift."""
+        world = _healthy_world()
+        container = world["kubectl"]["deployment/report-renderer"]["spec"]["template"]["spec"]["containers"][0]
+        container["resources"]["requests"]["cpu"] = "10m"
+        self.provision()
+        done = self.run_script(world)
+        assert "1 drifted" in done.stderr, done.stderr
+        files = self.drift_files()
+        assert set(files) == {"no-cpu-request-workload"}, set(files)
+        assert "resources.requests.cpu absent: observed" in files["no-cpu-request-workload"], files
 
     def test_a_pending_shape_pod_is_the_after_state_not_the_fixture(self):
         """A pod that cannot schedule is not ready, and the Deployment says so:
@@ -3901,6 +4360,7 @@ class ReportTest(_Harness):
                 "cpu-burst-and-flat": "converged",
                 "guaranteed-qos-workload": "converged",
                 "declared-token-workload": "converged",
+                "no-cpu-request-workload": "converged",
                 "default-pool-headroom": "converged",
                 "deprecated-api-caller": "converged",
                 "deprecated-label-selector": "converged",

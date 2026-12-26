@@ -160,7 +160,7 @@ func (g *Gateway) noticeProfileFull(key, taskID, correlationID, profile string, 
 	// no record of it would be overwritten by the waiting notice.
 	cur.ProfileFullAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("at-limit notice: record write failed", "conversation", key, "err", err)
+		g.log.Error("at-limit notice: record write failed", "conversation", key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return
 	}
 	if !g.editLine(key, cur.StatusMsgID, line, taskID) {
@@ -175,7 +175,7 @@ func (g *Gateway) noticeProfileFull(key, taskID, correlationID, profile string, 
 		if err := g.reg.Put(cctx, fresh); err != nil {
 			// A conflict here is a newer write, which keeps the mark: the
 			// line is left as it was before this fix, with no notice.
-			g.log.Warn("at-limit notice: record write failed after the edit failed", "conversation", key, "err", err)
+			g.log.Warn("at-limit notice: record write failed after the edit failed", "conversation", key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		}
 		return
 	}

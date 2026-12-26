@@ -10,7 +10,9 @@ match the token Substrate documents. The flags are described in the
 [module README](../../README.md), and the [egress gateway example](../egress-gateway/) covers the
 deployment questions that are the same for any gateway: the serving certificate, why the
 NetworkPolicy is not the boundary, and what the partition and the shared capacity do and do not
-isolate. The Service name here differs from that example's.
+isolate. The Service name here differs from that example's. What the proxy holds an actor to,
+beside what it holds a pod to, is in the module README's
+[caller contract](../../README.md#what-the-proxy-holds-each-caller-to).
 
 [`proxy.yaml`](proxy.yaml) holds the Kubernetes objects. The rule that makes the gateway inject
 the token is given twice, once per project: [`egress-policy-rules.yaml`](egress-policy-rules.yaml)
@@ -82,6 +84,32 @@ Each caller argument in `proxy.yaml` matches one property of the token:
 No `--jwt-username-claim` is set, so the username is the `sub`. For an AX task that is
 `actor/<atespace>/<task>`: AX names a task's actor after the task ([AX networking][ax-networking]).
 The audit record carries the username, the UID and the partition.
+
+## Limits for one actor
+
+Every actor's request reaches the proxy from the egress gateway, so the source address says
+nothing about who sent it. The proxy's per-caller limits do not read it: they count under the
+username the token gave the caller, here the `sub`, `actor/<atespace>/<name>`. `proxy.yaml` sets
+both, per replica:
+
+- `--max-in-flight-per-caller=8`: the requests one actor may have in flight. The replica forwards
+  24 at once for all callers (`--max-in-flight`, not set in the example), so one actor holds at
+  most a third of them.
+- `--max-long-running-per-caller=8`: the watches and pod `log` reads one actor may have open,
+  followed or not. The shared cap does not count these. The flag also counts `exec`, `attach`,
+  `portforward` and `proxy`, which this example's mode refuses before anything is counted.
+
+An actor at a limit is answered `429`, and other actors are served meanwhile, those of the same
+atespace included. `kubectl` retries the answer, which is enough for a request in flight; a ninth
+watch fails unless one of the actor's streams closes within those retries. The
+[module README](../../README.md) has the answer, its audit reasons and what a low in-flight limit
+costs a cold `kubectl`.
+
+The count is per actor name. The UID is not part of it, so an actor recreated under one name
+shares the count with requests its predecessor still has open. Nothing here limits an atespace:
+three actors at the in-flight limit fill the shared cap whichever atespaces they are in, and the
+partition separates cached responses, not capacity. Size the limit and `--max-in-flight` for the
+number of actors you expect to be busy at once.
 
 ## The egress rule
 
@@ -165,18 +193,18 @@ has to be published on a host with a publicly trusted certificate and Substrate'
 that host ([reaching the issuer][actor-jwts-issuer]); `--jwt-issuer` is then that URL and
 `--jwt-ca-file` is deleted.
 
-### Certificate binding
+### Certificate binding, and authority for one task
 
-A token the gateway bound to a client certificate carries `cnf`, and
-Substrate's guide says the upstream must compare it with the certificate on its connection. The
-proxy's `jwt` mode does not read `cnf`: it admits the token as a bearer token. A bound token that
-is stolen is therefore usable from any connection the NetworkPolicy admits, for the rest of its
-lifetime.
+A token the gateway bound to a client certificate carries `cnf`, and Substrate's guide says the
+upstream must compare it with the certificate on its connection. The proxy's `jwt` mode does not
+read `cnf`: it admits the token as a bearer token. A bound token that is stolen is therefore usable
+from any connection the NetworkPolicy admits, for the rest of its lifetime.
 
-### Authority for one task
+The token's claims name the actor, not a piece of work the actor was given, so the proxy can admit
+an actor but cannot limit a request to a task.
 
-The token names the actor, not a piece of work the actor was given,
-so the proxy can admit an actor but cannot limit a request to a task.
+The module README lists these beside what the proxy does not hold a pod to:
+[What the proxy holds each caller to](../../README.md#what-the-proxy-holds-each-caller-to).
 
 ### Revocation and a recreated actor
 
@@ -189,7 +217,8 @@ can inject a token with the old actor's UID ([known limitations][actor-jwts-limi
 This example has been exercised only by the tests in this repository
 ([`pkg/proxyserver/agent_substrate_test.go`](../../pkg/proxyserver/agent_substrate_test.go)), which build the binary's handler from the arguments
 in `proxy.yaml` and send it tokens made to the description in Substrate's guide, signed by a
-stand-in issuer. It has not been run against a Substrate or AX installation.
+stand-in issuer; [`agent_substrate_limits_test.go`](../../pkg/proxyserver/agent_substrate_limits_test.go)
+beside it holds one actor at its limit while others are served. It has not been run against a Substrate or AX installation.
 
 ## Sources
 

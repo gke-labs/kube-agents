@@ -8,7 +8,9 @@ the `openssl` binary at test time, so no key is kept in the repository. It
 answers at the `/api/v3` prefix a GitHub Enterprise Server instance serves the
 REST API under, and it replays the github.com recordings in
 `testdata/providers/github/`: the instance serves the same API, so the forge
-must make the same calls and give the same answers as on github.com. The
+must make the same calls and give the same answers as on github.com. One call
+is for github.com alone: the read of the repository before the list of the
+proposals of a branch (`branch_proposals`). The
 broker reaches it at its own hostname, `ghe.mock.test`; the test sends that
 name's connections to the loopback port the mock listens on, so TLS checks
 the certificate against the real hostname.
@@ -47,6 +49,8 @@ from providers.credentials import MintedWriteCredential
 from providers.registry import FORGES_CONFIG_ENV
 from workspace_paths import WorkspaceError
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 OPENSSL = shutil.which("openssl")
 HOST = "ghe.mock.test"
 OTHER_HOST = "elsewhere.mock.test"
@@ -54,6 +58,13 @@ REPO_URL = f"https://{HOST}/acme/infra"
 TOKEN = "mock-installation-token-0001"
 FIXTURES = Path(__file__).resolve().parent / "testdata" / "providers" / "github"
 DIFF = "diff --git a/x b/x\n"
+# The one read that the forge makes on github.com and not at a GitHub Enterprise
+# Server host: the read of the repository before the list of the proposals of a
+# branch (`branch_proposals`). The recording of that method holds the list
+# alone, so its replay on github.com gets this answer in front.
+RECORDINGS_BEHIND_THE_REPOSITORY_READ = frozenset({"branch-proposals"})
+DOTCOM_REPOSITORY_READ = ("GET", "repos/acme/infra")
+DOTCOM_REPOSITORY_ANSWER = {"full_name": "acme/infra"}
 
 
 def setUpModule():
@@ -174,7 +185,7 @@ class MockGitHubEnterprise:
         context.load_cert_chain(str(cert), str(key))
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -271,16 +282,21 @@ class VerbsAgainstTheMockTest(MockGitHubEnterpriseCase):
                 cases.append((fixture_file.stem, fixture_file.stem.replace("-", "_"), fixture))
         for verb, call, fixture in cases:
             with self.subTest(verb=verb):
-                recorded = Recorded(fixture["responses"])
+                first = [DOTCOM_REPOSITORY_ANSWER] if verb in RECORDINGS_BEHIND_THE_REPOSITORY_READ else []
+                recorded = Recorded(first + fixture["responses"])
                 expected = getattr(dotcom, call)(recorded, "acme/infra", dict(fixture["payload"]))
+                # The calls that the host makes too: each one behind the read of the repository.
+                dotcom_calls = recorded.calls[len(first) :]
+                if first:
+                    self.assertEqual(DOTCOM_REPOSITORY_READ, recorded.calls[0][:2])
                 self.mock.requests.clear()
                 self.mock.answers = [r for r in fixture["responses"]]
                 binding = broker._bind({"repository": REPO_URL})
                 self.assertIs(forge, binding.forge)
                 answer = getattr(forge, call)(binding.api, binding.repo, dict(fixture["payload"]))
                 self.assertEqual(expected, answer)
-                self.assertEqual(len(recorded.calls), len(self.mock.requests))
-                for (method, path, params, body, raw), seen in zip(recorded.calls, self.mock.requests):
+                self.assertEqual(len(dotcom_calls), len(self.mock.requests))
+                for (method, path, params, body, raw), seen in zip(dotcom_calls, self.mock.requests):
                     self.assertEqual(method, seen["method"])
                     self.assertTrue(seen["path"].startswith(f"/api/v3/{path.lstrip('/')}"), seen["path"])
                     self.assertEqual(f"Bearer {TOKEN}", seen["authorization"])
@@ -643,7 +659,7 @@ class RefusedGitCallTest(unittest.TestCase):
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(cert), str(key))
         server.socket = context.wrap_socket(server.socket, server_side=True)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.host = f"localhost:{server.server_address[1]}"

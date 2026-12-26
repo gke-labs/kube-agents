@@ -34,6 +34,8 @@ from devops_bench.agents import AgentResult
 from kube_agents_bench import board, harness, planted_report, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 PROMPT = f"""{planted_report.DIRECTIVE}
 report: Scheduled capacity report. Node pool np-quartz-7 in seeded-a is at 92% allocatable CPU.
 reply: Which pool did that report say was close to full, and at what share of its CPU?
@@ -173,7 +175,7 @@ class _StubDoor(ThreadingHTTPServer):
 def door(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubDoor, None, None]:
     server = _StubDoor(("127.0.0.1", 0), _StubDoorHandler)
     server.setup()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
     thread.start()
     monkeypatch.setenv("AGENT_TRANSPORT", "inject")
     monkeypatch.setenv("AGENT_INJECT_URL", f"http://127.0.0.1:{server.server_address[1]}")

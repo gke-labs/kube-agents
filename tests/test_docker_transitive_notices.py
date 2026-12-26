@@ -22,8 +22,20 @@ DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
 DOCS_PAGE = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "reference" / "third-party-software.md"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 H1_SUM_RE = re.compile(r"^h1:[A-Za-z0-9+/=]{40,}$")
+GO_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9]+)?$")
+GH_MIN_GO_FLOOR = (1, 27, 5)
 THEN_OR_END = re.compile(r"\s*(?:&&|$)")
 THEN_SEMI_OR_END = re.compile(r"\s*(?:&&|;|$)")
+ENV_GOSUMDB_OFF_RE = re.compile(r"\bGOSUMDB(?:\s*=|\s+)[\"']?off\b")
+RUN_GOSUMDB_OFF_RE = re.compile(r"\bGOSUMDB=[\"']?off\b")
+GH_INIT_DOWNLOAD = 'MODULE_SUM="$(GOSUMDB=off go-fetch-retry go mod download -json "${GH_MODULE}@v${GH_VERSION}" |'
+GH_GO_GET_CMD = 'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"'
+GH_GO_BUILD_PREFIX = "go build -trimpath "
+GH_GO_TOOL_CMD = (
+    "GOPROXY=off GOSUMDB=off GO_LICENSES_BIN=/usr/local/bin/go-licenses "
+    "IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license "
+    '/mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"'
+)
 
 
 def instructions(text: str) -> list[str]:
@@ -94,18 +106,20 @@ def gh_and_envoy_faults(text: str) -> list[str]:
     if not any(line.startswith("ARG GH_VERSION=") for line in found[:first_from]):
         faults.append("global ARG GH_VERSION=<version> missing before first FROM")
 
-    gh_stage = stage_slice(found, "gh-notices")
+    gh_stage = stage_slice(found, "gh-builder")
     if gh_stage is None:
-        return [*faults, "expected exactly 1 gh-notices stage"]
+        return [*faults, "expected exactly 1 gh-builder stage"]
     if "ENV GOTOOLCHAIN=local" not in gh_stage:
-        faults.append("gh-notices missing ENV GOTOOLCHAIN=local")
-    if "ENV GOSUMDB=off" not in gh_stage:
-        faults.append("gh-notices missing ENV GOSUMDB=off")
+        faults.append("gh-builder missing ENV GOTOOLCHAIN=local")
+    if any(line.startswith("ENV ") and ENV_GOSUMDB_OFF_RE.search(line) for line in gh_stage):
+        faults.append("gh-builder must not set stage-wide ENV GOSUMDB=off")
     if (
         "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/"
         not in gh_stage
     ):
-        faults.append("gh-notices missing COPY of go-licenses and identify_license from watcher-builder")
+        faults.append("gh-builder missing COPY of go-licenses and identify_license from watcher-builder")
+    if "COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry" not in gh_stage:
+        faults.append("gh-builder missing COPY of go-fetch-retry")
     watcher_stage = stage_slice(found, "watcher-builder")
     if watcher_stage is None or not any(
         line.startswith("RUN ")
@@ -114,47 +128,99 @@ def gh_and_envoy_faults(text: str) -> list[str]:
     ):
         faults.append("watcher-builder missing identify_license build")
     if "ARG GH_VERSION" not in gh_stage:
-        faults.append("gh-notices missing ARG GH_VERSION")
+        faults.append("gh-builder missing ARG GH_VERSION")
     sums = [line.split("=", 1)[1] for line in gh_stage if line.startswith("ARG GH_MODULE_SUM=")]
     if len(sums) != 1 or not H1_SUM_RE.fullmatch(sums[0]):
-        faults.append("gh-notices missing pinned ARG GH_MODULE_SUM=h1:...")
+        faults.append("gh-builder missing pinned ARG GH_MODULE_SUM=h1:...")
+    min_gos = [line.split("=", 1)[1] for line in gh_stage if line.startswith("ARG GH_MIN_GO_VERSION=")]
+    if len(min_gos) != 1 or not GO_VERSION_RE.fullmatch(min_gos[0]):
+        faults.append("gh-builder missing pinned ARG GH_MIN_GO_VERSION=<version>")
+    elif tuple(int(part) for part in min_gos[0].split(".")) < GH_MIN_GO_FLOOR:
+        faults.append(f"gh-builder ARG GH_MIN_GO_VERSION={min_gos[0]} is below floor {'.'.join(map(str, GH_MIN_GO_FLOOR))}")
     stage_runs = [line for line in gh_stage if line.startswith("RUN ")]
     if len(stage_runs) != 1:
-        faults.append(f"gh-notices expected 1 RUN, found {len(stage_runs)}")
+        faults.append(f"gh-builder expected 1 RUN, found {len(stage_runs)}")
     else:
         run = stage_runs[0]
         if " set -eu;" not in run:
-            faults.append("gh-notices RUN missing `set -eu;`")
+            faults.append("gh-builder RUN missing `set -eu;`")
+        if GH_INIT_DOWNLOAD not in run:
+            faults.append("gh-builder RUN missing GOSUMDB=off on initial go mod download")
+        remaining_run = run.replace(GH_INIT_DOWNLOAD, "", 1).replace(GH_GO_TOOL_CMD, "", 1)
+        if RUN_GOSUMDB_OFF_RE.search(remaining_run):
+            faults.append(
+                "gh-builder RUN must allow GOSUMDB=off only on initial go mod download and go_tool_notices.sh"
+            )
         sum_guard = re.search(
             r'if \[ -z "\$\{MODULE_SUM\}" \] \|\| \[ "\$\{MODULE_SUM\}" != "\$\{GH_MODULE_SUM\}" \]; then [^;]+; exit 1; fi;',
             run,
         )
         if sum_guard is None:
-            faults.append("gh-notices RUN missing GH_MODULE_SUM exit 1 guard")
+            faults.append("gh-builder RUN missing GH_MODULE_SUM exit 1 guard")
         cmp_guard = re.search(
             r'if ! cmp -s "\$\{MODULE_CACHE\}/cache/download/\$\{GH_MODULE\}/@v/v\$\{GH_VERSION\}\.mod" "\$\{MODULE_CACHE\}/\$\{GH_MODULE\}@v\$\{GH_VERSION\}/go\.mod"; then [^;]+; exit 1; fi;',
             run,
         )
         if cmp_guard is None:
-            faults.append("gh-notices RUN missing proxy go.mod cmp exit 1 guard")
-        go_tool_cmd = 'GO_LICENSES_BIN=/usr/local/bin/go-licenses IDENTIFY_LICENSE_BIN=/usr/local/bin/identify_license /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh'
+            faults.append("gh-builder RUN missing proxy go.mod cmp exit 1 guard")
+        built_mod_assign = 'BUILT_MODULE="$(go version -m /out/gh | awk \'$1 == "mod" { print $2 "@" $3 " " $4 }\')";'
+        built_mod_assign_pos = run.find(built_mod_assign)
+        if built_mod_assign_pos == -1:
+            faults.append("gh-builder RUN missing BUILT_MODULE assignment from go version -m /out/gh")
+        built_mod_guard = re.search(
+            r'if \[ "\$\{BUILT_MODULE\}" != "\$\{GH_MODULE\}@v\$\{GH_VERSION\} \$\{GH_MODULE_SUM\}" \]; then [^;]+; exit 1; fi;',
+            run,
+        )
+        if built_mod_guard is None:
+            faults.append("gh-builder RUN missing BUILT_MODULE exit 1 guard")
+        built_go_assign = "BUILT_GO=\"$(go version /out/gh | sed -n 's/^.*: go\\([0-9][0-9.]*\\)$/\\1/p')\";"
+        built_go_assign_pos = run.find(built_go_assign)
+        if built_go_assign_pos == -1:
+            faults.append("gh-builder RUN missing BUILT_GO assignment from go version /out/gh")
+        built_go_guard = re.search(
+            r'if \[ -z "\$\{BUILT_GO\}" \] \|\| \[ "\$\(printf \'%s\\n%s\\n\' "\$\{GH_MIN_GO_VERSION\}" "\$\{BUILT_GO\}" \| sort -V \| head -n1\)" != "\$\{GH_MIN_GO_VERSION\}" \]; then [^;]+; exit 1; fi;',
+            run,
+        )
+        if built_go_guard is None:
+            faults.append("gh-builder RUN missing GH_MIN_GO_VERSION exit 1 guard")
+        go_get_pos = run.find(GH_GO_GET_CMD)
+        if go_get_pos == -1:
+            faults.append("gh-builder RUN missing go-fetch-retry go get for gh module")
+        go_build_pos = run.find(GH_GO_BUILD_PREFIX)
+        if go_build_pos == -1:
+            faults.append("gh-builder RUN missing go build -trimpath")
+        go_tool_cmd = GH_GO_TOOL_CMD
         go_tool_pos = run.find(go_tool_cmd)
         if (
             sum_guard is not None
             and cmp_guard is not None
-            and go_tool_pos != -1
-            and not (sum_guard.end() < cmp_guard.start() < go_tool_pos)
+            and -1 not in (go_get_pos, go_build_pos, go_tool_pos)
+            and not (sum_guard.end() < cmp_guard.start() < go_get_pos < go_build_pos < go_tool_pos)
         ):
-            faults.append("gh-notices RUN verification guards must precede go_tool_notices.sh")
+            faults.append("gh-builder RUN verification guards must precede go get, go build, and go_tool_notices.sh")
+        if (
+            built_mod_guard is not None
+            and built_mod_assign_pos != -1
+            and go_build_pos != -1
+            and not (go_build_pos < built_mod_assign_pos < built_mod_guard.start())
+        ):
+            faults.append("gh-builder RUN BUILT_MODULE assignment and guard must follow go build")
+        if (
+            built_go_guard is not None
+            and built_go_assign_pos != -1
+            and go_build_pos != -1
+            and not (go_build_pos < built_go_assign_pos < built_go_guard.start())
+        ):
+            faults.append("gh-builder RUN BUILT_GO assignment and guard must follow go build")
         for cmd in (
-            '(cd "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" && GOFLAGS=-mod=readonly go list -deps ./cmd/gh >/dev/null)',
             go_tool_cmd,
+            "test -x /out/gh",
             "test -s /out/licenses/README",
             "test -s /out/licenses/third_party/go/LICENSE",
             "test -s /out/src/README",
         ):
             if not stops_the_run(run, cmd, allow_semicolon=True):
-                faults.append(f"gh-notices RUN missing failing command: {cmd}")
+                faults.append(f"gh-builder RUN missing failing command: {cmd}")
 
     proxy_stage = stage_slice(found, "proxy-tools")
     if proxy_stage is None:
@@ -168,8 +234,9 @@ def gh_and_envoy_faults(text: str) -> list[str]:
 
     for copy_line in (
         "COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy",
-        "COPY --from=gh-notices /out/licenses/ /usr/share/licenses/gh/",
-        "COPY --from=gh-notices /out/src/ /usr/share/src/gh/",
+        "COPY --from=gh-builder --chmod=0755 /out/gh /usr/bin/gh",
+        "COPY --from=gh-builder /out/licenses/ /usr/share/licenses/gh/",
+        "COPY --from=gh-builder /out/src/ /usr/share/src/gh/",
         "COPY hack/licenses/envoy/third_party/ /usr/share/licenses/envoy/third_party/",
         "COPY hack/licenses/envoy/README /usr/share/licenses/envoy/README",
     ):
@@ -314,13 +381,17 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
         text = DOCKERFILE.read_text(encoding="utf-8")
         self.assertEqual(gh_and_envoy_faults(text), [])
         mutations = {
-            "missing GOSUMDB=off": text.replace("ENV GOSUMDB=off\n", "", 1),
+            "missing GOSUMDB=off on initial download": text.replace(
+                "GOSUMDB=off go-fetch-retry go mod download -json ",
+                "go-fetch-retry go mod download -json ",
+                1,
+            ),
             "missing identify_license build in watcher-builder": text.replace(
-                "    go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license\n",
+                "    go-fetch-retry go -C /licenses build -o /usr/local/bin/identify_license github.com/google/licenseclassifier/v2/tools/identify_license\n",
                 "    true\n",
                 1,
             ),
-            "missing identify_license copy in gh-notices": text.replace(
+            "missing identify_license copy in gh-builder": text.replace(
                 "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/identify_license /usr/local/bin/\n",
                 "COPY --from=watcher-builder /usr/local/bin/go-licenses /usr/local/bin/go-licenses\n",
                 1,
@@ -345,18 +416,106 @@ class DockerTransitiveNoticesTest(unittest.TestCase):
                 "    fi; \\\n",
                 "",
             ).replace(
-                '      /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh; \\\n',
-                '      /mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh; \\\n'
+                '      /mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"; \\\n',
+                '      /mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh"; \\\n'
                 '    if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${GH_MODULE_SUM}" ]; then \\\n'
                 '      echo "the module ${GH_MODULE}@v${GH_VERSION} has sum \'${MODULE_SUM}\', not GH_MODULE_SUM (${GH_MODULE_SUM})" >&2; \\\n'
                 "      exit 1; \\\n"
                 "    fi; \\\n",
             ),
             "suppressed go_tool_notices.sh": text.replace(
-                '/mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh;',
-                '/mnt/go_tool_notices.sh save "${MODULE_CACHE}/${GH_MODULE}@v${GH_VERSION}" /out/licenses /out/src gh "${GH_MODULE}" ./cmd/gh || true;',
+                '/mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh";',
+                '/mnt/go_tool_notices.sh save /tmp/gh-build /out/licenses /out/src gh "${GH_MODULE}" "${GH_MODULE}/cmd/gh" || true;',
             ),
             "bad GH_MODULE_SUM": re.sub(r"(?m)^ARG GH_MODULE_SUM=.*$", "ARG GH_MODULE_SUM=bad", text),
+            "stage-wide ENV GOSUMDB=off in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB=off\n",
+                1,
+            ),
+            "stage-wide ENV GOSUMDB off in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB off\n",
+                1,
+            ),
+            'stage-wide ENV GOSUMDB="off" in gh-builder': text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                'AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB="off"\n',
+                1,
+            ),
+            "stage-wide ENV GOSUMDB='off' in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV GOSUMDB='off'\n",
+                1,
+            ),
+            "stage-wide ENV FOO=1 GOSUMDB=off in gh-builder": text.replace(
+                "AS gh-builder\nENV GOTOOLCHAIN=local\n",
+                "AS gh-builder\nENV GOTOOLCHAIN=local\nENV FOO=1 GOSUMDB=off\n",
+                1,
+            ),
+            "export GOSUMDB=off in gh-builder RUN": text.replace(
+                "    set -eu; \\\n",
+                "    set -eu; \\\n    export GOSUMDB=off; \\\n",
+                1,
+            ),
+            "GOSUMDB=off on go get in gh-builder": text.replace(
+                'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                'GOSUMDB=off go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                1,
+            ),
+            "GOSUMDB=off with GOPROXY on go get in gh-builder": text.replace(
+                'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                'GOSUMDB=off GOPROXY=https://proxy.golang.org go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                1,
+            ),
+            "dropped -trimpath on go build in gh-builder": text.replace(
+                "go build -trimpath ",
+                "go build ",
+                1,
+            ),
+            "respelled go get gh module in gh-builder": text.replace(
+                'go-fetch-retry go get "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                'go-fetch-retry go get -- "${GH_MODULE}/cmd/gh@v${GH_VERSION}"',
+                1,
+            ),
+            "missing go-fetch-retry copy in gh-builder": text.replace(
+                "ARG GH_MIN_GO_VERSION=1.27.5\nCOPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry\n",
+                "ARG GH_MIN_GO_VERSION=1.27.5\n",
+                1,
+            ),
+            "lowered GH_MIN_GO_VERSION": text.replace(
+                "ARG GH_MIN_GO_VERSION=1.27.5\n",
+                "ARG GH_MIN_GO_VERSION=1.27.4\n",
+                1,
+            ),
+            "dropped BUILT_MODULE assignment": text.replace(
+                'BUILT_MODULE="$(go version -m /out/gh | awk \'$1 == "mod" { print $2 "@" $3 " " $4 }\')";',
+                'BUILT_MODULE="${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}";',
+                1,
+            ),
+            "dropped BUILT_MODULE exit 1": text.replace(
+                '      echo "the Go build information of gh names its module \'${BUILT_MODULE}\', not ${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}" >&2; \\\n'
+                "      exit 1; \\",
+                '      echo "the Go build information of gh names its module \'${BUILT_MODULE}\', not ${GH_MODULE}@v${GH_VERSION} ${GH_MODULE_SUM}" >&2; \\\n'
+                "      true; \\",
+            ),
+            "dropped BUILT_GO assignment": text.replace(
+                "BUILT_GO=\"$(go version /out/gh | sed -n 's/^.*: go\\([0-9][0-9.]*\\)$/\\1/p')\";",
+                'BUILT_GO="9.9.9";',
+                1,
+            ),
+            "dropped GH_MIN_GO_VERSION exit 1": text.replace(
+                '      echo "gh was built with Go \'${BUILT_GO}\', below the floor ${GH_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \\\n'
+                "      exit 1; \\",
+                '      echo "gh was built with Go \'${BUILT_GO}\', below the floor ${GH_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \\\n'
+                "      true; \\",
+            ),
+            "dropped test -x /out/gh": text.replace("test -x /out/gh && ", "", 1),
+            "missing gh binary copy in proxy-tools": text.replace(
+                "COPY --from=gh-builder --chmod=0755 /out/gh /usr/bin/gh\n",
+                "",
+                1,
+            ),
             "missing envoy check": text.replace(
                 'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy --binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust &&',
                 'python3 -B /mnt/envoy_notices.py check --envoy-version "${ENVOY_VERSION}" --dir /mnt/envoy --binary /usr/local/bin/envoy --rust-notices-dir /usr/share/licenses/envoy/rust || true &&',

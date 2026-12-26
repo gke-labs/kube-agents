@@ -15,14 +15,16 @@ Scope is deliberately narrow and offline:
   not enough, because generated or ignored files exist in a local clone but
   not in a fresh checkout or on GitHub;
 * ``http(s)``, ``mailto:`` and protocol-relative links are not fetched,
-  except published URLs for this site (``https://gke-labs.github.io/kube-agents/...``),
+  except published URLs for this site (``https://kubeagents.dev/...``),
   which resolve locally like site routes;
-* site-absolute routes (``/kube-agents/...``) and published site URLs are
+* site-absolute routes (``/...``) and published site URLs are
   resolved offline against git-tracked pages under
   ``docs/site/src/content/docs/``, git-tracked static assets under
-  ``docs/site/public/``, and redirects declared in
-  ``docs/site/astro.config.mjs`` (Astro's ``docs-build.yml`` build does not
-  validate internal routes or anchors);
+  ``docs/site/public/``, redirects declared in
+  ``docs/site/astro.config.mjs``, and the exact published URLs of root files
+  staged during deploy (``SITE_STAGED_PUBLIC_FILES``, currently
+  ``install.sh``; Astro's ``docs-build.yml`` build does not validate internal
+  routes or anchors);
 * a ``#fragment`` on a link whose target is a tracked ``.md``/``.mdx`` (a
   relative link, a same-page ``#anchor``, a site route, or a published site
   URL) must name an anchor on that page: a heading, slugged as GitHub and
@@ -41,12 +43,13 @@ Scope is deliberately narrow and offline:
   written, whose target is no longer a page the rule reads, or whose anchor
   now resolves fails the check until it is dropped;
 * a ``docs/designs/...`` or ``docs/architecture/...`` path, or a published
-  site URL (``https://gke-labs.github.io/kube-agents/...``), written inside a
+  site URL (``https://kubeagents.dev/...``), written inside a
   code or configuration file (the ``CODE_GLOBS`` below: Python, Go, shell,
   Dockerfiles, YAML, Terraform, TypeScript) is resolved locally: citations
   must be git-tracked from the repository root, and published site URLs must
-  resolve to a tracked site page, tracked static asset, or configured
-  redirect (with any ``#fragment`` checked against Starlight's anchors; URLs
+  resolve to a tracked site page, tracked static asset, configured redirect,
+  or deploy-staged root file (``SITE_STAGED_PUBLIC_FILES``; with any
+  ``#fragment`` checked against Starlight's anchors; URLs
   containing template/format placeholders are skipped). Comments cite design
   documents as the reasoning behind what they sit above, and a citation of a
   document that was never merged reads the same as a real one (#992). No
@@ -66,8 +69,8 @@ Scope is deliberately narrow and offline:
   families in ``LINK_EXEMPT_FAMILY_GLOBS``, which a reader reaches by
   browsing the directory and which no page links one by one, and every
   design document a code file cites. From there, reach follows links: a
-  relative link, a site route (``/kube-agents/...``), a published site URL
-  (``https://gke-labs.github.io/kube-agents/...``), or a repository blob
+  relative link, a site route (``/...``), a published site URL
+  (``https://kubeagents.dev/...``), or a repository blob
   URL (the form the generated skill catalogue uses; the URL itself is not
   fetched or validated), however the link is written -- a Markdown link, a
   reference-style definition, an autolink, or an HTML or JSX ``href``
@@ -78,9 +81,9 @@ Scope is deliberately narrow and offline:
   document linked only from documents no reader
   reaches is as unreachable as one linked from nowhere, and is reported the
   same way. The documents that were unreachable when the rule arrived are
-  named in ``UNLINKED_ALLOWLIST``; the list only shrinks -- an entry that
-  becomes reachable, becomes exempt by shape, or is deleted fails the check
-  until it is dropped.
+  named in ``UNLINKED_ALLOWLIST`` (currently empty); the list only shrinks --
+  an entry that becomes reachable, becomes exempt by shape, or is deleted
+  fails the check until it is dropped.
 
 Standard library only, so it runs in CI and in a bare clone.
 
@@ -91,7 +94,9 @@ Usage::
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -102,6 +107,15 @@ from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parent.parent
 UTF8_ENCODING = "utf-8"
+GIT_LS_FILES_CMD = ("git", "ls-files", "-z")
+NUL_SEPARATOR = "\0"
+POSIX_SEPARATOR = "/"
+DOUBLE_SLASH = "//"
+CURRENT_SEGMENT_INFIX = "/./"
+CURRENT_SEGMENT_SUFFIX = "/."
+PARENT_SEGMENT_INFIX = "/../"
+PARENT_SEGMENT_SUFFIX = "/.."
+NEWLINE_CHAR = "\n"
 
 MARKDOWN_GLOBS = ("*.md", "*.mdx")
 MARKDOWN_SUFFIXES = (".md", ".mdx")
@@ -135,8 +149,17 @@ LINK_DESTINATION_RE = rf"\(\s*(?P<target>[^)\s]+)(?:\s+{LINK_TITLE_RE})?\s*\)"
 IMAGE_RE = rf"!\[[^\]]*\]\(\s*[^)\s]+(?:\s+{LINK_TITLE_RE})?\s*\)"
 LINK_RE = re.compile(rf"!?\[[^\]]*\]{LINK_DESTINATION_RE}")
 LINKED_IMAGE_RE = re.compile(rf"\[{IMAGE_RE}\]{LINK_DESTINATION_RE}")
+# Mandatory case-sensitive substrings for each link regex above and below:
+# every match of the corresponding pattern must contain its literal, so
+# lines lacking it can skip regex scanning without changing results.
+LINK_DELIM = "]("
+LINKED_IMAGE_DELIM = ")]("
+HREF_PREFIX = "href="
+AUTOLINK_PREFIX = "<http"
+REFERENCE_DEF_DELIM = "]:"
+LINK_TARGET_GROUP = "target"
 # The other ways a document links another, read for the same two rules. An
-# HTML or JSX `href` attribute: `<LinkCard href="/kube-agents/..."/>` is how
+# HTML or JSX `href` attribute: `<LinkCard href="/..."/>` is how
 # the site's hub pages link their sections, and `<a href>` reads the same; an
 # `href={expression}` names no file and is skipped. A reference-style
 # definition, `[label]: target`, alone on its line with at most a title
@@ -201,10 +224,16 @@ FENCE_RE = re.compile(r"^\s*(```|~~~)")
 # spaces or tabs, for the reason a comment opener is (below): CommonMark
 # measures an item's indent from the enclosing item, the checker tracks no
 # items, and an item nested four spaces under `10.` is an item to a renderer.
-BACKTICK_RUN_RE = re.compile(r"`+")
+BACKTICK_CHAR = "`"
+QUOTE_CHAR = ">"
+INDENT_CHARS = " \t"
 ONE_LINE_BLOCK = r"#{1,6}(?:\s|$)|\||(?P<rule>[-*_])(?:\s*(?P=rule)){2,}\s*$"
 ONE_LINE_BLOCK_RE = re.compile(rf"^[ \t]*(?:{ONE_LINE_BLOCK})")
+ONE_LINE_BLOCK_FIRST_CHARS = frozenset("#|-*_")
 BLOCK_OPENER_RE = re.compile(rf"^[ \t]*(?:[-*+](?:\s|$)|\d{{1,9}}[.)](?:\s|$)|>|{ONE_LINE_BLOCK})")
+# First non-indent characters that can start BLOCK_OPENER_RE (Unicode decimal
+# digits for `\d` are checked via `str.isdigit()` alongside this set).
+BLOCK_OPENER_FIRST_CHARS = ONE_LINE_BLOCK_FIRST_CHARS | frozenset("+>")
 QUOTE_MARKER_RE = re.compile(r"^[ \t]*>[ \t]?")
 
 # HTML and MDX comments, for the same reason again: a link an author commented
@@ -257,7 +286,15 @@ SPECIMEN_REPLACEMENT = " "
 # following ` §4` is never part of the path, and the lookahead keeps `.mdx`
 # from matching as `.md`. A glob (`*.md`) or an f-string (`{name}.md`) contains
 # a character outside the class and is skipped, which is the safe direction.
-CITATION_RE = re.compile(r"docs/(?:designs|architecture)/[A-Za-z0-9_./-]+?\.md(?![A-Za-z0-9_])")
+# `CITATION_RE` is built from `CITATION_DIR_PREFIX` and `CITATION_SUBDIRS` so
+# the case-sensitive literal prefilter on `CITATION_PREFIXES` is guaranteed
+# sound by construction while keeping `"docs/"` as a fixed prefix for `re`.
+CITATION_DIR_PREFIX = "docs/"
+CITATION_SUBDIRS = ("designs", "architecture")
+CITATION_PREFIXES = tuple(f"{CITATION_DIR_PREFIX}{subdir}{POSIX_SEPARATOR}" for subdir in CITATION_SUBDIRS)
+CITATION_RE = re.compile(
+    rf"{re.escape(CITATION_DIR_PREFIX)}(?:{'|'.join(re.escape(subdir) for subdir in CITATION_SUBDIRS)})/[A-Za-z0-9_./-]+?\.md(?![A-Za-z0-9_])"
+)
 
 # --- The linked-from-somewhere rule ----------------------------------------- #
 
@@ -319,9 +356,9 @@ SITE_AUTOGENERATE_RE = re.compile(rf"autogenerate:\s*\{{[^}}]*?\bdirectory:\s*{J
 SITE_SIDEBAR_LINK_RE = re.compile(rf"\blink:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_SLUG_RE = re.compile(rf"\bslug:\s*{JS_QUOTED_VALUE_RE}")
 SITE_SIDEBAR_SHORTHAND_RE = re.compile(rf"(?<=[\[,])\s*{JS_QUOTED_VALUE_RE}\s*(?=[,\]])")
-SITE_ROUTE_BASE = "/kube-agents"  # the Astro `base`
-SITE_ROUTE_PREFIX = f"{SITE_ROUTE_BASE}/"  # a sidebar `link:` omits it
-SITE_PUBLISHED_URL = "https://gke-labs.github.io/kube-agents"  # `site` + `base` in astro.config.mjs
+SITE_ROUTE_BASE = "/"  # the Astro `base` (root custom domain)
+SITE_ROUTE_PREFIX = "/"  # site-absolute routes start with `/`
+SITE_PUBLISHED_URL = "https://kubeagents.dev"  # `site` + `base` in astro.config.mjs
 SITE_PUBLISHED_URL_PREFIX = f"{SITE_PUBLISHED_URL}/"
 SITE_ROUTE_SEPARATOR = "/"  # a `link:` value starts with it; a slug is wrapped in it to make a route
 SITE_ROUTE_BOUNDARIES = (SITE_ROUTE_SEPARATOR, "#", "?")
@@ -330,6 +367,11 @@ SITE_INDEX_STEM = "index"
 SITE_PARENT_SEGMENT = ".."
 SITE_INVALID_STEM = "__invalid_site_route__"  # guaranteed untracked sentinel for escaping routes
 SITE_CONVENTION_PAGES = frozenset({"404.md"})
+# Static root files staged into `docs/site/public/` by `.github/workflows/docs-deploy.yml`
+# rather than tracked in Git. Only `install.sh` is listed because `upgrade.sh` and
+# `uninstall.sh` stay pinned to explicit release tags (`tests/test_release_pinned_entrypoints.py`).
+SITE_STAGED_PUBLIC_FILES = frozenset({"install.sh"})
+SITE_STAGED_PUBLIC_URLS = frozenset(f"{SITE_PUBLISHED_URL_PREFIX}{name}" for name in SITE_STAGED_PUBLIC_FILES)
 # A published site URL held in code or configuration (e.g. help links in the
 # installer or Go error messages). Stops before whitespace, quotes, delimiters,
 # and backslashes (e.g. `\n` in string literals); trailing sentence punctuation
@@ -360,6 +402,7 @@ LINK_EXEMPT_FAMILY_GLOBS = (
     # Persona fixtures and adapter goldens: test inputs and outputs a test reads, named
     # as a harness names them (CLAUDE.md, SKILL.md); a reader reaches the package README.
     "a2a/lib/persona/testdata/example/**",
+    "agents/chat/*.md",
     "agents/chat/defaults/onboarding/*.md",
     "agents/cluster/*.md",
     "agents/cluster/skills/*/SKILL.md",
@@ -384,15 +427,9 @@ GLOB_DOUBLE_STAR_RE = r"(?:(?!\.)[^/]*/)*(?!\.)[^/]*"
 # Documents no reader reached when the rule arrived. Each stays here until it
 # is linked from the page that owns its topic or deleted; the check fails on
 # an entry that is either, or that a shape now exempts, so the list can only
-# shrink. Do not add to it: a new document is linked from where its readers
-# start.
-UNLINKED_ALLOWLIST = frozenset(
-    {
-        "a2a/persona/platform/skills/a2a-topics/SKILL.md",
-        "agents/chat/AGENTS.md",
-        "docs/designs/fleet-anomaly-detection-checks.md",
-    }
-)
+# shrink. The list is now empty; do not add to it: a new document is linked
+# from where its readers start.
+UNLINKED_ALLOWLIST: frozenset[str] = frozenset()
 
 # This script names the allowlist's paths as literals, which the citation scan
 # above reads as citations. They are the list, not a reader's path to the
@@ -428,6 +465,7 @@ LINK_SUFFIX_RE = re.compile(r"[#?].*\Z")
 # by one, neither escaped. One inside a word (`snake_case`), one with no
 # partner (`FOO_`, `__dirname`) or an escaped one (`\_private`) is text, and
 # GitHub keeps it in the slug.
+HEADING_CHAR = "#"
 HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(?P<text>.*?))?(?:[ \t]+#+)?[ \t]*$")
 HEADING_SYNTAX_RE = re.compile(
     r"(?P<run>`+)(?P<code>.+?)(?P=run)"
@@ -442,6 +480,9 @@ SLUG_REPEAT_SEPARATOR = "-"
 # An explicit anchor: an `id` attribute on any HTML tag, or `name` on an `<a>`.
 # Each attribute name is preceded by whitespace, so `data-id` and `data-name`
 # are not read as one.
+HTML_TAG_OPEN = "<"
+HTML_ANCHOR_ATTRS = ("id=", "name=")
+HTML_ANCHOR_GROUP = "anchor"
 HTML_ANCHOR_RE = re.compile(
     r"""<(?:[A-Za-z][^<>]*?\sid|a\s(?:[^<>]*?\s)?name)=(?P<quote>["'])(?P<anchor>[^"'<>]*)(?P=quote)"""
 )
@@ -476,34 +517,181 @@ ANCHOR_ALLOWLIST_RESOLVES_MESSAGE = "in BROKEN_ANCHOR_ALLOWLIST but the anchor n
 ANCHOR_ALLOWLIST_UNREAD_MESSAGE = "in BROKEN_ANCHOR_ALLOWLIST but its target is no longer a page the rule reads -- drop the entry"
 
 
-def tracked_paths() -> set[Path]:
+class PathCache:
+    """Per-run cache of filesystem resolutions, stat predicates, relative paths, and site routes.
+
+    Scoped to a single checker invocation (never stored globally) so repeated
+    in-process calls after mutating files on disk never observe stale state.
+    """
+
+    def __init__(self) -> None:
+        self._resolved: dict[str, Path] = {}
+        self._is_file: dict[str, bool] = {}
+        self._is_dir: dict[str, bool] = {}
+        self._site_routes: dict[tuple[str, str, bool], Path] = {}
+        self._rel_posix: dict[tuple[str, str], str] = {}
+        self._repo_prefixes: dict[str, str] = {}
+
+    def repo_prefix(self, repo: Path) -> str:
+        repo_key = os.fspath(repo)
+        prefix = self._repo_prefixes.get(repo_key)
+        if prefix is None:
+            repo_posix = repo.as_posix()
+            prefix = repo_posix if repo_posix.endswith(POSIX_SEPARATOR) else f"{repo_posix}{POSIX_SEPARATOR}"
+            self._repo_prefixes[repo_key] = prefix
+        return prefix
+
+    def resolve_str(self, raw: str, original: Path | None = None) -> Path:
+        cached = self._resolved.get(raw)
+        if cached is not None:
+            return cached
+        # Fast path for single-root POSIX paths without `..`: resolve the
+        # parent recursively so shared directories are resolved once per run,
+        # then lstat only the leaf. Symlinks and unexpected OS errors fall back
+        # to Path.resolve() so symlink semantics match stdlib exactly.
+        if (
+            raw.startswith(POSIX_SEPARATOR)
+            and (raw == POSIX_SEPARATOR or not raw.endswith(POSIX_SEPARATOR))
+            and DOUBLE_SLASH not in raw
+            and CURRENT_SEGMENT_INFIX not in raw
+            and not raw.endswith(CURRENT_SEGMENT_SUFFIX)
+            and PARENT_SEGMENT_INFIX not in raw
+            and not raw.endswith(PARENT_SEGMENT_SUFFIX)
+        ):
+            if raw == POSIX_SEPARATOR:
+                resolved = Path(POSIX_SEPARATOR) if original is None else original
+            else:
+                parent_str, _, name = raw.rpartition(POSIX_SEPARATOR)
+                parent_str = parent_str or POSIX_SEPARATOR
+                resolved_parent = self.resolve_str(parent_str)
+                resolved_parent_str = os.fspath(resolved_parent)
+                if resolved_parent_str == parent_str:
+                    cand_str = raw
+                elif resolved_parent_str == POSIX_SEPARATOR:
+                    cand_str = f"{POSIX_SEPARATOR}{name}"
+                else:
+                    cand_str = f"{resolved_parent_str}{POSIX_SEPARATOR}{name}"
+                try:
+                    mode = os.lstat(cand_str).st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    resolved = original if (original is not None and cand_str == raw) else Path(cand_str)
+                    self._is_file[cand_str] = False
+                    self._is_dir[cand_str] = False
+                    self._is_file[raw] = False
+                    self._is_dir[raw] = False
+                except OSError:
+                    resolved = (Path(raw) if original is None else original).resolve()
+                else:
+                    if stat.S_ISLNK(mode):
+                        resolved = Path(cand_str).resolve()
+                    else:
+                        resolved = original if (original is not None and cand_str == raw) else Path(cand_str)
+                        is_reg = stat.S_ISREG(mode)
+                        is_directory = stat.S_ISDIR(mode)
+                        self._is_file[cand_str] = is_reg
+                        self._is_dir[cand_str] = is_directory
+                        self._is_file[raw] = is_reg
+                        self._is_dir[raw] = is_directory
+        else:
+            resolved = (Path(raw) if original is None else original).resolve()
+        resolved_str = os.fspath(resolved)
+        self._resolved[raw] = resolved
+        if resolved_str != raw:
+            self._resolved[resolved_str] = resolved
+        return resolved
+
+    def resolve(self, path: Path) -> Path:
+        return self.resolve_str(os.fspath(path), path)
+
+    def is_file_str(self, raw: str, path: Path | None = None) -> bool:
+        cached = self._is_file.get(raw)
+        if cached is not None:
+            return cached
+        result = (Path(raw) if path is None else path).is_file()
+        self._is_file[raw] = result
+        return result
+
+    def is_file(self, path: Path) -> bool:
+        return self.is_file_str(os.fspath(path), path)
+
+    def is_dir(self, path: Path) -> bool:
+        raw = os.fspath(path)
+        cached = self._is_dir.get(raw)
+        if cached is not None:
+            return cached
+        result = path.is_dir()
+        self._is_dir[raw] = result
+        return result
+
+    def rel_posix(self, path: Path) -> str:
+        repo_key = os.fspath(REPO)
+        path_key = os.fspath(path)
+        key = (repo_key, path_key)
+        cached = self._rel_posix.get(key)
+        if cached is not None:
+            return cached
+        repo_prefix = self.repo_prefix(REPO)
+        path_str = path.as_posix()
+        if path_str.startswith(repo_prefix):
+            rel = path_str[len(repo_prefix) :]
+        else:
+            rel = path.relative_to(REPO).as_posix()
+        self._rel_posix[key] = rel
+        return rel
+
+    def get_site_route(self, repo: Path, stem: str, trailing_slash: bool) -> Path | None:
+        return self._site_routes.get((os.fspath(repo), stem, trailing_slash))
+
+    def set_site_route(self, repo: Path, stem: str, trailing_slash: bool, target: Path) -> None:
+        self._site_routes[(os.fspath(repo), stem, trailing_slash)] = target
+
+
+def tracked_paths(path_cache: PathCache | None = None) -> set[Path]:
+    cache = PathCache() if path_cache is None else path_cache
+    repo_prefix = cache.repo_prefix(REPO)
     out = subprocess.run(
-        ["git", "ls-files", "-z"],
+        GIT_LS_FILES_CMD,
         cwd=REPO,
         capture_output=True,
         text=True,
         check=True,
-    ).stdout.split("\0")
-    return {(REPO / p).resolve() for p in out if p and (REPO / p).is_file()}
+    ).stdout.split(NUL_SEPARATOR)
+    paths: set[Path] = set()
+    for p in out:
+        if not p:
+            continue
+        resolved = cache.resolve_str(f"{repo_prefix}{p}")
+        if cache.is_file_str(os.fspath(resolved), resolved):
+            paths.add(resolved)
+    return paths
 
 
-def tracked_files(patterns: tuple[str, ...]) -> list[Path]:
+def tracked_files(patterns: tuple[str, ...], path_cache: PathCache | None = None) -> list[Path]:
+    cache = PathCache() if path_cache is None else path_cache
+    repo_prefix = cache.repo_prefix(REPO)
     out = subprocess.run(
-        ["git", "ls-files", "-z", *patterns],
+        (*GIT_LS_FILES_CMD, *patterns),
         cwd=REPO,
         capture_output=True,
         text=True,
         check=True,
-    ).stdout.split("\0")
-    return [REPO / p for p in out if p and VENDORED_DIR not in p and (REPO / p).is_file()]
+    ).stdout.split(NUL_SEPARATOR)
+    files: list[Path] = []
+    for p in out:
+        if not p or VENDORED_DIR in p:
+            continue
+        raw = f"{repo_prefix}{p}"
+        if cache.is_file_str(raw):
+            files.append(Path(raw))
+    return files
 
 
-def tracked_markdown() -> list[Path]:
-    return tracked_files(MARKDOWN_GLOBS + MARKDOWN_FRAGMENTS)
+def tracked_markdown(path_cache: PathCache | None = None) -> list[Path]:
+    return tracked_files(MARKDOWN_GLOBS + MARKDOWN_FRAGMENTS, path_cache)
 
 
-def tracked_code() -> list[Path]:
-    return tracked_files(CODE_GLOBS)
+def tracked_code(path_cache: PathCache | None = None) -> list[Path]:
+    return tracked_files(CODE_GLOBS, path_cache)
 
 
 def strip_code_fences(text: str) -> list[tuple[int, str]]:
@@ -526,6 +714,8 @@ def strip_code_fences(text: str) -> list[tuple[int, str]]:
 
 def unquoted(line: str) -> tuple[int, str]:
     """A line's blockquote depth and its content with the quote markers removed."""
+    if not line.lstrip(INDENT_CHARS).startswith(QUOTE_CHAR):
+        return 0, line
     depth = 0
     while m := QUOTE_MARKER_RE.match(line):
         line = line[m.end() :]
@@ -546,43 +736,70 @@ def paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[list[int], str]]:
     """
     numbers: list[int] = []
     body: list[str] = []
+    previous_depth = 0
+    previous_raw_blank = True
+    previous_content_blank = True
+    previous_one_line_block = False
     for lineno, line in lines:
-        depth, content = unquoted(line)
-        previous_depth, previous = unquoted(body[-1]) if body else (0, "")
-        if depth and depth == previous_depth:
-            this_text, previous_text = content, previous  # inside one quote: the markers are not content
+        raw_stripped = line.lstrip(INDENT_CHARS)
+        if raw_stripped.startswith(QUOTE_CHAR):
+            depth, content = unquoted(line)
+            content_stripped = content.lstrip(INDENT_CHARS)
+            raw_blank = False
+            content_blank = not content_stripped or content_stripped.isspace()
         else:
-            this_text, previous_text = line, body[-1] if body else ""
-        ends = numbers and (
-            this_text.strip() == ""
-            or previous_text.strip() == ""
-            or lineno != numbers[-1] + 1
-            or BLOCK_OPENER_RE.match(this_text)
-            or ONE_LINE_BLOCK_RE.match(previous)
-        )
-        if ends:
-            yield numbers, "\n".join(body)
-            numbers, body = [], []
+            depth, content, content_stripped = 0, line, raw_stripped
+            raw_blank = not raw_stripped or raw_stripped.isspace()
+            content_blank = raw_blank
+        if depth and depth == previous_depth:
+            this_text, this_stripped, this_blank = content, content_stripped, content_blank
+            previous_blank = previous_content_blank
+        else:
+            this_text, this_stripped, this_blank = line, raw_stripped, raw_blank
+            previous_blank = previous_raw_blank
+        if numbers:
+            if this_blank or previous_blank or lineno != numbers[-1] + 1 or previous_one_line_block:
+                ends = True
+            else:
+                first = this_stripped[0]
+                ends = (
+                    (first in BLOCK_OPENER_FIRST_CHARS or first.isdigit())
+                    and BLOCK_OPENER_RE.match(this_text) is not None
+                )
+            if ends:
+                yield numbers, body[0] if len(body) == 1 else NEWLINE_CHAR.join(body)
+                numbers, body = [], []
         numbers.append(lineno)
         body.append(line)
+        previous_depth = depth
+        previous_raw_blank = raw_blank
+        previous_content_blank = content_blank
+        previous_one_line_block = (
+            bool(content_stripped)
+            and content_stripped[0] in ONE_LINE_BLOCK_FIRST_CHARS
+            and ONE_LINE_BLOCK_RE.match(content) is not None
+        )
     if numbers:
-        yield numbers, "\n".join(body)
+        yield numbers, body[0] if len(body) == 1 else NEWLINE_CHAR.join(body)
 
 
 def blanked(text: str) -> str:
     """The replacement for a dropped span or comment: a space and the line breaks it covered."""
-    return SPECIMEN_REPLACEMENT + "\n" * text.count("\n")
+    return SPECIMEN_REPLACEMENT + NEWLINE_CHAR * text.count(NEWLINE_CHAR)
 
 
 def closing_run(text: str, run: str, start: int) -> int:
     """Where a backtick run of exactly `run`'s length closes the span, or -1."""
+    run_len = len(run)
+    text_len = len(text)
     position = text.find(run, start)
     while position >= 0:
-        before = text[position - 1] if position else ""
-        after = text[position + len(run) : position + len(run) + 1]
-        if before != "`" and after != "`":
+        end_pos = position + run_len
+        if (not position or text[position - 1] != BACKTICK_CHAR) and (
+            end_pos == text_len or text[end_pos] != BACKTICK_CHAR
+        ):
             return position
-        position = text.find(run, position + len(run))
+        position = text.find(run, end_pos)
     return -1
 
 
@@ -611,11 +828,24 @@ def strip_specimens(lines: list[tuple[int, str]], comments: tuple[tuple[str, str
     """
     closer: str | None = None
     to_line_end = False
+    single_comment = comments[0] if len(comments) == 1 else None
     grouped = list(paragraphs(lines))
     for index, (numbers, text) in enumerate(grouped):
+        if single_comment is not None:
+            active_comments: tuple[tuple[str, str], ...] = (single_comment,) if single_comment[0] in text else ()
+        else:
+            active_comments = tuple(pair for pair in comments if pair[0] in text)
+        has_backtick = BACKTICK_CHAR in text
+        if closer is None and not has_backtick and not active_comments:
+            if len(numbers) == 1 and NEWLINE_CHAR not in text:
+                yield numbers[0], text
+            else:
+                yield from zip(numbers, text.split(NEWLINE_CHAR))
+            continue
         kept: list[str] = []
         at = 0
-        while at < len(text):
+        text_len = len(text)
+        while at < text_len:
             if closer is not None:
                 end = text.find(closer, at)
                 if end < 0:
@@ -626,22 +856,30 @@ def strip_specimens(lines: list[tuple[int, str]], comments: tuple[tuple[str, str
                 at = stop
                 closer = None
                 continue
-            run = BACKTICK_RUN_RE.search(text, at)
-            openers = [(text.find(opener, at), opener, close) for opener, close in comments]
-            first_opener = min((found for found in openers if found[0] >= 0), default=None)
-            if run is None and first_opener is None:
+            tick = text.find(BACKTICK_CHAR, at) if has_backtick else -1
+            first_opener: tuple[int, str, str] | None = None
+            for opener, close in active_comments:
+                pos = text.find(opener, at)
+                if pos >= 0 and (first_opener is None or pos < first_opener[0]):
+                    first_opener = (pos, opener, close)
+            if tick < 0 and first_opener is None:
                 kept.append(text[at:])
                 break
-            if run is not None and (first_opener is None or run.start() < first_opener[0]):
-                kept.append(text[at : run.start()])
-                end = closing_run(text, run.group(), run.end())
+            if tick >= 0 and (first_opener is None or tick < first_opener[0]):
+                kept.append(text[at:tick])
+                tick_end = tick + 1
+                while tick_end < text_len and text[tick_end] == BACKTICK_CHAR:
+                    tick_end += 1
+                run_text = text[tick:tick_end]
+                end = closing_run(text, run_text, tick_end)
                 if end < 0:
-                    kept.append(run.group())
-                    at = run.end()
+                    kept.append(run_text)
+                    at = tick_end
                 else:
-                    kept.append(blanked(text[run.start() : end + len(run.group())]))
-                    at = end + len(run.group())
+                    kept.append(blanked(text[tick : end + len(run_text)]))
+                    at = end + len(run_text)
                 continue
+            assert first_opener is not None
             start, opener, close = first_opener
             after = start + len(opener)
             block = opens_a_block(text, start)
@@ -655,17 +893,27 @@ def strip_specimens(lines: list[tuple[int, str]], comments: tuple[tuple[str, str
             to_line_end = block and (opener, close) == HTML_COMMENT
             kept.append(text[at:start] + SPECIMEN_REPLACEMENT)
             at = after
-        yield from zip(numbers, "".join(kept).split("\n"))
+        yield from zip(numbers, "".join(kept).split(NEWLINE_CHAR))
 
 
 def line_links(line: str) -> Iterator[str]:
     """Every link target written on one line, in each form a document links another."""
-    for pattern in (LINK_RE, LINKED_IMAGE_RE, HREF_RE, AUTOLINK_RE):
-        for match in pattern.finditer(line):
-            yield match.group("target")
-    definition = REFERENCE_DEFINITION_RE.match(line)
-    if definition:
-        yield definition.group("target")
+    if LINK_DELIM in line:
+        for match in LINK_RE.finditer(line):
+            yield match.group(LINK_TARGET_GROUP)
+        if LINKED_IMAGE_DELIM in line:
+            for match in LINKED_IMAGE_RE.finditer(line):
+                yield match.group(LINK_TARGET_GROUP)
+    if HREF_PREFIX in line:
+        for match in HREF_RE.finditer(line):
+            yield match.group(LINK_TARGET_GROUP)
+    if AUTOLINK_PREFIX in line:
+        for match in AUTOLINK_RE.finditer(line):
+            yield match.group(LINK_TARGET_GROUP)
+    if REFERENCE_DEF_DELIM in line:
+        definition = REFERENCE_DEFINITION_RE.match(line)
+        if definition:
+            yield definition.group(LINK_TARGET_GROUP)
 
 
 def markdown_links(path: Path) -> Iterator[tuple[int, str]]:
@@ -732,33 +980,33 @@ def body_text(path: Path) -> str:
     return "\n".join(lines if close is None else lines[close + 1 :])
 
 
-def site_page(path: Path) -> bool:
+def site_page(path: Path, path_cache: PathCache | None = None) -> bool:
     """Whether ``path`` is a page under the site's content root."""
-    return path.relative_to(REPO).as_posix().startswith(SITE_CONTENT_DIR)
+    rel = path.relative_to(REPO).as_posix() if path_cache is None else path_cache.rel_posix(path)
+    return rel.startswith(SITE_CONTENT_DIR)
 
 
 def is_site_target(target: str) -> bool:
     """Whether ``target`` names a route on the published docs site (site-absolute or full URL)."""
-    for base in (SITE_ROUTE_BASE, SITE_PUBLISHED_URL):
-        if target == base or (target.startswith(base) and target[len(base)] in SITE_ROUTE_BOUNDARIES):
-            return True
-    return False
+    if target.startswith(SITE_ROUTE_PREFIX) and not target.startswith("//"):
+        return True
+    return target == SITE_PUBLISHED_URL or (
+        target.startswith(SITE_PUBLISHED_URL)
+        and target[len(SITE_PUBLISHED_URL)] in SITE_ROUTE_BOUNDARIES
+    )
 
 
 def site_route_stem(route: str) -> str:
     """The normalized route path under the site root (``""`` for the home page)."""
     stem = file_part(route)
-    for base, prefix in ((SITE_PUBLISHED_URL, SITE_PUBLISHED_URL_PREFIX), (SITE_ROUTE_BASE, SITE_ROUTE_PREFIX)):
-        if stem == base:
-            stem = ""
-            break
-        if stem.startswith(prefix):
-            stem = stem[len(prefix) :]
-            break
+    if stem == SITE_PUBLISHED_URL:
+        stem = ""
+    elif stem.startswith(SITE_PUBLISHED_URL_PREFIX):
+        stem = stem[len(SITE_PUBLISHED_URL_PREFIX) :]
     return stem.strip(SITE_ROUTE_SEPARATOR)
 
 
-def read_on_site(path: Path, target: str, page: Path) -> bool:
+def read_on_site(path: Path, target: str, page: Path, path_cache: PathCache | None = None) -> bool:
     """Whether the fragment of ``target``, linked from ``path`` to ``page``, is read on the site.
 
     A site page is served by Starlight when it is named by its route, by its
@@ -767,7 +1015,7 @@ def read_on_site(path: Path, target: str, page: Path) -> bool:
     on GitHub, which gives it GitHub's, as it does every page outside the
     content root.
     """
-    return site_page(page) and (is_site_target(target) or site_page(path))
+    return site_page(page, path_cache) and (is_site_target(target) or site_page(path, path_cache))
 
 
 def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = False) -> frozenset[str]:
@@ -791,10 +1039,11 @@ def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = Fals
     explicit: set[str] = set()
     occurrences: dict[str, int] = {}
     for lineno, visible in strip_specimens(kept, comments):
-        if HEADING_RE.match(visible) and (heading := HEADING_RE.match(original[lineno])):
+        if HEADING_CHAR in visible and HEADING_RE.match(visible) and (heading := HEADING_RE.match(original[lineno])):
             slugs.append(unique_slug(heading_slug(heading.group("text") or ""), occurrences))
-        for match in HTML_ANCHOR_RE.finditer(visible):
-            explicit.add(match.group("anchor"))
+        if HTML_TAG_OPEN in visible and any(attr in visible for attr in HTML_ANCHOR_ATTRS):
+            for match in HTML_ANCHOR_RE.finditer(visible):
+                explicit.add(match.group(HTML_ANCHOR_GROUP))
     found = {
         False: frozenset(slugs) | explicit,
         True: frozenset(slug.removesuffix(SITE_SLUG_TRAILING) for slug in slugs) | explicit | {SITE_TITLE_ANCHOR},
@@ -804,7 +1053,12 @@ def page_anchors(path: Path, cache: AnchorCache | None = None, site: bool = Fals
     return found[site]
 
 
-def site_route_page(route: str) -> Path:
+def is_staged_site_file(route: str) -> bool:
+    """Whether ``route`` is the exact published URL of a deploy-staged root file."""
+    return route in SITE_STAGED_PUBLIC_URLS
+
+
+def site_route_page(route: str, path_cache: PathCache | None = None) -> Path:
     """The content page or static public asset a site route denotes.
 
     ``/overview/architecture/`` is ``overview/architecture.mdx`` or ``.md``
@@ -819,32 +1073,44 @@ def site_route_page(route: str) -> Path:
     """
     raw_part = file_part(route)
     raw_stem = site_route_stem(route)
-    content = (REPO / SITE_CONTENT_DIR).resolve()
+    trailing_slash = raw_part.endswith(SITE_ROUTE_SEPARATOR)
+    if path_cache is not None:
+        cached = path_cache.get_site_route(REPO, raw_stem, trailing_slash)
+        if cached is not None:
+            return cached
+    cache = PathCache() if path_cache is None else path_cache
+    content = cache.resolve(REPO / SITE_CONTENT_DIR)
     invalid = content / f"{SITE_INVALID_STEM}{SITE_PAGE_SUFFIXES[0]}"
     if SITE_PARENT_SEGMENT in raw_stem.split(SITE_ROUTE_SEPARATOR):
-        return invalid
-    public = (REPO / SITE_PUBLIC_DIR).resolve()
-    candidates: list[tuple[Path, Path]] = []
-    if not raw_stem:
-        candidates.extend((content / f"{SITE_INDEX_STEM}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+        result = invalid
     else:
-        if raw_stem.rsplit(SITE_ROUTE_SEPARATOR, 1)[-1] != SITE_INDEX_STEM:
-            candidates.extend((content / f"{raw_stem}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
-        candidates.extend((content / raw_stem / f"{SITE_INDEX_STEM}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
-        if not raw_part.endswith(SITE_ROUTE_SEPARATOR):
-            candidates.append((public / raw_stem, public))
-        candidates.append((public / raw_stem / SITE_PUBLIC_INDEX, public))
+        public = cache.resolve(REPO / SITE_PUBLIC_DIR)
+        candidates: list[tuple[Path, Path]] = []
+        if not raw_stem:
+            candidates.extend((content / f"{SITE_INDEX_STEM}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+        else:
+            if raw_stem.rsplit(SITE_ROUTE_SEPARATOR, 1)[-1] != SITE_INDEX_STEM:
+                candidates.extend((content / f"{raw_stem}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+            candidates.extend((content / raw_stem / f"{SITE_INDEX_STEM}{suffix}", content) for suffix in SITE_PAGE_SUFFIXES)
+            if not trailing_slash:
+                candidates.append((public / raw_stem, public))
+            candidates.append((public / raw_stem / SITE_PUBLIC_INDEX, public))
 
-    for candidate, root in candidates:
-        if candidate.resolve().is_relative_to(root) and candidate.is_file():
-            return candidate
-    fallback, root = candidates[0]
-    if not fallback.resolve().is_relative_to(root):
-        return invalid
-    return fallback
+        result = invalid
+        for candidate, root in candidates:
+            if cache.resolve(candidate).is_relative_to(root) and cache.is_file(candidate):
+                result = candidate
+                break
+        else:
+            fallback, root = candidates[0]
+            if cache.resolve(fallback).is_relative_to(root):
+                result = fallback
+    if path_cache is not None:
+        path_cache.set_site_route(REPO, raw_stem, trailing_slash, result)
+    return result
 
 
-def link_target(path: Path, target: str) -> Path | None:
+def link_target(path: Path, target: str, path_cache: PathCache | None = None) -> Path | None:
     """The file a link denotes, unresolved, or None when it names no file here.
 
     A repository blob URL denotes the path after its prefix and a site route
@@ -857,42 +1123,75 @@ def link_target(path: Path, target: str) -> Path | None:
         if target.startswith(prefix):
             return REPO / file_part(target[len(prefix) :])
     if is_site_target(target):
-        return site_route_page(target)
+        return site_route_page(target, path_cache)
     if target.startswith(SKIP_PREFIXES):
         return None
     part = file_part(target)
     if not part:
         return None
-    if part.startswith("/"):
-        return REPO / part.lstrip("/")
+    if part.startswith(POSIX_SEPARATOR):
+        return REPO / part.lstrip(POSIX_SEPARATOR)
     return path.parent / part
 
 
-def code_citations(path: Path, lines: Sequence[str] | None = None) -> Iterator[tuple[int, str]]:
+def code_citations(
+    path: Path,
+    lines: Sequence[str] | None = None,
+    *,
+    text: str | None = None,
+) -> Iterator[tuple[int, str]]:
     """Yield (line number, cited path) for every design-document path in a code file.
 
     Citations are repository-root paths by convention, so nothing is resolved
     relative to the citing file. Code fences and inline code are not stripped
     here: in a comment, backticks are how a path is quoted, not a sign that it
-    is a specimen. ``lines`` avoids re-reading ``path`` when the caller has
-    already read it.
+    is a specimen. ``lines`` or ``text`` avoids re-reading ``path`` when the
+    caller has already read it.
     """
-    source = path.read_text(encoding=UTF8_ENCODING).splitlines() if lines is None else lines
-    for lineno, line in enumerate(source, start=1):
-        for m in CITATION_RE.finditer(line):
+    if lines is None:
+        raw = path.read_text(encoding=UTF8_ENCODING) if text is None else text
+        if not any(prefix in raw for prefix in CITATION_PREFIXES):
+            return
+        # Matches cannot cross a line break and their lookahead ignores line
+        # breaks, so scanning the whole text yields the exact same matches as
+        # scanning line-by-line while avoiding splitting all lines up front.
+        lineno = 1
+        prev_pos = 0
+        for m in CITATION_RE.finditer(raw):
+            pos = m.start()
+            lineno += len(raw[prev_pos : pos + 1].splitlines()) - 1
+            prev_pos = pos
             yield lineno, m.group(0)
+        return
+    for lineno, line in enumerate(lines, start=1):
+        if any(prefix in line for prefix in CITATION_PREFIXES):
+            for m in CITATION_RE.finditer(line):
+                yield lineno, m.group(0)
 
 
-def code_site_urls(path: Path, lines: Sequence[str] | None = None) -> Iterator[tuple[int, str]]:
+def code_site_urls(
+    path: Path,
+    lines: Sequence[str] | None = None,
+    *,
+    text: str | None = None,
+) -> Iterator[tuple[int, str]]:
     """Yield (line number, url) for every literal published site URL in a code file.
 
     URLs containing template, glob, ellipsis, angle-bracket, or printf-style
     format placeholders are skipped so specimen or interpolated strings are not
-    misread as literal routes. ``lines`` avoids re-reading ``path`` when the
-    caller has already read it.
+    misread as literal routes. ``lines`` or ``text`` avoids re-reading ``path``
+    when the caller has already read it.
     """
-    source = path.read_text(encoding=UTF8_ENCODING).splitlines() if lines is None else lines
+    if lines is None:
+        raw = path.read_text(encoding=UTF8_ENCODING) if text is None else text
+        if SITE_PUBLISHED_URL not in raw:
+            return
+        source: Sequence[str] = raw.splitlines()
+    else:
+        source = lines
     for lineno, line in enumerate(source, start=1):
+        if SITE_PUBLISHED_URL not in line:
+            continue
         for m in SITE_PUBLISHED_URL_RE.finditer(line):
             raw = m.group(0)
             if (
@@ -909,7 +1208,12 @@ def code_site_urls(path: Path, lines: Sequence[str] | None = None) -> Iterator[t
                 yield lineno, url
 
 
-def anchor_page(path: Path, target: str, tracked: set[Path]) -> Path | None:
+def anchor_page(
+    path: Path,
+    target: str,
+    tracked: set[Path],
+    path_cache: PathCache | None = None,
+) -> Path | None:
     """The tracked Markdown page whose anchors a link's fragment names, resolved, or None.
 
     None for a target with no fragment, a repository blob URL (a remote
@@ -920,22 +1224,28 @@ def anchor_page(path: Path, target: str, tracked: set[Path]) -> Path | None:
     """
     if FRAGMENT_MARK not in target or target.startswith(REPO_BLOB_URL_PREFIXES):
         return None
-    page = path if target.startswith(FRAGMENT_MARK) else link_target(path, target)
+    page = path if target.startswith(FRAGMENT_MARK) else link_target(path, target, path_cache)
     if page is None:
         return None
-    page = page.resolve()
+    page = page.resolve() if path_cache is None else path_cache.resolve(page)
     if page not in tracked or page.suffix not in MARKDOWN_SUFFIXES:
         return None
     return page
 
 
-def missing_anchor(path: Path, target: str, tracked: set[Path], anchors: AnchorCache) -> bool:
+def missing_anchor(
+    path: Path,
+    target: str,
+    tracked: set[Path],
+    anchors: AnchorCache,
+    path_cache: PathCache | None = None,
+) -> bool:
     """Whether ``target``, linked from ``path``, carries a fragment its page does not have for the reader who follows it."""
-    page = anchor_page(path, target, tracked)
+    page = anchor_page(path, target, tracked, path_cache)
     if page is None:
         return False
     fragment = fragment_part(target)
-    return bool(fragment) and fragment not in page_anchors(page, anchors, read_on_site(path, target, page))
+    return bool(fragment) and fragment not in page_anchors(page, anchors, read_on_site(path, target, page, path_cache))
 
 
 def check_file(
@@ -944,6 +1254,7 @@ def check_file(
     links: Iterable[tuple[int, str]] | None = None,
     anchors: AnchorCache | None = None,
     redirects: frozenset[str] | None = None,
+    path_cache: PathCache | None = None,
 ) -> list[str]:
     """Report every broken relative link, site route, published site URL, and section anchor in a document.
 
@@ -957,22 +1268,23 @@ def check_file(
     problems: list[str] = []
     anchors = {} if anchors is None else anchors
     redirects = site_redirects() if redirects is None else redirects
-    rel = path.relative_to(REPO)
+    cache = PathCache() if path_cache is None else path_cache
+    rel = cache.rel_posix(path)
     for lineno, target in markdown_links(path) if links is None else links:
         if is_site_target(target):
-            if site_route_stem(target) in redirects:
+            if site_route_stem(target) in redirects or is_staged_site_file(target):
                 continue
-            resolved = site_route_page(target).resolve()
+            resolved = cache.resolve(site_route_page(target, cache))
             if resolved not in tracked:
                 problems.append(f"{rel}:{lineno}: broken link -> {target}")
                 continue
         elif not target.startswith(REPO_BLOB_URL_PREFIXES) and not target.startswith(SKIP_PREFIXES):
-            resolved = link_target(path, target)
-            if resolved is not None and resolved.resolve() not in tracked and not resolved.is_dir():
+            target_path = link_target(path, target, cache)
+            if target_path is not None and cache.resolve(target_path) not in tracked and not cache.is_dir(target_path):
                 problems.append(f"{rel}:{lineno}: broken link -> {target}")
                 continue
-        if missing_anchor(path, target, tracked, anchors):
-            if f"{rel.as_posix()}{ANCHOR_ALLOWLIST_SEPARATOR}{target}" in BROKEN_ANCHOR_ALLOWLIST:
+        if missing_anchor(path, target, tracked, anchors, cache):
+            if f"{rel}{ANCHOR_ALLOWLIST_SEPARATOR}{target}" in BROKEN_ANCHOR_ALLOWLIST:
                 continue
             problems.append(f"{rel}:{lineno}: broken anchor -> {target}")
     return problems
@@ -982,6 +1294,7 @@ def check_anchor_allowlist(
     tracked: set[Path],
     links: Mapping[Path, Sequence[tuple[int, str]]],
     anchors: AnchorCache | None = None,
+    path_cache: PathCache | None = None,
 ) -> list[str]:
     """Report every ``BROKEN_ANCHOR_ALLOWLIST`` entry that is stale.
 
@@ -992,14 +1305,15 @@ def check_anchor_allowlist(
     """
     problems: list[str] = []
     anchors = {} if anchors is None else anchors
+    cache = PathCache() if path_cache is None else path_cache
     for entry in sorted(BROKEN_ANCHOR_ALLOWLIST):
         rel, _, target = entry.partition(ANCHOR_ALLOWLIST_SEPARATOR)
-        path = (REPO / rel).resolve()
+        path = cache.resolve(REPO / rel)
         if target not in {written for _, written in links.get(path, ())}:
             problems.append(f"{entry}: {ANCHOR_ALLOWLIST_GONE_MESSAGE}")
-        elif anchor_page(path, target, tracked) is None:
+        elif anchor_page(path, target, tracked, cache) is None:
             problems.append(f"{entry}: {ANCHOR_ALLOWLIST_UNREAD_MESSAGE}")
-        elif not missing_anchor(path, target, tracked, anchors):
+        elif not missing_anchor(path, target, tracked, anchors, cache):
             problems.append(f"{entry}: {ANCHOR_ALLOWLIST_RESOLVES_MESSAGE}")
     return problems
 
@@ -1011,6 +1325,7 @@ def check_code_file(
     site_urls: Iterable[tuple[int, str]] | None = None,
     anchors: AnchorCache | None = None,
     redirects: frozenset[str] | None = None,
+    path_cache: PathCache | None = None,
 ) -> list[str]:
     """Report every broken design-document citation or published site URL in a code file.
 
@@ -1020,14 +1335,15 @@ def check_code_file(
     problems: list[str] = []
     anchors = {} if anchors is None else anchors
     redirects = site_redirects() if redirects is None else redirects
-    rel = path.relative_to(REPO)
+    cache = PathCache() if path_cache is None else path_cache
+    rel = cache.rel_posix(path)
     for lineno, cited in code_citations(path) if citations is None else citations:
-        if (REPO / cited).resolve() not in tracked:
+        if cache.resolve(REPO / cited) not in tracked:
             problems.append(f"{rel}:{lineno}: broken citation -> {cited}")
     for lineno, url in code_site_urls(path) if site_urls is None else site_urls:
-        if site_route_stem(url) in redirects:
+        if site_route_stem(url) in redirects or is_staged_site_file(url):
             continue
-        resolved = site_route_page(url).resolve()
+        resolved = cache.resolve(site_route_page(url, cache))
         if resolved not in tracked:
             problems.append(f"{rel}:{lineno}: broken link -> {url}")
             continue
@@ -1150,7 +1466,10 @@ def site_redirects(config_text: str | None = None) -> frozenset[str]:
     return frozenset(routes)
 
 
-def site_sidebar(config_text: str | None = None) -> tuple[frozenset[str], frozenset[Path]]:
+def site_sidebar(
+    config_text: str | None = None,
+    path_cache: PathCache | None = None,
+) -> tuple[frozenset[str], frozenset[Path]]:
     """The autogenerated directories and the pages the sidebar lists, from the site config.
 
     Both are empty when there is no site config, which leaves every site page
@@ -1161,6 +1480,7 @@ def site_sidebar(config_text: str | None = None) -> tuple[frozenset[str], frozen
     stripped = site_config_text() if config_text is None else config_text
     if not stripped:
         return frozenset(), frozenset()
+    cache = PathCache() if path_cache is None else path_cache
     text = sidebar_array(stripped)
     directories = frozenset(
         SITE_CONTENT_DIR + d.strip(SITE_ROUTE_SEPARATOR) + SITE_ROUTE_SEPARATOR
@@ -1177,7 +1497,7 @@ def site_sidebar(config_text: str | None = None) -> tuple[frozenset[str], frozen
                 routes.append(SITE_ROUTE_SEPARATOR + stripped_slug[: -len(index_suffix)] + SITE_ROUTE_SEPARATOR)
             else:
                 routes.append(SITE_ROUTE_SEPARATOR + stripped_slug + SITE_ROUTE_SEPARATOR)
-    pages = frozenset(site_route_page(route).resolve() for route in routes)
+    pages = frozenset(cache.resolve(site_route_page(route, cache)) for route in routes)
     return directories, pages
 
 
@@ -1206,6 +1526,7 @@ def reached_files(
     links: Mapping[Path, Sequence[tuple[int, str]]] | None = None,
     citations: Mapping[Path, Sequence[tuple[int, str]]] | None = None,
     sidebar: tuple[frozenset[str], frozenset[Path]] | None = None,
+    path_cache: PathCache | None = None,
 ) -> set[Path]:
     """Every document a reader reaches, resolved.
 
@@ -1217,25 +1538,26 @@ def reached_files(
     document), ``citations`` (by code file) and ``sidebar`` are what the
     caller has read already; each is read here when it is not given.
     """
-    site_directories, sidebar_pages = site_sidebar() if sidebar is None else sidebar
-    tracked = {path.resolve(): path.relative_to(REPO).as_posix() for path in markdown}
+    cache = PathCache() if path_cache is None else path_cache
+    site_directories, sidebar_pages = site_sidebar(path_cache=cache) if sidebar is None else sidebar
+    tracked = {cache.resolve(path): cache.rel_posix(path) for path in markdown}
     reached: set[Path] = set(sidebar_pages)
     for resolved, rel in tracked.items():
         if rel not in UNLINKED_ALLOWLIST and reached_by_shape(rel, site_directories):
             reached.add(resolved)
     for path in code:
-        if path.resolve() == SELF:
+        if cache.resolve(path) == SELF:
             continue
         for _, cited in code_citations(path) if citations is None else citations[path]:
-            reached.add((REPO / cited).resolve())
+            reached.add(cache.resolve(REPO / cited))
     queue = [p for p in reached if p in tracked and tracked[p] not in UNLINKED_ALLOWLIST]
     while queue:
         source = queue.pop()
         for _, target in markdown_links(source) if links is None else links[source]:
-            resolved = link_target(source, target)
+            resolved = link_target(source, target, cache)
             if resolved is None:
                 continue
-            resolved = resolved.resolve()
+            resolved = cache.resolve(resolved)
             if resolved in reached:
                 continue
             reached.add(resolved)
@@ -1244,21 +1566,27 @@ def reached_files(
     return reached
 
 
-def check_unlinked(markdown: list[Path], reached: set[Path], site_directories: frozenset[str] | None = None) -> list[str]:
+def check_unlinked(
+    markdown: list[Path],
+    reached: set[Path],
+    site_directories: frozenset[str] | None = None,
+    path_cache: PathCache | None = None,
+) -> list[str]:
     """Report every document no reader reaches, and every allowlist entry that is stale.
 
     ``site_directories`` is the sidebar's autogenerated set when the caller has
     read the site config already.
     """
+    cache = PathCache() if path_cache is None else path_cache
     if site_directories is None:
-        site_directories, _ = site_sidebar()
+        site_directories, _ = site_sidebar(path_cache=cache)
     problems: list[str] = []
-    tracked_rel = {path.relative_to(REPO).as_posix() for path in markdown}
+    tracked_rel = {cache.rel_posix(path) for path in markdown}
     for rel in sorted(UNLINKED_ALLOWLIST - tracked_rel):
         problems.append(f"{rel}: {ALLOWLIST_UNTRACKED_MESSAGE}")
     for path in markdown:
-        rel = path.relative_to(REPO).as_posix()
-        linked = path.resolve() in reached
+        rel = cache.rel_posix(path)
+        linked = cache.resolve(path) in reached
         if rel in UNLINKED_ALLOWLIST:
             if linked:
                 problems.append(f"{rel}: {ALLOWLIST_LINKED_MESSAGE}")
@@ -1271,34 +1599,45 @@ def check_unlinked(markdown: list[Path], reached: set[Path], site_directories: f
 
 
 def main() -> int:
-    files = tracked_markdown()
+    path_cache = PathCache()
+    files = tracked_markdown(path_cache)
     if not files:
         print("ERROR: no Markdown files found.", file=sys.stderr)
         return 1
 
     # Each document, code file, and the site config is read once; the
     # broken-link checks and the reachability walk share those reads.
-    tracked = tracked_paths()
+    tracked = tracked_paths(path_cache)
     problems: list[str] = []
-    links = {f.resolve(): tuple(markdown_links(f)) for f in files}
+    links = {path_cache.resolve(f): tuple(markdown_links(f)) for f in files}
     anchors: AnchorCache = {}
     config_text = site_config_text()
     redirects = site_redirects(config_text)
     for f in files:
-        problems.extend(check_file(f, tracked, links[f.resolve()], anchors, redirects))
-    problems.extend(check_anchor_allowlist(tracked, links, anchors))
+        problems.extend(check_file(f, tracked, links[path_cache.resolve(f)], anchors, redirects, path_cache))
+    problems.extend(check_anchor_allowlist(tracked, links, anchors, path_cache))
 
-    code = tracked_code()
+    code = tracked_code(path_cache)
     citations: dict[Path, tuple[tuple[int, str], ...]] = {}
     for f in code:
-        lines = f.read_text(encoding=UTF8_ENCODING).splitlines()
-        file_citations = tuple(code_citations(f, lines))
-        file_urls = tuple(code_site_urls(f, lines))
+        text = f.read_text(encoding=UTF8_ENCODING)
+        file_citations = tuple(code_citations(f, text=text))
+        file_urls = tuple(code_site_urls(f, text=text))
         citations[f] = file_citations
-        problems.extend(check_code_file(f, tracked, file_citations, file_urls, anchors, redirects))
+        if file_citations or file_urls:
+            problems.extend(
+                check_code_file(f, tracked, file_citations, file_urls, anchors, redirects, path_cache)
+            )
 
-    sidebar = site_sidebar(config_text)
-    problems.extend(check_unlinked(files, reached_files(files, code, links, citations, sidebar), sidebar[0]))
+    sidebar = site_sidebar(config_text, path_cache)
+    problems.extend(
+        check_unlinked(
+            files,
+            reached_files(files, code, links, citations, sidebar, path_cache),
+            sidebar[0],
+            path_cache,
+        )
+    )
 
     print(
         f"Checked links, site routes and section anchors in {len(files)} Markdown files "

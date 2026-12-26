@@ -138,6 +138,7 @@ func TestAThreadDeliveryNamesItsThreadAndOnlyItDoes(t *testing.T) {
 		"a source with an upper letter": func(d *ScheduleDelivery) { d.IncidentSource = "a2a-Triage" },
 		"an overlong source":            func(d *ScheduleDelivery) { d.IncidentSource = "a2a-" + strings.Repeat("a", 29) },
 		"the scheduled reports' source": func(d *ScheduleDelivery) { d.IncidentSource = IncidentSourceSchedule },
+		"the alert runs' source":        func(d *ScheduleDelivery) { d.IncidentSource = IncidentSourceAlert },
 		"a bad job key":                 func(d *ScheduleDelivery) { d.JobKey = "has.dot" },
 		"chat mode naming a thread":     func(d *ScheduleDelivery) { d.Mode = ScheduleDeliveryChat },
 		"local mode naming a source": func(d *ScheduleDelivery) {

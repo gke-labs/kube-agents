@@ -176,8 +176,8 @@ func expandDelegateCall(call delegateCall, dir string) (lib.DelegateRequest, []e
 	}
 	// A batch longer than any reader takes is refused downstream; read none
 	// of its files, nor the single shape's, first.
-	if len(call.Tasks) > lib.DelegateBatchMax {
-		return lib.DelegateRequest{}, nil, fmt.Errorf(refuseBatchTooLong, len(call.Tasks), lib.DelegateBatchMax)
+	if len(call.Tasks) > lib.DelegateBatchReadMax {
+		return lib.DelegateRequest{}, nil, fmt.Errorf(refuseBatchTooLong, len(call.Tasks), lib.DelegateBatchReadMax)
 	}
 	// A script is carried as sent, so the adapter refuses it on the model's
 	// path (validateDelegate) as it would the same call inline.

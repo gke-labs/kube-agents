@@ -65,6 +65,9 @@ const (
 	unattendedPolicyRowSecond = "second-with-a-ceiling"
 	// unattendedListMaxEntries is the CRD's MaxItems of the list.
 	unattendedListMaxEntries = 64
+	// unattendedRepositoriesMaxItems is the CRD's MaxItems of the repositories
+	// of one entry.
+	unattendedRepositoriesMaxItems = 32
 )
 
 var unattendedWritesPolicyFile = filepath.Join("..", "..", "config", "admission", "unattended-writes-policy.yaml")
@@ -346,6 +349,21 @@ func TestTheUnattendedWritesListHoldsItsShapeEnvtest(t *testing.T) {
 	for i := range unattendedListMaxEntries + 1 {
 		tooMany = append(tooMany, entry(fmt.Sprintf("schedule-%d", i), "proposal"))
 	}
+	// An entry with repositories as its list; an item is a map so that a case
+	// can leave a key out.
+	withRepositories := func(repositories ...any) map[string]any {
+		e := entry("a", "proposal")
+		e["repositories"] = repositories
+		return e
+	}
+	repository := func(forge, host, path string) map[string]any {
+		return map[string]any{"forge": forge, "host": host, "path": path}
+	}
+	fleet := repository("github", "github.com", "example/fleet")
+	var tooManyRepositories []any
+	for i := range unattendedRepositoriesMaxItems + 1 {
+		tooManyRepositories = append(tooManyRepositories, repository("github", "github.com", fmt.Sprintf("example/repository-%d", i)))
+	}
 	for _, tc := range []struct {
 		name string
 		list []any
@@ -355,6 +373,24 @@ func TestTheUnattendedWritesListHoldsItsShapeEnvtest(t *testing.T) {
 		{"an entry with no setBy", []any{map[string]any{"name": "a", "families": []any{"proposal"}}}, "Required value"},
 		{"two entries of one name", []any{entry("a", "proposal"), entry("a")}, "Duplicate value"},
 		{"more entries than the limit", tooMany, fmt.Sprintf("at most %d", unattendedListMaxEntries)},
+		{"a repository with no forge", []any{withRepositories(map[string]any{"host": "github.com", "path": "example/fleet"})}, "Required value"},
+		{"a repository with no host", []any{withRepositories(map[string]any{"forge": "github", "path": "example/fleet"})}, "Required value"},
+		{"a repository with no path", []any{withRepositories(map[string]any{"forge": "github", "host": "github.com"})}, "Required value"},
+		{"a forge that is no forge name", []any{withRepositories(repository("GitHub", "github.com", "example/fleet"))}, "should match"},
+		{"a host with a port", []any{withRepositories(repository("github", "github.com:443", "example/fleet"))}, "should match"},
+		{"a host with a path", []any{withRepositories(repository("github", "github.com/example", "fleet/manifests"))}, "should match"},
+		{"an empty host", []any{withRepositories(repository("github", "", "example/fleet"))}, "host"},
+		{"a path of one segment", []any{withRepositories(repository("github", "github.com", "fleet"))}, "should match"},
+		{"a path that is a URL", []any{withRepositories(repository("github", "github.com", "https://github.com/example/fleet"))}, "should match"},
+		{"a path with a space", []any{withRepositories(repository("github", "github.com", "example/fleet manifests"))}, "should match"},
+		{"a path that starts with a slash", []any{withRepositories(repository("github", "github.com", "/example/fleet"))}, "should match"},
+		{"a path with a segment of two dots", []any{withRepositories(repository("github", "github.com", "example/../fleet"))}, "should match"},
+		{"a path with a segment of one dot", []any{withRepositories(repository("github", "github.com", "./fleet"))}, "should match"},
+		{"a path that ends in a segment of dots", []any{withRepositories(repository("github", "github.com", "example/..."))}, "should match"},
+		{"a forge name above its length", []any{withRepositories(repository(strings.Repeat("f", 64), "github.com", "example/fleet"))}, "Too long"},
+		{"a host above its length", []any{withRepositories(repository("github", strings.Repeat("h", 254), "example/fleet"))}, "Too long"},
+		{"a path above its length", []any{withRepositories(repository("github", "github.com", "example/"+strings.Repeat("p", 505)))}, "Too long"},
+		{"more repositories than the limit", []any{withRepositories(tooManyRepositories...)}, fmt.Sprintf("at most %d", unattendedRepositoriesMaxItems)},
 	} {
 		err := c.Create(ctx, withList("refused", tc.list...))
 		if err == nil {
@@ -370,6 +406,33 @@ func TestTheUnattendedWritesListHoldsItsShapeEnvtest(t *testing.T) {
 	}
 	if err := c.Create(ctx, withList("stored", entry("a", "proposal"), entry("b"))); err != nil {
 		t.Errorf("two entries of the right shape: refused, want stored: %v", err)
+	}
+	// An entry with two repositories, one with an empty list, one with the
+	// limit of repositories, and one with the strings of an item at their
+	// lengths and a segment that starts with a dot. The list is atomic and is
+	// stored as written: the API server does not compare its items.
+	empty := entry("b")
+	empty["repositories"] = []any{}
+	full := entry("c", "proposal")
+	full["repositories"] = tooManyRepositories[:unattendedRepositoriesMaxItems]
+	atTheLengths := entry("d", "proposal")
+	atTheLengths["repositories"] = []any{
+		repository(strings.Repeat("f", 63), strings.Repeat("h", 253), ".github/"+strings.Repeat("p", 504)),
+		fleet, repository("github", "github.com", "example/fleet"),
+	}
+	if err := c.Create(ctx, withList("stored-with-repositories",
+		withRepositories(fleet, repository("gitlab", "gitlab.example.com", "group/subgroup/apps")), empty, full, atTheLengths)); err != nil {
+		t.Fatalf("entries with repositories of the right shape: refused, want stored: %v", err)
+	}
+	list := storedUnattendedList(ctx, t, c, types.NamespacedName{Namespace: namespace, Name: "stored-with-repositories"})
+	if len(list) != 4 {
+		t.Fatalf("the stored list has %d entries, want 4", len(list))
+	}
+	for i, want := range []int{2, 0, unattendedRepositoriesMaxItems, 3} {
+		stored, _ := list[i].(map[string]any)["repositories"].([]any)
+		if len(stored) != want {
+			t.Errorf("entry %d: the stored entry has %d repositories, want %d", i, len(stored), want)
+		}
 	}
 }
 

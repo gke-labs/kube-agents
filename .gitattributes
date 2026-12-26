@@ -1,0 +1,6 @@
+# One unpadded row per line, sorted (tests/conformance/test_harness_selfcheck.py
+# holds it so). A local merge keeps both sides' new rows instead of conflicting.
+# GitHub's mergeability check and the merge queue don't use this attribute, so
+# there two pull requests still conflict when they insert at the same sorted
+# spot; the guard catches a row the union kept twice.
+tests/conformance/invariants.md merge=union

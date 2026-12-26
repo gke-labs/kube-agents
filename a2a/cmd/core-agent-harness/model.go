@@ -61,8 +61,10 @@ func buildModel(ctx context.Context, name string, webSearch bool) (adkmodel.LLM,
 // side call with no tools of its own, but the Gemini client adds Google
 // Search to every request unless the call is marked; and core-agent's check
 // that drops search for a model older than Gemini 3 applies only to a
-// request with function declarations, so a side call would carry search on
-// every model name. The marker only takes tools away.
+// request with function declarations, so an unmarked side call would carry
+// search on every model name. Since v3.3.0 core-agent marks its summarizer
+// call itself (pkg/agent/compactor.go); this keeps any other side call it
+// makes, now or later, marked too. The marker only takes tools away.
 type sideCallsWithoutBuiltins struct{ adkmodel.LLM }
 
 func (m sideCallsWithoutBuiltins) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {

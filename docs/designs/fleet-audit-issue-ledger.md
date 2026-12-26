@@ -824,8 +824,21 @@ collector's `pod_selector`, in a new file beside the declaration; a decline of t
 only when its reason carries the URL of the pull request already carrying it. The SKILL's "Write every `manifest` remediation file" rule is the worker-facing statement.
 
 After these passes, `finish` adds to each `manual` remediation a note that tells the reader where
-the fix belongs. The note comes only from the collector's candidate for the same finding id. There
-is one location note at most: the `declaration` file, or else the `release_declaration` file with
+the fix belongs. The note comes from the collector's candidate for the same finding id. On a
+profile run, whose parent builds the document from its children's findings records and runs no
+collector, `audit_report.py workspace` clones the GitOps repository and `assemble --workspace`
+indexes that checkout with the collector's own functions. It writes `declaration` and
+`namespace_directory` on each finding it resolves, before the document's digest, so
+`finish --assembled` takes them as a second source; a child's record cannot supply them. It reads
+only a checkout under the vcs client's scratch root, where `workspace` clones, and removes that
+checkout once the document is written. A route that never calls `assemble` (a collector's merge,
+then `precheck` and `finish` on its manifest) has this run's checkout removed when the run ends:
+by a `finish` that stored, or by a `precheck` that closed the run as unchanged. It writes no
+`release_declaration` or `reconciler`: both
+need what the cluster shows, which a record does not carry. Where a collector candidate names the
+same finding, the candidate wins. A store-only finish writes no route notes from either source, so
+a shadow run shows none; they appear on a run that finishes on a forge. There is one location note
+at most: the `declaration` file, or else the `release_declaration` file with
 the fact that the next sync or upgrade of the release can revert a patch to the live object, or else
 the `namespace_directory` where a new object belongs, with the `resources:` entry that an `overlay`
 source needs or the `metadata.namespace` that a `cluster` source needs. A `reconciler` adds a second
@@ -1588,7 +1601,7 @@ applies correctly most of the time is a rule the harness should be applying.
 
 So `finish` computes it and returns `silent_ok` on both branches. It is `true` only when the run
 moved nothing an operator needs to hear about — nothing new, nothing resolved, nothing retired
-unread (§2), no new or changed coverage gap, no change in the set of noted objects (a scheduled
+unread (§2), no new or changed coverage gap, no change in the set of noted objects and set-aside keys (a scheduled
 run whose set differs from the last scheduled run's carries `noted_changed: true` and speaks; an
 unchanged noted object does not wake the channel), no
 held close, no remediation PR opened or closed, and, on a run that passed `--manifest-file`, no
@@ -1635,7 +1648,7 @@ it withheld, the held ids and the ids under _Not re-checked this run_, or for a 
 the body untouched, the ids that body still lists; with the ledger in the report store, the same ids
 as with a ledger, and no value when it held a ledger it could not read; with no forge, its findings,
 the held ids and the not-re-checked ids, which are the ids it stores as `current_ids`), its gaps (`scheduled_coverage_gaps`, §7.4), and the ids of its
-noted objects (`scheduled_noted_ids`). A scheduled run writes its own
+noted objects and its set-aside keys (`scheduled_noted_ids`). A scheduled run writes its own
 values there, and an on-demand run copies them from the record before it. A scheduled run whose
 published ids differ from `scheduled_published_ids` is not silent, also when its delta against
 the last run is zero: a finding that an on-demand run saw first, new or resolved, still reaches

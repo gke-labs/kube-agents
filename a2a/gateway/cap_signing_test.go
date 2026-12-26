@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -76,6 +77,9 @@ func TestTheGatewaySignsTheEntriesItMints(t *testing.T) {
 	if !bytes.Contains(raw, []byte(`,"sig":"`)) {
 		t.Fatalf("the minted entry carries no signature: %d bytes", len(raw))
 	}
+	if got := capEntriesSigned(t, r.g.Metrics()); got != "1" {
+		t.Fatalf("%s = %s with the seed, want 1", capEntriesSignedName, got)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -107,6 +111,49 @@ func TestAGatewayWithoutTheSeedMintsUnsigned(t *testing.T) {
 	if bytes.Contains(raw, []byte(`"sig"`)) {
 		t.Fatal("a gateway with no seed signed the entry")
 	}
+	if got := capEntriesSigned(t, r.g.Metrics()); got != "0" {
+		t.Fatalf("%s = %s with no seed, want 0", capEntriesSignedName, got)
+	}
+}
+
+// capEntriesSigned reads the gateway's cap_entries_signed series: its value,
+// or "absent".
+func capEntriesSigned(t *testing.T, m *Metrics) string {
+	t.Helper()
+	families, err := m.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() == metricsNamespace+"_"+metricsSubsystem+"_"+capEntriesSignedName {
+			if len(f.GetMetric()) != 1 {
+				t.Fatalf("%d series, want 1", len(f.GetMetric()))
+			}
+			return strconv.FormatFloat(f.GetMetric()[0].GetGauge().GetValue(), 'f', -1, 64)
+		}
+	}
+	return "absent"
+}
+
+// The series is the gateway's own statement of how it mints: 1 with the
+// seed, 0 without, and no sample until the gateway has recorded it, so a
+// scrape never reads a false 0. The operator records the signed-since gate
+// only while every gateway replica reports 1 (#9150 step 2).
+func TestCapEntriesSignedSaysWhetherTheGatewaySigns(t *testing.T) {
+	m := NewMetrics()
+	if got := capEntriesSigned(t, m); got != "absent" {
+		t.Fatalf("before the gateway records it: %s, want absent", got)
+	}
+	m.setCapEntriesSigned(false)
+	if got := capEntriesSigned(t, m); got != "0" {
+		t.Fatalf("unsigned: %s", got)
+	}
+	m.setCapEntriesSigned(true)
+	if got := capEntriesSigned(t, m); got != "1" {
+		t.Fatalf("signed: %s", got)
+	}
+	var none *Metrics
+	none.setCapEntriesSigned(true) // no panic
 }
 
 // The production wiring: FromEnv reads the seed's path from

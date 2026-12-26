@@ -282,7 +282,9 @@ numbered rule, and is listed last here.
   RolloutSequence can carry it, so an upgrade of it is the manual path). The host project's
   RolloutSequences are listed once per run, with
   `gcloud container fleet rolloutsequences list --project <host> --format=json` on
-  `roles/gkehub.viewer` with `gkehub.googleapis.com` enabled there, filed on the host's first
+  `roles/gkehub.viewer` with `gkehub.googleapis.com` enabled there (under the cluster's own
+  project id when the host is that project named by number, told apart by one cached
+  `gcloud projects describe <own id> --format=value(projectNumber)`), filed on the host's first
   member in the listing (by project, location and name); the host's other members carry a note
   saying where. One existing sequence is one `risk` naming its stages, each with its
   fleet projects, cluster selector and soak, because the platform allows one sequence per host

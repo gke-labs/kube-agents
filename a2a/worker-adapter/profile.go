@@ -1186,6 +1186,7 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 	if err != nil {
 		return nil, err.Error()
 	}
+	env = append(env, scriptBusEnv(*sc, w.cfg, w.pw.Tier, os.Getenv)...)
 	timeout := min(time.Duration(sc.TimeoutSeconds)*time.Second, taskDeadline)
 	if timeout <= 0 {
 		return nil, "no time is left in the task's deadline to run the script"

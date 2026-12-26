@@ -3,6 +3,7 @@
 import json
 import sys
 import unittest
+import urllib.parse
 
 import watcher_policy as w
 
@@ -94,7 +95,7 @@ class GcpTest(unittest.TestCase):
         }).encode()
         projected = json.loads(w.project_cluster(body))
         self.assertEqual(projected["masterAuth"], {"clusterCaCertificate": "CA"})
-        self.assertEqual(set(projected), set(w.CLUSTER_FIELDS) | {"masterAuth"})
+        self.assertEqual(set(projected), set(w.CLUSTER_FIELDS) | {"masterAuth", "nodePools"})
 
     def test_an_answer_that_is_not_a_cluster_object_is_not_projected(self):
         for body in (b"not json", b"[]", b'"x"'):
@@ -547,10 +548,19 @@ class K8sTest(unittest.TestCase):
 
     def test_the_cluster_projection_keeps_the_node_count_and_drops_the_rest(self):
         relayed = json.loads(w.project_cluster(json.dumps({
-            "name": "c", "currentNodeCount": 7, "nodePools": [{"name": "default-pool"}],
+            "name": "c", "currentNodeCount": 7,
+            "nodePools": [{"name": "default-pool", "config": {"serviceAccount": "sa@proj.iam"}}],
             "masterAuth": {"clusterCaCertificate": "CA", "clientKey": "KEY"},
         }).encode()))
-        self.assertEqual(relayed, {"name": "c", "currentNodeCount": 7, "masterAuth": {"clusterCaCertificate": "CA"}})
+        self.assertEqual(
+            relayed,
+            {
+                "name": "c",
+                "currentNodeCount": 7,
+                "masterAuth": {"clusterCaCertificate": "CA"},
+                "nodePools": [{"name": "default-pool"}],
+            },
+        )
 
     def test_a_malformed_target_is_refused(self):
         for rest in ("kagents-dev/us-east4/Fleet_A/api/v1/events", "KAGENTS/us-east4/c/api/v1/events", "a/b/c"):
@@ -642,14 +652,548 @@ class PlatformPubsubTest(unittest.TestCase):
     def test_upstream_field_masks_match_cluster_projection_and_omit_client_key(self):
         self.assertEqual(
             w.GKE_CLUSTER_UPSTREAM_FIELDS,
-            "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate",
+            "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate,nodePools/name",
         )
         self.assertEqual(
             w.WATCHER_ENDPOINT_UPSTREAM_FIELDS,
             "endpoint,controlPlaneEndpointsConfig,masterAuth/clusterCaCertificate",
         )
-        self.assertNotIn("nodePools", w.GKE_CLUSTER_UPSTREAM_FIELDS)
+        self.assertNotIn("nodePools/config", w.GKE_CLUSTER_UPSTREAM_FIELDS)
         self.assertNotIn("clientKey", w.GKE_CLUSTER_UPSTREAM_FIELDS)
+
+
+class WatcherMonitoringTimeSeriesTest(unittest.TestCase):
+    """Unit tests for the watcher's narrow Cloud Monitoring timeSeries rule."""
+
+    PROJECT = "kagents-dev"
+    DOMAIN_PROJECT = "example.com:my-proj"
+    START = "2026-12-22T18:00:00Z"
+    END = "2026-12-22T18:15:00Z"
+
+    @classmethod
+    def _path(cls, project=None):
+        return f"v3/projects/{project or cls.PROJECT}/timeSeries"
+
+    @classmethod
+    def _stage1_filter(cls, project=None, cluster_expr='"fleet-a"'):
+        proj = project or cls.PROJECT
+        return (
+            f'metric.type="{w.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{proj}"'
+            f' AND resource.labels.cluster_name={cluster_expr}'
+        )
+
+    @classmethod
+    def _stage2_filter(
+        cls,
+        project=None,
+        location="us-central1",
+        cluster="fleet-a",
+        entity="Balanced",
+    ):
+        proj = project or cls.PROJECT
+        return (
+            f'metric.type="{w.MONITORING_METRIC_FAILED_PROVISIONING}"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{proj}"'
+            f' AND resource.labels.location="{location}"'
+            f' AND resource.labels.cluster_name="{cluster}"'
+            f' AND resource.labels.entity_name="{entity}"'
+        )
+
+    @classmethod
+    def _stage1_query(cls, *, project=None, cluster_expr='"fleet-a"', start=None, end=None, view="FULL", extra=None):
+        pairs = [
+            ("filter", cls._stage1_filter(project=project, cluster_expr=cluster_expr)),
+            ("interval.startTime", cls.START if start is None else start),
+            ("interval.endTime", cls.END if end is None else end),
+        ]
+        if view is not None:
+            pairs.append(("view", view))
+        if extra:
+            pairs.extend(extra)
+        return urllib.parse.urlencode(pairs)
+
+    @classmethod
+    def _stage2_query(
+        cls,
+        *,
+        project=None,
+        location="us-central1",
+        cluster="fleet-a",
+        entity="Balanced",
+        start=None,
+        end=None,
+        view="FULL",
+        period="86400s",
+        aligner="ALIGN_SUM",
+        extra=None,
+    ):
+        pairs = [
+            ("filter", cls._stage2_filter(project=project, location=location, cluster=cluster, entity=entity)),
+            ("interval.startTime", cls.START if start is None else start),
+            ("interval.endTime", cls.END if end is None else end),
+        ]
+        if view is not None:
+            pairs.append(("view", view))
+        if period is not None:
+            pairs.append(("aggregation.alignmentPeriod", period))
+        if aligner is not None:
+            pairs.append(("aggregation.perSeriesAligner", aligner))
+        if extra:
+            pairs.extend(extra)
+        return urllib.parse.urlencode(pairs)
+
+    def _eval(self, path=None, query="", method="GET", host=w.MONITORING_HOST, universe_domain=w.DEFAULT_UNIVERSE_DOMAIN):
+        return w.evaluate_gcp(
+            method,
+            host,
+            self._path() if path is None else path,
+            b"",
+            SUB,
+            query=query,
+            universe_domain=universe_domain,
+        )
+
+    def test_stage1_single_cluster_and_one_of_boundaries_are_allowed_and_rebuilt(self):
+        # Single cluster, 1-cluster one_of (B=1), 2-cluster one_of with space,
+        # and 50-cluster one_of (B=50).
+        fifty = ",".join(f'"c-{i}"' for i in range(50))
+        for label, expr, expected_clusters in (
+            ("single", '"fleet-a"', ("fleet-a",)),
+            ("one_of_1", 'one_of("fleet-a")', ("fleet-a",)),
+            ("one_of_2_spaced", 'one_of("fleet-a", "fleet-b")', ("fleet-a", "fleet-b")),
+            ("one_of_50", f"one_of({fifty})", tuple(f"c-{i}" for i in range(50))),
+        ):
+            with self.subTest(label=label):
+                q = self._stage1_query(cluster_expr=expr, extra=[("pageSize", "1"), ("alt", "json"), ("prettyPrint", "false")])
+                decision = self._eval(query=q)
+                self.assertTrue(decision.allowed, decision)
+                self.assertEqual(decision.rule_id, w.RULE_GCP_MONITORING_TIMESERIES)
+                parsed = w.parse_monitoring_timeseries_request(self._path(), q)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed.stage, w.MONITORING_STAGE_PENDING_PODS)
+                self.assertEqual(parsed.project, self.PROJECT)
+                self.assertEqual(parsed.clusters, expected_clusters)
+                self.assertIsNone(parsed.location)
+                self.assertIsNone(parsed.entity_name)
+                # Canonical rebuild never keeps extra space after comma in one_of.
+                if label == "one_of_2_spaced":
+                    self.assertIn('one_of%28%22fleet-a%22%2C%22fleet-b%22%29', parsed.rebuilt_query)
+
+    def test_stage1_canonical_rebuild_normalises_clause_and_query_order(self):
+        # Reordered filter clauses and reordered query params rebuild to one canonical form.
+        reordered_filter = (
+            f'resource.labels.cluster_name="fleet-a"'
+            f' AND resource.labels.project_id="{self.PROJECT}"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.type="k8s_entity"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.type="{w.MONITORING_METRIC_PENDING_PODS}"'
+        )
+        raw_query = urllib.parse.urlencode(
+            [
+                ("prettyPrint", "true"),
+                ("view", "FULL"),
+                ("interval.endTime", self.END),
+                ("filter", reordered_filter),
+                ("interval.startTime", self.START),
+            ]
+        )
+        parsed = w.parse_monitoring_timeseries_request(self._path(), raw_query)
+        self.assertIsNotNone(parsed)
+        canonical_pairs = urllib.parse.parse_qsl(parsed.rebuilt_query, strict_parsing=True)
+        self.assertEqual(
+            [k for k, _ in canonical_pairs],
+            ["filter", "interval.startTime", "interval.endTime", "view", "prettyPrint"],
+        )
+        self.assertEqual(canonical_pairs[0][1], self._stage1_filter())
+
+    def test_stage2_valid_locations_and_entity_names_are_allowed(self):
+        # Covers regions, standard zones, AI zones, custom-universe locations,
+        # built-in Autopilot ComputeClass names (mixed case) and CRD length boundaries (1 and 253).
+        for location, entity in (
+            ("us-central1", "Balanced"),
+            ("us-central1-a", "Scale-Out"),
+            ("us-central1-ai1a", "Performance"),
+            ("u-us-east1-a", "Accelerator"),
+            ("northamerica-northeast1", "a"),
+            ("europe-west4-b", "c" * 253),
+            ("asia-east1", "gpu_h100.v2-pool"),
+        ):
+            with self.subTest(location=location, entity=entity[:16]):
+                q = self._stage2_query(location=location, entity=entity, extra=[("pageSize", "20000"), ("pageToken", "t" * 2048)])
+                decision = self._eval(query=q)
+                self.assertTrue(decision.allowed, decision)
+                self.assertEqual(decision.rule_id, w.RULE_GCP_MONITORING_TIMESERIES)
+                parsed = w.parse_monitoring_timeseries_request(self._path(), q)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed.stage, w.MONITORING_STAGE_FAILED_PROVISIONING)
+                self.assertEqual(parsed.location, location)
+                self.assertEqual(parsed.entity_name, entity)
+                self.assertEqual(parsed.clusters, ("fleet-a",))
+
+    def test_domain_scoped_and_length_boundary_project_ids_are_allowed(self):
+        for project in (self.DOMAIN_PROJECT, "a12345", "a" + "0" * 28 + "z"):
+            with self.subTest(project=project):
+                path = self._path(project=project)
+                self.assertTrue(self._eval(path=path, query=self._stage1_query(project=project)).allowed)
+                self.assertTrue(self._eval(path=path, query=self._stage2_query(project=project)).allowed)
+
+    def test_page_size_boundaries(self):
+        for val, want in (
+            ("0", False),
+            ("1", True),
+            ("20000", True),
+            ("20001", False),
+            ("-1", False),
+            ("+1", False),
+            ("01", False),
+            ("1.0", False),
+            ("", False),
+            ("abc", False),
+            (" 10", False),
+        ):
+            with self.subTest(pageSize=val):
+                q = self._stage1_query(extra=[("pageSize", val)])
+                decision = self._eval(query=q)
+                self.assertEqual(decision.allowed, want, decision)
+                if not want:
+                    self.assertEqual(decision.rule_id, w.RULE_GCP_QUERY)
+
+    def test_one_of_boundaries_and_syntax(self):
+        fifty_one = ",".join(f'"c-{i}"' for i in range(51))
+        for expr in (
+            "one_of()",
+            f"one_of({fifty_one})",
+            'one_of("fleet-a",)',
+            'one_of(,"fleet-a")',
+            'one_of("fleet-a",  "fleet-b")',
+            'one_of(("fleet-a"))',
+            'one_of(fleet-a)',
+            'one_of("Fleet-A")',
+        ):
+            with self.subTest(expr=expr[:32]):
+                decision = self._eval(query=self._stage1_query(cluster_expr=expr))
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.rule_id, w.RULE_GCP_QUERY)
+
+    def test_page_token_and_entity_name_boundaries(self):
+        for token, want in (
+            ("", False),
+            ("a", True),
+            ("a" * 2048, True),
+            ("a" * 2049, False),
+            ("tok en", False),
+            ("tok\nen", False),
+            ("tok;en", False),
+        ):
+            with self.subTest(pageToken=len(token)):
+                decision = self._eval(query=self._stage1_query(extra=[("pageToken", token)]))
+                self.assertEqual(decision.allowed, want, decision)
+        for entity, want in (
+            ("", False),
+            ("a", True),
+            ("a" * 253, True),
+            ("a" * 254, False),
+            (".", False),
+            ("..", False),
+            ("has space", False),
+            ("has/slash", False),
+            ('has"quote', False),
+        ):
+            with self.subTest(entity=entity[:16]):
+                decision = self._eval(query=self._stage2_query(entity=entity))
+                self.assertEqual(decision.allowed, want, decision)
+
+    def test_timestamp_boundaries_and_ordering(self):
+        for start, end, want in (
+            ("2026-12-22T18:00:00Z", "2026-12-22T18:00:00Z", True),
+            ("2026-12-22T18:00:00.1Z", "2026-12-22T18:00:00.123456789Z", True),
+            ("2026-12-22T18:00:00.000000002Z", "2026-12-22T18:00:00.000000001Z", False),
+            ("2026-12-22T18:15:01Z", "2026-12-22T18:15:00Z", False),
+            ("2026-12-22T18:00:00.1234567890Z", "2026-12-22T18:15:00Z", False),
+            ("2026-12-22T18:00:00.Z", "2026-12-22T18:15:00Z", False),
+            ("2026-12-22T18:00:00+00:00", "2026-12-22T18:15:00Z", False),
+            ("2026-02-29T00:00:00Z", "2026-03-01T00:00:00Z", False),
+        ):
+            with self.subTest(start=start, end=end):
+                decision = self._eval(query=self._stage1_query(start=start, end=end))
+                self.assertEqual(decision.allowed, want, decision)
+
+    def test_duplicate_keys_semicolons_and_malformed_query_encoding_are_refused(self):
+        base = self._stage1_query()
+        stage2 = self._stage2_query()
+        bad_queries = (
+            "",
+            base + "&filter=" + urllib.parse.quote(self._stage1_filter()),
+            base + "&pageSize=1&pageSize=2",
+            base + "&view=FULL",
+            base + "&alt=json&alt=json",
+            base + "&prettyPrint=false&prettyPrint=true",
+            stage2 + "&aggregation.alignmentPeriod=86400s",
+            # Percent-encoded key name must not slip past allowlist or dedup.
+            base.replace("filter=", "%66ilter=", 1),
+            base + "&%66ilter=" + urllib.parse.quote(self._stage1_filter()),
+            # Raw and percent-encoded semicolons (upper and lower hex).
+            base + ";alt=json",
+            base + "&pageToken=abc%3Bdef",
+            base + "&pageToken=abc%3bdef",
+            base + "&alt=json%3B",
+            # Empty segments, bare keys, broken percent escapes, bad UTF-8.
+            "&" + base,
+            base + "&",
+            base.replace("&", "&&", 1),
+            base + "&pageToken",
+            base + "&pageToken=abc%zz",
+            base + "&pageToken=abc%2",
+            base + "&pageToken=abc%",
+            base + "&pageToken=%ff",
+        )
+        for query in bad_queries:
+            with self.subTest(query=query[:48]):
+                decision = self._eval(query=query)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.rule_id, w.RULE_GCP_QUERY)
+
+    def test_stage1_and_stage2_query_keys_cannot_cross_contaminate(self):
+        for label, query in (
+            ("stage1_alignmentPeriod", self._stage1_query(extra=[("aggregation.alignmentPeriod", "86400s")])),
+            ("stage1_perSeriesAligner", self._stage1_query(extra=[("aggregation.perSeriesAligner", "ALIGN_SUM")])),
+            ("stage1_crossSeriesReducer", self._stage1_query(extra=[("aggregation.crossSeriesReducer", "REDUCE_SUM")])),
+            ("stage1_groupByFields", self._stage1_query(extra=[("aggregation.groupByFields", "resource.labels.cluster_name")])),
+            ("stage1_secondaryAgg", self._stage1_query(extra=[("secondaryAggregation.alignmentPeriod", "60s")])),
+            ("stage1_orderBy", self._stage1_query(extra=[("orderBy", "interval.startTime")])),
+            ("stage1_missing_view", self._stage1_query(view=None)),
+            ("stage1_headers_view", self._stage1_query(view="HEADERS")),
+            ("stage1_bad_alt", self._stage1_query(extra=[("alt", "media")])),
+            ("stage1_bad_prettyPrint", self._stage1_query(extra=[("prettyPrint", "1")])),
+            ("stage2_missing_period", self._stage2_query(period=None)),
+            ("stage2_missing_aligner", self._stage2_query(aligner=None)),
+            ("stage2_wrong_period_86399s", self._stage2_query(period="86399s")),
+            ("stage2_wrong_period_86401s", self._stage2_query(period="86401s")),
+            ("stage2_wrong_aligner", self._stage2_query(aligner="ALIGN_DELTA")),
+            ("stage2_crossSeriesReducer", self._stage2_query(extra=[("aggregation.crossSeriesReducer", "REDUCE_SUM")])),
+            ("stage2_groupByFields", self._stage2_query(extra=[("aggregation.groupByFields", "resource.labels.cluster_name")])),
+            ("stage2_secondaryAgg", self._stage2_query(extra=[("secondaryAggregation.perSeriesAligner", "ALIGN_SUM")])),
+        ):
+            with self.subTest(case=label):
+                decision = self._eval(query=query)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(decision.rule_id, w.RULE_GCP_QUERY)
+
+    def test_filter_injection_and_mismatch_variants_are_refused(self):
+        s1 = self._stage1_filter()
+        s2 = self._stage2_filter()
+        bad_stage1_filters = (
+            s1.replace(f'project_id="{self.PROJECT}"', 'project_id="other-proj"'),
+            s1.replace('cluster_name="fleet-a"', 'cluster_name="fleet-a" OR resource.labels.cluster_name="fleet-b"'),
+            s1.replace('metric.type=', 'NOT metric.type='),
+            s1.replace('cluster_name="fleet-a"', 'cluster_name!="fleet-a"'),
+            s1.replace('cluster_name="fleet-a"', 'cluster_name=~".*"'),
+            f"({s1})",
+            s1 + ' -- comment',
+            s1 + ' # comment',
+            s1 + ' /* comment */',
+            s1.replace(" AND ", " and ", 1),
+            s1.replace("=", " = ", 1),
+            s1.replace('resource.labels.project_id', 'resource.label.project_id'),
+            s1 + ' AND resource.labels.location="us-central1"',
+            s1 + ' AND resource.labels.entity_name="Balanced"',
+            s1 + ' AND metric.labels.type="user_pod"',
+            s1.replace(' AND metric.labels.reason="unable_to_provision"', ""),
+            s1.replace('user_pod', 'system_pod'),
+            s1.replace('unable_to_provision', 'no_action_taken'),
+            s1.replace('k8s_entity', 'k8s_pod'),
+            s1.replace('ComputeClass', 'CustomCompute'),
+            s1.replace(w.MONITORING_METRIC_PENDING_PODS, "kubernetes.io/container/cpu/core_usage_time"),
+        )
+        for bad_filter in bad_stage1_filters:
+            with self.subTest(stage=1, bad_filter=bad_filter[:48]):
+                q = urllib.parse.urlencode(
+                    [("filter", bad_filter), ("interval.startTime", self.START), ("interval.endTime", self.END), ("view", "FULL")]
+                )
+                self.assertEqual(self._eval(query=q).rule_id, w.RULE_GCP_QUERY)
+
+        bad_stage2_filters = (
+            s2.replace(f'project_id="{self.PROJECT}"', 'project_id="other-proj"'),
+            s2.replace('cluster_name="fleet-a"', 'cluster_name=one_of("fleet-a","fleet-b")'),
+            s2 + ' AND metric.labels.type="user_pod"',
+            s2.replace(' AND resource.labels.entity_name="Balanced"', ""),
+            s2.replace('k8s_entity', 'k8s_pod'),
+            s2.replace('ComputeClass', 'CustomCompute'),
+            s2.replace('location="us-central1"', 'location="US-CENTRAL1"'),
+            s2.replace('location="us-central1"', 'location="a"'),
+            s2.replace('location="us-central1"', 'location="' + "a" * 64 + '"'),
+        )
+        for bad_filter in bad_stage2_filters:
+            with self.subTest(stage=2, bad_filter=bad_filter[:48]):
+                q = urllib.parse.urlencode(
+                    [
+                        ("filter", bad_filter),
+                        ("interval.startTime", self.START),
+                        ("interval.endTime", self.END),
+                        ("view", "FULL"),
+                        ("aggregation.alignmentPeriod", "86400s"),
+                        ("aggregation.perSeriesAligner", "ALIGN_SUM"),
+                    ]
+                )
+                self.assertEqual(self._eval(query=q).rule_id, w.RULE_GCP_QUERY)
+
+    def test_methods_paths_project_numbers_and_universe_domains(self):
+        q = self._stage1_query()
+        for method in ("POST", "PUT", "PATCH", "DELETE", "HEAD"):
+            with self.subTest(method=method):
+                self.assertEqual(self._eval(method=method, query=q).rule_id, w.RULE_GCP_METHOD)
+        for path in (
+            "v3/projects/123456789012/timeSeries",
+            "v3/projects/a1234/timeSeries",
+            "v3/projects/" + "a" + "0" * 29 + "z/timeSeries",
+            "v3/projects/Kagents-Dev/timeSeries",
+            f"v3/projects/{self.PROJECT}/timeSeries:query",
+            f"v3/projects/{self.PROJECT}/alertPolicies",
+            f"v3/projects/{self.PROJECT}/metricDescriptors",
+            f"v3/projects/{self.PROJECT}/timeSeries/extra",
+            f"v3/projects/{self.PROJECT}/timeSeries/",
+            f"/v3/projects/{self.PROJECT}/timeSeries",
+            f"v3/projects/{self.PROJECT}/timeSeries\n",
+            f"v3/projects/{self.PROJECT}%2Fother/timeSeries",
+            "v3/projects/../timeSeries",
+            f"v1/projects/{self.PROJECT}/timeSeries",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self._eval(path=path, query=q).rule_id, w.RULE_GCP_ROUTE)
+
+        custom = "universe.example.test"
+        self.assertEqual(
+            self._eval(host=w.monitoring_host(custom), query=q, universe_domain=custom).rule_id,
+            w.RULE_GCP_MONITORING_TIMESERIES,
+        )
+        self.assertEqual(
+            self._eval(host=w.MONITORING_HOST, query=q, universe_domain=custom).rule_id,
+            w.RULE_GCP_ROUTE,
+        )
+        self.assertEqual(
+            self._eval(host=w.MONITORING_HOST, query=q, universe_domain="mtls.googleapis.com").rule_id,
+            w.RULE_GCP_ROUTE,
+        )
+        # Platform Pub/Sub relay never reaches Monitoring.
+        self.assertEqual(
+            w.evaluate_pubsub("GET", w.MONITORING_HOST, self._path(), b"", PLATFORM_SET).rule_id,
+            w.RULE_PUBSUB_ROUTE,
+        )
+
+    def test_monitoring_refusals_repeat_no_caller_text(self):
+        for decision in (
+            self._eval(method="POST", path="v3/projects/MARKER/timeSeries", query="filter=MARKER"),
+            self._eval(path="v3/projects/MARKER/alertPolicies", query="filter=MARKER"),
+            self._eval(query="filter=MARKER"),
+        ):
+            with self.subTest(rule=decision.rule_id):
+                self.assertNotIn("MARKER", decision.message)
+                self.assertRegex(decision.rule_id, r"^[a-z0-9]+(\.[a-z0-9-]+)+$")
+
+    def test_filter_monitoring_timeseries_drops_foreign_blocked_malformed_and_execution_errors(self):
+        keep = {
+            "resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": "fleet-a"}},
+            "points": [{"value": {"int64Value": "3"}}],
+        }
+        blocked = {
+            "resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": "fleet-b"}},
+        }
+        foreign = {
+            "resource": {"type": "k8s_entity", "labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}},
+        }
+        missing_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "cluster_name": "fleet-a"}}}
+        missing_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1"}}}
+        empty_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "", "cluster_name": "fleet-a"}}}
+        empty_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": ""}}}
+        non_string_location = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": 1, "cluster_name": "fleet-a"}}}
+        non_string_cluster = {"resource": {"type": "k8s_entity", "labels": {"project_id": self.PROJECT, "location": "us-central1", "cluster_name": 1}}}
+        raw = json.dumps(
+            {
+                "timeSeries": [
+                    keep,
+                    blocked,
+                    foreign,
+                    missing_location,
+                    missing_cluster,
+                    empty_location,
+                    empty_cluster,
+                    non_string_location,
+                    non_string_cluster,
+                    {"resource": "bad"},
+                ],
+                "nextPageToken": "next-1",
+                "unit": "1",
+                "executionErrors": [],
+                "unexpected": True,
+            }
+        ).encode("utf-8")
+        out = w.filter_monitoring_timeseries(raw, self.PROJECT, lambda _p, _l, c: c == "fleet-b")
+        self.assertIsNotNone(out)
+        self.assertEqual(json.loads(out), {"timeSeries": [keep], "nextPageToken": "next-1", "unit": "1"})
+
+        # Empty object, empty timeSeries list, absent executionErrors, empty [] and null executionErrors pass cleanly.
+        for clean_payload, expected_doc in (
+            ({}, {}),
+            ({"timeSeries": []}, {"timeSeries": []}),
+            ({"timeSeries": [keep]}, {"timeSeries": [keep]}),
+            ({"timeSeries": [keep], "executionErrors": []}, {"timeSeries": [keep]}),
+            ({"timeSeries": [keep], "executionErrors": None}, {"timeSeries": [keep]}),
+        ):
+            with self.subTest(clean=clean_payload):
+                res = w.filter_monitoring_timeseries(
+                    json.dumps(clean_payload).encode("utf-8"), self.PROJECT, lambda *_: False
+                )
+                self.assertIsNotNone(res)
+                parsed_res = json.loads(res)
+                self.assertEqual(parsed_res, expected_doc)
+                self.assertNotIn("executionErrors", parsed_res)
+
+        # Non-empty or malformed executionErrors raises MonitoringExecutionErrors with zero upstream text.
+        for bad_exec_errors in (
+            [{"code": 13, "message": "secret-metrics-scope-project"}],
+            [{}],
+            [None],
+            {"code": 13, "message": "secret-metrics-scope-project"},
+            "secret-metrics-scope-project",
+            1,
+            True,
+            {},
+            "",
+            0,
+            False,
+        ):
+            for series_field in ([], [keep]):
+                with self.subTest(execution_errors=bad_exec_errors, has_series=bool(series_field)):
+                    partial = json.dumps(
+                        {"timeSeries": series_field, "executionErrors": bad_exec_errors}
+                    ).encode("utf-8")
+                    with self.assertRaises(w.MonitoringExecutionErrors) as exc_ctx:
+                        w.filter_monitoring_timeseries(partial, self.PROJECT, lambda *_: False)
+                    self.assertNotIn("secret-metrics-scope-project", str(exc_ctx.exception))
+
+        # Malformed JSON or wrong types return None (-> 502).
+        for bad in (b"\xff", b"not json", b"[]", b'"x"', b"null", b'{"timeSeries":"bad"}', b'{"timeSeries":null}', b'{"timeSeries":["bad"]}'):
+            with self.subTest(bad=bad):
+                self.assertIsNone(w.filter_monitoring_timeseries(bad, self.PROJECT, lambda *_: False))
+
+        # Unreadable scope/hold exception propagates fail-closed.
+        class Unreadable(RuntimeError):
+            pass
+
+        def fail(*_args):
+            raise Unreadable("scope unreadable")
+
+        with self.assertRaises(Unreadable):
+            w.filter_monitoring_timeseries(json.dumps({"timeSeries": [keep]}).encode(), self.PROJECT, fail)
 
 
 if __name__ == "__main__":

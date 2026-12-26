@@ -10,6 +10,7 @@
 id: tpu-dynamic-slices-attribution-probe
 name: TPU Dynamic Slices SliceCreationFailed triage cites renamed skill usage attribution rules and generated-code exclusion
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-

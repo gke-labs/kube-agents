@@ -4,7 +4,7 @@
 //
 //   - persona.image is mounted read-only at PersonaMountPath;
 //   - each spec.tools entry is mounted read-only at ToolsMountRoot/<name>, and
-//     its bin/ directory joins PATH, in list order.
+//     its bin/ directory joins the end of PATH, in list order.
 //
 // An image's payload lives under PayloadDir (/files) inside the image, in both
 // mount modes, so one image works on every cluster: with image volumes the
@@ -152,10 +152,10 @@ type Rendered struct {
 	// InitContainers stage the images into their volumes where image volumes
 	// are not available. Empty when they are.
 	InitContainers []corev1.Container
-	// PathPrefix is the tools' bin directories joined with ':', in list order,
-	// for the caller to put in front of the container's PATH. Empty when the
+	// PathSuffix is the tools' bin directories joined with ':', in list order,
+	// for the caller to put behind the container's PATH. Empty when the
 	// profile has no tools.
-	PathPrefix string
+	PathSuffix string
 
 	stagerImage string
 }
@@ -185,7 +185,7 @@ func RenderPersonaAndTools(profile *agentv1alpha1.AgentProfile, imageVolumesSupp
 		r.add(toolVolumePrefix+tool.Name, tool.Image, tool.ImagePullPolicy, mountPath, toolStagingSizeLimit, imageVolumesSupported)
 		bins = append(bins, path.Join(mountPath, "bin"))
 	}
-	r.PathPrefix = strings.Join(bins, ":")
+	r.PathSuffix = strings.Join(bins, ":")
 	return r
 }
 

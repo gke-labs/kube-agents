@@ -546,13 +546,23 @@ class LedgerTokenRenewalTest(unittest.TestCase):
                 ( start_ledger_token_renewal "case rep 1" "${TOKEN_FILE}"
                   echo "${LEDGER_TOKEN_RENEWER}" > "${TOKEN_FILE}.pid" )
                 renewer="$(cat "${TOKEN_FILE}.pid")"
+                renewer_gone=0
                 gone() {
-                  ! kill -0 "$1" 2>/dev/null && return 0
-                  grep -qs '^State:[[:space:]]*Z' "/proc/$1/status"
+                  if ! kill -0 "$1" 2>/dev/null \
+                    || grep -qs '^State:[[:space:]]*[ZX]' "/proc/$1/status" \
+                    || ! kill -0 "$1" 2>/dev/null; then
+                    renewer_gone=1
+                    return 0
+                  fi
+                  return 1
                 }
                 wait_until gone "${renewer}"
-                gone "${renewer}" && echo "RENEWER=gone" || echo "RENEWER=alive"
-                kill "${renewer}" 2>/dev/null || true
+                if [ "${renewer_gone}" -eq 1 ]; then
+                  echo "RENEWER=gone"
+                else
+                  echo "RENEWER=alive"
+                  kill "${renewer}" 2>/dev/null || true
+                fi
                 """
             )
         )

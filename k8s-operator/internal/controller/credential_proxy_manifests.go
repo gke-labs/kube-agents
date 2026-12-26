@@ -264,16 +264,19 @@ const (
 	// out of reach (#4314). TestCredentialProxyEphemeralStorageLimitCoversItsEmptyDirs
 	// holds the limit above the two caps together.
 	//
-	// There is no ephemeral-storage request, by design, and the API server
-	// defaults the request to this limit, so the pod requests 8Gi too: the
-	// chart's footprint file and its quota preflight sum it at that figure
+	// The rows set no ephemeral-storage request and the pod requests 8Gi too:
+	// the chart's footprint file and its quota preflight sum it at that figure
 	// against requests.ephemeral-storage, and a namespace quota sized to the
 	// earlier 2Gi is short by 6Gi. Autopilot sets a pod's ephemeral-storage
 	// limit equal to its request whether or not bursting is on, so a request
-	// declared below this limit would put the limit back under the caps there,
-	// and the install's default cluster type is where the eviction would return;
-	// the request is left to follow the limit instead. 8Gi stays inside the 10Gi
-	// Autopilot admits per pod.
+	// below this limit puts the limit back under the caps there, and the
+	// install's default cluster type is where the eviction returns. The render
+	// therefore writes the request, equal to the limit
+	// (withEphemeralStorageRequest), and does not leave it to admission: on a
+	// Deployment admitted when the limit was 2Gi, Autopilot wrote a 2Gi request
+	// into the template, no field manager owns it so no apply of the
+	// operator's removes it, and Autopilot lowers the 8Gi limit to it. 8Gi
+	// stays inside the 10Gi Autopilot admits per pod.
 	credentialProxyCPULimit              = "2"
 	credentialProxyMemoryLimit           = "2Gi"
 	credentialProxyEphemeralStorageLimit = "8Gi"
@@ -385,6 +388,22 @@ func credentialProxyMinimumMemoryLimitBytes(outputCapBytes int64) int64 {
 		credentialProxyMinimumAdmittedRequests*credentialProxyRequestCostBytes(outputCapBytes)
 }
 
+// withEphemeralStorageRequest is resources with an ephemeral-storage request
+// equal to its ephemeral-storage limit where it has the limit and no request
+// (credentialProxyEphemeralStorageLimit says why the render states it). A
+// request the CR set stands.
+func withEphemeralStorageRequest(resources corev1.ResourceRequirements) corev1.ResourceRequirements {
+	limit, limited := resources.Limits[corev1.ResourceEphemeralStorage]
+	if _, requested := resources.Requests[corev1.ResourceEphemeralStorage]; !limited || requested {
+		return resources
+	}
+	if resources.Requests == nil {
+		resources.Requests = corev1.ResourceList{}
+	}
+	resources.Requests[corev1.ResourceEphemeralStorage] = limit.DeepCopy()
+	return resources
+}
+
 // resolveCredentialProxyResources merges the CR's override over the tier's
 // row (credentialProxyTierResources; the small row is the defaults).
 //
@@ -438,18 +457,42 @@ func resolveCredentialProxyResourcesFor(deployment *agentv1alpha1.DeploymentSpec
 	// it, past the figure the CR set. The value is rounded down to a multiple
 	// of 250m (250m at least), because Autopilot rounds a request up to one,
 	// and a request rounded up would cross the floor again.
-	if _, setCPURequest := override.Requests[corev1.ResourceCPU]; autopilot && !setCPURequest {
-		memory := resolved.Requests[corev1.ResourceMemory]
-		cpu := resolved.Requests[corev1.ResourceCPU]
-		// floor(bytes × 1000 / the band floor), split so the product cannot overflow.
-		bytes := memory.Value()
-		bandMilli := bytes/autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore + bytes%autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore/autopilotMinMemoryBytesPerVCPU
-		bandMilli = max(bandMilli/credentialProxyAutopilotCPUStepMilli*credentialProxyAutopilotCPUStepMilli, credentialProxyAutopilotCPUStepMilli)
-		if cpu.MilliValue() > bandMilli {
-			resolved.Requests[corev1.ResourceCPU] = *resource.NewMilliQuantity(bandMilli, resource.DecimalSI)
-		}
+	if autopilot {
+		clampAutopilotCPURequestToMemory(&resolved, override)
 	}
 	return resolved
+}
+
+// clampAutopilotOverrideRequests adjusts an Autopilot tier's default requests
+// when the CR's override sets a lower cpu/memory limit without its matching
+// request, and keeps an unset CPU request inside Autopilot's 1 GiB/vCPU band
+// floor (rounded down to a multiple of 250m, 250m minimum).
+func clampAutopilotOverrideRequests(resolved *corev1.ResourceRequirements, override *corev1.ResourceRequirements) {
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		limit, setLimit := override.Limits[name]
+		if _, setRequest := override.Requests[name]; !setLimit || setRequest {
+			continue
+		}
+		if request := resolved.Requests[name]; limit.Sign() > 0 && limit.Cmp(request) < 0 {
+			resolved.Requests[name] = limit.DeepCopy()
+		}
+	}
+	clampAutopilotCPURequestToMemory(resolved, override)
+}
+
+func clampAutopilotCPURequestToMemory(resolved *corev1.ResourceRequirements, override *corev1.ResourceRequirements) {
+	if _, setCPURequest := override.Requests[corev1.ResourceCPU]; setCPURequest {
+		return
+	}
+	memory := resolved.Requests[corev1.ResourceMemory]
+	cpu := resolved.Requests[corev1.ResourceCPU]
+	// floor(bytes × 1000 / the band floor), split so the product cannot overflow.
+	bytes := memory.Value()
+	bandMilli := bytes/autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore + bytes%autopilotMinMemoryBytesPerVCPU*credentialProxyMilliPerCore/autopilotMinMemoryBytesPerVCPU
+	bandMilli = max(bandMilli/credentialProxyAutopilotCPUStepMilli*credentialProxyAutopilotCPUStepMilli, credentialProxyAutopilotCPUStepMilli)
+	if cpu.MilliValue() > bandMilli {
+		resolved.Requests[corev1.ResourceCPU] = *resource.NewMilliQuantity(bandMilli, resource.DecimalSI)
+	}
 }
 
 // credentialProxyFederation returns the federation config when it is complete.
@@ -569,6 +612,9 @@ func buildCredentialProxyDeployment(agent *agentv1alpha1.PlatformAgent, policyHa
 // (resolveCredentialProxyResourcesFor) and the value of
 // credentialProxyClusterTypeAnnotation.
 func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profiles credentialProxyProfileConfig, autopilot bool) *appsv1.Deployment {
+	// Rendered once here, for the env and the mount below.
+	pinnedBasesDocument := pinnedBasesDocumentFor(agent, profiles)
+	profiles.PinnedBases = &pinnedBasesDocument
 	saName := agent.Name
 	if agent.Spec.Security != nil && agent.Spec.Security.ServiceAccountName != "" {
 		saName = agent.Spec.Security.ServiceAccountName
@@ -671,6 +717,9 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 	if credentialProxySessionRevocationsEnabled(agent, profiles) {
 		withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec)
 	}
+	// The pinned bases' file, and its digest: the broker reads the file
+	// once, at start, so a changed list has to change the pod template.
+	withPinnedBasesFile(agent, pinnedBasesDocument, &dep.Spec.Template)
 	withCommonLabels(dep, agent)
 	dep.Labels["app"] = credentialProxyName(agent)
 	stampCredentialProxyTemplateHash(&dep.Spec.Template)
@@ -801,7 +850,7 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 		// initial lists; nothing here holds cluster state.
 		// spec.deployment.credentialProxy.resources overrides any key of it,
 		// and spec.deployment.sizingProfile picks the row it merges over.
-		Resources:       resolveCredentialProxyResourcesFor(agent.Spec.Deployment, autopilot, renderedSizingTier(agent)),
+		Resources:       withEphemeralStorageRequest(resolveCredentialProxyResourcesFor(agent.Spec.Deployment, autopilot, renderedSizingTier(agent))),
 		VolumeMounts:    volumeMounts,
 		SecurityContext: securityContext,
 	}
@@ -863,6 +912,9 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	// The profile identity map (profile_identities_secret.go), mounted with
 	// or without a profile caller.
 	mounts = append(mounts, profileIdentitiesMount())
+	// The tier permissions file (tierPermissionsMount), mounted whether or
+	// not a tier sets permissions: the volume is optional.
+	mounts = append(mounts, tierPermissionsMount())
 	// The token for the audit-report store and nothing else
 	// (auditReportStoreBrokerVolumes); AUDIT_REPORT_STORE_TOKEN_FILE names it.
 	mounts = append(mounts, auditReportStoreBrokerMounts(agent)...)
@@ -1095,7 +1147,7 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	// The scope declaration, in every mode (CREDENTIAL_PROXY_SCOPE_FILE): the
 	// broker refuses an excluded cluster for every caller from it, and under
 	// mode next the scope role reads it to bound its arguments.
-	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent), profileIdentitiesVolume(agent, credentialProxyControlFileMode))
+	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent), profileIdentitiesVolume(agent, credentialProxyControlFileMode), tierPermissionsVolumeSource(agent))
 	volumes = append(volumes, buildVCSForgesVolumes(agent)...)
 	volumes = append(volumes, buildExternalMCPServersVolumes(agent)...)
 	// The CA bundle of a proxy that re-signs HTTPS (spec.proxy.caBundleRef).

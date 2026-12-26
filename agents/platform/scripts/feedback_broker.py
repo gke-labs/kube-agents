@@ -53,7 +53,7 @@ import credential_shapes
 # that names the current form. tests/test_feedback_reference.py ties it to the
 # redirect in docs/site/astro.config.mjs, and a2a/lib/chattext/commands.go
 # carries the same two links for the gateway's own answer.
-SHORT_LINK = "https://gke-labs.github.io/kube-agents/feedback"
+SHORT_LINK = "https://kubeagents.dev/feedback"
 TRACKER_URL = "https://github.com/gke-labs/kube-agents/issues"
 # Where the pipeline files the issue, and the label the form's script applies.
 TRACKER_REPO = "gke-labs/kube-agents"

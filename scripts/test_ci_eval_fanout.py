@@ -169,7 +169,7 @@ class LockTest(unittest.TestCase):
 
 
 class QueueOrderTest(unittest.TestCase):
-    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "") -> list[tuple[int, int, int]]:
+    def queue(self, reps: int, block: str = "UNIT_QUEUE", requesting: str = "", deferred: str = "", own_reps: str = "") -> list[tuple[int, int, int]]:
         src = SCRIPT.read_text(encoding="utf-8")
         match = re.search(rf'^{block}="\$\(\n.*?^\)"$', src, re.DOTALL | re.MULTILINE)
         if match is None:  # pragma: no cover
@@ -183,6 +183,10 @@ class QueueOrderTest(unittest.TestCase):
                 lifted("unit_phase"),
                 lifted("case_repetitions"),
                 lifted("first_queued_rep"),
+                # own_reps stands in for a case_repetitions that gives one case
+                # its own count ("name=count").
+                (f'case_repetitions() {{ if [ "$1" = "{own_reps.split("=")[0]}" ]; then echo {own_reps.split("=")[-1]}; '
+                 'else echo "${EVAL_REPETITIONS}"; fi; }') if own_reps else "",
                 f"EVAL_REPETITIONS={reps}",
                 f'INJECT_LANE_REQUESTING="{requesting}"',
                 f'DEFERRED_CASES="{deferred}"',
@@ -225,6 +229,15 @@ class QueueOrderTest(unittest.TestCase):
         # decides what a cut-off writers night keeps.
         rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant")
         self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (1, 0), (2, 0), (3, 0)])
+
+
+    def test_a_writer_with_its_own_repetitions_launches_that_many(self):
+        # #9676: the writers queue counted EVAL_REPETITIONS while the launch line
+        # and grading counted case_repetitions, so a writer given 5 launched 3
+        # under "rep 1/5".
+        rows = self.queue(reps=3, block="UNIT_QUEUE_WRITERS", requesting="reliability-pdb-probe,compliance-rbac-overgrant",
+                          own_reps="compliance-rbac-overgrant=5")
+        self.assertEqual([(r, i) for r, _, i in rows], [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (1, 0), (2, 0), (3, 0)])
 
 
 class DelegationCeilingTest(unittest.TestCase):
@@ -588,23 +601,26 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
         with tempfile.TemporaryDirectory() as tmp:
             record = pathlib.Path(tmp) / "ports"
             ports = (
-                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}}" >> "{record}"; '
+                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}} console=${{AGENT_CONSOLE_PORT}}" >> "{record}"; '
                 'echo "ran 1 task(s); results: /tmp/fake/run_${rep}/results.json"; }'
             )
             result = self.run_reps(ports)
             self.assertEqual(result.returncode, 0, result.stderr)
             recorded = record.read_text(encoding="utf-8") if record.exists() else ""
-        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+)$", recorded, re.MULTILINE)
-        self.assertEqual([rep for rep, _, _, _ in seen], ["1", "2", "3"], recorded)
+        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+) console=(\d+)$", recorded, re.MULTILINE)
+        self.assertEqual([row[0] for row in seen], ["1", "2", "3"], recorded)
         base = int(lifted_constant("EVAL_INJECT_LOCAL_PORT_BASE").split("=")[1])
-        for rep, api, inject, door in seen:
+        for rep, api, inject, door, console in seen:
             self.assertEqual(int(api), 28642 + int(rep))
             self.assertEqual(int(inject), base + int(rep))
             self.assertEqual(int(door), base + 1000 + int(rep))
-        self.assertEqual(len({inject for _, _, inject, _ in seen}), 3)
-        self.assertEqual(len({door for _, _, _, door in seen}), 3)
-        apis, injects, doors = ({row[i] for row in seen} for i in (1, 2, 3))
-        self.assertFalse(apis & injects or apis & doors or injects & doors)
+            # The web console's tunnel (#10581), the same way.
+            self.assertEqual(int(console), base + 2000 + int(rep))
+        self.assertEqual(len({row[2] for row in seen}), 3)
+        self.assertEqual(len({row[3] for row in seen}), 3)
+        self.assertEqual(len({row[4] for row in seen}), 3)
+        apis, injects, doors, consoles = ({row[i] for row in seen} for i in (1, 2, 3, 4))
+        self.assertFalse(apis & injects or apis & doors or injects & doors or consoles & (apis | injects | doors))
 
     def stamps(self, audit_id: str, gitops_override: str = "") -> list[str]:
         """EVAL_STREAM_STARTED_AT, EVAL_AUDIT_STREAM and EVAL_STREAM_REPO as each of case-y's
@@ -836,6 +852,7 @@ EXEMPT_CASES = (
     "fleet-audit-canary-shadow-run-stores-only",
     "upgrade-retrospective-canary-merges-child-reviews",
     "fleet-drift-canary-votes-over-child-records",
+    "onboarding-canary-merges-sealed-child-records",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
@@ -874,6 +891,8 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "upgrade-retrospective-canary-merges-child-reviews": ("idle_wait", "run_wait", "delivery_wait"),
     # The drift canary's case (#8845), on the same stack.
     "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
+    # The onboarding canary's case (#5623), on the same stack.
+    "onboarding-canary-merges-sealed-child-records": ("idle_wait", "run_wait", "delivery_wait"),
 }
 # The fleet-audit lane's canary stack, whose cases share one state file too.
 BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"
@@ -977,6 +996,7 @@ class StateLockTest(unittest.TestCase):
         self.assertIn("fleet-audit-canary-shadow-run-stores-only", cases)
         self.assertIn("upgrade-retrospective-canary-merges-child-reviews", cases)
         self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
+        self.assertIn("onboarding-canary-merges-sealed-child-records", cases)
         self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
         for case in cases:
             with self.subTest(case=case):

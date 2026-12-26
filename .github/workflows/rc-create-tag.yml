@@ -45,6 +45,7 @@ on:
 jobs:
   create-tag:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: rc
     permissions:
       contents: write

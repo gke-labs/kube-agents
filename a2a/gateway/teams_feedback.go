@@ -242,7 +242,7 @@ func (a *TeamsAdapter) rate(recorder FeedbackRecorder, r FeedbackRating, note st
 	}
 	if teamsFitsCard(text, actions) {
 		if err := a.edit(r.Conversation, r.MessageID, text, actions); err != nil {
-			a.log.Warn("teams rated card was not redrawn", "conversation", r.Conversation, "err", err)
+			a.log.Warn("teams rated card was not redrawn", "conversation", r.Conversation, ratedLogKey(r.TaskID), r.TaskID, "err", err)
 			return
 		}
 		if laidOut {

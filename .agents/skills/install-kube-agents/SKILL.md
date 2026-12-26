@@ -278,7 +278,7 @@ Cloud access token `GITOPS_IDENTITY` there before `lifecycle.sh apply`. Otherwis
 `upgrade.sh` removes the GitLab or Bitbucket forge. After
 `lifecycle.sh apply`, the person who runs the install creates the Secrets by hand (Terraform only
 names them), as
-[Dry run and generate-only](https://gke-labs.github.io/kube-agents/install/gitlab/#dry-run-and-generate-only)
+[Dry run and generate-only](https://kubeagents.dev/install/gitlab/#dry-run-and-generate-only)
 shows.
 
 The interactive wizard also offers the same choice by answering `g` at the final confirmation step.
@@ -429,7 +429,7 @@ When deploying `kube-agents` with GitOps pull-request workflows enabled, the Pla
 
 ### Prerequisites
 
-The GitHub App and its permissions, the private key, the Cloud KMS signing key and its default names, and the Go toolchain the import needs are documented once, in [Token minter](https://gke-labs.github.io/kube-agents/deploy/token-minter/). Read it before running either path below. Restating those values here is how the two copies drift apart, and this file already defers the same way for flag defaults.
+The GitHub App and its permissions, the private key, the Cloud KMS signing key and its default names, and the Go toolchain the import needs are documented once, in [Token minter](https://kubeagents.dev/deploy/token-minter/). Read it before running either path below. Restating those values here is how the two copies drift apart, and this file already defers the same way for flag defaults.
 
 One input decides whether the minter can work at all, so it is worth stating where the command is: `--gitops-org` must be a GitHub **organization**. Minty resolves App installations at `/orgs/{org}/installation`, which returns 404 for a personal account, and `install.sh` refuses one rather than deploying a minter that can never mint a token.
 
@@ -455,7 +455,7 @@ Delete the `.pem` once the stage 3 apply succeeds. Cloud KMS keys cannot be dest
 
 ### Deployment Path 2: Pre-Provisioned / Ahead-Of-Time (AOT) Key
 
-For CI/CD pipelines and anywhere runners must not handle raw private keys, the key is imported ahead of time — the procedure, and the keyring and key names `install.sh` expects, are in [Token minter](https://gke-labs.github.io/kube-agents/deploy/token-minter/). Once the key holds an `ENABLED` version, invoke `install.sh` without `--github-pem-path`:
+For CI/CD pipelines and anywhere runners must not handle raw private keys, the key is imported ahead of time — the procedure, and the keyring and key names `install.sh` expects, are in [Token minter](https://kubeagents.dev/deploy/token-minter/). Once the key holds an `ENABLED` version, invoke `install.sh` without `--github-pem-path`:
 
 ```bash
 ./install.sh --dry-run --non-interactive \
@@ -498,7 +498,7 @@ Ask the operator for: the instance's hostname (port 443 only), the organization 
 
 A GitLab install has no GitHub App and no token minter. The credential broker holds a GitLab access
 token in a Kubernetes Secret, and the agent and its shell sandbox never get it.
-[GitLab as the GitOps forge](https://gke-labs.github.io/kube-agents/install/gitlab/) has the
+[GitLab as the GitOps forge](https://kubeagents.dev/install/gitlab/) has the
 procedure, the network, DNS and certificate rules, a reachability test, the connection check,
 token expiry and rotation, and the `install.env` keys. Read it before the dry run.
 
@@ -568,7 +568,7 @@ the stage 3 run. The dry run only checks them.
 
 A Bitbucket install, Cloud or Data Center, has no GitHub App and no token minter. The credential
 broker holds the Bitbucket token in a Kubernetes Secret, and the agent and its shell sandbox never
-get it. [Bitbucket as the GitOps forge](https://gke-labs.github.io/kube-agents/install/bitbucket/)
+get it. [Bitbucket as the GitOps forge](https://kubeagents.dev/install/bitbucket/)
 has the procedure, the token scopes, the identity, the certificate and network rules, the
 connection check and token rotation. Read it before the dry run.
 

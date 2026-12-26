@@ -1210,7 +1210,9 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		// A waiter is answered by capKeepOrGiveUp either way: kept, or
 		// out of the line with its own give-up post.
 		if own, _ := g.capDecision(rec.Key, false); own != nil {
-			g.capKeepOrGiveUp(own, &after)
+			if g.capKeepOrGiveUp(own, &after) {
+				markConsoleTurnParked(ctx)
+			}
 			return true
 		}
 		notices = append(notices, capNotice{rec.Key, "⚠️ not started: other conversations were starting session workers and this one waited too long — try again in a moment"})
@@ -1231,7 +1233,9 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		// is misbehaving; say so instead of dropping the turn silently.
 		g.log.Error("session cap: live count failed", "conversation", rec.Key, "err", err)
 		if own != nil {
-			g.capKeepOrGiveUp(own, &after)
+			if g.capKeepOrGiveUp(own, &after) {
+				markConsoleTurnParked(ctx)
+			}
 			return true
 		}
 		notices = append(notices, capNotice{rec.Key, "⚠️ not started: can't count the running session workers right now — try again in a moment"})
@@ -1278,9 +1282,12 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 	switch {
 	case own != nil:
 		// Kept, or out of the line with its own give-up post.
-		g.capKeepOrGiveUp(own, &after)
+		if g.capKeepOrGiveUp(own, &after) {
+			markConsoleTurnParked(ctx)
+		}
 		return true
 	case parkable && g.capPark(rec.Key, parked, &after):
+		markConsoleTurnParked(ctx)
 		// An option click that waits in the line goes on as a turn once a
 		// slot frees, so the adapter hears it now. Each refusal of this
 		// check leaves the word to the turn's end, which says that the
@@ -1425,7 +1432,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 		// there is no primer for it to have missed.
 		rec.warmClaim = ""
 		if primer != "" {
-			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod)
+			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
 		}
 		rec.PodName = pod
 		rec.PodReuse = true
@@ -1435,7 +1442,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	}
 	podName, err := g.spawner.Spawn(ctx, rec, taskID, primer, originSeq)
 	if err != nil {
-		g.log.Error("session pod spawn failed", "session", rec.Key, "err", err)
+		g.log.Error("session pod spawn failed", "session", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 		// The task is already on the stream and no pod will ever run it.
 		// Left alone it is invisible to Sweep (which watches pods) and
 		// non-terminal for the whole retention window while the
