@@ -39,12 +39,19 @@ kustomize alone leaves them unsubstituted for the API server to reject. The
 target resolves them from `images.json` and runs `envsubst` first.
 
 There is nothing else to configure and no prerequisite Secret. Both images are
-pinned by digest; `pgvector/pgvector` rebuilds a version tag like `0.8.7-pg15` in
+pinned by digest; `pgvector/pgvector` rebuilds a version tag like `1.0.0-pg15` in
 place when the Postgres base image is patched, so the digest is what stands between
 a pod reschedule and a Postgres minor nobody chose. Both pins live in [`images.json`](../../../../images.json) at
 the repository root, not here — that is what lets `make mirror-images` copy them
 and a mirrored install ask for the copy. Re-pin there, deliberately, rather than
 dropping the digest.
+
+## After the Postgres image moves
+
+A new Postgres pin replaces the pod and keeps the PVC, so an existing database
+keeps the `vector` extension version and the collation version the earlier image
+left. The upgrade page has the check and the commands:
+[after an upgrade that moves the Hindsight database image](../../../../docs/site/src/content/docs/install/upgrade.md#after-an-upgrade-that-moves-the-hindsight-database-image).
 
 ## No credentials
 

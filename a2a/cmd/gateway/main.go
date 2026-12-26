@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -24,9 +25,11 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/gke-labs/kube-agents/a2a/auditexport"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -40,6 +43,10 @@ const (
 	// metricsUnavailableAlert is the one line a metrics listener that could
 	// not start leaves, whichever step refused it.
 	metricsUnavailableAlert = "ALERT metrics listener unavailable; the gateway serves no /metrics and no /readyz until it restarts, so the pod never reads Ready and the PlatformAgent stays Provisioning; conversations are unaffected"
+
+	// auditExporterStoppedAlert is logged on stderr if the opt-in TASKS audit
+	// stdout exporter exits unexpectedly while the gateway is still leading.
+	auditExporterStoppedAlert = "ALERT tasks audit stdout exporter stopped unexpectedly; conversations are unaffected"
 )
 
 // terminationLogPath is the kubelet's default terminationMessagePath.
@@ -76,6 +83,13 @@ func run() int {
 			return exitFailure
 		}
 		return 0
+	}
+	// Task spans (spans.Setup): off unless the operator named a collector. A
+	// failure to start the exporter leaves the binary running without them.
+	if shutdownSpans, err := spans.Setup(ctx); err != nil {
+		log.Warn("task spans: the exporter did not start; spans are off", "err", err)
+	} else {
+		defer spans.Flush(shutdownSpans, log)
 	}
 	if err := realMain(ctx, log); err != nil {
 		return exitFailure
@@ -322,14 +336,19 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("gateway", "err", err)
 		return err
 	}
+	// The console adapter checks a frame's login token with the gateway's
+	// own verifier (#9208): one key cache, one start-up log line.
+	console.SetIdentityVerifier(gw.ConsoleIdentity())
+	gw.SetConsoleReplySink(console)
 	armResolvedScope(cfg, gw, log)
 	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.
 	// Under the election it runs only while this replica holds the lease.
 	lead := func(ctx context.Context, opts gateway.RunOptions) error {
 		notifiers := chatNotifiers(cfg, backendAdapters, gw.Conversations, log)
-		// A schedule trigger's report posts to the home channel through the
-		// same routes (gateway/scheduled_reports.go).
+		// A schedule trigger's report posts to the home channel, or to its
+		// schedule's destination, through the same routes
+		// (gateway/scheduled_reports.go).
 		gw.SetHomeReporters(notifiers...)
 		for _, notifier := range notifiers {
 			// Home posts refused for want of a home channel are kept in the
@@ -359,6 +378,18 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		if n := injectNotifier(injectDoor, gw.Conversations, log); n != nil {
 			defer runNotifier(ctx, n, client)()
 		}
+		// The opt-in TASKS audit stdout exporter runs only while this replica
+		// leads, writing structured JSONL records to stdout while operational
+		// logs remain on stderr. Defers are LIFO, so stopAudit drains before
+		// client.Close.
+		if cfg.AuditExport {
+			stopAudit, err := startAuditExporter(ctx, client, cfg, os.Stdout, log)
+			if err != nil {
+				log.Error("tasks audit exporter", "err", err)
+				return err
+			}
+			defer stopAudit()
+		}
 		return gw.RunWith(ctx, opts)
 	}
 
@@ -369,6 +400,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		"a2aDoor", cfg.A2ADoorArmed(),
 		"defaultAddressee", cfg.DefaultAddressee,
 		"spawnSessions", cfg.SpawnSessions,
+		"auditExport", cfg.AuditExport,
 		"idleTTL", cfg.IdleTTL.String(),
 		"dmIdleTTL", cfg.DMIdleTTL.String(),
 		"elected", cfg.Elected())
@@ -503,7 +535,7 @@ func injectNotifier(door *gateway.InjectAdapter, conversations func(gateway.Adap
 // no live turn: proactive posts to the home channel, and a kanban card's
 // report back into the conversation it came from, checked against the
 // gateway's session records (conversations is gw.Conversations). With no home
-// channel it serves conversation requests only. A malformed home channel
+// channel it serves conversation requests, and a schedule's destination, only. A malformed home channel
 // leaves the route unarmed rather than the gateway down: chat ingress matters
 // more than these posts.
 func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations func(gateway.Adapter) gateway.NotifyConversations,
@@ -522,6 +554,9 @@ func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations fu
 			return nil
 		}
 		n.SetConversations(conversations(slack))
+		// A built-in schedule's destination passes Slack's check before each
+		// post to it (gateway/schedule_destinations.go).
+		n.SetDestinationVerifier(slack.CheckDestination)
 		return n
 	}
 	if teams, ok := backend.(*gateway.TeamsAdapter); ok {
@@ -553,6 +588,7 @@ func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations fu
 		return nil
 	}
 	n.SetConversations(conversations(gchat))
+	n.SetDestinationVerifier(gchat.CheckDestination)
 	return n
 }
 
@@ -576,6 +612,7 @@ func armResolvedScope(cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger
 		return
 	}
 	gw.SetResolvedScope(cs, cfg.Namespace, cfg.ResolvedScopeConfigMap)
+	gw.SetScopeClusters(cfg.ScopeClustersConfigMap)
 	log.Info("resolved scope armed", "configmap", cfg.ResolvedScopeConfigMap)
 }
 
@@ -648,6 +685,31 @@ func runNotifier(ctx context.Context, n *gateway.Notifier, client *lib.Client) f
 		cancel()
 		<-done
 	}
+}
+
+// startAuditExporter starts the opt-in TASKS audit stdout exporter goroutine
+// and returns a stop func that cancels it and waits for clean shutdown.
+func startAuditExporter(ctx context.Context, source auditexport.JetStreamSource, cfg *gateway.Config, out io.Writer, log *slog.Logger) (func(), error) {
+	exp, err := auditexport.New(source, auditexport.Config{
+		Durable: cfg.AuditDurable,
+		Writer:  out,
+		Logger:  log,
+	})
+	if err != nil {
+		return nil, err
+	}
+	auditCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := exp.Run(auditCtx); err != nil && auditCtx.Err() == nil {
+			log.Error(auditExporterStoppedAlert, "durable", cfg.AuditDurable, "err", err)
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}, nil
 }
 
 // serve is realMain's last step: the metrics listener beside the gateway,

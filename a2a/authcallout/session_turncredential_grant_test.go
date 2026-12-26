@@ -108,6 +108,7 @@ func listen(t *testing.T, nc *nats.Conn, v chan error, subject string) chan stri
 }
 
 func TestOnlyASessionAsksForItsOwnTurnCredentialAndTheGatewayHearsIt(t *testing.T) {
+	t.Parallel()
 	p := connectForTurnCredential(t)
 	heard := listen(t, p.gateway, p.gatewayV, lib.SessionTurnCredentialAskWildcard)
 
@@ -153,6 +154,7 @@ func TestOnlyASessionAsksForItsOwnTurnCredentialAndTheGatewayHearsIt(t *testing.
 }
 
 func TestATurnCredentialAnswerReachesItsOwnPodAlone(t *testing.T) {
+	t.Parallel()
 	p := connectForTurnCredential(t)
 	replyA := lib.SessionTurnCredentialReplySubject(p.podA.name, "r1")
 	heardA := listen(t, p.podA.nc, p.podA.v, lib.SessionTurnCredentialReplyPrefix+p.podA.name+".>")
@@ -237,6 +239,7 @@ func TestATurnCredentialAnswerReachesItsOwnPodAlone(t *testing.T) {
 // subject, the gateway answers with Respond, and the answer arrives. Proves
 // the reply survives the cross-account import and the gateway may answer.
 func TestATurnCredentialAskIsAnsweredAcrossTheAccounts(t *testing.T) {
+	t.Parallel()
 	p := connectForTurnCredential(t)
 	if _, err := p.gateway.Subscribe(lib.SessionTurnCredentialAskWildcard, func(m *nats.Msg) {
 		pod, err := lib.ParseSessionTurnCredentialAskSubject(m.Subject)

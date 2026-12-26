@@ -185,7 +185,10 @@ def scope_clusters(profiles_dir: Path | None = None) -> fleet_scope_targets.Scop
     )
     management = fleet_scope_targets.management_project_id(home) if fallback.strip().isdigit() else None
     try:
-        return fleet_scope_targets.list_scope_clusters(home, management_project=management)
+        # The Home tab is built inside a request, so it never waits for the two mounted
+        # files to agree: just after a publisher run it can show members unread for up to
+        # the kubelet's sync period, and the next open reads them (#10680).
+        return fleet_scope_targets.list_scope_clusters(home, management_project=management, settle_seconds=0)
     except fleet_scope_targets.ScopeRenderUnreadable as exc:
         raise BoardError(f"the scope render could not be read: {exc}") from None
 
@@ -351,12 +354,16 @@ def last_audit(projection: dict, name_of: Callable[[str], str]) -> dict | None:
 
     Each run is normalised to the wire shape first; one whose fields will not
     (a zoneless or unparsable ``finished_at``, a non-numeric issue) is skipped.
+    A run that stored a failure (``outcome: "failed"``) is not a finished
+    audit, so it is skipped too, whatever counts it carries.
     """
     best: dict | None = None
     for audit_id, stream in (projection.get("streams") or {}).items():
         for repo in (stream.get("repos") or {}).values():
             latest = repo.get("latest")
             if not isinstance(latest, dict) or not latest.get("finished_at") or latest.get("findings") is None:
+                continue
+            if latest.get("outcome") == "failed":
                 continue
             try:
                 run = {

@@ -1,0 +1,84 @@
+name: Core-agent Harness Isolation Canary
+
+# The core-agent harness isolation canary runs in its own workflow, not the
+# A2A Module Tests job: its guarded leg needs the test binary to be a
+# container's pid 1, and that job runs on the self-hosted pool, which has no
+# Docker daemon.
+on:
+  pull_request:
+    branches: [main, "release/**"]
+  merge_group:
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - "a2a/**"
+      - ".github/workflows/a2a-isolation-canary.yml"
+  workflow_dispatch:
+
+# A re-push supersedes this pull request's earlier run; other runs key on
+# github.run_id, so none is cancelled (as in a2a-test.yml).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # The core-agent harness isolation canary (a2a/worker-adapter/
+  # canary_coreagent_test.go). Its guarded leg checks what a worker pod's
+  # adapter guarantees as the container's init: the turn-one plant is gone
+  # before turn two, and /proc/1 is closed to the tool. That needs the test
+  # binary to be a container's pid 1, which the test job can't be, so the
+  # guarded leg went unrun and regressed unseen for ten days (#10542). Here it
+  # runs as #7156's Cloud Build runs did: the binaries built in a Go image,
+  # then the test binary exec'd as pid 1, as a non-root user.
+  canary:
+    name: Core-agent harness isolation canary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Detect changes
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ""
+          filters: |
+            a2a:
+              - "a2a/**"
+              - ".github/workflows/a2a-isolation-canary.yml"
+
+      - name: Run the canary as a container's pid 1
+        if: steps.filter.outputs.a2a == 'true'
+        # The log must show the guarded leg passing: a renamed test, or a
+        # renamed variable that makes it skip, would otherwise exit 0 having
+        # tested nothing.
+        run: |
+          set -o pipefail
+          # golang:1.27.5, the a2a module's Go, pinned by digest.
+          docker run --rm -v "$GITHUB_WORKSPACE/a2a:/src/a2a:ro" \
+            mirror.gcr.io/library/golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb \
+            bash -c '
+              set -e
+              mkdir -p /work/run && cd /src/a2a
+              go build -o /work/core-agent-harness ./cmd/core-agent-harness
+              go test -c -o /work/wa.test ./worker-adapter/
+              cp -R worker-adapter/testdata /work/testdata
+              chmod -R a+rX /work && chown 1000:1000 /work/run
+              cd /work
+              # exec: the test binary replaces bash as pid 1, as the adapter
+              # is in a worker pod, and runs as a non-root user.
+              exec setpriv --reuid=1000 --regid=1000 --clear-groups env \
+                HOME=/work/run TMPDIR=/work/run \
+                A2A_HARNESS_CANARY_COREAGENT=/work/core-agent-harness \
+                CANARY_ADAPTER_MARK=canary-adapter-environ-mark \
+                /work/wa.test -test.run TestTheCoreAgentHarnessIsolationCanary -test.v -test.count=1 -test.timeout=10m
+            ' 2>&1 | tee "$RUNNER_TEMP/canary.log"
+          if ! grep -q -- "--- PASS: TestTheCoreAgentHarnessIsolationCanary/guarded" "$RUNNER_TEMP/canary.log"; then
+            echo "::error::the isolation canary's guarded leg did not pass (renamed, skipped, or not run)"
+            exit 1
+          fi

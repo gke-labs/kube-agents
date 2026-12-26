@@ -1,0 +1,119 @@
+{
+  "comment": [
+    "Triage reports in the triage persona's formats (agents/triage/persona/instructions.md, section 8), one set per",
+    "report kind (`report`: event, drift, stall), with the report parameters that pick each wording (`params`).",
+    "`actionable` is whether the gate that keeps a report for an apply takes it: a What to do heading with a lettered",
+    "option or the To authorize: call to action after it. The Go gate (lib.ActionableReport), the Python gates",
+    "(incident_context._offers_options, kanban_notifier.actionable_report) and the bench delivery-contract test",
+    "(bench/tests/test_triage_delivery_contract.py) read this one corpus, so they cannot disagree on a listed report.",
+    "`shape` names the persona's wording a report uses: lettered, single-option, no-action, no-gitops or failure."
+  ],
+  "cases": [
+    {
+      "name": "event, two options, the reply opens the pull request",
+      "report": "event",
+      "params": {
+        "open_pull_request": "false"
+      },
+      "shape": "lettered",
+      "actionable": true,
+      "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Option A (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **Option B (Cap the JVM heap):** add `-Xmx48m` to `JAVA_TOOL_OPTIONS` on Deployment shop/web container `web`.\n- ✅ **Recommended: Option A** — the working set is the application's steady state, not a leak.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
+    },
+    {
+      "name": "event, one fix, the reply opens the pull request",
+      "report": "event",
+      "params": {},
+      "shape": "single-option",
+      "actionable": true,
+      "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Proposed fix (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with this fix.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
+    },
+    {
+      "name": "event, two options, open_pull_request true still waits for the reply",
+      "report": "event",
+      "params": {
+        "open_pull_request": "true"
+      },
+      "shape": "lettered",
+      "actionable": true,
+      "text": "## What's wrong\n\nState at 09:12 UTC: shop/Pod/web-7d4b9c-x2kqp is crash-looping, OOMKilled at its 64Mi memory limit.\n\n## Why\n\n- `kubectl describe pod web-7d4b9c-x2kqp -n shop` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137` against `Limits: memory: 64Mi`; the container's working set reached 61Mi within 40s of each start.\n\n## What to do\n\n- **Option A (Raise the memory limit):** set `resources.limits.memory` on Deployment shop/web container `web` from 64Mi to 128Mi.\n- **Option B (Cap the JVM heap):** add `-Xmx48m` to `JAVA_TOOL_OPTIONS` on Deployment shop/web container `web`.\n- ✅ **Recommended: Option A** — the working set is the application's steady state, not a leak.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
+    },
+    {
+      "name": "event, the object has recovered",
+      "report": "event",
+      "params": {},
+      "shape": "no-action",
+      "actionable": false,
+      "text": "## What's wrong\n\nState at 09:40 UTC: shop/Pod/web-7d4b9c-x2kqp has recovered: Running and ready, no restart since 09:05 UTC.\n\n## Why\n\n- `kubectl get pod web-7d4b9c-x2kqp -n shop` shows `1/1 Running 3 (35m ago)`, and `kubectl get events` for it shows no warning since 09:05 UTC.\n\n## What to do\n\n- **No action needed:** shop/Pod/web-7d4b9c-x2kqp has recovered.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview?project=shop-prod) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22;project=shop-prod)\n"
+    },
+    {
+      "name": "event, a failed run's notice",
+      "report": "event",
+      "params": {},
+      "shape": "failure",
+      "actionable": false,
+      "text": "The task failed: the run ended before it wrote a report (turn limit reached). Option A and Option B were never weighed; nothing in this thread can be applied.\n"
+    },
+    {
+      "name": "drift, two options, GitOps registered",
+      "report": "drift",
+      "params": {
+        "gitops": "registered"
+      },
+      "shape": "lettered",
+      "actionable": true,
+      "text": "## What's wrong\n\nDeployment payments/api on prod-east was changed outside Git.\n\nAt 08:51 UTC `alice@example.com` raised `spec.replicas` from 3 to 6 with `kubectl scale`; the change still stands and the extra pods are serving.\n\n## Why\n\n```diff\n- spec.replicas: 3\n+ spec.replicas: 6\n```\n\n- `kubectl get deploy api -n payments -o jsonpath='{.spec.replicas}'` prints `6`; its field managers are `argocd-controller` and `kubectl-scale`, so git declares the object.\n- Six replicas double the deployment's request footprint; the HPA is absent, so nothing scales it back.\n\n## What to do\n\n- **Option A (Put Git's version back):** set `spec.replicas` on Deployment payments/api back to 3 in git.\n- **Option B (Keep it · update Git):** set `spec.replicas` on Deployment payments/api to 6 in git.\n- ✅ **Recommended: Option B** — `gke-load-bearing-change` shows the three-replica state was saturating CPU at 08:45 UTC.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n"
+    },
+    {
+      "name": "drift, one fix and a manual step, an object git does not declare",
+      "report": "drift",
+      "params": {},
+      "shape": "single-option",
+      "actionable": true,
+      "text": "## What's wrong\n\nConfigMap payments/feature-flags on prod-east was changed outside Git.\n\nAt 08:51 UTC `alice@example.com` created it with `kubectl create`; it still exists and api reads it.\n\n## Why\n\n```diff\n- data.checkout_v2: not shown by the cluster\n+ data.checkout_v2: \"true\"\n```\n\n- Its only field manager is `kubectl-create` and it carries no GitOps tracking label, so it is probably not in git.\n- api's pods mount it; removing it would turn the checkout flag off.\n\n## What to do\n\n- **Proposed fix (Keep it · update Git):** add ConfigMap payments/feature-flags with `checkout_v2: \"true\"` to git.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with this fix.\n- **Manual step (Delete it):** if the flag was a mistake, a person runs `kubectl delete configmap feature-flags -n payments`.\n"
+    },
+    {
+      "name": "drift, already reconciled away",
+      "report": "drift",
+      "params": {
+        "gitops": "registered"
+      },
+      "shape": "no-action",
+      "actionable": false,
+      "text": "## What's wrong\n\nDeployment payments/api on prod-east was changed outside Git.\n\nAt 08:51 UTC `alice@example.com` raised `spec.replicas` from 3 to 6; Argo CD set it back to 3 at 08:53 UTC, so the change no longer stands.\n\n## Why\n\n```diff\n- spec.replicas: 3\n+ spec.replicas: 6\n```\n\n- `kubectl get deploy api -n payments -o jsonpath='{.spec.replicas}'` prints `3`.\n\n## What to do\n\n- **No action needed:** the object already matches the declared state.\n"
+    },
+    {
+      "name": "drift, no GitOps repository registered",
+      "report": "drift",
+      "params": {
+        "gitops": "none"
+      },
+      "shape": "no-gitops",
+      "actionable": false,
+      "text": "## What's wrong\n\nDeployment payments/api on prod-east was changed outside Git.\n\nAt 08:51 UTC `alice@example.com` raised `spec.replicas` from 3 to 6 with `kubectl scale`; the change still stands and the extra pods are serving.\n\n## Why\n\n```diff\n- spec.replicas: 3\n+ spec.replicas: 6\n```\n\n- `kubectl get deploy api -n payments -o jsonpath='{.spec.replicas}'` prints `6`; its field managers are `argocd-controller` and `kubectl-scale`, so git declares the object.\n- Six replicas double the deployment's request footprint; the HPA is absent, so nothing scales it back.\n\n## What to do\n\n- No usable GitOps repository is registered with this install, so the agent cannot open a pull request to revert or codify this change. Register one, or fix the existing entry, in the PlatformAgent's spec.integration.repositories (or re-run the installer with --gitops-repo) to get those options on later drift alerts.\n"
+    },
+    {
+      "name": "stall, two options",
+      "report": "stall",
+      "params": {},
+      "shape": "lettered",
+      "actionable": true,
+      "text": "## What's wrong\n\nHelmRelease shop/web and Kustomization shop/apps are stalled: both wait on Secret shop/web-values, which does not exist.\n\n## Why\n\n- `stall_report.py` rows: `HelmRelease/web: missing-referent (2h10m)`, `Kustomization/apps: dependency-not-ready (2h08m)`; `kubectl get secret web-values -n shop` returns `NotFound`.\n- `stalled resources: 2`\n\n## What to do\n\n- **Option A (Restore the values Secret):** add Secret shop/web-values back through the sealed-secrets manifest in git.\n- **Option B (Drop the values reference):** remove `valuesFrom` naming web-values from HelmRelease shop/web in git.\n- ✅ **Recommended: Option A** — the release's values are still needed.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n"
+    },
+    {
+      "name": "stall, one fix",
+      "report": "stall",
+      "params": {},
+      "shape": "single-option",
+      "actionable": true,
+      "text": "## What's wrong\n\nHelmRelease shop/web and Kustomization shop/apps are stalled: both wait on Secret shop/web-values, which does not exist.\n\n## Why\n\n- `stall_report.py` rows: `HelmRelease/web: missing-referent (2h10m)`, `Kustomization/apps: dependency-not-ready (2h08m)`; `kubectl get secret web-values -n shop` returns `NotFound`.\n- `stalled resources: 2`\n\n## What to do\n\n- **Proposed fix (Restore the values Secret):** add Secret shop/web-values back through the sealed-secrets manifest in git.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with this fix.\n"
+    },
+    {
+      "name": "stall, the namespace has recovered",
+      "report": "stall",
+      "params": {},
+      "shape": "no-action",
+      "actionable": false,
+      "text": "## What's wrong\n\nNothing in shop is stalled any more: HelmRelease shop/web reconciled at 10:02 UTC.\n\n## Why\n\n- `kubectl get helmrelease web -n shop` shows `Ready True`.\n- `stalled resources: 0`\n\n## What to do\n\n- **No action needed:** the namespace has recovered.\n"
+    }
+  ]
+}

@@ -99,7 +99,7 @@ class WiringTest(unittest.TestCase):
         self.assertIn(
             "local_port = _local_port()",
             source,
-            "port_forward_agent must resolve its local port through _local_port, "
+            "mcp_server must resolve its local port through _local_port, "
             "or the tests above cover a helper nothing calls",
         )
         self.assertNotIn(

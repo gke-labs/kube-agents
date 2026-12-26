@@ -1,10 +1,22 @@
 ---
-// Dark-only site: force data-theme='dark' on <html> before hydration
-// so Starlight's light-mode CSS never applies, regardless of the
-// user's OS `prefers-color-scheme` setting or any prior localStorage
-// value.
+// Seed light mode as the default for first-time visitors before Starlight's
+// built-in ThemeProvider and ThemeSelect hydrate, while keeping Starlight's
+// native theme icons, dropdown syncing, and light/dark/auto options intact.
+import Default from '@astrojs/starlight/components/ThemeProvider.astro';
 ---
 
 <script is:inline>
-  document.documentElement.dataset.theme = 'dark';
+  (() => {
+    try {
+      if (
+        typeof localStorage !== 'undefined' &&
+        localStorage.getItem('starlight-theme') === null
+      ) {
+        localStorage.setItem('starlight-theme', 'light');
+      }
+    } catch {
+      // Ignore storage access failures in restricted browser modes.
+    }
+  })();
 </script>
+<Default><slot /></Default>

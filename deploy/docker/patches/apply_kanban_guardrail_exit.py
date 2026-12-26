@@ -1,6 +1,6 @@
 """Stop kanban workers leaking out of ``run_conversation`` without a board write.
 
-Eight anchored edits across six files. Since v2026.9.14 the turn loop is split
+Nine anchored edits across seven files. Since v2026.9.14 the turn loop is split
 into phase helpers under ``agent/turn_*.py``, each returning a verdict the loop
 copies back into its locals, so every site lives in the module that owns its
 phase:
@@ -57,12 +57,17 @@ phase:
    CLI object, or when no turn ran (credentials or agent init failed), charge
    the failure and exit 1 (gke-labs/kube-agents#3505). Without it the chat path exits 0 for every failed turn, and a failure edit
    5 could not record is booked as a protocol violation.
+8. ``hermes_cli/cli_agent_setup_mixin.py`` — ``_init_agent``'s ``except``,
+   which prints the exception that refused the agent and returns ``False``:
+   keep the exception on the CLI object, so edit 7 hands it to
+   ``close_no_turn_chat`` and the card's comment names it instead of guessing
+   credentials (gke-labs/kube-agents#8943).
 
 The inserts mirror code that is already in the tree: edit 1 copies the shape of
 upstream's kanban stop gate in ``agent/turn_stop_gates.py`` (local import,
 synthetic user row through ``append_message``, nudge counter on the agent), and
 edit 2 copies the ``_record_task_failure`` call ``_resolve_budget_fallback``
-directly above it already makes. None is idempotent: edits 1 to 5 and 7 sit next to
+directly above it already makes. None is idempotent: edits 1 to 5, 7 and 8 sit next to
 their anchors rather than consuming them, and edit 6 splits its two anchors
 with the inserted lines. Either way a second run cannot be told from the
 anchors alone, so a marker check refuses it.
@@ -82,6 +87,7 @@ FINALIZER_RELATIVE = "agent/turn_finalizer.py"
 API_ERROR_RELATIVE = "agent/turn_api_error.py"
 CLI_RELATIVE = "cli.py"
 CHAT_RELATIVE = "hermes_cli/cli_chat_turn_mixin.py"
+SETUP_RELATIVE = "hermes_cli/cli_agent_setup_mixin.py"
 DISPATCH_RELATIVE = "hermes_cli/kanban_db_dispatch.py"
 
 # The inner lines are each unique in the file on their own; anchoring on the
@@ -476,7 +482,9 @@ SINGLE_QUERY_INSERT = '''        # kube-agents patch: a kanban worker whose turn
                     close_no_turn_chat as _kube_close_no_turn_chat,
                 )
 
-                _kube_no_turn_code = _kube_close_no_turn_chat()
+                _kube_no_turn_code = _kube_close_no_turn_chat(
+                    init_error=getattr(cli, "_kube_agent_init_error", None),
+                )
                 if _kube_no_turn_code is not None:
                     sys.exit(_kube_no_turn_code)
             except Exception:
@@ -484,6 +492,20 @@ SINGLE_QUERY_INSERT = '''        # kube-agents patch: a kanban worker whose turn
                     "kanban no-turn exit failed", exc_info=True
                 )
 '''
+
+# ``_init_agent``'s ``except``: the one place the exception that refused the
+# agent is in hand. Only printed upstream; edit 7 reads it back for the comment.
+INIT_ERROR_ANCHOR = (
+    "        except Exception as e:\n"
+    "            console = ChatConsole()\n"
+    "            console.print(f\"[bold red]Failed to initialize agent: {e}[/]\")\n"
+)
+
+INIT_ERROR_INSERT = (
+    "            # kube-agents patch: keep the reason for the kanban no-turn\n"
+    "            # comment. See hermes_cli/kanban_guardrail_exit.py.\n"
+    "            self._kube_agent_init_error = e\n"
+)
 
 # The end of ``_record_task_failure``'s signature. The keyword goes last so no
 # positional or keyword call upstream changes meaning.
@@ -567,6 +589,13 @@ EDITS = (
         SINGLE_QUERY_ANCHOR,
         SINGLE_QUERY_ANCHOR + SINGLE_QUERY_INSERT,
         "sys.exit(_kube_kanban_exit_code)",
+    ),
+    (
+        SETUP_RELATIVE,
+        "agent init error kept for the no-turn comment",
+        INIT_ERROR_ANCHOR,
+        INIT_ERROR_ANCHOR + INIT_ERROR_INSERT,
+        "self._kube_agent_init_error = e",
     ),
     (
         DISPATCH_RELATIVE,

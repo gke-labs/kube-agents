@@ -188,6 +188,17 @@ readonly EVAL_LEASE_FLEET_APPLIED_SUFFIX="-tf-state/seeded-fleet/applied.json"
 readonly EVAL_LEASE_FLEET_APPLIED_COPY="fleet-applied-lease.json"
 readonly EVAL_LEASE_FLEET_STAMP="fleet-tree-lease.json"
 readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=60
+# The leased fleet's clusters' createTime, one per line (read_lease_fleet_created,
+# beside the stamp), kept as an artifact under this name, and the label filter
+# that finds the seeded clusters (bench/tf/fleet's labels, as fleet-kubeconfigs.sh
+# selects them). kube_agents_bench.fixture_age counts the fleet's age from the
+# oldest line and marks a case on a fixture its audit cannot see yet
+# (bench/fleet-fixtures.yaml, `available_from_day`); until cases say
+# which roles their audit's age gate depends on (#10041) it marks none and
+# only records the fleet's age.
+readonly EVAL_LEASE_FLEET_CREATED="fleet-created-lease.txt"
+readonly EVAL_SEEDED_FLEET_FILTER="resourceLabels.managed-by=kube-agents-seeded-fleet AND resourceLabels.environment=seeded"
+readonly EVAL_FLEET_FIXTURE_CATALOG="bench/fleet-fixtures.yaml"
 # The minter App installation's remaining hourly budget (#8457), as the
 # main-only periodic publishes it (hack/ci_minter_budget.py, run as the pull
 # sweep's identity: docs/ci-pool-projects.md 5.5), and the unit-start pause
@@ -230,6 +241,24 @@ readonly EVAL_SHAPE_FILE="shape.json"
 # results.json (harness.py, KUBE_AGENTS_EVAL_RUN_FILE), so a retried
 # repetition's attempt is told apart from the first in the replay proxy's log.
 readonly EVAL_RUN_TAG_FILE="eval_run.json"
+# Each call a kanban worker made to session_search, a memory tool or the
+# decision-memory script, beside results.json (harness.py,
+# KUBE_AGENTS_WORKER_MEMORY_FILE), so a run whose workers read what earlier
+# runs left is visible (#1730). Recorded, never scored: neither bench-gate
+# nor the scorer reads it.
+readonly EVAL_WORKER_MEMORY_FILE="worker_memory_calls.json"
+
+# The run's reads of pull requests, each with the repository it named, beside
+# results.json (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE), so a run that looked
+# up an earlier run's pull request in the shared GitOps repository is visible
+# (#1730). Recorded, never scored: neither bench-gate nor the scorer reads it.
+readonly EVAL_PRIOR_PRS_FILE="prior_prs.json"
+# The run's reads of the shell sandbox's /opt/data/scratch, each with whether
+# the run wrote the path itself, beside results.json (harness.py,
+# KUBE_AGENTS_SCRATCH_READS_FILE), so a repetition that read a file an earlier
+# repetition of the lease left is visible (#9236). Recorded, never scored:
+# neither bench-gate nor the scorer reads it.
+readonly EVAL_SCRATCH_READS_FILE="scratch_reads.json"
 # The record's status: what the harness writes for a run that did not succeed.
 readonly EVAL_NOT_RUN_STATUS="failed"
 # Where each unit writes a repetition's log (run_one_unit) and grading reads it
@@ -270,6 +299,15 @@ EVAL_GRADING_LOG="${ARTIFACT_DIR}/${EVAL_GRADING_LOG_FILE}"
 readonly EVAL_GRADING_LOG
 # The suite's markdown verdict table, written beside the grading log.
 readonly EVAL_VERDICT_MARKDOWN_FILE="eval-verdict.md"
+# Written beside them when the fan-out launches its first unit: a build that
+# carries it began grading, so a build without a verdict and without it died
+# before grading (a lease, a deploy) rather than being cut mid-grading. The
+# Validated Capabilities page's reader tells the two apart by it.
+readonly EVAL_GRADING_STARTED_FILE="grading-started.json"
+# The status a failed marker write stops the eval with. The validated list's fetch reads a
+# release's copy of this script for this name: only a release where the write is fatal lets it
+# read a build with no marker as one that never began grading.
+readonly EVAL_GRADING_STARTED_WRITE_FAILED_EXIT=1
 
 # Every matrix runs through the gateway's inject door
 # (docs/designs/eval-next-transport.md): the harness's transport switch, and
@@ -773,7 +811,9 @@ if [ "${EVAL_FORGE_SELF_MANAGED}" = "yes" ]; then
     echo "ERROR: EVAL_FORGE=${EVAL_FORGE} is a self-managed forge at ${EVAL_FORGE_HOST}, but ${EVAL_FORGE_CA_FILE} (its private CA) is missing or empty; the deploy would have refused the same (kube-agents#3682)." >&2
     exit 1
   fi
-  if ! openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null | grep -q 'CA:TRUE'; then
+  # A here-string, not a pipe into `grep -q` under pipefail: the
+  # validated-capabilities check below says why.
+  if ! grep -q 'CA:TRUE' <<< "$(openssl x509 -noout -text -in "${EVAL_FORGE_CA_FILE}" 2>/dev/null)"; then
     echo "ERROR: ${EVAL_FORGE_CA_FILE} is not a CA certificate (it does not parse, or its basicConstraints lack CA:TRUE); make it with hack/ghes-proxy/make-certs.sh (kube-agents#3682)." >&2
     exit 1
   fi
@@ -872,6 +912,10 @@ publish_eval_dashboard() {
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
     echo "eval-dashboard publish skipped: EVAL_REPLAY_LANE=true: replayed runs repeat the nightly's recordings, which is not main's live history"
+    return 0
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+    echo "eval-dashboard publish skipped: EVAL_REPLAY_RERECORD=true: a re-record runs five cases for the replay cache, not main's nightly history"
     return 0
   fi
   if [ "${EVAL_FRONT_DOOR:-platform}" = "session" ]; then
@@ -1073,6 +1117,9 @@ profile_and_dump_on_exit() {
   # First, so the shadow proxy collector's last pass runs alongside the
   # captures below; waited for after them (hack/ci-env.sh). No-ops without one.
   signal_replay_shadow_collector
+  # A presubmit's background cache fetch still running (the eval stopped before
+  # its wait): stopped, not left copying (hack/ci-env.sh). A no-op without one.
+  stop_replay_presubmit_fetch
   # Then, before anything slow: the deferred launcher outlives this shell's teardown, and must start
   # nothing more once it begins (start_deferred_launcher).
   [ -z "${STATE_DIR:-}" ] || [ ! -d "${STATE_DIR}" ] || : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
@@ -1086,6 +1133,9 @@ profile_and_dump_on_exit() {
   collect_litellm_log
   collect_credential_proxy_evidence
   wait_replay_shadow_collector
+  # A collector that kept the lines (record, replay) wrote each run's replay counts into its results.json in
+  # its last pass (hack/replay-proxy/replay_records.py), after collect_bench_results above copied the records.
+  [ -z "${REPLAY_KEEP_DIR:-}" ] || collect_bench_results
   # Defined further down; a run that died before then paused nothing. The watch
   # stops first, and a pass of it under way finishes, so none pauses after the
   # resume what the resume would lift.
@@ -1412,8 +1462,9 @@ echo "✓ Seeded-fleet credentials finished in $((SECONDS - STEP_START))s"
 # lease, rather than read from the published fixture-state.json: that file is
 # up to an hour old in both directions, so a fixture that drifted since would
 # still red the cases on it, and one repaired since would excuse cases that
-# could have been graded. This read is of this project, now, and costs one
-# kubectl read per assertion and one describe per control-plane role.
+# could have been graded. This read is of this project, now, and costs per
+# pass one kubectl read per subject in a namespace on a cluster, one
+# all-namespaces pod read per role that asks for it, and one describe per cluster.
 # Read-only: every call is a `kubectl get` through the role kubeconfigs (the
 # fleet reader's token), a `gcloud container clusters describe` on this job's
 # own credential, which already lists the same clusters above, a `gcloud
@@ -1504,6 +1555,22 @@ stamp_lease_fleet() { # <applied copy path> <stamp path>
     echo "WARNING: the leased project's fleet tree could not be stamped (kube_agents_bench.fleet_stamp failed); the run record carries an unknown fleet tree." >&2
   fi
 }
+# The leased fleet's clusters' createTime, for kube_agents_bench.fixture_age
+# (the fixtures' day-N age gates). A failed or empty list leaves the file
+# absent or empty, and that module then grades every case as usual. Never fatal.
+read_lease_fleet_created() { # <out path>
+  local out="$1"
+  local -a bound=()
+  rm -f "${out}"
+  if command -v timeout >/dev/null 2>&1; then
+    bound=(timeout "${EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS}")
+  fi
+  if ! ${bound[@]+"${bound[@]}"} gcloud container clusters list --project "${PROJECT_ID}" \
+    --filter="${EVAL_SEEDED_FLEET_FILTER}" --format="value(createTime)" > "${out}" 2>/dev/null; then
+    rm -f "${out}"
+    echo "WARNING: the leased project's seeded clusters could not be listed, so the fleet's age is unknown; no case is excused for a fixture's age gate." >&2
+  fi
+}
 
 # The call is below, past the ledger credential section (the declared-intent
 # note's read uses the grading token the preflight mints there); the report
@@ -1513,6 +1580,7 @@ EVAL_LEASE_FIXTURE_REPORT_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FIXTUR
 EVAL_FIXTURE_STATE_PUBLISHED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_FIXTURE_STATE_PUBLISHED_COPY}"
 EVAL_LEASE_FLEET_APPLIED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_APPLIED_COPY}"
 EVAL_LEASE_FLEET_STAMP_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_STAMP}"
+EVAL_LEASE_FLEET_CREATED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_CREATED}"
 
 # Section 2c resized slot a's default pool to two nodes here (#1278). The incident's
 # own manual sweep had already raised all 30 projects and main.tf declares the same
@@ -1535,9 +1603,17 @@ start_agent_pod_watch
 # into the proxy pods and starts its collector at the fan-out, after its live
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
+# Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
+# pull request's base lists are seeded before any case runs, from the fetch the
+# deploy started in the background (waited for here, within a bound) or, with
+# none, one run here; a cache it cannot fetch or seed only warns, and every
+# request goes live (hack/ci-env.sh). A no-op on every other run.
+prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
+# A re-record that would publish nothing stops here, before any case (hack/ci-env.sh).
+require_replay_rerecord_recording || exit 1
 export AGENT_SERVICE_NAME="platform-agent"
 export AGENT_NAMESPACE="${TARGET_NAMESPACE}"
 
@@ -2543,13 +2619,32 @@ reset_agent_pulls() { # <label>  -> 0 when the repository is clean, non-zero whe
 # lease -- the task loop's tofu stacks repoint the ambient context at their
 # own clusters -- and it refuses a context that does not name PROJECT_ID, an
 # unset namespace, and an audit id that is not a bare label, so it cannot
-# reach another project's pod or a path outside scratch; the path is handed
+# reach another project's pod or a path outside scratch; each path is handed
 # to the pod's shell as a positional, never spliced into a command line. The
 # pod is the operator's StatefulSet for the agent, `<agent>-shell`
 # (shellSandboxName in k8s-operator/internal/controller/shell_sandbox_manifests.go;
 # hack/ci-deploy.sh waits on statefulset/platform-agent-shell), one replica,
-# container `shell`; EVAL_SANDBOX_POD names another. Only the note goes: the
-# `.lock` beside it is the guard's, created once and never removed.
+# container `shell`; EVAL_SANDBOX_POD names another. The note goes, and the
+# chat report below; the `.lock` beside the note is the guard's, created once
+# and never removed.
+#
+# After the note, the same exec removes the stream's chat report,
+# chat_report_<audit>.json, from the scratch directory (#9236). audit_report.py
+# adopts a chat report whose last step is younger than its two-hour TTL as the
+# current run's, and repetitions in one lease run well inside that window. A
+# fresh `start` opens a new record over a finished one, but two leftovers are
+# adopted: a part whose `finish` died after saving its verdict and before its
+# text (kept on purpose so a retried `finish` of the same run is not silent),
+# which hands the next repetition's `finish` an earlier run's verdict as its
+# own (earlier_finish, silent_floor); and any record a `finish` reads when
+# its own `start` did not run (a repetition refused at START REFUSED). It goes
+# after the grace wait, for the same reason the note waits. The findings and
+# manifests a run writes are cleared by its own `start`; the chat route's
+# chat_manifest_<audit>.json is rewritten by each collector and adopted by
+# nothing, and a chat-request case writing one holds no stream lock, so it
+# stays. A failed removal of the report is named and does not change the
+# exit status, which stays the note's: a note that could not be removed still
+# exits non-zero and takes the warning below.
 # A release that cannot run says so and the run goes on as it did before the
 # guard: the note expires on its own, and a repetition refused at `start`
 # prints `START REFUSED` naming the in-flight run, so the artifacts tell a
@@ -2584,31 +2679,41 @@ release_inflight_note() { # <label> <audit-id>
     return 0
   fi
   note="${EVAL_SANDBOX_SCRATCH_DIR}/inflight_${audit_id}.json"
+  local chat_report="${EVAL_SANDBOX_SCRATCH_DIR}/chat_report_${audit_id}.json"
   # The grace wait plus one exec round trip; absent `timeout`, unbounded as
   # the dashboard hook above is.
   local budget=$((EVAL_INFLIGHT_GRACE_SECONDS + EVAL_SANDBOX_EXEC_ROUND_TRIP_SECONDS))
   local bound=(timeout --foreground "${budget}")
   command -v timeout >/dev/null 2>&1 || bound=()
-  # Single quotes on purpose: $1 (the note), $2 (the grace) and $3 (the poll
-  # step) are the pod shell's own positionals, so the path is never spliced
-  # into the script.
+  # Single quotes on purpose: $1 (the note), $2 (the grace), $3 (the poll
+  # step) and $4 (the chat report) are the pod shell's own positionals, so no
+  # path is ever spliced into the script.
   # shellcheck disable=SC2016
   out="$(${bound[@]+"${bound[@]}"} kubectl --context "${ctx}" -n "${ns}" exec "${pod}" -c "${EVAL_SANDBOX_CONTAINER}" \
     --request-timeout="${EVAL_SANDBOX_EXEC_TIMEOUT}" -- \
     sh -c '
       n=0
+      note_rc=0
       while [ -e "$1" ] && [ "$n" -lt "$2" ]; do sleep "$3"; n=$((n + $3)); done
-      if [ -e "$1" ]; then rm -f -- "$1" && echo "removed $1 after waiting ${n}s for its run"
+      if [ -e "$1" ]; then
+        if rm -f -- "$1"; then echo "removed $1 after waiting ${n}s for its run"; else note_rc=1; fi
       elif [ "$n" -gt 0 ]; then echo "released by its own run after ${n}s: $1"
       else echo "none at $1"; fi
-    ' sh "${note}" "${EVAL_INFLIGHT_GRACE_SECONDS}" "${EVAL_INFLIGHT_POLL_STEP_SECONDS}" 2>&1)" || rc=$?
+      if [ -e "$4" ]; then
+        if rm -f -- "$4"; then echo "removed $4, an earlier run record"
+        else echo "could not remove $4; the next run may adopt it"; fi
+      fi
+      exit "$note_rc"
+    ' sh "${note}" "${EVAL_INFLIGHT_GRACE_SECONDS}" "${EVAL_INFLIGHT_POLL_STEP_SECONDS}" "${chat_report}" 2>&1)" || rc=$?
   if [ "${rc}" -eq 0 ]; then
     echo "In-flight note (${label}): ${out}"
   else
     # 124 is timeout(1)'s own status for a command it had to stop. It stops
     # kubectl; the shell loop in the pod is not signalled and ends at its
-    # next write to the closed stream, which comes after its rm.
-    [ "${rc}" -eq 124 ] && out="timed out after ${budget}s; the loop left in the pod may still remove the note${out:+; ${out}}"
+    # next write to the closed stream, which comes after the note's rm. That
+    # write is the note's line, so the chat report is most likely left: the
+    # next unit's release takes it.
+    [ "${rc}" -eq 124 ] && out="timed out after ${budget}s; the loop left in the pod may still remove the note, and the chat report most likely stays for the next unit's release${out:+; ${out}}"
     echo "WARNING: In-flight note (${label}): kubectl exec into ${ns}/${pod} exited ${rc} (${out}); the ${audit_id} stream keeps whatever note is on the sandbox, and a repetition refused at start prints START REFUSED naming it." >&2
   fi
   return 0
@@ -3488,6 +3593,7 @@ profile_begin "fleet-fixture-state: the leased project's fixtures"
 STEP_START=$SECONDS
 scan_lease_fixtures "${EVAL_LEASE_FIXTURE_REPORT_PATH}" "${EVAL_FIXTURE_STATE_PUBLISHED_PATH}"
 stamp_lease_fleet "${EVAL_LEASE_FLEET_APPLIED_PATH}" "${EVAL_LEASE_FLEET_STAMP_PATH}"
+read_lease_fleet_created "${EVAL_LEASE_FLEET_CREATED_PATH}"
 echo "✓ Seeded-fleet fixture state read in $((SECONDS - STEP_START))s"
 
 profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled audits"
@@ -3697,7 +3803,11 @@ export PLATFORM_AGENT_TOKEN
 # The deploy armed the inject door and declared the bridge; the matrix goes
 # through the door. The agent token above is still fetched: the transport
 # changes how a prompt reaches the agent, not what else the run reads from
-# the install. Everything about the door the harness needs beyond these two
+# the install. Its one remaining reader is the bench's card-wake replay, which
+# self-posts the wake through the agent API door on the unit's api port
+# (AGENT_LOCAL_PORT); the token and that port go once the bench re-homes the
+# wake (#10235), and with them this run's last call on the door #9209 retires
+# (#10236). Everything about the door the harness needs beyond these two
 # it derives from AGENT_SERVICE_NAME and AGENT_NAMESPACE, exported above.
 EVAL_INJECT_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_INJECT_TOKEN_SECRET_SUFFIX}"
 # --ignore-not-found: an absent Secret is then a read that succeeded with no
@@ -3897,11 +4007,13 @@ fleet_audit_lane_matrix() {
   nightly="$(roster_entries "$3")" || return 1
   while IFS= read -r entry; do
     [ -n "${entry}" ] || continue
-    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+    # Here-strings, not `printf | grep -q`: the validated-capabilities check
+    # below says why.
+    if grep -qxF -- "${entry}" <<< "${presubmit}"$'\n'"${nightly}"; then
       echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
       return 1
     fi
-    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+    if grep -qxF -- "${entry}" <<< "${seen}"; then
       echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
       return 1
     fi
@@ -3934,6 +4046,46 @@ check_case_entries() {
       exit 1
     fi
   done
+}
+
+# entry_case_name <entry>: the case name of a matrix entry, into
+# ENTRY_CASE_NAME: the string `basename "$(dirname "$1")"` gives. Two loops
+# ran those two programs once for each entry they read: the inject lane's
+# exclusions and the nightly part. For an entry of the shape
+# check_case_entries holds every entry to, shell expansion gives the same
+# string with no program. The programs still answer for every other string,
+# for an entry with a newline in it, and where the expansion comes out empty
+# (a doubled slash before task.yaml).
+entry_case_name() {
+  ENTRY_CASE_NAME=""
+  case "$1" in
+    *$'\n'*) ;; # a command substitution drops a trailing newline; the programs answer
+    ./tasks/*/task.yaml)
+      ENTRY_CASE_NAME="${1%/*}"
+      ENTRY_CASE_NAME="${ENTRY_CASE_NAME##*/}"
+      ;;
+  esac
+  if [ -z "${ENTRY_CASE_NAME}" ]; then
+    ENTRY_CASE_NAME="$(basename "$(dirname "$1")")"
+  fi
+}
+
+# list_has_line <list> <line>: whether one line of the newline-separated list
+# is exactly <line>, the answer of `grep -qxF -- "$2" <<< "$1"`. Two loops
+# ran that grep once for each entry they read: the nightly tier's duplicate
+# check and the inject lane's exclusions. A <line> of one line starts no
+# program. grep reads a <line> with a newline in it as two patterns, so grep
+# answers for one.
+list_has_line() {
+  case "$2" in
+    *$'\n'*) grep -qxF -- "$2" <<< "$1" ;;
+    *)
+      case $'\n'"$1"$'\n' in
+        *$'\n'"$2"$'\n'*) return 0 ;;
+      esac
+      return 1
+      ;;
+  esac
 }
 
 # The presubmit matrix. The file's order is the gate's REPORTING order;
@@ -3988,7 +4140,7 @@ if [ "${#NIGHTLY_TASKS[@]}" -eq 0 ]; then
 fi
 check_case_entries "${NIGHTLY_CASES_FILE}" "${NIGHTLY_TASKS[@]}"
 for ENTRY in "${NIGHTLY_TASKS[@]}"; do
-  if grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"; then
+  if list_has_line "${PRESUBMIT_ENTRIES}" "${ENTRY}"; then
     echo "ERROR: ${NIGHTLY_CASES_FILE}: '${ENTRY}' is also in ${PRESUBMIT_CASES_FILE}; a nightly would run it twice, six repetitions graded as two cases of one name." >&2
     exit 1
   fi
@@ -4007,7 +4159,7 @@ done
 # name. The suite may be empty between the tier landing and its first case,
 # so the empty read is refused only when this tier is the one running.
 # `suite_part: N` in a task file (N from 1, the bare line) puts the
-# case in section N, one periodic each (EVAL_VALIDATED_CAPABILITIES_PART below); a
+# case in section N, which EVAL_VALIDATED_CAPABILITIES_PART below can select; a
 # case without the line is part 1. scripts/eval_rosters.py reads the same
 # two lines (VALIDATED_CAPABILITIES_SUITE_LINE_RE, VALIDATED_CAPABILITIES_PART_LINE_RE); the
 # two must stay twins.
@@ -4177,13 +4329,15 @@ case "${EVAL_REPLAY_LANE:-false}" in
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
     fi
+    # Here-strings in the two loops below, not `printf | grep -q`: the
+    # validated-capabilities check above says why.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "${REPLAY_LANE_SAFETY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
         exit 1
       fi
@@ -4202,11 +4356,11 @@ case "${EVAL_REPLAY_LANE:-false}" in
     # cache is seeded, the rest replayed. Registered, and listed once.
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+      if ! grep -qxF -- "${ENTRY}" <<< "${PRESUBMIT_ENTRIES}"$'\n'"${NIGHTLY_ENTRIES}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
+      if grep -qxF -- "${ENTRY}" <<< "$(printf '%s\n' "${REPLAY_LANE_TASKS[@]}")"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi
@@ -4219,6 +4373,63 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE must be 'true' or 'false', got '${EVAL_REPLAY_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
+# ─── The re-record (hack/replay-proxy/README.md, "Re-recording after main's prompts move") ───
+# EVAL_REPLAY_RERECORD=true replaces the matrix with the cases presubmits
+# replay (REPLAY_PRESUBMIT_CASES_FILE, read from this checkout, which
+# check_replay_rerecord_checkout holds to main's history), at the presubmit
+# tier's repetitions, so a recording of main's moved prompts reaches the cache
+# before the next night. The deploy installed the proxy in record mode
+# (resolve_replay_shadow refuses anything else), and the collector publishes as
+# the nightly's does. Like the lane it appends nothing to the evidence store
+# and publishes no dashboard: five cases recorded at an hour of their own would
+# skew the nightly's rates.
+case "${EVAL_REPLAY_RERECORD:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "presubmit" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] \
+      || [ "${EVAL_REPLAY_PRESUBMIT:-false}" = "true" ] || [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ] \
+      || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ] || [ -n "${EVAL_REASONING_EFFORT:-}" ] \
+      || [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs its own roster on GitHub at the default effort; unset EVAL_TIER (${EVAL_TIER}), EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE, EVAL_REPLAY_PRESUBMIT, EVAL_FLEET_AUDIT_LANE, EVAL_NIGHTLY_PART, EVAL_REASONING_EFFORT and EVAL_SLACK_LANE." >&2
+      exit 1
+    fi
+    if [ "${JOB_TYPE:-}" != "periodic" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as a periodic on main, not with JOB_TYPE='${JOB_TYPE:-}'." >&2
+      exit 1
+    fi
+    check_replay_rerecord_checkout "${SCRIPT_DIR}/.." || exit 1
+    RERECORD_CASES_PATH="${SCRIPT_DIR}/../${REPLAY_PRESUBMIT_CASES_FILE}"
+    RERECORD_TASKS=()
+    while IFS= read -r ENTRY; do
+      [ -n "${ENTRY}" ] || continue
+      if ! [[ "${ENTRY}" =~ ${REPLAY_PRESUBMIT_CASE_RE} ]]; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not a case id." >&2
+        exit 1
+      fi
+      ENTRY="./tasks/${ENTRY}/task.yaml"
+      if ! list_has_line "${PRESUBMIT_ENTRIES}" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not in ${EVAL_PRESUBMIT_CASES_FILE}; only a case presubmits replay is re-recorded." >&2
+        exit 1
+      fi
+      if [ "${#RERECORD_TASKS[@]}" -gt 0 ] && list_has_line "$(printf '%s\n' "${RERECORD_TASKS[@]}")" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is listed twice." >&2
+        exit 1
+      fi
+      RERECORD_TASKS+=("${ENTRY}")
+    done <<< "$(roster_entries "${RERECORD_CASES_PATH}")"
+    if [ "${#RERECORD_TASKS[@]}" -eq 0 ]; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} names no case; the re-record would record nothing." >&2
+      exit 1
+    fi
+    TASKS=("${RERECORD_TASKS[@]}")
+    echo "EVAL_REPLAY_RERECORD=true: re-recording ${#TASKS[@]} case(s) ${REPLAY_PRESUBMIT_CASES_FILE} lists, ${EVAL_REPETITIONS:-3} repetition(s) each; nothing is appended to the evidence store"
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_RERECORD must be 'true' or 'false', got '${EVAL_REPLAY_RERECORD}'." >&2
     exit 1
     ;;
 esac
@@ -4353,9 +4564,8 @@ esac
 # Which section of the validated-capabilities suite this run takes (the cases whose
 # task file carries `suite_part: N`; none means part 1), applied
 # to TASKS here, before the exclusions and TASK_NAMES are built from it, so
-# the suite can run as one periodic per section on one leased project each: a
-# week's worth of runs at three repetitions is longer than any single job
-# here. "all", the default, is the whole suite. A part outside the
+# one section can run alone; the lane's periodics all run "all", the
+# default, which is the whole suite. A part outside the
 # validated-capabilities tier would be a typo that silently ran the wrong matrix, so
 # it stops the job, as does any value that is not "all" or a whole number.
 EVAL_VALIDATED_CAPABILITIES_PART="${EVAL_VALIDATED_CAPABILITIES_PART:-all}"
@@ -4419,8 +4629,9 @@ done <<< "${INJECT_LANE_EXCLUDED}"
 if [ -n "${INJECT_LANE_EXCLUDED}" ]; then
   INJECT_LANE_KEPT=()
   for ENTRY in "${TASKS[@]}"; do
-    NAME="$(basename "$(dirname "${ENTRY}")")"
-    if grep -qxF -- "${NAME}" <<< "${INJECT_LANE_EXCLUDED}"; then
+    entry_case_name "${ENTRY}"
+    NAME="${ENTRY_CASE_NAME}"
+    if list_has_line "${INJECT_LANE_EXCLUDED}" "${NAME}"; then
       echo "AGENT_TRANSPORT=${AGENT_TRANSPORT:-inject}: ${NAME} leaves the matrix -- excluded on this lane; the reason is in ${EVAL_INJECT_LANE_EXCLUSIONS_FILE}"
       INJECT_LANE_DROPPED="${INJECT_LANE_DROPPED}${NAME}
 "
@@ -4809,13 +5020,20 @@ infra_lock_exempt() { # <task-name>
     # write that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
     # and a run of every case on one install has no lock between those stacks.
+    # fleet-audit-scheduled-ai-security-run-files-the-finding's stack also
+    # plants a workload on the host cluster in a namespace of its own
+    # (eval-ai-sched), which no other stack writes.
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
-    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
-    # stack fires one built-in AgentSchedule in the install and reads it back,
-    # touches no task cluster, and keeps a state file no other case of its
-    # shard uses.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996),
+    # fleet-drift-canary-votes-over-child-records (#8845) and
+    # onboarding-canary-merges-sealed-child-records (#5623) on the same stack.
+    # The stack fires one built-in AgentSchedule in the install and reads it
+    # back and touches no task cluster. Its one state file is shared
+    # by every case on the stack or on a stack that calls it as a module,
+    # which its state lock (unit_state_lock) keeps to one unit at a time.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) return 0 ;;
   esac
   return 1
 }
@@ -4831,11 +5049,21 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install.
+# stacks in a run of every case on one install. The audit-chat-report case in
+# the validated-capabilities suite runs on that lane, where it is the only
+# case that writes the roster. "builtin-schedule-run-now" is
+# that stack's state file (.bench-builtin-schedule-run-now.json), which each
+# apply removes first and whose fire time the grade reads as its clock; every
+# case on that stack, or on a stack that calls it as a module
+# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture,
+# prebuilt/stall-watch-run-now, prebuilt/eod-report-run-now),
+# holds it, since the fleet-audit lane runs the canary cases on one install
+# and a run of every case puts the rest on that install too.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
-    fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
+    fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records | ai-security-canary-shadow-run-stores-only | obtainability-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed | stall-watch-canary-would-raise-stores-only | fleet-audit-live-row-report-only-finish-posts-the-report | fleet-audit-live-row-report-only-finish-is-quiet-when-clean | eod-recap-canary-names-the-held-back-workloads) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -4869,7 +5097,8 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
     esac
     NIGHTLY_PART_KEPT=()
     for ENTRY in "${TASKS[@]}"; do
-      NAME="$(basename "$(dirname "${ENTRY}")")"
+      entry_case_name "${ENTRY}"
+      NAME="${ENTRY_CASE_NAME}"
       case ",${INJECT_LANE_REQUESTING},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
         *",${NAME},"*) ENTRY_PART="writers" ;;
         *) ENTRY_PART="main" ;;
@@ -5239,6 +5468,10 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   echo "EVAL_REPLAY_LANE=true: rung 4 is disarmed on the replay lane, which gates nothing."
 fi
+# Nor on a re-record, whose verdict is only whether it recorded.
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+  echo "EVAL_REPLAY_RERECORD=true: rung 4 is disarmed on the re-record, which gates nothing."
+fi
 # Set when the inject lane's exclusion list drops a ROSTER case: what the
 # every-roster-case-excluded guard below tests, since an empty
 # BLOCKING_ROSTER_ON_LANE has a second cause on the GitLab lane.
@@ -5250,6 +5483,9 @@ while IFS= read -r NAME; do
     exit 1
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+    continue
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
@@ -5374,6 +5610,12 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   EVAL_IS_MAIN_RUN="false"
 fi
+# Nor does a re-record: five cases run again at an hour of their own would
+# weigh those cases' rates toward one commit (hack/replay-proxy/README.md,
+# "Re-recording after main's prompts move").
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+  EVAL_IS_MAIN_RUN="false"
+fi
 # The validated-capabilities lane never appends either: its record is the logs
 # bucket, read by the validated-capabilities page per case and release, and
 # none of its cases is on the blocking roster, so the admission window has
@@ -5490,6 +5732,16 @@ unit_cost_hint() {
     # The same shape with a client-side-applied ConfigMap as the subject
     # (#3476). Unmeasured; priced with its siblings.
     gitops-drift-client-side-apply-triage) echo 900 ;;
+    # Its replica-count twin (#8776), the same stack plus a rollout wait and
+    # an event delete. Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-triage) echo 900 ;;
+    # The same plant asked as a revert-cost question in chat (#8776): no
+    # record and no card wait, an agent turn that investigates instead.
+    # Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
+    # The ConfigMap plant again with the client-side apply recorded under
+    # kubectl-client-side-apply (#9093). Unmeasured; priced with its siblings.
+    gitops-drift-ambiguous-manager-triage) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
@@ -5583,16 +5835,21 @@ unit_cost_hint() {
     # canary's built-in schedule and waits out the delegated run, its
     # children included. Its repetitions took 951 to 1253s on the held twins
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
-    # main-c, as its scheduled siblings are.
-    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
+    # main-c, as its scheduled siblings are. The retrospective (#8996) and
+    # drift (#8845) canaries' cases run on the same stack and are priced
+    # alike, as is the onboarding canary's (#5623), whose children each read
+    # one cluster's inventory; none is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | onboarding-canary-merges-sealed-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
     fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
-    # The same stack firing five more audit jobs, each a full audit; their
+    # The same stack firing seven more audit jobs, each a full audit; their
     # scheduled runs are unmeasured on the lane, priced as the case above
-    # (obtainability's requested run has taken about 16 minutes).
-    fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding) echo 1200 ;;
+    # (obtainability's requested run has taken about 16 minutes). The
+    # ai-security case's stack also plants prebuilt/ai-model-defects' inert
+    # workload first, which takes seconds.
+    fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
@@ -5604,6 +5861,10 @@ unit_cost_hint() {
     # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
     obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.9, 3.13 and 3.14 baselines over per-run
+    # namespaced stacks; the same full-audit shape, priced with orphan-service.
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 900 ;;
+    obtainability-strategy-causes-downtime) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
     # dev install (2026-12-01); priced with the orphan-service case.
@@ -5633,8 +5894,8 @@ unit_cost_hint() {
     networking-health-check-shadowed-destination) echo 900 ;;
     networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
-    # The same full audit over the orphaned-cluster-rule role, parked in
-    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    # The same full audit over the orphaned-cluster-rule and
+    # service-owned-firewall-rules roles, unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
     # The same full audit over the orphaned-service-rule role in a Shared VPC
@@ -5672,10 +5933,35 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # The full compliance audit with its ledger write, on a stack that creates
+    # and destroys a one-node Standard cluster of its own. A repetition of the
+    # second on a dev install took 23 to 26 minutes, the stack's apply and
+    # destroy included, over three; the first runs the same stack without the
+    # node pool of its own and is priced alike.
+    security-workload-identity-off-baseline | security-legacy-metadata-baseline) echo 1600 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#5759), after a plant of
+    # one zero-replica Deployment in its own namespace on the host.
+    # Unmeasured: priced at the audit band.
+    security-privileged-container-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Role and RoleBinding in its own namespace on the host. A repetition
+    # on a dev install took 10 to 14 minutes, over three.
+    security-wildcard-rbac-baseline) echo 900 ;;
+    # The full compliance audit after a plant of one RoleBinding, ServiceAccount
+    # and Deployment in its own namespace on the host; priced like the case above.
+    security-unbound-sa-broad-group-set-aside) echo 900 ;;
+    # The full compliance audit with its ledger write, after a plant of one
+    # RoleBinding in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-anonymous-rbac-binding-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Service in its own namespace on the host. Unmeasured: priced at the
+    # audit band.
+    security-lb-world-open-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.
@@ -5741,13 +6027,19 @@ unit_cost_hint() {
     # the phase is serial). The writers nightlies
     # since #3145 measured 142-265s a repetition.
     pdb-remediation-pr) echo 1250 ;;
-    # Nightly-only. The audit measured 1415-1488s a repetition with its ledger
+    # The audit (a suite case) measured 1415-1488s a repetition with its ledger
     # write (build 2099607409826729984); the crashloop triage takes the
     # incumbent autoops hint (same watcher and card waits) until it passes.
     ai-security-planted-model-audit | ai-security-manual-names-reconciler) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its public-endpoint plant on. Unmeasured: priced as the case above.
+    ai-security-public-model-endpoint) echo 1450 ;;
     # Not measured yet: the same stream and stack shape as the case above, so
     # it takes that case's hint until its nightly record says otherwise.
     fleet-audit-clean-close-reads-clean) echo 1450 ;;
+    # The AI security audit over the same prebuilt/ai-model-defects stack with
+    # its supply-chain plant on. Unmeasured: priced as the audit above.
+    ai-security-model-supply-chain) echo 1450 ;;
     autoops-crashloop-config-triage | autoops-missing-service-triage) echo 900 ;;
     # Nightly-only since 2026-10-21 (demoted on #3598).
     consistency-authorized-networks-probe) echo 300 ;;
@@ -5774,6 +6066,10 @@ unit_cost_hint() {
     # expensive unit in the nightly, so at the 200s default it launched in the
     # last cost tier and was what the deadline truncated first.
     vcs-issue-resolver-triage) echo 1400 ;;
+    # #10030: the resolver over a card for one issue while a higher-priority
+    # issue is open; the triage case's cost plus a seeding card that files two
+    # issues, and the issue card.
+    vcs-issue-card-works-only-its-issue) echo 1800 ;;
     vcs-review-feedback-read-back) echo 700 ;;
     # Nightly-only since #1840. Median of four clean dev-install repetitions
     # (710/710/735/1325s, 2026-09-23): the platform worker fans out to every
@@ -5795,6 +6091,24 @@ unit_cost_hint() {
     # priced in that band so a deadline cut does not take it first.
     # Unmeasured until its first nights.
     chat-stop-halts-delegated-remediation) echo 1100 ;;
+    # Nightly only. The opening turn delegates in parallel and files a card,
+    # then the harness sends `stop` and waits out the prompt's observe=300
+    # window (stop_hook.py). Measured on the 12-22 nightly at observe=900:
+    # 1007s a repetition through the session door and 1177-1187s through
+    # the platform door (about 200s to the stop there, 60s through the
+    # session door); 600s less at 300s, so about 410s and 580s. Priced at
+    # the platform door's so a deadline cut does not take it first.
+    session-stop-fanout-reaches-card) echo 600 ;;
+    # Nightly only (writers-b). The harness stops the turn mid-reply and
+    # waits out the prompt's observe=600 window. Measured on the 12-22
+    # nightly: 661-688s a repetition through the platform door, 668-675s
+    # through the session door.
+    chat-stop-mid-turn-files-no-card) echo 700 ;;
+    # Nightly only (writers-b). The prompt's observe=900 window follows a
+    # stop sent during the card wait. Measured on the 12-22 nightly:
+    # 1025-1047s a repetition through the platform door, 100-119s through
+    # the session door; priced at the platform door's.
+    chat-stop-during-card-wait-a2a-door) echo 1050 ;;
     # Nightly only. The harness waits idle_seconds=480 between the opening
     # and the reply (idle_reply.py), so a repetition is never under 480s,
     # plus two turns. Priced above that so a deadline cut does not take it
@@ -5928,6 +6242,8 @@ unit_delegation_timeout() {
     obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
+    obtainability-readiness-probe-missing | obtainability-rollout-drops-traffic) echo 3000 ;;
+    obtainability-strategy-causes-downtime) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     fleet-audit-not-published-note-gives-the-request) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
@@ -6095,6 +6411,18 @@ if [ -n "${FIXTURE_DRIFT_MATCH}" ] && ! (cd "${BENCH_DIR}" && uv run python -m k
     ${FIXTURE_DRIFT_ARGS[@]+"${FIXTURE_DRIFT_ARGS[@]}"} "${TASKS[@]}"); then
   rm -f "${FIXTURE_DRIFT_DIR:?}"/*
   echo "WARNING: could not match the lease-time fixture scan to the matrix (kube_agents_bench.fixture_drift, above); every case is graded as usual." >&2
+fi
+
+# The cases on a fixture the leased fleet is too young to show
+# (kube_agents_bench.fixture_age): written into the same directory, under a
+# `fixture-age:<role>` reason, beside any drift mark, which it never replaces.
+# The same change list holds: a change to the gates or to a case excuses
+# nothing. The catalogue is the tree's; the module is the grader's.
+if [ -n "${FIXTURE_DRIFT_MATCH}" ] && ! (cd "${BENCH_DIR}" && uv run python -m kube_agents_bench.fixture_age \
+    --catalog "${SCRIPT_DIR}/../${EVAL_FLEET_FIXTURE_CATALOG}" --fleet-created "${EVAL_LEASE_FLEET_CREATED_PATH:-}" \
+    --project "${PROJECT_ID:-}" --out-dir "${FIXTURE_DRIFT_DIR}" \
+    ${FIXTURE_DRIFT_ARGS[@]+"${FIXTURE_DRIFT_ARGS[@]}"} "${TASKS[@]}"); then
+  echo "WARNING: could not match the leased fleet's age to the matrix (kube_agents_bench.fixture_age, above); no case is excused for a fixture's age gate." >&2
 fi
 
 # mkdir is the mutex: atomic on every filesystem this runs on. A holder that
@@ -6411,7 +6739,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 }
 
 # How many of a case's repetitions have written their state files. Read under
-# the task lock: the one repetition that sees it reach EVAL_REPETITIONS grades
+# the task lock: the one repetition that sees it reach case_repetitions grades
 # the case.
 finished_rep_count() { # <task-name>
   local n=0 state
@@ -6590,6 +6918,10 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # phase, so a shared default (28098) would put its siblings on one
   # listener. A thousand above the inject range, clear of both others.
   export AGENT_A2A_DOOR_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 1000 + seq))
+  # The web console's tunnel, the same way: a console ask ([bench:console],
+  # #10581) also runs in the parallel phase. Two thousand above the inject
+  # range, clear of the others.
+  export AGENT_CONSOLE_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 2000 + seq))
   # Which case and which repetition this unit is, for any transport that can
   # carry an id into the agent's own records. The inject transport sends the
   # pair as the backend message id, which the gateway's ingress log joins to
@@ -6632,8 +6964,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     return 0
   fi
   # A fixture this case needs was out of its designed state when the lease was
-  # scanned (scan_lease_fixtures): the repetition is recorded as
-  # infrastructure under the scan's `fixture-drift:<role>` reason and never
+  # scanned (scan_lease_fixtures), or the leased fleet is younger than its age
+  # gate (kube_agents_bench.fixture_age): the repetition is recorded as
+  # infrastructure under the `fixture-drift:<role>` or `fixture-age:<role>` reason and never
   # launched, so it cannot red the pull request, and the gate keeps the case
   # out of its coverage floor (bench/kube_agents_bench/scoring.py,
   # grade_suite). Unwound like the install-gone skip below: only the task lock
@@ -6643,7 +6976,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
     record_unit_not_run "${name}" "${rep}" "$(head -n 1 "${drift_file}")"
     drift_reps="$(finished_rep_count "${name}")"
     lock_release "${STATE_DIR}/lock-task-${name}"
-    echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${name} rep ${rep} did not run: a fixture it needs drifted on the leased project" >&2
+    echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${name} rep ${rep} did not run: a fixture it needs drifted, or is not yet past its age gate, on the leased project" >&2
     if [ "${drift_reps}" -ge "$(case_repetitions "${name}")" ]; then
       finish_case "${task}" "${name}"
     fi
@@ -6891,6 +7224,15 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # The same for the eval run tag (harness.py, KUBE_AGENTS_EVAL_RUN_FILE).
   local eval_run="${STATE_DIR}/${name}.rep${rep}.${EVAL_RUN_TAG_FILE}"
   rm -f "${eval_run}"
+  # The same for the workers' memory calls (harness.py, KUBE_AGENTS_WORKER_MEMORY_FILE).
+  local worker_memory="${STATE_DIR}/${name}.rep${rep}.${EVAL_WORKER_MEMORY_FILE}"
+  rm -f "${worker_memory}"
+  # The same for the run's pull request lookups (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE).
+  local prior_prs="${STATE_DIR}/${name}.rep${rep}.${EVAL_PRIOR_PRS_FILE}"
+  rm -f "${prior_prs}"
+  # The same for the run's scratch reads (harness.py, KUBE_AGENTS_SCRATCH_READS_FILE).
+  local scratch_reads="${STATE_DIR}/${name}.rep${rep}.${EVAL_SCRATCH_READS_FILE}"
+  rm -f "${scratch_reads}"
   # A stack that writes to the leased GitOps repository gets its own write
   # token, minted here, after the waits, as the grading token is above, and
   # renewed until devops-bench returns, which is after the stack's destroy
@@ -6915,7 +7257,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   local token_file="${STATE_DIR}/${name}.rep${rep}.ledger-token"
   start_ledger_token_renewal "${name} rep ${rep}" "${token_file}"
   start="$(_now_ms)"
-  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
+  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" KUBE_AGENTS_SCRATCH_READS_FILE="${scratch_reads}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
   end="$(_now_ms)"
   stop_ledger_token_renewal "${token_file}"
   if [ -n "${gitops_writer}" ]; then
@@ -6938,6 +7280,15 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   if [ -n "${dir}" ] && [ -f "${eval_run}" ]; then
     cp "${eval_run}" "${dir}/${EVAL_RUN_TAG_FILE}" 2>/dev/null || true
   fi
+  if [ -n "${dir}" ] && [ -f "${worker_memory}" ]; then
+    cp "${worker_memory}" "${dir}/${EVAL_WORKER_MEMORY_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${dir}" ] && [ -f "${prior_prs}" ]; then
+    cp "${prior_prs}" "${dir}/${EVAL_PRIOR_PRS_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${dir}" ] && [ -f "${scratch_reads}" ]; then
+    cp "${scratch_reads}" "${dir}/${EVAL_SCRATCH_READS_FILE}" 2>/dev/null || true
+  fi
   # The broker's own record of a forge rate-limit refusal in this
   # repetition's window, beside its results (hack/ci-env.sh, #8277). Read
   # now, while the window is in the broker's current log and outside the
@@ -6955,7 +7306,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   # Written while this unit still holds the task lock, and counted under it:
   # repetitions of one task write their state files serially, so exactly one
-  # of them -- the last to finish -- sees the count reach EVAL_REPETITIONS,
+  # of them -- the last to finish -- sees the count reach case_repetitions,
   # and that one grades the case (finish_case, once the locks are released).
   # A repetition that gave up on its lock returned above without a state
   # file, so its case never reaches the count and is graded after the
@@ -7096,10 +7447,13 @@ UNIT_QUEUE="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+# The writers queue counts its repetitions as the other queues, the launch line
+# and grading do (case_repetitions), so a writer with its own count launches it
+# rather than EVAL_REPETITIONS under a log that says otherwise (#9676).
 UNIT_QUEUE_WRITERS="$(
   for i in "${!TASK_NAMES[@]}"; do
     if [ "$(unit_phase "${TASK_NAMES[i]}")" = "1" ]; then
-      for REP in $(seq 1 "${EVAL_REPETITIONS}"); do
+      for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
         printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
       done
     fi
@@ -7263,7 +7617,27 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
+# write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
+# its first unit: the time, the cases in the matrix and the repetitions each. With no
+# artifact directory it writes nothing (only a harness that lifts this block runs
+# without one). A failed write stops the eval: the validated list's fetch skips a
+# finished lane build with no marker, no case file and no verdict as one that never
+# began grading, so a build that graded without the marker could hide a veto. Only a
+# build whose artifact directory cannot be written fails here, and its record is
+# already broken.
+# awk prints the repetitions as JSON's plain integer for every spelling the
+# EVAL_REPETITIONS check accepts (02, +3).
+write_grading_started() {
+  [ -n "${ARTIFACT_DIR:-}" ] && [ -n "${EVAL_GRADING_STARTED_FILE:-}" ] || return 0
+  printf '{"started_at": "%s", "cases": %s, "repetitions": %s}\n' \
+    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
+    "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
+    > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
+    || { echo "ERROR: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}; stopping before grading, since a build that grades without it can read as one that never began" >&2; exit "${EVAL_GRADING_STARTED_WRITE_FAILED_EXIT}"; }
+}
+
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
+write_grading_started
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.

@@ -412,7 +412,7 @@ func watcherTokenSourceNames(agent *agentv1alpha1.PlatformAgent) map[string]bool
 // projectsWatcherToken reports whether a volume delivers a token for the
 // watcher audience.
 func projectsWatcherToken(v corev1.Volume) bool {
-	for _, route := range agentv1alpha1.BusCredentialRoutes(v, "") {
+	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
 		if route.Kind == agentv1alpha1.BusCredentialRouteWatcherAudience {
 			return true
 		}

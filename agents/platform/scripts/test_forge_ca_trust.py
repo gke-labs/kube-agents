@@ -30,6 +30,8 @@ from providers.registry import load_forge_entries
 from providers.transport import HttpTransport, ca_context
 from workspace_paths import WorkspaceError
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 OPENSSL = shutil.which("openssl")
 STRICT = getattr(ssl, "VERIFY_X509_STRICT", 0)
 
@@ -97,7 +99,7 @@ def serve_tls(cert: Path, key: Path) -> tuple[http.server.HTTPServer, int]:
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(str(cert), str(key))
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     return server, server.server_address[1]
 
 

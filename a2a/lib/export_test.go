@@ -9,6 +9,7 @@ import (
 // inside, for the test that runs and its subtests.
 func SetPublishResendLimit(t *testing.T, d time.Duration) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	was := publishResendLimit
 	publishResendLimit = d
 	t.Cleanup(func() { publishResendLimit = was })

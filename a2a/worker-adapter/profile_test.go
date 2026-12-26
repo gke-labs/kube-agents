@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -47,19 +48,38 @@ const (
 type fakeDispatcher struct {
 	t       *testing.T
 	nc      *nats.Conn
+	profile string
 	accepts chan lib.DispatchAccept
 	leases  chan lib.LeaseRenewal
+	// finals records the state each task's final renewal named.
+	finalsMu sync.Mutex
+	finals   map[string]lib.TaskState
+}
+
+// finalState is the state task's final renewal named, and whether one came.
+func (d *fakeDispatcher) finalState(task string) (lib.TaskState, bool) {
+	d.finalsMu.Lock()
+	defer d.finalsMu.Unlock()
+	s, ok := d.finals[task]
+	return s, ok
 }
 
 func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
+	t.Helper()
+	return newFakeDispatcherFor(t, url, pwProfile)
+}
+
+// newFakeDispatcherFor is newFakeDispatcher for a pod of profile, on
+// pwTier and pwPod.
+func newFakeDispatcherFor(t *testing.T, url, profile string) *fakeDispatcher {
 	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256)}
-	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
+	d := &fakeDispatcher{t: t, nc: nc, profile: profile, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
+	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(profile, pwTier, pwPod), func(m *nats.Msg) {
 		var a lib.DispatchAccept
 		if json.Unmarshal(m.Data, &a) == nil {
 			d.accepts <- a
@@ -67,9 +87,16 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
+	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(profile, pwTier, pwPod), func(m *nats.Msg) {
 		var r lib.LeaseRenewal
 		if json.Unmarshal(m.Data, &r) == nil {
+			if r.Final {
+				d.finalsMu.Lock()
+				d.finals[r.TaskID] = r.State
+				d.finalsMu.Unlock()
+			} else if r.State != "" {
+				d.t.Errorf("a renewal that is not final named state %q", r.State)
+			}
 			d.leases <- r
 		}
 	}); err != nil {
@@ -94,7 +121,7 @@ func (d *fakeDispatcher) send(m lib.DispatchMessage) {
 	if err != nil {
 		d.t.Fatal(err)
 	}
-	if err := d.nc.Publish(lib.DispatchSubject(pwProfile, pwTier, pwPod), data); err != nil {
+	if err := d.nc.Publish(lib.DispatchSubject(d.profile, pwTier, pwPod), data); err != nil {
 		d.t.Fatal(err)
 	}
 }
@@ -296,6 +323,10 @@ printf '{"type":"result","text":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
 	task1 := foldTask(t, testClient(t, url), pwProfile, task)
 	if task1.State != lib.StateCompleted {
 		t.Fatalf("state %q, want completed", task1.State)
+	}
+	// The final renewal names the terminal the worker published.
+	if s, ok := d.finalState(task); !ok || s != lib.StateCompleted {
+		t.Errorf("final renewal named %q (%v), want completed", s, ok)
 	}
 	if got := artifactText(task1, lib.ArtifactResult); got != "cluster=prod-east" {
 		t.Errorf("result %q, want the parameter passed through", got)
@@ -1047,7 +1078,7 @@ func TestNoFinalRenewalWithoutATerminal(t *testing.T) {
 	stop := func() {}
 	renewDone := make(chan struct{})
 	close(renewDone)
-	h := &held{offer: lib.DispatchMessage{TaskID: task}, stopRenew: stop, renewDone: renewDone}
+	h := &held{offer: lib.DispatchMessage{TaskID: task}, log: withTaskKey(cfg.Logger, task), stopRenew: stop, renewDone: renewDone}
 
 	w.finish(h, turnOutcome{res: Result{State: lib.StateFailed}, err: errors.New("publish working: connection closed")})
 	if _, final := drainLeases(d, task, time.Second); final {
@@ -1217,6 +1248,9 @@ esac
 // and after a task once that task's terminal is out, so the kubelet restarts
 // it rather than leaving a pod that's alive and useless. A startup reset that
 // runs past its bound ends it the same way.
+//
+// A worker that doesn't end prints its log and every goroutine's stack, so a
+// red names the frame it's held in (#11196).
 func TestAFailedResetEndsTheWorker(t *testing.T) {
 	harness := stub(t, `
 read first || exit 1
@@ -1224,7 +1258,14 @@ echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in *RMWORD*) rm -rf "$RESETDIR" ;; esac
 echo '{"type":"result","text":"done"}'
 `)
-	waitEnd := func(t *testing.T, done <-chan error, want string) {
+	// workerCtx ends the worker with the subtest, so a worker that never
+	// ended doesn't run on for the rest of the package.
+	workerCtx := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		return ctx
+	}
+	waitEnd := func(t *testing.T, done <-chan error, want string, logBuf *syncBuffer) {
 		t.Helper()
 		select {
 		case err := <-done:
@@ -1232,26 +1273,29 @@ echo '{"type":"result","text":"done"}'
 				t.Errorf("the worker ended with %v, want an error naming %q", err, want)
 			}
 		case <-time.After(15 * time.Second):
-			t.Fatal("the worker didn't end")
+			var stacks bytes.Buffer
+			_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+			t.Fatalf("the worker didn't end\nworker log:\n%s\ngoroutines:\n%s", logBuf.String(), stacks.String())
 		}
 	}
 	t.Run("at startup", func(t *testing.T) {
 		url := startServer(t)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
-		waitEnd(t, done, "workspace reset (startup)")
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
+		waitEnd(t, done, "workspace reset (startup)", &logBuf)
 	})
 	t.Run("past its bound", func(t *testing.T) {
 		url := startServer(t)
 		dir := t.TempDir()
-		for i := 0; i < 200; i++ {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+		// The reset holds until the subtest ends, so it always outlasts its
+		// bound. A reset that finished first could win the select and read as
+		// a success, and the worker would then run on (#11196).
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		hold := func(string) { <-release }
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond}, &logBuf, false)
-		waitEnd(t, done, "took longer")
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond, resetHook: hold}, &logBuf, false)
+		waitEnd(t, done, "took longer", &logBuf)
 	})
 	t.Run("after a task", func(t *testing.T) {
 		url := startServer(t)
@@ -1262,11 +1306,11 @@ echo '{"type":"result","text":"done"}'
 		}
 		t.Setenv("RESETDIR", dir)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
 		d.offer("task-rm", profileSubmission(t, "task-rm", "RMWORD", nil), 5)
 		d.nextAccept(5 * time.Second)
 		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "task-rm"})
-		waitEnd(t, done, "workspace reset (after-task)")
+		waitEnd(t, done, "workspace reset (after-task)", &logBuf)
 		if got := foldTask(t, testClient(t, url), pwProfile, "task-rm"); !got.Final || got.State != lib.StateCompleted {
 			t.Errorf("the task before the failed reset = %s (final %v), want its own completed terminal", got.State, got.Final)
 		}
@@ -1511,5 +1555,103 @@ sleep 30
 	d.offerAccepted("task-next", profileSubmission(t, "task-next", "next", nil), 2)
 	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
 		t.Errorf("progress %q carries an abandoned task's held tail", got)
+	}
+}
+
+// While the worker holds a task, the raw connection's redial is held to
+// today's delay, and the hold ends with the renewals.
+func TestHoldingATaskHoldsTheRawRedialToTodaysDelay(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	redial := lib.NewRawRedial()
+	w := &profileWorker{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Profile: "p", PodName: "pod"},
+		pw: ProfileWorkerConfig{Tier: pwTier}, b: &busConns{nc: nc, redial: redial}}
+	h := w.hold(context.Background(), lib.DispatchMessage{TaskID: "t", RenewSeconds: 1}, profileSubmission(t, "t", "x", nil))
+	if redial.Held() != 1 {
+		t.Fatalf("holding a task: %d holds on the redial, want 1", redial.Held())
+	}
+	// finish stops the renewals and sends the final one: the hold stays
+	// through it, and through any flush after it, until the loop releases
+	// the task.
+	if err := w.finish(h, turnOutcome{res: Result{State: lib.StateCompleted}}); err != nil {
+		t.Fatal(err)
+	}
+	if redial.Held() != 1 {
+		t.Fatalf("after the final renewal: %d holds, want 1 until the task is released", redial.Held())
+	}
+	h.endRedialHold()
+	h.endRedialHold()
+	if redial.Held() != 0 {
+		t.Fatalf("after the task was released: %d holds, want 0", redial.Held())
+	}
+}
+
+// While a task runs, its task connection, which carries the task's events
+// and terminal, redials on today's delay too (NR-6); the hold ends with the
+// connection. The pod connection's hold lasts until the loop releases the
+// task.
+func TestARunningTaskHoldsItsTaskConnectionsRedial(t *testing.T) {
+	var mu sync.Mutex
+	var made []*lib.RawRedial
+	old := newRawRedial
+	newRawRedial = func() *lib.RawRedial {
+		r := old()
+		mu.Lock()
+		made = append(made, r)
+		mu.Unlock()
+		return r
+	}
+	t.Cleanup(func() { newRawRedial = old })
+	redials := func() []*lib.RawRedial {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(made)
+	}
+
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	harness := stub(t, `
+read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
+sleep 1.5
+echo '{"type":"result","text":"done"}'
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := profileWorkerConfig(t, url, harness)
+	ln, addr := readyListener(t)
+	go func() {
+		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second})
+	}()
+	waitReady(t, addr)
+
+	const task = "task-held-conn"
+	d.offer(task, profileSubmission(t, task, "hold on", nil), 5)
+	d.nextAccept(5 * time.Second)
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateWorking)
+
+	r := redials()
+	if len(r) != 2 {
+		t.Fatalf("%d raw redials made, want the pod connection's and the task connection's", len(r))
+	}
+	pod, taskConn := r[0], r[1]
+	if pod.Held() != 1 || taskConn.Held() != 1 {
+		t.Fatalf("while the task runs: pod connection %d holds, task connection %d, want 1 each", pod.Held(), taskConn.Held())
+	}
+	if _, final := drainLeases(d, task, 20*time.Second); !final {
+		t.Fatal("no final renewal")
+	}
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
+	deadline := time.Now().Add(10 * time.Second)
+	for (taskConn.Held() != 0 || pod.Held() != 0) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if taskConn.Held() != 0 || pod.Held() != 0 {
+		t.Fatalf("after the task: pod connection %d holds, task connection %d, want 0 each", pod.Held(), taskConn.Held())
 	}
 }

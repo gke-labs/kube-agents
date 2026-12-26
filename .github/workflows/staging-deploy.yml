@@ -48,6 +48,7 @@ jobs:
   resolve-commit:
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: staging
     permissions:
       contents: read
@@ -116,6 +117,7 @@ jobs:
     needs: [resolve-commit, deploy]
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

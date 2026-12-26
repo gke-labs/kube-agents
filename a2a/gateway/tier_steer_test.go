@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -17,6 +18,17 @@ import (
 // oncall, with the listed discord users mapped to oncall and the rest at read.
 // The rig verifies two senders, 1001 and 1002.
 func startTierRig(t *testing.T, oncall ...string) *rig {
+	t.Helper()
+	var members []TierMember
+	for _, u := range oncall {
+		members = append(members, TierMember{Backend: discordBackend, User: u, Tier: "oncall"})
+	}
+	return startTierRigWith(t, members)
+}
+
+// startTierRigWith is startTierRig with its membership given whole, and
+// optionally a console login check.
+func startTierRigWith(t *testing.T, members []TierMember, console ...*ConsoleIdentityConfig) *rig {
 	t.Helper()
 	t.Cleanup(func() { capability.LoadTiers(nil) })
 	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}})
@@ -28,8 +40,9 @@ func startTierRig(t *testing.T, oncall ...string) *rig {
 	r := startRigWithLogger(t, func(c *Config) {
 		c.ScopeFile = scope
 		c.Namespace = "kubeagents-system"
-		for _, u := range oncall {
-			c.TierMembership = append(c.TierMembership, TierMember{Backend: discordBackend, User: u, Tier: "oncall"})
+		c.TierMembership = append(c.TierMembership, members...)
+		if len(console) > 0 {
+			c.ConsoleIdentity = console[0]
 		}
 	}, slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
 	r.logs = logs
@@ -84,6 +97,16 @@ func startOncallTask(t *testing.T, r *rig, conv string) string {
 	return rec.ActiveTask.TaskID
 }
 
+// steerAuthorsAfterTurn is taskID's SteerAuthors on the record a steer's turn
+// after since wrote (waitForTurnWritten), for a check that a refused steer
+// recorded no author: the turn logs its refusal before it writes (#9988).
+func steerAuthorsAfterTurn(t *testing.T, r *rig, conv, taskID string, since time.Time) []TaskRequester {
+	t.Helper()
+	rec := waitForTurnWritten(t, r, conv, since, "the steer's turn on the record")
+	ref, _ := rec.TaskRefFor(taskID)
+	return ref.SteerAuthors
+}
+
 func steerAuthors(t *testing.T, r *rig, conv, taskID string) []TaskRequester {
 	t.Helper()
 	rec, _ := r.g.reg.Get(context.Background(), conv)
@@ -98,10 +121,11 @@ func TestALowerTierSteerIsRefused(t *testing.T) {
 	conv := "discord:1/steer"
 	taskID := startOncallTask(t, r, conv)
 
+	since := lastUserMessage(t, r, conv)
 	steerAs(r, conv, "st-1", "1002", "and the other cluster too")
 	waitFor(t, "the notice", postedContaining(r, fmt.Sprintf(noticeSteerTierDiffers, "oncall", "read")))
 	waitFor(t, "the audit line", loggedContaining(r, "steer refused", "rule="+ruleSteerTier, taskID))
-	if got := steerAuthors(t, r, conv, taskID); len(got) != 0 {
+	if got := steerAuthorsAfterTurn(t, r, conv, taskID, since); len(got) != 0 {
 		t.Fatalf("a refused steer recorded its author: %+v", got)
 	}
 }
@@ -138,5 +162,29 @@ func TestAMixedTierThreadIsRefused(t *testing.T) {
 	waitFor(t, "the notice", postedContaining(r, fmt.Sprintf(noticeProfileTiersDiffer, "oncall, read")))
 	if got := streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"cluster.>"); len(got) != 0 {
 		t.Fatalf("a mixed-tier thread submitted %d tasks", len(got))
+	}
+}
+
+// #9346: a verified console person listed at a tier runs a profile task at
+// it; the same conversation's unverified frame, the shared console
+// principal, runs at read even with that entry configured.
+func TestAVerifiedConsolePersonsProfileTaskRunsAtTheirTier(t *testing.T) {
+	const iss = crIssuer
+	for _, tc := range []struct {
+		name, author, person, want string
+	}{
+		{"verified and listed", consolePersonPrefix + consolePersonID(iss, "alice"), consolePersonID(iss, "alice"), "oncall"},
+		{"verified, other issuer", consolePersonPrefix + consolePersonID("https://other.example.com", "alice"), consolePersonID("https://other.example.com", "alice"), "read"},
+		{"unverified", consoleAuthor, "", "read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := startTierRigWith(t, []TierMember{{Backend: consoleBackend, User: "alice", Tier: "oncall"}}, newCRKeys(t).cfg)
+			turn := profileTurn("console:"+crTokenA, "cluster", targetParams("p1", "us-east1", "prod"))
+			turn.Backend, turn.Kind, turn.AuthorID, turn.ConsolePerson = consoleBackend, "dm", tc.author, tc.person
+			r.adapter.inbox <- turn
+			if got := submittedTier(t, r); got != tc.want {
+				t.Fatalf("submitted at %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

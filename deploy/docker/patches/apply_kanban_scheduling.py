@@ -63,9 +63,10 @@ origin module. The edits therefore land in two files:
        call sites because ``count_running_tasks_other_boards`` calls it per
        board and the cap is host-level. The text is unchanged from v2026.8.19;
        only the file moved.
-    7. ``DispatchResult`` — four fields for edits 8-10 to fill:
-       ``skipped_reserved``, ``saturation``, ``ready_left`` and
-       ``queued_noticed``, for the per-class slot floor.
+    7. ``DispatchResult`` — five fields for edits 8-10 to fill:
+       ``skipped_reserved``, ``skipped_cluster_cap``, ``saturation``,
+       ``ready_left`` and ``queued_noticed``, for the per-class slot floor and
+       per-cluster background cap.
     8. ``_tick_spawn_budget`` cap branch — record what holds the slots before
        the early return, which otherwise leaves nothing on the result for the
        gateway's health check to tell "saturated" from "broken" with.
@@ -556,8 +557,10 @@ RESULT_FIELDS_PATCHED = RESULT_FIELDS_ANCHOR + (
     "    # kube-agents patch: user cards ahead of background triage, with\n"
     "    # a slot held for each class. See hermes_cli/kanban_priority.py.\n"
     "    skipped_reserved: list[str] = field(default_factory=list)\n"
-    '    """Ready task ids held back by their class share or per-cluster\n'
-    "    background cap (user or background).\n"
+    '    """Ready task ids held back by their class share (user or background).\n'
+    '    Picked up on a later tick; NOT stuck."""\n'
+    "    skipped_cluster_cap: list[str] = field(default_factory=list)\n"
+    '    """Ready background task ids held back by the per-cluster cap.\n'
     '    Picked up on a later tick; NOT stuck."""\n'
     "    saturation: Optional[dict] = None\n"
     '    """What held the slots when this tick left cards waiting: running count,\n'

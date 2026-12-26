@@ -12,6 +12,7 @@ ignore the label; splitting one flake across several issues because the
 fingerprint drifted; and doubling a row when the same event is handled twice.
 """
 
+import http.client
 import io
 import json
 import re
@@ -336,6 +337,94 @@ class FingerprintTest(unittest.TestCase):
             {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
         ]
         self.assertEqual(reporter.keys(jobs), {"Run Python Unit Tests / step 1": []})
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_with_test_ids(self):
+        """A flaky bench test fails `Run Bench Harness Tests` and the gate step
+        on `Run Python Unit Tests`; only the bench test container files."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"]},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_without_test_ids(self):
+        """A bench job that died before running pytest files under its step; the join drops out."""
+        bench_steps = [{"name": "Install bench and its test runner", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Install bench and its test runner": []},
+        )
+
+    def test_a_join_drops_out_beside_a_failed_bench_job_past_the_container_cap(self):
+        """Past MAX_CONTAINERS_PER_ATTEMPT the bench job files by job/step and the join still drops out."""
+        many = [f"bench/tests/test_f{i:03}.py::test_x" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Bench Harness Tests", "steps": bench_steps, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Bench Harness Tests / Run the bench harness tests": many},
+        )
+
+    def test_a_join_that_names_its_own_test_ids_still_files_beside_a_failed_bench_job(self):
+        """Only a test-less join is suppressed as an upstream consequence."""
+        bench_steps = [{"name": "Run the bench harness tests", "conclusion": "failure"}]
+        join_steps = [{"name": "Every shard and the bench job succeeded", "conclusion": "failure"}]
+        jobs = [
+            {
+                "name": "Run Bench Harness Tests",
+                "steps": bench_steps,
+                "test_ids": ["bench/tests/test_inject_transport.py::test_timeout"],
+            },
+            {
+                "name": "Run Python Unit Tests",
+                "steps": join_steps,
+                "test_ids": ["test_j (m.J.test_j)"],
+            },
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {
+                "bench/tests/test_inject_transport.py": ["bench/tests/test_inject_transport.py::test_timeout"],
+                "m.J": ["test_j (m.J.test_j)"],
+            },
+        )
+
+    def test_a_join_still_files_beside_an_unrelated_failed_job(self):
+        """An unrelated failed job is not in JOIN_INPUTS and must not suppress the join."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [
+            {"name": "lint", "steps": failed, "test_ids": []},
+            {"name": "Run Python Unit Tests", "steps": failed, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {"Run Python Unit Tests / step 1": [], "lint / step 1": []},
+        )
+
+    def test_a_join_cannot_suppress_itself_via_join_inputs(self):
+        """A solo join failure still files even if JOIN_INPUTS listed its own name."""
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [{"name": "Foo", "steps": failed, "test_ids": []}]
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Foo": frozenset({"Foo"})}):
+            self.assertEqual(reporter.keys(jobs), {"Foo / step 1": []})
 
     def test_a_job_of_another_name_that_names_no_test_still_files(self):
         shard_steps = job("x", "failure", ("failure",))["steps"]
@@ -1011,6 +1100,8 @@ class _FakeGitHub:
         if self.crash_on and self.crash_on[0] == method and self.crash_on[1] in path:
             raise RuntimeError(f"crash on {method} {path}")
         if method == "GET" and "/actions/caches?" in path:
+            if isinstance(self.cache_status, Exception):
+                raise self.cache_status
             if self.cache_status:
                 raise urllib.error.HTTPError(path, self.cache_status, "cache list", {}, None)
             if self.cache_body is not self.COUNTED:
@@ -1462,12 +1553,14 @@ class IssueIndexTest(unittest.TestCase):
         """A failure that may pass: the next run asks again, and this one
         must not risk the entry. A refusal will not pass: a token that may
         not ask would otherwise never save an index at all."""
-        github = _FakeGitHub(runs=[1])
-        github.cache_status = 503
-        self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
-        self.assertFalse(self.path.exists())
-        self.assertEqual(sorted(github.issues), [901])
-        self.assertTrue(any("does not save its index" in line for line in github.logged))
+        for transient in (503, http.client.RemoteDisconnected("Remote end closed connection without response")):
+            with self.subTest(transient=transient):
+                github = _FakeGitHub(runs=[1])
+                github.cache_status = transient
+                self.assertEqual(self._sweep(github, env=self.CACHE_ENV), 0)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(sorted(github.issues), [901])
+                self.assertTrue(any("does not save its index" in line for line in github.logged))
 
         github = _FakeGitHub(runs=[1])
         github.cache_status = 403
@@ -1761,6 +1854,43 @@ class JobLogTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(len(slept), 1)
 
+    def test_a_dropped_connection_on_either_hop_is_retried_and_falls_back_when_spent(self):
+        """`RemoteDisconnected` escapes `urllib.request` without a `URLError`
+        wrapper and without `.reason`. Both hops retry it and fall back to
+        `""` once attempts are spent."""
+        first, second = [], []
+
+        def redirect_opener(request):
+            first.append(1)
+            if len(first) < 2:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            raise urllib.error.HTTPError(request.full_url, 302, "redirect", {"Location": "https://blob.example/l"}, None)
+
+        def opener(request):
+            second.append(1)
+            if len(second) < 2:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return self._Response(b"log body")
+
+        slept = []
+        api = reporter.GitHubAPI(REPO, "tok", opener=opener, redirect_opener=redirect_opener, sleep=slept.append)
+        self.assertEqual(api.job_log(5), "log body")
+        self.assertEqual((len(first), len(second), len(slept)), (2, 2, 2))
+
+        dropped = lambda request: (_ for _ in ()).throw(http.client.RemoteDisconnected("dropped"))  # noqa: E731
+        api = reporter.GitHubAPI(REPO, "tok", opener=None, redirect_opener=dropped, sleep=lambda s: None)
+        self.assertEqual(api.job_log(5), "")
+        api = reporter.GitHubAPI(
+            REPO,
+            "tok",
+            opener=dropped,
+            redirect_opener=lambda request: (_ for _ in ()).throw(
+                urllib.error.HTTPError(request.full_url, 302, "redirect", {"Location": "https://blob.example/l"}, None)
+            ),
+            sleep=lambda s: None,
+        )
+        self.assertEqual(api.job_log(5), "")
+
 
 class PullRequestLookupTest(unittest.TestCase):
     """Every pull request here comes from a fork, and neither the run's own
@@ -1799,12 +1929,18 @@ class PullRequestLookupTest(unittest.TestCase):
         self.assertEqual(api.pull_requests_for(run), [9])
 
     def test_a_lookup_that_fails_costs_the_number_not_the_record(self):
-        class API(reporter.GitHubAPI):
-            def get(self, path, tolerate=()):
-                raise urllib.error.HTTPError(path, 502, "bad gateway", {}, None)
+        for failure in (
+            urllib.error.HTTPError("/pulls", 502, "bad gateway", {}, None),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
 
-        run = {**attempt(2, "success", branch="b"), "head_repository": {"owner": {"login": "o"}}}
-        self.assertEqual(API(REPO, "tok").pull_requests_for(run), [])
+                class API(reporter.GitHubAPI):
+                    def get(self, path, tolerate=()):
+                        raise failure
+
+                run = {**attempt(2, "success", branch="b"), "head_repository": {"owner": {"login": "o"}}}
+                self.assertEqual(API(REPO, "tok").pull_requests_for(run), [])
 
     def test_a_run_without_a_head_repository_falls_back_to_the_commit(self):
         run = {**attempt(2, "success"), "head_repository": None}
@@ -1860,6 +1996,185 @@ class FailedJobsTest(unittest.TestCase):
         jobs = reporter.failed_jobs_with_ids(API(), 1, 1)
         self.assertEqual([j["name"] for j in jobs], ["hung"])
         self.assertEqual(reporter.signature(jobs), ["hung / step 2"])
+
+    def test_a_timed_out_bench_job_is_recovered_beside_the_failing_join(self):
+        """A bench job hitting timeout-minutes reads `cancelled` while the
+        `if: always()` join concludes `failure`. Recovering the cancelled
+        upstream job lets `keys()` file the bench timeout and drop the join."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Bench Harness Tests",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Checkout code", "conclusion": "success"},
+                            {"name": "Run the bench harness tests", "conclusion": "cancelled"},
+                        ],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(set(api.read), {2, 3})
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Bench Harness Tests / Run the bench harness tests"],
+        )
+
+    def test_a_timed_out_shard_is_recovered_beside_the_failing_join(self):
+        """A shard hitting timeout-minutes reads `cancelled` while the join
+        concludes `failure`; the shard is recovered and the join drops out."""
+
+        class API:
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Run Python Unit Tests (shard 2/5)",
+                        "conclusion": "cancelled",
+                        "steps": [
+                            {"name": "Run Python unit tests under coverage", "conclusion": "cancelled"},
+                        ],
+                    },
+                    job("Run Bench Harness Tests", "success", job_id=3),
+                    {
+                        "id": 4,
+                        "name": "Run Python Unit Tests",
+                        "conclusion": "failure",
+                        "steps": [
+                            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+                        ],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                return "2026-12-23T01:04:59Z ##[error]The operation was canceled.\n"
+
+        jobs = reporter.failed_jobs_with_ids(API(), 1, 1)
+        self.assertEqual(
+            reporter.signature(jobs),
+            ["Run Python Unit Tests / Run Python unit tests under coverage"],
+        )
+
+    def test_a_fail_fast_cancelled_shard_is_not_recovered_when_another_shard_failed(self):
+        """When another leg of the same matrix already concluded `failure`, a
+        `cancelled` sibling is a fail-fast victim and its log is not read."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Run Python Unit Tests (shard 1/5)", "failure", ("failure",), job_id=1),
+                    job("Run Python Unit Tests (shard 2/5)", "cancelled", ("cancelled",), job_id=2),
+                    job("Run Python Unit Tests", "failure", ("failure",), job_id=3),
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+        self.assertEqual(api.read, [1, 3])
+        self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1"])
+
+    def test_a_fail_fast_cancelled_join_input_matrix_leg_is_not_recovered(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        already has a failing leg, a `cancelled` sibling is a fail-fast victim
+        and is not pulled in."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    {
+                        "id": 1,
+                        "name": "Matrix Upstream (leg 1)",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Run tests", "conclusion": "failure"}],
+                    },
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run cancelled step", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(api.read, [1, 3])
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run tests"])
+
+    def test_a_timed_out_join_input_matrix_leg_is_recovered_when_no_sibling_failed(self):
+        """When a differently named matrix upstream listed in `JOIN_INPUTS`
+        has no failing leg, a `cancelled` (timed-out) leg is recovered."""
+
+        class API:
+            def __init__(self):
+                self.read = []
+
+            def attempt_jobs(self, run_id, number):
+                return [
+                    job("Matrix Upstream (leg 1)", "success", job_id=1),
+                    {
+                        "id": 2,
+                        "name": "Matrix Upstream (leg 2)",
+                        "conclusion": "cancelled",
+                        "steps": [{"name": "Run slow tests", "conclusion": "cancelled"}],
+                    },
+                    {
+                        "id": 3,
+                        "name": "Join Job",
+                        "conclusion": "failure",
+                        "steps": [{"name": "Every upstream succeeded", "conclusion": "failure"}],
+                    },
+                ]
+
+            def job_log(self, job_id):
+                self.read.append(job_id)
+                return ""
+
+        api = API()
+        with mock.patch.dict(reporter.JOIN_INPUTS, {"Join Job": frozenset({"Matrix Upstream"})}):
+            jobs = reporter.failed_jobs_with_ids(api, 1, 1)
+            self.assertEqual(set(api.read), {2, 3})
+            self.assertEqual(reporter.signature(jobs), ["Matrix Upstream / Run slow tests"])
 
 
 class MainTest(unittest.TestCase):
@@ -2065,6 +2380,24 @@ class MainTest(unittest.TestCase):
         creates = [a for a in actions if a != "label"]
         self.assertEqual([a[1][-3:] for a in creates], ["m.B"])
         self.assertTrue(any("not recorded" in line for line in logged))
+
+    def test_a_dropped_write_does_not_block_the_other_keys(self):
+        logs = {1: "2026-09-09T01:04:59Z FAIL: test_1 (m.A.test_1)\n2026-09-09T01:04:59Z FAIL: test_2 (m.B.test_2)\n"}
+        attempts = {1: attempt(1, "failure"), 2: attempt(2, "success")}
+        with mock.patch.object(
+            reporter,
+            "reconcile",
+            side_effect=[http.client.RemoteDisconnected("Remote end closed connection without response"), "opened #1"],
+        ):
+            code, _, logged = self._run(
+                attempts,
+                ["--run-id", "1", "--attempt", "2"],
+                jobs=[job("red", "failure", job_id=2)],
+                log_for_attempt=logs,
+            )
+        self.assertEqual(code, 1)
+        self.assertTrue(any("not recorded" in line for line in logged))
+        self.assertIn("opened #1", logged)
 
     def test_dry_run_writes_nothing(self):
         attempts = {1: attempt(1, "failure"), 2: attempt(2, "success")}
@@ -2348,10 +2681,15 @@ class SweepTest(unittest.TestCase):
         self.assertIn(555, [call.args[0] for call in api.successful_runs_between.call_args_list])
 
     def test_the_workflow_list_failing_past_retries_leaves_the_sweep_to_the_next_one(self):
-        status, _, record = self._sweep(urllib.error.URLError("down"), {})
-        self.assertEqual(status, 0)
-        self.assertEqual(record.call_args_list, [])
-        self.assertTrue(any("next" in line for line in self.logged))
+        for transient in (
+            urllib.error.URLError("down"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(transient=type(transient).__name__):
+                status, _, record = self._sweep(transient, {})
+                self.assertEqual(status, 0)
+                self.assertEqual(record.call_args_list, [])
+                self.assertTrue(any("next" in line for line in self.logged))
 
     def test_a_refused_workflow_list_reds_the_sweep(self):
         refused = urllib.error.HTTPError("/workflows", 403, "forbidden", {}, None)
@@ -2360,16 +2698,21 @@ class SweepTest(unittest.TestCase):
 
     def test_one_workflows_failed_read_does_not_stop_the_rest(self):
         names_to_ids = self._ids()
+        for transient in (
+            urllib.error.URLError("reset"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(transient=type(transient).__name__):
 
-        def runs(workflow_id, start, end):
-            if workflow_id == 100:
-                raise urllib.error.URLError("reset")
-            return [listed_run(workflow_id, 2)] if workflow_id == 101 else []
+                def runs(workflow_id, start, end, error=transient):
+                    if workflow_id == 100:
+                        raise error
+                    return [listed_run(workflow_id, 2)] if workflow_id == 101 else []
 
-        status, _, record = self._sweep(self._workflows(names_to_ids), runs)
-        self.assertEqual(status, 0)
-        self.assertEqual([call.args[2] for call in record.call_args_list], [101])
-        self.assertTrue(any("next sweep" in line for line in self.logged))
+                status, _, record = self._sweep(self._workflows(names_to_ids), runs)
+                self.assertEqual(status, 0)
+                self.assertEqual([call.args[2] for call in record.call_args_list], [101])
+                self.assertTrue(any("next sweep" in line for line in self.logged))
 
     def test_a_request_github_refused_reds_the_sweep_after_the_rest_ran(self):
         def runs(workflow_id, start, end):
@@ -2605,6 +2948,129 @@ class WatchListTest(unittest.TestCase):
             names.add(document.get("name"))
         missing = sorted(set(reporter.WATCHED_WORKFLOWS) - names)
         self.assertEqual([], missing, "no workflow is named: " + ", ".join(missing))
+
+    def _expected_join_inputs(self, documents):
+        expected = {}
+        for source, document in documents:
+            jobs = document.get("jobs") or {}
+            for job_id, job_def in jobs.items():
+                if not isinstance(job_def, dict):
+                    continue
+                condition = str(job_def.get("if") or "")
+                needs = job_def.get("needs")
+                if "always()" not in condition or not needs:
+                    continue
+                if isinstance(needs, str):
+                    needs = [needs]
+                join_name = job_def.get("name") or job_id
+                if reporter.MATRIX_SUFFIX.search(join_name):
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} matches MATRIX_SUFFIX; "
+                        "keys() and _timed_out_join_inputs() skip names ending in `(...)`"
+                    )
+                if "${{" in join_name:
+                    self.fail(
+                        f"{source}: if: always() join job {join_name!r} contains an expression; "
+                        "JOIN_INPUTS cannot match an unexpanded `${{ ... }}` join name at runtime"
+                    )
+                for upstream_id in needs:
+                    upstream_def = jobs[upstream_id]
+                    upstream_raw = upstream_def.get("name") or upstream_id
+                    upstream_base = reporter.MATRIX_SUFFIX.sub("", upstream_raw)
+                    has_matrix = bool((upstream_def.get("strategy") or {}).get("matrix"))
+                    # GitHub Actions appends ` (<matrix values>)` automatically when a matrix
+                    # job's `name:` has no `${{ ... }}` expression; when it does include one,
+                    # `MATRIX_SUFFIX` matches only if the static name ends in `(...)`.
+                    matrix_matched = (
+                        has_matrix
+                        and (bool(reporter.MATRIX_SUFFIX.search(upstream_raw)) or "${{" not in upstream_raw)
+                        and upstream_base == join_name
+                    )
+                    if not matrix_matched:
+                        if "${{" in upstream_base:
+                            self.fail(
+                                f"{source}: upstream {upstream_raw!r} of join {join_name!r} leaves "
+                                "an unexpanded `${{ ... }}` expression in its base name; "
+                                "JOIN_INPUTS cannot match it at runtime"
+                            )
+                        expected.setdefault(join_name, set()).add(upstream_base)
+        return {join_name: frozenset(upstreams) for join_name, upstreams in expected.items()}
+
+    def test_join_inputs_matches_always_join_jobs_in_watched_workflows(self):
+        """Every `if: always()` job with `needs:` in `WATCHED_WORKFLOWS` must have
+        each upstream job covered by matrix-name matching or `JOIN_INPUTS`, with
+        no stale entries left behind in `JOIN_INPUTS`."""
+        watched = set(reporter.WATCHED_WORKFLOWS)
+        documents = []
+        for path in sorted((_HERE.parent / ".github" / "workflows").glob("*.yml")):
+            document = yaml.safe_load(path.read_text()) or {}
+            if document.get("name") in watched:
+                documents.append((path.name, document))
+        self.assertEqual(reporter.JOIN_INPUTS, self._expected_join_inputs(documents))
+
+    def test_join_inputs_contract_rejects_unmatchable_names(self):
+        """Names that `keys()` and `_timed_out_join_inputs()` can never match at
+        runtime fail the contract check instead of demanding dead `JOIN_INPUTS`
+        entries."""
+        unmatchable = [
+            (
+                "parenthesized join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks (required)", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "MATRIX_SUFFIX",
+            ),
+            (
+                "expression in join name",
+                {
+                    "jobs": {
+                        "upstream": {"name": "Run Bench"},
+                        "join": {"name": "Run Checks ${{ inputs.env }}", "if": "always()", "needs": ["upstream"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "matrix upstream expression outside parens",
+                {
+                    "jobs": {
+                        "suite": {"name": "Run Suite ${{ matrix.os }}", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                        "join": {"name": "Run Suite", "if": "always()", "needs": ["suite"]},
+                    }
+                },
+                "unexpanded",
+            ),
+            (
+                "non-matrix upstream expression",
+                {
+                    "jobs": {
+                        "build": {"name": "Build ${{ inputs.x }}"},
+                        "join": {"name": "Run Checks", "if": "always()", "needs": ["build"]},
+                    }
+                },
+                "unexpanded",
+            ),
+        ]
+        for label, document, message in unmatchable:
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self._expected_join_inputs([("synthetic.yml", document)])
+
+        # A matrix upstream whose expression sits inside trailing `(...)` strips to a
+        # matchable static base name at runtime.
+        matchable = {
+            "jobs": {
+                "suite": {"name": "Run Suite (${{ matrix.os }})", "strategy": {"matrix": {"os": ["ubuntu"]}}},
+                "join": {"name": "Run Checks", "if": "always()", "needs": ["suite"]},
+            }
+        }
+        self.assertEqual(
+            self._expected_join_inputs([("synthetic.yml", matchable)]),
+            {"Run Checks": frozenset({"Run Suite"})},
+        )
 
 
 if __name__ == "__main__":

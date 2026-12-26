@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
@@ -51,9 +52,43 @@ const renderedTLSDir = "/etc/nats-tls/"
 // library's 2 s too. For those three only the server side widens.
 const testDialTimeout = 30 * time.Second
 
-// withTestTLS points the rendered conf's tls block at a CA and serving pair
-// minted into a temp directory for this test, and returns the conf with the
-// client option that trusts that CA and sets the suite's connect timeout
+// sharedTLSDir holds the CA and serving pair every harness in this package
+// serves with. TestMain mints it once and points NATS_CA_FILE at its CA, so
+// no test sets the environment to start a harness and the tests can run in
+// parallel.
+var sharedTLSDir string
+
+// TestMain mints the package's CA and serving pair and exports the CA the
+// way a pod the operator rendered has it, before any test starts.
+func TestMain(m *testing.M) {
+	os.Exit(runWithSharedTLS(m))
+}
+
+func runWithSharedTLS(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "authcallout-tls-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "minting the test bus CA:", err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	if err := mintTestTLS(dir); err != nil {
+		fmt.Fprintln(os.Stderr, "minting the test bus CA:", err)
+		return 1
+	}
+	// The production clients this suite drives through lib (the worker
+	// adapter, the agent principal) read their trust from the environment,
+	// as they do in a pod the operator rendered.
+	if err := os.Setenv(lib.EnvNATSCAFile, filepath.Join(dir, "ca.crt")); err != nil {
+		fmt.Fprintln(os.Stderr, "exporting the test bus CA:", err)
+		return 1
+	}
+	sharedTLSDir = dir
+	return m.Run()
+}
+
+// withTestTLS points the rendered conf's tls block at the package's CA and
+// serving pair (sharedTLSDir), and returns the conf with the client option
+// that trusts that CA and sets the suite's connect timeout
 // (testDialTimeout). It is the third mechanical substitution beside the
 // callout's public keys: the render requires TLS of every client, and a
 // test process has no /etc/nats-tls.
@@ -62,10 +97,33 @@ func withTestTLS(t *testing.T, conf string) (string, nats.Option) {
 	if !strings.Contains(conf, renderedTLSDir) {
 		t.Fatalf("the rendered nats.conf no longer names %s; the TLS substitution would be inert", renderedTLSDir)
 	}
+	rootCAs, timeout := nats.RootCAs(filepath.Join(sharedTLSDir, "ca.crt")), nats.Timeout(testDialTimeout)
+	dial := func(o *nats.Options) error {
+		if err := rootCAs(o); err != nil {
+			return err
+		}
+		return timeout(o)
+	}
+	return strings.ReplaceAll(conf, renderedTLSDir, sharedTLSDir+"/"), dial
+}
+
+// anotherTestCA mints a second CA, one no harness serves under, and returns
+// its certificate file.
+func anotherTestCA(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
+	if err := mintTestTLS(dir); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "ca.crt")
+}
+
+// mintTestTLS writes a new CA (ca.crt) and a serving pair it signed for
+// localhost and 127.0.0.1 (tls.crt, tls.key) into dir.
+func mintTestTLS(dir string) error {
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	now := time.Now()
 	caTmpl := &x509.Certificate{
@@ -79,15 +137,15 @@ func withTestTLS(t *testing.T, conf string) (string, nats.Option) {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	caCert, err := x509.ParseCertificate(caDER)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
@@ -101,32 +159,21 @@ func withTestTLS(t *testing.T, conf string) (string, nats.Option) {
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	write := func(name, typ string, b []byte) {
-		if err := os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: b}), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("ca.crt", "CERTIFICATE", caDER)
-	write("tls.crt", "CERTIFICATE", der)
-	write("tls.key", "PRIVATE KEY", keyDER)
-	// The production clients this suite drives through lib (the worker
-	// adapter, the agent principal) read their trust from the environment,
-	// as they do in a pod the operator rendered.
-	t.Setenv(lib.EnvNATSCAFile, filepath.Join(dir, "ca.crt"))
-	rootCAs, timeout := nats.RootCAs(filepath.Join(dir, "ca.crt")), nats.Timeout(testDialTimeout)
-	dial := func(o *nats.Options) error {
-		if err := rootCAs(o); err != nil {
+	for _, f := range []struct {
+		name, typ string
+		der       []byte
+	}{{"ca.crt", "CERTIFICATE", caDER}, {"tls.crt", "CERTIFICATE", der}, {"tls.key", "PRIVATE KEY", keyDER}} {
+		if err := os.WriteFile(filepath.Join(dir, f.name), pem.EncodeToMemory(&pem.Block{Type: f.typ, Bytes: f.der}), 0o600); err != nil {
 			return err
 		}
-		return timeout(o)
 	}
-	return strings.ReplaceAll(conf, renderedTLSDir, dir+"/"), dial
+	return nil
 }
 
 // serverConnectBudget lifts the embedded server's three two-second ceilings

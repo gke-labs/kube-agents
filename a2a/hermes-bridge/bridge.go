@@ -212,6 +212,12 @@ type Config struct {
 	// session-kv store, before a route, origin or pushed-report request
 	// fails (storeDo); zero is DefaultAPIConnectRetry.
 	APIConnectRetry time.Duration
+	// APIRunCapRetry is how long a turn the API server refused before the
+	// turn started, at its concurrent-run cap or while its gateway drains, is
+	// retried (sendTurn). The retry ends sooner at half the time the task's
+	// deadline (or a card synthesis turn's own timeout) leaves, and on a
+	// cancel or a shutdown. Zero is DefaultAPIRunCapRetry.
+	APIRunCapRetry time.Duration
 	// ActivitySecret signs the API executor's hook deliveries: the pod's
 	// managed config carries one hooks.outbound entry for the whole
 	// gateway with secret_env A2A_ACTIVITY_SECRET, and the door attributes
@@ -321,6 +327,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.APIRunCapRetry <= 0 {
+		c.APIRunCapRetry = DefaultAPIRunCapRetry
 	}
 	if c.CardWaitStoreRestart <= 0 {
 		c.CardWaitStoreRestart = DefaultCardWaitStoreRestart
@@ -467,11 +476,18 @@ type taskRun struct {
 	// cardsCarried says a card this task filed is still running as far as
 	// its card waits know: the last wait left one running, or gave up on
 	// the board with an earlier turn's card carried. Set by the api
-	// executor after each console or A2A door turn's wait (runTaskAPI),
-	// where cardsFiled is cleared at every turn's start, so it says nothing
-	// of an earlier turn's card; never by the cli one or on a chat turn,
-	// whose cardsFiled nothing clears.
+	// executor after the wait of each turn that waits on its cards
+	// (waitsForCardsInTurn: console, MCP, A2A door, a session's single
+	// delegated child with via.waitCards on any route; runTaskAPI), where cardsFiled is cleared at every turn's
+	// start, so it says nothing of an earlier turn's card; never by the cli
+	// one or on any other chat turn, whose cardsFiled nothing clears.
 	cardsCarried atomic.Bool
+	// cardsAnswered says the last card wait (waitForKanbanCards) settled
+	// the cards it saw, every one completed with a result
+	// (cardsReportPosted), and answered with their reports alone, joined
+	// (answerIsTheReports). Reset at the start of every wait.
+	// publishHandoff reads it for a delegated child (HandoffCardsReported).
+	cardsAnswered atomic.Bool
 }
 
 // Bridge is one running instance. Two connections by design: the lib client
@@ -556,6 +572,9 @@ type Bridge struct {
 	// routeHook, when a test sets it, is called at each stage of the door's
 	// routing ("in-flight", "session"), so a test can panic there.
 	routeHook func(stage string)
+	// onRunCapWait, when a test sets it, is called right before sendTurn
+	// enters its retry wait after reading a refusal.
+	onRunCapWait func()
 	// usagePart builds a turn's usage part, lib.UsagePart when nil; a field
 	// so a test can make a usage publish panic with run.mu held (panic.go).
 	usagePart func(u lib.Usage) (lib.Part, error)
@@ -2241,11 +2260,12 @@ func (b *Bridge) publishTerminal(ctx context.Context, run *taskRun, state lib.Ta
 // which the bridge reads from the agent environment it inherits, and only
 // when the task's route was recorded, without which no card post reaches the
 // conversation. Anywhere else the terminal keeps the default and takes the
-// ask off. It reads cardsFiled alone: a Slack turn never waits on its
-// cards, so nothing clears it there (cardsCarried is the waiting doors').
+// ask off. It reads what publishHandoff reads: a session's single delegated
+// child (via.waitCards) on a Slack route waits on its cards (waitsForCardsInTurn), so its turns clear
+// cardsFiled, and a card an earlier turn left running is cardsCarried.
 func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() ||
+	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() ||
 		!cardsSettleTheAsk(run.origin) {
 		return lib.Part{}, false
 	}
@@ -2257,22 +2277,44 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // completed task any of whose turns filed kanban cards whose reports can
 // reach the conversation (the route was recorded): the same task-wide fact
 // cardsMark carries, so the wake's note reads the same on every route. A
-// card an earlier turn left running counts (cardsCarried): a console turn
-// clears cardsFiled when it starts, and a wait that gives up on the board
-// leaves it cleared. cardsMark
-// carries the same fact only where the cards also settle
-// the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
+// card an earlier turn left running counts (cardsCarried): a turn that
+// waits on its cards clears cardsFiled when it starts, and a wait that gives
+// up on the board leaves it cleared. cardsMark carries the same fact only
+// where the cards also settle the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
 // Slack with the flag off, would wake a delegating session with the
 // acknowledgement and no word that a card is still running (#3258).
 // Best-effort, like every artifact but the result, and on the result's
 // window, not the terminal's, so a stalled bus can't spend the terminal's
 // publish budget here.
+//
+// A session's delegated child (via.waitCards) whose last wait answered with
+// its settled cards' reports alone (cardsAnswered) publishes
+// lib.HandoffCardsReported instead, on the same recorded routes but the
+// console's: the kanban
+// notifier posts those reports into the conversation too, so the gateway
+// leaves the child's answer to them and hands it to the wake alone (#10338).
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() {
+	if state != lib.StateCompleted {
 		return
 	}
-	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
+	filed := a != nil && a.cardsFiled.Load()
+	carried, routed := run.cardsCarried.Load(), run.routeRecorded.Load()
+	publish := a != nil && (filed || carried) && routed
+	// Not on the console, whose relay posts no deliverable to drop.
+	reported := a != nil && !publish && routed && run.cardsAnswered.Load() && isDelegatedChild(run.origin) && !isConsoleOrigin(run.origin)
+	// Once per completed task, booleans and ids only: which condition kept a
+	// turn that filed a card from saying so, when the gateway reads it as an
+	// answer (#8908).
+	b.cfg.Logger.Info("completed task's hand-off decision", "task", run.origin.TaskID,
+		"conversation", routeConversationOf(run.origin), "cardsFiled", filed, "cardsCarried", carried,
+		"routeRecorded", routed, "published", publish, "cardsReported", reported)
+	switch {
+	case publish:
+		b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})
+	case reported:
+		b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCardsReported})
+	}
 }
 
 // publishUsageLocked publishes one finished turn's cost as a part on the

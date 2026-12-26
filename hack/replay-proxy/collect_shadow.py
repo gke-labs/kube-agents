@@ -61,6 +61,13 @@ Rollout step 2):
   pod took the cache, so the lane can stop before its cases. A pod being
   deleted is never seeded, though its lines are still collected.
 
+In record and replay mode, with `--verdicts-dir`, the last pass also writes
+each graded run's replay counts into its own results.json (replay_records.py),
+once every pod is copied and, in replay mode, before the uploads. A last pass
+that did not keep every line (a deadline or byte budget cut it, or a listing or
+copy failed), or any pass that failed to keep a line or stored request, writes
+them absent instead. Record mode writes them after the last publish.
+
 It never fails the eval: every command has a timeout, an error is counted and
 retried on the next pass, and the exit status is always 0. The job's stdout
 and the artifacts are public through Prow's web UI, so what this prints is
@@ -85,7 +92,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 import replay_cache
 
@@ -142,6 +149,14 @@ TMP_SUFFIX = ".tmp"
 TMP_SUFFIX_PLACEHOLDER = "__TMP_SUFFIX__"
 SEED_TAR_NAME = "seed.tar"
 REPORT_DIR = "report"
+# The errors (by kind prefix) that mean the last pass may not have kept every
+# line and stored request: a pod or file listing, or a copy out of a pod. Each
+# run's replay counts are then written absent, as they are after any failed
+# write of a line or stored request into the kept copy, in any pass
+# (Collector.keep_failures): once its batch uploads, that file is emptied in
+# the pod and not fetched again. A keep that failed in a pass whose upload also
+# failed is retried, so the counts can read absent when nothing was lost.
+COPY_ERROR_PREFIXES = ("list_pods", "list_files", "fetch")
 
 # The chart closes a segment 30 s after its first line
 # (REPLAY_LOG_SEGMENT_SECONDS), so at this interval a line is in the bucket
@@ -169,6 +184,24 @@ KUBECTL_TIMEOUT_SECONDS = 120.0
 # the 2026-12-03 to 12-08 lanes ran at 12.3 MiB/s.
 SEED_FLOOR_BYTES_PER_SECOND = 2 * 1024 * 1024
 SEED_MAX_TIMEOUT_SECONDS = 600.0
+# --seed-retries (the replay lane passes it; presubmits never do): a pod whose
+# seed failed is seeded again, at most that many times, each only once the pod
+# reads Ready again. A seed is one long exec stream through the pod's node, and
+# a node that goes NotReady for a while breaks it and then recovers; an
+# immediate retry onto that node would likely fail the same way. Each attempt
+# first waits SEED_RETRY_SETTLE_SECONDS: a pod's Ready condition lags its node's
+# failure by the node controller's grace period (40-50 s), so a check at once
+# could read a pod on a broken node as Ready. A pod not Ready within
+# SEED_RETRY_READY_SECONDS after that is not seeded on that attempt; one gone
+# leaves the retries at once and counts as vanished, as seed_all already counts
+# it.
+SEED_RETRY_SETTLE_SECONDS = 60.0
+SEED_RETRY_READY_SECONDS = 120.0
+SEED_RETRY_POLL_SECONDS = 5.0
+POD_GONE = "gone"
+# Phases a pod never leaves: it will not run, so not be seeded, again.
+POD_PHASES_TERMINAL = ("Failed", "Succeeded")
+POD_CONDITION_READY = "Ready"
 GCLOUD_TIMEOUT_SECONDS = 180.0
 # One exec's tar stream is held in memory; one pass copies at most this much,
 # so a backlog drains over several passes and no pass outlives the deadline.
@@ -515,6 +548,8 @@ class Collector:
         keep_dir: str = "", cache_subdir: str = DEFAULT_CACHE_SUBDIR, seed_dir: str = "",
         publisher=None, publish_interval: float = DEFAULT_PUBLISH_INTERVAL_SECONDS,
         lane_report: Optional[Callable[[str], Optional[str]]] = None,
+        record_counts: Optional[Callable[[bool], Dict[str, int]]] = None,
+        seed_retries: int = 0, sleep: Callable[[float], None] = time.sleep,
     ):
         self.kubectl = ["kubectl"] + (["--context", context] if context else []) + ["-n", namespace]
         self.selector = selector
@@ -534,6 +569,9 @@ class Collector:
         self.cache_subdir = cache_subdir
         self.seed_dir = seed_dir
         self.seed_tar: Optional[str] = None
+        # Further seeds of a pod whose seed failed (--seed-retries); 0 keeps seed_all as it was.
+        self.seed_retries = seed_retries
+        self.sleep = sleep
         # (pod, path in the pod) of every saved answer copied out already.
         self.kept_cache: Set[Tuple[str, str]] = set()
         self.publisher = publisher
@@ -548,6 +586,16 @@ class Collector:
         # Set once the report has been tried: replay mode's last pass writes it
         # before its uploads, and run_loop's call after the pass is then a no-op.
         self.lane_report_tried = False
+        # Writes each graded run's replay counts into its results.json
+        # (replay_records.annotate) and returns what it did. Tried once, in
+        # the last pass, after every pod's lines are kept.
+        self.record_counts = record_counts
+        self.record_counts_tried = False
+        # Whether the last pass kept every line it listed: no deadline or byte
+        # budget cut it, no listing or copy failed, and no pass ever failed to
+        # keep a line or stored request (keep_failures).
+        self.last_pass_complete = False
+        self.keep_failures = 0
 
     # --- plumbing ---------------------------------------------------------
 
@@ -732,6 +780,7 @@ class Collector:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 _copy_atomically(os.path.join(root, name), target)
             except OSError:
+                self.keep_failures += 1
                 self.fail("keep_write")
 
     def cache_safe(self, name: str) -> bool:
@@ -845,6 +894,8 @@ class Collector:
         if len(live) < len(listed):
             self.emit({"event": "seed_skipped_draining", "pods": len(listed) - len(live)})
         failed = [pod for pod in live if not self.seed(pod)]
+        if failed and self.seed_retries:
+            failed = self._retry_seeds(failed)
         if not failed:
             return len(live), len(live)
         relisted = self.listed_pods()
@@ -855,6 +906,84 @@ class Collector:
         if vanished:
             self.emit({"event": "seed_skipped_vanished", "pods": len(vanished)})
         return len(live) - len(vanished), len(live) - len(failed)
+
+    def pod_ready(self, pod: str, timeout: float = KUBECTL_TIMEOUT_SECONDS) -> Union[bool, str, None]:
+        """Whether one pod is Running and Ready: True or False (False while it is
+        Pending or not yet Ready); POD_GONE when it no longer exists, is being
+        deleted, or has reached a phase it never leaves (Failed, Succeeded);
+        None when it could not be read."""
+        proc = self.run("pod_ready", self.kubectl + ["get", "pod", pod, "-o", "json", "--ignore-not-found"], timeout)
+        if proc is None:
+            return None
+        if not proc.stdout.strip():
+            return POD_GONE
+        try:
+            obj = json.loads(proc.stdout)
+            status = obj.get("status") or {}
+            if (obj.get("metadata") or {}).get(POD_DELETION_FIELD) or status.get("phase") in POD_PHASES_TERMINAL:
+                return POD_GONE
+            if status.get("phase") != POD_PHASE_RUNNING:
+                return False
+            return any(c.get("type") == POD_CONDITION_READY and c.get("status") == "True"
+                       for c in status.get("conditions") or [])
+        except (ValueError, AttributeError, TypeError):
+            self.fail("pod_ready_parse")
+            return None
+
+    def stopping(self) -> bool:
+        """A SIGTERM or SIGINT has come: under --seed-once only the signal
+        handler sets the deadline, so its being set means stop now, not when it
+        passes (cut_short(final=False)'s rule)."""
+        return self.deadline is not None
+
+    def wait_ready(self, pod: str) -> Union[bool, str, None]:
+        """Poll pod_ready until the pod is Ready (True), it is gone (POD_GONE),
+        or SEED_RETRY_READY_SECONDS have passed (False); no read outlives the
+        bound. None when it stopped without a reading: the pod could not be
+        read, or a signal came (stopping)."""
+        give_up = self.clock() + SEED_RETRY_READY_SECONDS
+        while True:
+            if self.stopping():
+                return None
+            state = self.pod_ready(pod, timeout=max(1.0, min(KUBECTL_TIMEOUT_SECONDS, give_up - self.clock())))
+            if state is None or state is True or state == POD_GONE:
+                return state
+            if self.clock() + SEED_RETRY_POLL_SECONDS > give_up:
+                return False
+            self.sleep(SEED_RETRY_POLL_SECONDS)
+
+    def _retry_seeds(self, failed: List[str]) -> List[str]:
+        """Seed the pods in `failed` again, up to seed_retries times, each once it
+        reads Ready; the pods that still have not taken the cache. A pod read as
+        gone leaves the retries at once (seed_all's relisting counts it as
+        vanished). Once a signal comes (stopping), no further settle, poll or
+        seed: the pods left are returned as they are."""
+        gone: List[str] = []
+        for attempt in range(1, self.seed_retries + 1):
+            if not failed or self.stopping():
+                break
+            self.emit({"event": "seed_retry", "attempt": attempt, "pods": len(failed)})
+            self.sleep(SEED_RETRY_SETTLE_SECONDS)
+            if self.stopping():
+                break
+            still = []
+            for index, pod in enumerate(failed):
+                if self.stopping():
+                    still.extend(failed[index:])
+                    break
+                state = self.wait_ready(pod)
+                if state == POD_GONE:
+                    gone.append(pod)
+                    continue
+                if state is None:  # not read: no claim that it isn't Ready
+                    still.append(pod)
+                elif state is not True:
+                    self.emit({"event": "seed_retry_not_ready", "attempt": attempt})
+                    still.append(pod)
+                elif not self.seed(pod):
+                    still.append(pod)
+            failed = still
+        return failed + gone
 
     def _publish(self, final: bool) -> None:
         try:
@@ -911,6 +1040,25 @@ class Collector:
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def copy_errors(self) -> int:
+        return sum(n for kind, n in self.totals.errors.items() if kind.startswith(COPY_ERROR_PREFIXES))
+
+    def write_record_counts(self) -> None:
+        """Each graded run's replay counts, into its own record (replay_records.py). Tried once.
+
+        Counted only from a last pass that kept everything (last_pass_complete);
+        otherwise every run's counts are written absent, since lines are missing.
+        """
+        if self.record_counts is None or self.record_counts_tried:
+            return
+        self.record_counts_tried = True
+        try:
+            stats = self.record_counts(self.last_pass_complete)
+        except Exception as exc:  # the counts are never the eval's problem
+            self.fail("record_counts_crashed", reason=type(exc).__name__)
+            return
+        self.emit({"event": "record_counts", **stats})
+
     def write_manifest(self, job: Dict[str, str], started: float) -> bool:
         """Upload `job-<start ms>.json`, which says this build ran with the proxy even if it logged nothing."""
         root = tempfile.mkdtemp(dir=self.staging)
@@ -952,8 +1100,11 @@ class Collector:
         budget = PASS_MAX_BYTES
         report_first = final and self.mode == MODE_REPLAY and self.lane_report is not None
         deferred: List[Tuple[str, List[Tuple[str, Sequence[Tuple[str, int]], Dict[str, int]]], List[Tuple[str, int]]]] = []
+        copy_errors = self.copy_errors()
+        complete = True
         for pod, draining in self.pods():
             if self.cut_short(final):
+                complete = False
                 break
             stats["pods"] += 1
             if self.mode == MODE_REPLAY and self.seed_dir and not draining and not self.seeded(pod):
@@ -968,6 +1119,7 @@ class Collector:
             staged: List[Tuple[str, Sequence[Tuple[str, int]], Dict[str, int]]] = []
             for batch in batches(new, BATCH_MAX_BYTES):
                 if budget <= 0 or self.cut_short(final):
+                    complete = False
                     break
                 budget -= sum(size for _, size in batch)
                 root = tempfile.mkdtemp(dir=self.staging)
@@ -987,8 +1139,12 @@ class Collector:
             self.empty(pod, emptiable)
             if self.mode == MODE_RECORD and self.keep_dir and budget > 0 and not self.cut_short(final):
                 budget -= self.collect_cache(pod, budget, final)
+        if final:
+            self.last_pass_complete = (complete and self.copy_errors() == copy_errors
+                                       and not self.keep_failures)
         if report_first:
             self.write_lane_report()
+            self.write_record_counts()
             # Each upload gets what the deadline leaves (run()); one that
             # cannot start is counted, and its files stay in the pod.
             for pod, staged, emptiable in deferred:
@@ -997,6 +1153,9 @@ class Collector:
                 self.empty(pod, emptiable)
         self.totals.passes += 1
         self.maybe_publish(final)
+        # Record mode: after the last publish, so the counts never take its deadline.
+        if final and not report_first:
+            self.write_record_counts()
         return stats
 
     def report(self, stats: Dict[str, int], final: bool) -> None:
@@ -1049,11 +1208,12 @@ def run_loop(collector: Collector, interval: float, final_deadline: float, paren
             collector.fail("pass_crashed", reason=type(exc).__name__)
         if final:
             # A no-op when replay mode's last pass wrote it already; here
-            # too when that pass crashed first.
+            # too when that pass crashed first. The record counts likewise.
             try:
                 collector.write_lane_report()
             except Exception as exc:
                 collector.fail("pass_crashed", reason=type(exc).__name__)
+            collector.write_record_counts()
 
     while not stop() and parent_alive(parent_pid):
         one_pass(final=False)
@@ -1105,6 +1265,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help="replay: whether that commit is the recording night's or main")
     parser.add_argument("--seed-dir", default="", help="replay: the cache fetch_cache.py filled, seeded into each pod")
     parser.add_argument("--seed-once", action="store_true", help="replay: seed every live proxy pod, then exit")
+    parser.add_argument("--seed-retries", type=int, default=0, choices=range(0, 3), metavar="{0,1,2}",
+                        help="replay: seed a pod whose seed failed again, this many times, each once it is Ready "
+                             "(the replay lane; presubmits leave it at 0)")
     parser.add_argument("--nightly-runs", default="", help="replay: fetch_cache.py's runs per recording build")
     parser.add_argument("--newest-night", default="",
                         help="replay: fetch_cache.py's newest night's builds by commit (--night-out)")
@@ -1134,7 +1297,9 @@ def make_publisher(args: argparse.Namespace, collector: "Collector"):
     return publish_cache.Publisher(keep_dir=args.keep_dir, verdicts_dir=args.verdicts_dir,
                                    bucket=args.publish_bucket, build=args.build, run=collector.run,
                                    env=GCLOUD_ENV, emit=collector.emit,
-                                   job=publish_cache.job_identity(args.job_name, args.forge, args.commit))
+                                   job=publish_cache.job_identity(args.job_name, args.forge, args.commit),
+                                   time_left=lambda: None if collector.deadline is None
+                                   else collector.deadline - collector.clock())
 
 
 def make_lane_report(args: argparse.Namespace) -> Optional[Callable[[str], Optional[str]]]:
@@ -1150,6 +1315,27 @@ def make_lane_report(args: argparse.Namespace) -> Optional[Callable[[str], Optio
                                         newest_night_path=args.newest_night)
 
     return report
+
+
+def make_record_counts(args: argparse.Namespace) -> Optional[Callable[[bool], Dict[str, int]]]:
+    """Record and replay mode's per-run replay counts (replay_records.py), when the graded runs are known.
+
+    Besides each run directory's results.json, it writes the harness's copies:
+    those in the working directory, where hack/ci-eval-pr.sh's grade_case puts
+    them (hack/ci-env.sh starts the collector from that shell), and any already
+    copied into `--verdicts-dir`, the job's artifacts.
+    """
+    if args.mode == MODE_SHADOW or not args.keep_dir or not args.verdicts_dir:
+        return None
+    copy_dirs = [os.getcwd(), args.verdicts_dir]
+
+    def counts(complete: bool) -> Dict[str, int]:
+        import replay_records
+
+        reason = None if complete else replay_records.ABSENT_COLLECTION_INCOMPLETE
+        return replay_records.annotate(args.keep_dir, args.verdicts_dir, copy_dirs, absent_reason=reason)
+
+    return counts
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1188,7 +1374,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               dest=job_prefix(args.bucket, args.kind, day, args.build), staging=staging,
                               context=args.context, data_dir=args.data_dir, mode=args.mode,
                               keep_dir=args.keep_dir, cache_subdir=args.cache_subdir, seed_dir=args.seed_dir,
-                              publish_interval=args.publish_interval, lane_report=make_lane_report(args))
+                              publish_interval=args.publish_interval, lane_report=make_lane_report(args),
+                              record_counts=make_record_counts(args), seed_retries=args.seed_retries)
         collector.publisher = make_publisher(args, collector)
         if args.seed_once:
             pods, took = collector.seed_all()

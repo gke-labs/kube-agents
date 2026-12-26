@@ -51,15 +51,18 @@ What
 2. **Class shares and per-cluster background cap** (:class:`ReservedSlot`). At
    a cap of 2 or more, user cards may hold at most ``max_in_progress - 1``
    slots host-wide so triage always keeps at least one slot. Background cards
-   may hold ``max_in_progress - 1`` at cap 2–3, and ``max_in_progress // 2`` at
-   cap 4 or more so half the pool stays open for interactive users during alert
-   storms. In addition, background cards assigned to any single ``cluster-*``
-   profile are capped at :data:`MAX_BACKGROUND_PER_CLUSTER` concurrent workers
-   so one noisy cluster cannot starve triage for other clusters. The ready loop
-   skips a held row into ``DispatchResult.skipped_reserved``. Waiting
-   coordinators are discounted the same way ``count_running_tasks`` discounts
-   them (``kanban_scheduling`` part 4). At a cap of 1 nothing is held; user
-   cards still sort first.
+   may hold ``max_in_progress - 1`` at cap 2–3, and at cap 4 or more they may
+   hold ``max_in_progress // 2`` while any user card is running or waiting — or
+   borrow idle slots up to ``max_in_progress - 1`` when no user work is active
+   or queued, keeping one slot open for the first chat turn. In addition,
+   background cards assigned to any single ``cluster-*`` profile are capped at
+   ``kanban.priority.max_background_per_cluster`` concurrent workers (default
+   :data:`MAX_BACKGROUND_PER_CLUSTER`, 2) so one noisy cluster cannot starve
+   triage for other clusters. The ready loop skips a class-held row into
+   ``DispatchResult.skipped_reserved`` and a cluster-capped row into
+   ``DispatchResult.skipped_cluster_cap``. Waiting coordinators are discounted
+   the same way ``count_running_tasks`` discounts them (``kanban_scheduling``
+   part 4). At a cap of 1 nothing is held; user cards still sort first.
 3. **An honest warning** (:func:`saturation_tick`). The dispatcher records
    what filled the slots on ``DispatchResult.saturation`` and the watcher logs
    ``kanban dispatcher saturated: ...`` instead of "stuck" when every board is
@@ -87,7 +90,7 @@ import logging
 import os
 import sys
 import time
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -132,12 +135,65 @@ MIN_CAP_FOR_RESERVATION = 2
 MIN_CAP_FOR_HALF_SPLIT = 4
 HALF_SPLIT_DIVISOR = 2
 
-#: Assignee prefix identifying per-cluster specialist profiles. Background
-#: triage cards targeting a single cluster are bounded to
-#: :data:`MAX_BACKGROUND_PER_CLUSTER` concurrent workers so one noisy cluster
-#: cannot starve alerts from other clusters.
+#: Default per-cluster cap for background triage cards targeting a single
+#: ``cluster-*`` profile. Configurable via Hermes config key
+#: ``kanban.priority.max_background_per_cluster``.
+CONFIG_SECTION = "kanban"
+PRIORITY_SECTION = "priority"
+MAX_BACKGROUND_PER_CLUSTER_KEY = "max_background_per_cluster"
 CLUSTER_ASSIGNEE_PREFIX = "cluster-"
 MAX_BACKGROUND_PER_CLUSTER = 2
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    """``value`` as an int above zero, else None. Bools and fractions are rejected."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def max_background_per_cluster_from(config: Any) -> int:
+    """Resolve ``kanban.priority.max_background_per_cluster`` from a config mapping."""
+    if not isinstance(config, Mapping):
+        return MAX_BACKGROUND_PER_CLUSTER
+    kcfg = config.get(CONFIG_SECTION)
+    if not isinstance(kcfg, Mapping):
+        return MAX_BACKGROUND_PER_CLUSTER
+    pcfg = kcfg.get(PRIORITY_SECTION)
+    if not isinstance(pcfg, Mapping) or MAX_BACKGROUND_PER_CLUSTER_KEY not in pcfg:
+        return MAX_BACKGROUND_PER_CLUSTER
+    raw = pcfg.get(MAX_BACKGROUND_PER_CLUSTER_KEY)
+    parsed = _positive_int(raw)
+    if parsed is None:
+        logger.warning(
+            "kanban priority: kanban.%s.%s must be a positive integer, got %r; "
+            "using default %d",
+            PRIORITY_SECTION,
+            MAX_BACKGROUND_PER_CLUSTER_KEY,
+            raw,
+            MAX_BACKGROUND_PER_CLUSTER,
+        )
+        return MAX_BACKGROUND_PER_CLUSTER
+    return parsed
+
+
+def configured_max_background_per_cluster() -> int:
+    """Read ``kanban.priority.max_background_per_cluster`` from Hermes config.
+
+    Fails open to :data:`MAX_BACKGROUND_PER_CLUSTER` when Hermes config is
+    absent, unreadable, or holds a non-positive or malformed value.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+    except Exception:  # noqa: BLE001 — never fail a dispatch tick or kanban_create
+        return MAX_BACKGROUND_PER_CLUSTER
+    return max_background_per_cluster_from(cfg)
 
 
 def is_background_session(session_id: object) -> bool:
@@ -499,15 +555,42 @@ def class_cap(max_in_progress: Optional[int]) -> Optional[int]:
     return cap - 1 if cap >= MIN_CAP_FOR_RESERVATION else None
 
 
-def background_cap(max_in_progress: Optional[int]) -> Optional[int]:
+def _has_waiting_user_card(conn) -> bool:
+    """True when at least one unclaimed user-class card is ready on ``conn``."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM tasks WHERE status = 'ready' "
+            "AND claim_lock IS NULL AND priority >= ? LIMIT 1",
+            (USER_PRIORITY,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _has_waiting_user_other_boards(board: Optional[str]) -> bool:
+    """True when any other board has an unclaimed ready user-class card."""
+    for other in _other_board_conns(board):
+        try:
+            if _has_waiting_user_card(other):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def background_cap(
+    max_in_progress: Optional[int], *, user_active: bool = True
+) -> Optional[int]:
     """How many slots background triage may hold, or None for no limit.
 
     * At a cap below 2, nothing is held.
     * At a cap of 2 or 3, background may hold ``cap - 1`` slots (leaving one
       slot reserved for user cards).
-    * At a cap of 4 or more, background is capped at ``cap // 2`` slots so
-      half the worker pool stays available for interactive user requests during
-      alert storms.
+    * At a cap of 4 or more, background is capped at ``cap // 2`` slots when
+      ``user_active`` is true (interactive work running or ready/queued). When
+      no user card is active or waiting, background may borrow idle slots up to
+      ``cap - 1`` so the pool is not left half idle during quiet alert storms
+      while still keeping one slot free for the first incoming user turn.
     """
     if max_in_progress is None:
         return None
@@ -517,7 +600,7 @@ def background_cap(max_in_progress: Optional[int]) -> Optional[int]:
         return None
     if cap < MIN_CAP_FOR_RESERVATION:
         return None
-    if cap >= MIN_CAP_FOR_HALF_SPLIT:
+    if cap >= MIN_CAP_FOR_HALF_SPLIT and user_active:
         return cap // HALF_SPLIT_DIVISOR
     return cap - 1
 
@@ -546,12 +629,25 @@ class ReservedSlot:
     for the tick rather than stopping dispatch.
     """
 
-    def __init__(self, conn, max_in_progress: Optional[int], board: Optional[str]) -> None:
+    def __init__(
+        self,
+        conn,
+        max_in_progress: Optional[int],
+        board: Optional[str],
+        *,
+        max_background_per_cluster: Optional[int] = None,
+    ) -> None:
         self.conn = conn
         self.board = board
         self.max_in_progress = max_in_progress
         self.cap = class_cap(max_in_progress)
         self.bg_cap = background_cap(max_in_progress)
+        self.user_active = True
+        self.cluster_cap = (
+            _positive_int(max_background_per_cluster) or MAX_BACKGROUND_PER_CLUSTER
+            if max_background_per_cluster is not None
+            else configured_max_background_per_cluster()
+        )
         self.background_running = 0
         self.user_running = 0
         self.priorities: dict = {}
@@ -573,6 +669,13 @@ class ReservedSlot:
                     self.assignees[tid] = _cell(row, "assignee", 3)
                 except (IndexError, KeyError, TypeError):
                     self.assignees[tid] = None
+            user_waiting = any(is_user_priority(p) for p in self.priorities.values())
+            self.user_active = (
+                self.user_running > 0
+                or user_waiting
+                or _has_waiting_user_other_boards(board)
+            )
+            self.bg_cap = background_cap(max_in_progress, user_active=self.user_active)
         except Exception as exc:  # noqa: BLE001 — never break the dispatch tick
             logger.warning(
                 "kanban priority: reading the class shares failed, no slot "
@@ -622,7 +725,7 @@ class ReservedSlot:
             if (
                 isinstance(assignee, str)
                 and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX)
-                and self.cluster_bg_running.get(assignee, 0) >= MAX_BACKGROUND_PER_CLUSTER
+                and self.cluster_bg_running.get(assignee, 0) >= self.cluster_cap
             ):
                 cluster_skipped = getattr(result, "skipped_cluster_cap", None)
                 if cluster_skipped is None:
@@ -655,7 +758,7 @@ class ReservedSlot:
     def finish(self, result: Any, *, dry_run: bool = False) -> None:
         note_waiting(
             self.conn, result, max_in_progress=self.max_in_progress,
-            board=self.board, dry_run=dry_run,
+            board=self.board, dry_run=dry_run, bg_cap=self.bg_cap,
         )
 
 
@@ -774,6 +877,7 @@ def note_waiting(
     max_in_progress: Optional[int],
     board: Optional[str] = None,
     dry_run: bool = False,
+    bg_cap: Optional[int] = None,
 ) -> None:
     """After a tick: record saturation and tell waiting user cards they are queued.
 
@@ -818,6 +922,8 @@ def note_waiting(
         result.saturation["reserved_user"] = len(held_user)
         result.saturation["reserved_background"] = reserved - len(held_user)
         result.saturation["reserved_cluster_cap"] = cluster_capped
+        if bg_cap is not None:
+            result.saturation["background_cap"] = bg_cap
         if dry_run:
             return
         full = int(result.saturation["running"]) >= int(max_in_progress)
@@ -869,14 +975,16 @@ def _configured_cap() -> Optional[int]:
 def queue_fields(
     conn, task_id: str, board: Optional[str] = None,
     cap_reader: Optional[Callable[[], Optional[int]]] = None,
+    cluster_cap_reader: Optional[Callable[[], int]] = None,
 ) -> dict:
     """``{"queued": True, "queue": {...}}`` when the new card's class has no
     free slot now.
 
     The test is the slot count alone: the cap less every running card, and,
     at a cap of 2 or more, the card's class share (:func:`class_cap` for user
-    cards, :func:`background_cap` and :data:`MAX_BACKGROUND_PER_CLUSTER` for
-    background cards) less the cards of its class already running. Ready rows ahead of the card are not
+    cards, :func:`background_cap` and
+    ``kanban.priority.max_background_per_cluster`` for background cards) less
+    the cards of its class already running. Ready rows ahead of the card are not
     counted, because the dispatcher may hold them for the other class's slot or
     skip them for reasons of their own (no assignee, the per-profile cap), and
     a row it will not spawn is no wait. So ``queued`` never reports a wait that
@@ -906,18 +1014,28 @@ def queue_fields(
         running = count_running_host(conn, board)
         free = limit - running
         user = is_user_priority(_cell(row, "priority", 1))
-        cap = class_cap(limit) if user else background_cap(limit)
-        if cap is not None:
+        if user:
+            cap = class_cap(limit)
+            if cap is not None:
+                background, _by_cluster = _background_stats_host(conn, board)
+                free = min(free, cap - max(0, running - background))
+        elif limit >= MIN_CAP_FOR_RESERVATION:
             background, by_cluster = _background_stats_host(conn, board)
-            held_by_class = background if not user else max(0, running - background)
-            free = min(free, cap - held_by_class)
+            user_active = (
+                max(0, running - background) > 0
+                or _has_waiting_user_card(conn)
+                or _has_waiting_user_other_boards(board)
+            )
+            cap = background_cap(limit, user_active=user_active)
+            if cap is not None:
+                free = min(free, cap - background)
             assignee = _cell(row, "assignee", 4)
-            if (
-                not user
-                and isinstance(assignee, str)
-                and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX)
-            ):
-                free = min(free, MAX_BACKGROUND_PER_CLUSTER - by_cluster.get(assignee, 0))
+            if isinstance(assignee, str) and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX):
+                raw_cluster_cap = (
+                    cluster_cap_reader or configured_max_background_per_cluster
+                )()
+                cluster_cap = _positive_int(raw_cluster_cap) or MAX_BACKGROUND_PER_CLUSTER
+                free = min(free, cluster_cap - by_cluster.get(assignee, 0))
         if free > 0:
             return {}
         return {"queued": True, "queue": {"running": running, "limit": limit}}
@@ -983,6 +1101,9 @@ def saturation_of(results: Optional[list]) -> Optional[dict]:
     merged["cards"] = [card for sat in sats for card in sat.get("cards", ())][:CARDS_SHOWN]
     for key in ("user_waiting", "background_waiting", "reserved", "reserved_user", "reserved_background", "reserved_cluster_cap"):
         merged[key] = sum(int(sat.get(key, 0) or 0) for sat in sats)
+    bg_caps = [sat["background_cap"] for sat in sats if isinstance(sat.get("background_cap"), int)]
+    if bg_caps:
+        merged["background_cap"] = min(bg_caps)
     return merged
 
 
@@ -1043,7 +1164,10 @@ def _held_back_text(sat: dict) -> str:
     text = ""
     if held_background:
         limit = sat.get("limit")
-        bg_cap = background_cap(limit)
+        user_active = bool(sat.get("user_running") or sat.get("user_waiting"))
+        bg_cap = sat.get("background_cap")
+        if not isinstance(bg_cap, int):
+            bg_cap = background_cap(limit, user_active=user_active)
         reserved_for_users = (
             int(limit) - bg_cap
             if isinstance(limit, int) and bg_cap is not None

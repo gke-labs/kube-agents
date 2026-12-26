@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,10 +17,24 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+const (
+	tasksPullNextSubject = "$JS.API.CONSUMER.MSG.NEXT." + lib.TasksStream + ".>"
+	allPullNextSubject   = "$JS.API.CONSUMER.MSG.NEXT.>"
+	inboxSubject         = "_INBOX.>"
+
+	natsStatusHeader            = "Status"
+	natsStatusDescriptionHeader = "Description"
+	natsStatusConflict          = "409"
+	natsExceedsMaxBytesDesc     = "Exceeds MaxBytes"
+
+	pullMaxBytesField = "max_bytes"
+)
+
 // A drain whose messages go away under it (here a purge after the first
 // fetch) reports the read as stalled, not the stream as holding only what it
 // read.
 func TestAStalledDrainIsAnError(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	ctx := context.Background()
 	const n = drainFetchBatch + 44
@@ -134,6 +147,7 @@ func publishN(t *testing.T, js jetstream.JetStream, subject string, payload []by
 // A drain of large messages stops at its byte budget, with the messages that
 // fit it read, rather than reading all of them into the pod.
 func TestADrainStopsAtItsByteBudget(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	const subject = "a2a.tasks.platform.task-big.in"
 	payload := make([]byte, 700<<10)
@@ -151,6 +165,7 @@ func TestADrainStopsAtItsByteBudget(t *testing.T) {
 // A task read stops at the byte budget rather than folding every event into
 // the pod; its event count bound alone would let 4096 large events through.
 func TestATaskReadStopsAtItsByteBudget(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-big"}
 	publishN(t, js, lib.TaskEventsSubject(ref.Addressee, ref.TaskID), make([]byte, 700<<10), 8)
@@ -163,6 +178,7 @@ func TestATaskReadStopsAtItsByteBudget(t *testing.T) {
 // A DIRECTORY read stops at the byte budget, keeping the cards read before
 // it and saying it stopped, rather than reading the whole stream.
 func TestADirectoryReadStopsAtItsByteBudget(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	desc := strings.Repeat("x", 700<<10)
 	const n = 8
@@ -178,57 +194,92 @@ func TestADirectoryReadStopsAtItsByteBudget(t *testing.T) {
 	}
 }
 
+// subjectWatch records messages routed to subject on a channel subscription
+// flushed both on setup and before draining, so the server holds interest
+// before the read under test starts and every message routed during it is
+// queued on ch before drain inspects it. ChanSubscribe avoids NextMsg's
+// conversion of empty-payload 503 replies into ErrNoResponders while still
+// queuing messages synchronously on nc's socket reader ahead of Flush's PONG.
+type subjectWatch struct {
+	nc  *nats.Conn
+	sub *nats.Subscription
+	ch  chan *nats.Msg
+}
+
+func watchSubject(t *testing.T, nc *nats.Conn, subject string) *subjectWatch {
+	t.Helper()
+	ch := make(chan *nats.Msg, nc.Opts.SubChanLen)
+	sub, err := nc.ChanSubscribe(subject, ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return &subjectWatch{nc: nc, sub: sub, ch: ch}
+}
+
+func (w *subjectWatch) drain(t *testing.T) []*nats.Msg {
+	t.Helper()
+	if err := w.nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	dropped, err := w.sub.Dropped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropped != 0 {
+		t.Fatalf("subscription on %q dropped %d messages", w.sub.Subject, dropped)
+	}
+	var msgs []*nats.Msg
+	for {
+		select {
+		case m := <-w.ch:
+			msgs = append(msgs, m)
+		default:
+			return msgs
+		}
+	}
+}
+
 // Every pull a read sends carries the per-pull byte cap, and the server
 // applies it: it ends a pull at the cap with a 409 that nothing but a pull's
 // max_bytes produces, though the pull asked for more messages than it got.
 func TestTheServerCapsEveryPull(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
-	nc := js.Conn()
-	var mu sync.Mutex
-	var pulls []map[string]any
-	capped := 0
-	pullSub, err := nc.Subscribe("$JS.API.CONSUMER.MSG.NEXT."+lib.TasksStream+".>", func(m *nats.Msg) {
-		var req map[string]any
-		if json.Unmarshal(m.Data, &req) == nil {
-			mu.Lock()
-			pulls = append(pulls, req)
-			mu.Unlock()
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = pullSub.Unsubscribe() }()
-	inboxSub, err := nc.Subscribe("_INBOX.>", func(m *nats.Msg) {
-		if m.Header.Get("Status") == "409" && strings.Contains(m.Header.Get("Description"), "Exceeds MaxBytes") {
-			mu.Lock()
-			capped++
-			mu.Unlock()
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = inboxSub.Unsubscribe() }()
-	if err := nc.Flush(); err != nil {
-		t.Fatal(err)
-	}
 	const subject = "a2a.tasks.platform.task-cap.in"
 	// Six of 300 KiB: under the read's budget, under its batch, over one
 	// pull's cap, so only the server's cap can split them.
 	const n = 6
 	publishN(t, js, subject, make([]byte, 300<<10), n)
+	nc := js.Conn()
+	pullWatch := watchSubject(t, nc, tasksPullNextSubject)
+	inboxWatch := watchSubject(t, nc, inboxSubject)
 	read, err := drainTasks(t, dial(t, url), subject)
 	if err != nil || read != n {
 		t.Fatalf("read %d with err %v; want all %d", read, err, n)
 	}
-	mu.Lock()
-	defer mu.Unlock()
+	var pulls []map[string]any
+	for _, m := range pullWatch.drain(t) {
+		var req map[string]any
+		if err := json.Unmarshal(m.Data, &req); err != nil {
+			t.Fatalf("pull request %q is not a JSON object: %v", m.Data, err)
+		}
+		pulls = append(pulls, req)
+	}
+	capped := 0
+	for _, m := range inboxWatch.drain(t) {
+		if m.Header.Get(natsStatusHeader) == natsStatusConflict && strings.Contains(m.Header.Get(natsStatusDescriptionHeader), natsExceedsMaxBytesDesc) {
+			capped++
+		}
+	}
 	if len(pulls) == 0 {
 		t.Fatal("saw no pull requests")
 	}
 	for _, p := range pulls {
-		if mb, _ := p["max_bytes"].(float64); int(mb) != pullMaxBytes {
+		if mb, _ := p[pullMaxBytesField].(float64); int(mb) != pullMaxBytes {
 			t.Errorf("pull %v; want max_bytes %d", p, pullMaxBytes)
 		}
 	}
@@ -242,6 +293,7 @@ func TestTheServerCapsEveryPull(t *testing.T) {
 // refusal with a clear error, not hung on, not pulled for again and again,
 // and not reported as done.
 func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	url, js := readerTestBus(t, 8<<20)
 	ctx := context.Background()
 	const subject = "a2a.tasks.platform.task-huge.in"
@@ -250,16 +302,12 @@ func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var pulls atomic.Int64
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.MSG.NEXT.>", func(*nats.Msg) { pulls.Add(1) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	pullWatch := watchSubject(t, js.Conn(), allPullNextSubject)
 	start := time.Now()
 	read, err := drainTasks(t, dial(t, url), subject)
 	took := time.Since(start)
-	t.Logf("stopped after %s and %d pull requests", took, pulls.Load())
+	pulls := len(pullWatch.drain(t))
+	t.Logf("stopped after %s and %d pull requests", took, pulls)
 	if !errors.Is(err, ErrReadByteBudget) || !strings.Contains(err.Error(), "pull cap") {
 		t.Fatalf("read %d with err %v; want the over-cap message reported", read, err)
 	}
@@ -268,8 +316,11 @@ func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
 	}
 	// The first pull the server refuses ends the read: no storm of pulls
 	// against the shared bus, and no wait for the stall timer.
-	if n := pulls.Load(); n > 3 {
-		t.Errorf("sent %d pull requests; want the read to stop on the first refused one", n)
+	if pulls == 0 {
+		t.Fatal("saw no pull requests")
+	}
+	if pulls > 3 {
+		t.Errorf("sent %d pull requests; want the read to stop on the first refused one", pulls)
 	}
 	if took > time.Second {
 		t.Errorf("took %s to stop; want it at the first refused pull", took)
@@ -286,17 +337,9 @@ func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
 // count lagged the stored events, and the watch sent up to 15 pulls. The test
 // waits for the consumer to count all n before it reads.
 func TestATaskWatchSizesEachPullFromWhatIsPending(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
-	var pulls atomic.Int64
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.MSG.NEXT."+lib.TasksStream+".>", func(*nats.Msg) { pulls.Add(1) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
-	// The server has the counting subscription before any pull goes.
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
+	pullWatch := watchSubject(t, js.Conn(), tasksPullNextSubject)
 	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-later"}
 	w, err := dial(t, url).watchTask(context.Background(), ref)
 	if err != nil {
@@ -316,7 +359,11 @@ func TestATaskWatchSizesEachPullFromWhatIsPending(t *testing.T) {
 	if w.seen != n {
 		t.Fatalf("read %d of %d events", w.seen, n)
 	}
-	if got := pulls.Load(); got > 5 {
+	got := len(pullWatch.drain(t))
+	if got == 0 {
+		t.Fatal("saw no pull requests")
+	}
+	if got > 5 {
 		t.Errorf("sent %d pulls for %d events; want each pull sized from what is pending", got, n)
 	}
 }
@@ -371,6 +418,7 @@ func consumerPending(ctx context.Context, js jetstream.JetStream, n uint64) erro
 // A consumer reaped before it counts names the reap, not a count that never
 // came.
 func TestConsumerPendingNamesAReapedConsumer(t *testing.T) {
+	t.Parallel()
 	_, js := testBus(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -401,6 +449,7 @@ func (*batchCompletedOnce) Unsubscribe() error { return nil }
 // of a pull, not a failed read: the reader asks again within its wait rather
 // than failing the read (#4097).
 func TestABatchCompletedPullIsNotAFailedRead(t *testing.T) {
+	t.Parallel()
 	src := &batchCompletedOnce{}
 	r := &budgetReader{sub: src, batch: 4, budget: readMaxBytes, pending: 4}
 	msg, err := r.next(time.Second)
@@ -417,6 +466,7 @@ func TestABatchCompletedPullIsNotAFailedRead(t *testing.T) {
 // Batch Completed" trailer, and now and then the next pull reads it first.
 // On main this failed most runs under -race; every read must succeed (#4097).
 func TestManyOneMessagePullsNeverFailOnALateTrailer(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	b := dial(t, url)
 	ctx := context.Background()
@@ -454,6 +504,7 @@ func (staleNoMessages) Unsubscribe() error { return nil }
 
 // A stale "no messages" is an empty pull, as a timeout is, not a failed read.
 func TestAStaleNoMessagesIsAnEmptyPull(t *testing.T) {
+	t.Parallel()
 	r := &budgetReader{sub: staleNoMessages{}, batch: 1, budget: readMaxBytes}
 	if _, err := r.next(time.Second); !errors.Is(err, nats.ErrTimeout) {
 		t.Fatalf("got %v; want nats.ErrTimeout", err)

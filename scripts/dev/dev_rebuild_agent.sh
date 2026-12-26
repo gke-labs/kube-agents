@@ -18,6 +18,35 @@ readonly BRIDGE_DOCKERFILE="a2a/Dockerfile.hermes-bridge"
 readonly BRIDGE_BUILD_CONTEXT="a2a"
 readonly BRIDGE_BUILD_CONFIG="scripts/dev/cloudbuild-hermes-bridge.yaml"
 
+# The shell sandbox's image. The agent runs skill scripts in the sandbox from
+# the sandbox image's own copy of agents/platform/skills/, and the operator
+# takes the sandbox from its own release, not from the agent image. So the
+# rebuild builds it under the dev tag and pins it on the PlatformAgent
+# (spec.harness.experimental.shellSandbox.image); without the pin a skill-script
+# change runs the installed release's scripts.
+readonly SANDBOX_IMAGE_NAME="agent-sandbox"
+readonly SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
+readonly SANDBOX_BUILD_CONFIG="deploy/sandbox/cloudbuild.yaml"
+# The rebuild waits for the sandbox to roll onto the pinned image, and
+# --clear-sandbox-pin removes that pin and waits for the sandbox to roll back to
+# the operator's image; both read back the image its pod runs. The sandbox is
+# the StatefulSet <agent>-shell, its pod <agent>-shell-0 and its container
+# `shell` (shellSandboxName and
+# shellSandboxContainerName in k8s-operator/internal/controller/shell_sandbox_manifests.go).
+readonly SANDBOX_STATEFULSET_SUFFIX="-shell"
+readonly SANDBOX_POD_ORDINAL_SUFFIX="-0"
+readonly SANDBOX_CONTAINER_NAME="shell"
+readonly SANDBOX_PIN_JSON_PATH="/spec/harness/experimental/shellSandbox/image"
+# The shape of the pins this script writes: an agent-sandbox image, in any
+# registry, at a dev tag. The clear mode removes only pins of this shape, so a
+# pin of another shape that the rebuild did not overwrite stays.
+readonly DEV_TAG_PREFIX="dev-"
+# How long the operator gets to move the StatefulSet's template to or off the
+# pinned image, and the rollout after it.
+readonly SANDBOX_TEMPLATE_WAIT_ATTEMPTS=60
+readonly SANDBOX_TEMPLATE_WAIT_INTERVAL_S=5
+readonly SANDBOX_ROLLOUT_TIMEOUT="300s"
+
 # scripts/dev/ is two levels below the repository root, and the shared helpers
 # are its sibling in scripts/installer/.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,10 +63,14 @@ source "${INSTALLER_DIR}/common.sh" "$@"
 
 # ─── Argument Parsing ─────────────────────────────────────────────────────────
 USE_LOCAL_BUILD=0
+CLEAR_SANDBOX_PIN=0
+# Set by the redeploy once a PlatformAgent carries the sandbox pin.
+SANDBOX_PINNED=0
 SELECTED_AGENT=""
 for arg in "$@"; do
   case $arg in
     --local) USE_LOCAL_BUILD=1 ;;
+    --clear-sandbox-pin) CLEAR_SANDBOX_PIN=1 ;;
     platform) SELECTED_AGENT="$arg" ;;
     *) ;;
   esac
@@ -119,7 +152,7 @@ if [ -z "$HERMES_AGENT_TAG" ]; then
   exit 1
 fi
 
-DEV_TAG="dev-$(date +%Y%m%d-%H%M%S)"
+DEV_TAG="${DEV_TAG_PREFIX}$(date +%Y%m%d-%H%M%S)"
 IMAGE_BASE="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO_NAME/$IMAGE_NAME"
 IMAGE_URI="$IMAGE_BASE:$DEV_TAG"
 IMAGE_URI_LATEST="$IMAGE_BASE:latest"
@@ -127,6 +160,9 @@ PROXY_IMAGE_BASE="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO
 PROXY_IMAGE_URI="$PROXY_IMAGE_BASE:$DEV_TAG"
 PROXY_IMAGE_URI_LATEST="$PROXY_IMAGE_BASE:latest"
 BRIDGE_IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO_NAME/$BRIDGE_IMAGE_NAME:$DEV_TAG"
+SANDBOX_IMAGE_BASE="$REGION-docker.pkg.dev/$PROJECT_ID/$GCP_ARTIFACT_REGISTRY_REPO_NAME/$SANDBOX_IMAGE_NAME"
+SANDBOX_IMAGE_URI="$SANDBOX_IMAGE_BASE:$DEV_TAG"
+SANDBOX_IMAGE_URI_LATEST="$SANDBOX_IMAGE_BASE:latest"
 
 # ─── Step Implementations ─────────────────────────────────────────────────────
 
@@ -172,6 +208,9 @@ execute_image_build() {
     # bridge from the deployed agent image's registry path and tag.
     docker build --platform linux/amd64 -t "$BRIDGE_IMAGE_URI" -f "${REPO_ROOT}/${BRIDGE_DOCKERFILE}" "${REPO_ROOT}/${BRIDGE_BUILD_CONTEXT}" || return 1
     docker push "$BRIDGE_IMAGE_URI" || return 1
+    DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --cache-from "$SANDBOX_IMAGE_URI_LATEST" --build-arg BUILDKIT_INLINE_CACHE=1 -t "$SANDBOX_IMAGE_URI" -t "$SANDBOX_IMAGE_URI_LATEST" -f "${REPO_ROOT}/${SANDBOX_DOCKERFILE}" "${REPO_ROOT}" || return 1
+    docker push "$SANDBOX_IMAGE_URI" || return 1
+    docker push "$SANDBOX_IMAGE_URI_LATEST" || return 1
   else
     print_info "Submitting build for '$AGENT_TARGET' agent to Google Cloud Build..."
     print_info "Target Images: $IMAGE_URI and $IMAGE_URI_LATEST"
@@ -203,6 +242,15 @@ execute_image_build() {
           ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
           .
     ) || return 1
+    (
+      cd "${REPO_ROOT}"
+      gcloud builds submit \
+          --config="${SANDBOX_BUILD_CONFIG}" \
+          --substitutions="_IMAGE_URI=${SANDBOX_IMAGE_URI},_IMAGE_URI_LATEST=${SANDBOX_IMAGE_URI_LATEST}" \
+          --project="${PROJECT_ID}" \
+          ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
+          .
+    ) || return 1
   fi
 }
 
@@ -223,10 +271,11 @@ verify_redeploy() {
 }
 execute_redeploy() {
   # The operator renders the credential broker and hermes-bridge from this tag too;
-  # pointing the CR at it before both exist takes the gateway down (check_image_override.py).
-  print_info "Checking the images the operator derives from ${IMAGE_URI}..."
-  python3 "${REPO_ROOT}/scripts/dev/check_image_override.py" --agent-image "${IMAGE_URI}" || {
-    print_error "Not redeploying: an image the operator derives from ${IMAGE_URI} is missing (above)."
+  # pointing the CR at it before both exist takes the gateway down, and a sandbox
+  # pin to a missing image leaves the agent with no shell (check_image_override.py).
+  print_info "Checking the images the operator derives from ${IMAGE_URI}, and the sandbox image..."
+  python3 "${REPO_ROOT}/scripts/dev/check_image_override.py" --agent-image "${IMAGE_URI}" --sandbox-image "${SANDBOX_IMAGE_URI}" || {
+    print_error "Not redeploying: an image this redeploy points the operator at is missing (above)."
     return 1
   }
   print_info "Searching for running instances of ${CR_KIND} across cluster..."
@@ -238,9 +287,15 @@ execute_redeploy() {
       for inst in $instances; do
         local ns="${inst%%:*}"
         local name="${inst#*:}"
-        print_info "Updating Custom Resource '${name}' (${CR_KIND}) in namespace '${ns}' to use image '${IMAGE_BASE}' tag '${DEV_TAG}'..."
-        kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type='merge' -p '{"spec":{"deployment":{"image":"'"${IMAGE_BASE}"'","tag":"'"${DEV_TAG}"'"}}}' || return 1
+        print_info "Updating Custom Resource '${name}' (${CR_KIND}) in namespace '${ns}' to use image '${IMAGE_BASE}' tag '${DEV_TAG}' and sandbox '${SANDBOX_IMAGE_URI}'..."
+        kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type='merge' -p '{"spec":{"deployment":{"image":"'"${IMAGE_BASE}"'","tag":"'"${DEV_TAG}"'"},"harness":{"experimental":{"shellSandbox":{"image":"'"${SANDBOX_IMAGE_URI}"'"}}}}}' || return 1
         cr_found=1
+        SANDBOX_PINNED=1
+        # A run started before the sandbox rolls would use the old sandbox's
+        # skill scripts, so the redeploy ends only once it runs the dev image.
+        print_info "Waiting for the shell sandbox of '${name}' to run '${SANDBOX_IMAGE_URI}'..."
+        wait_for_sandbox_roll "${ns}" "${name}" "${SANDBOX_IMAGE_URI}" "" || return 1
+        print_success "Shell sandbox of '${name}' in '${ns}' runs '${SANDBOX_ROLLED_IMAGE}'."
       done
     fi
   fi
@@ -301,14 +356,107 @@ execute_redeploy() {
   fi
 }
 
+# --clear-sandbox-pin: remove each PlatformAgent's shell sandbox pin, wait until
+# the operator has moved the sandbox StatefulSet off the pinned image and the
+# rollout is done, and read back the image the sandbox pod runs.
+# wait_for_sandbox_roll <namespace> <agent> <want> <avoid>: wait until the
+# operator has written the sandbox StatefulSet's template (to <want> when it is
+# set, else to anything but <avoid>), wait for its rollout, and check that pod
+# <agent>-shell-0 runs that image. Sets SANDBOX_ROLLED_IMAGE.
+wait_for_sandbox_roll() {
+  local ns="$1" name="$2" want="$3" avoid="$4"
+  local sts="${name}${SANDBOX_STATEFULSET_SUFFIX}" template="" image="" attempt
+  for ((attempt = 1; attempt <= SANDBOX_TEMPLATE_WAIT_ATTEMPTS; attempt++)); do
+    template=$(kubectl get statefulset "${sts}" -n "${ns}" \
+      -o jsonpath='{.spec.template.spec.containers[?(@.name=="'"${SANDBOX_CONTAINER_NAME}"'")].image}') || return 1
+    if [ -n "$want" ]; then
+      [ "$template" = "$want" ] && break
+    else
+      [ -n "$template" ] && [ "$template" != "$avoid" ] && break
+    fi
+    sleep "$SANDBOX_TEMPLATE_WAIT_INTERVAL_S"
+  done
+  if [ -n "$want" ] && [ "$template" != "$want" ]; then
+    print_error "StatefulSet '${sts}' in '${ns}' runs '${template:-nothing}', not '${want}'; the operator has not reconciled the pin."
+    return 1
+  fi
+  if [ -z "$want" ] && { [ -z "$template" ] || [ "$template" = "$avoid" ]; }; then
+    print_error "StatefulSet '${sts}' in '${ns}' still runs '${avoid}'; the operator has not reconciled the cleared pin."
+    return 1
+  fi
+  kubectl rollout status "statefulset/${sts}" -n "${ns}" --timeout="${SANDBOX_ROLLOUT_TIMEOUT}" || return 1
+  image=$(kubectl get pod "${sts}${SANDBOX_POD_ORDINAL_SUFFIX}" -n "${ns}" \
+    -o jsonpath='{.spec.containers[?(@.name=="'"${SANDBOX_CONTAINER_NAME}"'")].image}') || return 1
+  if [ "$image" != "$template" ]; then
+    print_error "Pod '${sts}${SANDBOX_POD_ORDINAL_SUFFIX}' in '${ns}' runs '${image}', not the StatefulSet's '${template}'."
+    return 1
+  fi
+  SANDBOX_ROLLED_IMAGE="$image"
+}
+
+verify_clear_sandbox_pin() {
+  return 1
+}
+execute_clear_sandbox_pin() {
+  if ! kubectl get crd "${CR_RESOURCE}" >/dev/null 2>&1; then
+    print_warning "No ${CR_KIND} custom resource definition in the cluster; nothing to clear."
+    return 0
+  fi
+  local instances
+  instances=$(kubectl get "${CR_RESOURCE}" -A -o jsonpath='{range .items[*]}{.metadata.namespace}:{.metadata.name}:{.spec.harness.experimental.shellSandbox.image}{"\n"}{end}') || return 1
+  local inst ns rest name pinned
+  SANDBOX_PINS_CLEARED=0
+  SANDBOX_PINS_LEFT=0
+  for inst in $instances; do
+    ns="${inst%%:*}"
+    rest="${inst#*:}"
+    name="${rest%%:*}"
+    pinned="${rest#*:}"
+    if [ -z "$pinned" ]; then
+      print_info "${CR_KIND} '${name}' in '${ns}' pins no shell sandbox image."
+      continue
+    fi
+    if [[ "$pinned" != */"${SANDBOX_IMAGE_NAME}:${DEV_TAG_PREFIX}"* ]]; then
+      print_warning "${CR_KIND} '${name}' in '${ns}' pins '${pinned}', which is not a pin this script writes; left in place."
+      SANDBOX_PINS_LEFT=$((SANDBOX_PINS_LEFT + 1))
+      continue
+    fi
+    print_info "Removing the shell sandbox pin '${pinned}' from ${CR_KIND} '${name}' in '${ns}'..."
+    kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type=json \
+      -p '[{"op":"remove","path":"'"${SANDBOX_PIN_JSON_PATH}"'"}]' || return 1
+    wait_for_sandbox_roll "${ns}" "${name}" "" "${pinned}" || return 1
+    print_success "Shell sandbox of '${name}' in '${ns}' runs the operator's image '${SANDBOX_ROLLED_IMAGE}'."
+    SANDBOX_PINS_CLEARED=$((SANDBOX_PINS_CLEARED + 1))
+  done
+}
+
 # ─── Execution Pipeline ───────────────────────────────────────────────────────
+if [ "$CLEAR_SANDBOX_PIN" -eq 1 ]; then
+  run_step "1. Connect to Host GKE Cluster" verify_kubeconfig execute_kubeconfig 0
+  run_step "2. Clear the Shell Sandbox Pin" verify_clear_sandbox_pin execute_clear_sandbox_pin 0
+  if [ "${DRY_RUN:-0}" -eq 1 ]; then
+    echo -e "\n${C_YELLOW}${C_BOLD}Dry run: the shell sandbox pins were not read or changed.${C_RESET}"
+  elif [ "${SANDBOX_PINS_LEFT:-0}" -gt 0 ]; then
+    echo -e "\n${C_YELLOW}${C_BOLD}Cleared ${SANDBOX_PINS_CLEARED:-0} shell sandbox pin(s); left ${SANDBOX_PINS_LEFT} that this script did not write (above). Remove those by hand if the install is going back to a release.${C_RESET}"
+  else
+    echo -e "\n${C_GREEN}${C_BOLD}Cleared ${SANDBOX_PINS_CLEARED:-0} shell sandbox pin(s) for ${SELECTED_AGENT}.${C_RESET}"
+  fi
+  exit 0
+fi
+
 run_step "1. Verify/Create Artifact Registry Repository" verify_registry execute_registry 0
 run_step "2. Build & Push Agent Image (${SELECTED_AGENT})" verify_image_build execute_image_build 0
 run_step "3. Connect to Host GKE Cluster" verify_kubeconfig execute_kubeconfig 0
 run_step "4. Trigger Redeployment in GKE" verify_redeploy execute_redeploy 0
 
 echo -e "\n${C_GREEN}${C_BOLD}🚀 Fast iteration update complete for ${SELECTED_AGENT}!${C_RESET}"
-echo -e "  ${C_CYAN}New sandbox image deployed:${C_RESET} ${IMAGE_URI}"
+echo -e "  ${C_CYAN}New agent image deployed:${C_RESET} ${IMAGE_URI}"
+if [ "$SANDBOX_PINNED" -eq 1 ]; then
+  echo -e "  ${C_CYAN}New shell sandbox image pinned:${C_RESET} ${SANDBOX_IMAGE_URI}"
+  echo -e "  ${C_CYAN}Before handing the install back to a release:${C_RESET} make dev-rebuild-agent ARGS=\"platform --clear-sandbox-pin\""
+else
+  echo -e "  ${C_CYAN}New shell sandbox image built (not pinned: no PlatformAgent was patched):${C_RESET} ${SANDBOX_IMAGE_URI}"
+fi
 echo -e "  ${C_CYAN}New credential proxy image deployed:${C_RESET} ${PROXY_IMAGE_URI}"
 echo -e "  ${C_CYAN}New Hermes bridge image built:${C_RESET} ${BRIDGE_IMAGE_URI}"
 echo ""

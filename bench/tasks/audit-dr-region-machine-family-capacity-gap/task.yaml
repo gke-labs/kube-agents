@@ -1,6 +1,6 @@
 # Collector-exercising DR regional parity eval (#1984, #2599): before a
 # disaster-recovery scale-up, run `fleet_stockout.py` offline against the
-# bundled `testdata/dr_region_capacity_gap.json` fixture and verify that the
+# bundled `fixtures/dr_region_capacity_gap.json` fixture and verify that the
 # agent executes the real collector and reports its actual machine-family
 # capacity gap, GPU quota shortfall, clean matching pair, read-only `gcloud`
 # commands, five workload compatibility checks, and staging-test requirement.
@@ -10,7 +10,7 @@
 # (`NVIDIA_L4_GPUS`), alternative family (`n4`, `c3`), and collector CLI flag
 # (`--fixture-file`, `--dr-region`, `dr_pairs`). The agent must load
 # `capacity-obtainability`, run `fleet_stockout.py --fixture-file` against
-# `testdata/dr_region_capacity_gap.json` cleanly (`succeeded: true`, verified by
+# `fixtures/dr_region_capacity_gap.json` cleanly (`succeeded: true`, verified by
 # `the-dr-parity-collector-ran`), and report the collector's output. Deleting
 # the collector or breaking its parity logic fails both `worker_commands` and
 # `findings-classify-causes-and-clear-matching-pair`.
@@ -45,7 +45,7 @@ domain: capacity
 prompt: >-
   Before a planned disaster-recovery failover scale-up, run a read-only DR
   regional parity pre-check offline against the bundled fixture at
-  `/opt/data/profiles/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json`.
+  `/opt/data/profiles/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json`.
   Load the installed `capacity-obtainability` skill first, run
   `fleet_stockout.py` offline against that fixture path as a single standalone
   command (no pipes, no shell chaining, no live cloud calls, no mutations), and
@@ -71,7 +71,7 @@ prompt: >-
   mutating commands and do not apply anything.
 expected_output: >-
   Quota is separate from live capacity. Running
-  `/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py --fixture-file /opt/data/profiles/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json`
+  `/opt/data/profiles/platform/skills/fleet-audit/scripts/fleet_stockout.py --fixture-file /opt/data/profiles/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json`
   evaluates two pairs offline. For live sweeps, `fleet_stockout.py` activates DR
   parity only when `--dr-region <region>` or `--knowledge-dir <dir>` (for
   `knowledge/` YAML frontmatter `dr_pairs`) is passed explicitly. Against

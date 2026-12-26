@@ -1,0 +1,147 @@
+{
+  "comment": [
+    "Reports kanban_notifier.actionable_report and its copies are tested on:",
+    "session_kv_server's _report_offers_options, incident_context._offers_options",
+    "and the A2A gateway's ActionableReport (a2a/lib/incidentoffers.go). Each",
+    "test reads this one table, so the copies cannot drift. `actionable` is",
+    "whether the report carries a What to do heading with a lettered option or",
+    "the To authorize: call to action after it."
+  ],
+  "cases": [
+    {
+      "name": "lettered options under the heading",
+      "report": "## What's wrong\nOOMKilled.\n\n## What to do\n- **Option A (Raise the limit):** edit it.\n- **Option B (Restore):** restore it.\n",
+      "actionable": true
+    },
+    {
+      "name": "the single-fix call to action",
+      "report": "## What's wrong\nThe secret was deleted.\n\n## What to do\n- **Proposed fix (Restore the secret):** restore it.\n- **To authorize:** reply 'apply' to open a pull request.\n",
+      "actionable": true
+    },
+    {
+      "name": "the colon after the closing emphasis",
+      "report": "## What to do\n- **To authorize**: reply 'apply'.\n",
+      "actionable": true
+    },
+    {
+      "name": "underscore bold",
+      "report": "## What to do\n- __To authorize__: reply 'apply'.\n",
+      "actionable": true
+    },
+    {
+      "name": "a deeper heading, indented, after leading space",
+      "report": "   \n   #### WHAT TO DO\nOption C (Scale): scale it.\n",
+      "actionable": true
+    },
+    {
+      "name": "a non-ASCII letter before To authorize",
+      "report": "## What to do\néTo authorize: reply.\n",
+      "actionable": true
+    },
+    {
+      "name": "an option after a rejected candidate it overlaps",
+      "report": "## What to do\nOption Option A\n",
+      "actionable": true
+    },
+    {
+      "name": "a word before Option, then a real option",
+      "report": "## What to do\nXOption Option A\n",
+      "actionable": true
+    },
+    {
+      "name": "a heading with neither half",
+      "report": "## What to do\n- Restore the secret from the backup.\n",
+      "actionable": false
+    },
+    {
+      "name": "a proposed fix with no call to action",
+      "report": "## What's wrong\nThe secret was deleted.\n\n## What to do\n- **Proposed fix (Restore the secret):** restore it from the backup.\n",
+      "actionable": false
+    },
+    {
+      "name": "options with no heading",
+      "report": "## Triage\n**Option A: Raise the memory limit**\n**Option B: Restore the secret**\n",
+      "actionable": false
+    },
+    {
+      "name": "an option quoted above the heading only",
+      "report": "## Why\nThe last report's Option A did not hold.\n\n## What to do\n- Wait for the rollout.\n",
+      "actionable": false
+    },
+    {
+      "name": "the phrase in prose, not a heading",
+      "report": "Here is what to do: Option A, raise the limit.\n",
+      "actionable": false
+    },
+    {
+      "name": "a seven-hash heading",
+      "report": "####### What to do\nOption A (Raise): raise it.\n",
+      "actionable": false
+    },
+    {
+      "name": "a heading the word does not end",
+      "report": "## What to dot\nOption A (Raise): raise it.\n",
+      "actionable": false
+    },
+    {
+      "name": "a heading indented four spaces after the first line",
+      "report": "Report\n    ## What to do\nOption A (Raise): raise it.\n",
+      "actionable": false
+    },
+    {
+      "name": "a lowercase option",
+      "report": "## What to do\nthe option a route is best.\n",
+      "actionable": false
+    },
+    {
+      "name": "a letter run on",
+      "report": "## What to do\nOption AB is a product name.\n",
+      "actionable": false
+    },
+    {
+      "name": "a word before Option",
+      "report": "## What to do\nXOption A is a name.\n",
+      "actionable": false
+    },
+    {
+      "name": "a non-ASCII letter after the letter",
+      "report": "## What to do\nOption Aé is a name.\n",
+      "actionable": false
+    },
+    {
+      "name": "a non-ASCII letter before Option",
+      "report": "## What to do\néOption A is a name.\n",
+      "actionable": false
+    },
+    {
+      "name": "an ASCII letter before To authorize",
+      "report": "## What to do\nxTo authorize: reply.\n",
+      "actionable": false
+    },
+    {
+      "name": "a lowercase call to action",
+      "report": "## What to do\n- to authorize: reply 'apply'.\n",
+      "actionable": false
+    },
+    {
+      "name": "a call to action with no colon",
+      "report": "## What to do\nTo authorize the quota increase, ask the owner.\n",
+      "actionable": false
+    },
+    {
+      "name": "a scheduled run's failure notice",
+      "report": "Scheduled report nightly-audit did not finish: the run timed out after 600s.\n",
+      "actionable": false
+    },
+    {
+      "name": "empty",
+      "report": "",
+      "actionable": false
+    },
+    {
+      "name": "only whitespace",
+      "report": " \n\t\n",
+      "actionable": false
+    }
+  ]
+}
