@@ -20,12 +20,20 @@ import (
 // argument, a volume, an annotation or another variable.
 //
 // The identity map is in a Secret the proxies mount and re-read
-// (profile_identities_secret.go), and the broker admits the profile audience
-// from the map's keys, so CREDENTIAL_PROXY_ALLOWED_CALLERS no longer follows
-// a binding. What is left is the map's hash, which rolls each proxy on a
-// binding until each replica's loaded generation is confirmed instead; #8155
-// then empties both lists.
+// (profile_identities_secret.go), the broker admits the profile audience from
+// the map's keys, and the operator confirms each replica's loaded map from its
+// report (proxy_profile_confirm.go), so a binding changes neither template.
+// Only a proxy in rollout fallback renders the map's hash, and rolls on a
+// binding (bindingTemplateChangesInFallback).
 var bindingTemplateChanges = map[string][]string{
+	"kube-proxy":        nil,
+	"credential broker": nil,
+}
+
+// bindingTemplateChangesInFallback is bindingTemplateChanges for proxies the
+// operator can't read (no operator namespace, so no peer on their metrics
+// ports): each is in rollout fallback, and the map's hash rolls it.
+var bindingTemplateChangesInFallback = map[string][]string{
 	"kube-proxy":        {credentialProxyProfileIdentitiesSHA256EnvVar},
 	"credential broker": {credentialProxyProfileIdentitiesSHA256EnvVar},
 }
@@ -40,11 +48,28 @@ var bindingTemplateAnnotations = map[string][]string{
 
 // Through the whole reconcile: with one AgentProfile bound and settled, binding
 // a second changes kube-proxy's and the broker's pod templates in exactly the
-// variables bindingTemplateChanges lists, and in nothing else.
+// variables bindingTemplateChanges lists, which is none, and in nothing else.
+// Where the operator can't read the proxies, each falls back to its rollout
+// and changes in bindingTemplateChangesInFallback's.
 func TestBindingAnotherProfileChangesOnlyTheListedProxyTemplateVariables(t *testing.T) {
+	for name, tc := range map[string]struct {
+		operatorNamespace string
+		changes           map[string][]string
+	}{
+		"confirmed from the replicas": {operatorNamespace: "kubeagents-system", changes: bindingTemplateChanges},
+		"in rollout fallback":         {changes: bindingTemplateChangesInFallback},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testBindingChangesOnly(t, tc.operatorNamespace, tc.changes)
+		})
+	}
+}
+
+func testBindingChangesOnly(t *testing.T, operatorNamespace string, changes map[string][]string) {
 	agent := a2aTestAgent()
 	first := testAgentProfile(agent.Namespace, "auditor")
 	r, cl, req := a2aGateTestReconciler(t, agent, profileNamespaceObject(agent), &first)
+	r.OperatorNamespace = operatorNamespace
 	ctx := context.Background()
 	settle := func() {
 		t.Helper()
@@ -81,11 +106,11 @@ func TestBindingAnotherProfileChangesOnlyTheListedProxyTemplateVariables(t *test
 	settle()
 	after := templates()
 
-	for name, listed := range bindingTemplateChanges {
+	for name, listed := range changes {
 		was, now := before[name], after[name]
 		for _, env := range listed {
 			if bindingEnvValues(was, env) == bindingEnvValues(now, env) {
-				t.Errorf("binding a profile leaves the %s's %s as it was; if it no longer changes, take it off bindingTemplateChanges", name, env)
+				t.Errorf("binding a profile leaves the %s's %s as it was; if it no longer changes, take it off the list", name, env)
 			}
 		}
 		derived := bindingTemplateAnnotations[name]
@@ -94,7 +119,7 @@ func TestBindingAnotherProfileChangesOnlyTheListedProxyTemplateVariables(t *test
 			continue
 		}
 		for _, field := range bindingTemplateDiff(strippedWas, strippedNow) {
-			t.Errorf("binding a profile changes the %s's pod template in %s, which is not on bindingTemplateChanges", name, field)
+			t.Errorf("binding a profile changes the %s's pod template in %s, which is not on the list", name, field)
 		}
 	}
 }

@@ -18,6 +18,7 @@ import (
 // writes their digests to the termination log as the operator reads them:
 // each the digest of exactly the staged data.
 func TestTheSnapshotLegStagesWhatBusHashDigests(t *testing.T) {
+	t.Parallel()
 	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(s)
 	seedBus(t, s.ClientURL(), 1)
@@ -58,6 +59,7 @@ func TestTheSnapshotLegStagesWhatBusHashDigests(t *testing.T) {
 
 // Missing flags are a usage error, not a run against nothing.
 func TestBusMigrateRefusesAnIncompleteInvocation(t *testing.T) {
+	t.Parallel()
 	var stderr bytes.Buffer
 	for _, args := range [][]string{nil, {"pin", "--server", "nats://127.0.0.1:1", "--streams", "TASKS"}, {"snapshot", "--server", "x"}, {"restore", "--server", "x", "--streams", "A", "--dir", "/tmp"}, {"bogus", "--streams", "A"}} {
 		if code := Main(context.Background(), args, &stderr); code != 2 {
@@ -153,6 +155,7 @@ func streamExists(t *testing.T, url, name string) bool {
 // file: the streams come back with their messages, and the report carries
 // the warnings and no error.
 func TestTheRestoreLegRestoresWhatTheSnapshotLegStaged(t *testing.T) {
+	t.Parallel()
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS,KV_cap")
@@ -214,6 +217,7 @@ func TestTheRestoreLegRestoresWhatTheSnapshotLegStaged(t *testing.T) {
 // Metadata changed on the staging volume after the hashing pod read it is
 // refused before anything is sent, even when its config would pass.
 func TestTheRestoreLegRefusesMetadataChangedAfterHashing(t *testing.T) {
+	t.Parallel()
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS")
@@ -236,6 +240,7 @@ func TestTheRestoreLegRefusesMetadataChangedAfterHashing(t *testing.T) {
 // A staged config outside the operator's policy (here the policy renders a
 // narrower subject list than the stream had) is refused with nothing sent.
 func TestTheRestoreLegRefusesAConfigOutsideThePolicy(t *testing.T) {
+	// Serial: asserts a 3s upper bound on elapsed wall clock time including server startup.
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS")
@@ -259,6 +264,7 @@ func TestTheRestoreLegRefusesAConfigOutsideThePolicy(t *testing.T) {
 // The report always fits the kubelet's termination message, and says how
 // many warnings it dropped.
 func TestTheRestoreReportFitsATerminationMessage(t *testing.T) {
+	t.Parallel()
 	var many []string
 	for i := 0; i < 500; i++ {
 		many = append(many, fmt.Sprintf("stream TASKS: field_%d is something; a fresh install has something else", i))
@@ -287,6 +293,7 @@ func TestTheRestoreReportFitsATerminationMessage(t *testing.T) {
 // whose finish timed out after the server built the stream) takes them as
 // done, rather than retrying a name that is in use until it fails.
 func TestTheRestoreLegTakesAStreamItAlreadyRestoredAsDone(t *testing.T) {
+	// Serial: asserts a 5s upper bound on elapsed wall clock time.
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS")
@@ -313,6 +320,7 @@ func TestTheRestoreLegTakesAStreamItAlreadyRestoredAsDone(t *testing.T) {
 // a stream already gone counts as cleared, so a second clear (a retry)
 // succeeds.
 func TestTheClearLegDeletesTheStreamsAndCanRunAgain(t *testing.T) {
+	t.Parallel()
 	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(s)
 	seedBus(t, s.ClientURL(), 1)
@@ -338,6 +346,7 @@ func TestTheClearLegDeletesTheStreamsAndCanRunAgain(t *testing.T) {
 // cut to fit and reports no warnings: a "0 warnings" entry would read as
 // drift on a restore that failed.
 func TestAnOverflowingErrorReportsNoInventedWarning(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "report")
 	if err := writeReport(p, Report{Error: strings.Repeat("x", 3*terminationMessageLimit)}); err != nil {
 		t.Fatal(err)

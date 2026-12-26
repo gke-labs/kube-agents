@@ -66,6 +66,16 @@ type Resolver struct {
 
 	// MaxDepth overrides the package bound. Zero means MaxDepth.
 	MaxDepth int
+
+	// Keys are the public keys an entry's signature is checked against
+	// (signing.go). An unsigned entry is accepted unless Gate refuses it
+	// above its sequence; a signed one is refused unless one of Keys made
+	// its signature over it at its key.
+	Keys *EntryKeys
+
+	// Gate is the signed-since gate (gate.go). Above its sequence an
+	// unsigned entry is refused; nil holds no gate.
+	Gate *SignedSinceGate
 }
 
 // Resolve walks from ref to a root and returns the leaf entry, or the rule that
@@ -172,8 +182,25 @@ func (r *Resolver) fetch(ctx context.Context, ref Ref) (Entry, error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return Entry{}, refuse("no entry at the pinned revision")
+	case errors.Is(err, ErrNotMinted):
+		return Entry{}, refuse("the entry at the pinned revision was not written by a minter")
+	case errors.Is(err, ErrBucketDrifted):
+		return Entry{}, refuse("the capability bucket's config is not the provisioned one")
 	case err != nil:
 		return Entry{}, fmt.Errorf("capability store: %w", err)
+	}
+	_, _, signed := cutSignature(b)
+	b, err = openEntry(b, ref.Key, r.Keys)
+	switch {
+	case errors.Is(err, ErrBadSignature):
+		return Entry{}, refuse("the entry's signature is not valid")
+	case err != nil:
+		return Entry{}, err
+	}
+	// openEntry accepted it, so an entry with no signature it could cut is
+	// an unsigned one.
+	if !signed && r.Gate.RefusesUnsigned(ref.Revision) {
+		return Entry{}, refuse(RuleUnsignedAboveGate)
 	}
 	var e Entry
 	if err := json.Unmarshal(b, &e); err != nil {

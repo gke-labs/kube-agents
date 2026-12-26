@@ -36,9 +36,33 @@ FAIL_ON_ONE_RUN = (
 )
 LOGS_PREFIX = "logs: "
 LOAD_PIDS_FILE = "load.pids"
+FIRST_RUN_LOG = "run-1.log"
+SECOND_RUN_LOG = "run-2.log"
+INTERRUPT_RUNS = 3
+READY_FILE = "ready"
+SIGINT_HANDLED_MARK = "handled"
+SIGINT_SLEEP_STEP_SECONDS = 0.05
+SIGINT_HANDLED_SECONDS = 30.0
 # A command that survives Ctrl-C the way go test and pytest do: it handles
-# SIGINT and exits normally, so only the script's own trap can stop the loop.
-SIGINT_HANDLED = 'trap "exit 0" INT; sleep 30'
+# SIGINT and exits 0, so only the script's own trap can stop the loop. Its
+# handler is installed before it writes READY_FILE, so the test signals no
+# earlier, and it sleeps in short steps, so the signal is never held for a long
+# sleep. It handles the signal with a handler, not by catching
+# KeyboardInterrupt: CPython 3.13 runs pending signal handlers at a loop's back
+# edge, and for `while <condition>:` it places that JUMP_BACKWARD past the
+# try's protected range, so a KeyboardInterrupt raised there escapes the
+# `except` (#10734). A handler runs wherever the signal is taken.
+SIGINT_HANDLED = (
+    "import signal, sys, time\n"
+    "def handled(*_):\n"
+    f'    print("{SIGINT_HANDLED_MARK}", flush=True)\n'
+    "    sys.exit(0)\n"
+    "signal.signal(signal.SIGINT, handled)\n"
+    f'open("{READY_FILE}", "w").close()\n'
+    f"end = time.monotonic() + {SIGINT_HANDLED_SECONDS}\n"
+    "while time.monotonic() < end:\n"
+    f"    time.sleep({SIGINT_SLEEP_STEP_SECONDS})\n"
+)
 # A command whose arguments only re-run if the summary line quotes them.
 SPACED_ARGUMENT = "a b"
 # Far above the time the script needs to notice the signal; never slept in
@@ -103,6 +127,20 @@ CHILD_OUTLIVES_LEADER = (
 # A run that records its pid, so a test that kills the script outright can end the
 # run itself afterwards: the run is a foreign command in its own process group.
 PID_THEN_EXEC_SLEEP = 'echo $$ > cmd.pid; exec sleep 30'
+# A stand-in for bash, first on the PATH, that starts a busy loop with TERM ignored and
+# runs everything else unchanged: a busy loop that a TERM did not end. bash can lose a
+# TERM that lands between its fork of a loop and its exec; the stand-in makes that loop
+# on every run. {real} is the bash that the PATH finds without the stand-in. It makes
+# the file {mark} when it starts such a loop, so a test can tell that the script still
+# starts its loops in the way the stand-in looks for.
+BUSY_LOOP_START = "while kill -0"
+BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM = (
+    "#!/bin/sh\n"
+    'case "$1:$2" in\n'
+    f'  "-c:{BUSY_LOOP_START}"*) : > {{mark}}; exec {{real}} -c "trap \'\' TERM; $2" ;;\n'
+    "esac\n"
+    'exec {real} "$@"\n'
+)
 # The script's own ceiling on busy loops.
 MAX_BUSY_LOOPS = 256
 # More busy loops than any machine should be asked for.
@@ -394,6 +432,27 @@ class RepeatUnderLoadTest(unittest.TestCase):
         for pid in pids:
             self.assertTrue(wait_until(lambda: not pid_alive(pid)), f"busy loop {pid} outlived the script")
 
+    def test_a_busy_loop_that_a_term_does_not_end_does_not_hang_the_script(self):
+        with TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            real = shlex.quote(shutil.which("bash"))
+            mark = Path(tmp) / "loop-started-with-term-ignored"
+            stand_in = BASH_WHOSE_BUSY_LOOPS_IGNORE_TERM.format(real=real, mark=shlex.quote(str(mark)))
+            add_stand_in(bin_dir, "bash", stand_in)
+            path = os.pathsep.join([str(bin_dir), os.environ["PATH"]])
+            # Without an end to the loop the script waits on it until the deadline of
+            # run_script, which then raises.
+            result = run_script(["-n", "1", *LIGHT_LOAD, "--", "true"], cwd=tmp, env={"PATH": path})
+            pids = [int(p) for p in (logs_dir(result) / LOAD_PIDS_FILE).read_text().split()]
+            ignored_term = mark.exists()
+        self.assertTrue(ignored_term, "no busy loop went through the stand-in, so none ignored TERM")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 of 1 passed under load", result.stdout)
+        self.assertTrue(pids, "the script recorded no busy-loop pids")
+        for pid in pids:
+            self.assertTrue(wait_until(lambda: not pid_alive(pid)), f"busy loop {pid} outlived the script")
+
     def test_the_go_test_result_cache_is_off_for_the_command(self):
         with TemporaryDirectory() as tmp:
             result = run_script(
@@ -461,7 +520,7 @@ class RepeatUnderLoadTest(unittest.TestCase):
     def test_an_interrupt_the_command_handles_itself_still_stops_the_script(self):
         with TemporaryDirectory() as tmp:
             proc = subprocess.Popen(
-                [str(SCRIPT), "-n", "3", *LIGHT_LOAD, "--", "bash", "-c", SIGINT_HANDLED],
+                [str(SCRIPT), "-n", str(INTERRUPT_RUNS), *LIGHT_LOAD, "--", sys.executable, "-c", SIGINT_HANDLED],
                 cwd=tmp,
                 env=dict(os.environ, TMPDIR=tmp),
                 stdout=subprocess.PIPE,
@@ -471,12 +530,12 @@ class RepeatUnderLoadTest(unittest.TestCase):
                 preexec_fn=sigint_at_its_default,
             )
             try:
-                # The first run has started once its log file exists in this run's own
-                # TMPDIR; by then the script's traps are armed.
+                # Wait until the first run's child has its SIGINT handler
+                # installed; the script armed its traps before run 1.
                 self.assertTrue(
-                    wait_until(lambda: any(Path(tmp).glob("repeat-under-load.*/run-1.log"))
+                    wait_until(lambda: (Path(tmp) / READY_FILE).exists()
                                and proc.poll() is None),
-                    "the script never started its first run",
+                    "the command never became ready",
                 )
                 os.killpg(proc.pid, signal.SIGINT)
                 self.assertTrue(wait_until(lambda: proc.poll() is not None),
@@ -490,9 +549,11 @@ class RepeatUnderLoadTest(unittest.TestCase):
                 if line.startswith(LOGS_PREFIX):
                     logs = Path(line[len(LOGS_PREFIX):].strip())
             self.assertIsNotNone(logs, stderr)
-            self.assertFalse((logs / "run-2.log").exists(), "the script went on to run 2 after Ctrl-C")
+            run_one_log = (logs / FIRST_RUN_LOG).read_text()
+            self.assertFalse((logs / SECOND_RUN_LOG).exists(), "the script went on to run 2 after Ctrl-C")
             pids = [int(p) for p in (logs / LOAD_PIDS_FILE).read_text().split()]
         self.assertEqual(proc.returncode, SIGINT_EXIT_CODE, (stdout, stderr))
+        self.assertEqual(run_one_log.split(), [SIGINT_HANDLED_MARK], (run_one_log, stderr))
         for pid in pids:
             self.assertTrue(wait_until(lambda: not pid_alive(pid)), f"busy loop {pid} outlived the script")
 

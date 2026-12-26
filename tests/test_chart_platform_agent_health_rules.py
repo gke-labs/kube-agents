@@ -35,6 +35,7 @@ _AT_RISK = {
     "KubeAgentsBrokerFailing",
     "KubeAgentsBackgroundTasksGivingUp",
     "KubeAgentsSlackDisconnected",
+    "KubeAgentsProfileTasksFailing",
 }
 _FRICTION = {
     "KubeAgentsStalledOnboarding",
@@ -47,10 +48,15 @@ _FRICTION = {
 _SCRAPE_ALERT = "KubeAgentsScrapeBroken"
 _SLACK_ALERT = "KubeAgentsSlackDisconnected"
 _A2A_METRICS_GO = _REPO_ROOT / "a2a" / "gateway" / "metrics.go"
+_PROFILE_ALERT = "KubeAgentsProfileTasksFailing"
+_PROFILE_RATIO = "kubeagents:dispatcher:profile_tasks_failed_ratio_1d"
+_PROFILE_GROUPING = "namespace, job, profile"
+_DISPATCHER_METRICS_GO = _REPO_ROOT / "a2a" / "dispatch" / "metrics.go"
+_DISPATCHER_OPERATOR_GO = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_dispatcher.go"
 # Thresholds added after the schema's required list, which the template
 # defaults instead, so `helm upgrade --reuse-values` from a release without
 # them keeps rendering.
-_OPTIONAL_THRESHOLDS = {"slackDisconnectedFor"}
+_OPTIONAL_THRESHOLDS = {"slackDisconnectedFor", "profileTasksFailedRatio", "profileTasksFailedMinTasks"}
 _READING = "kubeagents:platformagent:usage_reading:max"
 
 
@@ -133,7 +139,7 @@ class HealthRulesRenderTest(unittest.TestCase):
             if name == _SCRAPE_ALERT:
                 self.assertIn("up{", rule["expr"], name)
                 continue
-            if name == _SLACK_ALERT:
+            if name in (_SLACK_ALERT, _PROFILE_ALERT):
                 continue
             self.assertIn(_GAUGE_PREFIX, _expand(rule["expr"], records), name)
             self.assertIn(_GROUPING, rule["expr"], f"{name} does not group by the agent's labels")
@@ -212,6 +218,72 @@ class HealthRulesRenderTest(unittest.TestCase):
         self.assertIn("[5m]", rule["expr"])
         self.assertEqual("5m", yaml.safe_load((_CHART / "values.yaml").read_text())["platformAgent"]["healthRules"]["thresholds"]["slackDisconnectedFor"], "the template's default and values.yaml's must agree")
 
+    def test_the_profile_alert_reads_the_dispatchers_failures_by_its_scrape_job(self):
+        """The series and the end values are hand-copied from the dispatcher's
+        metrics.go: only its own failed_ ends count, never finished (the worker's
+        word) or a cancel or a refusal, and the job is the chart's dispatcher
+        PodMonitoring."""
+        import re
+
+        go = _DISPATCHER_METRICS_GO.read_text()
+        consts = dict(re.findall(r'^\s*(metricsNamespace|metricsSubsystem|taskEndsName)\s*=\s*"([a-z_0-9]+)"', go, re.MULTILINE))
+        series = "_".join((consts["metricsNamespace"], consts["metricsSubsystem"], consts["taskEndsName"]))
+        ends = dict(re.findall(r'^\s*(End[A-Za-z]+)\s*=\s*"([a-z_]+)"', go, re.MULTILINE))
+        failed = {v for v in ends.values() if re.fullmatch("failed_.*", v)}
+        self.assertEqual({"failed_deadline", "failed_lease", "failed_no_worker", "failed_queue_timeout", "failed_other"}, failed)
+        self.assertEqual({"finished", "canceled", "rejected"}, set(ends.values()) - failed)
+        # The dispatcher seeds every end at zero from metricsEnds; an End* left
+        # out of it would not be seeded, and its first end would be missed.
+        seeded = re.search(r"var metricsEnds = \[\]string\{([^}]*)\}", go).group(1)
+        self.assertEqual(set(ends), {n.strip() for n in seeded.split(",")}, "metricsEnds does not list every End* constant")
+        docs = _render(
+            *_ON,
+            "--set-json", "platformAgent.healthRules.thresholds.profileTasksFailedRatio=0.35",
+            "--set", "platformAgent.healthRules.thresholds.profileTasksFailedMinTasks=11",
+        )
+        agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+        job = f"{agent}-a2a-dispatcher-monitoring"
+        self.assertIn(job, {d["metadata"]["name"] for d in docs if d.get("kind") == "PodMonitoring"})
+        rules = _rules(docs)[0]
+        by = f"sum by ({_PROFILE_GROUPING})"
+        self.assertEqual(
+            f'{by} (increase({series}{{job="{job}",end=~"failed_.*"}}[1d])) / {by} (increase({series}{{job="{job}"}}[1d]))',
+            _records(rules)[_PROFILE_RATIO]["expr"],
+        )
+        rule = _alerts(rules)[_PROFILE_ALERT]
+        self.assertEqual(
+            f'{_PROFILE_RATIO} > 0.35 and on ({_PROFILE_GROUPING}) {by} (increase({series}{{job="{job}"}}[1d])) >= 11',
+            rule["expr"],
+        )
+        self.assertIn("$labels.profile", rule["annotations"]["summary"])
+
+    def test_a_thresholds_block_without_the_profile_thresholds_still_renders(self):
+        """What `--reuse-values` from an older release hands the template; the
+        template's defaults agree with values.yaml's, and an explicit 0 is kept."""
+        docs = _render(
+            *_ON,
+            "--set", "platformAgent.healthRules.thresholds.profileTasksFailedRatio=null",
+            "--set", "platformAgent.healthRules.thresholds.profileTasksFailedMinTasks=null",
+        )
+        expr = _alerts(_rules(docs)[0])[_PROFILE_ALERT]["expr"]
+        values = yaml.safe_load((_CHART / "values.yaml").read_text())["platformAgent"]["healthRules"]["thresholds"]
+        self.assertIn(f"> {values['profileTasksFailedRatio']} and", expr)
+        self.assertTrue(expr.endswith(f">= {values['profileTasksFailedMinTasks']}"), expr)
+        zero = _render(*_ON, "--set", "platformAgent.healthRules.thresholds.profileTasksFailedMinTasks=0")
+        self.assertTrue(_alerts(_rules(zero)[0])[_PROFILE_ALERT]["expr"].endswith(">= 0"))
+
+    def test_the_dispatcher_scrape_reads_the_operators_metrics_port(self):
+        """The PodMonitoring and the ServiceMonitor's Service hand-copy the port the
+        operator renders for the dispatcher (a2aDispatcherMetricsPort)."""
+        import re
+
+        port = int(re.search(r"a2aDispatcherMetricsPort\s+int32\s*=\s*(\d+)", _DISPATCHER_OPERATOR_GO.read_text()).group(1))
+        docs = _render(*_ON)
+        agent = next(d for d in docs if d.get("kind") == "PlatformAgent")["metadata"]["name"]
+        monitor = next(d for d in docs if d.get("kind") == "PodMonitoring" and d["metadata"]["name"] == f"{agent}-a2a-dispatcher-monitoring")
+        self.assertEqual({"app": f"{agent}-a2a-dispatcher"}, monitor["spec"]["selector"]["matchLabels"])
+        self.assertEqual([port], [e["port"] for e in monitor["spec"]["endpoints"]])
+
     def test_the_scrape_alert_watches_the_exec_tier_only_while_it_renders(self):
         exec_set = ["--set", "platformAgent.deployment.credentialProxy.exec.replicas=2"]
         for extra, watched in (([], False), (exec_set, True)):
@@ -274,9 +346,11 @@ class HealthRulesRenderTest(unittest.TestCase):
         `unless` matches nothing; every one names the agent labels with `on`."""
         for name, rule in _alerts(_rules(_render(*_ON))[0]).items():
             expr = rule["expr"]
+            # The profile alert's series are the dispatcher's, by profile.
+            labels = _PROFILE_GROUPING if name == _PROFILE_ALERT else f"{_GROUPING}, agent"
             for op in (" and ", " unless "):
                 for i in [j for j in range(len(expr)) if expr.startswith(op, j)]:
-                    self.assertTrue(expr.startswith(f"{op.strip()} on ({_GROUPING}, agent)", i + 1), f"{name}: `{op.strip()}` without `on (agent labels)` at {i}")
+                    self.assertTrue(expr.startswith(f"{op.strip()} on ({labels})", i + 1), f"{name}: `{op.strip()}` without `on ({labels})` at {i}")
 
     def test_increases_are_summed_and_instants_are_maxed(self):
         """An operator roll-over splits a window's increase across two pod series;
@@ -286,7 +360,10 @@ class HealthRulesRenderTest(unittest.TestCase):
         exprs = [r["expr"] for g in rules["spec"]["groups"] for r in g["rules"]]
         for expr in exprs:
             for i in [j for j in range(len(expr)) if expr.startswith("(increase(", j)]:
-                self.assertTrue(expr[: i + 1].endswith(f"sum by ({_GROUPING}, agent) ("), f"an increase not under sum by: ...{expr[max(0, i - 40):i + 30]}")
+                # The dispatcher's counter is summed by profile: a dispatcher
+                # restart splits it across two pod series as a roll-over does.
+                by = _PROFILE_GROUPING if expr.startswith("(increase(kubeagents_a2a_dispatcher_", i) else f"{_GROUPING}, agent"
+                self.assertTrue(expr[: i + 1].endswith(f"sum by ({by}) ("), f"an increase not under sum by: ...{expr[max(0, i - 40):i + 30]}")
             self.assertNotIn(f"max by ({_GROUPING}, agent) (increase(", expr)
         # The instantaneous reads: the phase, the two cluster gauges and the times.
         instants = [f'{_GAUGE_PREFIX}phase{{', 'field="clustersRegistered"', 'field="clustersMonitored"', 'field="createdTime"', 'field="lastHumanActiveTime"']

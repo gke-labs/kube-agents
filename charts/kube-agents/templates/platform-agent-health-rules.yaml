@@ -4,13 +4,14 @@ The health cohorts as Managed Prometheus rules, one Rules object per install,
 evaluated by the managed rule-evaluator against this namespace's metrics. Every
 alert reads the operator's gauges (usage_gauges.go in k8s-operator), per agent,
 by agent_namespace and agent; the ratios are recorded once and the alerts read
-the recorded series, so a dashboard and an alert see one number. Two alerts
+the recorded series, so a dashboard and an alert see one number. Three alerts
 are the exceptions: the scrape alert reads `up`, and the Slack alert reads the
 A2A gateway's own connection gauge, by its scrape job, which only the replica
 holding a Slack install's socket serves (a gateway on another
 backend, or a standby replica, serves no sample, so the alert never fires
-there). Neither carries the agent labels; the four rules below bind the
-alerts over the operator's gauges.
+there), and the profile-task alert reads the dispatcher's own task counter, by
+its scrape job and profile. None of the three carries the agent labels; the four
+rules below bind the alerts over the operator's gauges.
 
 Four rules of PromQL here, each held by tests/test_chart_platform_agent_health_rules.py:
 
@@ -21,7 +22,8 @@ Four rules of PromQL here, each held by tests/test_chart_platform_agent_health_r
   series for its staleness window without doubling a reading.
 - A recorded series carries the scoping labels the rule-evaluator appends
   (project_id, location, cluster, namespace) and an inline `max by` side does
-  not, so every `and` and `unless` matches `on (agent_namespace, agent)`.
+  not, so every `and` and `unless` matches `on (agent_namespace, agent)`, or
+  `on (namespace, job, profile)` over the dispatcher's counter.
 - A delta() or resets() runs over a `max by` recorded series, never over the
   raw gauge. The proposal fields are forge readings that fall when a
   repository leaves the managed list or a proposal is deleted, so increase()
@@ -48,7 +50,8 @@ Four rules of PromQL here, each held by tests/test_chart_platform_agent_health_r
 
 Off by default: see values.yaml. The thresholds are required rather than
 defaulted here, and the schema requires every key of the block but
-slackDisconnectedFor (defaulted below, since it came after the list), so a
+slackDisconnectedFor and the two profile-task keys (defaulted below, since
+they came after the list), so a
 --reuse-values upgrade from a release that predates them fails with a message
 rather than rendering rules at numbers this template made up. The rules read
 the operator's scrape, so enabling them without it is refused at render.
@@ -74,6 +77,23 @@ the operator's scrape, so enabling them without it is refused at render.
 {{- /* Optional, unlike the rest of the block: it postdates the schema's required list, so a --reuse-values upgrade from a release without it keeps rendering. */}}
 {{- $slackFor := $t.slackDisconnectedFor | default "5m" }}
 {{- /*
+The profile-task alert (docs/designs/profile-pod-telemetry.md, "Health
+rules"): the share of a profile's task ends in a day that the dispatcher
+failed (a lost worker, a passed deadline, no worker for a Job, a queue
+timeout), out of every
+end. Only the dispatcher's own failed_ ends count: finished is the worker's
+final renewal, whose stated outcome the dispatcher does not check, and a cancel
+or a refusal is not a failure. Its two thresholds postdate the schema's required list, so a
+--reuse-values upgrade from a release without them takes these defaults;
+hasKey keeps an explicit 0 rather than replacing it.
+*/}}
+{{- $ends := "kubeagents_a2a_dispatcher_task_ends_total" }}
+{{- $dispatcherJob := printf "%s-a2a-dispatcher-monitoring" $agent }}
+{{- $byProfile := "namespace, job, profile" }}
+{{- $profileSum := printf "sum by (%s)" $byProfile }}
+{{- $profileFailedRatio := ternary $t.profileTasksFailedRatio 0.2 (hasKey $t "profileTasksFailedRatio") }}
+{{- $profileFailedMin := ternary $t.profileTasksFailedMinTasks 5 (hasKey $t "profileTasksFailedMinTasks") }}
+{{- /*
 The Slack alert is the one window in an expression here, against the
 day-long rule below, on purpose. A token Slack rejects does not exit the
 gateway: the mux restarts the Slack backend with a backoff while the console
@@ -85,7 +105,7 @@ clears it. The cost is the young-series case: a new pod that has never
 connected can fire after `for` alone, which for a pod that never connected is
 true.
 */}}
-{{- $jobs := list (printf "%s-gateway-monitoring" $agent) (printf "%s-gateway-chat-monitoring" $agent) (printf "%s-credential-proxy-monitoring" $agent) (printf "%s-kube-proxy-monitoring" $agent) (printf "%s-a2a-gateway-monitoring" $agent) (printf "%s-curator-monitoring" $agent) (printf "%s-operator-monitoring" .Release.Name) }}
+{{- $jobs := list (printf "%s-gateway-monitoring" $agent) (printf "%s-gateway-chat-monitoring" $agent) (printf "%s-credential-proxy-monitoring" $agent) (printf "%s-kube-proxy-monitoring" $agent) (printf "%s-a2a-gateway-monitoring" $agent) $dispatcherJob (printf "%s-curator-monitoring" $agent) (printf "%s-operator-monitoring" .Release.Name) }}
 {{- /* The exec tier's scrape job, while the tier renders: an exec tier no scrape reaches is as dark as a broker. */}}
 {{- if gt (include "kube-agents.credentialProxyExecReplicas" . | int) 0 }}
 {{- $jobs = append $jobs (printf "%s-credential-proxy-exec-tier-monitoring" $agent) }}
@@ -125,6 +145,8 @@ spec:
           expr: {{ $closed }} / {{ $on }} ({{ $closed }} + {{ $on }} {{ $merged }}) unless {{ $on }} {{ $fell }}
         - record: kubeagents:platformagent:proposals_merge_rate_14d
           expr: {{ $merged }} / {{ $on }} {{ $authored }} unless {{ $on }} {{ $fell }}
+        - record: kubeagents:dispatcher:profile_tasks_failed_ratio_1d
+          expr: {{ $profileSum }} (increase({{ $ends }}{job="{{ $dispatcherJob }}",end=~"failed_.*"}[1d])) / {{ $profileSum }} (increase({{ $ends }}{job="{{ $dispatcherJob }}"}[1d]))
     - name: kubeagents-health-at-risk
       rules:
         - alert: KubeAgentsAgentDegraded
@@ -169,6 +191,13 @@ spec:
             severity: at_risk
           annotations:
             summary: "The A2A gateway of {{ "{{ $labels.namespace }}" }}/{{ $agent }} has had no Slack connection for {{ $slackFor }}, so Slack messages are not reaching the agent"
+        - alert: KubeAgentsProfileTasksFailing
+          expr: kubeagents:dispatcher:profile_tasks_failed_ratio_1d > {{ $profileFailedRatio }} and on ({{ $byProfile }}) {{ $profileSum }} (increase({{ $ends }}{job="{{ $dispatcherJob }}"}[1d])) >= {{ $profileFailedMin }}
+          for: {{ $t.ratiosFor }}
+          labels:
+            severity: at_risk
+          annotations:
+            summary: "The dispatcher of {{ "{{ $labels.namespace }}" }}/{{ $agent }} failed {{ "{{ $value | humanizePercentage }}" }} of profile {{ "{{ $labels.profile }}" }}'s tasks in a day"
     - name: kubeagents-health-friction
       rules:
         - alert: KubeAgentsStalledOnboarding

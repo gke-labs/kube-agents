@@ -11,7 +11,8 @@ platform on the ``chat_metrics`` plugin's registry, the one the plugin's
 listener serves on ``CHAT_METRICS_PORT`` and the operator's usage poller reads
 into ``status.usage.chatTurnsErroredTotal``. A failed result whose delivery
 then raises counts at the second and the first site both; that double count is
-accepted as rare.
+accepted as rare. ``load_registry`` is also the registry lookup of
+``apply_api_inbound_count.py``'s agent-API inbound count.
 
 Never raises and never imports at module load: the gateway must run as upstream
 ships it when the plugin is absent, and the registry is reached lazily, by
@@ -53,10 +54,15 @@ def _load_registry() -> Any:
         from chat_metrics import metrics  # the plugin's module, which owns REGISTRY
     except Exception as exc:  # noqa: BLE001 - a gateway without the plugin counts nothing, once logged
         _lookup_failed = True
-        LOGGER.info("chat_metrics is not importable (%s); failed turns are not counted", type(exc).__name__)
+        LOGGER.info("chat_metrics is not importable (%s); failed turns and agent-API turns are not counted", type(exc).__name__)
         return None
     _registry = metrics.REGISTRY
     return _registry
+
+
+def load_registry() -> Any:
+    """The chat_metrics registry, or None without the plugin; for other gateway patches."""
+    return _load_registry()
 
 
 def record_turn_error(source: Any) -> None:

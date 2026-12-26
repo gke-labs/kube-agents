@@ -70,6 +70,7 @@ func authorizeMigrate(svc *Service) (decision, error) {
 }
 
 func TestAnEntryBeforeItsNotAfterMintsNoJWTThatOutlivesIt(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	deadline := now.Add(10 * time.Minute)
 	svc := newNotAfterService(t, notAfterMap(deadline.Format(time.RFC3339)), now, time.Hour)
@@ -112,6 +113,7 @@ func TestAnEntryBeforeItsNotAfterMintsNoJWTThatOutlivesIt(t *testing.T) {
 }
 
 func TestAnEntryPastItsNotAfterAuthenticatesNothing(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	for name, notAfter := range map[string]time.Time{"at it": now, "after it": now.Add(-time.Second)} {
 		svc := newNotAfterService(t, notAfterMap(notAfter.Format(time.RFC3339)), now, time.Hour)
@@ -125,6 +127,7 @@ func TestAnEntryPastItsNotAfterAuthenticatesNothing(t *testing.T) {
 // pod's and its task credential's, and a field read by nothing is a limit
 // someone believes exists.
 func TestNotAfterOnANarrowedEntryRefusesTheMap(t *testing.T) {
+	t.Parallel()
 	doc := strings.Replace(profileMap, `"narrowing": "pod"`, `"narrowing": "pod", "notAfter": "2026-10-31T12:00:00Z"`, 1)
 	if doc == profileMap {
 		t.Fatal("the fixture has no pod-narrowed entry to edit")

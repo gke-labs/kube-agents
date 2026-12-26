@@ -84,7 +84,7 @@ func (g *Gateway) slackStop(ctx context.Context, rec *SessionRecord, authority A
 	}
 	if rec.CardStop != nil {
 		if !turn {
-			g.log.Info("slack stop: a card stop is already running; nothing added", "conversation", rec.Key)
+			g.log.Info("slack stop: a card stop is already running; nothing added", "conversation", rec.Key, taskAttr(rec.CardStop.TaskID), correlationAttr(rec.CardStop.CorrelationID))
 			return
 		}
 		markCardStopAgain(rec, authority)

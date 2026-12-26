@@ -608,7 +608,8 @@ class PublishGithubReleaseScriptTest(unittest.TestCase):
                 notes,
             )
             self.assertIn(
-                "- `CVE-2026-22222` in `platform-agent`: affected, no upstream fix. `No upstream fix exists.`", notes
+                "- `CVE-2026-22222` in `platform-agent`: affected, no upstream fix.\n\n  No upstream fix exists.",
+                notes,
             )
             self.assertNotIn("No OpenVEX statement applies", notes)
         finally:

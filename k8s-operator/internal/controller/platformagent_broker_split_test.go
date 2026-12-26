@@ -702,6 +702,13 @@ func TestARefusalStillReconcilesTheAgentsNetworkPolicies(t *testing.T) {
 			},
 			reason: reasonReservedServiceAccount,
 		},
+		{
+			name: "an override naming a restricted ServiceAccount",
+			mutate: func(agent *agentv1alpha1.PlatformAgent) {
+				agent.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: "cluster-admin"}
+			},
+			reason: reasonRestrictedServiceAccount,
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			agent := brokerPodAgent()
@@ -721,6 +728,12 @@ func TestARefusalStillReconcilesTheAgentsNetworkPolicies(t *testing.T) {
 			ready := meta.FindStatusCondition(updated.Status.Conditions, "Ready")
 			if ready == nil || ready.Reason != testCase.reason {
 				t.Fatalf("expected Ready=False/%s, got %+v", testCase.reason, ready)
+			}
+			// ProvenancePolicy is read fresh on every pass, refused or not:
+			// with no policy seeded here, a refusal still records it False
+			// rather than leaving it unset (or stale from an earlier pass).
+			if c := meta.FindStatusCondition(updated.Status.Conditions, platformAgentConditionProvenancePolicy); c == nil || c.Reason != provenancePolicyReasonMissing {
+				t.Errorf("the refusal left ProvenancePolicy %+v, want False/%s", c, provenancePolicyReasonMissing)
 			}
 
 			policy := &networkingv1.NetworkPolicy{}

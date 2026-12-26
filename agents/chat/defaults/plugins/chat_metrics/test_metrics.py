@@ -1231,16 +1231,75 @@ class NegativeFeedbackTest(unittest.TestCase):
 
 
 class PostMergeOutcomesGaugeTest(unittest.TestCase):
-    def test_renders_verified_deployed_and_deploy_failed(self):
-        class _FakeGauge(metrics.PostMergeOutcomesGauge):
-            def _read(self):
-                return {"verified_deployed": 4, "deploy_failed": 1}
+    """PostMergeOutcomesGauge reads GET /v1/post-merge/outcomes/counts over
+    loopback and renders both outcome series with read_age_seconds."""
 
-        registry = metrics.ChatMetrics(post_merge_outcomes=_FakeGauge())
-        exposition = registry.render()
-        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 4', exposition)
-        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 1', exposition)
-        self.assertIn('kubeagents_remediations_post_merge_outcomes_read_age_seconds 0.000', exposition)
+    def setUp(self):
+        self.ledger = _Ledger()
+        self.addCleanup(self.ledger.close)
+        env = mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": _SESSION_KV_KEY})
+        env.start()
+        self.addCleanup(env.stop)
+        self.clock = _FakeClock()
+        self.gauge = metrics.PostMergeOutcomesGauge(url=self.ledger.url, clock=self.clock)
+
+    def render(self):
+        return metrics.ChatMetrics(post_merge_outcomes=self.gauge).render()
+
+    def test_reads_and_renders_verified_deployed_and_deploy_failed(self):
+        self.ledger.body = {"verified_deployed": 4, "deploy_failed": 1}
+        exposition = self.render()
+        self.assertEqual([f"Bearer {_SESSION_KV_KEY}"], self.ledger.auth)
+        self.assertIn("# TYPE kubeagents_remediations_post_merge_outcomes gauge", exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 4\n', exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 1\n', exposition)
+        self.assertIn("# TYPE kubeagents_remediations_post_merge_outcomes_read_age_seconds gauge", exposition)
+        self.assertIn("kubeagents_remediations_post_merge_outcomes_read_age_seconds 0.000\n", exposition)
+
+    def test_missing_keys_default_to_zero(self):
+        self.ledger.body = {}
+        exposition = self.render()
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 0\n', exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 0\n', exposition)
+
+    def test_omits_family_before_first_good_read_and_keeps_last_counts_on_failure(self):
+        with self.assertLogs("hermes.plugin.chat_metrics", level="WARNING"):
+            with mock.patch.dict(os.environ, {"SESSION_KV_API_KEY": ""}):
+                self.assertIsNone(self.gauge.reading())
+                self.assertNotIn("kubeagents_remediations_post_merge_outcomes", self.render())
+            self.assertEqual([], self.ledger.auth)
+            self.ledger.status = 503
+            self.assertNotIn("kubeagents_remediations_post_merge_outcomes", self.render())
+
+        self.ledger.status = 200
+        self.ledger.body = {"verified_deployed": 3, "deploy_failed": 2}
+        exposition = self.render()
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 3\n', exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 2\n', exposition)
+        self.assertIn("kubeagents_remediations_post_merge_outcomes_read_age_seconds 0.000\n", exposition)
+
+        self.clock.now += 25.5
+        self.ledger.status = 503
+        with self.assertLogs("hermes.plugin.chat_metrics", level="WARNING"):
+            exposition = self.render()
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="verified_deployed"} 3\n', exposition)
+        self.assertIn('kubeagents_remediations_post_merge_outcomes{outcome="deploy_failed"} 2\n', exposition)
+        self.assertIn("kubeagents_remediations_post_merge_outcomes_read_age_seconds 25.500\n", exposition)
+
+    def test_rejects_malformed_payloads(self):
+        self.ledger.body = {"verified_deployed": 2, "deploy_failed": 1}
+        self.assertEqual(({"verified_deployed": 2, "deploy_failed": 1}, 0.0), self.gauge.reading())
+        for bad_body in (
+            ["not", "an", "object"],
+            {"verified_deployed": -1, "deploy_failed": 0},
+            {"verified_deployed": True, "deploy_failed": 0},
+            {"verified_deployed": "2", "deploy_failed": 0},
+            b"not-json",
+        ):
+            with self.subTest(bad_body=bad_body):
+                self.ledger.body = bad_body
+                self.clock.now += 10.0
+                self.assertEqual(({"verified_deployed": 2, "deploy_failed": 1}, self.clock.now - 1000.0), self.gauge.reading())
 
 
 if __name__ == "__main__":

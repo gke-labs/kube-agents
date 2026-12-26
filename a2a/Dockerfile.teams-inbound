@@ -17,9 +17,9 @@
 # k8s-operator/Dockerfile spells them so `make mirror-images` and the pinning
 # there cover this build too.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
-ARG DISTROLESS_VERSION=nonroot
+ARG DISTROLESS_VERSION=nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # Refuse to download a toolchain the pin above does not name (#1138).
@@ -35,12 +35,13 @@ RUN GOBIN=/usr/local/bin go install github.com/google/go-licenses/v2@${GO_LICENS
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -o /out/teams-inbound ./cmd/teams-inbound
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/teams-inbound ./cmd/teams-inbound
 # The build fails on a dependency whose license is not allowed; then the
 # license and NOTICE of each Go module in the image's binaries, Go's own, and
 # this repository's LICENSE (a2a/LICENSE, a copy of the root one that
 # tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
-# writes them for the images built from the repository root.
+# writes them for the images built from the repository root, without the
+# other license and notice files that the script adds.
 RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/teams-inbound \
       --allowed_licenses="$GO_LICENSES_ALLOWED" --ignore github.com/gke-labs/kube-agents/ \
  && CGO_ENABLED=0 GOOS=linux go-licenses save ./cmd/teams-inbound \
@@ -56,7 +57,7 @@ RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/teams-inbound \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into each of them." \
       "" \
-      "Operating system packages, their licenses and their source: https://gke-labs.github.io/kube-agents/reference/third-party-software/" \
+      "Operating system packages, their licenses and their source: https://kubeagents.dev/reference/third-party-software/" \
       > /out/licenses/README
 
 # The binary writes nothing to disk, so a static distroless base with no shell

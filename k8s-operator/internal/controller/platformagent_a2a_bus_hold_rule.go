@@ -19,7 +19,7 @@ import (
 //     readable server;
 //  2. a server moves at most one released minor line;
 //  3. a readable server above the record raises the record, which the
-//     operator never lowers;
+//     operator lowers only to a version a server ran (#9227);
 //  4. every decision in a reconcile comes from one read of the servers.
 
 // a2aBusReleasedLines are nats-server's released 2.x minor lines. 2.13 was

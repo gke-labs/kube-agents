@@ -42,6 +42,7 @@ func (c *collector) all() []*Envelope {
 // Assertion 3 (passthrough half): inbound identity and authority values reach
 // the application byte-identical, whatever a publisher put in them.
 func TestAssertion03_PassthroughBus(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -88,6 +89,7 @@ func TestAssertion03_PassthroughBus(t *testing.T) {
 // Assertion 4: a consumer on a wildcard ignores envelopes whose to names
 // another session.
 func TestAssertion04_ToFiltering(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -139,6 +141,7 @@ func TestAssertion04_ToFiltering(t *testing.T) {
 // Assertion 5: a redelivered envelope (same envelopeId) reaches the
 // application at most once.
 func TestAssertion05_Dedup(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -204,6 +207,7 @@ func TestAssertion05_Dedup(t *testing.T) {
 // Assertion 8 (size half): an envelope over the max message size fails
 // client-side with an A2A error before publish.
 func TestAssertion08_MaxMessageSize(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), func(o *natsserver.Options) {
 		o.MaxPayload = 4096
 	})
@@ -239,6 +243,7 @@ func TestAssertion08_MaxMessageSize(t *testing.T) {
 // header-width window under the max still fails with an A2A error, not a raw
 // nats.go one.
 func TestAssertion08_HeaderWidthWindow(t *testing.T) {
+	t.Parallel()
 	const maxPayload = 4096
 	s := runJetStreamServer(t, -1, t.TempDir(), func(o *natsserver.Options) {
 		o.MaxPayload = maxPayload
@@ -296,6 +301,7 @@ func TestAssertion08_HeaderWidthWindow(t *testing.T) {
 // The to-filter cannot run without knowing our own session, so an anonymous
 // durable subscription is refused rather than silently non-conforming.
 func TestSubscribeDurable_RequiresSession(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -319,6 +325,7 @@ func TestSubscribeDurable_RequiresSession(t *testing.T) {
 // at emit on the library's publish path, and terminated (never delivered) when
 // a foreign publisher injects it.
 func TestAssertion04_ToAddresseeAgreement(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -389,6 +396,7 @@ func TestAssertion04_ToAddresseeAgreement(t *testing.T) {
 // label, and only agent-card and agent-closed ride there. The spec's token
 // grammar is library-enforced on every plane, not left to the caller.
 func TestDirectoryPlanePublishGate(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	ctx := testCtx(t)
 
@@ -428,6 +436,7 @@ func TestDirectoryPlanePublishGate(t *testing.T) {
 // history, so the library refuses the disagreement at the source, like the
 // to/addressee one.
 func TestPublishTaskIDSubjectAgreement(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	ctx := testCtx(t)
 

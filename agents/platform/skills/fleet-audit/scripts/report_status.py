@@ -151,6 +151,56 @@ LATEST_KEYS = (
 # whole stream is.
 SHADOW_KEY = "shadow"
 
+# A run that stored a failure instead of a report (#5622): a helper script on
+# a profile task writes `{"outcome": "failed", "failure": {...},
+# "last_good_run": ...}` as its `latest` and ring entry when it could not do
+# its job. It is a stored run, so the stream is not `never`, and it is not a
+# report, so it is never `completed` and its counts are unknown, not zero. A
+# good run writes `"outcome": "ok"`, and an envelope with no `outcome` (every
+# fleet-audit writer) is a good run, as it was before the key existed.
+OUTCOME_KEY = "outcome"
+FAILED_OUTCOME = "failed"
+
+
+OK_OUTCOME = "ok"
+# A helper writes the failure's short names and run ids itself; the projection
+# carries one only when it is a plain token, and the free-text `detail` clipped
+# to one line, so helper-written text reaches an agent's answer bounded.
+FAILURE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+FAILURE_DETAIL_MAX = 300
+
+
+def run_failed(envelope: object) -> bool:
+    """Whether a stored run, or its projection, is a failure rather than a report."""
+    return isinstance(envelope, dict) and envelope.get(OUTCOME_KEY) == FAILED_OUTCOME
+
+
+def _token(value: object) -> str | None:
+    return value if isinstance(value, str) and FAILURE_TOKEN_RE.fullmatch(value) else None
+
+
+def _bounded_failure(value: object) -> dict | None:
+    """A failed run's `failure`, as the projection carries it: plain tokens, an
+    integer count, and `detail` on one line and clipped; anything else null."""
+    if not isinstance(value, dict):
+        return None
+    detail = value.get("detail")
+    if isinstance(detail, str):
+        detail = " ".join(detail.split())
+        if len(detail) > FAILURE_DETAIL_MAX:
+            detail = detail[: FAILURE_DETAIL_MAX - 1].rstrip() + "…"
+    else:
+        detail = None
+    runs = value.get("runs")
+    return {
+        "stage": _token(value.get("stage")),
+        "error_class": _token(value.get("error_class")),
+        "fingerprint": _token(value.get("fingerprint")),
+        "first_seen_run": _token(value.get("first_seen_run")),
+        "runs": runs if isinstance(runs, int) and not isinstance(runs, bool) else None,
+        "detail": detail,
+    }
+
 
 def stream_is_shadow(stream: dict) -> bool:
     """Whether a projected stream is a shadow run's: its newest envelope in any repository says so.
@@ -171,8 +221,32 @@ def stream_is_shadow(stream: dict) -> bool:
 # reads the envelope through `load_latest` instead. `report` is the chat report
 # the A2A gateway posts for a scheduled run (#5618): the same words the chat
 # relay posted, and its `silent` is not the run's `silent_ok`.
+# "lines" is a helper script's printed text (the weekday recap's: workload
+# names and event messages from the cluster), kept in its run record for its
+# eval case to read: a status read never carries it.
 _NEVER_PROJECTED = frozenset(
-    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report"}
+    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report", "lines"}
+)
+# The keys `_project_latest` counts from. A failed run's are dropped before it
+# counts, so its counts read null.
+_COUNTED = frozenset({"document", "new_ids", "resolved_ids", "current_ids"})
+# The keys that describe a report: what it found, the issue it published and
+# how complete it was. A failed run published no report, so they are dropped
+# too and read null, whatever the stored object carries: a row never says
+# `outcome: failed` beside `status: CLEAN` or an issue number.
+_REPORT_ONLY = frozenset(
+    {
+        "status",
+        "issue_number",
+        "issue_url",
+        "partial",
+        "coverage_gaps",
+        "prs_opened",
+        "prs_closed",
+        "silent_ok",
+        "delta_known",
+        "ledger_held_open",
+    }
 )
 
 
@@ -545,7 +619,7 @@ def liveness(
     ttl: float = INFLIGHT_TTL_S,
     error: str | None = None,
 ) -> str:
-    """Which of five states this stream is in.
+    """Which of six states this stream is in.
 
     `running` and `died` are the lease's own rule, not a second opinion: a note
     younger than the TTL holds the stream (the next `start` is refused), an
@@ -556,13 +630,17 @@ def liveness(
     The lease is read before `error`: it is the stream's, so one repository's
     unreadable file must not hide a run holding, or dead on, every repository.
     The error still rides beside it in the projection's `error` key.
+
+    A stored run whose `outcome` is `failed` (`run_failed`) is `failed`: the
+    stream ran, so it is not `never`, and what it stored is a failure, not a
+    report, so it is never `completed`.
     """
     if started is not None:
         return "running" if now_epoch - started < ttl else "died"
     if error:
         return "error"
     if latest is not None:
-        return "completed"
+        return FAILED_OUTCOME if run_failed(latest) else "completed"
     return "never"
 
 
@@ -663,18 +741,59 @@ def project_stream(
         error = error or "; ".join(unreadable)
     if strays:
         error = error or f"{', '.join(strays)}: not lower-case, so no reader opens it"
-    any_latest = None
     for repo in ids:
         entry = _project_repo(root, audit_id, repo)
         repos[repo] = entry
         error = error or (f"{repo}: {entry['error']}" if entry["error"] else None)
-        any_latest = any_latest or entry["latest"]
     return {
         "started": _project_started(started, now_epoch),
         "repos": repos,
-        "liveness": liveness(started, any_latest, now_epoch, error=error),
+        "liveness": liveness(started, _stream_latest(repos), now_epoch, error=error),
         "error": error,
     }
+
+
+def _stream_latest(repos: dict[str, dict]) -> dict | None:
+    """The run that decides the stream's liveness: a repository's failed run
+    when it is no older than every good one, else any stored run.
+
+    A good run in one repository must not make a failure in another read
+    `completed`. But nothing prunes a repository the stream stopped publishing
+    to, so a failure there that a later good run has superseded doesn't fail
+    the stream forever. A failure whose time doesn't parse is never superseded:
+    unknown is never clean. Each repository's row keeps its own `outcome`.
+    """
+    stored = [entry["latest"] for entry in repos.values() if entry["latest"] is not None]
+    good = [_record_epoch(latest.get("finished_at")) for latest in stored if not run_failed(latest)]
+    newest_good = max((at for at in good if at is not None), default=None)
+    for latest in stored:
+        if run_failed(latest):
+            at = _record_epoch(latest.get("finished_at"))
+            if at is None or newest_good is None or at >= newest_good:
+                return latest
+    for latest in stored:
+        if not run_failed(latest):
+            return latest
+    return stored[0] if stored else None
+
+
+def repo_liveness(stream: dict, repo: str | None) -> str | None:
+    """The stream's liveness as one repository reads it.
+
+    The lease and an error are the stream's, so `running`, `died`, `error`
+    and `never` stand for every repository. Between `completed` and `failed`
+    the named repository's own newest run decides: `_stream_latest` lets a
+    newer good run elsewhere supersede an older failure for the stream as a
+    whole, but not for the repository whose newest run failed. A repository
+    with no stored run yet is `never`, whatever its siblings hold.
+    """
+    state = stream.get("liveness")
+    entry = (stream.get("repos") or {}).get(repo) if repo is not None else None
+    if state not in ("completed", FAILED_OUTCOME) or not entry:
+        return state
+    if entry.get("latest") is None:
+        return "never"
+    return FAILED_OUTCOME if run_failed(entry["latest"]) else "completed"
 
 
 def _project_repo(root: str, audit_id: str, repo: str) -> dict:
@@ -950,10 +1069,20 @@ def _project_latest(envelope: dict | None) -> dict | None:
     """The last run's envelope minus the heavy keys, plus counts derived from it.
 
     Every count is guarded into null rather than a number, because a malformed
-    envelope must read as "unknown" and not as "zero findings".
+    envelope must read as "unknown" and not as "zero findings". A failed run
+    (`run_failed`) counts nothing and carries none of a report's keys
+    (`_REPORT_ONLY`), whatever else it holds: it is not a report.
     """
     if envelope is None:
         return None
+    if run_failed(envelope):
+        envelope = {
+            key: value
+            for key, value in envelope.items()
+            if key not in _COUNTED and key not in _REPORT_ONLY
+        }
+        envelope["failure"] = _bounded_failure(envelope.get("failure"))
+        envelope["last_good_run"] = _token(envelope.get("last_good_run"))
     row: dict = {key: envelope.get(key) for key in LATEST_KEYS}
     row.update(
         {
@@ -1065,6 +1194,11 @@ RUN_NAME_RE = re.compile(r"\A[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\.json\Z")
 # broker's own route refusal is `{"status": "not_found"}`, and the listener's
 # unknown route `{"error": "no such route"}`: neither is a missing file.
 LISTENER_NOT_FOUND = {"error": "not found"}
+# The listener's refusal of a seed read once one of the stream's scheduled
+# runs completed (#10820), relayed whole (audit_report_store.SEED_SUPERSEDED,
+# which a test holds equal).
+SEED_SUPERSEDED = "seed-superseded"
+LISTENER_SEED_SUPERSEDED = {"error": SEED_SUPERSEDED}
 # How much of a refusal's body is read for its `code`, `rule` or `status`.
 MAX_ANSWER_BODY_BYTES = 4096
 #: Left in a local stream directory once its envelopes are copied into the
@@ -1090,6 +1224,15 @@ class ReportStoreError(OSError):
 class ReportStoreUnavailable(ReportStoreError):
     """The store cannot be used now: no broker address or token, no answer,
     or the broker's 502, 503 or 504."""
+
+
+class SeedSuperseded(ReportStoreError):
+    """A stream's seed was read after one of the stream's scheduled runs
+    completed, publishing and saving its record (#10820): the store refuses
+    it, because the stream's current
+    record is a run's, and starting from the seed would roll the stream back.
+    current_run_record raises it when no run's record is reachable from
+    `latest` or the ring."""
 
 
 def task_credential_headers(path: str) -> dict[str, str]:
@@ -1196,11 +1339,13 @@ def read_carry_record(store: "BrokerReportStore", stream: str, repo: str) -> tup
     sake), and a record of another version (the retrospective's own) or of
     no readable shape, all read as no carry, a first run. A store that can't
     answer raises ReportStoreUnavailable: a writer must not take an outage
-    for an empty carry and write over the one there is.
+    for an empty carry and write over the one there is. A stream whose saved
+    records are none of them reachable raises SeedSuperseded, for the same
+    reason: that is a carry there is and can't be read, not no carry.
     """
     try:
         current = current_run_record(store, STATE_RECORD_PREFIX, stream, repo)
-    except ReportStoreUnavailable:
+    except (ReportStoreUnavailable, SeedSuperseded):
         raise
     except Exception:  # noqa: BLE001 -- no readable carry is a first run, never a failed one
         return None, {}
@@ -1247,9 +1392,9 @@ def task_id_from_credential() -> str | None:
     return task if isinstance(task, str) and RUN_ID_RE.match(task) else None
 
 
-# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, restated
+# task_credential.TRIGGER_ORIGIN_BUILTIN and TRIGGER_SCHEDULE_SOURCE, restated
 # stdlib-only: a trigger of this origin named `schedule/<name>` is a builtin
-# schedule's.
+# schedule's (a migrated schedule's trigger, #9880, is not).
 TASK_TRIGGER_BUILTIN_ORIGIN = "builtin"
 TASK_TRIGGER_SCHEDULE_PREFIX = "schedule/"
 
@@ -1337,10 +1482,15 @@ def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, r
     first. A run that died before `finish` wrote no ring entry, so it never
     moves the baseline, whatever record it saved; a run whose save failed is
     passed over for the one before it. Failing every run, the shell's one-time
-    seed. None only when no run of this stream has published either: a first
-    run. A stream whose runs published and none saved a record, with no seed,
-    raises ReportStoreError, because a run from no state would announce every
-    held finding resolved. A store that can't answer raises, as every read does.
+    seed, while no scheduled run of the stream has completed (#10820). None only
+    when no run of this stream has published either: a first run. A stream
+    whose runs published and none saved a record, with no seed, raises
+    ReportStoreError, because a run from no state would announce every held
+    finding resolved. A stream one of whose scheduled runs completed, with no
+    run's record reachable from `latest` or the ring, raises SeedSuperseded
+    (the store refuses its seed), for the same reason: never the seed, never a
+    first run.
+    A store that can't answer raises, as every read does.
     """
     stamp = f"{REPORT_WRITER_BUILTIN}:{audit_id}:"
 
@@ -1364,7 +1514,15 @@ def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, r
         data = store.read_run_record(prefix, audit_id, repo, run)
         if data is not None:
             return run, data
-    data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    try:
+        data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    except SeedSuperseded:
+        raise SeedSuperseded(
+            f"{audit_id}: one of this stream's scheduled runs completed, and no scheduled run's {prefix}record "
+            "is reachable from latest or the ring: its seed no longer applies, and starting from no state would "
+            "read every held finding as resolved",
+            409,
+        ) from None
     if data is not None:
         return SEED_RUN, data
     if published:
@@ -1438,6 +1596,8 @@ class BrokerReportStore(str):
         detail = _answer_detail(answer)
         if status == 404 and answer == LISTENER_NOT_FOUND:
             raise FileNotFoundError(f"the report store has no {where}")
+        if status == 409 and answer == LISTENER_SEED_SUPERSEDED:
+            raise SeedSuperseded(f"the report store refused {where}: one of this stream's scheduled runs completed", status)
         if status in UNAVAILABLE_STATUSES or 300 <= status < 400 or status == 404:
             # Only the listener's own "not found", relayed whole, is a missing
             # file. Any other 404 is the broker refusing the route (`not_found`,

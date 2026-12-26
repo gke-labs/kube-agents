@@ -18,6 +18,7 @@ import (
 )
 
 func TestSubmitSubjectRoundTrips(t *testing.T) {
+	t.Parallel()
 	subject := TaskSubmitSubject("cluster-agent", "read", SubmitKindChild, "task-1")
 	if subject != "a2a.submit.cluster-agent.read.child.task-1" {
 		t.Fatalf("TaskSubmitSubject = %q", subject)
@@ -56,6 +57,7 @@ func submission(t *testing.T, from Party, taskID, profile string) *Envelope {
 // The gateway submits as itself, including a child it mints for the same
 // profile; everything else that disagrees with the tokens is refused.
 func TestSubmitSubjectAgreement(t *testing.T) {
+	t.Parallel()
 	const profile, taskID = "cluster-agent", "task-1"
 	subject := TaskSubmitSubject(profile, "read", SubmitKindTop, taskID)
 	gateway := Party{Session: "gateway", AgentType: "a2a-gateway"}
@@ -101,6 +103,7 @@ func TestSubmitSubjectAgreement(t *testing.T) {
 // kind)'s submissions, Session the profile, the gateway named as submitter.
 // The gateway's submission is delivered; another writer's is not.
 func TestASubmissionIsDeliveredOnlyFromTheSubmitter(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionProfileSubmitStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -150,6 +153,7 @@ func TestASubmissionIsDeliveredOnlyFromTheSubmitter(t *testing.T) {
 // Publishing checks the submission subject's tokens and its agreement at the
 // source, as it does every task subject's.
 func TestPublishChecksASubmissionSubject(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionProfileSubmitStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -186,6 +190,7 @@ func TestPublishChecksASubmissionSubject(t *testing.T) {
 // profile's five-token `…in` subjects takes it, while no submission is
 // stored on TASKS at all.
 func TestSubmissionsAndFollowUpsReachDifferentConsumers(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	provisionProfileSubmitStream(t, clientURL(s))

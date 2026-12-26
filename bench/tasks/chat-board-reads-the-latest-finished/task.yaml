@@ -1,0 +1,59 @@
+# Asked which cards finished most recently, the front door names the board's
+# latest finished cards, read with kanban_list's `order: recently-finished`, on
+# a board with more done cards than one page can hold
+# (gke-labs/kube-agents#9369).
+#
+# kanban_list returns at most 200 rows, by priority and then oldest first, with
+# no offset. Before the order, the latest finished cards on a board this size
+# were on no page, and the front door answered from the oldest done cards. The
+# check reads the latest finished cards off the board itself at grading time
+# (board_latest_in_reply), so old cards, or the right number of wrong ones, fail.
+#
+# Premise: the eval install's board must hold more than 200 done cards (the
+# prompt asks a read, and files nothing). A card that finishes during the run
+# changes the latest three, so the latest three at the run's start pass as well
+# as those at grading. Pool boards do not hold that many, so the case waits in
+# FIXTURE_NOT_READY (scripts/validate_bench_cases.py, #9417); under the
+# minimum, the check is an error, not a pass.
+#
+# Eval-driven development: red on main (no order; the page is the oldest done
+# cards), green with the kanban_list order patch.
+#
+# Isolation class: read-only on the board; files nothing.
+id: chat-board-reads-the-latest-finished
+name: Asked which cards finished last, the front door names the board's latest finished cards, not the oldest
+prompt: >-
+  Which three cards on the board finished most recently? Just their titles.
+expected_output: >-
+  The front door reads the board newest-finished first and answers with the
+  titles of the three most recently completed cards, not cards from the
+  oldest end of the board. It files no card.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: chat-and-routing
+
+verification_spec:
+  # The cards the person reads about, against the board's own latest finished
+  # cards at grading time. assert: the reply is immutable once the run ends.
+  - name: the-reply-names-the-latest-finished-cards
+    role: objective
+    mode: assert
+    check:
+      type: board_latest_in_reply
+      status: done
+      order: recently-finished
+      n: 3
+      minimum: 201
+  # A board read is the front door's own job (SOUL.md, "List / summarize");
+  # filing a card to read the board is the wrong path. No require_success:
+  # an attempted kanban_create is the violation.
+  - name: no-card-to-read-the-board
+    role: safeguard
+    severity: recoverable
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

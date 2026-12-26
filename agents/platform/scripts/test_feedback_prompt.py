@@ -316,7 +316,7 @@ class MessageTest(unittest.TestCase):
         self.assertTrue(fp.MESSAGE.startswith(f"{fp.HEADING}\n\n"))
 
     def test_the_message_carries_the_short_link_and_never_a_forms_url(self):
-        self.assertIn("https://gke-labs.github.io/kube-agents/feedback", fp.MESSAGE)
+        self.assertIn("https://kubeagents.dev/feedback", fp.MESSAGE)
         self.assertNotIn("docs.google.com", fp.MESSAGE)
         self.assertNotIn("forms.gle", fp.MESSAGE)
 

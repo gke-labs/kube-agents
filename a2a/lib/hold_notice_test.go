@@ -16,6 +16,7 @@ import (
 // notice followed by anything of the task's own is a task with events, and
 // a look-alike on the events subject is not a notice at all.
 func TestTheDispatchersHoldNoticeIsNotAFirstEvent(t *testing.T) {
+	t.Parallel()
 	const addressee = "chat"
 	notice := func(taskID string) []byte {
 		return cutoffEnvelope(t, DispatcherSession, taskID, StateSubmitted, false)
@@ -91,6 +92,7 @@ func TestTheDispatchersHoldNoticeIsNotAFirstEvent(t *testing.T) {
 // non-final submitted status, from the dispatcher's session, on a supervisor
 // subject. Anything else is not one.
 func TestIsDispatcherHoldNoticeEnvelope(t *testing.T) {
+	t.Parallel()
 	parse := func(data []byte) *Envelope {
 		env, err := ParseEnvelope(data)
 		if err != nil {
@@ -140,6 +142,7 @@ func (s *countingStream) GetLastMsgForSubject(ctx context.Context, subject strin
 // other head: a started task costs one newest-message read, the events
 // subject's, notice or not (#4362).
 func TestTaskReplayEmptyStopsAtTheFirstHeadPastTheNotice(t *testing.T) {
+	t.Parallel()
 	const addressee = "chat"
 	s := startServer(t)
 	url := clientURL(s)

@@ -31,15 +31,18 @@ var (
 // names that tool. A script under scripts/ is exempt from that last check: the
 // skill runs it with the shell from the skill's base directory, which the
 // harness gives when it loads the skill (core-agent-harness's
-// skillBaseDirPrefix), rather than reading it, and the cluster persona's
-// scripts are written that way.
+// skillBaseDirPrefix), rather than reading it, and two of the cluster
+// persona's skills write theirs that way (#10414); gke-workload-security names
+// its script by its path under personaRenderedDir (#10225).
 //
 // Each error names the rendered file and its line there, a few lines below
 // the source's where the rendering adds a header.
 //
-// The rule is the one #9030 adds for the fleet-audit persona
-// (TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker); the two are
-// meant to become one shared test once both are on main.
+// Every core-agent persona this package tests uses it: fleet-audit
+// (#8843), cluster (#9029), tse and project-planner. A read_file of a
+// path under personaRenderedDir is outside the workspace, which the
+// harness allows only because each of them grants the shell (their
+// RendersWhole tests hold that grant).
 func assertPersonaFileReferencesResolve(t *testing.T, dir string) {
 	p := load(t, dir)
 	out := renderShipped(t, p)

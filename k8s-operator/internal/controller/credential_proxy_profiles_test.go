@@ -68,8 +68,8 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 		t.Errorf("A2A_TASK_SIGNING_PUBLIC_KEYS = %q, want the task-signing public key", got)
 	}
 	// The map is in the Secret the broker mounts, at the path the variable
-	// names; the variable beside it is the map's hash, which rolls the broker
-	// on a binding.
+	// names. The map's hash is rendered only for a broker in rollout
+	// fallback, where it rolls the broker on a binding.
 	if _, ok := brokerEnvValue(env, credentialProxyProfileIdentitiesEnvVar); ok {
 		t.Errorf("%s is rendered: the map is the Secret's", credentialProxyProfileIdentitiesEnvVar)
 	}
@@ -77,8 +77,19 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 		t.Errorf("%s = %q, want %q", credentialProxyProfileIdentitiesFileEnvVar, got, profileIdentitiesFilePath())
 	}
 	raw := profileBrokerConfig().identitiesJSON()
-	if got, _ := brokerEnvValue(env, credentialProxyProfileIdentitiesSHA256EnvVar); got != profileIdentitiesSHA256(profileBrokerConfig()) || len(got) != 64 {
-		t.Errorf("%s = %q, want the map's hex SHA-256", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	if got, ok := brokerEnvValue(env, credentialProxyProfileIdentitiesSHA256EnvVar); ok {
+		t.Errorf("%s = %q on a broker the operator confirms from its replicas; a binding would roll it", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	}
+	pinned := profileBrokerConfig()
+	pinned.Rollout = map[string]bool{proxyNameCredentialProxy: true}
+	pinnedEnv := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, pinned)
+	if got, _ := brokerEnvValue(pinnedEnv, credentialProxyProfileIdentitiesSHA256EnvVar); got != profileIdentitiesSHA256(pinned) || len(got) != 64 {
+		t.Errorf("in rollout fallback, %s = %q, want the map's hex SHA-256", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	}
+	kubeProxyOnly := profileBrokerConfig()
+	kubeProxyOnly.Rollout = map[string]bool{proxyNameKubeProxy: true}
+	if got, ok := brokerEnvValue(buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, kubeProxyOnly), credentialProxyProfileIdentitiesSHA256EnvVar); ok {
+		t.Errorf("with only kube-proxy in rollout fallback, the broker renders %s = %q", credentialProxyProfileIdentitiesSHA256EnvVar, got)
 	}
 	var identities map[string]map[string]string
 	if err := json.Unmarshal([]byte(raw), &identities); err != nil {
@@ -306,5 +317,74 @@ func TestTheReadingsSweepSwitchReachesTheBrokerFromTheCR(t *testing.T) {
 	}
 	if n := brokerEnvCount(env, "CREDENTIAL_PROXY_VCS_READINGS"); n != 1 {
 		t.Errorf("CREDENTIAL_PROXY_VCS_READINGS rendered %d times, want 1", n)
+	}
+}
+
+// An install turns the broker's shared proposal listing off the same way, so
+// its name has to stay out of the reserved set too.
+func TestTheProposalListingSwitchReachesTheBrokerFromTheCR(t *testing.T) {
+	const name = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{{Name: name, Value: "off"}},
+	}
+	env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	if got, ok := brokerEnvValue(env, name); !ok || got != "off" {
+		t.Errorf("%s = %q (present %v), want off from spec.deployment.env", name, got, ok)
+	}
+	if n := brokerEnvCount(env, name); n != 1 {
+		t.Errorf("%s rendered %d times, want 1", name, n)
+	}
+}
+
+// Unset, and with the readings sweep off, the listing is on only when the
+// incident count runs: the opt-in on and a pull request limit set. The broker
+// learns both from the same spec.deployment.env entries the agent reads, so
+// both names have to reach the broker too.
+func TestTheIncidentCountSettingsReachTheBrokerFromTheCR(t *testing.T) {
+	settings := map[string]string{
+		"INCIDENT_TRIAGE_OPEN_PULL_REQUEST":      "true",
+		"INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS": "5",
+	}
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+	for name, value := range settings {
+		agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{Name: name, Value: value})
+	}
+	env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	for name, want := range settings {
+		if got, ok := brokerEnvValue(env, name); !ok || got != want {
+			t.Errorf("%s = %q (present %v), want %s from spec.deployment.env", name, got, ok, want)
+		}
+		if n := brokerEnvCount(env, name); n != 1 {
+			t.Errorf("%s rendered %d times, want 1", name, n)
+		}
+	}
+}
+
+// The agent container gets these two names only as literal entries, so a
+// valueFrom entry must not reach the broker either: it would keep a listing
+// for a count the agent never runs.
+func TestAValueFromIncidentCountSettingDoesNotReachTheBroker(t *testing.T) {
+	names := []string{"INCIDENT_TRIAGE_OPEN_PULL_REQUEST", "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"}
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+	for _, name := range names {
+		agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{
+			Name: name,
+			ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "incident-settings"}, Key: name,
+			}},
+		})
+	}
+	broker := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	sandbox := safeSandboxEnvOverrides(agent.Spec.Deployment.Env)
+	for _, name := range names {
+		if n := brokerEnvCount(broker, name); n != 0 {
+			t.Errorf("%s reached the broker %d times from a valueFrom entry, want 0", name, n)
+		}
+		if n := brokerEnvCount(sandbox, name); n != 0 {
+			t.Errorf("%s reached the agent %d times from a valueFrom entry, want 0", name, n)
+		}
 	}
 }

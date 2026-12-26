@@ -276,12 +276,13 @@ def _default_runner(env: dict[str, str] | None, timeout: int) -> Runner:
 def gcloud_supports_dns_endpoint(run: Runner | None = None) -> bool:
     """Does the gcloud on PATH understand `--dns-endpoint`?
 
-    The agent image installs an unpinned `google-cloud-cli` from apt, so this is
-    always true there. It is asked because the same helpers run from
-    `scripts/installer/common.sh` on an operator's workstation, where gcloud
-    is whatever they happen to have; an unrecognised flag is a hard argparse
-    failure, which would turn "we could have used a better endpoint" into "the
-    install stopped".
+    The agent's gcloud is the credential proxy image's, which `ARG
+    GCLOUD_VERSION` in `deploy/docker/Dockerfile` pins to a release that has
+    the flag, so this is true there. It is asked because the same helpers run
+    from `scripts/installer/common.sh` on an operator's workstation, where
+    gcloud is whatever they happen to have; an unrecognised flag is a hard
+    argparse failure, which would turn "we could have used a better endpoint"
+    into "the install stopped".
     """
     global _support_cache
     if _support_cache is not None:

@@ -10,6 +10,7 @@ package lib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -19,18 +20,20 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 )
 
 // clusterSize is the cluster an install runs (R3).
 const clusterSize = 3
 
-// clusterStartAttempts is how many clusters startCluster starts, each on
-// fresh route ports, before a server that never binds its route port fails
-// the test.
+// clusterStartAttempts is how many clusters startCluster and startBusCluster
+// start, each on fresh route ports, before a server that never binds its route
+// port fails the test.
 const clusterStartAttempts = 3
 
-// serverReadyTimeout is how long tryStartCluster waits for each server to
-// listen.
+// serverReadyTimeout is how long tryStartCluster and tryStartBusServer wait
+// for each server to listen.
 const serverReadyTimeout = 10 * time.Second
 
 // clusterRouteTimeout is how long tryStartCluster waits for every server in
@@ -38,15 +41,23 @@ const serverReadyTimeout = 10 * time.Second
 const clusterRouteTimeout = 10 * time.Second
 
 // clusterTestTimeout bounds the full cross-route hand-back test across R3
-// stream/consumer Raft setup and all delivery rounds.
-const clusterTestTimeout = 90 * time.Second
+// stream/consumer Raft setup and all delivery rounds on external binaries.
+const clusterTestTimeout = 3 * time.Minute
 
-// clusterMetaWaitTimeout is how long the cluster test waits for JetStream
-// R3 stream and consumer leader election.
+// clusterMetaWaitTimeout is how long embedded cluster tests using testCtx
+// (30s, such as TestEphemeralCreatesAnswerWithAServerDown) wait for JetStream
+// R3 stream leader election.
 const clusterMetaWaitTimeout = 20 * time.Second
 
-// clusterStreamAttemptTimeout bounds a single R3 stream or consumer API
-// call while waiting for Raft leader election under load.
+// clusterSetupTimeout is the setup budget in
+// TestHeldStopHandsBackAtOnceAcrossAClusterRoute for JetStream R3 stream
+// creation, durable consumer leader election, and follower cross-route pull
+// readiness inside its 3-minute clusterTestTimeout.
+const clusterSetupTimeout = 60 * time.Second
+
+// clusterStreamAttemptTimeout bounds a single R3 stream, consumer, or
+// follower pull-readiness RPC while waiting for Raft and route convergence
+// under load.
 const clusterStreamAttemptTimeout = 5 * time.Second
 
 // clusterHandBackRounds is how many cross-route SubscribeHeld/Stop hand-offs
@@ -54,8 +65,9 @@ const clusterStreamAttemptTimeout = 5 * time.Second
 const clusterHandBackRounds = 50
 
 // clusterHandBackWait bounds how long a round waits for cross-route
-// redelivery or subscription drain after Stop.
-const clusterHandBackWait = 5 * time.Second
+// redelivery or subscription drain after Stop (one quarter of the 1-minute
+// AckWait that detects a failed give-back).
+const clusterHandBackWait = 15 * time.Second
 
 // clusterTasksSubjects and clusterTasksMaxAge match the TASKS stream
 // configuration used by held-delivery tests.
@@ -64,12 +76,35 @@ const (
 	clusterTasksMaxAge   = 72 * time.Hour
 )
 
-// clusterProfile, clusterTaskID, and clusterConsumerAckWait configure the
-// durable consumer and test message for the cross-route hand-back test.
+// clusterProfile, clusterTaskID, clusterConsumerAckWait, and client name
+// constants configure the durable consumer and test connections for the
+// cross-route hand-back test.
 const (
-	clusterProfile         = "cluster"
-	clusterTaskID          = "task-cluster"
-	clusterConsumerAckWait = time.Minute
+	clusterProfile          = "cluster"
+	clusterTaskID           = "task-cluster"
+	clusterConsumerAckWait  = time.Minute
+	clusterRequesterName    = "requester"
+	clusterHolderNamePrefix = "holder-"
+)
+
+// clusterConsumerNextSubjectFmt, clusterPullNoWaitPayload,
+// clusterPullStatusHeader, and clusterPullNoMsgsStatus probe follower-to-leader
+// pull readiness before round 0 submits the task.
+const (
+	clusterConsumerNextSubjectFmt = "$JS.API.CONSUMER.MSG.NEXT.%s.%s"
+	clusterPullNoWaitPayload      = `{"batch":1,"no_wait":true}`
+	clusterPullStatusHeader       = "Status"
+	clusterPullNoMsgsStatus       = "404"
+)
+
+// Loopback listener and error-matching constants for the route-port collision
+// retry tests.
+const (
+	clusterLoopbackNet        = "tcp"
+	clusterLoopbackAnyPort    = "127.0.0.1:0"
+	clusterRetryMinAttempts   = 2
+	clusterSampleBindErrText  = "Error listening on router port: listen tcp 127.0.0.1:24222: bind: address already in use"
+	clusterSampleOtherErrText = "[FTL] Can't start JetStream: storage directory not writable"
 )
 
 func freePort(t *testing.T) int {
@@ -175,6 +210,7 @@ func tryStartCluster(t *testing.T, pick func(*testing.T) int) ([]*natsserver.Ser
 // upgrade stops binding the client listener first, this test fails rather
 // than the flake coming back under another message.
 func TestStartClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
+	t.Parallel()
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -200,10 +236,63 @@ func TestStartClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
 	}
 }
 
+// TestStartBusClusterStartsAgainWhenARoutePortIsTaken verifies that
+// startBusClusterOn shuts down a partial cluster and retries on fresh ports
+// when a route port is held (running embedded under go test ./lib/, and
+// against the external binary when A2A_BUS_NATS_SERVER_BIN is set locally),
+// and checks isBusAddressInUse's child-process exit matching directly without
+// invoking bustest.StartProcess during embedded runs.
+func TestStartBusClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
+	held, err := net.Listen(clusterLoopbackNet, clusterLoopbackAnyPort)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer held.Close()
+	heldPort := held.Addr().(*net.TCPAddr).Port
+
+	attempts := 0
+	pick := func(tb testing.TB, n int) []int {
+		tb.Helper()
+		attempts++
+		ports := bustest.FreePorts(tb, n)
+		if attempts == 1 {
+			ports[n-1] = heldPort
+		}
+		return ports
+	}
+	servers := startBusClusterOn(t, pick)
+	if attempts < clusterRetryMinAttempts {
+		t.Fatalf("picked %d port sets, want at least %d: the cluster with the held port was not started again", attempts, clusterRetryMinAttempts)
+	}
+	for _, s := range servers {
+		if got := s.ClusterPort(); got == 0 || got == heldPort {
+			t.Fatalf("nats-server %s route port = %d, want bound on a port other than held port %d", s.Name(), got, heldPort)
+		}
+		if got := s.NumRoutes(); got != clusterSize-1 {
+			t.Fatalf("nats-server %s holds %d routes, want %d", s.Name(), got, clusterSize-1)
+		}
+	}
+
+	if !isBusAddressInUse(fmt.Errorf("%w: %s", bustest.ErrExited, clusterSampleBindErrText)) {
+		t.Fatal("isBusAddressInUse did not match an ErrExited address-in-use error")
+	}
+	if isBusAddressInUse(errors.New(clusterSampleBindErrText)) {
+		t.Fatal("isBusAddressInUse matched an error not wrapped in bustest.ErrExited")
+	}
+	if isBusAddressInUse(fmt.Errorf("%w: %s", bustest.ErrExited, clusterSampleOtherErrText)) {
+		t.Fatal("isBusAddressInUse matched a non-bind startup error")
+	}
+}
+
 func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
+	t.Parallel()
 	servers := startBusCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), clusterTestTimeout)
 	t.Cleanup(cancel)
+	setupCtx, cancelSetup := context.WithTimeout(ctx, clusterSetupTimeout)
+	defer cancelSetup()
+	setupDeadline := time.Now().Add(clusterSetupTimeout)
+
 	admin, err := nats.Connect(servers[0].ClientURL())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -213,37 +302,42 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	waitFor(t, clusterMetaWaitTimeout, "a JetStream meta leader", func() bool {
-		sctx, cancel := context.WithTimeout(ctx, clusterStreamAttemptTimeout)
-		defer cancel()
+	waitFor(t, time.Until(setupDeadline), "a JetStream meta leader", func() bool {
+		sctx, scancel := context.WithTimeout(setupCtx, clusterStreamAttemptTimeout)
 		_, err := js.CreateOrUpdateStream(sctx, jetstream.StreamConfig{
 			Name: TasksStream, Subjects: []string{clusterTasksSubjects}, Retention: jetstream.LimitsPolicy,
 			MaxAge: clusterTasksMaxAge, Replicas: clusterSize,
 		})
+		scancel()
 		return err == nil
 	})
-	req, err := Connect(ctx, servers[0].ClientURL(), WithName("requester"))
+	req, err := Connect(ctx, servers[0].ClientURL(), WithName(clusterRequesterName))
 	if err != nil {
 		t.Fatalf("Connect requester: %v", err)
 	}
 	t.Cleanup(req.Close)
 	h := &heldHarness{t: t, ctx: ctx, req: req, profile: clusterProfile, url: servers[0].ClientURL()}
 	var ci *jetstream.ConsumerInfo
-	waitFor(t, clusterMetaWaitTimeout, "a consumer leader", func() bool {
-		cctx, cancel := context.WithTimeout(ctx, clusterStreamAttemptTimeout)
-		defer cancel()
+	waitFor(t, time.Until(setupDeadline), "a consumer leader", func() bool {
 		c := h.cfg()
-		if err := req.EnsureHeldConsumer(cctx, HeldConsumerConfig{
+		ectx, ecancel := context.WithTimeout(setupCtx, clusterStreamAttemptTimeout)
+		err := req.EnsureHeldConsumer(ectx, HeldConsumerConfig{
 			Stream: c.Stream, Durable: c.Durable, FilterSubject: c.Subject,
 			MaxAckPending: 1, AckWait: clusterConsumerAckWait,
-		}); err != nil {
-			return false
-		}
-		cons, err := js.Consumer(cctx, TasksStream, c.Durable)
+		})
+		ecancel()
 		if err != nil {
 			return false
 		}
-		info, err := cons.Info(cctx)
+		lctx, lcancel := context.WithTimeout(setupCtx, clusterStreamAttemptTimeout)
+		cons, err := js.Consumer(lctx, TasksStream, c.Durable)
+		lcancel()
+		if err != nil {
+			return false
+		}
+		ictx, icancel := context.WithTimeout(setupCtx, clusterStreamAttemptTimeout)
+		info, err := cons.Info(ictx)
+		icancel()
 		if err != nil || info.Cluster == nil || info.Cluster.Leader == "" {
 			return false
 		}
@@ -261,7 +355,7 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 		if s.Name() == ci.Cluster.Leader {
 			continue
 		}
-		c, err := Connect(ctx, s.ClientURL(), WithName("holder-"+s.Name()))
+		c, err := Connect(ctx, s.ClientURL(), WithName(clusterHolderNamePrefix+s.Name()))
 		if err != nil {
 			t.Fatalf("Connect holder: %v", err)
 		}
@@ -271,7 +365,22 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 	if len(holders) != clusterSize-1 {
 		t.Fatalf("leader %q not among the servers", ci.Cluster.Leader)
 	}
-	h.submit(clusterTaskID)
+	pullSubject := fmt.Sprintf(clusterConsumerNextSubjectFmt, h.cfg().Stream, h.cfg().Durable)
+	for _, holder := range holders {
+		waitFor(t, time.Until(setupDeadline), "follower cross-route consumer pull readiness", func() bool {
+			nc, _ := holder.conn()
+			if nc == nil {
+				return false
+			}
+			pctx, pcancel := context.WithTimeout(setupCtx, clusterStreamAttemptTimeout)
+			msg, err := nc.RequestWithContext(pctx, pullSubject, []byte(clusterPullNoWaitPayload))
+			pcancel()
+			return err == nil && msg != nil && msg.Header.Get(clusterPullStatusHeader) == clusterPullNoMsgsStatus
+		})
+	}
+	cancelSetup()
+
+	h.submit(clusterTaskID, WithResend(), ResendOnNoResponders())
 	for round := 0; round < clusterHandBackRounds; round++ {
 		held := make(chan struct{}, 1)
 		sub, err := holders[round%2].SubscribeHeld(ctx, h.cfg(), func(ctx context.Context, d Delivery) {
@@ -288,7 +397,7 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 		case <-held:
 		case <-time.After(clusterHandBackWait):
 			sub.Stop()
-			t.Fatalf("round %d: the task wasn't handed back within 5s of the last holder's stop (AckWait is a minute)", round)
+			t.Fatalf("round %d: the task wasn't handed back within %s of the last holder's stop (AckWait is %s)", round, clusterHandBackWait, clusterConsumerAckWait)
 		}
 		sub.Stop()
 		wctx, cancel := context.WithTimeout(ctx, clusterHandBackWait)

@@ -334,6 +334,7 @@ PLANNER_FIX_FILES = (
     "knowledge/lesson/LES-2026-901.md",
     "knowledge/lesson/LES-2026-902.md",
     "knowledge/lesson/LES-2026-903.md",
+    "bench/planner-eval/plan-gate.md",
 )
 
 
@@ -429,7 +430,7 @@ class PlantedStackFileTest(unittest.TestCase):
         pl_spec.loader.exec_module(pl_plant)
         self.assertEqual(pl_plant.MANAGED_BY_KEY, helper.STACK_LABEL_KEY)
         self.assertEqual(pl_plant.MANAGED_BY, helper.STACK_LABEL_VALUE)
-        self.assertEqual(PLANNER_FIX_FILES, pl_plant.ALL_LESSON_PATHS)
+        self.assertEqual(PLANNER_FIX_FILES, (*pl_plant.ALL_LESSON_PATHS, pl_plant.GATE_PATH))
 
 
 KCC_PLANTED = "clusters/seeded-a/provisioning/pinned-inference-pool.yaml"

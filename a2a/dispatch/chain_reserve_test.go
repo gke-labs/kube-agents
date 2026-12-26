@@ -26,12 +26,14 @@ func chainEnv(t *testing.T, backend string) *lib.Envelope {
 }
 
 func TestAChildBelowATriggersRunIsAnUnattendedChains(t *testing.T) {
+	t.Parallel()
 	if !unattendedChainChild(lib.SubmitKindChild, chainEnv(t, capability.TriggerRequesterBackend)) {
 		t.Error("a child whose requester is the trigger's read as an interactive chain's")
 	}
 }
 
 func TestAPersonsChildAndEveryTopLevelTaskAreNot(t *testing.T) {
+	t.Parallel()
 	if unattendedChainChild(lib.SubmitKindChild, chainEnv(t, "slack")) {
 		t.Error("a person's child read as an unattended chain's")
 	}
@@ -53,6 +55,7 @@ func TestAPersonsChildAndEveryTopLevelTaskAreNot(t *testing.T) {
 
 // The gateway's trigger ingress writes the constant the dispatcher reads.
 func TestTheTriggerBackendIsTheGatewaysOwn(t *testing.T) {
+	t.Parallel()
 	backend, err := capability.RequesterBackendFromAuthority(chainEnv(t, capability.TriggerRequesterBackend).Authority)
 	if err != nil || backend != "trigger" {
 		t.Errorf("backend %q, err %v", backend, err)
@@ -62,6 +65,7 @@ func TestTheTriggerBackendIsTheGatewaysOwn(t *testing.T) {
 // The stall line names the cap that holds each durable and counts the slot
 // holders by kind and side, and claims no cycle.
 func TestTheOverCapReportNamesTheCapAndTheHolders(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
 	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 3)
@@ -86,8 +90,10 @@ func TestTheOverCapReportNamesTheCapAndTheHolders(t *testing.T) {
 // Any order of reservations and releases, at every ceiling and reserve split
 // the config allows: the total never passes the ceiling, and unattended work
 // (top-level, and a trigger's chain's children past the child reserve) never
-// reaches into the interactive reserve.
+// reaches into the interactive reserve, and those children never hold the
+// last shared slot.
 func TestTheReserveInvariantsHoldUnderAnyOrder(t *testing.T) {
+	t.Parallel()
 	type shape struct {
 		tier, kind      string
 		unattendedChain bool
@@ -114,7 +120,7 @@ func TestTheReserveInvariantsHoldUnderAnyOrder(t *testing.T) {
 						held = append(held[:i], held[i+1:]...)
 					} else {
 						s := shapes[rnd.Intn(len(shapes))]
-						if h, _ := d.reserve(snap, p, s.tier, s.kind, fmt.Sprintf("t-%d", step), false, s.unattendedChain); h != nil {
+						if h, _ := d.reserve(snap, p, s.tier, s.kind, fmt.Sprintf("t-%d", step), false, s.unattendedChain, false, 1); h != nil {
 							held = append(held, h)
 						}
 					}
@@ -129,6 +135,11 @@ func TestTheReserveInvariantsHoldUnderAnyOrder(t *testing.T) {
 					}
 					if len(d.active) > ceiling {
 						t.Fatalf("ceiling %d (child %d, interactive %d): %d held", ceiling, childRes, interRes, len(d.active))
+					}
+					// A fan-out never holds the last shared slot (#9355).
+					if shared := ceiling - childRes - interRes; max(0, unattendedChildren-childRes) > max(0, shared-1) {
+						t.Fatalf("ceiling %d (child %d, interactive %d): %d unattended children hold every shared slot",
+							ceiling, childRes, interRes, unattendedChildren)
 					}
 					if unattendedTop+max(0, unattendedChildren-childRes) > ceiling-childRes-interRes {
 						t.Fatalf("ceiling %d (child %d, interactive %d): unattended work reached a reserve: %d top, %d children",

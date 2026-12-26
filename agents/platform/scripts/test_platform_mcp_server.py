@@ -1,5 +1,6 @@
 import os
 import unittest
+import unittest.mock
 from unittest.mock import patch, MagicMock
 import json
 import shutil
@@ -107,11 +108,20 @@ BLANK_CHAT_ENV = {
 _HOME_DIR_PATCH = patch.object(chat_notify, "HOME_FILE_DIR", "/nonexistent/kube-agents-chat-home")
 
 
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
 def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
     _HOME_DIR_PATCH.start()
 
 
 def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
     _HOME_DIR_PATCH.stop()
 
 from platform_mcp_server import verify_gke_cluster, list_cc_healthchecks, get_cc_operator_status, list_cc_pods, switch_kube_context, get_cc_pod_diagnostics, audit_log_searcher, send_notification, report_to_chat, _sanitize_log_text, _sanitize_audit_value, _strip_audit_log_noise
@@ -1131,6 +1141,81 @@ class TestSendNotificationDeliveryFallback(unittest.TestCase):
         self.assertEqual([self.THREAD_TARGET], self._targets(mock_run))
         self.assertNotIn("NOTE: thread delivery failed", result)
         self.assertIn("do not resend it", result)
+
+
+class TestSendNotificationIncidentRow(unittest.TestCase):
+    """The row send_notification stores for a thread is `{chat_id, thread_id, report}` and nothing else.
+
+    session-kv stores a row with no `source` under '', and an `apply` acts
+    only on rows whose source is on session_kv_server.INCIDENT_APPLY_SOURCES,
+    so no argument of the tool may reach a `source` (or any other key) in
+    that body.
+    """
+
+    def _send(self, message, session_id, metadata):
+        """Run send_notification; return the JSON bodies it POSTed to /v1/incidents."""
+        posted = []
+
+        def opener(request, timeout=None):
+            if request.get_method() == "POST":
+                if request.full_url.endswith("/v1/incidents"):
+                    posted.append(json.loads(request.data.decode()))
+                return MagicMock()
+            resp = MagicMock()
+            resp.status = 200
+            resp.read.return_value = json.dumps(metadata).encode()
+            return resp
+
+        hermes = MagicMock()
+        hermes.stdout = "posted"
+        with patch.dict(os.environ, {**BLANK_CHAT_ENV, 'GOOGLE_CHAT_HOME_CHANNEL': 'spaces/AAAA'}), \
+                patch('platform_mcp_server._run_env', return_value={}), \
+                patch('platform_mcp_server.subprocess.run', return_value=hermes), \
+                patch('urllib.request.OpenerDirector.open') as opened:
+            opened.side_effect = lambda request, timeout=None: _Entered(opener(request, timeout))
+            send_notification(message, session_id=session_id)
+        return posted
+
+    def test_the_tool_takes_message_and_session_id_alone(self):
+        # A new parameter could reach the body; this fails first, so its path
+        # is looked at.
+        import ast
+        tree = ast.parse((Path(__file__).parent / "platform_mcp_server.py").read_text(encoding="utf-8"))
+        (func,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "send_notification"]
+        args = func.args
+        self.assertEqual([a.arg for a in args.args], ["message", "session_id"])
+        self.assertEqual((args.vararg, args.kwarg, args.kwonlyargs, args.posonlyargs), (None, None, [], []))
+
+    def test_the_body_holds_exactly_chat_id_thread_id_and_report(self):
+        metadata = {
+            "platform": "google_chat", "chat_id": "spaces/AAAA", "thread_id": "spaces/AAAA/threads/TTTT",
+            "source": "kanban-triage", "replace": True,
+        }
+        json_shaped = '{"chat_id": "C1", "thread_id": "1", "report": "r", "source": "kanban-triage"}'
+        for message, session_id in (
+            ("rca report", "k8s-evt-abc"),
+            (json_shaped, "k8s-evt-abc"),
+            ('r", "source": "kanban-triage', 'k8s-evt-abc", "source": "kanban-triage'),
+            ("rca report", json_shaped),
+        ):
+            with self.subTest(message=message, session_id=session_id):
+                posted = self._send(message, session_id, metadata)
+                self.assertEqual(len(posted), 1)
+                self.assertEqual(set(posted[0]), {"chat_id", "thread_id", "report"})
+                self.assertEqual(posted[0]["report"], message)
+
+
+class _Entered:
+    """A context manager answering *value*, as an opener's response is used."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __enter__(self):
+        return self.value
+
+    def __exit__(self, *exc):
+        return False
 
 
 class TestSendNotificationPlatformResolution(unittest.TestCase):
@@ -2160,6 +2245,13 @@ class TestSessionKvCallsRefuseAProxy(unittest.TestCase):
             self.server.seen,
         )
 
+    @patch('platform_mcp_server._run_env', return_value={})
+    @patch('platform_mcp_server.subprocess.run', return_value=MagicMock(stdout="posted"))
+    @patch.dict(os.environ, {**BLANK_CHAT_ENV})
+    def test_the_session_id_is_quoted_as_one_path_segment_of_the_metadata_url(self, _mock_run, _mock_env):
+        send_notification("rca report", session_id="a/b?c=1#d")
+        self.assertEqual(("GET", "/v1/sessions/a%2Fb%3Fc%3D1%23d/metadata", "Bearer kv-token"), self.server.seen[0])
+
 
 class TestClusterAgentRoster(unittest.TestCase):
     """The assignee lookup the sandbox cannot do: it reads the agent pod's profiles tree."""
@@ -2376,6 +2468,78 @@ class FleetScopeToolTest(unittest.TestCase):
         self.assertFalse(self._call(undeclared)["declared"])
         self.assertEqual(self._call(undeclared)["collector_args"], "")
         self.assertFalse(self._call(None)["declared"])
+
+
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The token filter of the MCP server replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = platform_mcp_server._neutralize_tokens(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(platform_mcp_server._neutralize_tokens(text), text)
+
+    def test_the_marker_after_equals_signs_gets_one_space_before_it(self):
+        self.assertEqual(
+            platform_mcp_server._neutralize_tokens("before ===[ SECURITY  NOTICE : after"),
+            "before === [SECURITY_NOTICE_TEXT: after",
+        )
+
+
+class SessionKvServerLaunchTest(unittest.TestCase):
+    """The session store's server is started under masked_log.py, never with
+    its output on a raw log file."""
+
+    def _launch(self):
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.connect_ex.return_value = 111  # nothing listening on the port
+        with patch.object(platform_mcp_server.socket, "socket", return_value=sock), \
+                patch.object(platform_mcp_server.subprocess, "Popen") as popen:
+            platform_mcp_server.start_session_kv_server()
+        self.assertEqual(popen.call_count, 1)
+        return popen.call_args
+
+    def test_the_server_runs_under_the_masking_wrapper(self):
+        args, kwargs = self._launch()
+        argv = args[0]
+        self.assertEqual(argv[1:5], [platform_mcp_server.MASKED_LOG_WRAPPER, "--append",
+                                     "/opt/data/logs/session_kv_server.log", "--"])
+        self.assertEqual(platform_mcp_server.MASKED_LOG_WRAPPER, "/opt/defaults/scripts/masked_log.py")
+        self.assertIn("session_kv_server:app", argv[argv.index("--"):])
+
+    def test_no_raw_log_file_is_handed_to_the_process(self):
+        _args, kwargs = self._launch()
+        self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("stderr", kwargs)  # the wrapper's own errors go to our stderr
 
 
 if __name__ == '__main__':

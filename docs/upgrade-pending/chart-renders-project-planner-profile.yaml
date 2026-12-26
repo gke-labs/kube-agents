@@ -1,2 +1,0 @@
-change: "the chart can render the project planner profile"
-meets: "Nothing changes unless you set `profiles.projectPlanner.enabled`. It renders `AgentProfile/project-planner` at the `read` tier with `repositoryReads: true`, so chat sessions can consult it about issues, pull requests and the GitOps repository's records. It reads no cluster and writes nothing. It needs the current AgentProfile CRD: over an older one the chart refuses to render, so apply `charts/kube-agents/crds/` first, as `upgrade.sh` does. The earlier chart removes the profile, and its tiers drain."

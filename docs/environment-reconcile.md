@@ -131,15 +131,16 @@ on any install, keyed on the `install.env` names in the table's second column;
 [`scripts/installer/README.md`](../scripts/installer/README.md#the-install-configuration-installenv)
 states it for users.
 
-`ENABLE_DRIFT_DETECTOR` and `VERTEX_MANAGE_SERVING_PROJECT` are the exceptions to the
-paragraph above. Their shipped defaults are `true`, so an omission provisions rather
+`ENABLE_DRIFT_DETECTOR`, `VERTEX_MANAGE_SERVING_PROJECT` and `LITELLM_REDACTION_ENABLED` are the exceptions to the
+paragraph above. Each is on when unset, so an omission provisions rather
 than destroys. For `ENABLE_DRIFT_DETECTOR` that is a
 Log Router sink exporting every GKE cluster in the project (one more per project a declared scope lists), a Pub/Sub topic and a
 subscription that retains a copy of those records for 31 days. For
 `VERTEX_MANAGE_SERVING_PROJECT`, on an install whose `MODEL_PROVIDER` is `vertex_ai`,
 it is the Vertex AI API enabled and the gateway's role granted on the serving
 project, which can be a project the installing identity does not administer.
-Leaving either unset destroys nothing. They are in the table because it is the
+For `LITELLM_REDACTION_ENABLED` it is the gateway's request redaction (#8467).
+Leaving any of them unset destroys nothing. They are in the table because it is the
 only way to say no: the reconcile regenerates `install.env` from these variables on
 every run, so a `false` line written into that file does not survive to the next one.
 Setting `VERTEX_MANAGE_SERVING_PROJECT` to `false` on an environment whose earlier
@@ -151,7 +152,7 @@ shows under its `vertex_ai` entry.
 Required for a **plan** as much as for an apply: the reconcile renders `--strict`
 before it branches on the mode, so until an environment carries all twelve required
 settings the daily drift report goes red on it rather than reporting no drift.
-Neither exception is among the twelve — a strict render does not ask for them, for
+None of the three exceptions is among the twelve — a strict render does not ask for them, for
 the reason in the paragraph above.
 
 | GitHub variable                 | install.env key                 | Notes                                                                                                                                               |
@@ -170,6 +171,7 @@ the reason in the paragraph above.
 | `ENABLE_STOCKOUT_INVESTIGATOR`  | `ENABLE_STOCKOUT_INVESTIGATOR`  | Absent destroys log sink and stockout alerts topic/sub                                                                                              |
 | `ENABLE_DRIFT_DETECTOR`         | `ENABLE_DRIFT_DETECTOR`         | Runs the other way: absent **provisions** the drift Log Router sink, topic and subscription, because the shipped default is `true`                  |
 | `VERTEX_MANAGE_SERVING_PROJECT` | `VERTEX_MANAGE_SERVING_PROJECT` | Also runs the other way on a `vertex_ai` install: absent **enables** the Vertex AI API and grants the gateway's role on the serving project         |
+| `LITELLM_REDACTION_ENABLED`     | `LITELLM_REDACTION_ENABLED`     | Also runs the other way: absent turns the gateway's request redaction **on**, its default when unset (#8467); `false` turns it off                  |
 
 Required when the integration they belong to is switched on, because an empty
 allowlist is not "no opinion" — the operator reads an absent list as allow-all,
@@ -217,8 +219,8 @@ neither list recognises is refused before the teardown rather than by
 refused the same way rather than read as `false`: unset means "say nothing about
 this setting", and guessing `false` from whitespace would rebuild the
 environment with the feature off and nothing in the log saying so.
-`HELM_UPGRADE_INSTALL` is checked there the same way, though it is no
-`install.sh` flag: the installer's tfvars generator refuses a spelling it does
+`HELM_UPGRADE_INSTALL` and `LITELLM_REDACTION_ENABLED` are checked there the same way, though the reconcile passes
+neither to `install.sh` as a flag: the installer's tfvars generator refuses a spelling it does
 not recognise, and that refusal would otherwise come after the teardown.
 `PLATFORM_AGENT_SIZING_PROFILE` is also validated against `small`, `medium`,
 `fleet`, or `auto` before teardown and forwarded via `--sizing-profile`.

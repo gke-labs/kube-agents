@@ -11,6 +11,7 @@ import (
 // from before the frame moved here, for each case: FrameReport has to give
 // the same bytes, so a session pod and a bridge pod show a report alike.
 func TestFrameReport_MatchesTheBridgeGolden(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/reportframe-golden.json")
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +70,7 @@ func assertReportFrameIntact(t *testing.T, name, framed, userText string) {
 }
 
 func TestReportTokensIsACopy(t *testing.T) {
+	t.Parallel()
 	got := ReportTokens()
 	got[0].Replacement = "changed"
 	if reportTokens[0].Replacement == "changed" {
