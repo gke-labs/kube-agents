@@ -1306,6 +1306,12 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          configured managed and context repositories via
 #                          vcs_client.snapshot (or local --repo), shared by
 #                          Platform and Cluster Agents (#5044)
+#   okf_guard.py           deterministic OKF YAML guard core (glob matching,
+#                          quantity parsing, YAML path lookup, comparison,
+#                          precedence suppression, guard evaluation) imported by
+#                          decision-memory's decision_memory.py; the broker
+#                          imports the same file, so shift-left checks and
+#                          /v1/vcs/publish evaluate guards the same way
 #   cloud_billing_pricing.py  read-only Cloud Billing Catalog SKU list-price
 #                          comparison helper (VM families, GKE tiers, Standard
 #                          vs. Autopilot) for gke-cost-analysis,
@@ -1365,6 +1371,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/inventory_findings.py \
      agents/platform/scripts/findings_queue.py \
      agents/platform/scripts/untrusted_text.py \
+     agents/platform/scripts/okf_guard.py \
      agents/platform/scripts/machine_family_preflight.py \
      agents/platform/scripts/runbook_lookup.py \
      agents/platform/scripts/cloud_billing_pricing.py \

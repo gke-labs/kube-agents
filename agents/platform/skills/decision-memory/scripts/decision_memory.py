@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import fnmatch
 import hashlib
 import json
 import os
@@ -49,6 +48,22 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import yaml
 
+DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
+SHARED_SCRIPT_DEPTH = 3
+_SCRIPTS_CANDIDATES = (
+    *(Path(p) for p in DEFAULT_SCRIPTS_DIRS),
+    *(
+        (Path(__file__).resolve().parents[SHARED_SCRIPT_DEPTH] / "scripts",)
+        if len(Path(__file__).resolve().parents) > SHARED_SCRIPT_DEPTH
+        else ()
+    ),
+)
+for _cand in _SCRIPTS_CANDIDATES:
+    if _cand.is_dir() and str(_cand) not in sys.path:
+        sys.path.append(str(_cand))
+
+import okf_guard  # noqa: E402
+
 # --------------------------------------------------------------------------
 # Constants. The bank is separate from the conversational bank on purpose: it is
 # a derived index (wipe-and-rebuild from git is a valid recovery), it must not be
@@ -58,12 +73,7 @@ import yaml
 
 DEFAULT_BANK_ID = "kube-agents-decisions"
 SHARED_TAG = "scope:shared"
-RECORD_DIRS = (
-    "knowledge/decision",
-    "knowledge/lesson",
-    "knowledge/decisions",
-    "knowledge/lessons",
-)
+RECORD_DIRS = okf_guard.RECORD_DIRS
 EXTERNAL_DOC_DIRS = (
     "knowledge/runbook",
     "knowledge/runbooks",
@@ -94,22 +104,13 @@ EXTERNAL_DOC_DIRS = (
 )
 DECISION_DOC_DIR_PREFIXES = ("docs/decisions", "decisions")
 RUNBOOK_DOC_DIR_PREFIXES = ("docs/runbooks", "runbooks", "docs/playbooks", "playbooks")
-RECORD_TYPES = (
-    "decision",
-    "lesson",
-    "runbook",
-    "cluster-blueprint",
-    "tenancy-model",
-    "metric-definition",
-    "escalation",
-    "observation",
-)
-STATUS_PROPOSED = "proposed"
-STATUS_ACTIVE = "active"
-STATUS_REJECTED = "rejected"
-STATUS_SUPERSEDED = "superseded"
-STATUS_RETIRED = "retired"
-STATUSES = (STATUS_PROPOSED, STATUS_ACTIVE, STATUS_REJECTED, STATUS_SUPERSEDED, STATUS_RETIRED)
+RECORD_TYPES = okf_guard.RECORD_TYPES
+STATUS_PROPOSED = okf_guard.STATUS_PROPOSED
+STATUS_ACTIVE = okf_guard.STATUS_ACTIVE
+STATUS_REJECTED = okf_guard.STATUS_REJECTED
+STATUS_SUPERSEDED = okf_guard.STATUS_SUPERSEDED
+STATUS_RETIRED = okf_guard.STATUS_RETIRED
+STATUSES = okf_guard.STATUSES
 EXTERNAL_DOC_STATUS_MAP = {
     "accepted": STATUS_ACTIVE,
     "approved": STATUS_ACTIVE,
@@ -123,13 +124,13 @@ EXTERNAL_DOC_STATUS_MAP = {
     STATUS_RETIRED: STATUS_RETIRED,
     "obsolete": STATUS_RETIRED,
 }
-SEVERITIES = ("block", "warn", "info")
-VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", "absent", "present", "regex")
-VALUELESS_OPS = ("absent", "present")
-TEXT_GUARD_PATH = "$text"
-EXPECT_BASE_FIELDS = ("file", "path", "op")
-EXPECT_VALUE_FIELDS = ("file", "path", "op", "value")
-SKIP_FILENAMES = frozenset({"index.md", "log.md", "readme.md", "template.md", "state_of_being.md"})
+SEVERITIES = okf_guard.SEVERITIES
+VALID_OPS = okf_guard.VALID_OPS
+VALUELESS_OPS = okf_guard.VALUELESS_OPS
+TEXT_GUARD_PATH = okf_guard.TEXT_GUARD_PATH
+EXPECT_BASE_FIELDS = okf_guard.EXPECT_BASE_FIELDS
+EXPECT_VALUE_FIELDS = okf_guard.EXPECT_VALUE_FIELDS
+SKIP_FILENAMES = okf_guard.SKIP_FILENAMES
 SKIP_EXTERNAL_DOC_FILENAMES = SKIP_FILENAMES | frozenset({"0000-template.md"})
 RECORD_STRATEGY = "record"
 DOC_PREFIX = "okf:"
@@ -148,7 +149,6 @@ MAX_SLUG_LENGTH = 60
 ISO_DATE_LENGTH = 10  # "YYYY-MM-DD", the prefix of a forge timestamp that --since compares
 COMMIT_SHORT_SHA_LENGTH = 12
 DEFAULT_VCS_ROOT = "/opt/data/scratch/vcs"
-DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 WITHDRAWN_EVAL_PROBE_TITLE = "[withdrawn-eval-probe]"
 DEFAULT_QUOTA_PATH = "spec.hard.requests\\.memory"
 DEFAULT_QUOTA_CEILING = "32Gi"
@@ -186,16 +186,6 @@ UNTRUSTED_MEMORY_WRAPPER_TEMPLATE = (
     "{sanitized}\n"
     "</untrusted_memory_data>"
 )
-_SCRIPTS_CANDIDATES = (
-    Path(__file__).resolve().parents[3] / "scripts"
-    if len(Path(__file__).resolve().parents) > 3
-    else Path("/opt/data/scripts"),
-    Path("/opt/defaults/scripts"),
-    Path("/opt/data/scripts"),
-)
-for _cand in _SCRIPTS_CANDIDATES:
-    if _cand.is_dir() and str(_cand) not in sys.path:
-        sys.path.append(str(_cand))
 
 try:
     import untrusted_text as _untrusted_text  # type: ignore
@@ -467,7 +457,7 @@ class Record:
         }
 
 
-FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
+FRONTMATTER = okf_guard.FRONTMATTER_RE
 
 
 def _is_truthy_flag(value: Any) -> bool:
@@ -700,52 +690,7 @@ def _frame_recall_hit(
     return out
 
 
-def _normalize_declares_into_meta(meta: Dict[str, Any]) -> None:
-    declares = meta.get("declares")
-    if not isinstance(declares, list) or not declares:
-        return
-    raw_scope = meta.get("scope")
-    scope = dict(raw_scope) if isinstance(raw_scope, dict) else {}
-    paths = [str(x) for x in (scope.get("paths") if isinstance(scope.get("paths"), list) else [])]
-    resources = [str(x) for x in (scope.get("resources") if isinstance(scope.get("resources"), list) else [])]
-    clusters = [str(x) for x in (scope.get("clusters") if isinstance(scope.get("clusters"), list) else [])]
-    checks = [str(x) for x in (scope.get("checks") if isinstance(scope.get("checks"), list) else [])]
-    for item in declares:
-        if not isinstance(item, dict):
-            continue
-        chk = str(item.get("check") or "").strip()
-        if chk and chk not in checks:
-            checks.append(chk)
-        cl = str(item.get("cluster") or "").strip()
-        if cl and cl not in clusters:
-            clusters.append(cl)
-        fl = str(item.get("file") or "").strip()
-        if fl and fl not in paths:
-            paths.append(fl)
-        obj = str(item.get("object") or "").strip()
-        if obj:
-            ns = str(item.get("namespace") or "").strip()
-            if obj.count("/") == 1 and ns:
-                kind, name = obj.split("/", 1)
-                obj = f"{kind}/{ns}/{name}"
-            if obj not in resources:
-                resources.append(obj)
-        if fl and item.get("path") and item.get("op") and not meta.get("guard"):
-            meta["guard"] = {
-                "rule": str(item.get("rule") or "").strip(),
-                "severity": str(item.get("severity") or "block").strip() or "block",
-                "expect": {
-                    "file": fl,
-                    "path": str(item["path"]).strip(),
-                    "op": str(item["op"]).strip(),
-                    "value": item.get("value"),
-                },
-            }
-    scope["paths"] = paths
-    scope["resources"] = resources
-    scope["clusters"] = clusters
-    scope["checks"] = checks
-    meta["scope"] = scope
+_normalize_declares_into_meta = okf_guard.normalize_declares
 
 
 def parse_record(text: str, path: str) -> Record:
@@ -1006,27 +951,7 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
     if g:
         if g.get("severity") and g["severity"] not in SEVERITIES:
             errs.append(f"guard.severity must be one of {SEVERITIES}")
-        exp = g.get("expect")
-        if exp is not None and not isinstance(exp, dict):
-            errs.append("guard.expect must be a mapping")
-        elif exp:
-            op = exp.get("op")
-            req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
-            missing_value = op not in VALUELESS_OPS and exp.get("value") is None
-            if not all(k in exp for k in req_fields) or missing_value:
-                errs.append(f"guard.expect needs {', '.join(req_fields)}")
-            else:
-                if not isinstance(exp.get("file"), str) or not exp["file"].strip():
-                    errs.append("guard.expect.file must be a non-empty string")
-                if not isinstance(exp.get("path"), str) or not exp["path"].strip():
-                    errs.append("guard.expect.path must be a non-empty string")
-                if op not in VALID_OPS:
-                    errs.append(f"guard.expect.op must be one of {VALID_OPS}")
-                if isinstance(exp.get("path"), str) and exp["path"].strip() and exp["path"] != TEXT_GUARD_PATH:
-                    try:
-                        _path_tokens(exp["path"])
-                    except ValueError as exc:
-                        errs.append(f"guard.expect.path is invalid: {exc}")
+        errs.extend(okf_guard.validate_guard_expect(g.get("expect")))
     raw_ev = rec.meta.get("evidence")
     if raw_ev is not None and not isinstance(raw_ev, dict):
         errs.append("evidence must be a mapping")
@@ -1056,28 +981,7 @@ def _record_dir_for(repo: Path, rtype: str) -> str:
     return singular
 
 
-def _intent_record_dirs(repo: Path) -> List[str]:
-    dirs: List[str] = []
-    intent_file = repo / ".kube-agents" / "intent.yaml"
-    if intent_file.is_file():
-        try:
-            loaded = yaml.safe_load(intent_file.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
-                for raw_p in loaded["paths"]:
-                    clean = str(raw_p or "").strip().strip("/")
-                    if clean and ".." not in clean.split("/"):
-                        if clean not in dirs:
-                            dirs.append(clean)
-                        for leaf in ("decision", "lesson", "decisions", "lessons"):
-                            cand = f"{clean}/{leaf}"
-                            if cand not in dirs:
-                                dirs.append(cand)
-        except Exception:
-            pass
-    for d in RECORD_DIRS:
-        if d not in dirs:
-            dirs.append(d)
-    return dirs
+_intent_record_dirs = okf_guard.intent_record_dirs
 
 
 def load_records(repo: Path) -> List[Record]:
@@ -1482,201 +1386,24 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
 
 
 # --------------------------------------------------------------------------
-# Guards: a machine-checkable assertion on the GitOps tree.
-#   expect: {file: <glob>, path: spec.template.spec.containers[name=app].resources.requests.memory,
-#            op: ">=", value: "256Mi"}
+# Guards: re-exported from the shared deterministic core in `okf_guard.py` so
+# shift-left checks and the out-of-sandbox `/v1/vcs/publish` gate evaluate
+# guards identically.
 # --------------------------------------------------------------------------
 
-_QTY = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)$")
-_UNITS = {"": 1, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12,
-          "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3, "Ti": 1024 ** 4}
-_POD_SPEC_WORKLOAD_KINDS = frozenset({
-    "Deployment",
-    "StatefulSet",
-    "DaemonSet",
-    "Job",
-    "ReplicaSet",
-    "ReplicationController",
-})
-_REPLICA_WORKLOAD_KINDS = frozenset({"Deployment", "StatefulSet", "ReplicaSet"})
-
-
-def _match_glob(pattern: str, target: str) -> bool:
-    pat = pattern.strip("/")
-    tgt = target.strip("/")
-    if pat in ("**", "**/*"):
-        return bool(tgt)
-    if pat == tgt:
-        return True
-    pat_segs = pat.split("/") if pat else []
-    tgt_segs = tgt.split("/") if tgt else []
-
-    def _rec(pi: int, ti: int) -> bool:
-        while pi < len(pat_segs):
-            if pat_segs[pi] == "**":
-                while pi + 1 < len(pat_segs) and pat_segs[pi + 1] == "**":
-                    pi += 1
-                if pi == len(pat_segs) - 1:
-                    return True
-                for k in range(ti, len(tgt_segs) + 1):
-                    if _rec(pi + 1, k):
-                        return True
-                return False
-            if ti >= len(tgt_segs) or not fnmatch.fnmatchcase(tgt_segs[ti], pat_segs[pi]):
-                return False
-            pi += 1
-            ti += 1
-        return ti == len(tgt_segs)
-
-    return _rec(0, 0)
-
-
-def quantity(v: Any) -> Optional[float]:
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return float(v)
-    m = _QTY.match(str(v).strip())
-    if not m or m.group(2) not in _UNITS:
-        return None
-    return float(m.group(1)) * _UNITS[m.group(2)]
-
-
-def _path_tokens(path: str) -> List[Tuple[str, Optional[Tuple[str, str]]]]:
-    """Split on unescaped dots; `\\.` is a literal dot (ResourceQuota keys such as
-    `requests.memory` contain one)."""
-    toks = []
-    for part in re.split(r"(?<!\\)\.", path):
-        part = part.replace("\\.", ".")
-        m = re.fullmatch(r"([^\[]+)(?:\[([^=\]]+)=([^\]]+)\])?", part)
-        if not m:
-            raise ValueError(f"bad guard path segment {part!r}")
-        toks.append((m.group(1), (m.group(2), m.group(3)) if m.group(2) else None))
-    return toks
-
-
-def yaml_get(doc: Any, path: str) -> Any:
-    cur = doc
-    for key, sel in _path_tokens(path):
-        if not isinstance(cur, dict) or key not in cur:
-            return None
-        cur = cur[key]
-        if sel:
-            k, v = sel
-            if not isinstance(cur, list):
-                return None
-            cur = next((x for x in cur if isinstance(x, dict) and str(x.get(k)) == v), None)
-            if cur is None:
-                return None
-    return cur
-
-
-def compare(actual: Any, op: str, expected: Any) -> bool:
-    if op == "absent":
-        return actual is None
-    if op == "present":
-        return actual is not None
-    if actual is None or expected is None:
-        return False
-    if op == "regex":
-        return bool(re.search(str(expected), str(actual), re.M | re.S))
-    a, e = quantity(actual), quantity(expected)
-    if op in ("==", "!="):
-        eq = (a == e) if (a is not None and e is not None) else (str(actual) == str(expected))
-        return eq if op == "==" else not eq
-    if a is None or e is None:
-        return False
-    ops = {">=": a >= e, ">": a > e, "<=": a <= e, "<": a < e}
-    return ops.get(op, False)
-
-
-def _doc_resource_ids(doc: Any) -> List[str]:
-    if not isinstance(doc, dict):
-        return []
-    kind = str(doc.get("kind") or "").strip()
-    md = doc.get("metadata")
-    if not kind or not isinstance(md, dict):
-        return []
-    name = str(md.get("name") or "").strip()
-    if not name:
-        return []
-    ns = str(md.get("namespace") or "").strip()
-    with_ns = f"{kind}/{ns}/{name}"
-    if not ns:
-        return [with_ns, f"{kind}/{name}"]
-    return [with_ns]
-
-
-def _doc_resource_id(doc: Any) -> Optional[str]:
-    ids = _doc_resource_ids(doc)
-    return ids[0] if ids else None
-
-
-def _doc_applicable_to_path(doc: Any, path_expr: str) -> bool:
-    if not isinstance(doc, dict):
-        return False
-    kind = str(doc.get("kind") or "").strip()
-    if not kind:
-        return True
-    if path_expr.startswith("spec.template.spec."):
-        return kind in _POD_SPEC_WORKLOAD_KINDS
-    if path_expr.startswith("spec.jobTemplate.spec."):
-        return kind == "CronJob"
-    if path_expr == "spec.replicas" or path_expr.startswith((
-        "spec.replicas.",
-        "spec.strategy.",
-        "spec.minReadySeconds",
-        "spec.revisionHistoryLimit",
-        "spec.progressDeadlineSeconds",
-    )):
-        return kind in _REPLICA_WORKLOAD_KINDS
-    if path_expr.startswith(("spec.serviceName", "spec.volumeClaimTemplates", "spec.podManagementPolicy")):
-        return kind == "StatefulSet"
-    if path_expr.startswith(("spec.schedule", "spec.concurrencyPolicy", "spec.startingDeadlineSeconds")):
-        return kind == "CronJob"
-    return True
-
-
-def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
-                   scope_resources: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """Evaluate a guard over {path: content}. One result per matching document."""
-    results = []
-    op = str(expect["op"])
-    path_expr = str(expect["path"])
-    file_glob = str(expect["file"])
-    expected = expect.get("value")
-    for fpath, content in sorted(files.items()):
-        if not _match_glob(file_glob, fpath):
-            continue
-        if path_expr == TEXT_GUARD_PATH:
-            results.append({"file": fpath, "actual": "<text>",
-                            "ok": compare(content, op, expected)})
-            continue
-        try:
-            docs = [d for d in yaml.safe_load_all(content) if d is not None]
-        except yaml.YAMLError:
-            results.append({"file": fpath, "actual": None, "ok": False})
-            continue
-        if not docs:
-            results.append({"file": fpath, "actual": None, "ok": op == "absent"})
-            continue
-        if len(docs) > 1 and scope_resources:
-            scoped = [
-                d for d in docs
-                if any(_match_glob(g, rid) for rid in _doc_resource_ids(d) for g in scope_resources)
-            ]
-            if scoped:
-                docs = scoped
-        if len(docs) > 1:
-            applicable = [d for d in docs if _doc_applicable_to_path(d, path_expr)]
-            if applicable:
-                docs = applicable
-        for doc in docs:
-            actual = yaml_get(doc, path_expr)
-            if actual is None and op not in VALUELESS_OPS:
-                results.append({"file": fpath, "actual": None, "ok": False})
-                continue
-            results.append({"file": fpath, "actual": actual,
-                            "ok": compare(actual, op, expected)})
-    return results
+_QTY = okf_guard.QTY_RE
+_UNITS = okf_guard.UNITS
+_POD_SPEC_WORKLOAD_KINDS = okf_guard.POD_SPEC_WORKLOAD_KINDS
+_REPLICA_WORKLOAD_KINDS = okf_guard.REPLICA_WORKLOAD_KINDS
+_match_glob = okf_guard.match_glob
+quantity = okf_guard.quantity
+_path_tokens = okf_guard.path_tokens
+yaml_get = okf_guard.yaml_get
+compare = okf_guard.compare_values
+_doc_resource_ids = okf_guard._doc_resource_ids
+_doc_resource_id = okf_guard._doc_resource_id
+_doc_applicable_to_path = okf_guard._doc_applicable_to_path
+evaluate_guard = okf_guard.evaluate_guard
 
 
 def _expect_signature(exp: Dict[str, Any]) -> Tuple[str, Optional[str]]:
@@ -1699,14 +1426,7 @@ def _format_expect(exp: Dict[str, Any]) -> str:
 # Matching a change against records (deterministic; Hindsight optional)
 # --------------------------------------------------------------------------
 
-def _resources_in(content: str) -> List[str]:
-    out: List[str] = []
-    try:
-        for d in yaml.safe_load_all(content):
-            out.extend(_doc_resource_ids(d))
-    except yaml.YAMLError:
-        pass
-    return out
+_resources_in = okf_guard.resources_in_yaml
 
 
 _CLUSTER_SCOPED_KINDS = frozenset({
@@ -1787,66 +1507,10 @@ def _discover_managed_namespaces(repo: Path) -> List[str]:
     return sorted(discovered)
 
 
-def _is_fleet_wide_clusters(clusters: List[str]) -> bool:
-    return not clusters or clusters == ["*"]
-
-
-def _target_file_matches_narrow_cluster(target_file: str, clusters: List[str]) -> bool:
-    if _is_fleet_wide_clusters(clusters):
-        return True
-    segs = [s for s in target_file.strip("/").split("/") if s]
-    for raw_c in clusters:
-        c = str(raw_c or "").strip()
-        if not c or c == "*":
-            continue
-        for seg in segs:
-            if seg == c or c.endswith("-" + seg):
-                return True
-    return False
-
-
-def _precedence_suppression(
-    records: List[Record], target_files: Iterable[str]
-) -> Tuple[Dict[str, set], Dict[str, Dict[str, List[str]]]]:
-    grouped: Dict[Tuple[str, str], List[Record]] = {}
-    tfiles = list(target_files)
-    for rec in records:
-        exp = rec.guard.get("expect")
-        if not isinstance(exp, dict) or not exp.get("path") or not exp.get("file"):
-            continue
-        rec_clusters = rec.scope["clusters"]
-        for mf in tfiles:
-            if not _match_glob(str(exp["file"]), mf):
-                continue
-            if not _is_fleet_wide_clusters(rec_clusters) and not _target_file_matches_narrow_cluster(mf, rec_clusters):
-                continue
-            grouped.setdefault((mf, str(exp["path"])), []).append(rec)
-    whole_file: Dict[str, set] = {}
-    excluded_resources: Dict[str, Dict[str, List[str]]] = {}
-    for (mf, _path), group in grouped.items():
-        if len(group) <= 1:
-            continue
-        has_unscoped_active_narrow = False
-        scoped_narrow_resources: List[str] = []
-        has_broad = False
-        for r in group:
-            if _is_fleet_wide_clusters(r.scope["clusters"]):
-                has_broad = True
-            elif r.status == "active":
-                if not r.scope["resources"]:
-                    has_unscoped_active_narrow = True
-                else:
-                    scoped_narrow_resources.extend(r.scope["resources"])
-        if not has_broad or (not has_unscoped_active_narrow and not scoped_narrow_resources):
-            continue
-        for r in group:
-            if not _is_fleet_wide_clusters(r.scope["clusters"]):
-                continue
-            if has_unscoped_active_narrow:
-                whole_file.setdefault(r.id, set()).add(mf)
-            else:
-                excluded_resources.setdefault(r.id, {}).setdefault(mf, []).extend(scoped_narrow_resources)
-    return whole_file, excluded_resources
+_is_fleet_wide_clusters = okf_guard.is_fleet_wide_clusters
+_target_file_matches_narrow_cluster = okf_guard.target_file_matches_narrow_cluster
+_precedence_suppression = okf_guard.precedence_suppression
+_filter_yaml_content_excluding_resources = okf_guard._filter_yaml_content_excluding_resources
 
 
 def _suppressed_files_by_precedence(records: List[Record], target_files: Iterable[str]) -> Dict[str, set]:
@@ -1862,31 +1526,6 @@ def _select_precedence_winners(records: List[Record], target_files: Iterable[str
     return [r for r in records if not (suppressed_map.get(r.id) and set(tfiles).issubset(suppressed_map[r.id]))]
 
 
-def _filter_yaml_content_excluding_resources(
-    content: str, excluded_globs: List[str]
-) -> Tuple[str, bool]:
-    if not excluded_globs:
-        return content, True
-    try:
-        docs = [d for d in yaml.safe_load_all(content) if d is not None]
-    except yaml.YAMLError:
-        return content, True
-    if not docs:
-        return content, True
-    kept: List[str] = []
-    for d in docs:
-        covered = any(
-            _match_glob(g, rid)
-            for rid in _doc_resource_ids(d)
-            for g in excluded_globs
-        )
-        if not covered:
-            kept.append(yaml.safe_dump(d, sort_keys=False, allow_unicode=True).strip())
-    if not kept:
-        return "", False
-    return "\n---\n".join(kept) + "\n", True
-
-
 def match_change(
     records: Iterable[Record],
     changed: Dict[str, Optional[str]],
@@ -1896,15 +1535,24 @@ def match_change(
     _ = boundary
     rec_list = [r for r in records if not r.meta.get("_parse_error")]
     by_id = {r.id: r for r in rec_list}
-    active_candidates = [r for r in rec_list if r.status in ("active", "proposed")]
+    active_candidates = [r for r in rec_list if r.status in (STATUS_ACTIVE, STATUS_PROPOSED)]
     whole_suppressed, excluded_resources = _precedence_suppression(active_candidates, changed.keys())
+    parsed_by_file: Dict[str, Optional[List[Any]]] = {
+        p: okf_guard.parse_yaml_docs(c)
+        for p, c in changed.items()
+        if c is not None
+    }
+    new_resources: Dict[str, List[str]] = {
+        p: okf_guard.resources_in_docs(docs)
+        for p, docs in parsed_by_file.items()
+        if changed.get(p)
+    }
     findings = []
-    new_resources = {p: _resources_in(c) for p, c in changed.items() if c}
     for rec in active_candidates:
         s = rec.scope
         sup_for_rec = whole_suppressed.get(rec.id, set())
         excl_for_rec = excluded_resources.get(rec.id, {})
-        filtered_content_by_file: Dict[str, str] = {}
+        filtered_docs_by_file: Dict[str, Optional[List[Any]]] = {}
         hits = set()
         for p in changed:
             if p in sup_for_rec:
@@ -1912,15 +1560,15 @@ def match_change(
             excl_globs = excl_for_rec.get(p, [])
             file_rids = new_resources.get(p, [])
             if excl_globs and changed.get(p) is not None:
-                filt, rem = _filter_yaml_content_excluding_resources(str(changed[p]), excl_globs)
+                kept_docs, rem = okf_guard.filter_docs_excluding_resources(parsed_by_file.get(p), excl_globs)
                 if not rem:
                     continue
-                filtered_content_by_file[p] = filt
-                file_rids = _resources_in(filt)
+                filtered_docs_by_file[p] = kept_docs
+                file_rids = okf_guard.resources_in_docs(kept_docs)
             if (
                 not _is_fleet_wide_clusters(s["clusters"])
                 and s["paths"]
-                and p.strip("/").startswith("clusters/")
+                and p.strip("/").startswith(okf_guard.CLUSTERS_DIR_PREFIX)
                 and not _target_file_matches_narrow_cluster(p, s["clusters"])
             ):
                 pass
@@ -1935,12 +1583,10 @@ def match_change(
         detail = []
         exp = rec.guard.get("expect")
         if exp:
-            files = {
-                p: filtered_content_by_file.get(p, str(c))
-                for p, c in changed.items()
-                if c is not None and p in hits
-            }
-            detail = evaluate_guard(exp, files, s["resources"])
+            files, eval_parsed_docs = okf_guard.prepare_guard_eval_inputs(
+                exp, changed, hits, parsed_by_file, filtered_docs_by_file
+            )
+            detail = evaluate_guard(exp, files, s["resources"], parsed_docs=eval_parsed_docs)
             deleted = [p for p in hits if changed.get(p) is None and _match_glob(str(exp["file"]), p)]
             if any(not d["ok"] for d in detail) or deleted:
                 verdict = "violates"
@@ -1948,50 +1594,32 @@ def match_change(
             elif detail:
                 verdict = "consistent"
         if verdict == "violates":
-            raw_sev = rec.guard.get("severity", "warn")
-            severity = "warn" if (raw_sev == "block" and rec.status == "proposed") else raw_sev
+            raw_sev = rec.guard.get("severity", okf_guard.SEVERITY_WARN)
+            severity = (
+                okf_guard.SEVERITY_WARN
+                if (raw_sev == okf_guard.SEVERITY_BLOCK and rec.status == STATUS_PROPOSED)
+                else raw_sev
+            )
         else:
-            severity = "info"
+            severity = okf_guard.SEVERITY_INFO
         raw_sup = rec.meta.get("supersedes")
         sup_ids = [str(x) for x in raw_sup] if isinstance(raw_sup, list) else []
         superseded_records = [by_id[oid].summary() for oid in sup_ids if oid in by_id]
         findings.append({**rec.summary(), "verdict": verdict, "severity": severity,
                          "files": sorted(hits), "guard_results": detail,
                          "superseded_records": superseded_records})
-    order = {"block": 0, "warn": 1, "info": 2}
-    findings.sort(key=lambda f: (order.get(f["severity"], 3), f["id"]))
+    findings.sort(
+        key=lambda f: (okf_guard.SEVERITY_ORDER.get(f["severity"], okf_guard.DEFAULT_SEVERITY_RANK), f["id"])
+    )
     return findings
 
 
 def render_check_markdown(findings: List[Dict[str, Any]], semantic: List[Dict[str, Any]]) -> str:
     if not findings and not semantic:
-        return "No recorded decision or lesson governs the files this change touches."
-    lines = ["### Prior decisions and lessons this change touches", ""]
-    icon = {"violates": "⛔", "consistent": "✅", "related": "ℹ️"}
+        return okf_guard.NO_FINDINGS_MESSAGE
+    lines = [okf_guard.FINDING_HEADING, ""]
     for f in findings:
-        ev_parts = []
-        if f.get("breaking_pr"):
-            ev_parts.append(f"breaking PR: {f['breaking_pr']}")
-        if f.get("incident"):
-            ev_parts.append(f"incident: {f['incident']}")
-        if f.get("pull_request"):
-            ev_parts.append(f"learned in: {f['pull_request']}")
-        if f.get("rejected_proposals"):
-            ev_parts.append("rejected proposals: " + ", ".join(str(x) for x in f["rejected_proposals"]))
-        ev_str = f" ({', '.join(ev_parts)})" if ev_parts else ""
-        lines.append(f"- {icon[f['verdict']]} **{f['id']}** ({f['type']}, status={f['status']}): {f['title']}{ev_str}")
-        if f.get("guard") and f["guard"].get("rule"):
-            lines.append(f"  - Guard ({f['guard'].get('severity', 'warn')}): {f['guard']['rule']}")
-        for g in f["guard_results"]:
-            if not g["ok"]:
-                what = "deleted" if g.get("deleted") else f"is now `{g['actual']}`"
-                lines.append(f"  - `{g['file']}` {what}")
-        if f.get("superseded_records"):
-            for sr in f["superseded_records"]:
-                lines.append(f"  - Supersedes **{sr['id']}** ({sr['title']}, {sr.get('pull_request') or ''}, incident {sr.get('incident') or ''})")
-        if f.get("body"):
-            for bline in f["body"].splitlines():
-                lines.append(f"  > {bline}")
+        lines.extend(okf_guard.format_finding_markdown_lines(f))
     if semantic:
         lines += ["", "Possibly related (semantic match, not path-scoped — verify before relying on it):"]
         for s in semantic:
@@ -2026,11 +1654,7 @@ def _git_bin() -> Optional[str]:
 
 
 def _ensure_scripts_on_path() -> None:
-    resolved = Path(__file__).resolve()
-    candidates = [Path("/opt/defaults/scripts"), Path("/opt/data/scripts")]
-    if len(resolved.parents) > 3:
-        candidates.insert(0, resolved.parents[3] / "scripts")
-    for candidate in candidates:
+    for candidate in _SCRIPTS_CANDIDATES:
         if candidate.is_dir() and str(candidate) not in sys.path:
             sys.path.append(str(candidate))
 
@@ -2855,25 +2479,8 @@ def _extract_json_object(raw: str) -> Optional[Dict[str, Any]]:
 def _guard_passes_on_head(repo: Path, guard: Dict[str, Any], resources: List[str]) -> bool:
     """Verify that a candidate guard passes against the current repository worktree."""
     exp = (guard or {}).get("expect")
-    if not isinstance(exp, dict):
+    if not isinstance(exp, dict) or not exp or okf_guard.validate_guard_expect(exp):
         return False
-    op = exp.get("op")
-    req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
-    if not all(k in exp for k in req_fields):
-        return False
-    if op not in VALUELESS_OPS and exp.get("value") is None:
-        return False
-    if not isinstance(exp.get("file"), str) or not exp["file"].strip():
-        return False
-    if not isinstance(exp.get("path"), str) or not exp["path"].strip():
-        return False
-    if op not in VALID_OPS:
-        return False
-    if exp["path"] != TEXT_GUARD_PATH:
-        try:
-            _path_tokens(exp["path"])
-        except ValueError:
-            return False
     matched_files = worktree_files(repo, [exp["file"]])
     if not matched_files:
         return False
