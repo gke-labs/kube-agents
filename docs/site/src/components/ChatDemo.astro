@@ -116,15 +116,37 @@ const agentIcon = `${base}/agent-icon.png`;
                   </li>
                 </ul>
               </section>
+            </div>
+          </div>
+        </div>
 
-              <div class="ka-followup" data-step="6">
-                <div class="ka-msg__meta">
-                  <b>Dave S.</b><time>09:43</time>
-                </div>
-                <p>Merged the PR — can you verify Argo CD and the live pods?</p>
-              </div>
+        <div class="ka-msg ka-followup" data-step="6">
+          <div class="ka-avatar ka-avatar--human" aria-hidden="true">DS</div>
+          <div class="ka-msg__body">
+            <div class="ka-msg__meta">
+              <b>Dave S.</b><time>09:43</time>
+            </div>
+            <p class="ka-msg__text">Merged the PR — can you verify Argo CD and the live pods?</p>
+          </div>
+        </div>
 
-              <section data-step="7">
+        <div class="ka-msg ka-msg--agent" data-step="7">
+          <img
+            class="ka-avatar ka-avatar--agent"
+            src={agentIcon}
+            alt=""
+            width="30"
+            height="30"
+            loading="lazy"
+            decoding="async"
+          />
+          <div class="ka-msg__body">
+            <div class="ka-msg__meta">
+              <b>kube-agents</b><span class="ka-badge">APP</span><time>09:43</time>
+            </div>
+
+            <div class="ka-report">
+              <section>
                 <h4>Post-merge verification</h4>
                 <ul class="ka-tight">
                   <li>
@@ -413,10 +435,12 @@ const agentIcon = `${base}/agent-icon.png`;
   .ka-report__lede {
     color: var(--sl-color-gray-2);
   }
+  .ka-thread > .ka-msg + .ka-msg {
+    margin-top: 0.9rem;
+  }
   .ka-followup {
     border-top: 1px dashed var(--sl-color-hairline);
-    padding-top: 0.7rem;
-    color: var(--sl-color-gray-1);
+    padding-top: 0.85rem;
   }
   .ka-report__foot {
     border-top: 1px solid var(--sl-color-hairline-light);
