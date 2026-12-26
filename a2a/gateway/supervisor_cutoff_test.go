@@ -195,7 +195,7 @@ func TestTheRelayDropsAFiveTokenTerminalOnAProfileTaskAfterTheCutoff(t *testing.
 		t.Errorf("the dropped event released the profile task: active = %+v", rec.ActiveTask)
 	}
 	drops := logRecords(t, r.logs, "relay: five-token supervisor event on a profile task, stored after the cutoff, dropped")
-	if len(drops) != 1 || drops[0]["taskId"] != cutoffProfileTask || drops[0]["level"] != "WARN" {
+	if len(drops) != 1 || drops[0]["task"] != cutoffProfileTask || drops[0]["level"] != "WARN" {
 		t.Errorf("drop log = %+v, want one Warn naming the profile task", drops)
 	}
 	if r.client.ProfileSupervisorDrops() < 1 {
@@ -607,7 +607,11 @@ func TestTheRelaysTerminalReplayTakesTheCutoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := cutoffRecord("discord:relay-replay/"+v.taskID, v.addressee, v.taskID, v.profile)
-		r.putRecord(t, rec)
+		// Store without indexing the task so the live relay ignores the
+		// pre-published stream events instead of racing relayTerminal on rs.
+		if err := r.g.reg.Put(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
 		rs := &relayState{state: lib.StateWorking}
 		r.g.mu.Lock()
 		r.g.relays[v.taskID] = rs

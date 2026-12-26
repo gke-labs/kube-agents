@@ -9,6 +9,13 @@ import (
 	"time"
 )
 
+const (
+	// joinerShortLines sets the short input size for the long-run-of-joiners
+	// linearity subtest past the L2 cache and Go's 4 MiB minimum GC trigger so
+	// the short-to-long comparison measures scaling rather than cache/GC cliffs.
+	joinerShortLines = 64000
+)
+
 // collectedFrom is a Seen that read text as one tool result's stdout.
 func collectedFrom(t *testing.T, text string) *Seen {
 	t.Helper()
@@ -214,19 +221,15 @@ var seenWrapRunPattern = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_.-]*`)
 // it keeps no run of it that the answer loses when nothing is tracked. The
 // tracked path may redact more, never less.
 //
-// The whole corpus runs in a plain build; under -race every 7th case does,
-// as the package's other corpus tests do.
+// The whole corpus runs, in the pass without -race.
 func TestSeenRedactNeverKeepsMoreThanTheUntrackedPath(t *testing.T) {
+	largeInput(t)
 	corpus := seenWrapInnerCorpus()
 	for _, text := range seenWrapCorpus() {
 		corpus = append(corpus, seenWrapCase{text: text})
 	}
-	stride := 1
-	if raceEnabled {
-		stride = 7
-	}
 	ran, failed := 0, 0
-	for i := 0; i < len(corpus); i += stride {
+	for i := 0; i < len(corpus); i++ {
 		text := corpus[i].text
 		ran++
 		// A case naming a tracked value tracks it alone: collecting its
@@ -317,6 +320,7 @@ func TestSeenRedactTakesTheRestOfAValueThatStartsInsideATakenRest(t *testing.T) 
 // time, the lowest of several readings, a growth just over the bound read
 // again.
 func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
+	largeInput(t)
 	const (
 		shortLines  = 16000
 		sizeRatio   = 4
@@ -330,31 +334,52 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 	s.addPlain("xoxb-SYNTHETIC-WRAP-", true, gen)
 	s.addPlain("--------", true, gen)
 	s.addPlain("SYNTHV0001", true, gen)
-	inputs := map[string]func(n int) string{
-		"one value over many lines": func(n int) string {
-			var b strings.Builder
-			b.WriteString("xoxb-SYNTHETIC-WRAP-\n")
-			for i := 0; i < n; i++ {
-				b.WriteString("a-\n")
-			}
-			b.WriteString("end\n")
-			return b.String()
+	type linearCase struct {
+		name       string
+		shortLines int
+		build      func(n int) string
+	}
+	inputs := []linearCase{
+		{
+			name:       "one value over many lines",
+			shortLines: shortLines,
+			build: func(n int) string {
+				var b strings.Builder
+				b.WriteString("xoxb-SYNTHETIC-WRAP-\n")
+				for i := 0; i < n; i++ {
+					b.WriteString("a-\n")
+				}
+				b.WriteString("end\n")
+				return b.String()
+			},
 		},
 		// Each match inside the run is followed by the rest of the run,
 		// then no rest.
-		"one long run of joiners": func(n int) string {
-			return strings.Repeat("--------", n) + " end\n"
+		{
+			name:       "one long run of joiners",
+			shortLines: joinerShortLines,
+			build: func(n int) string {
+				return strings.Repeat("--------", n) + " end\n"
+			},
 		},
 		// A NUL run as long as the text's matches, then many short ones.
-		"a long NUL run and many short matches": func(n int) string {
-			return strings.Repeat("\x00", 4*n) + strings.Repeat("SYNTHV0001 ", n)
+		{
+			name:       "a long NUL run and many short matches",
+			shortLines: shortLines,
+			build: func(n int) string {
+				return strings.Repeat("\x00", 4*n) + strings.Repeat("SYNTHV0001 ", n)
+			},
 		},
-		"many heads, each rest broken": func(n int) string {
-			var b strings.Builder
-			for i := 0; i < n; i++ {
-				b.WriteString("xoxb-SYNTHETIC-WRAP-\nb-\nb- x\n")
-			}
-			return b.String()
+		{
+			name:       "many heads, each rest broken",
+			shortLines: shortLines,
+			build: func(n int) string {
+				var b strings.Builder
+				for i := 0; i < n; i++ {
+					b.WriteString("xoxb-SYNTHETIC-WRAP-\nb-\nb- x\n")
+				}
+				return b.String()
+			},
 		},
 	}
 	cost := func(t *testing.T, in string) time.Duration {
@@ -366,9 +391,11 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 			}
 		}
 	}
-	for name, build := range inputs {
-		t.Run(name, func(t *testing.T) {
-			short, long := build(shortLines), build(shortLines*sizeRatio)
+	for _, tc := range inputs {
+		t.Run(tc.name, func(t *testing.T) {
+			shortN := tc.shortLines
+			longN := shortN * sizeRatio
+			short, long := tc.build(shortN), tc.build(longN)
 			if got := s.Redact(short); strings.Contains(got, "xoxb-") || strings.Contains(got, "--------") || strings.Contains(got, "SYNTHV0001") {
 				t.Fatalf("the head was kept: %.80q", got)
 			}
@@ -383,13 +410,13 @@ func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
 				}
 				shortCost, longCost = min(shortCost, shortRead), min(longCost, longRead)
 				growth = float64(longCost) / float64(shortCost)
-				t.Logf("round %d: %s for %d lines, %s for %d; lowest %s and %s, growth %.1fx", round, shortRead, shortLines, longRead, shortLines*sizeRatio, shortCost, longCost, growth)
+				t.Logf("round %d: %s for %d lines, %s for %d; lowest %s and %s, growth %.1fx", round, shortRead, shortN, longRead, longN, shortCost, longCost, growth)
 				if growth <= maxGrowth || growth > retryGrowth {
 					break
 				}
 			}
 			if growth > maxGrowth {
-				t.Errorf("%d to %d lines cost %.1fx the CPU time (%s, then %s): linear is %dx, quadratic %dx, the bound %dx", shortLines, shortLines*sizeRatio, growth, shortCost, longCost, sizeRatio, sizeRatio*sizeRatio, maxGrowth)
+				t.Errorf("%d to %d lines cost %.1fx the CPU time (%s, then %s): linear is %dx, quadratic %dx, the bound %dx", shortN, longN, growth, shortCost, longCost, sizeRatio, sizeRatio*sizeRatio, maxGrowth)
 			}
 		})
 	}

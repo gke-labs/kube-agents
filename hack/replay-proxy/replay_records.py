@@ -35,7 +35,9 @@ when they name exactly one. A line none of these name (an untagged auxiliary cal
 a retried attempt's tag) counts toward no run. A line with no `ts`, or one
 that is not a finite number, joins no conversation, since conversations are
 grouped in `ts` order; it still counts toward the run its own cards or tag
-name, and annotate's log says how many there were (`undated_lines`).
+name, and annotate's log says how many there were (`undated_lines`). A
+dated line that would reach its run only through an undated one (a cardless
+opening whose continuation has no `ts`) counts toward no run either.
 lane_report.py counts its lane runs with the same join, without the tag.
 
 Writing is idempotent: each call replaces the five fields and keeps every
@@ -50,7 +52,6 @@ grade_case) in each `copy_dirs` directory that holds one.
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import tempfile
@@ -126,17 +127,6 @@ def line_run(attribution: RA.Attribution, line: RA.Line, by_tag: bool) -> Option
     return tagged
 
 
-def dated(entry: Dict[str, Any]) -> bool:
-    """Whether a proxy line's `ts` is a finite number, which the conversation grouping orders by."""
-    ts = entry.get(F.TS)
-    if isinstance(ts, bool):
-        return False
-    try:
-        return math.isfinite(float(ts))
-    except (TypeError, ValueError, OverflowError):
-        return False
-
-
 def load_lines(paths: Iterable[str], modes: Iterable[str]) -> Tuple[List[analyze_replay.Line], int]:
     """analyze_replay.load's request lines, for every mode in `modes` rather than replay alone.
 
@@ -155,7 +145,7 @@ def load_lines(paths: Iterable[str], modes: Iterable[str]) -> Tuple[List[analyze
                     continue
                 if (isinstance(entry, dict) and entry.get(F.EVENT) == F.REQUEST_EVENT
                         and entry.get(F.MODE) in wanted):
-                    if not dated(entry):
+                    if not analyze_replay.dated(entry):
                         undated += 1
                         continue
                     lines.append(analyze_replay.Line.from_entry(entry))

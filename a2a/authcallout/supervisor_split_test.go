@@ -93,6 +93,7 @@ func connectStatic(t *testing.T, h *harness, user, password string) (*nats.Conn,
 // `…events`. Both halves against the rendered nats.conf, with the server's own
 // log line for the refusal.
 func TestTheRenderedGatewayIsRefusedOnTheExecutorsEventsSubject(t *testing.T) {
+	t.Parallel()
 	h, serverLog := startHarnessWithServerLog(t)
 	nc, violations := connectStatic(t, h, "gateway", renderedGatewayPassword)
 
@@ -114,6 +115,7 @@ func TestTheRenderedGatewayIsRefusedOnTheExecutorsEventsSubject(t *testing.T) {
 // gateway's half so the two writer sets are read together: for one task there
 // is exactly one principal that may write each subject, and they differ.
 func TestTheTwoTaskEventSubjectsHaveDisjointWriters(t *testing.T) {
+	t.Parallel()
 	h, serverLog := startHarnessWithServerLog(t)
 	session, sessionViolations := h.connectAs(t, podA, tokenPodA)
 	gateway, gatewayViolations := connectStatic(t, h, "gateway", renderedGatewayPassword)

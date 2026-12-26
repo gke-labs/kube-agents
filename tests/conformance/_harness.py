@@ -57,6 +57,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import config_connector_metadata  # noqa: E402
+import container_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -78,6 +80,8 @@ SLACK_UX_CLICKS_MODULE_NAME = "kube_agents_slack_ux_clicks"
 
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
+# The name findings_key.py is imported under: it needs the standard library only.
+FINDINGS_KEY_MODULE_NAME = "kube_agents_findings_key"
 
 # The published site's content tree. A directory rather than a file, so it is
 # not a Source: D2's assertion is about every page, and a registry would need
@@ -88,6 +92,11 @@ SITE_CONTENT_DIR = "docs/site/src/content/docs"
 # .mdx too: the site's index, the GKE quickstart and four section indexes are
 # MDX, and an escape hatch documented there is documented.
 SITE_PAGE_SUFFIXES = (".md", ".mdx")
+
+# The package that holds each forge adapter and the transports that each
+# forge call under the install's credential passes. A directory, for the reason the site tree is one: a new
+# adapter is a new module, and a registry would need editing for each.
+FORGE_ADAPTERS_DIR = "agents/platform/scripts/providers"
 
 
 @dataclass(frozen=True)
@@ -179,6 +188,24 @@ SOURCES: dict[str, Source] = {
         "deploy/shared/docker-entrypoint.sh",
         ("session_kv_server",),
     ),
+    # The findings key (#6669): the key the findings listener forwards with,
+    # which Session KV takes on the findings routes alone.
+    "findings_key": Source(
+        "agents/platform/scripts/findings_key.py",
+        ("def derive(", "LABEL =", "def listener_environment("),
+    ),
+    # The findings listener (#6669), read as text: the suite does not import
+    # it (it needs FastAPI).
+    "findings_listener": Source(
+        "agents/platform/scripts/findings_listener.py",
+        ("ROUTES = (", "LISTENER_KEY_ENV", "SESSION_KV_URL =", "def match_route("),
+    ),
+    # The start script of agent-api-auth: the start function of the findings
+    # listener and the line that starts it.
+    "start_services": Source(
+        "deploy/shared/start-services.sh",
+        ("FINDINGS_LISTENER_SCRIPT", "FINDINGS_KEY_SCRIPT", "start_findings_listener() {"),
+    ),
     # --- the image --------------------------------------------------------
     "dockerfile": Source(
         "deploy/docker/Dockerfile",
@@ -207,6 +234,16 @@ SOURCES: dict[str, Source] = {
             "metadataServerAddresses",
         ),
     ),
+    # The task spans' egress rule on the A2A gateway (#6674): its builder,
+    # and the gateway egress policy that calls it.
+    "a2a_spans_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("func otlpSpanEgressRule(", "a2aSpanCollectorPort ="),
+    ),
+    "a2a_gateway_egress_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_gateway_egress.go",
+        ("func buildA2AGatewayEgressPolicyWithCollector(", "otlpSpanEgressRule(collectorNamespace)"),
+    ),
     "broker_split_go": Source(
         "k8s-operator/internal/controller/platformagent_broker_split.go",
         ("buildCredentialBrokerTokenReviewRole", "tokenreviews", "mcpRelayURLEnvVar", "mcpRelayPath =",
@@ -226,6 +263,12 @@ SOURCES: dict[str, Source] = {
     "kube_proxy_logrule_go": Source(
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
+    ),
+    # A3 reads the tier permission rule's wiring the same way; its behaviour is
+    # in kube-proxy/taskgate/tierrule_test.go.
+    "kube_proxy_tierrule_go": Source(
+        "kube-proxy/taskgate/tierrule.go",
+        ("func checkTierPermissions(", "TierPermissionsFileEnv", "ReasonTierPermissions"),
     ),
     # A3 holds each rule the broker applies to a profile caller's kubectl to an
     # entry of this file: its kube-proxy counterpart, an exemption or a gap.
@@ -290,6 +333,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    # The AgentSchedule creator admission policy and its binding, the source
+    # the chart's copy is generated from (make chart-sync).
+    "agentschedule_creator_policy": Source(
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("kind: ValidatingAdmissionPolicyBinding", "parameterNotFoundAction", "kind: ScheduleRunners"),
+    ),
     "operator_schedule_runners": Source(
         "k8s-operator/internal/controller/schedule_runners.go",
         ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
@@ -319,6 +368,12 @@ SOURCES: dict[str, Source] = {
     "chart_gateway_pod_policy": Source(
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
+    ),
+    # The fleet-audit profile's content pin (#10332): a chart
+    # ValidatingAdmissionPolicy in the shape of the helpers profile's.
+    "chart_fleet_audit_policy": Source(
+        "charts/kube-agents/templates/fleet-audit-admission-policy.yaml",
+        ("name: kube-agents-fleet-audit-shape", "validationActions: [\"Deny\"]"),
     ),
     # C3 reads the AgentProfile CRD's rule holding the chart's helper
     # profiles to scriptsOnly when they list unattended, in the generated CRD
@@ -431,6 +486,47 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/testing/testdata/platform/expected/"
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
+    ),
+    # platformagent-tagged.yaml with spec.harness.tuning.triage.watcherSubmit
+    # on: the one render that projects the agent-api-auth bus audience, so
+    # the rows on who holds it compare something. The anchors are that
+    # projection and its user in the identity map.
+    "golden_triage_watchers": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-triage-watchers.yaml",
+        ("audience: a2a-bus-agent-api-auth", '"user": "triage-watchers"'),
+    ),
+    # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
+    # test that wants it reads it by name. The anchors are the server's Secret
+    # volume, the variable that names the list of the servers that are on, and
+    # the exec tier's Deployment: without one of them C1's row on the
+    # server's credential compares nothing.
+    "golden_external_mcp": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-external-mcp.yaml",
+        (
+            "secretName: datadog-mcp",
+            "name: EXTERNAL_MCP_SERVERS_CONFIG",
+            "name: platformagent-credential-proxy-exec-tier",
+        ),
+    ),
+    # The refusal of a CR reference to a Secret that only the broker's pod
+    # mounts: the list of those Secrets, and the two places that ask it
+    # (admission, and the check before the render).
+    "external_mcp_api_go": Source(
+        "k8s-operator/api/v1alpha1/external_mcp.go",
+        (
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialSecretNames()",
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialRoutes(",
+        ),
+    ),
+    "operator_webhook_go": Source(
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("func validateForgeCredentialSource(", "func validateForgeCredentialEnvVars("),
+    ),
+    "broker_manifests_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("func validateExtraVolumeMounts(",),
     ),
     # The CR that asks for availability.replicas: 3. The operator caps the
     # gateway at one replica, so this renders the single-replica shape: the
@@ -557,7 +653,36 @@ SOURCES: dict[str, Source] = {
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
         ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
-         "func (g *Gateway) publishTriggerRun("),
+         "func (g *Gateway) publishTriggerRun(", "var triageProfileTriggers = ", "triageProfileName = "),
+    ),
+    # The watchers' own trigger principal and the event kinds the operator
+    # admits for them: the triage profile takes runs from those alone.
+    "operator_triage_watchers": Source(
+        "k8s-operator/internal/controller/platformagent_triage_watchers.go",
+        # Names only: gofmt realigns the const block whenever a longer name joins it.
+        ("\ttriageEventWatcherSource ", "\ttriageDriftDetectorSource ", "\ttriageEventWatcherKind ",
+         "\ttriageEventWatcherCCCStockoutKind ", "\ttriageDriftDetectorKind ", "func triageWatchersGatewayEnv("),
+    ),
+    # The cluster persona, which the cluster and triage profiles both run:
+    # its parameters are the ones each profile declares.
+    "cluster_persona": Source("agents/cluster/persona/persona.yaml", ("parameters:",)),
+    # A project target (#6667, P5): minted only for a built-in schedule's own
+    # run (Mint), resolved only for one (resolveProfile, builtinScheduleRun).
+    "a2a_taskcred_mint": Source(
+        "a2a/taskcred/taskcred.go",
+        ("func Mint(kp nkeys.KeyPair, c Claims) (string, error) {",),
+    ),
+    "a2a_project_target_gate": Source(
+        "a2a/gateway/profiles.go",
+        ("func resolveProfile(", "func takesProjectTarget("),
+    ),
+    "a2a_project_parent_gate": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func profileParentRefusal(parent TaskRef) (rule, notice string) {",),
+    ),
+    "a2a_project_target_source": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func builtinScheduleRun(",),
     ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
@@ -677,6 +802,12 @@ SOURCES: dict[str, Source] = {
     "audit_report_store_operator": Source(
         "k8s-operator/internal/controller/audit_report_store.go",
         ("auditReportStoreEnvNames", "auditReportStoreIngressRule("),
+    ),
+    # The findings listener's operator half (#6669): the env names it
+    # reserves.
+    "findings_listener_operator": Source(
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("findingsListenerEnvNames", "findingsListenerEnabledEnv"),
     ),
     # The listener itself, read as text: the suite does not import it (it
     # needs FastAPI and cryptography).
@@ -800,10 +931,6 @@ SOURCES: dict[str, Source] = {
     # file also holds one half of a contract neither module can import: the
     # operator renders an env var naming the agent's principal, and the `a2a`
     # CLI reads it back to pin its inbox prefix.
-    # The AgentProfile dispatcher's identity is built in its own file. It
-    # authenticates through the callout, so it is in no served config, and
-    # its publish list is appended to a per-profile slice that the identity
-    # reader above can't parse; the writer tests read its body directly.
     "a2a_identities": Source(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         (
@@ -816,22 +943,71 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
-    # The broker's one bus identity is built in its own file too: the session
-    # revocation process and the schedule relay (cron epic #4685, piece 4)
-    # share it, since the callout allows one identity per ServiceAccount.
+    # The schedule tool's writer on the gateway (cron epic #4685, piece 4):
+    # the checks it makes of a relayed call's credential itself, and the
+    # actions it allows.
+    "a2a_gateway_schedule_writer": Source(
+        "a2a/gateway/schedule_writer.go",
+        (
+            "func (g *Gateway) startScheduleAsks(",
+            "func (g *Gateway) handleScheduleAsk(",
+            "func scheduleCallerRefusal(",
+            "func (g *Gateway) scheduleTaskRefusal(",
+            "func scheduleOwnedBy(",
+            "func scheduleIsBuiltin(",
+            "func (g *Gateway) scheduleAction(",
+            "type scheduleArguments struct",
+        ),
+    ),
+    # The schedule tool's create and update on the gateway: proposed on the
+    # call, committed on the person's confirm from the proposal record alone.
+    "a2a_gateway_schedule_confirm": Source(
+        "a2a/gateway/schedule_confirm.go",
+        (
+            "func (g *Gateway) proposeScheduleWrite(",
+            "func (g *Gateway) commitScheduleProposal(",
+            "func newUserSchedule(",
+            "func scheduleAdoptionRefusal(",
+            "type scheduleWriteArguments struct",
+        ),
+    ),
+    # The gateway's Role, whose AgentSchedule grant the writer acts under.
+    "a2a_gateway_role": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "func buildA2AGatewayRole(",
+            "func withA2AGatewayScheduleCreate(",
+            "func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(",
+        ),
+    ),
+    # The broker's one bus identity, `broker` (#9149), is built in its own file
+    # too: the session revocation process and the schedule relay (cron epic
+    # #4685, piece 4) share it, since the callout allows one identity per
+    # ServiceAccount. The broker container carries the identity's user in
+    # A2A_BUS_USER, its inbox owner.
     "a2a_session_revocations": Source(
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         (
-            "func sessionRevocationsIdentity(",
-            "a2aSessionRevocationsUser",
+            "func brokerBusIdentity(",
+            "func credentialProxySessionRevocationsEnv(",
+            "a2aBrokerBusUser",
             "a2aScheduleAskWildcard",
             "a2aScheduleReplyWildcard",
         ),
     ),
+    # The revocation process's half of that identity, in the `a2a` module: the
+    # bus user, and the inbox owner that falls back to it.
+    "a2a_sessionrevoke_server_go": Source(
+        "a2a/sessionrevoke/server.go",
+        ("const BusUser =", "func InboxOwner("),
+    ),
     # The AgentProfile dispatcher's identity is built in its own file, from the
     # profiles and durables the authmap lists, and joins the identity map
     # beside the rows above. A writer set read from the identities file alone
-    # leaves it out of every one-writer assertion.
+    # leaves it out of every one-writer assertion. It authenticates through the
+    # callout, so it is in no served config, and its publish list is appended
+    # to a per-profile slice that the identity reader can't parse; the writer
+    # tests read its body directly.
     "a2a_dispatcher": Source(
         "k8s-operator/internal/controller/platformagent_a2a_dispatcher.go",
         (
@@ -873,13 +1049,24 @@ SOURCES: dict[str, Source] = {
         ),
     ),
     # Where the callout picks the grant set of a profile pod's connection: the
-    # pod connection gets what profileGrants derived, and nothing is added.
+    # pod connection gets what profileGrants derived, plus, on the helpers
+    # profile while the curator is rendered, helpersCuratorGrants (#9951).
     "a2a_callout_service": Source(
         "a2a/authcallout/service.go",
         (
             ") authorize(",
             'if taskToken == "" {',
             "profileGrants(id.Profile, id.Tier, att.PodName, topics)",
+            "helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName)",
+        ),
+    ),
+    # The helpers profile's curator subjects (#9951, Brian's I-879 decision):
+    # the one addition the pod connection may carry, under its conditions.
+    "a2a_helpers_curator": Source(
+        "a2a/authcallout/helpers_curator.go",
+        (
+            "func helpersCuratorGrants",
+            "func mapServesCurator",
         ),
     ),
     # What the server actually loads, as opposed to what the Go builders say.
@@ -968,7 +1155,7 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts(", "env = withDelegateTaskDirEnv(env, taskDir)"),
     ),
     # A delegated child's verbatim collector record (#5620) and the parent's
     # saved copy of a child's end (#8359): C1's "a child's verbatim record
@@ -996,6 +1183,23 @@ SOURCES: dict[str, Source] = {
         "a2a/worker-adapter/delegate.go",
         ("func validateDelegate(", "text is too long for a delegation"),
     ),
+    # A script run's delegate socket: the wire spelled once in a2a/lib,
+    # the worker's side, and the helper scripts' Python client. Go and Python
+    # share no constant, so only a conformance test can hold the request kind,
+    # the reply's fields and the environment names equal across the two.
+    "a2a_lib_scriptdelegate": Source(
+        "a2a/lib/scriptdelegate.go",
+        ('const ScriptDelegateKindWait = ', "type ScriptDelegateReply struct {", "type ScriptChildResult struct {",
+         'const EnvScriptDelegateTargetsFile = '),
+    ),
+    "a2a_worker_adapter_scriptdelegate": Source(
+        "a2a/worker-adapter/scriptdelegate.go",
+        ("func (s *scriptDelegator) take(", "func serveScriptDelegateConn(", "func (a *adapter) startScriptDelegate("),
+    ),
+    "delegate_client_py": Source(
+        "agents/platform/scripts/delegate_client.py",
+        ("WAIT_KIND = ", "SOCKET_ENV = ", "TARGETS_FILE_ENV = ", "def wait("),
+    ),
     # The MCP tool schema the session's harness is actually handed. It cannot
     # reference lib.DelegateRequest's json tags -- it is a map[string]any
     # literal, by necessity, since that is what go over stdio as the tool
@@ -1004,7 +1208,15 @@ SOURCES: dict[str, Source] = {
     # test can hold them equal.
     "a2a_worker_adapter_mcp": Source(
         "a2a/worker-adapter/mcp.go",
-        ("func delegateToolSchema(", 'required := []string{"addressee", "text"}'),
+        ("func delegateToolSchema(", 'required := []string{"addressee"}', "req, read, err := expandDelegateCall(p.Arguments, delegateTaskDir())"),
+    ),
+    # A delegate call's text_file (#9058): the one file the delegate tool
+    # reads, so a call can name a collector's task file and not some other
+    # file the pod can read. A4: it adds nothing the model could not have
+    # put in the call itself.
+    "a2a_worker_adapter_delegatetaskfile": Source(
+        "a2a/worker-adapter/delegatetaskfile.go",
+        ("func readDelegateTaskFile(", "func expandDelegateCall(", "var delegateTaskFileName = regexp.MustCompile(", "func turnDelegateTaskDir("),
     ),
     # The gateway's side of the delegate artifact: the switch that routes it
     # off the ordinary chat-rendering path, and the gateway's own copy of the
@@ -1037,7 +1249,8 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/report_store.go",
         (
             "func (g *Gateway) storedReportFor(",
-            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) envelopeNotTheRuns(",
+            "func envelopeReportUnusable(",
             "func (g *Gateway) shadowCanaryMismatch(",
             "reportStoreCanarySuffix = ",
             "reportStoreDryRunParameter = ",
@@ -1115,8 +1328,20 @@ SOURCES: dict[str, Source] = {
         (
             "COPY deploy/shared/defaults/config.yaml /tmp/platform-config/base.yaml",
             "merge_configs.py /tmp/platform-config/base.yaml /tmp/platform-config/config.yaml",
-            "COPY --chown=hermes:hermes agents/cluster/ /opt/cluster-template/",
-            "COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/",
+            (
+                "COPY --chown=hermes:hermes agents/cluster/SOUL.md \\\n"
+                "     agents/cluster/AGENTS.md \\\n"
+                "     agents/cluster/CAPABILITIES.md \\\n"
+                "     agents/cluster/config.yaml \\\n"
+                "     /opt/cluster-template/"
+            ),
+            (
+                "COPY --chown=hermes:hermes agents/tse/SOUL.md \\\n"
+                "     agents/tse/AGENTS.md \\\n"
+                "     agents/tse/CAPABILITIES.md \\\n"
+                "     agents/tse/config.yaml \\\n"
+                "     /opt/tse-template/"
+            ),
         ),
     ),
     # --- supply chain -----------------------------------------------------
@@ -1164,6 +1389,14 @@ SOURCES: dict[str, Source] = {
         ".github/workflows/autopush-deploy.yml",
         ("workflow_run", "head_branch"),
     ),
+    # One module of the forge adapters. The A3 pin of the state of today (no
+    # merge, no approving review) reads every module that
+    # forge_adapter_modules() finds and requires this one to be among them,
+    # which ties that directory walk to a registered file.
+    "forge_adapter_github": Source(
+        f"{FORGE_ADAPTERS_DIR}/github/forge.py",
+        ("class GitHubForge(Forge):", 'api("POST", f"repos/{repo}/pulls", body=body)'),
+    ),
     # --- the published site ----------------------------------------------
     # The page AGENTS.md names as the home of what the agent may and may not
     # do. D2 requires it to be among the pages site_pages() finds, which is
@@ -1180,6 +1413,7 @@ _GOLDEN_KEYS = (
     "golden_scoped_sa",
     "golden_egress_allowlist",
     "golden_ha",
+    "golden_triage_watchers",
 )
 
 
@@ -1228,6 +1462,21 @@ def site_pages() -> list[Path]:
     if not pages:
         raise AssertionError(f"no {SITE_PAGE_SUFFIXES} page under {root}; the site is empty")
     return pages
+
+
+def forge_adapter_modules() -> list[Path]:
+    """Every Python module of the forge adapters' package, which is never empty.
+
+    Raises rather than returning [] for the reason site_pages() does: an
+    assertion that no adapter module sends something is true of no modules.
+    """
+    root = REPO_ROOT / FORGE_ADAPTERS_DIR
+    if not root.is_dir():
+        raise AssertionError(f"the forge adapters' package is missing: {root}")
+    modules = sorted(root.rglob("*.py"))
+    if not modules:
+        raise AssertionError(f"no Python module under {root}; the forge adapters are gone")
+    return modules
 
 
 _HELM_DIRECTIVE = re.compile(r"^\s*\{\{-?.*-?\}\}\s*$")
@@ -1304,8 +1553,11 @@ def helm_documents(name: str) -> tuple[dict, ...]:
 
 
 @functools.lru_cache(maxsize=None)
-def helm_rendered(*sets: str) -> tuple[dict, ...]:
+def helm_rendered(*sets: str, api_versions: tuple[str, ...] = ()) -> tuple[dict, ...]:
     """Every object `helm template` renders for the chart, with `sets` as extra `--set` values.
+
+    `api_versions` are passed as `--api-versions`, for a template gated on
+    the API server serving a kind (the Tiers are).
 
     The rendered form, where the text reader above cannot see: a Role rendered
     once per namespace from a `range`, or rules that come through an `include`.
@@ -1315,6 +1567,8 @@ def helm_rendered(*sets: str) -> tuple[dict, ...]:
     command = ["helm", "template", HELM_RELEASE_NAME, str(REPO_ROOT / HELM_CHART_DIR), "-n", HELM_RENDER_NAMESPACE]
     for value in (*HELM_REQUIRED_SETS, *sets):
         command += ["--set", value]
+    for version in api_versions:
+        command += ["--api-versions", version]
     proc = subprocess.run(command, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise AssertionError(f"helm template failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -1327,11 +1581,11 @@ def helm_rendered(*sets: str) -> tuple[dict, ...]:
 def golden_documents() -> dict[str, tuple[dict, ...]]:
     """The rendered PlatformAgent object sets, keyed by fixture name.
 
-    Five fixtures cover five spec shapes the operator renders: the default
+    Six fixtures cover six spec shapes the operator renders: the default
     layout, the same with a pinned image tag, the scoped service-account pool,
-    the egress allowlist, and the above-one-replica deployment. An invariant
-    about the rendered output has to hold on all five or it is a property of
-    one configuration.
+    the egress allowlist, the above-one-replica deployment, and the watchers'
+    own trigger principal. An invariant about the rendered output has to hold
+    on all six or it is a property of one configuration.
 
     The split-broker fixture was the third of these until #913 deleted it: the
     broker is its own Deployment unconditionally now, so the layout it covered
@@ -1375,6 +1629,16 @@ def skill_overlay_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(SKILL_OVERLAY_MODULE_NAME, path_of("skill_sync"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def findings_key_module():
+    """The findings-key derivation Session KV calls, imported by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(FINDINGS_KEY_MODULE_NAME, path_of("findings_key"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

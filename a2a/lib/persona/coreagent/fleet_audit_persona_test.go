@@ -25,6 +25,8 @@ import (
 // fleetAuditReferenceEdits applied.
 var fleetAuditVendored = map[string]string{
 	"references/findings-document.md": "../../../../agents/platform/skills/fleet-audit/references/findings-document.md",
+	// The onboarding stream's SOP (#5623): the parent's merge, ranking and document steps.
+	"references/onboarding-audit.md": "../../../../agents/platform/governance/onboarding_audit_sop.md",
 }
 
 // fleetAuditReferenceEdits is every way a vendored reference may differ from
@@ -36,8 +38,15 @@ var fleetAuditReferenceEdits = map[string][]tseSkillEdit{
 		{"collector stream ([finish.md](finish.md#step-3--finish))", "collector stream (one that takes a collector manifest)", 1},
 		{"(see [The clean run](clean-run.md#the-clean-run))", "(the platform skill's clean-run reference)", 1},
 		{"see the answers list under [Remediation pull requests](remediation.md#remediation-pull-requests).", "see the platform skill's remediation reference.", 1},
+		// The profile parent writes no part of the document but each finding's
+		// recommendation and remediation, through fill (#9572).
+		{"which says when to open this file.\n", "which says when to open this file.\n\n" + fleetAuditAssembledNote + "\n", 1},
 	},
 }
+
+// fleetAuditAssembledNote is the line the persona's copy of the findings
+// document reference adds: on the profile route, assemble writes the document.
+const fleetAuditAssembledNote = "`audit_report.py assemble` writes the document's scope, findings and `checks_run` from the children's records; you write only each finding's `recommendation` and `remediation`, through `fill`. The rules below say what those fields hold and what the scripts refuse, for when a refusal names one."
 
 // The persona loads and renders for core-agent, with its
 // one skill, no MCP server, and one optional parameter, dry_run, a name the
@@ -53,8 +62,10 @@ func TestTheFleetAuditPersonaRendersWhole(t *testing.T) {
 	if want := []string{"fleet-audit"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
-	if len(p.Manifest.Parameters) != 1 || p.Manifest.Parameters[0].Name != "dry_run" || p.Manifest.Parameters[0].Required {
-		t.Errorf("parameters = %+v, want dry_run alone, not required", p.Manifest.Parameters)
+	// dry_run marks a shadow run; report_only a live built-in row's report-only finish (#11071).
+	if len(p.Manifest.Parameters) != 2 || p.Manifest.Parameters[0].Name != "dry_run" || p.Manifest.Parameters[0].Required ||
+		p.Manifest.Parameters[1].Name != "report_only" || p.Manifest.Parameters[1].Required {
+		t.Errorf("parameters = %+v, want dry_run and report_only, neither required", p.Manifest.Parameters)
 	}
 	for _, prm := range p.Manifest.Parameters {
 		if !lib.TaskParameterNameRE.MatchString(prm.Name) {
@@ -137,85 +148,12 @@ func TestTheFleetAuditPersonaSkillHoldsOnlyPinnedFiles(t *testing.T) {
 	}
 }
 
-// fleetAuditRenderedDir is where a profile pod finds the persona's rendered
-// files (worker-adapter's coreAgentProfilePersonaDir, the operator's
-// coreAgentPersonaPath). The worker's own directory is /scratch, so a
-// relative path in the persona's text names a file that isn't there. A
-// read_file of a path under it is outside the workspace, which the harness
-// allows only because the persona grants the shell
-// (TestTheFleetAuditPersonaRendersWhole holds that grant).
-const fleetAuditRenderedDir = "/var/lib/agent-persona"
-
-var (
-	inlineCodeRE        = regexp.MustCompile("`[^`]*`")
-	markdownLinkRE      = regexp.MustCompile(`\]\(\s*<?([^)\s>]+)`)
-	linkDefinitionRE    = regexp.MustCompile(`^\s*\[[^\]]+\]:\s*<?([^\s>]+)`)
-	renderedPersonaPath = regexp.MustCompile(regexp.QuoteMeta(fleetAuditRenderedDir) + `/[A-Za-z0-9_./-]*[A-Za-z0-9_-]`)
-	skillResourcePrefix = regexp.MustCompile(`^(references|assets|scripts)/`)
-)
-
 // Every file the persona's rendered text points at resolves where a profile
 // worker reads it (#8843): a parent whose first read failed on a relative
-// link left its prompt's steps and never delegated. So, in the instructions
-// and every skill's markdown: no relative link or link definition; a path
-// under the rendered persona names a file the rendering writes; and a skill
-// file named by its path within the skill is one load_skill_resource serves
-// (references/, assets/ or scripts/), named for that tool on the same line.
+// link left its prompt's steps and never delegated. The rule is
+// assertPersonaFileReferencesResolve, shared with the cluster persona.
 func TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
-	p := load(t, fleetAuditPersonaDir)
-	out := renderShipped(t, p)
-	rendered := map[string]bool{}
-	for _, f := range out.Files {
-		rendered[f.Path] = true
-	}
-	skillFiles := map[string][]string{}
-	for _, s := range p.Skills {
-		for _, f := range s.Files {
-			skillFiles[s.Name] = append(skillFiles[s.Name], f.Path)
-		}
-	}
-	for _, f := range out.Files {
-		if !persona.IsMarkdown(f.Path) {
-			continue
-		}
-		var own []string
-		if rest, ok := strings.CutPrefix(f.Path, persona.SkillsDir+"/"); ok {
-			own = skillFiles[strings.SplitN(rest, "/", 2)[0]]
-		}
-		for i, line := range strings.Split(string(f.Data), "\n") {
-			// A code span becomes a placeholder, not nothing, so a backticked
-			// link label ([`reporting.md`]: ...) keeps the label a definition needs.
-			prose := inlineCodeRE.ReplaceAllString(line, "code")
-			var targets []string
-			for _, m := range markdownLinkRE.FindAllStringSubmatch(prose, -1) {
-				targets = append(targets, m[1])
-			}
-			if m := linkDefinitionRE.FindStringSubmatch(prose); m != nil {
-				targets = append(targets, m[1])
-			}
-			for _, target := range targets {
-				if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
-					continue
-				}
-				t.Errorf("%s:%d: relative link %q: the worker's directory isn't the skill's, so name the file for load_skill_resource or by its path under %s", f.Path, i+1, target, fleetAuditRenderedDir)
-			}
-			for _, ref := range renderedPersonaPath.FindAllString(line, -1) {
-				if !rendered[strings.TrimPrefix(ref, fleetAuditRenderedDir+"/")] {
-					t.Errorf("%s:%d: %s names no file the rendering writes", f.Path, i+1, ref)
-				}
-			}
-			for _, file := range own {
-				for _, form := range []string{"`" + file + "`", "`./" + file + "`", "`" + file + "#"} {
-					if !strings.Contains(line, form) {
-						continue
-					}
-					if !skillResourcePrefix.MatchString(file) || !strings.Contains(line, "load_skill_resource") {
-						t.Errorf("%s:%d: `%s` is a path within the skill, which read_file resolves against the worker's directory: name it by its path under %s, or, for a file under references/, assets/ or scripts/, for load_skill_resource on the same line", f.Path, i+1, file, fleetAuditRenderedDir)
-					}
-				}
-			}
-		}
-	}
+	assertPersonaFileReferencesResolve(t, fleetAuditPersonaDir)
 }
 
 // The parent delegates before it reads (#8843, #7966): a parent that opened
@@ -257,7 +195,78 @@ func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(skill), "once every child's result is in: delegating needs nothing in it, so don't open it before you delegate.") {
+	if !strings.Contains(string(skill), "You don't need it before you delegate, so don't open it before then.") {
 		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
+	}
+}
+
+// The parent builds its document on the record route (#9572): `assemble` from the children's
+// saved results, each bound to the cluster it delegated (or from a collector manifest), `fill`
+// once per finding, and `finish --assembled`, on one absolute findings path. A parent that
+// typed the document, or a block of its findings, into one tool call was cut short by the
+// model's output limit and stored nothing (#9466); a relative `findings.json` could name a
+// different file from one call to the next.
+func TestTheFleetAuditPersonaBuildsItsDocumentByAssembleAndFill(t *testing.T) {
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"/tmp/findings-<audit id>.json",
+		"pass that same path to all three steps",
+		"--record-file <project>/<location>/<cluster>=<saved path>",
+		"`Saved verbatim to <path>`",
+		"with nothing after the `=`",
+		"assemble --audit <audit id> --out <path> --manifest-file <manifest path>",
+		"never run `assemble` again to get round a refusal",
+		"`--listing-unavailable <project id>` for each project the delegate tool names among the \"Projects in scope whose clusters are listed elsewhere\"",
+		"fill --audit <audit id> --findings-file <path> --finding <id>",
+		"one call per finding",
+		"finish --audit <audit id> --findings-file <path> --assembled --store-only",
+		"never pass a child's text, or a block of findings, through a tool call yourself",
+	} {
+		if !strings.Contains(string(skill), part) {
+			t.Errorf("the skill doesn't say %q", part)
+		}
+	}
+	for _, stale := range []string{"findings.json", "12,000 characters", "Write `findings.json`"} {
+		if strings.Contains(string(skill), stale) || strings.Contains(string(instructions), stale) {
+			t.Errorf("the persona still says %q", stale)
+		}
+	}
+	for _, part := range []string{"`assemble` once, `fill` once per finding it lists, then `finish --assembled`", "give its cluster to `assemble` all the same", "End the run only after `finish` succeeds (exit status 0)", "end with a reply that says the run stored no report and why"} {
+		if !strings.Contains(string(instructions), part) {
+			t.Errorf("the instructions don't say %q", part)
+		}
+	}
+}
+
+// A request that gives no cluster task's text (a direct submission, onboarding's
+// first inventory) still gets records: the persona has the parent end each
+// cluster task's text with the item route's record steps, and adds nothing when
+// the request gives that text (the canaries; the operator's
+// TestEveryFleetAuditCanaryGivesEachClusterTasksText), so a child never gets
+// two routes.
+func TestTheFleetAuditPersonaGivesChildrenTheRecordStepsOnlyWhenTheRequestDoesNot(t *testing.T) {
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"If your task's request says what each cluster task's text is, send exactly that and add nothing.",
+		"Otherwise end each cluster task's text with its record steps",
+		"`python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit <audit id> --file /tmp/fleet-audit-record.json`",
+		"first `--scope`",
+		"then `--finding` once per problem",
+		"`--seal` as its only other flag",
+		"start your reply with the one line it prints",
+	} {
+		if !strings.Contains(string(instructions), part) {
+			t.Errorf("the instructions don't say %q", part)
+		}
 	}
 }

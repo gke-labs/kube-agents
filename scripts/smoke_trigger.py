@@ -52,6 +52,11 @@ Invariants:
     By default (``poster_can_trigger_external=False``), approved external pull
     requests lacking ``ok-to-test`` wait instead of posting a comment Prow
     would reject and wedging the head SHA behind the dedupe marker.
+
+``post_test_comment`` is separate from all of the above: a hand-started check
+that the narrow token can post at all. It posts ``TEST_COMMENT_BODY``, which
+holds no command and no dedupe marker, on one open pull request whose author
+started the run.
 """
 
 from __future__ import annotations
@@ -68,11 +73,13 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-from github_api import has_marker_comment  # noqa: E402
+from github_api import TRANSPORT_ERRORS, has_marker_comment  # noqa: E402
 from merge_gate import (  # noqa: E402
     HOLD_LABELS,
+    PR_STATE_OPEN,
     SHORT_SHA,
     SMOKE_CONTEXT,
+    SMOKE_TRIGGER_TOKEN_ENV,
     SUCCESS,
     labels_verdict,
     smoke_required,
@@ -99,8 +106,18 @@ MARKER_TEMPLATE = "<!-- smoke-trigger {sha} -->"
 TRIGGER_COMMAND = f"/test {SMOKE_CONTEXT}"
 COMMENT_TEMPLATE = "{marker}\n{command}\n\nTriggered automatically ({reason})."
 
+#: The one comment `post_test_comment` posts. No line may start with `/`: Prow reads such a
+#: line as a command. It carries no `MARKER_TEMPLATE` marker, which would suppress a real trigger.
+TEST_COMMENT_BODY = (
+    "This is a test of the comment token that the on-demand smoke trigger will use, "
+    "ahead of the #7973 cut-over. It is not a command and starts no job. No action is needed."
+)
+TEST_COMMENT_NAME = "the smoke-trigger test comment"
+COMMAND_PREFIX = "/"
+
 _CHECK_EAGER_OR_SAMPLE = "check-eager-or-sample"
 _SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+_PULL_NUMBER_RE = re.compile(r"[1-9][0-9]*")
 
 
 def _sample_reason(sample_pct: int) -> str:
@@ -382,3 +399,59 @@ def maybe_trigger(
     target = poster or api
     target.post(f"/repos/{api.repo}/issues/{number}/comments", {"body": comment_body(sha, reason)})
     return f"#{number}: posted {TRIGGER_COMMAND} ({reason})"
+
+
+def has_command_line(body: str) -> bool:
+    """Whether any line of `body` starts with `/`, which Prow would read as a command."""
+    return any(line.lstrip().startswith(COMMAND_PREFIX) for line in body.splitlines())
+
+
+def _transport_reason(error: Exception) -> str:
+    code = getattr(error, "code", None)
+    return f"HTTP {code}" if code is not None else str(error)
+
+
+def post_test_comment(
+    api: Any,
+    poster: Any | None,
+    raw_number: str,
+    actor: str,
+    *,
+    dry_run: bool = False,
+) -> tuple[str, bool]:
+    """Post `TEST_COMMENT_BODY` once on pull request `raw_number`, using `poster`.
+
+    Returns ``(log line, ok)``; ``ok`` is ``False`` on every refusal. `api`
+    reads the pull request; only `poster`, the client holding the narrow smoke
+    trigger token, writes. The pull request must be open and authored by
+    `actor`, the account that started the run, so the check cannot comment on
+    someone else's pull request. A dry run reads, logs the body, and posts
+    nothing.
+    """
+    text = (raw_number or "").strip()
+    if not _PULL_NUMBER_RE.fullmatch(text):
+        return f"refused: pull request number must be a positive integer; got {raw_number!r}", False
+    number = int(text)
+    login = (actor or "").strip()
+    if not login:
+        return f"#{number}: refused: the account that started the run is unknown", False
+    if has_command_line(TEST_COMMENT_BODY):
+        return f"#{number}: refused: the test comment has a line starting with {COMMAND_PREFIX!r}", False
+    try:
+        pull = api.get(f"/repos/{api.repo}/pulls/{number}")
+    except TRANSPORT_ERRORS as error:
+        return f"#{number}: refused: reading the pull request failed ({_transport_reason(error)})", False
+    if not isinstance(pull, Mapping) or pull.get("state") != PR_STATE_OPEN:
+        return f"#{number}: refused: the pull request is not open", False
+    author = str((pull.get("user") or {}).get("login") or "")
+    if author.lower() != login.lower():
+        return f"#{number}: refused: the pull request's author is {author!r}, not {login!r} who started the run", False
+    if dry_run:
+        return f"#{number}: would post {TEST_COMMENT_NAME}: {TEST_COMMENT_BODY!r}", True
+    if poster is None:
+        return f"#{number}: refused: {SMOKE_TRIGGER_TOKEN_ENV} is required unless --dry-run", False
+    try:
+        poster.post(f"/repos/{api.repo}/issues/{number}/comments", {"body": TEST_COMMENT_BODY})
+    except TRANSPORT_ERRORS as error:
+        return f"#{number}: refused: posting {TEST_COMMENT_NAME} failed ({_transport_reason(error)})", False
+    return f"#{number}: posted {TEST_COMMENT_NAME}", True

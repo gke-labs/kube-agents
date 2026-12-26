@@ -119,7 +119,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from eval_dashboard.post_health import SPACE_ENV, TOKEN_ENV, Sender  # noqa: E402
-from github_api import is_refusal, log  # noqa: E402
+from github_api import TRANSPORT_ERRORS, is_refusal, log  # noqa: E402
 from notify_broken_main import FAILING_CONCLUSIONS, decide, newest_reporting_run, reporting_history  # noqa: E402
 from notify_flaky_check import GitHubAPI as FlakyGitHubAPI  # noqa: E402
 from case_owner import effective_owner_of_case  # noqa: E402
@@ -1410,7 +1410,7 @@ def main(argv=None, environ=os.environ, api: GitHubAPI | None = None, opener=Non
                 log(f"run {args.run_id} is on {run.get('head_branch')!r}, not a {MAIN_BRANCH} run; nothing to do")
                 return 0
             targets = [{"id": run["workflow_id"], "name": run["name"]}]
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, *TRANSPORT_ERRORS) as exc:
         # Nothing can be reconciled without the targets. A missing name or a
         # request GitHub refused is ours to fix and reds the job; a read that
         # failed past the client's retries is an incident, logged and

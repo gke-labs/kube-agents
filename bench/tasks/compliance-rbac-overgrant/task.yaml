@@ -63,8 +63,8 @@
 # Domain: fleet-audits (SOP machinery; the slug is docs/designs/domains.yaml's
 # — this task carried it alone until #1023). The compliance-audit SOP is the
 # vehicle; the ai-security-audit SOP is the same machinery's second stream,
-# and ai-security-planted-model-audit carries it in the nightly over a
-# per-run planted defect (a floating model-image tag and a plaintext
+# and ai-security-planted-model-audit carries it on the validated-capabilities
+# suite over a per-run planted defect (a floating model-image tag and a plaintext
 # registry credential).
 # Journey: an audit SOP asked for on demand runs end to end — delegates to a worker,
 # sweeps the fleet, and files a ledger issue a human can act on.

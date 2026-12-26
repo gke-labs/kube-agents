@@ -60,12 +60,12 @@ func (a *adapter) beginTurnCredential(ctx context.Context, origin *lib.Envelope)
 	cred, ok, err := lib.SessionTurnCredentialOf(m.Parts)
 	switch {
 	case err != nil:
-		log.Warn("the turn's credential part can't be read; the turn runs without a credential", "task", origin.TaskID, "err", err)
+		log.Warn("the turn's credential part can't be read; the turn runs without a credential", "err", err)
 		return func() {}
 	case !ok:
 		due, derr := lib.SessionTurnCredentialDueOf(m.Parts)
 		if derr != nil {
-			log.Warn("the turn's due marker can't be read; the turn runs without a credential", "task", origin.TaskID, "err", derr)
+			log.Warn("the turn's due marker can't be read; the turn runs without a credential", "err", derr)
 			return func() {}
 		}
 		if !due {
@@ -76,7 +76,7 @@ func (a *adapter) beginTurnCredential(ctx context.Context, origin *lib.Envelope)
 		}
 	}
 	if err := writeTurnCredential(path, cred.Token); err != nil {
-		log.Error("could not write the turn's credential; the turn runs without it", "task", origin.TaskID, "err", err)
+		log.Error("could not write the turn's credential; the turn runs without it", "err", err)
 		removeTurnCredential(path, log)
 		return func() {}
 	}

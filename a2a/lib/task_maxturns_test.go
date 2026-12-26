@@ -9,6 +9,7 @@ import (
 // A taskParameters part carried only for a schedule's maxTurns round-trips,
 // and its parameters object is written empty, never null (#8121).
 func TestATaskParametersPartCarriesMaxTurns(t *testing.T) {
+	t.Parallel()
 	p, err := TaskParametersPart(TaskParameters{MaxTurns: 7})
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +36,7 @@ func TestATaskParametersPartCarriesMaxTurns(t *testing.T) {
 // laxly, ignoring maxTurns, and finds the parameters object it requires.
 // This is that reader's decode, on its own copy of the struct as it was.
 func TestAReaderFromBeforeMaxTurnsAcceptsThePart(t *testing.T) {
+	t.Parallel()
 	p, err := TaskParametersPart(TaskParameters{MaxTurns: 7})
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +60,7 @@ func TestAReaderFromBeforeMaxTurnsAcceptsThePart(t *testing.T) {
 }
 
 func TestATasksMaxTurnsIsHeldToTheTriggersBounds(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int32{-1, TriggerSubmitMaxTurnsMax + 1} {
 		if _, err := TaskParametersPart(TaskParameters{MaxTurns: n}); err == nil {
 			t.Errorf("TaskParametersPart took maxTurns %d", n)

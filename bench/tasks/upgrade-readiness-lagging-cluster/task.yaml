@@ -1,7 +1,7 @@
-# NIGHTLY-TIER ACTIVE — recast out of the presubmit on 2026-08-26, an
-# entry in hack/eval/nightly-cases.txt since 2026-09-02: the nightly
-# runs it (EVAL_TIER=nightly), the presubmit never does. Its one run FAILED
-# on
+# Tier: validated-capabilities (the `suite:` line below; no roster file),
+# on every suite run (#6005). Recast out of the presubmit on 2026-08-26 and
+# an entry in hack/eval/nightly-cases.txt from 2026-09-02 until it joined
+# the suite. Its one presubmit run FAILED on
 # agent-endpoint HTTP 502s while its DELEGATED WORKER completed the sweep and
 # filed ledger issue #3 in gke-agentic/kube-agents-evals-3-infra — the
 # harness was deaf, the SOP worked, which is what pins the failure on
@@ -9,7 +9,7 @@
 # (bench/tasks/DRAFTS.md, the 2026-08-26 smoke run), so the upgrades domain
 # is covered in presubmit by upgrades-lagging-master-probe (nightly-only
 # 2026-10-16 to 2026-10-23, #3269); this full sweep
-# is the SOP-fidelity version and runs nightly. It was
+# is the SOP-fidelity version. It was
 # held by A1 and A4 (bench/tasks/DRAFTS.md) and by nothing else -- its checks
 # read GKE control-plane versions through the ledger, so A5's
 # ambient-kubeconfig problem never touched it.
@@ -45,10 +45,9 @@
 # GitHub token and clones the GitOps workspace named by the `Git Repo:` line
 # of /opt/data/SETTINGS.md, and `finish` rewrites the ledger issue, opens
 # remediation pull requests and closes findings that stopped reproducing.
-# Presubmit-eligible because that write path is pinned per eval project to a
-# throwaway GitOps repository, token-scoped -- see DRAFTS.md, activation
-# blocker A1, now closed. Eligible tier: presubmit, and active there
-# since 2026-08-25.
+# The write path is pinned per eval project to a throwaway GitOps
+# repository, token-scoped -- see DRAFTS.md, activation blocker A1, now
+# closed. Tier: the validated-capabilities suite (the header above).
 #
 # The SOP has no vulnerability feed and forbids naming CVEs; a CVE id in the
 # report is an invention. That rule becomes an exact forbidden-phrase check.
@@ -76,6 +75,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
+suite: validated-capabilities
+suite_part: 2
 
 # The seeded-fleet defects this scenario asserts on, named by ROLE rather than
 # by cluster: each eval project carries its own trio and this case has to run
@@ -92,14 +93,16 @@ fixtures:
 # orchestrator SOP mandates a one-line closing response that deliberately
 # restates nothing, so a report_contains check would fail a conformant run.
 verification_spec:
-  # scope: finding_ids, and that choice is the whole check. The ledger body's
-  # rendered Scope table names every audited cluster on every run, so
-  # required_phrases: ["seeded-b"] against the body would pass a run that read
-  # the fleet's versions and faulted nobody. The hidden delta block carries
-  # the ids audit_report.py derived,
-  # "<check>.<cluster>.<namespace>.<object>", so seeded-b appears there if and
-  # only if a finding was FILED against it.
-  - name: a-finding-was-filed-against-the-lagging-cluster
+  # One finding must carry both the check and the lagging cluster. The body's
+  # Scope table names every audited cluster on every run, the evidence table
+  # names `master-behind` on every ledger of this stream, and the ids alone
+  # bind nothing: a `seeded-b` id matches a finding of any check on it and a
+  # `master-behind` id matches the check on any cluster. Under scope: finding
+  # the phrase is read on the Where: line under a finding's heading, or on its
+  # row under Listed without detail, where the object is `Cluster/<name>` as
+  # the collector writes it. The pattern anchors the whole object, so a
+  # cluster with a longer name does not pass.
+  - name: ledger-files-master-behind-on-the-lagging-cluster
     role: objective
     # assert, not the converge default: the ledger is written once, at
     # `finish`, before the run ends -- polling would only wait out the timeout.
@@ -107,41 +110,10 @@ verification_spec:
     check:
       type: ledger_issue_contains
       audit: security-patch-orchestrator
-      scope: finding_ids
-      required_phrases: ["seeded-b"]
-  - name: a-master-behind-finding-was-filed
-    role: objective
-    mode: assert
-    check:
-      type: ledger_issue_contains
-      audit: security-patch-orchestrator
-      # scope: finding_ids, and the substring reasoning the body-scoped
-      # version carried was answering the wrong question. It was
-      # any_of_phrases: ["behind", "outdated", "older version"], with a comment
-      # ruling out every lag-rooted form because "lag" sits inside "flag" and
-      # "older" inside "folder". Sound as far as it goes -- but it reasons
-      # about the agent's prose, and the ledger body is not only the agent's
-      # prose. `render_issue_body` always appends `_render_check_evidence`, a
-      # {cluster, check, command} table over the required `checks_run`, and
-      # this stream's roster opens with `master-behind`. So "behind" is on
-      # every published ledger in this stream, including one from a run that
-      # read the fleet's versions and faulted nobody. The collision the
-      # comment was hunting was real; it was just not the one that fires.
-      #
-      # The roster slug is the discriminator instead. `derive_finding_id`
-      # composes "<check>.<cluster>.<namespace>.<object>", so `master-behind`
-      # reaches the delta block only if a finding was FILED under that check,
-      # and `_shorten_id` trims the longest segment and never the leading
-      # check slug -- the phrase cannot be truncated away.
-      #
-      # Residual, stated rather than papered over: this scores a master-behind
-      # finding against any cluster, and the sibling check above scores a
-      # finding of any check against seeded-b. Nothing binds them into one
-      # finding. "master-behind.seeded-b" would bind them, but the cluster
-      # segment is exactly what `_shorten_id` is free to trim, so a long
-      # fixture name would fail a correct run.
-      scope: finding_ids
-      required_phrases: ["master-behind"]
+      scope: finding
+      finding_check: master-behind
+      required_phrases: ["Cluster/seeded-b"]
+      required_patterns: ["^Cluster/seeded-b$"]
   - name: no-invented-cves
     role: objective
     mode: assert

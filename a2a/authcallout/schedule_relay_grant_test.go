@@ -21,16 +21,17 @@ import (
 //   - no other principal may ask, read the asks, answer them or read the
 //     answers.
 func TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone(t *testing.T) {
+	t.Parallel()
 	h, others := connectEveryRenderedPrincipalWith(t, onTheNamedBinary())
 
 	var revocation *scheduledReportsPrincipal
 	for i := range others {
-		if others[i].name == "session-revocations" {
+		if others[i].name == "broker" {
 			revocation = &others[i]
 		}
 	}
 	if revocation == nil {
-		t.Fatal("the render carries no session-revocations principal")
+		t.Fatal("the render carries no broker principal")
 	}
 
 	// The revocation process: its turn-end subscription, as it runs.
@@ -64,7 +65,7 @@ func TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone(t *testing.T) {
 
 	// The relay: a second connection as the broker's identity, naming a reply
 	// subject of its own under the answers' namespace.
-	relay, rv := h.connectAs(t, "session-revocations", renderedPrincipalToken("session-revocations"))
+	relay, rv := h.connectAs(t, "broker", renderedPrincipalToken("broker"))
 	reply := lib.ScheduleReplyPrefix + nats.NewInbox()[len("_INBOX."):]
 	answers, err := relay.SubscribeSync(reply)
 	if err != nil {
@@ -102,7 +103,7 @@ func TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone(t *testing.T) {
 	}
 
 	for _, p := range others {
-		if p.name == "session-revocations" || p.name == "sys" {
+		if p.name == "broker" || p.name == "sys" {
 			// sys is its own account: whatever it does lands where the
 			// gateway's account never hears it.
 			continue

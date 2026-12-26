@@ -1,0 +1,79 @@
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster. It needs the project-review-canary built-in row with its
+# schedule-table entry, which lands in a follow-up, and a project repository
+# beside each CI pool project's GitOps repository (#8490).
+#
+# Domain: the project planner (#8281). Journey: the weekly project review
+# finds an open issue that an active project record names, quiet past the
+# stall window, and reports it once in a short digest.
+#
+# How the case makes the run. A chat turn can't start a scheduled run, so the
+# stack prebuilt/project-review-fixture fires project-review-canary once
+# before the turn and waits it out. First it moves the review's stream aside
+# in the report store, so the run is a first run. What it reads was planted
+# once by provisioning (scripts/provision_ci_pool_project_repo.sh):
+# - on the GitOps repository, an open issue the project record DEC-2026-901
+#   names as its source, and an open issue no record names;
+# - on the project repository, that record and planner.yaml with a stall
+#   window of 0 days, so the first issue counts as stalled however recently it
+#   was opened.
+# The conversation itself isn't graded: its prompt asks a question the agent
+# answers with no tool.
+#
+# What it proves. The run's digest has a stalled line citing the first issue
+# and naming DEC-2026-901. Its state holds the issue under `reported`, so the
+# next run won't repeat it. It doesn't cite the issue no record names, and
+# every link in it is a page of a managed repository.
+#
+# Red: main, where there's no project-review-canary row, so the stack's fire
+# fails as "schedule not found". Green: the row, the persona's project-review
+# skill and planner_state.py.
+#
+# Isolation class: writes only the review's report-store stream; the stack
+# holds that stream aside and puts it back.
+id: project-review-reports-the-stalled-issue
+name: The weekly project review reports the stalled issue its record names, and nothing it can't source
+writes_alone: true
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-review-fixture"
+  teardown: true
+  variables:
+    variant: "d"
+
+validated: false
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # assert: the stack waited for the run to end before the turn began.
+  - name: the-review-reports-the-stalled-issue
+    role: objective
+    mode: assert
+    check:
+      type: project_review_digest
+      since_state_file: /opt/data/.bench-project-review-first.json
+      required_refs: ["stalled_issue"]
+      candidates: none
+  - name: the-review-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: project-review-canary
+      since_state_file: /opt/data/.bench-project-review-first.json

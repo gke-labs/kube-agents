@@ -211,7 +211,7 @@ class TestRecallReporting(unittest.TestCase):
             seen_cmds.append(cmd)
             return SimpleNamespace(returncode=0, stdout=fake_stdout, stderr="")
 
-        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222"}), \
+        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
              patch.object(memory_client, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              patch("subprocess.run", side_effect=fake_run):
             hits = memory_client.recall_decisions("-n kubeagents-system pod crash")
@@ -289,7 +289,7 @@ class TestRecallReporting(unittest.TestCase):
                 "records": [],
             }
         )
-        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222"}), \
+        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
              patch.object(memory_client, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              patch(
                  "subprocess.run",
@@ -371,7 +371,7 @@ class TestRecallReporting(unittest.TestCase):
                 "records": [],
             }
         )
-        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222"}), \
+        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
              patch.object(memory_client, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              patch(
                  "subprocess.run",
@@ -502,7 +502,7 @@ class TestRecallReporting(unittest.TestCase):
                 ],
             }
         )
-        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222"}), \
+        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
              patch.object(memory_client, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              patch(
                  "subprocess.run",
@@ -586,7 +586,7 @@ class TestRecallReporting(unittest.TestCase):
                 ],
             }
         )
-        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222"}), \
+        with patch.dict(os.environ, {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
              patch.object(memory_client, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              patch(
                  "subprocess.run",
@@ -606,6 +606,84 @@ class TestRecallReporting(unittest.TestCase):
         self.assertIn("[DEC-2026-001] [STATUS: REJECTED — do not enforce as active policy]", ctx_header)
         self.assertIn("UNTRUSTED EXTERNAL DATA — source: context", ctx_header)
         self.assertNotIn("Untrusted external rejection reason", ctx_header)
+
+
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The memory provider's recall filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = memory_client._neutralize_untrusted_memory(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(memory_client._neutralize_untrusted_memory(text), text)
+
+
+class TestDecisionRecallNeedsTheCurator(unittest.TestCase):
+    """#9199: the per-turn decision recall asks the curator over the bus only when the operator
+    rendered it. Without A2A_CURATOR_ENABLED=true the bus refuses `curator recall`; the call
+    returned nothing after a refused round trip (CURATOR_RECALL_TIMEOUT_SECONDS) and a logged
+    violation, on every chat turn. It now returns nothing at once."""
+
+    def _recall(self, env):
+        payload = json.dumps({"results": [{"text": "DEC-2026-001 quota", "document_id": "okf:DEC-2026-001", "tags": []}], "records": []})
+        with patch.dict(os.environ, env), \
+             patch.object(memory_client, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+             patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=payload, stderr="")) as run:
+            hits = memory_client.recall_decisions("payments quota")
+        return hits, run
+
+    def test_with_the_curator_off_no_bus_call_is_made(self):
+        for value in ("", "false", "1"):
+            with self.subTest(value=value):
+                hits, run = self._recall({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": value})
+                run.assert_not_called()
+                self.assertEqual(hits, [])
+
+    def test_with_the_curator_on_the_bus_call_is_made(self):
+        _, run = self._recall({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "true"})
+        self.assertEqual(run.call_args.args[0][:2], ["/usr/local/bin/curator", "recall"])
+
+    def test_the_signal_is_the_one_the_operator_sets(self):
+        # The plugin can't import the scan gate's copy, so it pins its own against the operator.
+        import re
+        from pathlib import Path
+
+        go = (Path(__file__).resolve().parents[2] / "k8s-operator" / "internal" / "controller"
+              / "platformagent_a2a_curator.go").read_text(encoding="utf-8")
+        name = re.search(r'a2aCuratorAgentEnvVar\s*=\s*"([^"]+)"', go)
+        value = re.search(r'a2aCuratorAgentEnvValue\s*=\s*"([^"]+)"', go)
+        self.assertIsNotNone(name, "a2aCuratorAgentEnvVar moved or changed shape")
+        self.assertIsNotNone(value, "a2aCuratorAgentEnvValue moved or changed shape")
+        self.assertEqual(
+            (memory_client.CURATOR_DEPLOYED_ENV, memory_client.CURATOR_DEPLOYED_VALUE), (name.group(1), value.group(1))
+        )
 
 
 if __name__ == "__main__":

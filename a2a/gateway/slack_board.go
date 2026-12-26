@@ -128,7 +128,7 @@ func (s *SlackAdapter) boardClick(p slackClickPayload, actionID, blockID, value 
 	if slackBoardLabels[verb] == "" || blockID == "" || len(tasks) == 0 ||
 		p.User.ID == "" || p.Channel.ID == "" || p.Message.TS == "" || p.ActionTS == "" {
 		s.log.Info("slack: dropping a board tap with no row, card or presser",
-			"actionId", actionID, "blockId", blockID, "channel", p.Channel.ID)
+			"actionId", actionID, "blockId", blockID, "channel", p.Channel.ID, "tasks", strings.Join(tasks, slackBoardTaskSeparator))
 		return
 	}
 	if s.alreadySeen("board:" + p.Channel.ID + "/" + p.ActionTS) {
@@ -139,12 +139,12 @@ func (s *SlackAdapter) boardClick(p slackClickPayload, actionID, blockID, value 
 	actor := s.boardActor
 	if actor == nil {
 		s.mu.Unlock()
-		s.log.Warn("slack: dropping a board tap: no board route is wired", "channel", p.Channel.ID)
+		s.log.Warn("slack: dropping a board tap: no board route is wired", "channel", p.Channel.ID, "tasks", strings.Join(tasks, slackBoardTaskSeparator))
 		return
 	}
 	if s.boardTaps[key] {
 		s.mu.Unlock()
-		s.log.Info("slack: dropping a second tap on a board row", "channel", p.Channel.ID, "ts", p.Message.TS, "blockId", blockID)
+		s.log.Info("slack: dropping a second tap on a board row", "channel", p.Channel.ID, "ts", p.Message.TS, "blockId", blockID, "tasks", strings.Join(tasks, slackBoardTaskSeparator))
 		return
 	}
 	if s.boardTaps == nil {
@@ -167,7 +167,7 @@ func (s *SlackAdapter) runBoardTap(p slackClickPayload, key, verb string, tasks 
 	if admitted, decided := s.homeAdmitted(p.User.ID); !admitted || !decided {
 		release()
 		s.log.Info("slack: ignoring a board tap from a member the gateway would not answer",
-			"user", p.User.ID, "decided", decided, "channel", p.Channel.ID)
+			"user", p.User.ID, "decided", decided, "channel", p.Channel.ID, "tasks", strings.Join(tasks, slackBoardTaskSeparator))
 		return
 	}
 	name := s.slackUserName(p.User.ID)
@@ -215,7 +215,7 @@ func (s *SlackAdapter) runBoardTap(p slackClickPayload, key, verb string, tasks 
 		delete(s.boardSent, msgKey)
 		forget(&s.boardSentOrder, msgKey)
 		s.mu.Unlock()
-		s.log.Warn("slack: editing a board row failed", "channel", p.Channel.ID, "ts", p.Message.TS, "err", err)
+		s.log.Warn("slack: editing a board row failed", "channel", p.Channel.ID, "ts", p.Message.TS, "tasks", strings.Join(tasks, slackBoardTaskSeparator), "err", err)
 		return
 	}
 	s.mu.Lock()

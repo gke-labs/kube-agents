@@ -20,12 +20,14 @@ import ast
 import datetime
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 import yaml
 from pathlib import Path
@@ -249,6 +251,168 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{fixture}: a watcher-audience token is mounted in {sorted(mounts)}",
             )
 
+    _AGENT_API_AUTH_BUS_AUDIENCE = "a2a-bus-agent-api-auth"
+
+    def test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container(self) -> None:
+        """agent-api-auth's own bus principal is a token only that container holds.
+
+        The callout keys its identity map on (ServiceAccount, audience), so a
+        token for the agent-api-auth bus audience authenticates as a principal
+        apart from the gateway pod's, but only while no other container can
+        read it. Two ways one could from inside the pod: another container
+        mounting the projected volume (a mount is per container, the volume
+        per pod), and a shared process namespace, through which a neighbour
+        reads /proc/<pid>/root of the container that holds it. Checked on
+        every golden. The operator projects the audience only with
+        spec.harness.tuning.triage.watcherSubmit on (golden_triage_watchers);
+        elsewhere the first holds because nothing mounts it, and the process
+        namespace holds regardless.
+        Minting a token instead is the next test's.
+        """
+        for fixture, documents in h.golden_documents().items():
+            spec = self._gateway(documents)["spec"]["template"]["spec"]
+            self.assertNotEqual(
+                spec.get("shareProcessNamespace"), True,
+                f"{fixture}: the gateway pod shares one process namespace across its containers",
+            )
+            mounts = set()
+            for workload in h.objects_of_kind(documents, "Deployment") + h.objects_of_kind(documents, "StatefulSet"):
+                name = workload["metadata"]["name"]
+                pod = workload["spec"]["template"]["spec"]
+                held = {
+                    v["name"]
+                    for v in pod.get("volumes", [])
+                    for source in (v.get("projected") or {}).get("sources", [])
+                    if (source.get("serviceAccountToken") or {}).get("audience") == self._AGENT_API_AUTH_BUS_AUDIENCE
+                }
+                for container in h.containers_of(workload):
+                    for m in container.get("volumeMounts", []):
+                        if m["name"] in held:
+                            mounts.add((name, container["name"]))
+            gateway = self._gateway(documents)["metadata"]["name"]
+            self.assertLessEqual(
+                mounts, {(gateway, "agent-api-auth")},
+                f"{fixture}: the agent-api-auth bus audience is mounted in {sorted(mounts)}",
+            )
+
+    # Built-in ClusterRoles a rendered binding may name, and that none of them
+    # grants anything below. system:auth-delegator is tokenreviews and
+    # subjectaccessreviews create, both questions to the API server.
+    _BUILTIN_ROLES_WITHOUT_TOKEN_REACH = frozenset({"system:auth-delegator"})
+
+    _WRITE_VERBS = frozenset({"create", "update", "patch", "*"})
+    # Each of these, with a write verb, yields a pod that names a
+    # ServiceAccount and projects any audience, or rewrites one that does.
+    _WORKLOAD_RESOURCES = frozenset({
+        "pods", "pods/ephemeralcontainers", "deployments", "statefulsets",
+        "daemonsets", "replicasets", "replicationcontrollers", "jobs", "cronjobs",
+    })
+    # Each of these, with any verb, runs a command in a container that holds
+    # a token, or grants a role that could.
+    _EXEC_RESOURCES = frozenset({"pods/exec", "pods/attach", "nodes/proxy"})
+    _RBAC_RESOURCES = frozenset({"roles", "rolebindings", "clusterroles", "clusterrolebindings"})
+    _IDENTITY_RESOURCES = frozenset({"serviceaccounts", "users", "groups"})
+
+    @classmethod
+    def _token_reach(cls, rule: dict) -> set:
+        """What a rule grants that could mint, read or run beside a token:
+        resources named with the verbs that make them dangerous. In the
+        default renders the A2A gateway's pod create is the one such grant;
+        TestNoRenderedRoleReachesAServiceAccountToken (k8s-operator) runs the
+        same rule over every Role builder, a profile install's included."""
+        groups = set(rule.get("apiGroups") or [])
+        resources = set(rule.get("resources") or [])
+        verbs = set(rule.get("verbs") or [])
+        # RBAC matches `*`, `*/<sub>` and `<resource>/*`; any of them is read
+        # as every resource here rather than parsed.
+        if any("*" in r for r in resources):
+            resources |= cls._WORKLOAD_RESOURCES | cls._EXEC_RESOURCES | cls._RBAC_RESOURCES | cls._IDENTITY_RESOURCES | {"serviceaccounts/token"}
+        if not groups & {"", "apps", "batch", "rbac.authorization.k8s.io", "*"}:
+            return set()
+        reach = set()
+        writes = bool(verbs & cls._WRITE_VERBS)
+        if writes and "serviceaccounts/token" in resources:
+            reach.add("serviceaccounts/token")
+        if writes:
+            reach |= resources & cls._WORKLOAD_RESOURCES
+        if verbs:
+            reach |= resources & cls._EXEC_RESOURCES
+        if writes or verbs & {"bind", "escalate"}:
+            reach |= resources & cls._RBAC_RESOURCES
+        if verbs & {"impersonate", "*"}:
+            reach |= resources & cls._IDENTITY_RESOURCES
+        return reach
+
+    # The A2A gateway creates session pods, and the chart's admission policy
+    # holds a pod created by a `*-a2a-gateway` ServiceAccount to the session
+    # ServiceAccount and the session's audiences
+    # (a2a_gateway_pod_policy_envtest_test.go runs that policy). So the
+    # exemption is pod create by a role whose every subject is that
+    # ServiceAccount, not a role name.
+    _POD_POLICY = "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml"
+    _POD_POLICY_PINS = (
+        "object.spec.serviceAccountName == variables.sessionAccount",
+        'validationActions: ["Deny"]',
+    )
+
+    def test_C1_no_rendered_identity_can_reach_a_service_account_token(self) -> None:
+        """No RBAC the operator renders reaches a token another container holds.
+
+        A token audience reserved for one container is that container's alone
+        only while nothing can mint one or get into the container: TokenRequest
+        mints a token for any audience the caller names, a pod that names the
+        ServiceAccount projects one, a write to a workload or an ephemeral
+        container rewrites the pod that holds it, exec and attach run beside
+        it, impersonation borrows the ServiceAccount, and RBAC writes grant any
+        of these. No Role or ClusterRole the operator renders grants one,
+        except pod create on a Role bound only to a `*-a2a-gateway`
+        ServiceAccount, which the admission policy pins; none aggregates rules
+        it does not list; and every binding names a rendered role or a built-in
+        one known to grant none of them. Checked on every golden, which
+        holds no AgentProfile: the Roles only a profile install renders (the
+        dispatcher's Job create in the profile namespace among them) are swept
+        by TestNoRenderedRoleReachesAServiceAccountToken in k8s-operator, with
+        the same rule. RBAC an install adds outside the operator is outside
+        this check.
+        """
+        policy = (h.REPO_ROOT / self._POD_POLICY).read_text()
+        for pin in self._POD_POLICY_PINS:
+            self.assertIn(pin, policy, "the A2A gateway's pod create is exempt below only under the policy's pin")
+        for fixture, documents in h.golden_documents().items():
+            roles = {(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]): d
+                     for d in documents if d.get("kind") in ("Role", "ClusterRole")}
+            subjects: dict = {}
+            for d in documents:
+                if d.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):
+                    continue
+                ref = d["roleRef"]
+                ns = d["metadata"].get("namespace") if ref["kind"] == "Role" else None
+                key = (ref["kind"], ns, ref["name"])
+                self.assertTrue(
+                    key in roles or ref["name"] in self._BUILTIN_ROLES_WITHOUT_TOKEN_REACH,
+                    f"{fixture}: {d['kind']} {d['metadata']['name']} binds {ref['kind']} {ref['name']}, "
+                    "which is neither rendered here nor known to grant no token reach",
+                )
+                subjects.setdefault(key, []).extend(d.get("subjects") or [])
+            for key, d in roles.items():
+                name = key[2]
+                self.assertNotIn("aggregationRule", d, f"{fixture}: {d['kind']} {name} aggregates rules this test cannot read")
+                gateway_only = key[0] == "Role" and bool(subjects.get(key)) and all(
+                    sub.get("kind") == "ServiceAccount"
+                    and sub.get("name", "").endswith("-a2a-gateway")
+                    and sub.get("namespace") == key[1]
+                    for sub in subjects[key]
+                )
+                for rule in d.get("rules") or []:
+                    reach = self._token_reach(rule)
+                    if gateway_only and set(rule.get("verbs") or []) & self._WRITE_VERBS <= {"create"}:
+                        reach -= {"pods"}
+                    self.assertEqual(
+                        reach, set(),
+                        f"{fixture}: {d['kind']} {name} grants {sorted(reach)}, a route to a token "
+                        f"another container holds: {rule}",
+                    )
+
     # The inference gateway's master key: the Secret the chart generates, the
     # one workload and container allowed to read it, and the chart values that
     # add workloads beside the gateway.
@@ -306,6 +470,66 @@ class C1IsolationIsStructural(unittest.TestCase):
         for fixture, documents in h.golden_documents().items():
             with self.subTest(fixture=fixture):
                 self.assertNotIn(self._GATEWAY_MASTER_KEY_SECRET, json.dumps(documents))
+
+    _EXTERNAL_MCP_SECRET = "datadog-mcp"
+    _EXTERNAL_MCP_READER = ("platformagent-credential-proxy", "envoy-credential-proxy")
+    _EXTERNAL_MCP_LIST_ENV = "EXTERNAL_MCP_SERVERS_CONFIG"
+    _EXEC_TIER = "platformagent-credential-proxy-exec-tier"
+
+    def test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker(self) -> None:
+        """The credential of an external MCP server is sent to a host outside
+        the cluster by the broker's relay, so its Secret is read by the
+        stateful broker's container alone, as one key. The fixture renders the
+        exec tier too: that tier is a copy of the broker and serves no relay,
+        so it gets no credential and no list of the servers that are on."""
+        documents = h.yaml_documents("golden_external_mcp")
+        deployments = {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "Deployment")}
+        self.assertIn(self._EXEC_TIER, deployments, "the fixture renders no exec tier to compare")
+        self.assertEqual(
+            self._secret_readers(documents, self._EXTERNAL_MCP_SECRET),
+            {self._EXTERNAL_MCP_READER},
+        )
+        broker = deployments[self._EXTERNAL_MCP_READER[0]]
+        volumes = [
+            v for v in broker["spec"]["template"]["spec"]["volumes"]
+            if (v.get("secret") or {}).get("secretName") == self._EXTERNAL_MCP_SECRET
+        ]
+        self.assertEqual(len(volumes), 1)
+        self.assertEqual(
+            volumes[0]["secret"].get("items"),
+            [{"key": "service-access-token", "path": "credential"}],
+            "the broker mounts more of the Secret than the named key",
+        )
+        holders = set()
+        for kind in self._POD_WORKLOAD_KINDS:
+            for workload in h.objects_of_kind(documents, kind):
+                for container in h.containers_of(workload):
+                    if any(e["name"] == self._EXTERNAL_MCP_LIST_ENV for e in container.get("env") or []):
+                        holders.add((workload["metadata"]["name"], container["name"]))
+        self.assertEqual(holders, {self._EXTERNAL_MCP_READER})
+
+    def test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential(self) -> None:
+        """A volume or an env reference that the CR writes for the Secret would
+        put the credential in the agent's pod. The operator refuses it at
+        admission and at reconcile with the checks it has for a forge
+        credential: both ask one list, which holds the Secrets of the forges
+        and of the external MCP servers, and the volume name prefix is
+        reserved with the forge prefixes."""
+        api = h.text("external_mcp_api_go")
+        self.assertIn("in.ExternalMCPCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.ForgeCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.BrokerCredentialSecretNames()", _go_code(api, "BrokerCredentialRoutes"))
+        webhook = h.text("operator_webhook_go")
+        self.assertIn(".BrokerCredentialRoutes(vol)", _go_code(webhook, "validateForgeCredentialSource"))
+        for function in ("validateForgeCredentialEnvVars", "validateForgeCredentialContainerEnv"):
+            self.assertIn(".BrokerCredentialSecretNames()", _go_code(webhook, function), function)
+        render = _go_code(h.text("broker_manifests_go"), "validateExtraVolumeMounts")
+        self.assertIn(".BrokerCredentialSecretNames()", render)
+        self.assertIn(".BrokerCredentialRoutes(vol)", render)
+        self.assertRegex(
+            h.text("operator_bus_api"),
+            r"var ReservedVolumePrefixes = \[\]string\{[^}]*\bExternalMCPCredentialVolumePrefix,",
+        )
 
     def test_C1_the_watcher_cluster_read_never_relays_a_client_credential(self) -> None:
         """A GKE clusters.get answer carries masterAuth's client certificate and key
@@ -525,6 +749,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
             handler.command, handler.path, handler.headers = method, target, {"Content-Length": str(len(body))}
             handler.rfile, handler.max_request_bytes = io.BytesIO(body), len(body)
+            handler._body_length = len(body)
             handler.principal = proxy.Principal(workload="system:serviceaccount:ns:caller", role=role)
             handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
             handler.watcher_subscription = subscription
@@ -548,6 +773,289 @@ class C1IsolationIsStructural(unittest.TestCase):
                 replies, upstream_steps = answer(route, role, method, f"{target}?{allowed}%3Bx=y")
                 self.assertEqual([], replies)
                 self.assertEqual(1, len(upstream_steps))
+
+    def test_C1_the_watcher_monitoring_route_holds_queries_scope_and_answers_to_computeclass_metrics(self) -> None:
+        """The watcher Cloud Monitoring rule confines queries, scope/holds, and relayed answers.
+
+        Only the watcher role reaches `/v1/watcher/gcp/monitoring.<universe>/...`,
+        never `/v1/pubsub/gcp/`. Project numbers, sibling paths, non-GET verbs,
+        raw or percent-encoded semicolons, duplicate query keys, Stage 1
+        aggregations, Stage 2 reducers, and unanchored filters are refused;
+        `WATCHER_GCP_QUERY_KEYS` stays unchanged for GKE and Pub/Sub; the broker
+        forwards the rebuilt query alone, fails closed on unreadable scope/hold
+        files and `spec.hold.all`, refuses coded or malformed 2xx bodies and
+        non-empty or malformed `executionErrors` with 502, omits empty
+        `executionErrors`, and drops foreign-project series and excluded or
+        held clusters from `timeSeries[]`.
+        """
+        proxy = h.credential_proxy
+        policy = h.watcher_policy
+        project = "kagents-dev"
+        path = f"v3/projects/{project}/timeSeries"
+        s1_filter = (
+            f'metric.type="{policy.MONITORING_METRIC_PENDING_PODS}"'
+            f' AND metric.labels.type="user_pod"'
+            f' AND metric.labels.reason="unable_to_provision"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{project}"'
+            f' AND resource.labels.cluster_name=one_of("fleet-a", "fleet-b")'
+        )
+        s1_query = urllib.parse.urlencode(
+            [
+                ("view", "FULL"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("filter", s1_filter),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+            ]
+        )
+        # Non-Monitoring watcher GCP keys stay narrowed to alt and prettyPrint.
+        self.assertEqual(proxy.WATCHER_GCP_QUERY_KEYS, frozenset({"alt", "prettyPrint"}))
+        # /v1/pubsub/gcp/ never reaches Monitoring.
+        self.assertFalse(policy.evaluate_pubsub("GET", policy.MONITORING_HOST, path, b"", frozenset()).allowed)
+        # Project numbers, sibling paths, non-GET, encoded semicolons, duplicate keys,
+        # Stage 1 aggregations, Stage 2 reducers, and unanchored filters refused.
+        num_query = urllib.parse.urlencode(
+            [
+                ("view", "FULL"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("filter", s1_filter.replace(f'project_id="{project}"', 'project_id="123456789012"')),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+            ]
+        )
+        num_decision = policy.evaluate_gcp(
+            "GET", policy.MONITORING_HOST, "v3/projects/123456789012/timeSeries", b"", "", query=num_query
+        )
+        self.assertFalse(num_decision.allowed)
+        self.assertEqual(num_decision.rule_id, policy.RULE_GCP_ROUTE)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, f"v3/projects/{project}/alertPolicies", b"", "", query=s1_query).allowed)
+        self.assertFalse(policy.evaluate_gcp("POST", policy.MONITORING_HOST, path, b"{}", "", query=s1_query).allowed)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&pageToken=a%3Bb").allowed)
+        self.assertFalse(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&view=FULL").allowed)
+        self.assertFalse(
+            policy.evaluate_gcp(
+                "GET", policy.MONITORING_HOST, path, b"", "", query=s1_query + "&aggregation.perSeriesAligner=ALIGN_SUM"
+            ).allowed
+        )
+        # Unanchored Stage 1 filter (OR / != / foreign project_id) refused.
+        for bad_s1 in (
+            s1_filter.replace(f'project_id="{project}"', 'project_id="other-proj"'),
+            s1_filter + ' OR resource.labels.cluster_name="fleet-c"',
+            s1_filter.replace('cluster_name=', 'cluster_name!='),
+        ):
+            bad_q = urllib.parse.urlencode(
+                [("filter", bad_s1), ("interval.startTime", "2026-12-22T18:00:00Z"), ("interval.endTime", "2026-12-22T18:15:00Z"), ("view", "FULL")]
+            )
+            self.assertEqual(policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=bad_q).rule_id, policy.RULE_GCP_QUERY)
+        # Stage 2 valid passes; Stage 2 reducer / groupByFields refused.
+        s2_filter = (
+            f'metric.type="{policy.MONITORING_METRIC_FAILED_PROVISIONING}"'
+            f' AND resource.type="k8s_entity"'
+            f' AND resource.labels.entity_type="ComputeClass"'
+            f' AND resource.labels.project_id="{project}"'
+            f' AND resource.labels.location="us-central1"'
+            f' AND resource.labels.cluster_name="fleet-a"'
+            f' AND resource.labels.entity_name="Balanced"'
+        )
+        s2_query = urllib.parse.urlencode(
+            [
+                ("filter", s2_filter),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("view", "FULL"),
+                ("aggregation.alignmentPeriod", "86400s"),
+                ("aggregation.perSeriesAligner", "ALIGN_SUM"),
+            ]
+        )
+        self.assertEqual(
+            policy.evaluate_gcp("GET", policy.MONITORING_HOST, path, b"", "", query=s2_query).rule_id,
+            policy.RULE_GCP_MONITORING_TIMESERIES,
+        )
+        self.assertEqual(
+            policy.evaluate_gcp(
+                "GET", policy.MONITORING_HOST, path, b"", "", query=s2_query + "&aggregation.crossSeriesReducer=REDUCE_SUM"
+            ).rule_id,
+            policy.RULE_GCP_QUERY,
+        )
+        # Drive the handler directly to pin raw `;`, rebuilt query forwarding, scope/hold
+        # fail-closed (pre-fetch and post-fetch), coded/malformed 2xx 502 refusal, and
+        # series-level exclusion/hold/project filtering across all 2xx statuses.
+        def run_handler(
+            query_str: str,
+            upstream_resp: object | None,
+            exclusions: object,
+            on_fetch: object | None = None,
+        ) -> tuple[list[tuple[int, dict]], list[str], list[tuple[int, bytes]]]:
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.command = "GET"
+            handler.path = f"{policy.WATCHER_GCP_PREFIX}{policy.MONITORING_HOST}/{path}?{query_str}"
+            handler.headers = {}
+            handler.principal = proxy.Principal(workload="system:serviceaccount:ns:watcher", role=proxy.CALLER_ROLE_WATCHER)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.watcher_subscription = ""
+            handler.exclusions = exclusions
+            handler.api_relay = object()
+            json_replies: list[tuple[int, dict]] = []
+            forwarded_targets: list[str] = []
+            raw_replies: list[tuple[int, bytes]] = []
+            sent_status: list[int] = []
+            handler._json = lambda status, payload, headers=None: json_replies.append((int(status), payload))
+            handler._relay_authorization = lambda *args: "Bearer broker-token"
+
+            def fake_fetch(_label, _req_id, _host, target, _auth, **_kwargs):
+                forwarded_targets.append(target)
+                if on_fetch is not None:
+                    on_fetch()
+                return upstream_resp
+
+            handler._relay_fetch = fake_fetch
+            handler.send_response = lambda status: sent_status.append(int(status))
+            handler.send_header = lambda *_args: None
+            handler._end_headers = lambda: None
+            buf = io.BytesIO()
+            handler.wfile = buf
+            handler._handle_watcher_gcp()
+            if sent_status:
+                raw_replies.append((sent_status[0], buf.getvalue()))
+            return json_replies, forwarded_targets, raw_replies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scope_path = os.path.join(tmp, "scope.json")
+            hold_path = os.path.join(tmp, "hold.json")
+            with open(scope_path, "w", encoding="utf-8") as stream:
+                json.dump(
+                    {"exclude": {"projects": [], "clusters": [{"projectId": project, "location": "us-central1", "clusterName": "fleet-b"}]}},
+                    stream,
+                )
+            with open(hold_path, "w", encoding="utf-8") as stream:
+                json.dump(
+                    {"all": False, "clusters": [{"projectId": project, "location": "us-central1", "clusterName": "fleet-held"}]},
+                    stream,
+                )
+            excl = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            # Raw `;` on Monitoring is refused with 400 API_RELAY_BAD_QUERY before fetch.
+            json_replies, targets, _ = run_handler(s1_query + ";alt=json", None, excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 400)
+            self.assertEqual(json_replies[0][1]["code"], proxy.API_RELAY_BAD_QUERY)
+
+            keep_series = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-a"}}}
+            drop_excl = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-b"}}}
+            drop_held = {"resource": {"labels": {"project_id": project, "location": "us-central1", "cluster_name": "fleet-held"}}}
+            drop_foreign = {"resource": {"labels": {"project_id": "other-proj", "location": "us-central1", "cluster_name": "fleet-a"}}}
+            body_bytes = json.dumps(
+                {
+                    "timeSeries": [keep_series, drop_excl, drop_held, drop_foreign],
+                    "nextPageToken": "tok-1",
+                    "executionErrors": [],
+                }
+            ).encode("utf-8")
+            # Both 200 and non-200 2xx (206) drop excluded, held, foreign series, and omit empty executionErrors.
+            for status_2xx in (200, 206):
+                resp = proxy.ApiRelayResponse(status_2xx, "application/json", body_bytes)
+                json_replies, targets, raw_replies = run_handler(s1_query, resp, excl)
+                self.assertEqual(json_replies, [])
+                self.assertEqual(len(targets), 1)
+                self.assertTrue(targets[0].startswith(f"/{path}?filter=metric.type%3D"), targets[0])
+                self.assertIn("one_of%28%22fleet-a%22%2C%22fleet-b%22%29", targets[0])
+                self.assertEqual(len(raw_replies), 1)
+                self.assertEqual(raw_replies[0][0], status_2xx)
+                relayed_doc = json.loads(raw_replies[0][1])
+                self.assertEqual(relayed_doc, {"timeSeries": [keep_series], "nextPageToken": "tok-1"})
+                self.assertNotIn("executionErrors", relayed_doc)
+
+            # Non-empty or malformed executionErrors fails closed with 502 MONITORING_EXECUTION_ERRORS
+            # on both 200 (even with empty timeSeries) and 206, leaking no upstream error text.
+            for partial_resp in (
+                proxy.ApiRelayResponse(
+                    200,
+                    "application/json",
+                    json.dumps({"timeSeries": [], "executionErrors": [{"code": 13, "message": "other-proj"}]}).encode("utf-8"),
+                ),
+                proxy.ApiRelayResponse(
+                    206,
+                    "application/json",
+                    json.dumps({"timeSeries": [keep_series], "executionErrors": [{"code": 7, "message": "other-proj"}]}).encode("utf-8"),
+                ),
+                proxy.ApiRelayResponse(
+                    200,
+                    "application/json",
+                    json.dumps({"timeSeries": [], "executionErrors": {"code": 13, "message": "other-proj"}}).encode("utf-8"),
+                ),
+            ):
+                json_replies, _, raw_replies = run_handler(s1_query, partial_resp, excl)
+                self.assertEqual(raw_replies, [])
+                self.assertEqual(json_replies[0][0], 502)
+                self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_GCP_MONITORING_PARTIAL_CODE)
+                self.assertNotIn("other-proj", json.dumps(json_replies[0][1]))
+
+            # Malformed 200 JSON and coded upstream body -> 502 UPSTREAM_UNRELAYABLE.
+            for bad_resp in (
+                proxy.ApiRelayResponse(200, "application/json", b"not json"),
+                proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":"bad"}'),
+                proxy.ApiRelayResponse(200, "application/json", b'{"timeSeries":[]}', content_coding="gzip"),
+            ):
+                json_replies, _, raw_replies = run_handler(s1_query, bad_resp, excl)
+                self.assertEqual(raw_replies, [])
+                self.assertEqual(json_replies[0][0], 502)
+                self.assertEqual(json_replies[0][1]["code"], proxy.WATCHER_K8S_UNRELAYABLE_CODE)
+
+            # Unreadable scope.json / hold.json and spec.hold.all fail closed before fetch.
+            unreadable_scope = proxy.scope_exclude.Exclusions(
+                path=lambda: os.path.join(tmp, "missing-scope.json"),
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_scope)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_EXCLUDE_UNREADABLE)
+
+            unreadable_hold = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: os.path.join(tmp, "missing-hold.json")),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, unreadable_hold)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            # Direct helper propagation for RULE_HOLD_UNREADABLE fail-closed.
+            probe_handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            probe_handler.exclusions = unreadable_hold
+            with self.assertRaises(proxy.scope_exclude.ExcludedCluster) as held_ctx:
+                probe_handler._is_excluded_or_held_cluster(project, "us-central1", "fleet-a")
+            self.assertEqual(held_ctx.exception.rule, proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            # Mid-request hold.json corruption on empty `{}` 200 body still fails closed (post-fetch check).
+            def _corrupt_hold() -> None:
+                with open(hold_path, "w", encoding="utf-8") as stream:
+                    stream.write("not json")
+
+            empty_resp = proxy.ApiRelayResponse(200, "application/json", b"{}")
+            json_replies, targets, raw_replies = run_handler(
+                s1_query,
+                empty_resp,
+                excl,
+                on_fetch=_corrupt_hold,
+            )
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(raw_replies, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HOLD_UNREADABLE)
+
+            with open(hold_path, "w", encoding="utf-8") as stream:
+                json.dump({"all": True, "clusters": []}, stream)
+            held_all_excl = proxy.scope_exclude.Exclusions(
+                path=lambda: scope_path,
+                holds=proxy.scope_exclude.Holds(path=lambda: hold_path),
+            )
+            json_replies, targets, _ = run_handler(s1_query, resp, held_all_excl)
+            self.assertEqual(targets, [])
+            self.assertEqual(json_replies[0][0], 403)
+            self.assertEqual(json_replies[0][1]["rule"], proxy.scope_exclude.RULE_HELD_CLUSTER)
 
     def test_C1_the_watcher_reads_by_name_only_the_reconciler_kinds_the_agent_can_read(self) -> None:
         """The drift join's custom-resource kinds are the agent's own grant.
@@ -822,7 +1330,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         into "argv is a shell string", so they are named rather than left to a
         generic assertion about the set's contents.
         """
-        executor = _executor()
+        executor = _executor(self)
         for executable in ("sh", "bash", "env", "python3", "xargs", "/bin/sh"):
             with self.subTest(executable=executable):
                 with self.assertRaises(ValueError):
@@ -870,7 +1378,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         a config file because that layer outranks every file, including a
         `.git/config` the agent can write.
         """
-        environment = _executor().environment
+        environment = _executor(self).environment
         self.assertEqual("1", environment.get("GIT_CONFIG_NOSYSTEM"))
         self.assertEqual("https", environment.get("GIT_ALLOW_PROTOCOL"))
 
@@ -1187,6 +1695,41 @@ class C1IsolationIsStructural(unittest.TestCase):
             "the dispatcher's fence admits more than the collector, to more than the metrics port",
         )
 
+    def test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace(self) -> None:
+        """The gateway's span rule reaches one namespace, on the OTLP/HTTP port, and
+        nothing else; with export off the policy has no such rule.
+
+        The gateway's egress policy is default-deny. Task spans (#6674) add one
+        rule to it, to the collector the operator resolved. A rule with an
+        ipBlock, a pod selector across namespaces, an empty peer or a second port
+        would widen what the gateway can reach far beyond the collector.
+
+        The rule's shape is read from its builder, since no golden renders the
+        gateway beside a collector; the settled golden, whose install exports
+        nothing, shows the policy without it.
+        """
+        spans_src = h.text("a2a_spans_go")
+        port = re.search(r"a2aSpanCollectorPort = (\d+)", spans_src)
+        self.assertIsNotNone(port, "the span collector port constant is gone")
+        self.assertEqual(port.group(1), "4318", "the span rule's port is not OTLP/HTTP's")
+        rule = _go_code(spans_src, "otlpSpanEgressRule")
+        self.assertRegex(rule, r'if collectorNamespace == "" \{\s*return nil', "the rule is rendered with no namespace to name")
+        self.assertEqual(rule.count("tcpPort("), 1, "the span rule names more than one port")
+        self.assertIn("tcpPort(a2aSpanCollectorPort)", rule)
+        self.assertEqual(rule.count("NetworkPolicyPeer{{"), 1, "the span rule names more than one peer")
+        for widening in ("IPBlock", "PodSelector", "MatchExpressions"):
+            self.assertNotIn(widening, rule, "the span rule's peer carries %s" % widening)
+        self.assertRegex(rule, r"MatchLabels: map\[string\]string\{\w+: collectorNamespace\}",
+                         "the span rule's peer is not the collector's namespace alone")
+        builder = _go_code(h.text("a2a_gateway_egress_go"), "buildA2AGatewayEgressPolicyWithCollector")
+        self.assertEqual(builder.count("otlpSpanEgressRule("), 1)
+
+        documents = h.yaml_documents("golden_settled")
+        policies = [p for p in h.objects_of_kind(documents, "NetworkPolicy") if p["metadata"]["name"].endswith("-a2a-gateway-egress")]
+        self.assertEqual(len(policies), 1, "the settled golden no longer renders the gateway's egress policy")
+        ports = {p.get("port") for r in policies[0]["spec"].get("egress") or [] for p in r.get("ports") or []}
+        self.assertNotIn(4318, ports, "the gateway reaches a collector on an install that exports nothing")
+
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
         and the operator reaches no other port.
@@ -1428,6 +1971,69 @@ class C1IsolationIsStructural(unittest.TestCase):
                     "a rule reaching the store's port admits a peer other than the broker's pods",
                 )
 
+    # The findings listener (#6669): the port findings_listener.py binds, and
+    # the prefix of the four names the operator reserves for it.
+    _FINDINGS_LISTENER_PORT = 8701
+    _FINDINGS_LISTENER_NAME_PREFIX = "FINDINGS_LISTENER_"
+
+    def test_C1_the_findings_listener_is_off_and_its_names_are_reserved(self) -> None:
+        """The operator leaves the findings listener off and reserves its names.
+
+        The listener forwards to the findings routes of Session KV for a
+        caller whose subject and pod-name prefix come from its environment.
+        The row has three parts. The start function tests the switch first:
+        it starts nothing unless FINDINGS_LISTENER_ENABLED is exactly 1, and
+        no other code line of the script names the switch, so the script
+        gives it no value. The
+        operator reserves the switch with the listener's other names, and
+        mergeCredentialProxyEnv, the path by which spec.deployment.env
+        reaches agent-api-auth, drops each reserved name. And the operator
+        sets none of them: no golden carries a name of the listener, and no
+        container declares its port.
+        """
+        start = h.text("start_services").split("\nstart_findings_listener() {\n")
+        self.assertEqual(len(start), 2, "start-services.sh does not define start_findings_listener once")
+        code = [line.strip() for line in start[1].splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(
+            code[0], '[[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0',
+            "the start function does not test the switch before anything else",
+        )
+        named = [
+            line.strip() for line in h.text("start_services").splitlines()
+            if "FINDINGS_LISTENER_ENABLED" in line and not line.strip().startswith("#")
+        ]
+        self.assertEqual(
+            named, [code[0]],
+            "a second code line of the script names the switch: a default or a prefix would turn the listener on",
+        )
+
+        operator = h.text("findings_listener_operator")
+        self.assertRegex(operator, r'(?m)^\s*findingsListenerEnabledEnv\s*=\s*"FINDINGS_LISTENER_ENABLED"$')
+        block = self._one_match(r"(?s)var findingsListenerEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsListenerEnvNames")
+        self.assertIn(
+            "findingsListenerEnabledEnv,", re.sub(r"//[^\n]*", "", block), "the switch is not a reserved name"
+        )
+        merge = " ".join(_go_code(h.text("manifests_go"), "mergeCredentialProxyEnv").split())
+        self.assertIn(
+            "for _, name := range findingsListenerEnvNames { reserved[name] = struct{}{} }", merge,
+            "mergeCredentialProxyEnv does not reserve the findings listener's names",
+        )
+
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self.assertNotIn(
+                    self._FINDINGS_LISTENER_NAME_PREFIX, json.dumps(documents),
+                    "a rendered object carries a name of the findings listener",
+                )
+                declared = [
+                    (d["metadata"]["name"], c["name"])
+                    for d in h.objects_of_kind(documents, "Deployment")
+                    for c in h.containers_of(d)
+                    for p in c.get("ports") or []
+                    if p.get("containerPort") == self._FINDINGS_LISTENER_PORT
+                ]
+                self.assertEqual(declared, [], "a container declares the findings listener's port")
+
     # The agent API door (#4235): agent-api-auth's listener, the port the
     # agent's Service targets.
     _AGENT_API_PORT = 8643
@@ -1543,6 +2149,131 @@ class C1IsolationIsStructural(unittest.TestCase):
         for name in ("FLEET_AUDIT_REPORTS_DIR", "AUDIT_REPORT_STORE_API_SERVER", "AUDIT_REPORT_STORE_SA_DIR"):
             self.assertNotIn(name, read, f"the listener takes {name} from the environment")
             self.assertIn(name, reserved, f"{name} is not reserved, so an image that read it would let a CR set it")
+
+    def test_C1_the_findings_listener_reads_only_reserved_env(self) -> None:
+        """Every environment variable the findings listener reads is one a CR cannot set.
+
+        The form is the store listener's row above. The names the listener
+        reads, each spelled through a module constant, are all in the
+        operator's findingsListenerEnvNames, and its subject, its pod-name
+        prefix and its two keys are among them. A name that is not reserved is
+        one that spec.deployment.env can set.
+
+        The listener's source does not name the Session KV key's variable.
+        The address of Session KV is one string literal, assigned once, and
+        the forward opens that literal plus the target: a CR that could move
+        the address would be sent the findings key.
+        """
+        listener = h.text("findings_listener")
+        tree = ast.parse(listener)
+        constants = {
+            node.targets[0].id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+        }
+        read = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "getenv")
+                and ast.unparse(node.func.value) in ("os.environ", "os") and node.args
+            ):
+                arg = node.args[0]
+                read.add(constants.get(arg.id) if isinstance(arg, ast.Name) else ast.unparse(arg))
+            if isinstance(node, ast.Subscript) and ast.unparse(node.value) == "os.environ":
+                read.add(ast.unparse(node.slice))
+        self.assertNotIn(None, read, "the listener reads an environment name not spelled through a module constant")
+
+        operator = h.text("findings_listener_operator")
+        block = self._one_match(r"(?s)var findingsListenerEnvNames = \[\]string\{(.*?)\n\}", operator, "findingsListenerEnvNames")
+        go_constants = dict(re.findall(r"^\s*(findingsListener\w+Env)\s*=\s*\"([^\"]+)\"", operator, re.MULTILINE))
+        reserved = set()
+        for line in re.sub(r"//[^\n]*", "", block).split(","):
+            item = line.strip()
+            if not item:
+                continue
+            reserved.add(item.strip('"') if item.startswith('"') else go_constants.get(item, item))
+        self.assertLessEqual(read, reserved, "the listener reads a name a CR can set through spec.deployment.env")
+        for name in (
+            "FINDINGS_LISTENER_ALLOWED_SUBJECT", "FINDINGS_LISTENER_ALLOWED_POD_PREFIX", "FINDINGS_LISTENER_API_KEY",
+            "FINDINGS_LISTENER_EVENTS_API_KEY",
+        ):
+            self.assertIn(name, read, f"the listener does not read {name}")
+
+        self.assertNotIn("SESSION_KV_API_KEY", listener, "the listener's source names the Session KV key's variable")
+        self.assertEqual(constants.get("SESSION_KV_URL"), "http://127.0.0.1:8699")
+        assigned = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and node.id == "SESSION_KV_URL" and isinstance(node.ctx, ast.Store)
+        ]
+        self.assertEqual(len(assigned), 1, "SESSION_KV_URL gets a value in more than one place")
+        opened = [
+            ast.unparse(node.args[0])
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and node.args and ast.unparse(node.func) == "urllib.request.Request"
+        ]
+        self.assertEqual(opened, ["SESSION_KV_URL + target"], "the forward opens an address other than Session KV's")
+
+    def test_C1_the_findings_listener_starts_without_the_session_kv_key(self) -> None:
+        """The findings listener's process gets the findings key and the events key, and not the Session KV key.
+
+        Three parts. The start script has one line that names the listener's
+        script, and that line runs it through the key program. The key
+        program, run with a Session KV key, replaces itself with the command
+        in the environment that `listener_environment` gives. That
+        environment has no `SESSION_KV_API_KEY`, and neither derived key in
+        it is the Session KV key; for an empty Session KV key there is no
+        environment, so nothing is started.
+        """
+        from unittest import mock
+
+        script = h.text("start_services")
+        code = [line.strip() for line in script.splitlines() if not line.lstrip().startswith("#")]
+        self.assertEqual(
+            [line for line in code if "findings_listener.py" in line],
+            ["readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py"],
+            "the listener's script has a second name in the start script",
+        )
+        self.assertIn("readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py", code)
+        starts = [line for line in code if "FINDINGS_LISTENER_SCRIPT" in line and not line.startswith("readonly ")]
+        self.assertEqual(len(starts), 1, starts)
+        self.assertTrue(
+            starts[0].startswith('"${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}"'),
+            f"the start script does not start the listener through the key program: {starts[0]}",
+        )
+
+        module = h.findings_key_module()
+        key = "conformance-session-kv-key"
+        environ = {
+            "SESSION_KV_API_KEY": key,
+            "FINDINGS_LISTENER_API_KEY": "from-the-container",
+            "FINDINGS_LISTENER_EVENTS_API_KEY": "from-the-container",
+            "PATH": "/usr/bin",
+        }
+        child = module.listener_environment(environ)
+        self.assertEqual(
+            child,
+            {
+                "FINDINGS_LISTENER_API_KEY": module.derive(key),
+                "FINDINGS_LISTENER_EVENTS_API_KEY": module.derive_events(key),
+                "PATH": "/usr/bin",
+            },
+        )
+        self.assertNotIn(key, child.values())
+        for empty in ({}, {"SESSION_KV_API_KEY": ""}, {"SESSION_KV_API_KEY": " ", "PATH": "/usr/bin"}):
+            with self.subTest(environ=empty):
+                self.assertIsNone(module.listener_environment(empty))
+
+        class Started(Exception):
+            pass
+
+        def execvpe(program: str, command: list[str], environment: dict[str, str]) -> None:
+            raise Started(program, command, environment)
+
+        with mock.patch.dict(module.os.environ, environ, clear=True), mock.patch.object(module.os, "execvpe", execvpe):
+            with self.assertRaises(Started) as started:
+                module.main(["findings_key.py", "listener-program", "listener-script"])
+        self.assertEqual(started.exception.args, ("listener-program", ["listener-program", "listener-script"], child))
 
     def test_C1_a_session_pod_carries_no_kubernetes_identity(self) -> None:
         """The premise the fence's rule set rests on.
@@ -1992,6 +2723,92 @@ class C1IsolationIsStructural(unittest.TestCase):
                     with self.subTest(role=role, case=case["id"], reply=reply):
                         self.assertEqual(case["text"], text)
 
+    # The encodings of the test text with NUL characters.
+    NUL_ENCODINGS = ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be")
+    # The form of a NUL character in the test text: the character, or its
+    # escape in a JSON value (`\u0000`) or in a YAML value (`\0`).
+    RAW_PRINTER, JSON_PRINTER, YAML_PRINTER = "raw", "json", "yaml"
+    NUL_PRINTERS = (RAW_PRINTER, JSON_PRINTER, YAML_PRINTER)
+    YAML_NUL_ESCAPE = "\\0"
+    # The cases of the shared fixture this row reads, by id: whole shapes in
+    # plain text that do not open a line, and ordinary output. The tool-output
+    # row above holds every shape; this one holds the second read, so it names
+    # cases no single shape rule decides.
+    NUL_REDACT_CASES = (
+        "aws-access-key-id-in-markdown-table",
+        "github-token-in-deployment-env-yaml",
+        "private-key-block-in-configmap-yaml",
+        "provider-api-key-in-env-listing",
+        "slack-token-in-configmap-yaml",
+    )
+    NUL_KEEP_CASES = (
+        "kubectl-get-pods-table",
+        "resource-versions-in-yaml",
+        "sha256-image-digest-in-pod-status",
+        "uuids-in-kubectl-get-json",
+    )
+
+    def test_C1_the_exec_reply_sends_a_profile_or_session_caller_no_credential_shape_among_nul_characters(self) -> None:
+        """An exec stream with NUL characters reaches a profile or session caller with no credential shape under them.
+
+        The exec reply reads a stream with NUL characters once more on a copy
+        without them, and answers a note in the stream's place when a shape
+        shows there. The named redact cases of the shared fixture go through
+        the reply as text with NUL characters, in four encodings and with the
+        NUL character in each of its three forms: with the NUL characters and
+        their escapes taken out of what the caller reads, the secret must not
+        be there, nor any fragment of it as long as the fixture's contract
+        names; the stream is the note. The named keep cases in the same forms
+        reach the caller as they came.
+        """
+        proxy = h.credential_proxy
+
+        def exec_streams(text: str, encoding: str, printer: str, role: str) -> tuple[str, dict[str, str]]:
+            raw = text.encode(encoding)
+            captured, _ = proxy._bounded_text(raw, len(raw))
+            if printer == self.JSON_PRINTER:
+                captured = json.dumps({"data": {"app": captured}})
+            elif printer == self.YAML_PRINTER:
+                escaped = captured.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                captured = 'app: "' + escaped.replace(proxy.EXEC_OUTPUT_NUL, self.YAML_NUL_ESCAPE) + '"\n'
+            result = proxy.ExecutionResult(
+                exit_code=0, stdout=captured, stderr=captured, duration_ms=0, truncated=False, timed_out=False,
+            )
+            response, _ = proxy.exec_response(result, role)
+            return captured, {"exec stdout": response["stdout"], "exec stderr": response["stderr"]}
+
+        redact_cases = [case for case in self._tool_output_cases("redact") if case["id"] in self.NUL_REDACT_CASES]
+        keep_cases = [case for case in self._tool_output_cases("keep") if case["id"] in self.NUL_KEEP_CASES]
+        self.assertEqual(
+            (sorted(self.NUL_REDACT_CASES), sorted(self.NUL_KEEP_CASES)),
+            (sorted(case["id"] for case in redact_cases), sorted(case["id"] for case in keep_cases)),
+            "a case this row names is not a tool-output case of the shared fixture",
+        )
+        self.assertTrue(all(case["text"].isascii() for case in redact_cases + keep_cases))
+        forms = [(encoding, printer) for encoding in self.NUL_ENCODINGS for printer in self.NUL_PRINTERS]
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for encoding, printer in forms:
+                for case in redact_cases:
+                    secret = case["secret"]
+                    fragments = {
+                        secret[start:start + self.SECRET_FRAGMENT_CHARS]
+                        for start in range(len(secret) - self.SECRET_FRAGMENT_CHARS + 1)
+                    }
+                    captured, streams = exec_streams(case["text"], encoding, printer, role)
+                    self.assertEqual(printer == self.RAW_PRINTER, proxy.EXEC_OUTPUT_NUL in captured)
+                    self.assertTrue(proxy.EXEC_OUTPUT_NUL_FORMS.search(captured))
+                    for reply, text in streams.items():
+                        with self.subTest(role=role, encoding=encoding, printer=printer, case=case["id"], reply=reply):
+                            bare = proxy.EXEC_OUTPUT_NUL_FORMS.sub("", text)
+                            survivors = sorted(fragment for fragment in fragments | {secret} if fragment in bare)
+                            self.assertEqual([], survivors, f"part of {case['id']} reaches a {role} caller")
+                            self.assertEqual(proxy.EXEC_OUTPUT_WITHHELD.format(stream=reply.split()[-1]), text)
+                for case in keep_cases:
+                    captured, streams = exec_streams(case["text"], encoding, printer, role)
+                    for reply, text in streams.items():
+                        with self.subTest(role=role, encoding=encoding, printer=printer, case=case["id"], reply=reply):
+                            self.assertEqual(captured, text)
+
     def test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub(self) -> None:
         """A collector record a child's worker returns verbatim is scrubbed on both sides.
 
@@ -2024,7 +2841,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(
             uses,
             [
-                "verbatim: newVerbatimCapture(cfg.VerbatimResults),",
+                # The match log (#10252): the capture writes one fixed-field line
+                # to the task's logger per collector call, and nothing else.
+                "verbatim: newVerbatimCapture(cfg.VerbatimResults).withLog(cfg.Logger),",
                 "a.verbatim.ended(ev)",
                 "a.verbatim.started(ev)",
                 "return a.completeWith(a.verbatim.compose(resultText))",
@@ -2173,7 +2992,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(role=role, relayed="no body"):
                 sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
                 self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
-        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        # Each other role gets the answer as it came: of those roles the route admits the shell.
         for content_type in ("text/plain", ""):
             with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
                 sent, body = answer_for(
@@ -2241,9 +3060,9 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         The mapping holds the relay's own refusal (`refused`: its status and
         payload) or the relayed status and headers; the bytes are the body.
-        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
-        the handler is called as the route would call it once a role is
-        admitted.
+        Of REDACTED_OUTPUT_ROLES, ROUTE_ROLES admits the profile role on the
+        relay and not the session role: the handler is called as the route
+        would call it.
         """
         import email.message
         import types
@@ -2881,7 +3700,8 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         A builtin run posts the newest envelope on its own trigger stream
         when the broker's writer stamp names this run's task
-        (`envelopeMismatch`). A canary of audit A runs on stream A-canary,
+        (`envelopeNotTheRuns`, which `storedReportFor` checks before it reads
+        the envelope's report). A canary of audit A runs on stream A-canary,
         and its envelope's `audit_id` stays A (#8623). So an `audit_id`
         other than the stream passes only for a shadow envelope whose
         `shadow_stream` is the stream, whose stream is its audit's name with
@@ -2902,17 +3722,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             "storedReportFor no longer reads the store under the run's own trigger stream",
         )
         self.assertEqual(read.count(".latest("), 1, "storedReportFor reads the store more than once, or not at all")
-        mismatch = _go_code(src, "envelopeMismatch")
+        # The ownership check comes before anything is taken from the
+        # envelope: a run posts nothing from an envelope it didn't write.
+        self.assertRegex(
+            read,
+            r"if why := g\.envelopeNotTheRuns\(env, ref\); why != \"\" \{[\s\S]*?return nil,[\s\S]*?\}[\s\S]*?"
+            r"if why := envelopeReportUnusable\(env\); why != \"\" \{[\s\S]*?return nil, \"\"\s*\}[\s\S]*?out := &storedReport\{",
+            "storedReportFor no longer checks that the run wrote the envelope, and that it carries a report, before posting it",
+        )
+        mismatch = _go_code(src, "envelopeNotTheRuns")
         self.assertRegex(
             mismatch,
             r"if env\.AuditID != ref\.TriggerStream \{\s*if !env\.Shadow \{\s*return \"another audit's envelope\"\s*\}\s*"
             r"if why := g\.shadowCanaryMismatch\(env, ref\); why != \"\" \{\s*return [^\n]*why\s*\}\s*\}",
-            "envelopeMismatch passes an envelope of another audit without shadowCanaryMismatch",
+            "envelopeNotTheRuns passes an envelope of another audit without shadowCanaryMismatch",
         )
         self.assertIn(
             "env.Writer != reportStoreWriterSchedule+ref.TriggerStream+\":\"+ref.ID",
             mismatch,
-            "envelopeMismatch no longer ties the envelope to this run's task on this run's stream",
+            "envelopeNotTheRuns no longer ties the envelope to this run's task on this run's stream",
         )
         canary = _go_code(src, "shadowCanaryMismatch")
         for check, what in (
@@ -3031,6 +3859,65 @@ class C1IsolationIsStructural(unittest.TestCase):
         )
         self.assertNotRegex(text_check, magic_number, "lib's validateDelegateText hand-spells the delegate text cap")
 
+    def test_C1_the_script_delegate_wire_is_spelled_once_across_go_and_python(self) -> None:
+        """A script run's delegate socket speaks one wire from both ends.
+
+        The worker serves the socket (a2a/worker-adapter/scriptdelegate.go)
+        and a helper script talks to it through the Python client
+        (agents/platform/scripts/delegate_client.py); the shape is spelled once
+        in a2a/lib/scriptdelegate.go. Go and Python share no constant, so a
+        rename on one side ships with both suites green: the client's wait goes
+        out under a kind the worker refuses as unknown, its results read empty
+        fields, or it looks for a socket under a name the worker never sets and
+        every run fails closed with "no delegate socket". The worker reads the
+        kind and sets both names through the shared constants, so the
+        comparison here is about the strings that actually flow.
+        """
+        lib = h.text("a2a_lib_scriptdelegate")
+        worker = h.text("a2a_worker_adapter_scriptdelegate")
+        client = h.text("delegate_client_py")
+        mcp = h.text("a2a_worker_adapter_mcp")
+        go_kind = self._one_match(r'ScriptDelegateKindWait\s*=\s*"([^"]+)"', lib, "lib's wait kind")
+        py_kind = self._one_match(r'(?m)^WAIT_KIND\s*=\s*"([^"]+)"', client, "the client's WAIT_KIND")
+        self.assertEqual(go_kind, py_kind, "the client waits with kind %r and the worker takes %r" % (py_kind, go_kind))
+        take = _go_code(worker, "take")
+        self.assertIn("case lib.ScriptDelegateKindWait:", take, "the worker no longer reads the wait kind through lib's constant")
+        self.assertNotIn('"%s"' % go_kind, take, "the worker hand-spells the wait kind")
+        self.assertIn(
+            "req.Kind == lib.ScriptDelegateKindWait",
+            _go_code(worker, "serveScriptDelegateConn"),
+            "the listener no longer lifts a wait's deadline by lib's constant",
+        )
+        wait = client.split("def wait(")[1].split("\ndef ")[0]
+        self.assertRegex(wait, r'\{"kind":\s*WAIT_KIND\}', "the client's wait no longer sends WAIT_KIND under the kind key")
+
+        def tags(struct: str) -> list[str]:
+            body = lib.split("type %s struct {" % struct)[1].split("\n}")[0]
+            return sorted(re.findall(r'`json:"(\w+)[,"]', body))
+
+        self.assertEqual(["kind"], tags("ScriptDelegateRequest"), "lib.ScriptDelegateRequest's kind tag moved")
+        for struct, want, reads in (
+            ("ScriptDelegateReply", ["message", "ok", "results"], 'reply.get("%s"'),
+            ("ScriptChildResult", ["entry", "state", "target", "text"], 'r.get("%s"'),
+        ):
+            self.assertEqual(want, tags(struct), "lib.%s's wire shape changed; this test compared nothing" % struct)
+            for tag in want:
+                with self.subTest(struct=struct, tag=tag):
+                    self.assertIn(reads % tag, client, "the client no longer reads %s's %s" % (struct, tag))
+
+        for py_name, go_value, go_name in (
+            ("SOCKET_ENV", self._one_match(r'EnvDelegateSocket\s*=\s*"([^"]+)"', mcp, "the worker's EnvDelegateSocket"), "EnvDelegateSocket"),
+            (
+                "TARGETS_FILE_ENV",
+                self._one_match(r'EnvScriptDelegateTargetsFile\s*=\s*"([^"]+)"', lib, "lib's EnvScriptDelegateTargetsFile"),
+                "lib.EnvScriptDelegateTargetsFile",
+            ),
+        ):
+            with self.subTest(env=py_name):
+                py_value = self._one_match(r'(?m)^%s\s*=\s*"([^"]+)"' % py_name, client, "the client's " + py_name)
+                self.assertEqual(go_value, py_value, "the client reads %s=%r and the worker sets %r" % (py_name, py_value, go_value))
+                self.assertIn(go_name + '+"="+', _go_code(worker, "startScriptDelegate"), "the worker no longer sets %s by its constant" % go_name)
+
     def test_C1_the_delegate_tool_schema_names_agree_with_the_wire_shape(self) -> None:
         """The MCP tool schema and `lib.DelegateRequest` spell the same fields.
 
@@ -3079,11 +3966,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             '"script"', schema,
             "the model's delegate tool offers a script; only a script run asks for a script child",
         )
+        # text_file is the schema's one property beyond the wire's: the
+        # delegate tool reads it into text before anything is forwarded
+        # (A4's test_A4_a_delegate_calls_text_file_reads_only_the_task_directory),
+        # so the call's own type is the wire's tags plus text_file. The call
+        # still carries a script it is sent, so the adapter's refusal of a
+        # script on the model's path sees it.
         self.assertEqual(
-            [t for t in entry_tags if t != "script"],
+            sorted([t for t in entry_tags if t != "script"] + ["text_file"]),
             properties,
-            "the tool schema's task properties no longer match lib.DelegateRequest's json tags",
+            "the tool schema's task properties no longer match lib.DelegateRequest's json tags and text_file",
         )
+        call = h.text("a2a_worker_adapter_delegatetaskfile")
+        for struct_name, wire_tags in (("delegateCall", all_tags), ("delegateCallTask", entry_tags)):
+            body = call.split(f"type {struct_name} struct {{")[1].split("\n}")[0]
+            self.assertEqual(
+                sorted(wire_tags + ["text_file"]),
+                sorted(re.findall(r'`json:"(\w+)[,"]', body)),
+                f"{struct_name}'s fields are no longer lib.DelegateRequest's and text_file",
+            )
         self.assertRegex(
             schema,
             r'props\["tasks"\]\s*=\s*map\[string\]any\{\s*"type":\s*"array"',
@@ -3095,15 +3996,18 @@ class C1IsolationIsStructural(unittest.TestCase):
             "a batch item's properties are no longer one task's",
         )
         # `parameters` is optional on both sides: platform takes none, and the
-        # wire struct's tag is omitempty.
+        # wire struct's tag is omitempty. `text` is required of the request,
+        # but the schema can't say "text or text_file", so it requires
+        # neither and the adapter refuses a request with no text.
         required_block = re.search(r'required\s*:=\s*\[\]string\{([^}]*)\}', schema)
         self.assertIsNotNone(required_block, "delegateToolSchema's required list moved or changed shape")
         required = sorted(re.findall(r'"(\w+)"', required_block.group(1)))
         self.assertEqual(
-            [t for t in entry_tags if t not in ("parameters", "script")],
+            [t for t in entry_tags if t not in ("parameters", "text", "script")],
             required,
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
+        self.assertIn('return "text is required"', h.text("a2a_worker_adapter_delegate"))
 
     def test_C1_the_worker_adapter_refuses_a_script_on_the_model_path(self) -> None:
         """A model's delegation names an agent and text, never a script.
@@ -4147,6 +5051,45 @@ class C2FailClosed(unittest.TestCase):
                 universe_domain=custom,
             ).allowed
         )
+        mon_query = urllib.parse.urlencode(
+            [
+                (
+                    "filter",
+                    f'metric.type="{h.watcher_policy.MONITORING_METRIC_PENDING_PODS}"'
+                    ' AND metric.labels.type="user_pod"'
+                    ' AND metric.labels.reason="unable_to_provision"'
+                    ' AND resource.type="k8s_entity"'
+                    ' AND resource.labels.entity_type="ComputeClass"'
+                    ' AND resource.labels.project_id="sample-project"'
+                    ' AND resource.labels.cluster_name="host-cluster"',
+                ),
+                ("interval.startTime", "2026-12-22T18:00:00Z"),
+                ("interval.endTime", "2026-12-22T18:15:00Z"),
+                ("view", "FULL"),
+            ]
+        )
+        mon_commercial = h.watcher_policy.evaluate_gcp(
+            "GET",
+            "monitoring.googleapis.com",
+            "v3/projects/sample-project/timeSeries",
+            b"",
+            sub,
+            query=mon_query,
+            universe_domain=custom,
+        )
+        self.assertFalse(mon_commercial.allowed)
+        self.assertEqual(mon_commercial.rule_id, h.watcher_policy.RULE_GCP_ROUTE)
+        self.assertTrue(
+            h.watcher_policy.evaluate_gcp(
+                "GET",
+                h.watcher_policy.monitoring_host(custom),
+                "v3/projects/sample-project/timeSeries",
+                b"",
+                sub,
+                query=mon_query,
+                universe_domain=custom,
+            ).allowed
+        )
         self.assertFalse(
             h.watcher_policy.evaluate_pubsub(
                 "POST",
@@ -4936,6 +5879,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("", "events"),
         ("", "persistentvolumeclaims"),
         ("", "pods"),
+        ("", "pods/eviction"),
         ("", "podtemplates"),
         ("", "resourcequotas"),
         ("", "secrets"),
@@ -5159,7 +6103,8 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        the operator); the resolved-scope ConfigMap and its cluster listings'
+        ConfigMap by name (get; #9662). A seventh,
         AgentSchedules get/list/watch in the namespace, rides with the
         schedule check the operator arms while AgentSchedules are on: it is
         the one rule the set may hold besides, and only in exactly that
@@ -5188,7 +6133,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                     {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["platformagents"], "resourceNames": [agent], "verbs": ["get"]},
                     {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-home-channel"], "verbs": ["get", "patch"]},
                     {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "resourceNames": [name], "verbs": ["get", "update"]},
-                    {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-resolved-scope"], "verbs": ["get"]},
+                    {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-resolved-scope", f"{agent}-scope-clusters"], "verbs": ["get"]},
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])
@@ -5481,13 +6426,28 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         self.assertNotIn("failurePolicy: Ignore", h.text("chart_gateway_pod_policy"))
 
 
-def _executor():
+class C1TheExecutorFixtureLeavesNothingBehind(unittest.TestCase):
+    """The throwaway state directory goes when the test that made it ends (#10961)."""
+
+    def test_C1_the_executor_state_directory_is_removed_by_the_test_cleanup(self) -> None:
+        holder = unittest.TestCase()
+        executor = _executor(holder)
+        directory = executor.state_dir
+        self.assertTrue(directory.is_dir(), "the executor needs a real state directory while the test runs")
+        holder.doCleanups()
+        self.assertFalse(directory.exists(), f"{directory} was left behind after the test's cleanup")
+
+
+def _executor(test: unittest.TestCase):
     """A CommandExecutor over a throwaway state directory.
 
     The constructor creates its directory tree, so the tests that read
     `environment` or call `execute` need a real path rather than a mock.
+    The directory is removed when `test` ends, so a run leaves nothing in
+    the temp directory (#10961).
     """
     directory = tempfile.mkdtemp(prefix="conformance-broker-")
+    test.addCleanup(shutil.rmtree, directory, ignore_errors=True)
     return h.credential_proxy.CommandExecutor(
         timeout_seconds=1, max_output_bytes=1024, state_dir=directory
     )

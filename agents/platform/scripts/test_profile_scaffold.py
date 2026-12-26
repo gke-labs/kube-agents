@@ -1144,5 +1144,56 @@ class BackfillCronStoreTest(unittest.TestCase):
         self.assertTrue(lock_held, ".jobs.lock was NOT held exclusively during backfill_cron_file")
 
 
+class TestSuspendCronJobsOptIn(unittest.TestCase):
+    def _image(self):
+        return {
+            "jobs": [
+                {"id": "upgrade-preflight-check", "enabled": False, "opt_in": True},
+                {"id": "retired-tombstone", "enabled": False},
+                {"id": "compliance-audit", "enabled": True},
+            ]
+        }
+
+    def test_opt_in_job_stays_disabled_without_explicit_override(self):
+        image = self._image()
+        setting = {ps.CRON_SUSPEND_ALL_KEY: False, ps.CRON_SUSPEND_OVERRIDES_KEY: {}}
+        result = ps.suspend_cron_jobs(image, image, setting)
+        by_id = {j["id"]: j["enabled"] for j in result["jobs"]}
+        self.assertFalse(by_id["upgrade-preflight-check"])
+        self.assertFalse(by_id["retired-tombstone"])
+        self.assertTrue(by_id["compliance-audit"])
+
+    def test_opt_in_job_enables_only_with_suspend_false_override(self):
+        image = self._image()
+        setting = {
+            ps.CRON_SUSPEND_ALL_KEY: True,
+            ps.CRON_SUSPEND_OVERRIDES_KEY: {
+                "upgrade-preflight-check": False,
+                "retired-tombstone": False,
+            },
+        }
+        result = ps.suspend_cron_jobs(image, image, setting)
+        by_id = {j["id"]: j["enabled"] for j in result["jobs"]}
+        self.assertTrue(by_id["upgrade-preflight-check"])
+        self.assertFalse(by_id["retired-tombstone"])
+        self.assertFalse(by_id["compliance-audit"])
+
+    def test_opt_in_job_reverts_to_disabled_when_suspended_or_unoverridden(self):
+        image = self._image()
+        enabled_store = {
+            "jobs": [
+                {"id": "upgrade-preflight-check", "enabled": True, "opt_in": True},
+                {"id": "retired-tombstone", "enabled": False},
+                {"id": "compliance-audit", "enabled": True},
+            ]
+        }
+        for overrides in ({}, {"upgrade-preflight-check": True}):
+            with self.subTest(overrides=overrides):
+                setting = {ps.CRON_SUSPEND_ALL_KEY: False, ps.CRON_SUSPEND_OVERRIDES_KEY: overrides}
+                result = ps.suspend_cron_jobs(enabled_store, image, setting)
+                by_id = {j["id"]: j["enabled"] for j in result["jobs"]}
+                self.assertFalse(by_id["upgrade-preflight-check"])
+
+
 if __name__ == "__main__":
     unittest.main()

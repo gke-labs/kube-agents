@@ -41,9 +41,7 @@ log() { echo "==> $*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 KEY_DIR=""
-PF_PID=""
 cleanup() {
-  [ -n "${PF_PID}" ] && { kill "${PF_PID}" && wait "${PF_PID}"; } 2>/dev/null || true
   [ -n "${KEY_DIR}" ] && rm -rf "${KEY_DIR}"
   return 0
 }
@@ -54,7 +52,7 @@ if [ "${DELETE}" = 1 ]; then
   exit 0
 fi
 
-for tool in docker kind helm kubectl ssh-keygen openssl curl; do
+for tool in docker kind helm kubectl ssh-keygen openssl; do
   command -v "${tool}" >/dev/null 2>&1 || die "${tool} is not on PATH"
 done
 docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
@@ -155,20 +153,17 @@ wait_for deployment platform-agent-credential-proxy "kind.local/credential-proxy
 wait_for deployment platform-agent-gateway "kind.local/platform-agent:${AGENT_TAG}"
 wait_for statefulset platform-agent-shell "kind.local/agent-sandbox:${SANDBOX_TAG}"
 
-log "probing the agent API"
-kubectl --context "${CONTEXT}" -n "${NAMESPACE}" port-forward svc/platform-agent 28641:8642 >/dev/null 2>&1 &
-PF_PID=$!
-for _ in $(seq 1 12); do
-  curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 && break
-  sleep 5
-done
-curl -fsS -H "Authorization: Bearer ${API_SERVER_KEY}" http://127.0.0.1:28641/v1/models >/dev/null 2>&1 || die "the agent API did not answer"
+# The rollouts above wait for each pod's readiness probe, which is the
+# liveness this script needs. It no longer probes the agent API door
+# (/v1/models on 8642), which #9209 retires (#10236).
 
+# The hint names the agent API door: this install does not arm the inject
+# door (A2A_INJECT_BACKEND), which is the harness's default transport (#10235).
 cat <<EOF
 
 kube-agents is up in kind cluster '${CLUSTER_NAME}' (context ${CONTEXT}). To run a bench case:
 
-  export AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
+  export AGENT_TRANSPORT=api AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
   export JUDGE_PROVIDER=gemini JUDGE_MODEL=gemini-3.7-flash AGENT_API_KEY="\${GEMINI_API_KEY}"
   export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=${CLUSTER_NAME}
   cd bench && uv sync && uv run devops-bench ./tasks/chat-routing-own-cluster-namespaces --agent-type kubeagents

@@ -37,6 +37,10 @@ from profile_scaffold import profiles_base
 import fleet_scope_targets
 
 DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
+# The image's masking wrapper the session store's server runs under, as the
+# entrypoint runs it; its log, appended to as before.
+MASKED_LOG_WRAPPER = "/opt/defaults/scripts/masked_log.py"
+SESSION_KV_LOG = "/opt/data/logs/session_kv_server.log"
 # `gcloud logging read --freshness` adds its time bound only to a filter that
 # does not hold FILTER_TIME_WORD, and the cluster name in audit_log_searcher's
 # filter can hold it. Such a filter gets the bound written into it, so the read
@@ -223,8 +227,8 @@ def _neutralize_tokens(text: str) -> str:
         r"</TOOL_CALL>": "[/TOOL_CALL_TAG]",
         r"<untrusted_pod_diagnostics>": "[untrusted_pod_diagnostics_tag]",
         r"</untrusted_pod_diagnostics>": "[/untrusted_pod_diagnostics_tag]",
-        r"===\s*\[SECURITY NOTICE:": "=== [SECURITY_NOTICE_TEXT:",
-        r"\[SECURITY NOTICE:": "[SECURITY_NOTICE_TEXT:",
+        r"===\s*\[\s*SECURITY\s+NOTICE\s*:": "=== [SECURITY_NOTICE_TEXT:",
+        r"\[\s*SECURITY\s+NOTICE\s*:": "[SECURITY_NOTICE_TEXT:",
     }
     for pattern, replacement in replacements.items():
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
@@ -1024,7 +1028,7 @@ def send_notification(message: str, session_id: str = "") -> str:
     if session_id:
         try:
             # Query the local metadata server for thread info
-            url = f"http://127.0.0.1:8699/v1/sessions/{session_id}/metadata"
+            url = f"http://127.0.0.1:8699/v1/sessions/{urllib.parse.quote(session_id, safe='')}/metadata"
             req = urllib.request.Request(url, headers=_session_kv_headers(), method="GET")
             with _SESSION_KV_OPENER.open(req, timeout=3.0) as resp:
                 if resp.status == 200:
@@ -1662,9 +1666,16 @@ def start_session_kv_server() -> None:
 
         app_dir = Path(__file__).resolve().parent
         log(f"Starting Session KV server on port {port}.")
-        log_file = open("/opt/data/logs/session_kv_server.log", "a", buffering=1)
+        # masked_log.py masks the server's output on its way to the log, with the
+        # redactor agent.log uses, and lives as long as the server does. The
+        # image's copy, as the entrypoint runs it.
         subprocess.Popen(
             [
+                "/opt/hermes/.venv/bin/python3",
+                MASKED_LOG_WRAPPER,
+                "--append",
+                SESSION_KV_LOG,
+                "--",
                 "/opt/hermes/.venv/bin/python3",
                 "-m",
                 "uvicorn",
@@ -1679,15 +1690,18 @@ def start_session_kv_server() -> None:
                 str(port),
             ],
             cwd=str(app_dir),
-            stdout=log_file,
-            stderr=log_file,
+            # stdout is this server's MCP transport, so never the wrapper's. Its
+            # stderr is ours, where a wrapper that fails to start shows up; it
+            # writes nothing of the session store's there.
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
             start_new_session=True,
             env={
                 **os.environ,
                 "SESSION_KV_DB_PATH": os.environ.get("SESSION_KV_DB_PATH", DEFAULT_SESSION_KV_DB_PATH),
             },
         )
-        log("Session KV server spawned successfully.")
+        log("Session KV server wrapper started; the server's own output is in session_kv_server.log.")
     except Exception as exc:
         log(f"Failed to start Session KV server: {exc}")
 

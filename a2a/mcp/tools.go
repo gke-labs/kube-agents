@@ -503,6 +503,12 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				if shouldStreamSteps(ctx, a.StreamSteps) {
 					stepOut, err := bus.WaitForTurnStep(ctx, convs, nil, ref, waitFor(waitSecs))
 					if err != nil {
+						// A task with nothing on its stream has no step to
+						// stream; its waiting line answers instead, as for a
+						// plain get.
+						if waiting, ok := waitingAnswer(convs, ref, err); ok {
+							return waiting, nil
+						}
 						return "", err
 					}
 					title, md, resText := FormatTurnCustomToolEnvelope(stepOut)
@@ -517,15 +523,10 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				if err != nil {
 					// A task with nothing on its stream yet is the one the
 					// gateway's waiting line is about (#9081): answer with
-					// that line, under "no events yet", rather than the
-					// bare not-found.
-					if errors.Is(err, ErrTaskNotFound) && convs != nil {
-						if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
-							var sb strings.Builder
-							writeTask(&sb, ref, nil)
-							sb.WriteString("\n" + line + "\n")
-							return sb.String(), nil
-						}
+					// that line (waitingAnswer) rather than the bare
+					// not-found.
+					if waiting, ok := waitingAnswer(convs, ref, err); ok {
+						return waiting, nil
 					}
 					return "", err
 				}
@@ -542,7 +543,7 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				// line says about it (#9081), which no event carries.
 				if convs != nil && (task == nil || !task.Final) {
 					if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
-						sb.WriteString("\n" + line + "\n")
+						sb.WriteString("\n" + quoteLines(line) + "\n")
 					}
 				}
 				return sb.String(), nil
@@ -643,6 +644,48 @@ func writeNotices(sb *strings.Builder, notices []string) {
 		n = cutText(n, "\n…(notice shortened)")
 		sb.WriteString("> " + strings.ReplaceAll(n, "\n", "\n> ") + "\n\n")
 	}
+}
+
+// waitingAnswer is a get's answer for a task with nothing on its stream yet
+// (err is ErrTaskNotFound) whose status line says it waits (#9081): the task
+// as queued and still running, then the gateway's line, quoted. The first
+// line keeps the "Task `<ref>`: **<state>** (still running" shape a running
+// task's get has, which the workstation bridge reads to keep the task's
+// owner, so a later stop by task id still reaches it. ok is false when err is
+// another error or no waiting line is known, and the caller returns err as
+// before.
+func waitingAnswer(convs *Conversations, ref TaskRef, err error) (string, bool) {
+	if !errors.Is(err, ErrTaskNotFound) || convs == nil {
+		return "", false
+	}
+	line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID)
+	if line == "" || !waitingLine(line) {
+		return "", false
+	}
+	header := waitingTaskHeader
+	if strings.HasPrefix(line, "⚠️") {
+		header = notStartedTaskHeader
+	}
+	return fmt.Sprintf(header, ref) + quoteLines(line) + "\n", true
+}
+
+// waitingTaskHeader opens waitingAnswer for a task still waiting (a "⏳"
+// line), and notStartedTaskHeader for one whose line the gateway closed or
+// warned on (a "⚠️" line: it didn't start in the first-event grace, and the
+// line says what to do instead of reading it again). Both keep the
+// bridge's running-task shape, since the task is still on the bus and a stop
+// by its id should still reach it. %s is the task's reference.
+const (
+	waitingTaskHeader    = "Task `%s`: **queued** (still running: it hasn't started yet; read it again with task_control get)\n\n"
+	notStartedTaskHeader = "Task `%s`: **not started** (still running on the bus, but it didn't start in time; the gateway's line below says what to do)\n\n"
+)
+
+// quoteLines quotes every line of text with "> ", as a step quotes a gateway
+// notice (writeNotices), so text the gateway shows can't read as the tool's
+// own output. A trailing newline is dropped first, so no empty quote ends it.
+func quoteLines(text string) string {
+	text = strings.TrimRight(text, "\n")
+	return "> " + strings.ReplaceAll(text, "\n", "\n> ")
 }
 
 // writeTask renders a task's state and, once it has one, its answer. The

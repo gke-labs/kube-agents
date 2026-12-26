@@ -164,6 +164,7 @@ class VcsError(RuntimeError):
         revision: str | None = None,
         entries: list | None = None,
         ceiling: int | None = None,
+        retry_at: int | None = None,
     ):
         super().__init__(message)
         # The far side composes a refusal: a `code` that is not a text is no
@@ -178,6 +179,9 @@ class VcsError(RuntimeError):
         # it can name thousands of entries.
         self.entries = entries if isinstance(entries, list) else None
         self.ceiling = ceiling if isinstance(ceiling, int) and not isinstance(ceiling, bool) else None
+        # On `FORGE_RATE_LIMITED`, when the refusal names one: the time to try
+        # again, in epoch seconds (`forge_budget.RETRY_AT_FIELD`). Not printed.
+        self.retry_at = retry_at if isinstance(retry_at, int) and not isinstance(retry_at, bool) else None
 
     def as_json(self) -> dict:
         answer = {"error": str(self)}
@@ -207,10 +211,16 @@ class DecisionMemoryBlockedError(VcsError, PermissionError):
 #: shape a missing route has and the shape nothing else on these routes wears.
 BROKER_ROUTE_UNSUPPORTED = "BROKER_ROUTE_UNSUPPORTED"
 
+#: The field of a refusal that names the time to try again (`forge_budget.RETRY_AT_FIELD`).
+RETRY_AT_FIELD = "retry_at"
+
 #: Where the broker listens. Unset outside the shell sandbox, which is how a
 #: caller that only wants a hint from the broker tells "no broker here" from a
 #: broker that refused.
 BROKER_ENDPOINT_VAR = "CREDENTIAL_PROXY_URL"
+# The field in which the batch listing names its repositories, where every
+# other verb has `repository` (`vcs_broker.BATCH_REPOSITORIES_FIELD`).
+BATCH_REPOSITORIES_FIELD = "repositories"
 
 #: What a caller reads for a 2xx answer that nests deeper than the broker
 #: client's bound (`credential_proxy_client.VcsAnswerTooDeep`). The verb's
@@ -315,14 +325,18 @@ def _on_the_wire(repository: object) -> object:
     return _registered_urls().get(repository.lower(), repository)
 
 
-def call(verb: str, payload: dict, target: dict | None = None) -> dict:
+def call(verb: str, payload: dict, target: dict | None = None, job: str = "") -> dict:
     """`POST /v1/vcs/<verb>`, and the stderr record of a proposal it opened (`PROPOSAL_OPENED_KEY`).
 
     `target` goes on that record only (`TARGET_FIELD`), never to the broker.
+    `job` names the caller's job to the broker's forge-call budget
+    (`credential_proxy_client.FORGE_JOB_HEADER`): a job that walks the
+    repository list passes its name, and everything else passes none.
     An answer that the broker client refuses as nested too deep raises before
     the record: the proposal can be open with no record line.
     """
-    answer = _call(verb, payload)
+    # Positional and unchanged when no job is named, as every caller's was.
+    answer = _call(verb, payload, job) if job else _call(verb, payload)
     if verb.replace("_", "-") == PROPOSAL_CREATE_VERB:
         claim = None
         if isinstance(answer, dict) and CLAIM_TOKEN_FIELD in answer:
@@ -373,9 +387,12 @@ def _say_opened(answer: object, claim: object = None, target: dict | None = None
         pass
 
 
-def _call(verb: str, payload: dict) -> dict:
+def _call(verb: str, payload: dict, job: str = "") -> dict:
     if "repository" in payload:
         payload = {**payload, "repository": _on_the_wire(payload["repository"])}
+    if isinstance(payload.get(BATCH_REPOSITORIES_FIELD), list):
+        # The batch listing names several, and each travels as one name does.
+        payload = {**payload, BATCH_REPOSITORIES_FIELD: [_on_the_wire(name) for name in payload[BATCH_REPOSITORIES_FIELD]]}
     endpoint = os.environ.get(BROKER_ENDPOINT_VAR, "").strip()
     if not endpoint:
         raise VcsError(
@@ -383,6 +400,8 @@ def _call(verb: str, payload: dict) -> dict:
             "This skill runs in the shell sandbox."
         )
     try:
+        if job:
+            return credential_proxy_client.vcs_call(endpoint, verb, payload, job=job)
         return credential_proxy_client.vcs_call(endpoint, verb, payload)
     except credential_proxy_client.WorkspaceUnavailable as exc:
         # The broker served `/v1/vcs/` and answered that version control is not
@@ -440,6 +459,7 @@ def _call(verb: str, payload: dict) -> dict:
             revision=payload.get("revision"),
             entries=payload.get("entries"),
             ceiling=payload.get("ceiling"),
+            retry_at=payload.get(RETRY_AT_FIELD),
         ) from exc
     except credential_proxy_client.TokenUnavailable as exc:
         # The projected token is missing or empty -- the kubelet mid-rewrite,

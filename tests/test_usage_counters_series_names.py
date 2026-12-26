@@ -36,6 +36,8 @@ _WATCHER_GO = _REPO_ROOT / "k8s-operator" / "cmd" / "k8s-event-watcher" / "watch
 _CLUSTERPROFILES_DISCOVER_GO = _REPO_ROOT / "k8s-operator" / "internal" / "clusterprofiles" / "discover.go"
 _BROKER_PY = _REPO_ROOT / "agents" / "platform" / "scripts" / "credential_proxy.py"
 _READINGS_PY = _REPO_ROOT / "agents" / "platform" / "scripts" / "vcs_readings.py"
+_BUDGET_PY = _REPO_ROOT / "agents" / "platform" / "scripts" / "forge_budget.py"
+_PACE_GO = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "usage_forge_pace.go"
 _CHAT_METRICS_PY = _REPO_ROOT / "agents" / "chat" / "defaults" / "plugins" / "chat_metrics" / "metrics.py"
 _MANIFESTS_GO = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_manifests.go"
 _A2A_METRICS_GO = _REPO_ROOT / "a2a" / "gateway" / "metrics.go"
@@ -134,6 +136,48 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
         self.assertIsNotNone(connected, "VCS_FORGE_CONNECTED not found")
         self.assertIsNotNone(operator, "vcsForgeConnectedValue not found")
         self.assertEqual(connected.group(1), operator.group(1))
+
+    def test_the_brokers_pace_series_are_the_ones_the_poller_reads_into_the_pace_conditions(self):
+        """A rename on either side would leave a paced forge with no condition, or
+        one that never clears, with every suite green."""
+        for py, go in (
+            ("VCS_FORGE_PACE_WATCHED_METRIC", "vcsForgePaceWatchedSeries"),
+            ("VCS_FORGE_PACE_CALLS_METRIC", "vcsForgePaceCallsSeries"),
+            ("VCS_FORGE_PACE_REPOSITORIES_METRIC", "vcsForgePaceRepositoriesSeries"),
+            ("VCS_FORGE_PACE_NEEDED_METRIC", "vcsForgePaceNeededSeries"),
+            ("VCS_FORGE_PACE_REFUSALS_METRIC", "vcsForgePaceRefusalsSeries"),
+            ("VCS_FORGE_PACE_WARNING_METRIC", "vcsForgePaceWarningSeries"),
+            ("VCS_PACE_SOURCE_LABEL", "vcsPaceSourceLabel"),
+            ("VCS_PACE_WARNING_LABEL", "vcsPaceWarningLabel"),
+        ):
+            with self.subTest(series=go):
+                self.assertEqual(_py_const(py), _go_const(_SCRAPE_GO, go))
+        for py, go in (
+            ("PACE_SOURCE_DEFAULT", "vcsPaceSourceDefault"),
+            ("PACE_SOURCE_CONFIGURED", "vcsPaceSourceConfigured"),
+            ("PACE_BEHIND", "vcsPaceWarningBehind"),
+            ("PACE_REFUSED", "vcsPaceWarningRefused"),
+        ):
+            with self.subTest(value=go):
+                self.assertEqual(_py_const(py, _BUDGET_PY), _go_const(_SCRAPE_GO, go))
+        self.assertEqual(_py_const("CALLS_PER_HOUR_ENV", _BUDGET_PY), _go_const(_PACE_GO, "forgePaceEnv"))
+        # The operator takes an absent warning as over only once the broker has
+        # watched the window its warnings look back over.
+        window = re.search(r"^PACE_WINDOW_SECONDS\s*=\s*(\d+)\.0$", _BUDGET_PY.read_text(), re.M)
+        watch = re.search(r"^\s*forgePaceWatchSeconds\s*=\s*(\d+)$", _PACE_GO.read_text(), re.M)
+        self.assertIsNotNone(window, "PACE_WINDOW_SECONDS not found")
+        self.assertIsNotNone(watch, "forgePaceWatchSeconds not found")
+        self.assertEqual(window.group(1), watch.group(1))
+
+    def test_the_provider_the_operator_says_keeps_a_quota_per_owner_is_the_one_whose_forge_does(self):
+        # The pace message says "one repository owner" for the provider whose
+        # forge scopes its quota (`Forge.quota_scope`) under the base class's.
+        scoped = sorted(
+            path.parent.name
+            for path in (_BUDGET_PY.parent / "providers").glob("*/forge.py")
+            if re.search(r"^    def quota_scope\(", path.read_text(), re.M)
+        )
+        self.assertEqual([_go_const(_PACE_GO, "forgePaceOwnerQuotaProvider")], scoped)
 
     def test_the_brokers_connection_states_are_the_ones_the_poller_reads_worst_first(self):
         # The order is the severity: the operator's reason is the first state
@@ -416,6 +460,41 @@ class UsageCountersSeriesNamesTest(unittest.TestCase):
         name = "_".join(_go_const(_A2A_METRICS_GO, c) for c in ("metricsNamespace", "metricsSubsystem", "postFeedbackName"))
         self.assertEqual(name, _go_const(_SCRAPE_GO, "a2aPostFeedbackSeries"))
         self.assertNotEqual(name, _go_const(_SCRAPE_GO, "a2aAnswerFeedbackSeries"))
+
+    def test_the_a2a_gateways_event_reports_counter_is_the_stockout_reports_counters_family(self):
+        """The A2A gateway's settled event-reports counter feeds stockoutReportsPostedTotal
+        (trigger=event-watcher/ccc-stockout, status=posted) and
+        stockoutReportsStoredNoHomeTotal (trigger=event-watcher/ccc-stockout,
+        status in local, stored_no_home); labels and values must match on both sides."""
+        name = "_".join(_go_const(_A2A_METRICS_GO, c) for c in ("metricsNamespace", "metricsSubsystem", "eventReportsName"))
+        self.assertEqual(name, "kubeagents_a2a_gateway_event_reports_total")
+        self.assertEqual(name, _go_const(_SCRAPE_GO, "a2aEventReportsSeries"))
+        self.assertEqual(_go_const(_A2A_METRICS_GO, "labelTrigger"), _go_const(_SCRAPE_GO, "a2aEventTriggerLabel"))
+        self.assertEqual(_go_const(_A2A_METRICS_GO, "labelStatus"), _go_const(_SCRAPE_GO, "a2aEventStatusLabel"))
+        self.assertEqual(_go_const(_A2A_METRICS_GO, "eventTriggerCCCStockout"), _go_const(_SCRAPE_GO, "a2aTriggerCCCStockout"))
+        scheduled_go = _REPO_ROOT / "a2a" / "gateway" / "scheduled_reports.go"
+        for gw_const, op_const in (
+            ("scheduledPosted", "a2aEventStatusPosted"),
+            ("scheduledLocal", "a2aEventStatusLocal"),
+            ("scheduledStoredNoHome", "a2aEventStatusStoredNoHome"),
+        ):
+            with self.subTest(status=op_const):
+                self.assertEqual(_go_const(scheduled_go, gw_const), _go_const(_SCRAPE_GO, op_const))
+        triggers = re.search(r"metricsEventReportTriggers\s*=\s*\[\]string\{([^}]*)\}", _A2A_METRICS_GO.read_text())
+        self.assertIsNotNone(triggers, "metricsEventReportTriggers not found")
+        self.assertEqual(
+            set(_go_words(_A2A_METRICS_GO, triggers.group(1))),
+            {"event-watcher/ccc-stockout", "event-watcher/k8s-event", "drift-detector/gitops-drift"},
+        )
+        statuses = re.search(r"metricsEventReportStatuses\s*=\s*\[\]string\{([^}]*)\}", _A2A_METRICS_GO.read_text())
+        self.assertIsNotNone(statuses, "metricsEventReportStatuses not found")
+        status_tokens = set(_go_words(scheduled_go, statuses.group(1)))
+        self.assertEqual(
+            status_tokens,
+            {"posted", "local", "stored_no_home", "post_failed", "post_unknown", "silent", "no_delivery"},
+        )
+        self.assertNotIn("posting", status_tokens)
+        self.assertNotIn("scheduled_delivery", status_tokens)
 
     def test_the_errored_states_the_poller_filters_on_are_the_a2a_libs_failed_and_rejected(self):
         """The state values are the A2A library's constants; the gateway emits them

@@ -21,7 +21,7 @@ description:
   person said `add the usage summary` to a draft the front door showed them.
   That card renders the block and files nothing ("The usage summary", below).
 - The submission target is the public feedback form behind
-  <https://gke-labs.github.io/kube-agents/feedback>. It needs no GitHub or
+  <https://kubeagents.dev/feedback>. It needs no GitHub or
   Google credential, so this path works even when the install's GitHub
   credential path is degraded.
 

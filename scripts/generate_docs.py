@@ -159,13 +159,13 @@ CRD_KINDS: dict[str, Path] = {
 }
 # The narrative guide each field page points its reader at, as a site route.
 CRD_GUIDES = {
-    "PlatformAgent": "/kube-agents/operator/platformagent-crd/",
-    "AgentProfile": "/kube-agents/operator/agentprofile-crd/",
-    "AgentPlugin": "/kube-agents/operator/agentplugin-crd/",
-    "Tier": "/kube-agents/operator/tier-crd/",
-    "AgentSchedule": "/kube-agents/operator/agentschedule-crd/",
-    "TeamBinding": "/kube-agents/operator/teambinding-crd/",
-    "ScheduleRunners": "/kube-agents/operator/schedulerunners-crd/",
+    "PlatformAgent": "/operator/platformagent-crd/",
+    "AgentProfile": "/operator/agentprofile-crd/",
+    "AgentPlugin": "/operator/agentplugin-crd/",
+    "Tier": "/operator/tier-crd/",
+    "AgentSchedule": "/operator/agentschedule-crd/",
+    "TeamBinding": "/operator/teambinding-crd/",
+    "ScheduleRunners": "/operator/schedulerunners-crd/",
 }
 CRD_BLOCK_PREFIX = "crd-fields-"
 # Every block read from the operator's Go source, the field pages above and the
@@ -193,24 +193,31 @@ FOOTPRINT_PAGE = REPO / "docs/site/src/content/docs/install/prerequisites.md"
 FOOTPRINT_PROFILES_JSON = REPO / "tests/data/footprint_profiles.json"
 HELM_BINARY = install_footprint.HELM_BINARY
 # The paragraph above the tables, rendered once here rather than kept by hand
-# on each page, so the three pages cannot drift apart. It states what the
+# on each page, so the field pages cannot drift apart. It states what the
 # tables leave out: standard metadata, the inside of upstream Kubernetes
-# types, every paragraph of a field's documentation after the first other
-# than its deprecation notice, and the CEL rules the Constraints column does
-# not carry.
+# types (which the CRD itself leaves undescribed: k8s-operator/cmd/crd-trim),
+# every paragraph of a field's documentation after the first other than its
+# deprecation notice, what the trimmed CRD itself keeps for kubectl explain,
+# and the CEL rules the Constraints column does not carry.
 CRD_GROUP = "kubeagents.x-k8s.io"
 CRD_INTRO = (
     "Every field of the `{kind}` resource's `spec` and `status`, generated from the "
     "operator's Go API types. The standard Kubernetes `apiVersion`, `kind` and "
     "`metadata` are not listed. A field whose type comes from the Kubernetes API "
     "(`corev1`, `metav1`, `networkingv1`, `resource.Quantity`) names that type and is "
-    "not expanded; the Kubernetes API reference describes it. Paths read "
+    "not expanded; the Kubernetes API reference describes it. The CRD leaves the "
+    "inside of those types undescribed too, to stay small, so `kubectl explain` prints "
+    "no text below such a field; run it on the built-in resource that uses the type "
+    "instead (`kubectl explain pod.spec.volumes` for `corev1.Volume`). Paths read "
     "`parent.child`, with `[]` for each item of a list and `{{}}` for each value of a "
     "map. Each description is the opening paragraph of the field's documentation, "
     "plus its deprecation notice when it has one, and names other fields in their Go "
-    "spelling (`MaxSessions` for `maxSessions`); `kubectl explain "
+    "spelling (`MaxSessions` for `maxSessions`). To keep the CRD and Helm release "
+    "record under Kubernetes' size limits, `kubectl explain "
     "{resource}.spec.<field>` (`{resource}.status.<field>` for a row of the Status "
-    "table) prints the whole text. The Constraints column lists the "
+    "table) prints a shortened, length-capped one-sentence summary plus the opening "
+    "sentence of any deprecation notice rather than the full field documentation. "
+    "The Constraints column lists the "
     "schema bounds on a field: allowed values, ranges, lengths and patterns. The API "
     "server also enforces CEL rules on these fields and on whole sections, which the "
     "column does not show; `kubectl get crd {plural}.{group} -o yaml` lists them "
@@ -341,6 +348,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "gke-reliability",
         "gke-upgrades",
         "topology-drift",
+        "upgrade-preflight-check",
         "upgrade-readiness-brief",
     ],
     "Manifests and remediation": [
@@ -798,13 +806,23 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
     (
         "third-party",
         "Pulled by an install, built elsewhere",
-        "Pinned here so `make mirror-images` and the install ask for the same version.",
+        "Pinned here so `make mirror-images` and the install ask for the same version. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), so an install that pulls "
+        "from the upstream registries gets the image the pin names even if the tag later moves. "
+        "If a digest no longer resolves upstream, set that image's `image.tag` chart value to the tag alone. "
+        "The Terraform composition gives the cert-manager chart its five pins only when the install is "
+        "not mirrored and `cert_manager_version` is the version they name. In any other case the chart "
+        "pulls its own tags, so the ways out for cert-manager are a mirror (`third_party_image_registry`) "
+        "or another `cert_manager_version`.",
     ),
     (
         "build-time",
         "Base images",
         "Needed only to rebuild the images above from source, not to run an install. "
-        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference.",
+        "Each entry with an Override is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), the digest of the "
+        "multi-platform index, so a rebuild starts from the image the pin names even if upstream "
+        "builds the tag again.",
     ),
 ]
 

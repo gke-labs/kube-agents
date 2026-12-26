@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from devops_bench.agents import AgentResult
 
-from kube_agents_bench import gitops
+from kube_agents_bench import gitops, harness
 
 BRANCH = "run/eval-pr1/b-0011"
 ENV = {
@@ -493,3 +493,55 @@ def test_application_defaults_to_the_run_branch_task() -> None:
     gh = FakeGitHub(pulls=[[]], details=[], checks=[])
     _, record, _ = _run(env, gh, [])
     assert record["application"] == "argocd/b-0022b"
+
+
+# The harness's inject path (#10235): the gitops pilot runs on the inject
+# door, so a turn on it is held open for the fix cycle as an api turn is.
+
+
+def _inject_answer() -> AgentResult:
+    return AgentResult(output="opened the PR", trajectory=[], tokens={}, errors=[], metadata={})
+
+
+def _run_inject(monkeypatch: pytest.MonkeyPatch, answer: AgentResult) -> AgentResult:
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: answer)
+    h = harness.KubeAgentsHarness()
+    h._run_started_at = 1234.5
+    return h._execute("fix the search-api rollout in the GitOps repository")
+
+
+def test_an_inject_turn_is_held_open_for_the_fix_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[tuple[AgentResult, float | None]] = []
+    monkeypatch.setattr(harness.gitops, "await_fix_cycle", lambda result, since=None: waits.append((result, since)))
+    answer = _inject_answer()
+    got = _run_inject(monkeypatch, answer)
+    assert got is answer
+    assert waits == [(answer, 1234.5)]
+
+
+def test_an_inject_turn_on_a_run_without_a_run_branch_records_no_fix_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The real wait, which does nothing without GITOPS_RUN_BRANCH: every case
+    # but a GitOps one goes through this path untouched.
+    for name in ("GITOPS_RUN_BRANCH", "GITOPS_REPO"):
+        monkeypatch.delenv(name, raising=False)
+    got = _run_inject(monkeypatch, _inject_answer())
+    assert "gitops" not in got.metadata
+    assert not any(e.get("name") == gitops.TRAJECTORY_ENTRY_NAME for e in got.trajectory)
+
+
+def test_an_inject_turn_classed_as_infrastructure_waits_for_no_fix_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness.gitops, "await_fix_cycle", lambda *a, **kw: pytest.fail("waited on an infrastructure run"))
+    got = _run_inject(monkeypatch, harness._infra_failure("the inject tunnel failed to establish"))
+    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "gitops" not in got.metadata
+
+
+def test_a_failed_fix_cycle_wait_on_inject_is_recorded_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(result: AgentResult, since: float | None = None) -> None:
+        raise ValueError("GITOPS_RUN_BRANCH is set but GITOPS_REPO is not")
+
+    monkeypatch.setattr(harness.gitops, "await_fix_cycle", boom)
+    got = _run_inject(monkeypatch, _inject_answer())
+    assert got.output == "opened the PR"
+    assert got.metadata["gitops"] == {"error": "GITOPS_RUN_BRANCH is set but GITOPS_REPO is not"}

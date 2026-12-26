@@ -13,16 +13,23 @@ import (
 var updateProfileWorkerGolden = flag.Bool("update-profile-worker-golden", false, "rewrite testdata/profile-worker-templates.json from the current render")
 
 // profileWorkerGoldenCases are the profiles the golden renders: the test
-// profile as is, without model or turns, and with a tools image.
+// profile as is, without model or turns, and with a tools image, mounted as
+// an image volume or, where image volumes are off, staged by the operator's
+// copier (#9327).
 var profileWorkerGoldenCases = []struct {
 	Name   string
 	Mutate func(*agentv1alpha1.AgentProfile)
+	// Staged renders without image volumes, with the stager's image set.
+	Staged bool
 }{
-	{"default", nil},
-	{"no model or turns", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Model, p.Spec.Harness.MaxTurns = "", 0 }},
-	{"tools", func(p *agentv1alpha1.AgentProfile) {
+	{Name: "default"},
+	{Name: "no model or turns", Mutate: func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Model, p.Spec.Harness.MaxTurns = "", 0 }},
+	{Name: "tools", Mutate: func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "registry.example/tools-kubectl:1"}}
 	}},
+	{Name: "tools staged by the copier", Mutate: func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "registry.example/tools-kubectl:1"}}
+	}, Staged: true},
 }
 
 type profileWorkerGolden struct {
@@ -34,6 +41,7 @@ type profileWorkerGolden struct {
 func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 	t.Helper()
 	agent := a2aTestAgent()
+	t.Cleanup(func() { SetStagerImage("") })
 	var out []profileWorkerGolden
 	for _, c := range profileWorkerGoldenCases {
 		var mutate []func(*agentv1alpha1.AgentProfile)
@@ -41,11 +49,15 @@ func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 			mutate = append(mutate, c.Mutate)
 		}
 		p := testAgentProfile(agent.Namespace, "auditor", mutate...)
+		if c.Staged {
+			SetStagerImage(testStagerImage)
+		}
 		out = append(out, profileWorkerGolden{
 			Name:        c.Name,
-			Pool:        buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true),
-			JobTemplate: buildProfileJobTemplateAt(agent, &p, "read", true, ""),
+			Pool:        buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), !c.Staged),
+			JobTemplate: buildProfileJobTemplateAt(agent, &p, "read", !c.Staged, ""),
 		})
+		SetStagerImage("")
 	}
 	return out
 }
@@ -53,9 +65,10 @@ func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 // TestAProfileWithoutAHarnessTypeRendersAsBefore: a profile's warm pool and
 // Job template for a profile that doesn't set the harness type
 // (testdata/profile-worker-templates.json), so a change to that render is
-// seen. It was last regenerated when the default became core-agent, which
-// added core-agent's persona render; that upgrade rolls each such warm pool
-// once. Regenerate only for an intended change, with
+// seen. It was last regenerated when every worker pod gained
+// A2A_PROFILE_SCRIPTS_ONLY (empty for these profiles), which rolls each such
+// warm pool once at upgrade; before that, when the default became core-agent,
+// which added core-agent's persona render. Regenerate only for an intended change, with
 // -update-profile-worker-golden.
 func TestAProfileWithoutAHarnessTypeRendersAsBefore(t *testing.T) {
 	got, err := json.MarshalIndent(renderProfileWorkerGolden(t), "", "  ")

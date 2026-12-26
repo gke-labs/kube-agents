@@ -100,6 +100,8 @@ CLAIM_FIELD = "claim"
 
 #: The claim answer's field carrying the forge's proposal state (``open`` or ``merged``).
 STATE_FIELD = "state"
+#: The claim answer's field that is true when the forge holds the proposal as a draft.
+DRAFT_FIELD = "draft"
 
 #: The record's field that names the managed repository the broker resolved for
 #: the create (``vcs_client.REPO_FIELD``). The claim is sent to it; the broker
@@ -179,7 +181,7 @@ SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
 #: record with no ``repo`` (one an older client wrote), and for the card
 #: event's number when the broker's answer has none. The Session KV server
 #: pins its own pattern equal to this one.
-PROPOSAL_URL = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/merge_requests/)\S)*)?$")
+PROPOSAL_URL = re.compile(r"^(https?://[^/\s]+/\S+)(?:/pull/|/-/merge_requests/|/pulls/|/pull-requests/|/pullrequest/)(\d+)(?:[/?#](?:(?!/-/|/issues/|/pull/|/pulls/|/pull-requests/|/pullrequest/|/merge_requests/)\S)*)?$")
 
 #: A ``"claim": "<token>"`` member wherever it sits on a line, for a record that
 #: does not parse as a whole line (one ``2>&1`` merged after other text). Its
@@ -258,6 +260,8 @@ CARD_THREAD_BUSY_MS = 500
 POST_MERGE_TIMEOUT_SECONDS = 2.0
 #: The target fields forwarded, each a string.
 TARGET_KEYS = ("finding_id", "cluster", "namespace", "object")
+#: Optional target fields forwarded when present as a non-empty string.
+OPTIONAL_TARGET_KEYS = ("budget",)
 
 #: The chat thread a card reports to (Hermes' ``kanban_notify_subs``): the
 #: thread a post-merge outcome goes back to. The first subscription stands.
@@ -386,9 +390,10 @@ class ClaimUnanswered(Exception):
 
 
 def claim(record, timeout_s=None):
-    """The forge's ``{url, number, title, state}`` when the broker accepts ``record``'s token, else None.
+    """The forge's ``{url, number, title, state, draft}`` when the broker accepts ``record``'s token, else None.
 
-    ``state`` is included when the broker returned it (``open`` or ``merged``).
+    ``state`` is included when the broker returned it (``open`` or ``merged``),
+    and ``draft`` when the broker said the proposal is one.
 
     ``timeout_s`` is the ceiling on the broker call, passed to ``forge.call``;
     None keeps its default. A call that times out is an unanswered hop.
@@ -431,6 +436,8 @@ def claim(record, timeout_s=None):
     state = answer.get(STATE_FIELD)
     if isinstance(state, str) and state.strip():
         claimed[STATE_FIELD] = state.strip()
+    if answer.get(DRAFT_FIELD) is True:
+        claimed[DRAFT_FIELD] = True
     return claimed
 
 
@@ -515,12 +522,17 @@ def post_merge_kinds():
 
 
 def post_merge_target(target):
-    """``target``'s :data:`TARGET_KEYS` when it names a finding of a kind the check knows, else None."""
+    """``target``'s :data:`TARGET_KEYS` (and any non-empty string in :data:`OPTIONAL_TARGET_KEYS`) when it names a finding of a kind the check knows, else None."""
     if not isinstance(target, dict) or not all(isinstance(target.get(key), str) for key in TARGET_KEYS):
         return None
     if target["finding_id"].split(".", 1)[0] not in post_merge_kinds() or not target["object"]:
         return None
-    return {key: target[key] for key in TARGET_KEYS}
+    found = {key: target[key] for key in TARGET_KEYS}
+    for key in OPTIONAL_TARGET_KEYS:
+        value = target.get(key)
+        if isinstance(value, str) and value.strip():
+            found[key] = value.strip()
+    return found
 
 
 def write_post_merge_record(confirmed, target, origin, task_id):

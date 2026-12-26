@@ -602,6 +602,15 @@ class KubectlRawPathTest(unittest.TestCase):
                 decision = self.refused(argv)
                 self.assertIn("limit is not a positive integer", decision.message)
 
+    def test_a_group_that_only_looks_like_config_connector_is_refused(self):
+        for path in (
+            "/apis/pubsub.cnrm.cloud.google.com.example.dev/v1beta1/pubsubtopics",
+            "/apis/pubsubcnrm.cloud.google.com/v1beta1/pubsubtopics",
+            "/apis/pubsub.cnrm.cloud.google.com/v1beta1/namespaces/infra/pubsubtopics/fleet-events",
+        ):
+            with self.subTest(path=path):
+                self.refused(["kubectl", "get", "--raw", path])
+
     def test_the_refusal_names_the_boundary_and_the_shape(self):
         decision = self.refused(["kubectl", "get", "--raw", "/api/v1/secrets"])
         self.assertIn("relative /api/v1/<resource>", decision.message)
@@ -702,6 +711,7 @@ OPERATOR_KEY_SECRET_NAMES = (
     "agent-a2a-nats-ca",
     "agent-a2a-task-signing-key",
     "agent-a2a-session-signing-key",
+    "agent-a2a-cap-signing-key",
 )
 
 
@@ -799,6 +809,7 @@ class KubectlIdentityFlagTest(unittest.TestCase):
         ("--client-key", "/opt/data/evil.key"),
         ("--certificate-authority", "/opt/data/evil-ca.crt"),
         ("--tls-server-name", "kubernetes.default"),
+        ("--proxy-url", "http://127.0.0.1:8080"),
     ]
 
     def test_every_identity_flag_is_refused_in_both_forms(self):
@@ -1016,6 +1027,7 @@ class KubectlFlagNameSpellingTest(unittest.TestCase):
         "--client-key": "kubernetes.identity-change-forbidden",
         "--certificate-authority": "kubernetes.identity-change-forbidden",
         "--tls-server-name": "kubernetes.identity-change-forbidden",
+        "--proxy-url": "kubernetes.identity-change-forbidden",
         "--insecure-skip-tls-verify": "kubernetes.identity-change-forbidden",
         "--profile-output": "kubernetes.file-write-forbidden",
         "--cache-dir": "kubernetes.file-write-forbidden",

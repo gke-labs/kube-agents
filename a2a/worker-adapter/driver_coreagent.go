@@ -1,6 +1,7 @@
 package workeradapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,11 @@ const (
 	// coreAgentSkillInputKey the key of its input that names the skill.
 	coreAgentSkillTool     = "load_skill"
 	coreAgentSkillInputKey = "name"
+	// coreAgentReadTool is core-agent's file-read built-in, and
+	// coreAgentReadInputKey the key of its input that names the path.
+	coreAgentReadTool        = "read_file"
+	coreAgentReadInputKey    = "path"
+	coreAgentEnvelopeNewline = "\n"
 )
 
 // coreAgentDriver drives core-agent-harness (a2a/cmd/core-agent-harness),
@@ -43,6 +49,11 @@ type coreAgentDriver struct {
 	// carries none.
 	Policy coreagentwire.Policy
 	MCP    []coreagentwire.MCPServer
+	// RemoteTools are the turn's gateway-backed session tools, served over
+	// RemoteToolSocket (remote_tools.go). Set per turn by WithRemoteTools;
+	// the pod's driver carries none.
+	RemoteTools      []lib.SessionToolDecl
+	RemoteToolSocket string
 	// Instructions are the session pod's system-prompt lines, sent in each
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
@@ -79,12 +90,18 @@ const coreAgentMaxTurnsToken = "error_max_turns" // #nosec G101 -- a failure rea
 // coreAgentSkillName is the skill a load_skill call's input names, or ""
 // when the input names none as a string.
 func coreAgentSkillName(input json.RawMessage) string {
+	return coreAgentInputString(input, coreAgentSkillInputKey)
+}
+
+// coreAgentInputString is the string value of key in a tool call's input,
+// or "" when the input has no string there.
+func coreAgentInputString(input json.RawMessage, key string) string {
 	var fields map[string]json.RawMessage
-	var name string
-	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[coreAgentSkillInputKey], &name) != nil {
+	var value string
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[key], &value) != nil {
 		return ""
 	}
-	return name
+	return value
 }
 
 func (coreAgentDriver) Harness() persona.Harness { return persona.CoreAgent }
@@ -100,6 +117,14 @@ func (d coreAgentDriver) WithPolicy(p coreagentwire.Policy) Driver {
 // history it holds is shared, as every turn of the pod's needs it.
 func (d coreAgentDriver) WithMCP(servers []coreagentwire.MCPServer) Driver {
 	d.MCP = servers
+	return d
+}
+
+// WithRemoteTools is the driver with tools and socket in its envelopes; the
+// conversation history it holds is shared.
+func (d coreAgentDriver) WithRemoteTools(tools []lib.SessionToolDecl, socket string) Driver {
+	d.RemoteTools = slices.Clone(tools)
+	d.RemoteToolSocket = socket
 	return d
 }
 
@@ -158,7 +183,7 @@ func WithMaxTurns(d Driver, n int) Driver {
 // budget, which is logged. Any driver but core-agent's is returned as it
 // is. The copy carries the budget into every envelope of the task: each
 // turn's process, a respawn's and a held steer's, is encoded by it.
-func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver {
+func taskTurnBudget(d Driver, asked int32, log *slog.Logger) Driver {
 	c, ok := d.(coreAgentDriver)
 	if !ok || asked <= 0 {
 		return d
@@ -169,28 +194,39 @@ func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver
 	case n > c.MaxTurns:
 		if log != nil {
 			log.Info("the task asked for more model turns than the worker's budget; the budget stands",
-				"task", task, "asked", n, "budget", c.MaxTurns)
+				"asked", n, "budget", c.MaxTurns)
 		}
 	}
 	return c
 }
 
-// EncodeUser is the turn's envelope: the message, the policy and MCP
-// servers, and the history of the conversation WithResume named.
+// EncodeUser is the turn's envelope: the message, the policy, MCP servers,
+// remote tools, and the history of the conversation WithResume named.
 func (d coreAgentDriver) EncodeUser(text string) ([]byte, error) {
-	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions, MaxTurns: d.MaxTurns}
+	env := coreagentwire.Envelope{
+		Message:          text,
+		Policy:           d.Policy,
+		MCP:              d.MCP,
+		RemoteTools:      d.RemoteTools,
+		RemoteToolSocket: d.RemoteToolSocket,
+		Instructions:     d.Instructions,
+		MaxTurns:         d.MaxTurns,
+	}
 	if d.conv != nil {
 		d.conv.mu.Lock()
 		env.Session = d.conv.resume
 		env.History = append([]json.RawMessage(nil), d.conv.history[d.conv.resume]...)
 		d.conv.mu.Unlock()
 	}
-	b, err := json.Marshal(env)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(env); err != nil {
 		return nil, err
 	}
+	b := bytes.TrimSuffix(buf.Bytes(), []byte(coreAgentEnvelopeNewline))
 	if len(b) > coreagentwire.MaxEnvelopeBytes {
-		return nil, fmt.Errorf("the turn's envelope (its message, policy, MCP servers, instructions and the conversation's history) is over %d bytes", coreagentwire.MaxEnvelopeBytes)
+		return nil, fmt.Errorf("the turn's envelope (its message, policy, MCP servers, remote tools, instructions and the conversation's history) is over %d bytes", coreagentwire.MaxEnvelopeBytes)
 	}
 	return b, nil
 }
@@ -299,16 +335,21 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 		// The harness streams the model's text as it arrives, a piece per
 		// line (core-agent-harness observe, a partial event), so a line can
 		// stop partway into the next: Delta lets the adapter hold a step line
-		// still open at its end (chatanswer.HeldStepTail).
-		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: true}}, nil
+		// still open at its end (chatanswer.HeldStepTail). A line marked
+		// Whole is a whole block, sent when no piece carried it, and nothing
+		// follows it to finish a step line.
+		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: !ln.Whole}}, nil
 	case coreagentwire.TypeToolCall:
 		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
-		if ln.Tool == coreAgentSkillTool {
+		switch ln.Tool {
+		case coreAgentSkillTool:
 			ev.SkillCall, ev.Skill = true, coreAgentSkillName(ln.Input)
+		case coreAgentReadTool:
+			ev.ReadPath = coreAgentInputString(ln.Input, coreAgentReadInputKey)
 		}
 		return []Event{ev}, nil
 	case coreagentwire.TypeToolResult:
-		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed}
+		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed, ErrorClass: ln.ErrorClass}
 		if ln.Text != "" {
 			// The tool's function response for the answer's scrub, never
 			// published. As core-agent returns it, a JSON object, it goes in

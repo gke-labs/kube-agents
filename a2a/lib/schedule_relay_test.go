@@ -3,6 +3,7 @@ package lib
 import "testing"
 
 func TestTheScheduleAskSubjectNamesOnePod(t *testing.T) {
+	t.Parallel()
 	if got := ScheduleAskSubject("pod-a"); got != "credential.schedule.ask.pod-a" {
 		t.Fatalf("ScheduleAskSubject = %q", got)
 	}
@@ -29,6 +30,7 @@ func TestTheScheduleAskSubjectNamesOnePod(t *testing.T) {
 // namespace: an ask whose reply-to names any other subject, one the
 // gateway's wider grants reach, is refused, not answered there.
 func TestTheGatewayAnswersAScheduleAskOnlyInItsReplyNamespace(t *testing.T) {
+	t.Parallel()
 	if got := ScheduleReplySubject("r1"); got != "credential.schedule.reply.r1" || !ValidScheduleReplySubject(got) {
 		t.Fatalf("ScheduleReplySubject = %q, valid=%v", got, ValidScheduleReplySubject(got))
 	}
@@ -42,11 +44,36 @@ func TestTheGatewayAnswersAScheduleAskOnlyInItsReplyNamespace(t *testing.T) {
 		"a2a.tasks.t.c.supervisor",
 		"chat.console.tok.out",
 		"_INBOX.session-revocations.x",
+		"_INBOX.broker.x",
 		"_INBOX.gateway.x",
 		"credential.schedule.ask.pod-a",
 	} {
 		if ValidScheduleReplySubject(bad) {
 			t.Errorf("ValidScheduleReplySubject(%q) = true", bad)
+		}
+	}
+}
+
+// An ask is one JSON value: anything after it, a second value or a stray
+// byte, is refused rather than ignored, as unknown fields are.
+func TestAScheduleAskIsOneJSONValue(t *testing.T) {
+	t.Parallel()
+	ok := `{"credential":"c","action":"list"}`
+	if ask, err := ParseScheduleAsk([]byte(ok)); err != nil || ask.Action != "list" {
+		t.Fatalf("ParseScheduleAsk(%s) = %+v, %v", ok, ask, err)
+	}
+	if _, err := ParseScheduleAsk([]byte(ok + "\n")); err != nil {
+		t.Fatalf("trailing whitespace refused: %v", err)
+	}
+	for _, bad := range []string{
+		ok + `{"credential":"c","action":"delete"}`,
+		ok + "x",
+		ok + " 1",
+		`{"credential":"c","action":"list","extra":1}`,
+		`{"credential":"","action":"list"}`,
+	} {
+		if _, err := ParseScheduleAsk([]byte(bad)); err == nil {
+			t.Errorf("ParseScheduleAsk(%s) accepted it", bad)
 		}
 	}
 }

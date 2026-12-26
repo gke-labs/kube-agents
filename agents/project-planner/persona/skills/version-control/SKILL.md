@@ -46,17 +46,17 @@ don't guess one.**
 
 ## What a profile may call
 
-Reads, with any task: `clone`, `identity`, `issue list`, `issue view`,
-`proposal list`, `proposal view`, `proposal commits`, `remote-branch view`.
+Reads, with any task: `capabilities`, `clone`, `identity`, `issue list`,
+`issue view`, `proposal list`, `proposal view`, `proposal commits`,
+`remote-branch view`.
 
 Writes, only for the change the task asked for: `publish`, `proposal create`,
 and `proposal update` with `--title` and `--body` only.
 
-Every other `vcs.py` remote verb (`capabilities`, `issue create`,
-`issue comment`, `issue update`, `issue close`, `proposal comment`,
-`proposal close`, `proposal acknowledge`, `label ensure`,
-`remote-branch delete`) is refused to a profile. Don't call one; if the task
-needs it, say so in your answer.
+Every other `vcs.py` remote verb (`issue create`, `issue comment`,
+`issue update`, `issue close`, `proposal comment`, `proposal close`,
+`proposal acknowledge`, `label ensure`, `remote-branch delete`) is refused to
+a profile. Don't call one; if the task needs it, say so in your answer.
 
 The broker decides whether a write runs: it refuses `publish`,
 `proposal create` and `proposal update` with `CALLER_PERMIT_REQUIRED` unless
@@ -77,6 +77,15 @@ git grep 'replicas:'
 
 `log`, `show`, `annotate`, `files`, `grep`, `diff` and `status` are also
 `vcs.py` verbs, the same local git with JSON output.
+
+```bash
+python3 "$V" capabilities https://github.com/acme/infra
+```
+
+`capabilities` needs no clone. It answers the forge that serves the repository
+(`forge`), the pinned base branch (`baseBranch`) and the install's write mode
+(`writeMode`: `propose` or `none`). Its `verbs` are the forge's verbs; the list
+above says which of them a profile may call.
 
 ```bash
 python3 "$V" proposal list --state open --target main

@@ -490,7 +490,7 @@ variable "image_pull_secrets" {
 }
 
 variable "third_party_image_registry" {
-  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
+  description = "Registry prefix for the images this project does not build (cert-manager, LiteLLM, fluent-bit, the NATS bus, Hindsight). Empty leaves them on their upstream registries; set it to mirror third-party images."
   type        = string
   default     = ""
 }
@@ -694,10 +694,17 @@ variable "api_server_key" {
   sensitive   = true
 
   validation {
-    # An empty string would be silently dropped from the credentials Secret
-    # (see local.credentials) and only fail at agent runtime.
+    # The chart now generates the key when none is supplied, and carries an
+    # existing install's key forward (#10237), so an empty value no longer
+    # breaks the agent. It stays required as this composition's hard stop
+    # for an apply run without the install's secrets exported (a
+    # generate-only recipe run in a new shell, a hand-run repair apply):
+    # that apply would also drop every empty provider key from the Secret
+    # the chart renders from local.credentials, and on a fresh install it
+    # would silently take a generated door key. The composition can't tell
+    # those cases apart without reading the cluster.
     condition     = length(var.api_server_key) > 0
-    error_message = "api_server_key must be non-empty — without it the platform-agent Secret lacks API_SERVER_KEY and the agent pod cannot start."
+    error_message = "api_server_key must be non-empty: an apply without it is usually one run without the install's secrets exported, which would also drop the model-provider keys from the platform-agent Secret. Export the install's secrets and apply again."
   }
 }
 
@@ -1075,9 +1082,9 @@ variable "enable_cert_manager" {
 }
 
 variable "cert_manager_version" {
-  description = "cert-manager chart version. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
+  description = "cert-manager chart version. At the default, an install that is not mirrored pulls each cert-manager image by the tag and digest images.json pins; at another version it pulls the tags of that chart version, with no digest. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
   type        = string
-  default     = "v1.21.3"
+  default     = "v1.21.4"
 }
 
 variable "enable_webhooks" {
@@ -1116,6 +1123,12 @@ variable "stockout_pubsub_sink" {
   default     = "gke-stockout-alerts-sink"
 }
 
+variable "stockout_pubsub_sink_test_log_only" {
+  description = "Narrow the stockout sink to the synthetic `test-stockout` log, so it exports no cluster-autoscaler entry. Only used when enable_stockout_investigator is true. Leave it false on an install that must investigate real stockouts: with true, a capacity failure of the cluster starts no investigation. For a deployment that exercises the alert path with synthetic alerts only."
+  type        = bool
+  default     = false
+}
+
 variable "stockout_pubsub_sink_writer_identity_override" {
   description = "The principal to grant roles/pubsub.publisher on the stockout topic, overriding the service-<project-number>@gcp-sa-logging.iam.gserviceaccount.com derived for the sink. Include the \"serviceAccount:\" prefix. Only used when enable_stockout_investigator is true. Because the publish grant precedes the sink, a project where Logging reports some other writer identity fails the sink's postcondition until this override moves the grant and check onto the identity Logging reported (data.google_project.stockout omits depends_on on required APIs so the derived identity stays known at plan time across API changes, and setting this override pins member statically too). Through the install.sh / upgrade.sh front doors, set it as TF_VAR_stockout_pubsub_sink_writer_identity_override in install.env rather than in terraform.tfvars (the front doors regenerate terraform.tfvars wholesale on every run). A hand-driven apply sets it in terraform.tfvars instead. Leave null unless an apply has told you to set it."
   type        = string
@@ -1147,6 +1160,12 @@ variable "stockout_pubsub_logging_identity_propagation_duration" {
     condition     = can(regex("^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$", var.stockout_pubsub_logging_identity_propagation_duration))
     error_message = "stockout_pubsub_logging_identity_propagation_duration must be a number followed by one of ms, s, m or h, e.g. 60s or 2m. time_sleep does not accept the multi-unit form (1m30s). An empty value is not the default: remove a blank TF_VAR_ line rather than exporting \"\"."
   }
+}
+
+variable "enable_profile_skill_metric" {
+  description = "Create the log-based metric <cluster>-profile-worker-reported-skill-calls, which counts the skill calls of profile tasks from the worker's own log line. The applying identity needs the logging.logMetrics permissions (create, get, update and delete), which roles/editor holds. Set false for an identity without them, or for a project that already holds a metric of that name which this install did not create. Set false on an install that created the metric, the next apply deletes it."
+  type        = bool
+  default     = true
 }
 
 variable "enable_drift_pubsub" {
@@ -1248,7 +1267,7 @@ variable "platform_agent_storage_size" {
 }
 
 variable "platform_agent_sizing_profile" {
-  description = "The PlatformAgent's spec.deployment.sizingProfile preset: \"small\", \"medium\", \"fleet\", \"auto\" (promotes at 10 and 25 clusters under namespace ResourceQuota and LimitRange admission checks), or \"\" (passes nothing, which leaves small in effect). Default is \"auto\" so Terraform- and installer-managed installs scale runtime pods automatically as clusters grow. Separate from var.sizing_profile, which sizes Standard node pools. Mirrors PLATFORM_AGENT_SIZING_PROFILE in install.env, and its default is DEFAULT_PLATFORM_AGENT_SIZING_PROFILE in install.defaults.env."
+  description = "The PlatformAgent's spec.deployment.sizingProfile preset: \"small\", \"medium\", \"fleet\", \"auto\" (promotes as the fleet grows, at the thresholds in the sizing guide's tier table, under namespace ResourceQuota and LimitRange admission checks), or \"\" (passes nothing, which leaves small in effect). Default is \"auto\" so Terraform- and installer-managed installs scale runtime pods automatically as clusters grow. Separate from var.sizing_profile, which sizes Standard node pools. Mirrors PLATFORM_AGENT_SIZING_PROFILE in install.env, and its default is DEFAULT_PLATFORM_AGENT_SIZING_PROFILE in install.defaults.env."
   type        = string
   default     = "auto"
   nullable    = false

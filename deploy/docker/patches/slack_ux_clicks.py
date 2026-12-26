@@ -28,9 +28,12 @@ With the flag on, :func:`register` adds three listeners:
   An incident option button is the other exception: it shows the option's
   title (`` (recommended)`` after the recommended one's, except on a drift
   alert, where the primary style alone marks it) and its value is the
-  reply the report's call to action asks for, ``apply Option B: <that
-  title>``, which is the turn when its title is the one shown, whole or as
-  the clip shows it. The shown title, without the suffix, is what the
+  reply the report's call to action asks for, ``apply Option B`` (``apply``
+  for a single fix), which is the turn. The title is display only and is
+  never part of the turn; a button drawn before the value named the option
+  alone carries its title after a colon, and its turn is the same fixed
+  reply, by its letter. A value that names no option runs no turn. The shown
+  title, without the suffix, is what the
   answered line says and the thread is offered as its ask. A
   label that starts like a command (``/`` or ``!``) is sent as text, since a
   choice is an answer. The click goes through the adapter's own interactive
@@ -91,8 +94,8 @@ channel gate makes, and if a person the adapter would answer (not a bot by
 its own test, its interactive authorization, the check the clicker passed, and
 its channel gate with the mention rule the click skips) has replied with one of the call to
 action's forms (``apply``, ``apply Option B``, ``apply B`` (a letter the alert offers, when its options are lettered), any of them ending
-in a please or a thanks, or a button's whole text, ``apply Option B: <that
-option's text>``; a colon before anything else is not one) since the buttons appeared, the buttons are replaced with
+in a please or a thanks, or the form the alert's text offers, ``apply Option B: <that
+option's text>``, whole or as its button shows it; a colon before anything else is not one) since the buttons appeared, the buttons are replaced with
 "answered in the thread" and the click is dropped. Any option typed counts, not only the one
 clicked: a typed ``apply A`` drops a click on B, and the clicker sees only
 "answered in the thread", since the agent is already applying A and a second
@@ -210,18 +213,28 @@ TYPED_LEAD = re.compile(
 
 #: The call to action's own forms, ``apply``, ``apply Option B`` or ``apply B``, ending
 #: the reply, or ending in a courtesy (``please``, ``thanks``, ``thank you``, ``ty``), or
-#: followed by ``:`` as a button's text is. A colon counts only before that option's own
-#: text: :func:`_typed_apply`.
+#: followed by ``:`` as the alert's text fallback offers it. A colon counts only before that
+#: option's own text: :func:`_typed_apply`.
 TYPED_APPLY = re.compile(
     r"apply(?:\s+(?:option\s+)?([A-Z])\b)?"
     r"(?::|[,.!]*(?:\s*(?:please|thanks|thank\s+you|ty)[.!]*)?\s*$)",
     re.IGNORECASE,
 )
 
-#: An incident option button's value, ``slack_ux_incident.OPTION_REPLY`` or ``SINGLE_REPLY``
-#: (and its shown text too, on an alert edited before the button showed only the title): its
-#: capital letter, if it has one, and the option's own text.
+#: An incident option button's value, ``slack_ux_incident.OPTION_REPLY`` or ``SINGLE_REPLY``:
+#: the reply alone, with its capital letter if it has one. Matched whole.
+OPTION_VALUE = re.compile(r"apply(?: Option ([A-Z]))?")
+
+#: The value of an incident option button drawn before the value named the option alone (and
+#: its shown text too, on an alert edited before the button showed only the title), and the
+#: form a typed reply may take and an offer in the alert's text has: the reply, its capital
+#: letter if it has one, then ``: `` and the option's own text.
 BUTTON_FORM = re.compile(r"apply(?: Option ([A-Z]))?: (.+)", re.DOTALL)
+
+#: The turn an incident click runs, by the letter its button's value names: copies of
+#: ``slack_ux_incident.OPTION_REPLY`` and ``SINGLE_REPLY``, as that module is not imported here.
+INCIDENT_OPTION_TURN = "apply Option {letter}"
+INCIDENT_SINGLE_TURN = "apply"
 
 #: What ``slack_presenter._clip`` ends a button's clipped shown text with.
 CLIPPED_END = "…"
@@ -527,14 +540,17 @@ def _turn(label: str, value: Any, message: dict) -> str:
     return label if shown is None else label + TURN_JOIN + " ".join(shown.split())
 
 
-def _incident_turn(picked: str, value: Any) -> str:
-    """An incident option's turn: ``value`` when it is a reply naming the title ``picked`` shows, else ``picked``."""
-    form = BUTTON_FORM.fullmatch(value) if isinstance(value, str) else None
+def _incident_turn(value: Any) -> str:
+    """An incident option's turn: the fixed reply its button's ``value`` names, or ``""`` when it names none.
+
+    The option's title is display only and never reaches the turn.
+    A button drawn before the value named the option alone carries
+    its title after a colon; its turn is the same fixed reply, by its letter.
+    """
+    form = (OPTION_VALUE.fullmatch(value) or BUTTON_FORM.fullmatch(value)) if isinstance(value, str) else None
     if form is None:
-        return picked
-    title = form.group(2)
-    clipped = picked.endswith(CLIPPED_END) and title.startswith(picked.removesuffix(CLIPPED_END))
-    return value if picked in (value, title) or clipped else picked
+        return ""
+    return INCIDENT_OPTION_TURN.format(letter=form.group(1)) if form.group(1) else INCIDENT_SINGLE_TURN
 
 
 def _gated_out(adapter: Any, channel_id: str, body: dict) -> bool:
@@ -626,17 +642,54 @@ def _buttons_shown(message: dict, msg_ts: str) -> str:
 
 
 def _option_text(text: str) -> str:
-    """``text`` as option text is compared: without markup, Slack's escapes, case or extra spaces."""
+    """``text`` as option text is compared: without markup, Slack's escapes, case or extra spaces.
+
+    The end before a clip's ellipsis is compared as the end of an unclipped text is, so a clipped
+    text and its stem differ by the ellipsis alone."""
     for escaped, char in SLACK_ESCAPES:
         text = text.replace(escaped, char)
-    return " ".join(text.translate(TYPED_MARKUP).split()).casefold().rstrip(OPTION_TEXT_END)
+    folded = " ".join(text.translate(TYPED_MARKUP).split()).casefold().rstrip(OPTION_TEXT_END)
+    if folded.endswith(CLIPPED_END):
+        return folded.removesuffix(CLIPPED_END).rstrip(OPTION_TEXT_END) + CLIPPED_END
+    return folded
+
+
+def _as_typed(text: str) -> str:
+    """``text`` with each link Slack made of a url or hostname as it was typed (``SLACK_LINK``)."""
+    return SLACK_LINK.sub(lambda link: link.group(2) or link.group(1), text)
+
+
+def _offered_titles(text: str) -> dict[str, str]:
+    """The titles an alert's ``text`` offers whole, by letter (``""`` for the single fix).
+
+    Read from the fallback's "Reply with one of:" line, the last line of the text's first
+    paragraph (``slack_presenter.fallback_text``); the same words further down are the report's
+    own. A button clips a long title, and this line has all of it, a link in it as Slack sends
+    one. A part between two separators that is not an offer belongs to the title before it,
+    which had the separator in it."""
+    line = _as_typed(text.partition("\n\n")[0].split("\n")[-1])
+    if not line.startswith(_presenter.CHOICES_LEAD):
+        return {}
+    titles: dict[str, str] = {}
+    letter = None
+    for part in line.removeprefix(_presenter.CHOICES_LEAD).split(_presenter.CHOICE_SEPARATOR):
+        offer = BUTTON_FORM.fullmatch(part)
+        if offer:
+            letter = offer.group(1) or ""
+            titles[letter] = offer.group(2)
+        elif letter is not None:
+            titles[letter] += _presenter.CHOICE_SEPARATOR + part
+    return titles
 
 
 def _option_texts(message: dict) -> frozenset[tuple[str, str]]:
     """The incident option buttons on ``message``, each as its letter (``""`` for the single
-    button's ``apply:``) and its own text: whole, from the value, and as the button shows it,
-    which may be clipped, with and without the clip's ellipsis and the recommended suffix."""
+    button's ``apply``) and its own text: as the button shows it, which may be clipped, with
+    and without the clip's ellipsis and the recommended suffix, and whole: from the value of a
+    button drawn before the value named the option alone, or, for a button that clips its title,
+    from the offer of its letter in the message's text, when that offer starts as the button does."""
     found = set()
+    offered = _offered_titles(str(message.get("text") or ""))
     for block in message.get("blocks") or ():
         if not isinstance(block, dict) or block.get("type") != "actions":
             continue
@@ -647,21 +700,37 @@ def _option_texts(message: dict) -> frozenset[tuple[str, str]]:
                 continue
             shown = element.get("text")
             shown = str(shown.get("text") or "") if isinstance(shown, dict) else ""
-            for label in (str(element.get("value") or ""), shown, shown.removesuffix(CLIPPED_END)):
-                form = BUTTON_FORM.match(label)
-                if form:
-                    found.add((form.group(1) or "", _option_text(form.group(2))))
-            value_form = BUTTON_FORM.fullmatch(str(element.get("value") or ""))
-            if value_form and not BUTTON_FORM.match(shown):
+            value = str(element.get("value") or "")
+            named = OPTION_VALUE.fullmatch(value)
+            if not named:
+                # A button drawn before the value named the option alone: the value, and on the
+                # oldest alerts the shown text too, is the reply, ": " and the title.
+                for label in (value, shown, shown.removesuffix(CLIPPED_END)):
+                    form = BUTTON_FORM.match(label)
+                    if form:
+                        found.add((form.group(1) or "", _option_text(form.group(2))))
+            value_form = named or BUTTON_FORM.fullmatch(value)
+            # A value that names the option alone always shows a title, also one that reads like a reply.
+            if value_form and (named or not BUTTON_FORM.match(shown)):
                 title = shown.removesuffix(INCIDENT_RECOMMENDED_SUFFIX)
+                letter = value_form.group(1) or ""
                 for text in (shown, title, title.removesuffix(CLIPPED_END)):
-                    found.add((value_form.group(1) or "", _option_text(text)))
+                    found.add((letter, _option_text(text)))
+                whole = _option_text(offered.get(letter, ""))
+                stem = _option_text(title.removesuffix(CLIPPED_END))
+                if title.endswith(CLIPPED_END) and stem and whole.startswith(stem):
+                    found.add((letter, whole))
     return frozenset(found)
 
 
 def _typed_apply(text: str, options: frozenset[tuple[str, str]]) -> bool:
-    """Whether ``text`` is one of the call to action's forms: bare, or a button's, where the text
-    after the colon is that option's own in ``options``. A guess at what the agent applies."""
+    """Whether ``text`` is one of the call to action's forms: bare, or with a colon, where the text
+    after the colon is that option's own in ``options``. A guess at what the agent applies.
+
+    A button that clips its title shows a stem and an ellipsis, while the alert's text offers the
+    title whole: ``options`` holds both (:func:`_option_texts`), and the text after the colon is
+    one of them to its end. Other words after the title make it another reply.
+    """
     text = TYPED_STRUCK.sub("", text).translate(TYPED_MARKUP)
     typed = TYPED_APPLY.match(text, TYPED_LEAD.match(text).end())
     if not typed:
@@ -671,8 +740,7 @@ def _typed_apply(text: str, options: frozenset[tuple[str, str]]) -> bool:
         # option read: any letter counts, since the agent may apply the one fix anyway.
         letters = {letter for letter, _ in options if letter}
         return not (typed.group(1) and letters) or typed.group(1).upper() in letters
-    tail = SLACK_LINK.sub(lambda link: link.group(2) or link.group(1), text[typed.end():])
-    return ((typed.group(1) or "").upper(), _option_text(tail)) in options
+    return ((typed.group(1) or "").upper(), _option_text(_as_typed(text[typed.end():]))) in options
 
 
 def _mention_text(adapter: Any, reply: dict) -> str:
@@ -777,6 +845,12 @@ async def answer(adapter: Any, ack: Any, body: dict, action: dict, kind: str) ->
     if _gated_out(adapter, channel_id, body):
         logger.info("slack_ux_clicks: ignoring a %s click in %s, which the adapter ignores", kind, channel_id)
         return
+    incident = action_id.startswith(INCIDENT_CHOICE_PREFIX)
+    incident_turn = _incident_turn(value) if incident else ""
+    if incident and not incident_turn:
+        # Before anything is marked or rewritten: the buttons stay as they are.
+        logger.warning("slack_ux_clicks: dropping a %s click on %s, whose value names no option", kind, msg_ts)
+        return
     key = (channel_id, msg_ts, kind)
     if key in _answered:
         logger.info("slack_ux_clicks: dropping a second %s click on %s, already answered", kind, msg_ts)
@@ -806,7 +880,6 @@ async def answer(adapter: Any, ack: Any, body: dict, action: dict, kind: str) ->
             logger.warning("slack_ux_clicks: could not mark %s answered in the thread: %s", msg_ts, exc)
         return
 
-    incident = action_id.startswith(INCIDENT_CHOICE_PREFIX)
     if incident:
         label = label.removesuffix(INCIDENT_RECOMMENDED_SUFFIX)
     shown = _presenter._escape(label)
@@ -845,7 +918,7 @@ async def answer(adapter: Any, ack: Any, body: dict, action: dict, kind: str) ->
     synthetic = {
         "type": "message",
         "user": user_id,
-        "text": _turn_text(_incident_turn(label, value) if incident else _turn(label, value, message), card),
+        "text": _turn_text(incident_turn if incident else _turn(label, value, message), card),
         "channel": channel_id,
         # The click's own ts keeps the deduplicator from conflating this turn
         # with the answered line or the clicked message, as a reaction trigger's does.

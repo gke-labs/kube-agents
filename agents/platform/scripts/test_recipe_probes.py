@@ -111,6 +111,29 @@ class ProbesTest(unittest.TestCase):
         self.assertEqual(probes.applied(recipe, cluster, record, deployment(), post_merge_check.selects),
                          (False, "no budget selects the workload yet"))
 
+    def test_object_present_requires_recorded_budget_name_when_set(self):
+        recipe = registry.recipe("no-pdb")
+        handmade = {"metadata": {"name": "handmade-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}}
+        own = {"metadata": {"name": "checkout-pdb"}, "spec": {"selector": {"matchLabels": {"app": "checkout"}}}}
+        record = {"kind": "no-pdb", "namespace": "shop", "object": "Deployment/checkout", "budget": "checkout-pdb"}
+        cluster = Cluster({"poddisruptionbudgets.policy": [handmade]})
+        self.assertEqual(
+            probes.applied(recipe, cluster, record, deployment(), post_merge_check.selects),
+            (False, "no budget checkout-pdb selects the workload yet"),
+        )
+        # Empty or None budget preserves legacy any-covering-PDB matching.
+        for legacy in ("", None):
+            with self.subTest(legacy=legacy):
+                self.assertEqual(
+                    probes.applied(recipe, cluster, dict(record, budget=legacy), deployment(), post_merge_check.selects),
+                    (True, "budget handmade-pdb selects the workload"),
+                )
+        cluster.lists["poddisruptionbudgets.policy"].append(own)
+        self.assertEqual(
+            probes.applied(recipe, cluster, record, deployment(), post_merge_check.selects),
+            (True, "budget checkout-pdb selects the workload"),
+        )
+
     def test_field_equals(self):
         recipe = registry.parse(LIMITS)
         cases = (({"limits": {"max": 2}}, True), ({"limits": {"max": "2"}}, True), ({"limits": {"max": 3}}, False),

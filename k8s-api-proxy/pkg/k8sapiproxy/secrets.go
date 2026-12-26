@@ -325,32 +325,7 @@ func eachItem(list map[string]any, fn func(map[string]any) error) error {
 // redactTableRows redacts each row's embedded object, which is a full Secret when the
 // caller asked for includeObject=Object.
 func redactTableRows(table map[string]any) error {
-	raw, ok := table[fieldRows]
-	if !ok || raw == nil {
-		return nil
-	}
-	rows, ok := raw.([]any)
-	if !ok {
-		return errors.New("table rows are not an array")
-	}
-	for _, r := range rows {
-		row, ok := r.(map[string]any)
-		if !ok {
-			return errors.New("a table row is not an object")
-		}
-		embedded, ok := row[fieldObject]
-		if !ok || embedded == nil {
-			continue
-		}
-		obj, ok := embedded.(map[string]any)
-		if !ok {
-			return errors.New("a table row's object is not an object")
-		}
-		if err := redactObject(obj, viewPartial); err != nil {
-			return err
-		}
-	}
-	return nil
+	return eachTableObject(table, func(obj map[string]any) error { return redactObject(obj, viewPartial) })
 }
 
 // redactSecret replaces every value of a Secret with redactedValue, keeping its keys and type.
@@ -377,17 +352,7 @@ func setRedactedData(obj map[string]any, keys []string) {
 		}
 		obj[fieldData] = data
 	}
-	meta, _ := obj[fieldMetadata].(map[string]any)
-	if meta == nil {
-		meta = map[string]any{}
-		obj[fieldMetadata] = meta
-	}
-	annotations, _ := meta[fieldAnnotations].(map[string]any)
-	if annotations == nil {
-		annotations = map[string]any{}
-		meta[fieldAnnotations] = annotations
-	}
-	annotations[redactedAnnotation] = redactedAnnotationValue
+	markRedacted(obj, redactedAnnotationValue)
 }
 
 // stripLastApplied removes the annotations that hold a copy of the Secret: kubectl's

@@ -9,6 +9,23 @@ import (
 	"golang.org/x/text/cases"
 )
 
+// MayBeIncidentApply reports whether text has the shape of an apply under
+// some report: IsIncidentApply is true of it for at least one report. A
+// button or colon form is an apply only under the report that has the
+// option it names, so a caller holding several reports can ask this before
+// choosing which one to judge the reply against.
+func MayBeIncidentApply(text string) bool {
+	if label, _, _, ok := triageButton(text); ok && label != "" {
+		return true
+	}
+	cleaned := stripIncidentMarkup(stripStruck(text))
+	rest := cleaned
+	if lead := incidentApplyLead.FindStringIndex(cleaned); lead != nil {
+		rest = cleaned[lead[1]:]
+	}
+	return incidentApplyRe.MatchString(rest)
+}
+
 // IsIncidentApply reports whether text, a human's reply in an incident's
 // thread, applies the proposed fix in report: incident_context._is_apply
 // (agents/platform/plugins/incident_context), which records such a reply for
@@ -32,8 +49,9 @@ import (
 // text in one case matches a report in the other here and not in the hook
 // (records an apply the hook would not).
 //
-// One form is this gateway's own: an option button's reply,
-// "<label> — apply Option B" (chat_message.TRIAGE_REPLY), counts when its
+// One form is this gateway's own: an option led by its label,
+// "<label> — apply Option B" (chat_message.TRIAGE_OFFER, and the reply of an
+// option button drawn before its reply named the option alone), counts when its
 // label is the title of the option it names in report, and "<label> — apply"
 // when its label is the report's single proposed fix, both read from report
 // as slack_ux_incident.parse_triage reads the bullets the buttons are made
@@ -80,8 +98,8 @@ const (
 	incidentApplyTextEnd           = ".! "
 	incidentApplyRecommendedSuffix = " (recommended)"
 	incidentApplyQuestionEnd       = "?"
-	// triageButtonSep and the two actions are chat_message.TRIAGE_REPLY,
-	// TRIAGE_OPTION_ACTION and TRIAGE_SINGLE_ACTION.
+	// triageButtonSep and the two actions are chat_message.TRIAGE_OFFER
+	// and FIXED_OPTION_REPLY.
 	triageButtonSep = " — "
 	// buttonClipMark is what the presenter's _clip ends a shortened label with.
 	buttonClipMark = "…"
