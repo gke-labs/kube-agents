@@ -5329,8 +5329,6 @@
             return `${pre}${stash(`<a class="msg-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(urlPart)}</a>`)}${escapeHtml(trail)}`;
           },
         );
-          },
-        );
         html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
         html = html.replace(
           /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
