@@ -18,7 +18,7 @@ A case whose precondition is an install that holds a cluster declares
 ``scope_hold: {agent_cluster: true, reason: <text>}`` (the install's own host
 cluster, so the case needs no seeded fleet) or ``scope_hold: {all: true,
 reason: <text>}`` (every cluster); both flags may be set. The runner runs such a
-case alone, after every other unit, because a hold refuses every Kubernetes API
+case alone, after the first two phases, because a hold refuses every Kubernetes API
 request the agent makes to the held cluster: it sets the PlatformAgent's
 ``spec.hold`` for the case's repetitions, then puts the previous hold back.
 

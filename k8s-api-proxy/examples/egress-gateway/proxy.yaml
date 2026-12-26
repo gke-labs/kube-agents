@@ -82,9 +82,9 @@ spec:
             - pod-template-hash
       containers:
         - name: k8s-api-proxy
-          # Replace X.Y.Z with a kube-agents release that ships this image, or with a
-          # commit SHA tag (the module README says how to tell and which tags exist). It is
-          # the stock proxy; the kube-proxy image is the one a kube-agents install runs.
+          # Replace X.Y.Z with a kube-agents release that ships this image (the module
+          # README says how to tell). It is the stock proxy; the kube-proxy image is the
+          # one a kube-agents install runs.
           image: ghcr.io/gke-labs/kube-agents/k8s-api-proxy:X.Y.Z
           args:
             - --listen-addr=:8443

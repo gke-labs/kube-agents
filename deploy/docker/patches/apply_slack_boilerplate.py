@@ -2,7 +2,7 @@
 """Wire gateway/slack_boilerplate.py into the cron delivery, the heartbeat and the notices.
 
 Run by ``deploy/docker/Dockerfile`` against the Hermes tree, after
-``slack_boilerplate.py`` has been copied to ``gateway/``. Six files:
+``slack_boilerplate.py`` has been copied to ``gateway/``. Five files:
 
 ``cron/scheduler_delivery.py``: ``_deliver_result`` imports the module beside
 its own ``BasePlatformAdapter`` import, and each target's two send lanes take
@@ -29,15 +29,9 @@ the exception (already logged there) out of a Slack reply.
 ``final_response`` is built through ``error_reply``, which logs the exception
 and gives Slack the plain reply.
 
-``plugins/platforms/slack/adapter.py``: ``SlackAdapter.send`` passes its
-content through ``system_text`` once the DM target is resolved, the one place
-every busy ack, drain refusal, slash-command reply, background-task update,
-provider error reply and interrupting notice (``run_shutdown``'s
-``_send_notice_logged``) passes on the way to Slack, and
-``SlackAdapter.edit_message`` does the
-same once its outbound check passes, for a reply that arrives as a streamed or
-edited message. Runs after the other adapter patches (reactions, status,
-clicks), none of which touch ``send`` or ``edit_message``.
+This patch does not touch Hermes' own Slack adapter
+(``plugins/platforms/slack/adapter.py``). An operator install does not run it;
+the module docstring of ``slack_boilerplate.py`` has the detail.
 
 With the flag off every helper returns its input unchanged, so the calls are
 upstream's. What the flag changes, and why, is in the module docstring of
@@ -190,34 +184,6 @@ AUTH_FAILED_PATCHED = (
     '            ), "messages": [], "api_calls": 0, "tools": []}\n'
 )
 
-SLACK_ADAPTER = "plugins/platforms/slack/adapter.py"
-
-SLACK_SEND_ANCHOR = (
-    '        """Send a message to a Slack channel or DM."""\n'
-    '        blocked = self._outbound_blocked(chat_id, "outbound generic send to")\n'
-    "        if blocked:\n"
-    "            return blocked\n"
-    "        chat_id = await self._dm_target(chat_id, metadata)\n"
-)
-SLACK_SEND_PATCHED = SLACK_SEND_ANCHOR + (
-    "        # kube-agents patch: KAGE_SLACK_UX rewords the gateway's system replies;\n"
-    "        # see gateway/slack_boilerplate.py. Off, this is content.\n"
-    "        content = _kage_slack_boilerplate.system_text(content)\n"
-)
-
-SLACK_EDIT_ANCHOR = (
-    '        """Edit a previously sent Slack message."""\n'
-    '        blocked = self._outbound_blocked(chat_id, "message edit in")\n'
-    "        if blocked:\n"
-    "            return blocked\n"
-)
-SLACK_EDIT_PATCHED = SLACK_EDIT_ANCHOR + (
-    "        # kube-agents patch: KAGE_SLACK_UX rewords the gateway's system replies\n"
-    "        # on the streaming/edit path too; see gateway/slack_boilerplate.py.\n"
-    "        content = _kage_slack_boilerplate.system_text(content)\n"
-)
-
-
 def apply(root: Path) -> None:
     """Apply the patch under ``root``, or raise SystemExit with the reason."""
     delivery = patchlib.Patch(root, DELIVERY, prefix=PREFIX)
@@ -248,18 +214,11 @@ def apply(root: Path) -> None:
     run_turn_runner.substitute(AUTH_FAILED_ANCHOR, AUTH_FAILED_PATCHED, label="provider auth failure reply")
     run_turn_runner.append(GATEWAY_IMPORT)
 
-    slack_adapter = patchlib.Patch(root, SLACK_ADAPTER, prefix=PREFIX)
-    slack_adapter.refuse_if_patched(BUILD_MARKER)
-    slack_adapter.substitute(SLACK_SEND_ANCHOR, SLACK_SEND_PATCHED, label="SlackAdapter.send")
-    slack_adapter.substitute(SLACK_EDIT_ANCHOR, SLACK_EDIT_PATCHED, label="SlackAdapter.edit_message")
-    slack_adapter.append(GATEWAY_IMPORT)
-
     delivery.commit("2 anchors")
     run_turn.commit("1 anchor, 1 import")
     run_notifications.commit("3 anchors, 1 import")
     run_busy.commit("2 anchors, 1 import")
     run_turn_runner.commit("1 anchor, 1 import")
-    slack_adapter.commit("2 anchors, 1 import")
 
 
 if __name__ == "__main__":

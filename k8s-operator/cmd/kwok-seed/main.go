@@ -14,7 +14,7 @@
 
 // Command kwok-seed fills a KWOK cluster with Namespaces, Nodes, Pods,
 // Services and Events of the shapes the fake API server generator produces
-// (internal/testing/fakeapiserver), at the counts a profile asks for, so the
+// (pkg/fakeapiserver), at the counts a profile asks for, so the
 // scale lane (tests/scale/kwok) measures the stock readers against a cluster
 // of a real one's shape. Pods carry the Node they run on, so the cluster
 // needs no scheduler; kwok-controller marks them Running. A second run over
@@ -46,7 +46,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
-	"github.com/gke-labs/kube-agents/k8s-operator/internal/testing/fakeapiserver"
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
 )
 
 const (
@@ -281,7 +281,7 @@ func parseFlags(args []string) (flags, map[string]int, error) {
 	fs := flag.NewFlagSet(programName, flag.ContinueOnError)
 	fs.StringVar(&f.kubeconfig, "kubeconfig", "", "path of the kubeconfig for the kwok cluster (required)")
 	fs.StringVar(&f.kubeContext, "context", "", "kubeconfig context; empty uses the file's current context")
-	fs.StringVar(&f.profilePath, "profile", "", "JSON profile holding the counts: nodes, pods, namespaces, services, events")
+	fs.StringVar(&f.profilePath, "profile", "", "JSON profile holding the counts: nodes, pods, namespaces, services, events; and, optionally, pod_payload_bytes")
 	counts := make(map[string]*int, len(countFields))
 	for _, c := range countFields {
 		counts[c.name] = new(int)
@@ -373,6 +373,9 @@ func seed(ctx context.Context, client kubernetes.Interface, metaClient metadata.
 	s.Phases.Pods = runPhase(ctx, phasePods, prof.Pods, f.workers, errs, func(ctx context.Context, i int) error {
 		pod := gen.Pod(i)
 		lay.preparePod(pod, i)
+		if prof.PodPayloadBytes > 0 {
+			fakeapiserver.AddPodPayload(pod, f.seed, i, prof.PodPayloadBytes)
+		}
 		_, err := core.Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 		return err
 	})

@@ -60,7 +60,7 @@ VARIABLE_LINE = r"^%s = (.*)$"
 
 #: What the recipe hands pip after the substituted command; asserted on so a
 #: stub that was reached with the wrong arguments cannot read as a pass.
-INSTALL_ARGS = "install -e bench/ pytest pyyaml"
+INSTALL_ARGS = "install -e bench/ pytest pytest-xdist pyyaml"
 
 #: The distinctive halves of the recipe's two messages, matched on stderr so a
 #: run that failed for another reason cannot read as the retry firing.

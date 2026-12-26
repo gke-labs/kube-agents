@@ -72,7 +72,7 @@ from typing import Any
 
 import yaml
 
-from kube_agents_bench import forges, stop_hook
+from kube_agents_bench import board_seed, forges, stop_hook
 
 __all__ = [
     "LaneSafeguardsError",
@@ -111,7 +111,9 @@ EXCLUSIVE_WINDOW_FIELD = "exclusive_window"
 #: A case's own declaration that it runs alone in the lane's second phase
 #: (`writes_alone: true` at the top of its task.yaml): a case that requests
 #: nothing and whose reply may still let a card write, so the safeguard has
-#: to charge a write the reply does not name. The script reads the same key
+#: to charge a write the reply does not name, or one that rolls a shared
+#: component of the install (the gateway), so nothing else runs during the
+#: roll. The script reads the same key
 #: itself, with a plain YAML load, to place the case on every transport; a
 #: stopped ask is placed on the inject lane only.
 WRITES_ALONE_KEY = "writes_alone"
@@ -244,7 +246,8 @@ def declares_writes_alone(doc: dict[str, Any]) -> bool:
 def runs_alone(doc: dict[str, Any]) -> bool:
     """Whether a task runs alone in the lane's second phase without requesting
     a pull request: a stopped ask, or a case that declares ``writes_alone``."""
-    return stop_hook.is_stopped_ask(str(doc.get("prompt") or "")) or declares_writes_alone(doc)
+    prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+    return stop_hook.is_stopped_ask(prompt) or declares_writes_alone(doc)
 
 
 def declared_pull_requests(doc: dict[str, Any], *, where: str = TASK_FILE) -> int:

@@ -93,6 +93,13 @@ var usageOriginFields = []string{
 	"proposalsFromAudit", "proposalsFromScheduled", "proposalsFromIssue", "proposalsFromOther",
 }
 
+// usageStockoutFields are the four stockout-investigator proposal readings;
+// the block prints them as one line when present.
+// lib/feedbacksummary's usageSummaryStockoutFields verbatim.
+var usageStockoutFields = []string{
+	"stockoutProposalsAuthored", "stockoutProposalsOpen", "stockoutProposalsMerged", "stockoutProposalsClosed",
+}
+
 // usageToolStatusOrder is the broker's outcome vocabulary in the order a
 // tools row prints its breakdown, and the row's field names.
 // lib/feedbacksummary's usageSummaryToolStatusOrder verbatim.
@@ -154,7 +161,7 @@ func decodeUsage(raw map[string]any) map[string]any {
 		return nil
 	}
 	out := map[string]any{}
-	for _, lists := range [][]string{usageCounters, usageOriginFields, usageTotalFields} {
+	for _, lists := range [][]string{usageCounters, usageOriginFields, usageStockoutFields, usageTotalFields} {
 		for _, field := range lists {
 			if v, ok := raw[field]; ok && v != nil {
 				out[field] = usageAsInt(v)

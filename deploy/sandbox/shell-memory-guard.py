@@ -28,8 +28,8 @@ slab. cgroup v2: `memory.current` less `file`, plus `shmem`, less
 `slab_reclaimable`. cgroup v1 (what GKE Sandbox exposes): `memory.usage_in_bytes`
 less `total_cache`, plus `total_shmem`. A missing `memory.stat` subtracts nothing.
 
-The limit is `SANDBOX_MEMORY_LIMIT_BYTES`, which the operator sets from the
-container's `limits.memory` because gVisor's cgroup v1 limit can be the sandbox's
+The limit is `SANDBOX_MEMORY_LIMIT_BYTES`, which the operator (and, on session pods,
+the A2A gateway) sets from the container's `limits.memory` because gVisor's cgroup v1 limit can be the sandbox's
 virtual memory, else cgroup v2 `memory.max`, else cgroup v1
 `memory.limit_in_bytes` when it is below the machine's `MemTotal`. While either the usage or the limit
 cannot be read, the guard stops nothing, and says so when that starts.
@@ -240,15 +240,6 @@ def is_candidate(uid: int, rss: int) -> bool:
     return uid != ROOT_UID and rss >= MIN_VICTIM_BYTES
 
 
-def choose_victim(procs: list[tuple[int, int, int, str]]) -> tuple[int, int, str] | None:
-    """(pid, resident bytes, command line) of the largest candidate, or None."""
-    pool = [(rss, pid, cmd) for pid, uid, rss, cmd in procs if is_candidate(uid, rss)]
-    if not pool:
-        return None
-    rss, pid, cmd = max(pool)
-    return pid, rss, cmd
-
-
 def loggable_command(cmd: str) -> str:
     """The program and the plain words before its first flag: never a flag's value, a long word,
     or a word with a digit or punctuation."""
@@ -273,10 +264,6 @@ def choose_victims(procs: list[tuple[int, int, int, str]], excess: int) -> list[
         if freed >= excess:
             break
     return out
-
-
-def over_watermark(used: int | None, limit: int | None) -> bool:
-    return used is not None and limit is not None and used >= high_watermark(limit)
 
 
 def log(record: dict) -> None:

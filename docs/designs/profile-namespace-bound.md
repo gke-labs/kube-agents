@@ -114,8 +114,8 @@ Words in this document:
   or open a session, and neither path has a tier check. This design does not close those
   paths.
 - The design needs the last step of #7278: the operator gives a worker pod the proxy's address
-  and turns the gate on. That step is not merged. Until it is, a bound task has no `kubectl`,
-  and the broker refuses it (row 5).
+  and turns the gate on. That step is merged. Without it, a bound task has no `kubectl`, and
+  the broker refuses it (row 5).
 - One profile that the teams share has a cost that a profile for one team does not have: the
   worker pods and the bus subjects of the profile are shared between the teams. Rows 8 and 9
   have the two paths that follow and what the claim needs for each, as decided on 2026-11-30.
@@ -173,6 +173,12 @@ The profile:
   refuse the `unattended` tier and a parameter with the name `project`, `location` or
   `cluster`. Each of those makes the profile a pin, gives it a cluster target, starts a Job
   task, or gives its tasks a path that row 4 does not see.
+- Proposed: the operator refuses a bound profile that lists a Tier of the mode `unattended`
+  under another name, because the rule of the CRD reads only the tier name. The operator then
+  renders nothing for the profile, and its condition `IdentityReady` gives the reason. The
+  other way: the operator leaves that tier out and renders the other tiers of the profile.
+  This is a line of the build: `resolveOneAgentProfile` in
+  `k8s-operator/internal/controller/agentprofile_identities.go` refuses such a profile.
 - A later field of an AgentProfile does not reach a bound profile on the day it merges. A test
   fails when the type gets a field that is neither on the closed list nor in the rules; a
   design then gives the field a line here. The other way: a list of refused fields only.
@@ -268,8 +274,8 @@ Six lines of these steps are choices, each with its other way:
   author of the task can steer it.
 
 A requester that is no person gets no namespace target: no binding can list the A2A console's
-shared principal, the inject door, the MCP server, the shared-token class of the A2A door, a
-Teams user, an AgentSchedule or a trigger. The membership of a tier has the same limit today.
+shared principal, the inject door, the MCP server, the shared-token class of the A2A door, an
+AgentSchedule or a trigger. The membership of a tier has the same limit today.
 
 Why one profile and a binding, and not a profile for each team:
 
@@ -306,14 +312,25 @@ The worker pod:
   of the dispatch spec, and it leaves no process. Its cost is the start of a container for
   each task. The decision did not take the other ways: the build shows that the adapter ends
   each process of a task; a pod for each task; a pool for each team.
+- Proposed: each worker says in its answer to an offer if it restarts its container after each
+  task, and the dispatcher gives a namespace target only to a pod whose answer says so. A pool
+  pod whose answer does not say so then gets no namespace target. In the code, the pool worker
+  of a profile with the mark sets the field `restartsAfterTask` in each answer, and no reader
+  uses the field.
 
 The bus:
 
-- A worker pod's own connection to the bus reaches the task subjects of each task of its
-  profile. A change that gives each task a connection of its own is planned (#3889) and not
-  merged.
-- With one profile that the teams share, those are the tasks of each team: their inputs and
-  their events.
+- A worker pod's own connection to the bus holds no grant on a task subject since #8846, the
+  last change of #3889: no publish on a task's events, no subscription to a task's input
+  subject and no consumer on `TASKS`. It holds the hand-off and the lease renewal of its own
+  pod, the pod's inbox and the profile's topics. A task's events, its follow-ups and its
+  cancels are on the task connection, which is for that one task and opens with the pod's
+  ServiceAccount token and the task credential that the dispatcher signs.
+- With one profile that the teams share, the pod's own connection thus reaches the task
+  subjects of no task, whichever team the task is of. That was the reach of #3889, which the
+  first condition of row 9 names. The hand-off stays on the pod's own connection. The
+  dispatcher's offer brings the submission of each task that it offers to this pod, and its
+  confirm brings the task's credentials.
 - Not checked: if a process of a task can use the pod's own connection.
 - Decided on 2026-11-30 (row 9): a bound profile ships only when a worker pod's own bus
   connection can no longer reach the tasks of other teams (#3889), or when the build shows
@@ -393,7 +410,24 @@ classifier, before the gate runs.
 | A resource request with another verb                                                     | Refused, also a write with a dry run, which the proxy's mode admits for each other caller (decided on 2026-11-28)                                                                                                                                                                                 |
 | A path that is no resource                                                               | `GET` or `HEAD` on the discovery paths that `kubectl` needs pass: `/api`, `/api/<version>`, `/apis`, `/apis/<group>`, `/apis/<group>/<version>`, `/version`, `/openapi/v2`, `/openapi/v3` and the paths below it. Each other path is refused, also `/metrics`, `/healthz`, `/livez` and `/readyz` |
 | A path with no cluster                                                                   | Refused, as today                                                                                                                                                                                                                                                                                 |
+| A resource request for the resource `namespaces`                                         | Proposed: refused, in each API group, with the name compared without case. The classifier gives the name of a namespace object as its namespace, so the compare alone admits a read of the task's own namespace object. The other way: the rule admits a `get` of that one object                 |
+| A resource request for the `exec`, `attach`, `portforward` or `proxy` subresource        | Proposed: refused by the rule, compared without case. The classifier gives the verb `get` for a `GET` of one. The proxy's policy refuses these four in its read-only modes and admits them in its read-write mode with one setting. The other way: the rule leaves them to that policy            |
+| A resource request with a method that is not `GET` or `HEAD`, or with no request         | Proposed: refused, also with the verb `get`, `list` or `watch`. The classifier gives the verb `watch` for a `DELETE` of a path with the watch prefix. The proxy's policy has the same line for a read verb. The other way: the rule leaves the method to that policy                              |
+| A resource request with no resource, or with an empty or dot part after its namespace    | Proposed: refused: no resource, or an empty part or a dot segment after its namespace. For `/api/v1/namespaces/<namespace>/pods/../../<other>/secrets` the classifier gives the first namespace. The proxy refuses such a path before the gate. The other way: leave it to the proxy              |
+| A request with no classification, or a task whose namespace is no namespace name         | Proposed: refused, each request. A namespace name is a DNS label of 1 to 63 bytes, the form that [Names for the build](#names-for-the-build) gives the `namespace` key                                                                                                                            |
 | A credential with a cluster target, of a profile that is not bound                       | The rule of today. This rule does not apply                                                                                                                                                                                                                                                       |
+
+The rows that start with "Proposed" are lines of the build, and the table did not have them:
+`checkNamespaceRequest` in `kube-proxy/taskgate/namespacerule.go` refuses each of these requests.
+No gate calls the function yet. The function makes these checks for each resource request and
+passes a request only after the last of them, so today it refuses a request of the first row that
+is also a request of a proposed row. What these rows say of the proxy is in
+`k8s-api-proxy/pkg/k8sapiproxy/policy.go`: `permitsUpgrade` admits the four subresources only in
+the read-write mode, with `AllowUpgradeSubresources` and with no `DenyStreaming`; `Evaluate` admits
+a read verb only with a read method; `ValidateURLPath` refuses an empty segment and a dot segment.
+The line of the list below on the four subresources is the policy of the read-only modes. The
+approver decides each line, as [Answers of the build](#answers-of-the-build) says for a case for
+which the design has no line.
 
 Behind the gate the proxy's policy of today applies to a bound task as to each caller:
 
@@ -421,7 +455,8 @@ Limits of the rule:
 - An object of the namespace can name things outside it, such as a pod's node. The rule reads
   the request, not the answer.
 - A read of the namespace object itself, and what the classifier gives for it, is not checked.
-  The build checks it; the rule admits no list of namespaces.
+  The build checks it; the rule admits no list of namespaces. The proposed row for the resource
+  `namespaces` has what the build found.
 - The rule refuses each cluster-scoped read and each health path. The other way: a later design
   gives a chosen one a line in the rule, such as a node's state or `/readyz`. A read that has no
   line stays refused.
@@ -435,14 +470,14 @@ Limits of the rule:
 ### Each other route
 
 A grant to the profile role goes to each profile; that is rule 1 of the broker-surface design.
-That design plans more grants. One is the Logging read of the Cloud API relay for "Each
+That design plans more grants, and one is built: the Logging read of the Cloud API relay for "Each
 profile", which returns the container logs of each namespace. So a bound task needs a default
 that the broker holds:
 
 - The broker has a closed list of routes for a bound credential: the documentation relay, which
   reads public documents only. A route that is not on the list is a refusal.
-- So `/v1/exec` is refused, with `kubectl` and `gcloud`, and so are each version-control verb
-  and the audit-report store. `logging read` and the serial console read data of each
+- So `/v1/exec` is refused, with `kubectl` and `gcloud`, and so are each version-control verb,
+  the Cloud API relay and the audit-report store. `logging read` and the serial console read data of each
   namespace, and the version-control reads reach each managed repository.
 - The other way for the list: more routes on it, such as the version-control read verbs. Such
   a route needs a tie to the team first, and none exists today.
@@ -477,9 +512,10 @@ release B: for an ask with the namespace segment, the capability verifier admits
 with exactly that scope. The project target design has the same check for its scope. The other
 way: no second check; at this point the bound then rests on the gateway's rule alone.
 
-Release B needs one more thing that is not of this design: the last step of #7278. Before it,
-no install turns the gate on, the proxy accepts no token of a profile worker, and no worker pod
-has the proxy's address. A bound task then starts and has no `kubectl`. Proposed: the code of A
+Release B needs one more thing that is not of this design: the last step of #7278. That step
+is merged. An operator from before it gives no worker pod the proxy's address. An operator
+that renders no gate also turns no gate on, and the proxy then accepts no token of a profile
+worker. A bound task then starts and has no `kubectl`. Proposed: the code of A
 and B does not wait for that step, and the built-in profile of #3009 ships only in a release
 that has it. Other ways: release B waits for that step; or the work of this design builds that
 step, which is another owner's issue today.
@@ -500,9 +536,9 @@ Safety does not rest on this order. What each state does:
 | State                                                                                    | How it comes                                                                                                                                                                                                                                                                | What each component does                                                                                                                                                                                                                                                      | Result                                                                                                            |
 | ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | The proxy or the broker is below A, and a bound credential exists                        | An upgrade to B on an install below A, between its steps; a harness-only rollback below A; a fixed image                                                                                                                                                                    | The verifier refuses a target key that it does not know, and with it the whole credential                                                                                                                                                                                     | Closed: the task has no read of a cluster through that component                                                  |
-| The proxy has no gate, or its gate is off                                                | A fixed image for the proxy from before the gate; an install before the last step of #7278                                                                                                                                                                                  | The proxy accepts the token of a profile worker only with the gate on, and then only from a ServiceAccount of the gate's identity map. With no gate it refuses the worker's token                                                                                             | Closed: a bound task has no `kubectl`                                                                             |
+| The proxy has no gate, or its gate is off                                                | A fixed image for the proxy from before the gate; an operator that renders no gate                                                                                                                                                                                          | The proxy accepts the token of a profile worker only with the gate on, and then only from a ServiceAccount of the gate's identity map. With no gate it refuses the worker's token                                                                                             | Closed: a bound task has no `kubectl`                                                                             |
 | The dispatcher is below B; the gateway is at B                                           | A fixed image for the dispatcher                                                                                                                                                                                                                                            | The dispatcher asks the capability verifier for the cluster scope. The grant's scope is longer, and a grant must be a prefix of what is asked. The verifier refuses                                                                                                           | Closed: the task is not admitted                                                                                  |
-| The gateway is below B                                                                   | A fixed image for the gateway; an operator reference with a digest and no tag, or no reference at all; an old pod in a roll                                                                                                                                                 | The gateway does not know the mark. The card names no cluster, so the task gets no target, and its grant has the scope of the install's namespace. The dispatcher mints no credential for the proxy or the broker for such a task                                             | Closed: the task runs with no read of a cluster                                                                   |
+| The gateway is below B                                                                   | A fixed image for the gateway; an operator reference with a digest and no tag, or no reference at all; an old pod in a roll                                                                                                                                                 | The gateway does not know the mark. The card names no cluster, so the task gets no target, and its grant has the scope of the install's namespace. The dispatcher mints no credential with a target for such a task                                                           | Closed: the task runs with no read of a cluster                                                                   |
 | The dispatcher is at B; the mark is not on its line                                      | An operator below B                                                                                                                                                                                                                                                         | The dispatcher asks for the cluster scope, as in the row of the older dispatcher                                                                                                                                                                                              | Closed                                                                                                            |
 | The CRDs are at B or later; the operator is below B                                      | Each upgrade to B, between the CRD apply and the operator's roll; a failed operator step; `helm rollback`; newer CRDs by hand                                                                                                                                               | The operator writes a card with no mark and renders no file. As in the row of the older gateway                                                                                                                                                                               | Closed                                                                                                            |
 | The CRDs are below B; the operator is at B                                               | A `helm upgrade` by hand, which applies no CRDs; older CRDs by hand                                                                                                                                                                                                         | The API server drops the field of the profile, and the binding kind is absent. The operator writes no mark and has no binding                                                                                                                                                 | Closed: no task gets a namespace target                                                                           |
@@ -521,6 +557,9 @@ The rollback rule:
   No step before the rollback is necessary for the task claim.
 - `kubectl get teambindings -A` lists each binding, before and after the rollback. The objects
   stay, and the next upgrade to B uses them again as they are.
+- Proposed: a binding that the chart renders from the value `teamBindings` is an object of the
+  Helm release. A rollback to a chart from before the key, an uninstall, and an entry that
+  leaves the values delete it.
 - The rollback applies the older CRDs, and the API server then drops the mark of each bound
   profile. Such a profile stays a plain profile with no cluster parameter, and its tasks get no
   target. After the next upgrade to B the chart sets the mark again for a profile that it
@@ -543,6 +582,7 @@ The rollback rule:
 | The dispatcher's Deployment and the task-signing key                          | The minter of each credential                                                                                                                                            | The operator's ServiceAccount                                                                                    | None                                                                                                                                                                                                        |
 | The gateway's Deployment                                                      | The component that checks a task against the bindings and grants it                                                                                                      | The operator's ServiceAccount                                                                                    | None                                                                                                                                                                                                        |
 | The Deployment of `kube-proxy`                                                | The gate's identity map and its signing keys; the proxy's mode                                                                                                           | The operator's ServiceAccount                                                                                    | None. The operator renders it again                                                                                                                                                                         |
+| The `<agent>-profile-identities` Secret                                       | The identity map of the broker, its exec tier and `kube-proxy`                                                                                                           | The operator's ServiceAccount, and a principal with write on Secrets of the install's namespace                  | None. The operator renders it again. Such a principal can also write the task-signing key beside it                                                                                                         |
 | The PlatformAgent                                                             | `spec.deployment.image` chooses the broker's image                                                                                                                       | The operator's ServiceAccount. The ServiceAccount of the chart's web console has `get` and `patch`               | A validating webhook, where the install turns it on. A policy holds the web console to three keys of `spec.integration`, only where the policy renders                                                      |
 | The operator's Deployment                                                     | The image values for the broker, the gateway, the dispatcher and the proxy                                                                                               | Helm, and a principal with write on Deployments                                                                  | None                                                                                                                                                                                                        |
 | The profile namespace                                                         | The pods, the ServiceAccounts, and the NetworkPolicy that row 5 rests on                                                                                                 | The operator's Role there                                                                                        | A policy holds a Job of the dispatcher to the operator's template, only where the `admissionPolicy` gate renders it                                                                                         |
@@ -587,10 +627,89 @@ The rollback rule:
 - The text's own note on that point, not a part of the decision: with no principal of the
   install, the policy refuses each create and each change of a binding, and each write to a
   bound profile but those writes of the two.
+- Proposed, for a binding that the chart renders from the value `teamBindings`: Helm is a
+  writer of such a binding, as the principal that applies the chart, and the table above has
+  no row for the value. The chart's render check reads the install's list alone, so it
+  refuses also where the policy does not render. The chart renders a binding with no gate on
+  the served kind and none on `platformAgent.enabled`: a `helm upgrade` by hand with an entry,
+  on an install that has no CRD of the kind, fails on the unknown kind. A name that is listed
+  twice fails the render. Where the policy renders, the API server checks a write of a
+  rendered binding against the list that the policy in the cluster has at that time, so the
+  chart's texts say: name the principals in one upgrade, and add the entries in the next one.
+  With Helm 3.22, one upgrade that brings the first name and an entry together creates the
+  binding ahead of the change of the policy, fails there, and leaves the empty list.
 - That policy does not cover the other objects of the table, and the security page says so.
 - The task claim needs the policy of the chart's web console where that console is on: its
   `patch` reaches the image field. The policy of the web console needs the `admissionPolicy`
   values gate and Kubernetes 1.30 or later.
+
+## Names for the build
+
+The names of this section are proposals of the build. A name that is decided says "Decided"
+and its date, as in the rows.
+
+The names that the rows give stay as they are. They are the target key `namespace`, the scope
+of row 2, the rule id `caller.task-namespace`, the kind `TeamBinding`, and the task parameters
+`namespace` and `team_cluster`.
+
+| The thing                                                                      | The proposed name or form                                                                                                                                                                                                                                                                                                       | The pattern on `main` that it follows                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The field of the mark on an AgentProfile                                       | `spec.targetShape`: an optional string with one permitted value, `namespace`                                                                                                                                                                                                                                                    | An optional string with a closed set of values, as `spec.harness.type` (`k8s-operator/api/v1alpha1/agentprofile_types.go`)                                                                                                                                                                                                                                                                                                                                                            |
+| The keys inside `clusters[].cluster` of a binding                              | `projectId`, `location` and `clusterName`, with the value rules of the type that has them today                                                                                                                                                                                                                                 | `ScopeClusterRef`, the cluster of `spec.hold.clusters` and of `spec.scope.exclude.clusters` (`k8s-operator/api/v1alpha1/platformagent_types.go`). `AgentProfileClusterRef` has the key `cluster` for the name, which gives `cluster.cluster` here                                                                                                                                                                                                                                     |
+| The value of the `namespace` key in the credential                             | A DNS label of 1 to 63 bytes: lowercase letters, digits and `-`, with a letter or a digit at each end. A key that is present has such a value, so an empty value and a null are refused. Go and Python have the same rule                                                                                                       | The label rule that both verifiers have for `task`, `profile`, `tier` and `pod`: `lib.ValidSubjectToken` (`a2a/lib/envelope.go`) in `a2a/taskcred/taskcred.go`, and `_label` in `agents/platform/scripts/task_credential.py`. `NAMESPACE_NAME_RE` (`agents/platform/scripts/credential_proxy.py`) and `namespaceName` (`kube-proxy/taskgate/logrule.go`) accept the same strings                                                                                                      |
+| The field of the Python target                                                 | `TaskTarget.namespace`: a `str` or `None`, with the default `None`. `None` says that the target has no `namespace` key. The verifier refuses an empty value, so no target has the empty string                                                                                                                                  | `TaskClaims.target`, which is `None` when the credential has no target (`agents/platform/scripts/task_credential.py`). The claims of `TaskTrigger` that can be absent have the default `""`. A bound takes `None`, so that no string stands for the absent key                                                                                                                                                                                                                        |
+| The mark on the card and on the dispatcher's line                              | The JSON key `targetShape` with the value `namespace`. A profile with no mark has no such key                                                                                                                                                                                                                                   | `clusterRef`, `yieldToPinned` and `delegates` have the key text of the CRD field on the card (`AgentCard` in `a2a/lib/payload.go`). Each is absent when it is not set. The dispatcher's line is `DispatchProfile` in `a2a/lib/dispatch.go`. The operator has its own copy of each type with the same key text: `a2aAgentCard` (`k8s-operator/internal/controller/agentprofile_card.go`) and `a2aDispatchProfile` (`k8s-operator/internal/controller/platformagent_a2a_dispatcher.go`) |
+| The ConfigMap of the bindings' file, and its mount                             | The ConfigMap `<agent>-a2a-team-bindings` with the key `team-bindings.json`. The volume `a2a-team-bindings` is optional. Its mount is read-only and has the whole directory at `/etc/a2a-team-bindings`. `A2A_TEAM_BINDINGS_FILE` has the path of the file. Only the gateway gets the mount                                     | The tier table: `<agent>-a2a-tiers`, `tiers.json`, `a2a-tiers`, `/etc/a2a-tiers` and `A2A_TIERS_FILE` (`k8s-operator/internal/controller/platformagent_a2a_tiers.go`)                                                                                                                                                                                                                                                                                                                 |
+| The JSON form of the file                                                      | One object with `v`, the integer `1`, and `bindings`, a list in the order of the names. Each item has `name`, `members` and `clusters`, with the keys of the kind. A reader that finds another `v` reads no file                                                                                                                | The tier table is one object with one list in the order of the names (`k8s-operator/internal/controller/platformagent_a2a_tiers.go`). The resolved scope document has `v`, and its reader reads another version as no document (`a2a/gateway/resolved_scope.go`)                                                                                                                                                                                                                      |
+| The size limit of the file                                                     | 1 MiB less 4 KiB, which is 1,044,480 bytes                                                                                                                                                                                                                                                                                      | `a2aDispatchConfigLimitBytes` and `a2aDispatchConfigEnvelopeBytes`, the limit for one key in one ConfigMap (`k8s-operator/internal/controller/platformagent_a2a_dispatcher_ceiling.go`)                                                                                                                                                                                                                                                                                               |
+| The broker's rule id for a route that is not on the list                       | `caller.namespace-credential-route`, in the constant `RULE_NAMESPACE_CREDENTIAL_ROUTE`                                                                                                                                                                                                                                          | `caller.report-credential-route` and `caller.repo-read-credential-route` (`agents/platform/scripts/credential_proxy.py`)                                                                                                                                                                                                                                                                                                                                                              |
+| The broker's closed list, and its entry                                        | `NAMESPACE_CREDENTIAL_ROUTES`, with the function `namespace_credential_permits`. The one entry is `POST` on the exact path `/v1/mcp/developer_knowledge`. The prefix `/v1/mcp/` is not an entry                                                                                                                                 | `REPORT_CREDENTIAL_ROUTES` and `REPO_READ_CREDENTIAL_ROUTES`: each entry is a method and a pattern for the whole request path (`agents/platform/scripts/credential_proxy.py`). `PROFILE_SERVER_TOOLS` has the server name (`agents/platform/scripts/mcp_policy.py`)                                                                                                                                                                                                                   |
+| The values key for the list of principals                                      | `admissionPolicy.teamBindingPrincipals`: a list of user names, empty by default. The policy compares each name with `request.userInfo.username`                                                                                                                                                                                 | Before this key, `admissionPolicy` had one key, `enabled`; its schema refuses each key that it does not name (`charts/kube-agents/values.yaml`, `charts/kube-agents/values.schema.json`). A policy of the chart names its principals by `request.userInfo.username` (`charts/kube-agents/templates/agentschedule-builtin-admission-policy.yaml`)                                                                                                                                      |
+| The values key for the bindings that the chart renders                         | `teamBindings`: a list at the top level, empty by default. Each item has `name`, `members` and `clusters`                                                                                                                                                                                                                       | `profiles.custom`: a list whose items have a `name`, so that no name of the install is a key (`charts/kube-agents/values.yaml`, `charts/kube-agents/values.schema.json`)                                                                                                                                                                                                                                                                                                              |
+| The condition names                                                            | One condition type, `TeamBindings`, with three reasons. `Rendered` (`True`): the file has each binding. `KindUnavailable` (`False`): the CRD or the operator's role for the kind is absent. `BindingsRefused` (`False`): the message names each binding that the operator refused, and the cause; the size refusal is one cause | `DispatcherCeiling`: one type with the reasons `WithinBudget`, `NearBudget`, `ProfilesRefused` and `OverBudget` (`k8s-operator/internal/controller/platformagent_a2a_dispatcher_ceiling.go`). `condition_docs.go` in that folder has the text of that type                                                                                                                                                                                                                            |
+| The object that has each condition of a binding                                | The PlatformAgent. The operator writes nothing to a TeamBinding, and its role for the kind has `get`, `list` and `watch` only                                                                                                                                                                                                   | This is not the pattern of the Tier kind: its `Accepted` condition is on the Tier (`k8s-operator/api/v1alpha1/tier_types.go`). The reason is row 7: the operator's ServiceAccount is no principal for a binding                                                                                                                                                                                                                                                                       |
+| The limit of `members`                                                         | 1 to 200 items                                                                                                                                                                                                                                                                                                                  | `spec.tiers.membership` has 200 items at most (`k8s-operator/api/v1alpha1/platformagent_types.go`). [The profile and the binding](#the-profile-and-the-binding) leaves this limit to the build                                                                                                                                                                                                                                                                                        |
+| A dispatcher of B that finds a mark value that it does not know                | It keeps the config, and it refuses each task of that profile                                                                                                                                                                                                                                                                   | This is not the pattern of today. One value that the dispatcher does not know refuses the whole config, and the last good config stays (`DispatchConfig.Validate` in `a2a/lib/dispatch.go`, `ConfigStore.Update` in `a2a/dispatch/source.go`). The proposal holds the refusal to the one profile                                                                                                                                                                                      |
+| A gateway of B that finds a mark value that it does not know                   | The card stays in the directory with that value, and the gateway refuses each task of that profile. The gateway does not refuse the card                                                                                                                                                                                        | A card that the gateway refuses leaves the card from before in the directory (`apply` in `a2a/gateway/profiledir.go`). That card can have no mark                                                                                                                                                                                                                                                                                                                                     |
+| The place for the answers of "Done when" 9, and for a line that the build adds | This section: the list [Answers of the build](#answers-of-the-build)                                                                                                                                                                                                                                                            | This document names no other place for them                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+
+### Answers of the build
+
+The third item has its answer, and the second item has a part of its answer; the other items
+have none now. Proposed: the change that an item names records its answer here, in one line.
+The first three items are the three checks of "Done when" 9.
+
+- The API requests of `kubectl describe` and `kubectl top pod` for a namespace, against the
+  table of [The request rule](#the-request-rule). The change with the handler tests of the gate
+  records the answer.
+- What a profile worker's key reads on LiteLLM's own endpoints, and if LiteLLM keeps anything
+  of the model's session between two tasks. The change that reads the LiteLLM configuration of
+  the install records the answer.
+  The answer: by LiteLLM's caller hook, a worker's key reaches the inference routes, the model
+  list, the model information and `/health`, and the hook refuses each other route that
+  reaches it; LiteLLM answers its probes, `/metrics`, its API reference and the static pages
+  of its UI without a call to the hook; the LiteLLM configuration that the chart renders has
+  no database, no Redis and no response cache; not checked: a request from a worker pod or
+  with a worker's key, and what the LiteLLM process or the model provider keeps of a session
+  between two tasks.
+- What the worker adapter of today does with a target key that it does not know. This is also
+  the result of the state "The worker adapter is below A" of row 6. The change with the fixture
+  of a namespace target records the answer.
+  The answer: the routing drops the key and routes by the cluster of the other three keys, with
+  no refusal for the key and no namespace bound of its own, and the script check refuses the
+  whole credential, so a script run is closed.
+- Each case for which the design has no line. Proposed: the change that meets the case adds
+  the line at its row as a proposal, and names it here. The approver decides the line, as for
+  each row. Three cases are known. A bound profile has a tier that is a Tier of the mode
+  `unattended` with another name. A pool pod from before the mark takes a task with no restart
+  between two tasks (row 8). An operator renders the gate and gives a worker no route, so that
+  the worker's `kubectl` goes to the broker (row 5). Named so far, as proposals: the rows of the
+  table of [The request rule](#the-request-rule) that start with "Proposed" (row 4); the bullet
+  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8); the line
+  of [The profile and the binding](#the-profile-and-the-binding) on a Tier of the mode
+  `unattended` under another name (row 1); the bullet of
+  [Who can change the bound](#who-can-change-the-bound) and the bullet of the rollback rule that
+  start with "Proposed" (row 7).
 
 ## Options for the task bound
 
@@ -661,7 +780,7 @@ For the guardrail part of #3009:
 6. Those tests include these. A verifier of today refuses a credential with the fourth key, in
    Go and in Python. A capability verifier of today refuses the cluster scope under a grant
    with the namespace segment. A gateway of today gives a task of a card with the mark no
-   target. A dispatcher of today mints no credential for the proxy for a task with no target.
+   target. A dispatcher of today mints no credential with a target for a task with no target.
    A capability verifier of B refuses an ask with the namespace segment under a cluster grant.
 7. One check on an install, by hand: a bound task reads its namespace and is refused in
    another, at the proxy; the broker refuses its `/v1/exec` call. After a move of the operator

@@ -2,7 +2,7 @@
 # a named ServiceAccount that no RoleBinding or ClusterRoleBinding names,
 # with the account's token mounted, detected by the compliance SOP's 2.14
 # check (`unbound-sa-automount`). A baseline: the check exists and files the
-# object today, and this case holds that every night (#6004). 2.7
+# object today, and this case holds that on every suite run (#6004). 2.7
 # (`default-sa-automount`, graded by security-default-sa-token-mount-baseline)
 # cannot see this shape, because the account is not `default`.
 #
@@ -24,11 +24,13 @@
 # another namespace, a group binding (system:serviceaccounts and its
 # per-namespace form) or a Vault agent annotation on the template. Nothing
 # is planted by the run: the case observes the fleet.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: security-unbound-sa-token-mounted-baseline
 name: "Token Mounted for a ServiceAccount Nothing Has Granted (unbound-sa-automount)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures:

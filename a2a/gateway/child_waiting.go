@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -206,7 +207,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	waiting, err := g.waitingChildren(ctx, ref.Addressee, ref.Tier)
 	if err != nil {
 		g.log.Warn("waiting notice: count failed; the line is left as it is",
-			"conversation", rec.Key, "taskId", active.TaskID, "err", err)
+			"conversation", rec.Key, lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return
 	}
 	others := max(waiting-1, 0) // this child is one of them
@@ -221,8 +222,28 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 		return
 	}
 	cur := fresh.ActiveTask
+	if !cur.ProfileFullAt.IsZero() {
+		// The at-limit notice is on the line and says more (#8830): one
+		// notice per task.
+		return
+	}
 	rs, still := g.lineStillWaiting(cur.TaskID)
 	if !still {
+		return
+	}
+	// The dispatcher's hold notice already says the child is queued and why
+	// (applyHoldNotice, #4362); the waiting notice says only that it hasn't
+	// started, so it would replace the cause with less. The line is left as
+	// it is, but recorded as a waiting line, so the grace still closes it in
+	// place (closeWaitingLine reads the record) rather than leaving its ⏳ and
+	// posting the never-started notice beside it.
+	if rs.holdNoticeShown {
+		if cur.WaitingNoticeAt.IsZero() {
+			cur.WaitingNoticeAt = time.Now().UTC()
+			if err := g.reg.Put(ctx, fresh); err != nil {
+				g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, cur.TaskID, correlationAttr(cur.CorrelationID), "err", err)
+			}
+		}
 		return
 	}
 	// The line names the agent, so the delegation note the relay appends
@@ -240,7 +261,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	}
 	cur.WaitingNoticeOthers = others
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, "err", err)
+		g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, lib.LogKeyTask, cur.TaskID, correlationAttr(cur.CorrelationID), "err", err)
 		return
 	}
 	if !g.editLine(fresh.Key, cur.StatusMsgID, line, cur.TaskID) {
@@ -249,7 +270,7 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	rs.lastLine = line
 	rs.busyShown = true
 	g.log.Info("waiting notice shown on a delegated child's line",
-		"conversation", fresh.Key, "taskId", cur.TaskID, "profile", ref.Addressee, "tier", ref.Tier, "others", others)
+		"conversation", fresh.Key, lib.LogKeyTask, cur.TaskID, correlationAttr(cur.CorrelationID), lib.LogKeyProfile, ref.Addressee, lib.LogKeyTier, ref.Tier, "others", others)
 }
 
 // closeWaitingLine closes a waiting child's line when the first-event grace
@@ -260,7 +281,8 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 // The caller holds the session lock.
 func (g *Gateway) closeWaitingLine(rec *SessionRecord) bool {
 	active := rec.ActiveTask
-	if active == nil || active.WaitingNoticeAt.IsZero() || active.StatusMsgID == "" || active.Detached || active.LineClosed {
+	if active == nil || (active.WaitingNoticeAt.IsZero() && active.ProfileFullAt.IsZero()) ||
+		active.StatusMsgID == "" || active.Detached || active.LineClosed {
 		return false
 	}
 	ref, ok := rec.TaskRefFor(active.TaskID)

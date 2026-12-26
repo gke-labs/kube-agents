@@ -31,6 +31,18 @@ from credential_proxy import (
     ProxyMetrics,
 )
 
+# How long a test waits for the broker to stop counting requests it has already
+# answered, and how often it looks. The bound is only ever reached by a failure:
+# a pass returns at the first status that reports nothing in flight.
+IDLE_WAIT_SECONDS = 10.0
+IDLE_POLL_SECONDS = 0.01
+# Upper bound for waiting on the background SIGTERM shutdown thread to call
+# server.shutdown() and exit. The BROKER_STATE_DRAINED fast path skips both
+# settle_seconds and drain_seconds, so this bound only absorbs CI thread
+# scheduling stalls; the fast-path log assertion verifies it did not fall
+# through to the settle sleep.
+SHUTDOWN_WAIT_SECONDS = 15.0
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -98,6 +110,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
             "broker_role",
             "slack_relay",
             "readings_sweep",
+            "proposal_listings",
             "policy",
             "enforce_read_only",
             "profile_task_writes",
@@ -115,6 +128,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         CredentialProxyHandler.shutting_down.clear()
         CredentialProxyHandler.slack_relay = None
         CredentialProxyHandler.readings_sweep = None
+        CredentialProxyHandler.proposal_listings = None
         CredentialProxyHandler.metrics = ProxyMetrics()
         CredentialProxyHandler.profile_task_writes = credential_proxy.ProfileTaskWrites()
         CredentialProxyHandler.broker_role = credential_proxy.ROLE_BROKER
@@ -129,11 +143,33 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
             elif hasattr(CredentialProxyHandler, attr):
                 delattr(CredentialProxyHandler, attr)
 
+    def _wait_until_idle(self, lifecycle: BrokerLifecycle) -> None:
+        """Wait until the broker's status reports no request in flight.
+
+        The broker counts a request from its request line until after its
+        answer is written (handle_one_request's finally), so a client can hold
+        the response while the request is still counted, and a drain called at
+        once would rightly report `draining`. A test that asserts an idle drain
+        waits here first, on the `in_flight` field /control/status serves. The
+        operator does not wait: it drains, and reads `state` again until it is
+        `drained`.
+        """
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
+        while (left := lifecycle.snapshot()["in_flight"]) and time.monotonic() < deadline:
+            time.sleep(IDLE_POLL_SECONDS)
+        self.assertEqual(
+            0,
+            left,
+            f"waited {IDLE_WAIT_SECONDS}s for the broker to stop counting answered requests "
+            f"before the drain; its status still reports in_flight={left}",
+        )
+
     def test_standby_activates_and_drains_over_live_http_listeners(self) -> None:
         activated = []
         fake_slack = mock.Mock()
         fake_slack.undelivered.return_value = 0
         fake_sweep = mock.Mock()
+        fake_listing = mock.Mock()
         fake_relay = _FakeRelay(unsettled=0)
 
         lifecycle = BrokerLifecycle(
@@ -147,6 +183,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 activated.append(True),
                 setattr(CredentialProxyHandler, "slack_relay", fake_slack),
                 setattr(CredentialProxyHandler, "readings_sweep", fake_sweep),
+                setattr(CredentialProxyHandler, "proposal_listings", fake_listing),
             )
         )
 
@@ -202,6 +239,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertEqual(BROKER_STATE_DRAINED, drain_resp["state"])
         fake_slack.stop_intake.assert_called_once_with()
         fake_sweep.stop.assert_called_once_with()
+        fake_listing.stop.assert_called_once_with()
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((200, credential_proxy.HEALTHZ_PAYLOAD), _request(health_port, "GET", "/healthz"))
         conflict_status, _ = _request(metrics_port, "POST", "/control/activate", auth)
@@ -210,6 +248,24 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         CredentialProxyHandler.shutting_down.set()
         self.assertEqual((503, credential_proxy.HEALTHZ_DRAINING_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((503, credential_proxy.HEALTHZ_DRAINING_PAYLOAD), _request(health_port, "GET", "/healthz"))
+
+    def test_without_standby_the_control_credential_opens_no_handoff_route(self) -> None:
+        # With tier identity set and standby off, the control file is mounted for
+        # the operator's tier-identity reads (#9522); activating or draining the
+        # only broker stays refused, with or without the bearer.
+        lifecycle = BrokerLifecycle(enabled=False, control_file=self.token_path)
+        CredentialProxyHandler.lifecycle = lifecycle
+        metrics_server = MetricsServer(("127.0.0.1", 0), MetricsHandler)
+        threading.Thread(target=metrics_server.serve_forever, daemon=True).start()
+        self.addCleanup(metrics_server.shutdown)
+        self.addCleanup(metrics_server.server_close)
+        port = metrics_server.server_address[1]
+        auth = {"Authorization": f"Bearer {self.token_value}"}
+        for method, path in (("GET", "/control/status"), ("POST", "/control/activate"), ("POST", "/control/drain")):
+            for headers in (auth, {}):
+                status, _ = _request(port, method, path, headers)
+                self.assertEqual(HTTPStatus.NOT_FOUND, status, (method, path, bool(headers)))
+        self.assertEqual(BROKER_STATE_ACTIVE, lifecycle.snapshot()["state"])
 
     def test_handoff_draining_and_drained_refusals_set_expected_retry_after_headers(self) -> None:
         self.assertEqual(30.0, credential_proxy.HANDOFF_DRAIN_SECONDS)
@@ -330,25 +386,47 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertTrue(fake_slack.stopped)
 
         fake_slack._count = 0
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
         while time.monotonic() < deadline and lifecycle.state != BROKER_STATE_DRAINED:
-            time.sleep(0.02)
+            time.sleep(IDLE_POLL_SECONDS)
         self.assertEqual(BROKER_STATE_DRAINED, lifecycle.state)
 
         # Late Pub/Sub Chat receipt pulled on an open long poll after BROKER_STATE_DRAINED
         # is still released when SIGTERM triggers shutdown.
         fake_chat._unsettled = 1
         fake_server = mock.Mock()
+        shutdown_called = threading.Event()
+        fake_server.shutdown.side_effect = shutdown_called.set
         handlers = {}
         orig_signal = credential_proxy.signal.getsignal(credential_proxy.signal.SIGTERM)
         self.addCleanup(credential_proxy.signal.signal, credential_proxy.signal.SIGTERM, orig_signal)
+
+        def _join_shutdown_threads() -> None:
+            for thread in threading.enumerate():
+                if thread.name == credential_proxy.SHUTDOWN_THREAD_NAME:
+                    thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
+
+        self.addCleanup(_join_shutdown_threads)
         with mock.patch.object(credential_proxy.signal, "signal", side_effect=lambda sig, fn: handlers.setdefault(sig, fn)):
             credential_proxy.install_shutdown_handler(fake_server, [fake_chat], settle_seconds=5.0, drain_seconds=5.0)
         sigterm = handlers[credential_proxy.signal.SIGTERM]
-        sigterm(credential_proxy.signal.SIGTERM, None)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not fake_server.shutdown.called:
-            time.sleep(0.02)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as shutdown_logs:
+            sigterm(credential_proxy.signal.SIGTERM, None)
+            self.assertTrue(
+                shutdown_called.wait(timeout=SHUTDOWN_WAIT_SECONDS),
+                f"waited {SHUTDOWN_WAIT_SECONDS}s for SIGTERM shutdown handler to call server.shutdown()",
+            )
+            for thread in threading.enumerate():
+                if thread.name == credential_proxy.SHUTDOWN_THREAD_NAME:
+                    thread.join(timeout=SHUTDOWN_WAIT_SECONDS)
+                    self.assertFalse(
+                        thread.is_alive(),
+                        f"shutdown thread {thread.name!r} still alive after {SHUTDOWN_WAIT_SECONDS}s",
+                    )
+        self.assertTrue(
+            any("shutdown: handoff drain already complete" in entry for entry in shutdown_logs.output),
+            f"expected BROKER_STATE_DRAINED fast-path log, got: {shutdown_logs.output}",
+        )
         fake_server.shutdown.assert_called_once_with()
         self.assertEqual(1, fake_chat.released)
 
@@ -485,6 +563,9 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         old_lifecycle = BrokerLifecycle(enabled=True, control_file=self.token_path)
         old_lifecycle.set_warm()
         old_lifecycle.activate()
+        # The refused publishes above are answered, but each stays counted in
+        # flight until after its answer is written; an idle drain needs them gone.
+        self._wait_until_idle(old_lifecycle)
         drain_status, drain_snap = old_lifecycle.drain()
         self.assertEqual(HTTPStatus.OK, drain_status)
         self.assertEqual(BROKER_STATE_DRAINED, drain_snap["state"])
@@ -663,10 +744,20 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
 
         calls = [0]
         allow_absent = threading.Event()
+        four_probes = threading.Event()
+        first_probe_at: list[float] = []
+        grace_probe_completed = [False]
 
         def flaky_then_absent() -> bool | None:
             calls[0] += 1
             if not allow_absent.is_set():
+                now = time.monotonic()
+                if not first_probe_at:
+                    first_probe_at.append(now)
+                elif grace_probe_completed[0]:
+                    four_probes.set()
+                elif calls[0] >= 4 and now - first_probe_at[0] >= 0.04:
+                    grace_probe_completed[0] = True
                 if calls[0] % 2 == 1:
                     raise http.client.IncompleteRead(b"partial")
                 return None
@@ -684,7 +775,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         lifecycle.set_warm(on_activate=lambda: activated.append("survived"))
 
         # Stay in standby well past the grace window while probes fail/error.
-        time.sleep(0.12)
+        self.assertTrue(four_probes.wait(timeout=2.0))
         self.assertEqual(BROKER_STATE_STANDBY, lifecycle.state)
         self.assertEqual([], activated)
         self.assertGreaterEqual(calls[0], 4)

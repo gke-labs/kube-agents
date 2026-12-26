@@ -5,12 +5,69 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+)
+
+// The bounds the delegation batch and round readers hold to. Each sits above
+// its writer twin (DelegateBatchMax, DelegateRoundsCeiling), so a release can
+// raise a writer's bound once the release before it reads the wider shape,
+// and a rollback still reads what the higher bound wrote.
+const (
+	// DelegateBatchReadMax is the ceiling on a batch's length a reader takes:
+	// a longer batch, a wider widthMax or a later childResult entry is
+	// malformed. It is 32 because a batch of plain text must fit one bus
+	// message, NATS's default 1 MiB max_payload, which the install leaves
+	// unset. An entry at its caps is about 19 KiB of JSON when its text needs
+	// no escaping: DelegateTextCap (16 KiB) of text, and TaskParametersMax
+	// parameters of TaskParameterValueMaxLen bytes (about 3 KiB). 32 of them
+	// are about 0.6 MiB; 64 would be about 1.2 MiB. JSON writes <, > and &
+	// and most control bytes as six bytes, and ", \, \n, \r and \t as two, so
+	// text made of them can pass 1 MiB in fewer entries (32 entries of quotes
+	// alone do); the bus then refuses the publish. No subject or key carries
+	// an entry. A child's record in the gateway's session record is about
+	// 1 KiB. A parent's worker holds each child's end in at most
+	// ChildResultTextCap (64 KiB), so 2 MiB a batch and 8 MiB in its queue
+	// (childQueueDepth). The scopeClusters page is not on this bound: its
+	// reader stays at ScopeClustersPageMax.
+	DelegateBatchReadMax = 32
+
+	// DelegateRoundsReadCeiling bounds the delegation rounds a reader takes:
+	// the most a delegateTargets part may advertise, and the highest Round a
+	// childResult or delegationRefused part may carry, so a forged part
+	// cannot put an arbitrary round into a reader's dedupe map. It is 64
+	// because nothing a round costs binds first. A parent dedupes at most 64 x
+	// DelegateBatchReadMax = 2048 (round, entry) pairs. The gateway keeps a
+	// finished round's children as task ids (TaskRef.EarlierChildren), about
+	// 24 bytes each in JSON, so 2048 of them are about 48 KiB of a session
+	// record that one 1 MiB bus message holds.
+	DelegateRoundsReadCeiling = 64
+
+	// UserMemoryMaxEntries bounds recalled entries per turn's userMemory part.
+	UserMemoryMaxEntries = 50
+	// UserMemoryMaxEntryBytes bounds one entry's UTF-8 text length in bytes.
+	UserMemoryMaxEntryBytes = 2000
+	// UserMemoryMaxTotalBytes bounds summed entry text bytes per userMemory part.
+	UserMemoryMaxTotalBytes = 16 * 1024
+	// UserMemoryMaxEncodedBytes bounds JSON-encoded UserMemoryPayload bytes.
+	UserMemoryMaxEncodedBytes = 32 * 1024
+
+	userMemoryKey      = "userMemory"
+	userMemoryPartKind = "data"
+
+	UserMemoryStateAttributed     = "attributed"
+	UserMemoryStateSharedSpace    = "shared-space"
+	UserMemoryStateUnattributable = "unattributable"
+	UserMemoryStateUnattended     = "unattended"
+
+	UserMemoryScopePersonal = "personal"
+	UserMemoryScopeShared   = "shared"
 )
 
 // TaskState is the A2A task state machine, plus rejected. auth-required is
@@ -78,7 +135,10 @@ const (
 	// renders it and reads it as a delegated child's cards-pending signal
 	// beside the terminal's chat mark, which the bridge sets only on Slack
 	// with KAGE_SLACK_UX on (#3258; spec-a2a-payloads.md, "Reserved artifact
-	// names").
+	// names"). A session's delegated child whose in-turn card wait answered
+	// with its completed cards' reports, joined, publishes
+	// HandoffCardsReported instead, on the same recorded routes but the
+	// console's.
 	ArtifactHandoff = "handoff"
 	// ArtifactUsage is what a task's turns cost: one data part per finished
 	// turn, a Usage object, published by the executor before the turn's
@@ -93,6 +153,14 @@ const (
 // HandoffCards is the ArtifactHandoff text part: the work went to kanban
 // cards.
 const HandoffCards = "cards"
+
+// HandoffCardsReported is the ArtifactHandoff text part of a session's
+// delegated child (via.waitCards) whose answer is literally its completed
+// cards' reports, joined (no synthesis, no text of the turn's own), which the
+// kanban notifier also posts, card by card, into the task's conversation.
+// The gateway does not post that answer to the conversation a second time;
+// the session's wake still reads it. It is not a cards-pending signal.
+const HandoffCardsReported = "cards-reported"
 
 // Usage is one finished turn's cost, the ArtifactUsage data part. Model is
 // the model the executor asked for or was told it ran; InputTokens is every
@@ -200,18 +268,30 @@ func UsageTotal(turns []Usage) Usage {
 // advertised a width over one on the turn (DelegateTargets.WidthMax), so a
 // gateway built before batches never sees one, and a request without Tasks is
 // the single shape on the wire, unchanged.
+//
+// Script asks for a script child (#8282): the child runs that one script
+// from its own profile's spec.scripts, takes no text (a script entry with
+// text is malformed) and takes the parameters as a model child does. Only a
+// script run's task may ask for one, the gateway checks the name against the
+// child profile's card (AgentCard.Scripts), and a sender sets it only for a
+// target the turn's delegateTargets part lists with that script
+// (DelegateTargets.ScriptChildren), so a model child's request carries no
+// such key and a gateway built before the field never sees one.
 type DelegateRequest struct {
 	Addressee  string            `json:"addressee,omitempty"`
 	Text       string            `json:"text,omitempty"`
+	Script     string            `json:"script,omitempty"`
 	Parameters map[string]string `json:"parameters,omitempty"`
 	Tasks      []DelegateTask    `json:"tasks,omitempty"`
 }
 
 // DelegateTask is one entry of a batch delegation: the child's addressee, its
-// text (held to DelegateTextCap, like the single shape's) and its parameters.
+// text (held to DelegateTextCap, like the single shape's) or, for a script
+// child, its script (DelegateRequest.Script), and its parameters.
 type DelegateTask struct {
 	Addressee  string            `json:"addressee"`
 	Text       string            `json:"text"`
+	Script     string            `json:"script,omitempty"`
 	Parameters map[string]string `json:"parameters,omitempty"`
 }
 
@@ -221,11 +301,132 @@ type DelegateTask struct {
 // disagree on the number.
 const DelegateTextCap = 16 * 1024
 
-// DelegateBatchMax is the ceiling on a batch's length, whatever width a
-// gateway is configured with: the gateway refuses a width setting above it,
-// and every reader refuses a longer batch as malformed. The width a turn may
-// use is the gateway's setting, advertised as DelegateTargets.WidthMax.
+// DelegateBatchMax is the ceiling on a batch's length a writer holds to,
+// whatever width a gateway is configured with: FromEnv refuses a width
+// setting above it and New clamps one, so no part a gateway writes offers a
+// wider batch. The width a turn may use is the gateway's (its setting, or a
+// wider one for a script run's parent), advertised as
+// DelegateTargets.WidthMax. The batch readers take up to
+// DelegateBatchReadMax. The scopeClusters page's reader still stops here
+// (ScopeClustersPageMax), so a release that raises this widens that reader
+// first.
 const DelegateBatchMax = 16
+
+// ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
+// DelegateRequest or DelegateTask doesn't name, a key given twice in one
+// object, or anything after the object, is an error. A field a newer sender
+// adds is then refused by this reader rather than dropped, so it can't be
+// silently stripped from what the sender asked for, and a repeated key can't
+// say one thing to a reader that keeps the first and another to one that
+// keeps the last. The adapter marshals lib.DelegateRequest itself, so
+// everything it sends is a field here, each once.
+func ParseDelegateRequest(data []byte) (DelegateRequest, error) {
+	if err := noRepeatedKeys(data); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
+	var r DelegateRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
+	// More reports false before a stray } or ], so the end is asked for
+	// outright: only white space may follow the object.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return DelegateRequest{}, errors.New("delegate: trailing data after the request")
+	}
+	return r, nil
+}
+
+// noRepeatedKeys reports a key that appears twice in one JSON object of
+// data, at any depth. A struct's keys (the request's and each task entry's)
+// are compared as encoding/json matches them to fields, case folded, so
+// "text" and "Text" are one key; a parameters map's are compared exactly,
+// as it decodes them. It walks the tokens only; anything that isn't JSON is
+// left for the decoder to refuse.
+func noRepeatedKeys(data []byte) error {
+	type frame struct {
+		keys    map[string]bool // nil for an array
+		fold    bool            // keys name struct fields
+		wantKey bool
+		lastKey string
+	}
+	var stack []*frame
+	// value marks a value read in the innermost object, whose next string
+	// is a key again.
+	value := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].wantKey = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				// Only the parameters map decodes to a map; every other
+				// object the request may hold decodes to a struct.
+				fold := true
+				if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].lastKey == foldKey("parameters") {
+					fold = false
+				}
+				value()
+				stack = append(stack, &frame{keys: map[string]bool{}, fold: fold, wantKey: true})
+			case '[':
+				value()
+				stack = append(stack, &frame{})
+			default:
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) == 0 {
+					return nil
+				}
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].wantKey {
+				f := stack[n-1]
+				key := t
+				if f.fold {
+					key = foldKey(t)
+				}
+				if f.keys[key] {
+					return fmt.Errorf("key %q appears twice in one object", t)
+				}
+				f.keys[key] = true
+				f.lastKey = foldKey(t)
+				f.wantKey = false
+				continue
+			}
+			value()
+		default:
+			value()
+		}
+	}
+}
+
+// foldKey maps each rune of key to the least rune of its simple case
+// folding orbit, as encoding/json's own fold of a field name does, so two
+// keys it matches to one field (the long s and the Kelvin sign included)
+// map to one string. TestTheRepeatedKeyFoldMatchesTheDecoders holds the two
+// together.
+func foldKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		return least
+	}, key)
+}
 
 // IsBatch reports a request that carries a tasks list (possibly empty, which
 // ValidateDelegateRequest refuses).
@@ -239,36 +440,69 @@ func (r DelegateRequest) Entries() []DelegateTask {
 	if r.IsBatch() {
 		return r.Tasks
 	}
-	return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Parameters: r.Parameters}}
+	return []DelegateTask{{Addressee: r.Addressee, Text: r.Text, Script: r.Script, Parameters: r.Parameters}}
+}
+
+// HandOffLine is how a published request reads in the delegating turn's reply
+// and result: the addressee for one child, the count and the distinct
+// addressees for a batch, each trimmed. The worker adapter writes it and the
+// gateway compares a turn's result to it, so both read this one spelling.
+func (r DelegateRequest) HandOffLine() string {
+	entries := r.Entries()
+	if len(entries) == 1 {
+		return "delegated to " + strings.TrimSpace(entries[0].Addressee)
+	}
+	var names []string
+	for _, e := range entries {
+		if name := strings.TrimSpace(e.Addressee); !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))
 }
 
 // ValidateDelegateRequest holds a request to its shape: the single fields or a
-// batch, never both; a batch neither empty nor past DelegateBatchMax; and each
-// entry's text present and within DelegateTextCap. The addressee and the
-// parameters are checked by each side's own rules per entry (the adapter's
-// validateDelegate, the gateway's route and allowlists).
+// batch, never both; a batch neither empty nor past DelegateBatchReadMax; and each
+// entry either a model child's, its text present and within DelegateTextCap,
+// or a script child's, its script a name ValidateChildScript takes and its
+// text empty. The addressee and the parameters are checked by each side's own
+// rules per entry (the adapter's validateDelegate, the gateway's route and
+// allowlists), and a script by the gateway against the child's card.
 func ValidateDelegateRequest(r DelegateRequest) error {
 	if r.IsBatch() {
-		if r.Addressee != "" || r.Text != "" || len(r.Parameters) > 0 {
+		if r.Addressee != "" || r.Text != "" || r.Script != "" || len(r.Parameters) > 0 {
 			return errors.New("delegate: send either addressee and text, or tasks, not both")
 		}
 		if len(r.Tasks) == 0 {
 			return errors.New("delegate: the tasks list is empty")
 		}
-		if len(r.Tasks) > DelegateBatchMax {
-			return fmt.Errorf("delegate: %d tasks, at most %d in one request", len(r.Tasks), DelegateBatchMax)
+		if len(r.Tasks) > DelegateBatchReadMax {
+			return fmt.Errorf("delegate: %d tasks, at most %d in one request", len(r.Tasks), DelegateBatchReadMax)
 		}
 		for i, e := range r.Tasks {
-			if err := validateDelegateText(e.Text); err != nil {
+			if err := validateDelegateEntry(e.Text, e.Script); err != nil {
 				return fmt.Errorf("delegate: task %d: %w", i+1, err)
 			}
 		}
 		return nil
 	}
-	if err := validateDelegateText(r.Text); err != nil {
+	if err := validateDelegateEntry(r.Text, r.Script); err != nil {
 		return fmt.Errorf("delegate: %w", err)
 	}
 	return nil
+}
+
+// validateDelegateEntry is one child's text or script: a script child takes
+// no text at all, so a stray one never becomes a prompt anywhere, and a model
+// child takes validateDelegateText's.
+func validateDelegateEntry(text, script string) error {
+	if script == "" {
+		return validateDelegateText(text)
+	}
+	if text != "" {
+		return errors.New("a script task takes no text")
+	}
+	return ValidateChildScript(script)
 }
 
 func validateDelegateText(text string) error {
@@ -299,6 +533,15 @@ type TaskParameters struct {
 	// record. Both rules are the gateway's to keep (#4457): the dispatcher
 	// can't tell a parent's value from a raised one. Absent means false.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// MaxTurns caps each of the task's turns' model calls below the worker's
+	// own per-turn budget:
+	// a schedule's spec.maxTurns, set by the gateway from the trigger
+	// submission (#8121). The worker runs the task with the lower of the
+	// two, so a submission can lower the profile's cap and never raise it.
+	// Zero, or absent, is none: the worker's budget stands. A worker or a
+	// dispatcher from before the field ignores it, and the run keeps the
+	// profile's cap. A child task carries none: it keeps its own profile's.
+	MaxTurns int32 `json:"maxTurns,omitempty"`
 }
 
 // The bounds ValidateTaskParameters holds a parameter set to. A name is a
@@ -341,9 +584,24 @@ func ValidateTaskParameters(params map[string]string) error {
 
 const taskParametersKey = "taskParameters"
 
+// validateTaskMaxTurns holds a task's MaxTurns to the bounds a trigger
+// submission's is held to: 0 (none) to TriggerSubmitMaxTurnsMax.
+func validateTaskMaxTurns(n int32) error {
+	if n < 0 || n > TriggerSubmitMaxTurnsMax {
+		return fmt.Errorf("task max turns %d is outside 0-%d", n, TriggerSubmitMaxTurnsMax)
+	}
+	return nil
+}
+
 // TaskParametersPart is p as a data part, refused when p breaks the bounds.
+// Its parameters object is written even when empty, never null: a reader
+// refuses a part without one (TaskParametersOf), so a part carried only for
+// MaxTurns stays one a reader from before that field accepts.
 func TaskParametersPart(p TaskParameters) (Part, error) {
 	if err := ValidateTaskParameters(p.Parameters); err != nil {
+		return Part{}, err
+	}
+	if err := validateTaskMaxTurns(p.MaxTurns); err != nil {
 		return Part{}, err
 	}
 	if p.Parameters == nil {
@@ -384,6 +642,9 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 		if err := ValidateTaskParameters(tp.Parameters); err != nil {
 			return TaskParameters{}, true, err
 		}
+		if err := validateTaskMaxTurns(tp.MaxTurns); err != nil {
+			return TaskParameters{}, true, err
+		}
 		found = &tp
 	}
 	if found == nil {
@@ -407,25 +668,44 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // the bounds below.
 //
 // WidthMax is how many children one delegation from this turn may ask for
-// (the gateway's A2A_DELEGATION_WIDTH_MAX). Absent means one: the single
+// (the gateway's A2A_DELEGATION_WIDTH_MAX, or DelegateBatchMax for a script
+// run's parent). Absent means one: the single
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
-// RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX), at most DelegateRoundsCeiling. Absent
-// means one, which is all a gateway built before rounds takes (Rounds).
+// RoundsMax is how many delegate requests this turn's task may make: for a
+// script run's parent, the rounds recorded for its scope sweep (held to
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX), else the gateway's
+// A2A_DELEGATION_ROUNDS_MAX. A gateway advertises at most
+// DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
+// Absent means one, which is all a gateway built before rounds takes
+// (Rounds).
+//
+// ScriptChildren says the gateway takes a script child (DelegateRequest.Script)
+// from this task: set only on a script run's task, the one parent a script
+// child may come from. A target then lists the scripts its card names
+// (DelegateTarget.Scripts), and a scriptsOnly profile is listed, marked
+// ScriptsOnly, for its scripts alone. A sender names a script only for a
+// target listed with it. The list grants nothing: the gateway checks a script
+// child against the child's card when the delegation arrives. Absent, as
+// every other task's part and a gateway built before script children send
+// it, means none.
 type DelegateTargets struct {
-	Targets   []DelegateTarget `json:"targets"`
-	Truncated bool             `json:"truncated,omitempty"`
-	WidthMax  int              `json:"widthMax,omitempty"`
-	RoundsMax int              `json:"roundsMax,omitempty"`
+	Targets        []DelegateTarget `json:"targets"`
+	Truncated      bool             `json:"truncated,omitempty"`
+	WidthMax       int              `json:"widthMax,omitempty"`
+	RoundsMax      int              `json:"roundsMax,omitempty"`
+	ScriptChildren bool             `json:"scriptChildren,omitempty"`
+	LeftOut        *DelegateLeftOut `json:"leftOut,omitempty"`
 }
 
-// DelegateRoundsCeiling bounds a task's delegation rounds: the most
-// A2A_DELEGATION_ROUNDS_MAX may be set to, the most a delegateTargets part
-// may advertise, and the highest Round a childResult or delegationRefused part
-// may carry, so a forged part cannot put an arbitrary round into a reader's
-// dedupe map.
+// DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
+// holds A2A_DELEGATION_ROUNDS_MAX and A2A_SCRIPT_DELEGATION_ROUNDS_MAX (which
+// bounds a script run's recorded rounds) to at most this bound, so it is the
+// most a gateway's delegateTargets part advertises. Every round reader takes up to
+// DelegateRoundsReadCeiling, so a release can raise this once the readers of
+// the one before take more, and a rollback to that one still reads what the
+// higher bound wrote.
 const DelegateRoundsCeiling = 16
 
 // Rounds is the delegation rounds the part advertises: RoundsMax, or one when
@@ -438,8 +718,8 @@ func (t DelegateTargets) Rounds() int {
 }
 
 // validRound: a round as a part carries it, 1-based, with 0 (omitted) read as
-// one, and at most DelegateRoundsCeiling.
-func validRound(r int) bool { return r >= 0 && r <= DelegateRoundsCeiling }
+// one, and at most DelegateRoundsReadCeiling.
+func validRound(r int) bool { return r >= 0 && r <= DelegateRoundsReadCeiling }
 
 // Width is the batch width the part advertises: WidthMax, or one when unset.
 func (t DelegateTargets) Width() int {
@@ -451,22 +731,29 @@ func (t DelegateTargets) Width() int {
 
 // DelegateTarget is one agent a session may delegate to: its addressee, its
 // card's routing blurb, and the parameters its card declares (a pinned
-// profile's cluster, say), which a delegation may pass.
+// profile's cluster, say), which a delegation may pass. Scripts and
+// ScriptsOnly ride only a part that says ScriptChildren: the scripts a script
+// child to it may name, and that it takes a script child alone.
 type DelegateTarget struct {
 	Name        string             `json:"name"`
 	Description string             `json:"description,omitempty"`
 	Parameters  []ProfileParameter `json:"parameters,omitempty"`
+	Scripts     []string           `json:"scripts,omitempty"`
+	ScriptsOnly bool               `json:"scriptsOnly,omitempty"`
 }
 
 // The bounds a delegateTargets part is held to. A name is a subject token (an
 // addressee); a description is one line of at most DelegateTargetDescriptionMax
 // bytes, cut by the gateway (DelegateTargetDescription); a parameter is named
-// by TaskParameterNameRE, at most TaskParametersMax a target. The encoded part
-// is at most DelegateTargetsMaxBytes, so the session pod can hand it to its
-// tool server in one environment variable.
+// by TaskParameterNameRE, at most TaskParametersMax a target; a script is a
+// name ValidateChildScript takes, at most DelegateTargetScriptsMax a target
+// (spec.scripts's own bound), none twice. The encoded part is at most
+// DelegateTargetsMaxBytes, so the session pod can hand it to its tool server
+// in one environment variable.
 const (
 	DelegateTargetsMax           = 32
 	DelegateTargetDescriptionMax = 200
+	DelegateTargetScriptsMax     = 16
 	DelegateTargetsMaxBytes      = 16 * 1024
 )
 
@@ -499,11 +786,16 @@ func validateDelegateTargets(t DelegateTargets) error {
 	if len(t.Targets) > DelegateTargetsMax {
 		return fmt.Errorf("delegate targets: %d, at most %d", len(t.Targets), DelegateTargetsMax)
 	}
-	if t.WidthMax < 0 || t.WidthMax > DelegateBatchMax {
-		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchMax)
+	if t.WidthMax < 0 || t.WidthMax > DelegateBatchReadMax {
+		return fmt.Errorf("delegate targets: width %d, want 1 to %d", t.WidthMax, DelegateBatchReadMax)
+	}
+	if t.LeftOut != nil {
+		if err := validateDelegateLeftOut(*t.LeftOut); err != nil {
+			return err
+		}
 	}
 	if !validRound(t.RoundsMax) {
-		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsCeiling)
+		return fmt.Errorf("delegate targets: rounds %d, want 1 to %d", t.RoundsMax, DelegateRoundsReadCeiling)
 	}
 	for _, d := range t.Targets {
 		if !ValidSubjectToken(d.Name) {
@@ -520,9 +812,39 @@ func validateDelegateTargets(t DelegateTargets) error {
 				return fmt.Errorf("delegate target %s: parameter %q is not a lower-case identifier", d.Name, p.Name)
 			}
 		}
+		if err := validateTargetScripts(t.ScriptChildren, d); err != nil {
+			return err
+		}
 	}
 	if raw, err := json.Marshal(t); err != nil || len(raw) > DelegateTargetsMaxBytes {
 		return fmt.Errorf("delegate targets: encoded past %d bytes", DelegateTargetsMaxBytes)
+	}
+	return nil
+}
+
+// validateTargetScripts holds a target's scripts to the part's bounds: only
+// on a part that says ScriptChildren, a scriptsOnly target with a script to
+// offer, each a child script's name, at most DelegateTargetScriptsMax, none
+// twice.
+func validateTargetScripts(scriptChildren bool, d DelegateTarget) error {
+	if !scriptChildren && (len(d.Scripts) > 0 || d.ScriptsOnly) {
+		return fmt.Errorf("delegate target %s: scripts on a part that takes no script children", d.Name)
+	}
+	if d.ScriptsOnly && len(d.Scripts) == 0 {
+		return fmt.Errorf("delegate target %s: scripts only, and no script listed", d.Name)
+	}
+	if len(d.Scripts) > DelegateTargetScriptsMax {
+		return fmt.Errorf("delegate target %s: %d scripts, at most %d", d.Name, len(d.Scripts), DelegateTargetScriptsMax)
+	}
+	seen := map[string]bool{}
+	for _, sc := range d.Scripts {
+		if err := ValidateChildScript(sc); err != nil {
+			return fmt.Errorf("delegate target %s: %w", d.Name, err)
+		}
+		if seen[sc] {
+			return fmt.Errorf("delegate target %s: script %q listed twice", d.Name, sc)
+		}
+		seen[sc] = true
 	}
 	return nil
 }
@@ -662,8 +984,9 @@ func SessionTurnCredentialOf(parts []Part) (SessionTurnCredential, bool, error) 
 // the install's in-scope clusters, each one a `cluster` child delegation
 // would be accepted for, in (project, location, cluster) order. Count is
 // how many clusters are in scope in all, so Truncated is Count past the
-// page. Cursor is reserved for a later paging contract and is always empty
-// for now; a reader ignores it.
+// page. Cursor is reserved and always empty; a reader ignores it. A script
+// run that sweeps more than a page gets the clusters in a separate part,
+// ScopeClustersSweep.
 //
 // Three fields say what the page can't. Unknown is set when the gateway has
 // no full cluster list to count (the resolved scope carries none, or dropped
@@ -707,12 +1030,15 @@ type ScopeCluster struct {
 }
 
 // ScopeClustersPageMax is the most clusters one scopeClusters page carries:
-// the widest batch any gateway accepts (DelegateBatchMax). A gateway caps its
-// page at its own delegation width under this bound, so the page is one
-// batch's worth of targets. ScopeClustersUnlistedMax is the most projects
-// UnlistedProjects names. ScopeClustersMaxBytes bounds the encoded part,
-// which the session pod hands its tool server in one environment variable;
-// the widest page and unlisted list of the longest labels fit under it.
+// the widest batch any gateway offers (DelegateBatchMax). A gateway caps its
+// page at the parent's delegation width (the setting, or DelegateBatchMax for
+// a script run's parent) under this bound, so the page is one batch's worth
+// of targets. The page's reader holds to it too: unlike the
+// batch, the page has no wider read bound yet. ScopeClustersUnlistedMax is the
+// most projects UnlistedProjects names. ScopeClustersMaxBytes bounds the
+// encoded part, which the session pod hands its tool server in one environment
+// variable; the widest page and unlisted list of the longest labels fit under
+// it.
 const (
 	ScopeClustersPageMax     = DelegateBatchMax
 	ScopeClustersUnlistedMax = 16
@@ -816,6 +1142,278 @@ func ScopeClustersOf(parts []Part) (ScopeClusters, bool, error) {
 	return *found, true, nil
 }
 
+// ScopeClusterSet is the scopeClusterSet data part: the per-project cluster
+// set a split audit's merge needs to judge the checks that want every
+// cluster of a project (#10284). The gateway builds it beside the
+// scopeClusters page, in the same pass, for the same parent and only where
+// the page goes, from the same listing and the same scope verdict; where the
+// page is one batch of targets, this is the whole set, bounded by
+// ScopeClusterSetMaxClusters and ScopeClusterSetMaxBytes.
+//
+// Projects is in strictly increasing project order. Each entry is a project the scope admits for
+// the parent: its clusters as [location, name] pairs (the publisher's own
+// listing shape, with excluded clusters dropped as the page drops them), the
+// listing's At in the publisher's time format (ScopeClusterSetTimeFormat),
+// and Complete. Complete is true only when the gateway can vouch that the
+// clusters are the project's whole set for this run: the publisher said the
+// listing was complete, it is within the resolved scope's freshness bound,
+// and nothing but an exclusion dropped a cluster. A project the scope admits
+// but no listing carries is an entry with no At, no clusters, and Complete
+// false. NotCarried names the projects left out whole because they didn't
+// fit the caps; a project there, or absent, is not complete.
+//
+// Unknown mirrors ScopeClusters.Unknown: the gateway has no listing to build
+// the set from (the resolved scope carries none), or the scope declares no
+// boundary, or the parent is scoped to one cluster. An empty set with
+// Unknown false says the gateway read a listing and nothing was admitted.
+//
+// The worker adapter writes it to a file named by KA_SCOPE_CLUSTER_SET_FILE
+// (worker-adapter/declaredfiles.go). The security-patch and waste merges
+// read it (patch_readiness.py and fleet_waste.py, --merge-records with
+// --cluster-set).
+type ScopeClusterSet struct {
+	Unknown    bool                     `json:"unknown,omitempty"`
+	Projects   []ScopeClusterSetProject `json:"projects"`
+	NotCarried []string                 `json:"notCarried,omitempty"`
+}
+
+// ScopeClusterSetProject is one project's entry in a scopeClusterSet.
+type ScopeClusterSetProject struct {
+	Project  string     `json:"project"`
+	At       string     `json:"at,omitempty"`
+	Complete bool       `json:"complete"`
+	Clusters [][]string `json:"clusters"`
+}
+
+// ScopeClusterSetMaxClusters is the most clusters one scopeClusterSet
+// carries across its projects, and ScopeClusterSetMaxBytes bounds the encoded
+// set (the part's value), both mirroring the sweep's bound. A reader refuses
+// a value past the byte bound before it decodes it. ScopeClusterSetTimeFormat
+// is an entry's `at`: the scope publisher's SNAPSHOT_TIME_FORMAT.
+const (
+	ScopeClusterSetMaxClusters = 1024
+	ScopeClusterSetMaxBytes    = 256 * 1024
+	ScopeClusterSetTimeFormat  = "2006-01-02T15:04:05Z"
+)
+
+const scopeClusterSetKey = "scopeClusterSet"
+
+// onValidateScopeClusterSet, when set (tests only), runs on each validation
+// of a scopeClusterSet, so a test can count them.
+var onValidateScopeClusterSet func()
+
+func validateScopeClusterSet(s ScopeClusterSet) error {
+	if onValidateScopeClusterSet != nil {
+		onValidateScopeClusterSet()
+	}
+	listed := make(map[string]bool, len(s.Projects))
+	total := 0
+	for i, p := range s.Projects {
+		if !validDNS1123Label(p.Project) {
+			return fmt.Errorf("scope cluster set: %q is not a project", p.Project)
+		}
+		if listed[p.Project] {
+			return fmt.Errorf("scope cluster set: project %q is listed twice", p.Project)
+		}
+		if i > 0 && p.Project < s.Projects[i-1].Project {
+			return fmt.Errorf("scope cluster set: project %q is out of project order", p.Project)
+		}
+		listed[p.Project] = true
+		if p.At != "" {
+			if at, err := time.Parse(ScopeClusterSetTimeFormat, p.At); err != nil || at.Format(ScopeClusterSetTimeFormat) != p.At {
+				return fmt.Errorf("scope cluster set: project %q's at %q is not the publisher's time", p.Project, p.At)
+			}
+		}
+		if p.At == "" && (p.Complete || len(p.Clusters) > 0) {
+			return fmt.Errorf("scope cluster set: project %q has clusters or is complete with no listing time", p.Project)
+		}
+		total += len(p.Clusters)
+		if total > ScopeClusterSetMaxClusters {
+			return fmt.Errorf("scope cluster set: more than %d clusters", ScopeClusterSetMaxClusters)
+		}
+		seen := make(map[[2]string]bool, len(p.Clusters))
+		for _, c := range p.Clusters {
+			if len(c) != 2 || !validDNS1123Label(c[0]) || !validDNS1123Label(c[1]) {
+				return fmt.Errorf("scope cluster set: %q in project %q is not a [location, name] pair", c, p.Project)
+			}
+			k := [2]string{c[0], c[1]}
+			if seen[k] {
+				return fmt.Errorf("scope cluster set: %s/%s is listed twice in project %q", c[0], c[1], p.Project)
+			}
+			seen[k] = true
+		}
+	}
+	notCarried := make(map[string]bool, len(s.NotCarried))
+	for _, p := range s.NotCarried {
+		if !validDNS1123Label(p) {
+			return fmt.Errorf("scope cluster set: not carried %q is not a project", p)
+		}
+		if notCarried[p] || listed[p] {
+			return fmt.Errorf("scope cluster set: not carried %q is named twice or also listed", p)
+		}
+		notCarried[p] = true
+	}
+	if raw, err := json.Marshal(s); err != nil || len(raw) > ScopeClusterSetMaxBytes {
+		return fmt.Errorf("scope cluster set: encoded past %d bytes", ScopeClusterSetMaxBytes)
+	}
+	return nil
+}
+
+// NewScopeClusterSet packs projects, in the order given, into a set under the
+// caps: each project is carried whole or named in NotCarried, never half
+// listed. A project that would take the set past ScopeClusterSetMaxClusters
+// or ScopeClusterSetMaxBytes goes to NotCarried, and a later one that still
+// fits is carried. The byte count is exact, and reserves room for every
+// project not yet carried to be named in NotCarried, so the set always fits.
+// It is an error when the projects' names alone don't fit, or the result
+// breaks a bound (a bad name, say).
+func NewScopeClusterSet(unknown bool, projects []ScopeClusterSetProject) (ScopeClusterSet, error) {
+	out := ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}}
+	entries := make([]int, len(projects))
+	names := make([]int, len(projects))
+	head, _ := json.Marshal(ScopeClusterSet{Unknown: unknown, Projects: []ScopeClusterSetProject{}})
+	// Every project starts named in NotCarried: `,"notCarried":[` + `]`.
+	const notCarriedKey = len(`,"notCarried":[]`)
+	size := len(head)
+	for i, p := range projects {
+		if p.Clusters == nil {
+			p.Clusters = [][]string{}
+		}
+		e, err := json.Marshal(p)
+		if err != nil {
+			return ScopeClusterSet{}, err
+		}
+		n, _ := json.Marshal(p.Project)
+		entries[i], names[i] = len(e), len(n)
+		size += names[i]
+		if i > 0 {
+			size++
+		}
+	}
+	if len(projects) > 0 {
+		size += notCarriedKey
+	}
+	if size > ScopeClusterSetMaxBytes {
+		return ScopeClusterSet{}, fmt.Errorf("scope cluster set: %d projects' names alone pass %d bytes", len(projects), ScopeClusterSetMaxBytes)
+	}
+	clusters, carried, named := 0, 0, len(projects)
+	in := make([]bool, len(projects))
+	for i, p := range projects {
+		// Carrying p moves it from NotCarried to Projects.
+		next := size - names[i] + entries[i]
+		if named > 1 {
+			next-- // one comma fewer among the names
+		} else {
+			next -= notCarriedKey // the names list goes
+		}
+		if carried > 0 {
+			next++ // one comma more among the entries
+		}
+		if clusters+len(p.Clusters) > ScopeClusterSetMaxClusters || next > ScopeClusterSetMaxBytes {
+			continue
+		}
+		if p.Clusters == nil {
+			p.Clusters = [][]string{}
+		}
+		out.Projects = append(out.Projects, p)
+		in[i] = true
+		size, clusters, carried, named = next, clusters+len(p.Clusters), carried+1, named-1
+	}
+	for i, p := range projects {
+		if !in[i] {
+			out.NotCarried = append(out.NotCarried, p.Project)
+		}
+	}
+	if err := validateScopeClusterSet(out); err != nil {
+		return ScopeClusterSet{}, err
+	}
+	return out, nil
+}
+
+// PackScopeClusterSetPart is NewScopeClusterSet(unknown, projects) as a data
+// part: the same bytes as ScopeClusterSetPart of that set, with the set
+// validated once, by NewScopeClusterSet, rather than again on the way out.
+func PackScopeClusterSetPart(unknown bool, projects []ScopeClusterSetProject) (Part, error) {
+	s, err := NewScopeClusterSet(unknown, projects)
+	if err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// scopeClusterSetPartOf is s, already validated, as a data part.
+func scopeClusterSetPartOf(s ScopeClusterSet) (Part, error) {
+	data, err := json.Marshal(map[string]ScopeClusterSet{scopeClusterSetKey: s})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ScopeClusterSetPart is s as a data part, refused when s breaks the bounds.
+// A nil Projects or a project's nil Clusters is carried as an empty list, as
+// NewScopeClusterSet carries it, so ScopeClusterSetOf reads back every part
+// this accepts; the caller's slices are not changed.
+func ScopeClusterSetPart(s ScopeClusterSet) (Part, error) {
+	if s.Projects == nil {
+		s.Projects = []ScopeClusterSetProject{}
+	} else {
+		projects := make([]ScopeClusterSetProject, len(s.Projects))
+		for i, p := range s.Projects {
+			if p.Clusters == nil {
+				p.Clusters = [][]string{}
+			}
+			projects[i] = p
+		}
+		s.Projects = projects
+	}
+	if err := validateScopeClusterSet(s); err != nil {
+		return Part{}, err
+	}
+	return scopeClusterSetPartOf(s)
+}
+
+// ScopeClusterSetOf finds the scopeClusterSet part among parts, by its own
+// key, so a reader of the parts before it never sees it. A value past
+// ScopeClusterSetMaxBytes is refused before it is decoded; a part that breaks
+// the bounds, or a second one, is an error, and the reader has no set (every
+// project reads as not complete).
+func ScopeClusterSetOf(parts []Part) (ScopeClusterSet, bool, error) {
+	var found *ScopeClusterSet
+	for _, p := range parts {
+		raw, ok := wrappedData(p, scopeClusterSetKey)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return ScopeClusterSet{}, true, errors.New("scope cluster set: more than one scopeClusterSet part")
+		}
+		if len(raw) > ScopeClusterSetMaxBytes {
+			return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: past %d bytes", ScopeClusterSetMaxBytes)
+		}
+		var s ScopeClusterSet
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: %w", err)
+		}
+		if s.Projects == nil {
+			return ScopeClusterSet{}, true, errors.New("scope cluster set: the part carries no projects list")
+		}
+		for _, e := range s.Projects {
+			if e.Clusters == nil {
+				return ScopeClusterSet{}, true, fmt.Errorf("scope cluster set: project %q carries no clusters list", e.Project)
+			}
+		}
+		if err := validateScopeClusterSet(s); err != nil {
+			return ScopeClusterSet{}, true, err
+		}
+		found = &s
+	}
+	if found == nil {
+		return ScopeClusterSet{}, false, nil
+	}
+	return *found, true, nil
+}
+
 // ReplyTo is the replyTo data part: the task whose stored report this turn
 // answers (spec-a2a-payloads.md, "Task parameters and child results");
 // written by the gateway only.
@@ -873,6 +1471,46 @@ func ReplyToOf(parts []Part) (ReplyTo, bool, error) {
 type PushedReport struct {
 	TaskID string `json:"taskId,omitempty"`
 	Text   string `json:"text"`
+	// IncidentSource is the incident source of the run that posted the
+	// report: IncidentSourceAlert for the post of an alert route's run, and
+	// for a report that the inject door planted with the mark of such a
+	// post; IncidentSourceTriage for a triage trigger's thread delivery that
+	// passed the gateway's gate (a completed run whose report offers
+	// options). Empty for each other report, from a gateway from before the field,
+	// and for a report that the gateway reads back from a row stored before
+	// the field. It is the word that the stored incident row of a new alert
+	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
+	// thread recorded with no source, and a thread delivery, are stored
+	// under another source and still relayed with this one.
+	IncidentSource string `json:"incidentSource,omitempty"`
+	// CardSource is the source the card relay named for a kanban card's
+	// report (NotifyRequest.Source), one of CardReportSources; empty for
+	// each other report, from a gateway from before the field, and with
+	// IncidentSource set. It is a field of its own because a reader from
+	// before it refuses a part whose IncidentSource has no a2a- prefix
+	// (validatePushedReport) and goes on as though the turn carried no
+	// report, while it ignores a field it does not know. A value off the
+	// list is read and written as empty (normalizePushedReport).
+	CardSource string `json:"cardSource,omitempty"`
+}
+
+// Source is r's incident source: IncidentSource, else CardSource.
+func (r PushedReport) Source() string {
+	if r.IncidentSource != "" {
+		return r.IncidentSource
+	}
+	return r.CardSource
+}
+
+// normalizePushedReport is r with a CardSource off CardReportSources, or
+// beside an IncidentSource, read as none: the report stands, with no card
+// source.
+func normalizePushedReport(r PushedReport) PushedReport {
+	r.CardSource = CardReportSource(r.CardSource)
+	if r.IncidentSource != "" {
+		r.CardSource = ""
+	}
+	return r
 }
 
 // PushedReportTextCap bounds PushedReport.Text in bytes; the gateway cuts a
@@ -882,8 +1520,12 @@ const PushedReportTextCap = 64 * 1024
 const pushedReportKey = "pushedReport"
 
 // PushedReportPart is r as a data part, refused with no text, text past
-// PushedReportTextCap, or a task id that is not a subject token.
+// PushedReportTextCap, a task id that is not a subject token, or an
+// incident source that is not one a keep of the gateway may name
+// (ValidKeptIncidentSource). A card source off CardReportSources, or beside
+// an incident source, is written as none (normalizePushedReport).
 func PushedReportPart(r PushedReport) (Part, error) {
+	r = normalizePushedReport(r)
 	if err := validatePushedReport(r); err != nil {
 		return Part{}, err
 	}
@@ -904,12 +1546,16 @@ func validatePushedReport(r PushedReport) error {
 	if r.TaskID != "" && !ValidSubjectToken(r.TaskID) {
 		return fmt.Errorf("pushed report: %q is not a task id", r.TaskID)
 	}
+	if r.IncidentSource != "" && !ValidKeptIncidentSource(r.IncidentSource) {
+		return fmt.Errorf("pushed report: %q is not an incident source of the gateway", r.IncidentSource)
+	}
 	return nil
 }
 
 // PushedReportOf finds the pushedReport part among parts. A part breaking
 // the bounds, or a second one, is an error, and the reader goes on as
-// though the turn carried none.
+// though the turn carried none. A card source off CardReportSources, or
+// beside an incident source, is read as none (normalizePushedReport).
 func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 	var found *PushedReport
 	for _, p := range parts {
@@ -927,10 +1573,113 @@ func PushedReportOf(parts []Part) (PushedReport, bool, error) {
 		if err := validatePushedReport(r); err != nil {
 			return PushedReport{}, true, err
 		}
+		r = normalizePushedReport(r)
 		found = &r
 	}
 	if found == nil {
 		return PushedReport{}, false, nil
+	}
+	return *found, true, nil
+}
+
+// UserMemoryEntry is one recalled conversational memory note carried on a
+// session turn's submission.
+type UserMemoryEntry struct {
+	Scope string `json:"scope"`
+	Text  string `json:"text"`
+}
+
+// UserMemoryPayload is the userMemory data part attached by the gateway on a
+// human session turn's submission. Older workers ignore unknown data parts;
+// current workers frame entries as untrusted data ahead of the user prompt.
+type UserMemoryPayload struct {
+	State   string            `json:"state"`
+	Entries []UserMemoryEntry `json:"entries,omitempty"`
+}
+
+func validateUserMemory(p UserMemoryPayload) error {
+	switch p.State {
+	case UserMemoryStateAttributed, UserMemoryStateSharedSpace, UserMemoryStateUnattributable, UserMemoryStateUnattended:
+	default:
+		return fmt.Errorf("user memory: unknown state %q", p.State)
+	}
+	if len(p.Entries) > UserMemoryMaxEntries {
+		return fmt.Errorf("user memory: %d entries, at most %d", len(p.Entries), UserMemoryMaxEntries)
+	}
+	totalBytes := 0
+	for i, e := range p.Entries {
+		if e.Scope != UserMemoryScopePersonal && e.Scope != UserMemoryScopeShared {
+			return fmt.Errorf("user memory: entry %d: unknown scope %q", i, e.Scope)
+		}
+		if e.Scope == UserMemoryScopePersonal && p.State != UserMemoryStateAttributed {
+			return fmt.Errorf("user memory: entry %d carries personal scope in state %q", i, p.State)
+		}
+		if strings.TrimSpace(e.Text) == "" || len(e.Text) > UserMemoryMaxEntryBytes || !utf8.ValidString(e.Text) {
+			return fmt.Errorf("user memory: entry %d: invalid text", i)
+		}
+		totalBytes += len(e.Text)
+		if totalBytes > UserMemoryMaxTotalBytes {
+			return fmt.Errorf("user memory: total text %d bytes exceeds %d", totalBytes, UserMemoryMaxTotalBytes)
+		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("user memory: %w", err)
+	}
+	if len(raw) > UserMemoryMaxEncodedBytes {
+		return fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+	}
+	return nil
+}
+
+// UserMemoryPart is p as a data part, refused when p breaks state, scope, or size bounds.
+func UserMemoryPart(p UserMemoryPayload) (Part, error) {
+	if err := validateUserMemory(p); err != nil {
+		return Part{}, err
+	}
+	data, err := json.Marshal(map[string]UserMemoryPayload{userMemoryKey: p})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: userMemoryPartKind, Data: data}, nil
+}
+
+// UserMemoryOf finds the userMemory part among parts, checking raw size before
+// decoding and rejecting duplicate, extra-key, unknown-field, or invalid parts.
+func UserMemoryOf(parts []Part) (UserMemoryPayload, bool, error) {
+	var found *UserMemoryPayload
+	for _, p := range parts {
+		if p.Kind != userMemoryPartKind || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[userMemoryKey]
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return UserMemoryPayload{}, true, errors.New("user memory: more than one userMemory part")
+		}
+		if len(wrap) != 1 {
+			return UserMemoryPayload{}, true, errors.New("user memory: unexpected extra wrapper keys")
+		}
+		if len(raw) > UserMemoryMaxEncodedBytes {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: encoded %d bytes exceeds %d", len(raw), UserMemoryMaxEncodedBytes)
+		}
+		var um UserMemoryPayload
+		if err := decodeStrictJSONObject(raw, &um); err != nil {
+			return UserMemoryPayload{}, true, fmt.Errorf("user memory: %w", err)
+		}
+		if err := validateUserMemory(um); err != nil {
+			return UserMemoryPayload{}, true, err
+		}
+		found = &um
+	}
+	if found == nil {
+		return UserMemoryPayload{}, false, nil
 	}
 	return *found, true, nil
 }
@@ -958,7 +1707,7 @@ type ChildResult struct {
 	// batch was cut short and withdrawn) ends failed with no ChildTaskID.
 	Entry int `json:"entry,omitempty"`
 	// Round is the 1-based delegation round whose request minted the child,
-	// omitted for round one, at most DelegateRoundsCeiling. A parent dedupes
+	// omitted for round one, at most DelegateRoundsReadCeiling. A parent dedupes
 	// a batch's ends on (Round, Entry), 0 read as one.
 	Round int `json:"round,omitempty"`
 }
@@ -966,7 +1715,7 @@ type ChildResult struct {
 // validChildResult: a terminal end, with text in the cap, that names its
 // child, or a batch entry that never got one and so ended failed.
 func validChildResult(c ChildResult) bool {
-	if !c.State.Terminal() || len(c.Text) > ChildResultTextCap || c.Entry < 0 || c.Entry > DelegateBatchMax || !validRound(c.Round) {
+	if !c.State.Terminal() || len(c.Text) > ChildResultTextCap || c.Entry < 0 || c.Entry > DelegateBatchReadMax || !validRound(c.Round) {
 		return false
 	}
 	if c.ChildTaskID == "" {
@@ -1023,7 +1772,7 @@ func ChildResultOf(parts []Part) (ChildResult, bool) {
 // waits on children reads a first refusal as the end of the whole wait.
 //
 // Round is the 1-based delegation round the refused request would have been,
-// omitted for round one, at most DelegateRoundsCeiling. A parent ends its wait
+// omitted for round one, at most DelegateRoundsReadCeiling. A parent ends its wait
 // only on a refusal for the round it waits on: a refusal of a request made
 // after the task had used its rounds carries a later round, and ends nothing,
 // so the children of the earlier request are still the task's to wait for.
@@ -1053,7 +1802,7 @@ const delegationRefusedKey = "delegationRefused"
 // So is a round out of bounds.
 func DelegationRefusalPart(r DelegationRefusal) (Part, error) {
 	if !validDelegationRefusal(r) {
-		return Part{}, fmt.Errorf("delegation refusal: needs text of at most %d bytes and a round of at most %d", ChildResultTextCap, DelegateRoundsCeiling)
+		return Part{}, fmt.Errorf("delegation refusal: needs text of at most %d bytes and a round of at most %d", ChildResultTextCap, DelegateRoundsReadCeiling)
 	}
 	data, err := json.Marshal(map[string]DelegationRefusal{delegationRefusedKey: r})
 	if err != nil {
@@ -1158,6 +1907,59 @@ func SteerNoticeOf(parts []Part) (SteerNotice, bool) {
 		return n, true
 	}
 	return SteerNotice{}, false
+}
+
+// ChildWait is the childWait data part beside a working status's text: the
+// executor's word that the task is waiting open on its delegated tasks, and
+// how many are still out (#7904). A gateway that knows it doesn't post the
+// note: the delegated child's status line shows the wait. A reader that does
+// not sees the text part beside it.
+//
+// Closed is the executor's word that the task has stopped waiting: its
+// delegated tasks' results were delivered, or its deadline reserve delivered
+// without some, so a later child result is one it drops. Round is the
+// delegation round that wait was on (omitted for round one, as
+// ChildResult.Round is). A closed part goes on a status with no text, so a
+// reader that doesn't know it has nothing to post.
+type ChildWait struct {
+	Outstanding int  `json:"outstanding"`
+	Closed      bool `json:"closed,omitempty"`
+	Round       int  `json:"round,omitempty"`
+}
+
+const childWaitKey = "childWait"
+
+// ChildWaitPart is w as the data part a status message carries.
+func ChildWaitPart(w ChildWait) (Part, error) {
+	data, err := json.Marshal(map[string]ChildWait{childWaitKey: w})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ChildWaitOf finds the child-wait part among parts. A data part that is not
+// one, or one that is neither closed nor has a task outstanding, is skipped.
+func ChildWaitOf(parts []Part) (ChildWait, bool) {
+	for _, p := range parts {
+		if p.Kind != "data" || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[childWaitKey]
+		if !ok {
+			continue
+		}
+		var w ChildWait
+		if json.Unmarshal(raw, &w) != nil || (w.Outstanding < 1 && !w.Closed) || w.Round < 0 {
+			continue
+		}
+		return w, true
+	}
+	return ChildWait{}, false
 }
 
 // CardStop is the cardStop data part: the gateway's request that the
@@ -1367,6 +2169,12 @@ type AgentCard struct {
 	// ClusterRef pins a profile to one cluster; absent on a profile that
 	// takes its target as task parameters.
 	ClusterRef *ClusterRef `json:"clusterRef,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The gateway reads it into the card and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a card
+	// with another mark decodes and is kept in the directory with that mark.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Parameters are the task parameters the profile's persona declares.
 	Parameters []ProfileParameter `json:"parameters,omitempty"`
 	// Delegates says the profile's tasks may delegate (AgentProfile
@@ -1378,6 +2186,14 @@ type AgentCard struct {
 	// pinned to its target cluster, when there is one: the generic cluster
 	// agent sets it, and a specialist addressed by name keeps the task.
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
+	// ScriptsOnly says the profile runs script-run tasks alone (AgentProfile
+	// spec.scriptsOnly, #5622): the gateway refuses it any other submission,
+	// a chat turn, a model child or a schedule run with a prompt, and leaves
+	// it off a delegating task's target list but a script run's, which may
+	// hand it a script child (#8282). A card from an operator that
+	// predates the field doesn't say so, and the dispatcher's own refusal
+	// (DispatchProfile.ScriptsOnly) is the second check.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// Scripts are the names of the profile's AgentProfile spec.scripts
 	// entries (#5622), names only: never a path or any other part of an
 	// entry. It is where the gateway learns which scripts a profile declares,
@@ -1385,6 +2201,13 @@ type AgentCard struct {
 	// profile's own list. A card from an operator that predates the field
 	// names none, so such a check refuses every script.
 	Scripts []string `json:"scripts,omitempty"`
+	// Concurrency is the most of the profile's tasks of one kind, top-level
+	// or delegated, that run at once (AgentProfile spec.concurrency, #8830).
+	// The gateway reads it to tell a requester, at submit, that the profile
+	// already has that many of the new task's kind, so the task is queued. A
+	// card from an operator that predates the field has none (0), and no such
+	// notice is shown.
+	Concurrency int `json:"concurrency,omitempty"`
 }
 
 // ClusterRef names one GKE cluster.

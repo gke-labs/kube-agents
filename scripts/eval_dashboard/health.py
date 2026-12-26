@@ -68,6 +68,40 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 try:
+    from .storm_text import (
+        clip_spans,
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+except ImportError:  # run as a script: imported by path
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from storm_text import (
+        clip_spans,
+        STORED_IDS_NOTE_RE,
+        GRADED_REASON_RE,
+        CHECK_NAME_RE,
+        CUT_CHECK_NAME_RE,
+        EXPECTATION_LABELS,
+        EXPECTATION_PARSE_FAILURES,
+        _literal_end,
+        _opens_literal,
+        _next_clause,
+        _expectation_spans,
+        _drop_expectations,
+        storm_text,
+    )
+
+try:
     from . import collect, fixture_state, ghcli, periodics, pool_state, tiers
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/health.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -127,7 +161,7 @@ RUN_SUCCESS = "SUCCESS"
 RUN_FAILURE = "FAILURE"
 
 # Repetition verdict tokens as the collector writes them (SCHEMA.md:
-# tasks[].reps[].result) and the three kinds this module sorts them into.
+# tasks[].reps[].result) and the kinds this module sorts them into.
 # `storm` is a repetition the harness could not grade.
 REP_RESULT_PASS = "pass"
 REP_RESULT_INFRA = "infra"
@@ -153,7 +187,11 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 REP_FIXTURE = "fixture"
 # Matched with the opening parenthesis the scorer words it with
 # ("... nothing to grade (fixture-drift:<role>: ...)"), as classify.py does.
+# A case on a fixture the leased fleet is still too young to show is the same
+# kind, under `fixture-age:<role>` (bench/kube_agents_bench/fixture_age.py).
 FIXTURE_DRIFT_MARKER = "(fixture-drift:"
+FIXTURE_AGE_MARKER = "(fixture-age:"
+FIXTURE_MARKERS = (FIXTURE_DRIFT_MARKER, FIXTURE_AGE_MARKER)
 # The sixth kind: an `infra` repetition whose checks errored on a forge read
 # that failed for a while during grading; the scorer leads its reason with
 # this marker (bench/kube_agents_bench/forges.py). Not a storm rep: nothing
@@ -161,6 +199,16 @@ FIXTURE_DRIFT_MARKER = "(fixture-drift:"
 # Out of rule 2's count and every pass-rate denominator, as classify.py has it.
 REP_FORGE = "forge"
 FORGE_UNAVAILABLE_MARKER = "KUBE_AGENTS_FORGE_UNAVAILABLE"
+# The seventh kind: an `infra` repetition the harness marked not independent
+# of an earlier one (#4658) -- an earlier run's cards were on the board when it
+# started, or a card it waited on was filed before it started; the scorer
+# leads its reason with this marker (bench/kube_agents_bench/scoring.py). Not
+# a storm rep: nothing was lost to 429s, and what it graded may be the earlier
+# run's work. Out of rule 2's count and every pass-rate denominator, as
+# classify.py has it. test_eval_dashboard_health.py reads the literal out of
+# the scorer so the two cannot drift.
+REP_DEPENDENT = "dependent"
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
 
 # A rung-2 block's reason: the scorer gives each errored check's reason after
 # this phrase, and a check's reason can quote a rate limit or a 429 from the
@@ -758,6 +806,15 @@ ADVICE_FIXTURE_CAPACITY_MIXED = (
     " {roles} beside them reads capacity: seeded-a's default pool is below the headroom margin the scan keeps for the next fixtures,"
     " a re-apply changes nothing for it, and the pool's size in bench/tf/fleet/main.tf (seeded_a_default) is its fix."
 )
+# Appended to the re-apply advice when an offered-off-channel role reads a
+# master no route offers: the reconcile's pin step clears that only when
+# validMasterVersions lists a newer patch of the same minor within REGULAR's newest
+# of it, and nothing does until the provider ships one.
+ADVICE_FIXTURE_NO_ROUTE_APPENDED = (
+    " For {roles}, which reads seeded-b's master offered by no route, the re-apply clears it only when validMasterVersions lists a newer"
+    " patch of the same minor that REGULAR does not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR"
+    " lists no patch of that minor); until the provider ships one, nothing clears it (bench/tf/fleet/README.md)."
+)
 # Drift no re-apply clears (fixture_state.no_reapply_op, #4005): when it is
 # every drift line on the incident, the advice names the real remedy per kind
 # instead of the re-apply. Beside an ordinary drift the re-apply advice stands.
@@ -792,6 +849,12 @@ ADVICE_POOL_DRIFT_SILENT = (
 # names only the loud ones and the projects they are on.
 ADVICE_POOL_DRIFT_SILENT_TAIL = (
     " {findings} reds no run: an install passes its lease with that gap, so a red on a project with only that finding is yours to read."
+)
+# Appended when a lease-silent finding is one that still reds a nightly drift
+# case (pool_state.reds_nightly_drift_case): no pull request's run reds on it,
+# but the nightly does.
+ADVICE_POOL_DRIFT_NIGHTLY_TAIL = (
+    " A nightly drift case on a project with {findings} does red: it publishes to the drift topic and reads its subscription itself."
 )
 ADVICE_CEILING = (
     "Retest once workers are finishing again; those runs read NOT EVALUATED, not red."
@@ -830,7 +893,22 @@ GZIP_SUFFIX = ".gz"
 # How many characters of a repetition's reason the fixture trimmer keeps:
 # every phrase STORM_REASON_RE and REPLAY_ERROR_RE matches sits inside the
 # first 128 characters of the harness's phrasings, and the dashboard keeps 300.
+# A graded reason's expectation list that this trim cuts off is dropped to the end
+# by storm_text, so a cut list still reads as what the case wrote.
 TRIM_REASON_CHARS = 128
+
+
+def _trimmed_rep(rep: dict) -> dict:
+    """A rep as a replay fixture keeps it: its result, the first TRIM_REASON_CHARS of
+    its reason, and the case spans (#9885) that fall inside them."""
+    reason = (rep.get("reason") or None) and rep["reason"][:TRIM_REASON_CHARS]
+    out = {"result": rep.get("result"), "reason": reason}
+    spans = clip_spans(rep.get("case_spans"), len(reason or ""))
+    if spans:
+        out["case_spans"] = spans
+    return out
+
+
 # The optional run fields (SCHEMA.md) the trimmer carries when the source has
 # them; absent stays absent: how the build ended, and the eval's own verdict,
 # which is what tells a deadline kill from a long red.
@@ -886,32 +964,37 @@ def reader_clock(value: datetime | None) -> str:
 
 
 def rep_kind(rep: dict) -> str:
-    """pass | fail | storm for one repetition.
+    """pass | fail | storm | ceiling | fixture | forge | dependent for one repetition.
 
     `storm` is what the harness could not grade: an `infra` verdict, or a
     `fail` whose reason is one of the never-ran phrasings (graded `fail`
     before #1184, classified `infra` after it -- the text is the same).
-    A harness-declared replay error (#2328) is a graded fail, not a storm.
+    The other kinds are the markers above, read before the storm's
+    fallthrough, as classify.py reads them.
+    A harness-declared replay error (#2328) is a graded fail, not a storm. The storm wording is read in storm_text(reason, case_spans), without the spans a producer marked as the case's and, in a graded reason, without the expectation literals the label parsing finds (#9554, #9885).
     """
     result = rep.get("result")
     if result == REP_RESULT_PASS:
         return REP_PASS
     reason = rep.get("reason") or ""
+    # First among the infra kinds, as in classify.py: the marker leads.
+    if result == REP_RESULT_INFRA and reason.startswith(NOT_INDEPENDENT_MARKER):
+        return REP_DEPENDENT
     if DELEGATION_CEILING_MARKER in reason:
         return REP_CEILING
-    if result == REP_RESULT_INFRA and FIXTURE_DRIFT_MARKER in reason:
+    if result == REP_RESULT_INFRA and any(m in reason for m in FIXTURE_MARKERS):
         return REP_FIXTURE
     if result == REP_RESULT_INFRA and reason.startswith(FORGE_UNAVAILABLE_MARKER):
         return REP_FORGE
     if result != REP_RESULT_INFRA and reason.startswith(FORGE_SAFEGUARD_MARKER):
         return REP_FORGE
-    if result != REP_RESULT_INFRA and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(reason):
+    if result != REP_RESULT_INFRA and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_FAIL
     if result == REP_RESULT_INFRA:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(reason):
+    if STORM_REASON_RE.search(storm_text(reason, rep.get("case_spans"))):
         return REP_STORM
     return REP_FAIL
 
@@ -968,11 +1051,11 @@ def storm_cause(rep: dict) -> str:
 
 
 class Task:
-    __slots__ = ("ceilings", "fails", "fixtures", "forges", "name", "passes", "safeguards", "storm_causes", "storms")
+    __slots__ = ("ceilings", "dependents", "fails", "fixtures", "forges", "name", "passes", "safeguards", "storm_causes", "storms")
 
     def __init__(self, task: dict):
         self.name = task.get("name") or ""
-        self.passes = self.fails = self.storms = self.ceilings = self.fixtures = self.forges = 0
+        self.passes = self.fails = self.storms = self.ceilings = self.fixtures = self.forges = self.dependents = 0
         # The forge reps that are rung-2 blocks (FORGE_SAFEGUARD_MARKER), not
         # `infra` ones: each reds the run without being graded.
         self.safeguards = 0
@@ -1000,6 +1083,8 @@ class Task:
                 self.forges += 1
                 if str(rep.get("result") or "").lower() != REP_RESULT_INFRA:
                     self.safeguards += 1
+            elif kind == REP_DEPENDENT:
+                self.dependents += 1
             else:
                 self.fails += 1
 
@@ -1088,6 +1173,11 @@ class Run:
         return sum(task.forges for task in self.tasks)
 
     @property
+    def dependent_reps(self) -> int:
+        """Repetitions marked not independent of an earlier one (#4658)."""
+        return sum(task.dependents for task in self.tasks)
+
+    @property
     def safeguard_reps(self) -> int:
         """The forge reps that red the run: rung-2 safeguard blocks."""
         return sum(task.safeguards for task in self.tasks)
@@ -1095,7 +1185,8 @@ class Run:
     @property
     def total_reps(self) -> int:
         return sum(
-            task.passes + task.fails + task.storms + task.ceilings + task.fixtures + task.forges for task in self.tasks
+            task.passes + task.fails + task.storms + task.ceilings + task.fixtures + task.forges + task.dependents
+            for task in self.tasks
         )
 
     @property
@@ -2488,6 +2579,16 @@ def advice_for(
         )
         if capacity and len(capacity) < len(roles):
             advice += ADVICE_FIXTURE_CAPACITY_MIXED.format(roles=", ".join(capacity))
+        no_route = sorted(
+            {
+                role
+                for project_roles in (incident.get("drift") or {}).values()
+                for role, lines in project_roles.items()
+                if any(fixture_state.offered_by_no_route(line) for line in lines)
+            }
+        )
+        if no_route:
+            advice += ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=", ".join(no_route))
         return advice
     if condition == POOL_DRIFT:
         return _pool_drift_advice(incident or {})
@@ -2537,18 +2638,20 @@ def _pool_drift_advice(incident: dict) -> str:
     projects they are on; a finding a leased run passes with gets the
     opposite advice, on its own or as a tail after the others."""
     loud, silent, loud_projects = pool_drift_split(incident)
+    nightly = [finding for finding in silent if pool_state.reds_nightly_drift_case(finding)]
+    nightly_tail = ADVICE_POOL_DRIFT_NIGHTLY_TAIL.format(findings=", ".join(nightly)) if nightly else ""
     if silent and not loud:
         return ADVICE_POOL_DRIFT_SILENT.format(
             findings=", ".join(silent),
             projects=_project_list(list(incident.get("projects") or [])) or "the drifted projects",
-        )
+        ) + nightly_tail
     text = ADVICE_POOL_DRIFT.format(
         findings=", ".join(loud) or "the findings",
         projects=_project_list(loud_projects) or "the drifted projects",
     )
     if silent:
         text += ADVICE_POOL_DRIFT_SILENT_TAIL.format(findings=", ".join(silent))
-    return text
+    return text + nightly_tail
 
 
 # --------------------------------------------------------------------------- #
@@ -3400,8 +3503,9 @@ def trim(data: dict, start: datetime, end: datetime, source: str) -> dict:
     finished, result, duration_s and tasks, plus how the build ended
     (has_build_log, the pod_* trio, merge_conflict) and eval_verdict when the
     source recorded them; per task
-    name, result and reps; per rep result and the first TRIM_REASON_CHARS of
-    the reason (null for passing reps, as the collector writes them).
+    name, result and reps; per rep result, the first TRIM_REASON_CHARS of
+    the reason (null for passing reps, as the collector writes them), and the
+    case spans that fall inside them.
     """
     runs = []
     for run in data.get("runs") or []:
@@ -3412,13 +3516,7 @@ def trim(data: dict, start: datetime, end: datetime, source: str) -> dict:
         for task in run.get("tasks") or []:
             trimmed = {"name": task.get("name"), "result": task.get("result")}
             if task.get("reps") is not None:
-                trimmed["reps"] = [
-                    {
-                        "result": rep.get("result"),
-                        "reason": (rep.get("reason") or None) and rep["reason"][:TRIM_REASON_CHARS],
-                    }
-                    for rep in task["reps"]
-                ]
+                trimmed["reps"] = [_trimmed_rep(rep) for rep in task["reps"]]
             tasks.append(trimmed)
         entry = {
             "build_id": run.get("build_id"),

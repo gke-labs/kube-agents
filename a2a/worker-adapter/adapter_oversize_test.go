@@ -40,9 +40,9 @@ func TestLifecycle_OversizeResultLineFailsWithTheCeilingNamed(t *testing.T) {
 	// way a real deliverable would be: valid JSON, exit 0, nothing wrong with
 	// the harness at all.
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-oversize"}'
+echo '{"type":"init","session":"stub-oversize","model":"m"}'
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"'
+printf '{"type":"result","text":"'
 head -c 9000000 /dev/zero | tr '\0' 'x'
 printf '"}\n'
 exit 0
@@ -98,9 +98,9 @@ func TestLifecycle_OversizeLineWithAHarnessThatWaitsOnStdin(t *testing.T) {
 	submit(t, c, session, taskID, "write something enormous")
 
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-oversize2"}'
+echo '{"type":"init","session":"stub-oversize2","model":"m"}'
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"'
+printf '{"type":"result","text":"'
 head -c 9000000 /dev/zero | tr '\0' 'x'
 printf '"}\n'
 # The real harness does not exit here: it waits for the next turn on stdin,

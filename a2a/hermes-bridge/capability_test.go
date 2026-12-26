@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -462,7 +461,7 @@ func TestAGrantRefusalOnTheVerifySubjectNamesItself(t *testing.T) {
 	const user, pass = "bridge", "bridge-pw"
 
 	opts := &natsserver.Options{
-		Host: "127.0.0.1", Port: int(testPort.Add(1)),
+		Host: "127.0.0.1", Port: anyPort,
 		JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
 		Users: []*natsserver.User{{
 			Username: user, Password: pass,
@@ -484,7 +483,7 @@ func TestAGrantRefusalOnTheVerifySubjectNamesItself(t *testing.T) {
 		t.Fatal("server not ready")
 	}
 	t.Cleanup(s.Shutdown)
-	url := fmt.Sprintf("nats://127.0.0.1:%d", opts.Port)
+	url := s.ClientURL()
 
 	creds := nats.UserInfo(user, pass)
 	provision, err := nats.Connect(url, creds)

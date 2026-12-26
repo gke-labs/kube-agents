@@ -24,6 +24,7 @@ func denyEntry(pub, sub, denyPub, denySub string) string {
 }
 
 func TestAnEntryWithAllowsOnBothSidesMayCarryDenies(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(denyEntry(`["a2a.tasks.>"]`, `["_INBOX.u.>"]`, `["a2a.tasks.x.y.in"]`, `["_INBOX.u.secret"]`)))
 	if err != nil {
 		t.Fatalf("a deny on a two-sided entry was refused: %v", err)
@@ -38,6 +39,7 @@ func TestAnEntryWithAllowsOnBothSidesMayCarryDenies(t *testing.T) {
 // refused whatever it denies, because the server reads an absent allow as
 // unrestricted, and "everything but X" is exactly what the rule forbids.
 func TestADenyDoesNotStandInForAnEmptyAllow(t *testing.T) {
+	t.Parallel()
 	for name, doc := range map[string]string{
 		"deny with no publish allow":   denyEntry(`[]`, `["_INBOX.u.>"]`, `["a2a.tasks.x.y.in"]`, `[]`),
 		"deny with no subscribe allow": denyEntry(`["a2a.tasks.>"]`, `[]`, `[]`, `["_INBOX.u.secret"]`),
@@ -55,6 +57,7 @@ func TestADenyDoesNotStandInForAnEmptyAllow(t *testing.T) {
 // every session or profile pod a deny-shaped grant. The dispatcher's entry
 // carries allows (its control connection's) but no deny.
 func TestANarrowedEntryMayCarryNoDeny(t *testing.T) {
+	t.Parallel()
 	pod := Identity{ServiceAccount: "system:serviceaccount:ns:session", User: "session", Account: AccountApp, Narrowing: NarrowingPod,
 		Grants: Grants{DenyPublish: []string{"a2a.tasks.>"}}}
 	if _, err := ParseIdentityMap(renderMap(t, pod)); err == nil {
@@ -73,6 +76,7 @@ func TestANarrowedEntryMayCarryNoDeny(t *testing.T) {
 }
 
 func TestTheMintedJWTCarriesTheEntrysDenies(t *testing.T) {
+	t.Parallel()
 	p := permissionsFor(Grants{
 		Publish: []string{"a2a.tasks.>"}, Subscribe: []string{"_INBOX.u.>"},
 		DenyPublish: []string{"a2a.tasks.x.y.in"}, DenySubscribe: []string{"_INBOX.u.secret"},
@@ -88,6 +92,7 @@ func TestTheMintedJWTCarriesTheEntrysDenies(t *testing.T) {
 // Against a real server: the minted user may publish under its allow but not
 // on the subject its deny names.
 func TestADeniedSubjectIsRefusedByTheServer(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, sessionMap, sessionTokens())
 	h.store.current.Store(&IdentityMap{
 		Version: "planted",
@@ -145,6 +150,7 @@ func TestADeniedSubjectIsRefusedByTheServer(t *testing.T) {
 // grant can't match at all; that one holds by token count, not by a deny, and
 // the token flip is gated on it.
 func TestTheGatewaysTokenEntryIsRefusedWhereItsStaticUserIs(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(renderedProfilesMap(t)))
 	if err != nil {
 		t.Fatal(err)

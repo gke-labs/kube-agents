@@ -19,6 +19,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
@@ -78,6 +79,10 @@ const (
 	forgedKeySuffix = "-forged"
 	// refusedTaskPrefix prefixes the task ids the attacker republishes under.
 	refusedTaskPrefix = "task-attack-"
+	// warmReadyProbeTimeout bounds one readiness poll against a pre-bound
+	// warm-pod listener so waitFor cannot block indefinitely if Run exits
+	// before serveWarmStatus starts serving.
+	warmReadyProbeTimeout = time.Second
 )
 
 // startCapVerifier runs the real verifier service against the rig's bus: the
@@ -214,6 +219,17 @@ func republishWithGrants(t *testing.T, r *rig, origin *lib.Envelope, session, ta
 	}
 }
 
+// stubDriver is the core-agent driver with its turn gate off: the gate
+// wants the adapter as the container's init (pid 1), which a test process
+// isn't, and what's under test here is the capability check before the turn.
+type stubDriver struct{ workeradapter.Driver }
+
+func (stubDriver) PrepareTurn(context.Context, workeradapter.TurnDirs) error { return nil }
+
+func stubCoreAgentDriver() workeradapter.Driver {
+	return stubDriver{workeradapter.NewCoreAgentDriver(coreagentwire.Policy{}, nil)}
+}
+
 // markerHarness is a harness whose first act is to create marker, and which
 // then reads the prompt and answers success. It returns the argv.
 func markerHarness(t *testing.T, marker string) []string {
@@ -221,8 +237,9 @@ func markerHarness(t *testing.T, marker string) []string {
 	path := filepath.Join(t.TempDir(), "harness.sh")
 	body := fmt.Sprintf(`#!/bin/bash
 : > %q
-read first || exit 1
-echo '{"type":"result","subtype":"success","result":%q}'
+read -r first || exit 1
+echo '{"type":"init","session":"sess-marker","model":"m"}'
+echo '{"type":"result","text":%q}'
 `, marker, harnessAnswer)
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatalf("write harness: %v", err)
@@ -258,6 +275,7 @@ func runSessionPodAt(t *testing.T, r *rig, session, taskID string, scope capabil
 		Scope:          scope,
 		HarnessCommand: harness,
 		HarnessEnv:     os.Environ(),
+		Driver:         stubCoreAgentDriver(),
 		TaskDeadline:   sessionPodTaskDeadline,
 		KillGrace:      sessionPodKillGrace,
 	})
@@ -501,9 +519,9 @@ func countingHarness(t *testing.T, runs string) []string {
 	path := filepath.Join(t.TempDir(), "harness.sh")
 	body := fmt.Sprintf(`#!/bin/bash
 echo started >> %q
-echo '{"type":"system","subtype":"init","session_id":"sess-warm"}'
-read first || exit 1
-echo '{"type":"result","subtype":"success","result":%q}'
+read -r first || exit 1
+echo '{"type":"init","session":"sess-warm","model":"m"}'
+echo '{"type":"result","text":%q}'
 `, runs, harnessAnswer)
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatalf("write harness: %v", err)
@@ -533,23 +551,26 @@ func startWarmSessionPod(t *testing.T, r *rig, spawn *fakeSpawner, name string, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ln.Close() })
 	ready := ln.Addr().String()
-	_ = ln.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
+		defer func() { _ = ln.Close() }()
 		_, err := workeradapter.Run(ctx, workeradapter.Config{
-			NATSURL:        r.url,
-			Profile:        sessionPodProfile,
-			Session:        name,
-			Scope:          scope,
-			HarnessCommand: harness,
-			HarnessEnv:     os.Environ(),
-			TaskDeadline:   sessionPodTaskDeadline,
-			KillGrace:      sessionPodKillGrace,
-			SessionReuse:   true,
-			Warm:           true,
-			WarmStatusAddr: ready,
+			NATSURL:            r.url,
+			Profile:            sessionPodProfile,
+			Session:            name,
+			Scope:              scope,
+			HarnessCommand:     harness,
+			HarnessEnv:         os.Environ(),
+			Driver:             stubCoreAgentDriver(),
+			TaskDeadline:       sessionPodTaskDeadline,
+			KillGrace:          sessionPodKillGrace,
+			SessionReuse:       true,
+			Warm:               true,
+			WarmStatusAddr:     ready,
+			WarmStatusListener: ln,
 		})
 		done <- err
 	}()
@@ -561,8 +582,9 @@ func startWarmSessionPod(t *testing.T, r *rig, spawn *fakeSpawner, name string, 
 			t.Errorf("the warm pod %s did not stop", name)
 		}
 	})
+	probeClient := &http.Client{Timeout: warmReadyProbeTimeout}
 	waitFor(t, "the warm pod "+name+" ready", func() bool {
-		resp, err := http.Get("http://" + ready + lib.SessionWarmReadyPath)
+		resp, err := probeClient.Get("http://" + ready + lib.SessionWarmReadyPath)
 		if err != nil {
 			return false
 		}

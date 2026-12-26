@@ -193,8 +193,10 @@ clusters sit below it. A version a cluster is below is pending; a pending
 version the job's ledger has never seen earns the full readiness report at
 once, and a version already reported is refreshed every seven days while any
 cluster is still pending it. A version no cluster is pending any more is
-retired from the ledger with one line. A tick with nothing due prints nothing,
-so a quiet day costs no message.
+retired from the ledger with one line. A tick with nothing due prints only
+`[SILENT]`, so a quiet day costs no message: Hermes drops it, and so does an
+AgentSchedule that sets `delivery.silentWhenClean: true` (without it the gateway
+posts the marker).
 
 Which clusters it reads is decided on the agent pod: `UPGRADE_READINESS_PROJECTS`
 when set, otherwise the management project and every project a Cluster Agent
@@ -286,7 +288,15 @@ pending clusters, the reasons and remedies per project and the report's path
 on the gateway pod, goes to `logs/upgrade_readiness_watch.log` under the agent
 home.
 `--dry-run` prints what a tick would do and changes nothing, the failure
-marker included.
+marker included. A run given the script parameter `dry_run` (`KA_PARAM_DRY_RUN`
+set to anything but `0`, `false`, `no`, `off` or empty) is the same dry run for a
+canary beside the Hermes job: it prints only `[SILENT]`, and its preview goes to
+stderr, which the gateway's script mode does not keep. A failed tick still prints
+its line on stdout, so a failed tick is not read as a quiet one; the line is led
+by `dry run:` so it is not taken for the real job's, and with no failure marker it
+is printed on every failed run. A dry run does not name a project it could not
+read (that only holds back retirement), so a partly read canary run looks quiet;
+a run that read no project fails, and says so.
 
 Daily at 10:10 UTC, after the morning audits and before the US day; the
 version table is a handful of `gcloud` list calls and the readiness report
@@ -380,7 +390,7 @@ and on a Saturday `gcloud projects describe` fails, the number's run is booked a
 read; name the project by its id alone to avoid both. The script writes the technical report under `upgrade-readiness/weekly/` beside the
 watch's ledger, keeps the newest eight runs, and places a copy of `latest.md` and `latest.json` in
 the sandbox at `/opt/data/upgrade-readiness/weekly/` so the agent can read it when asked. It prints
-nothing on success: the brief speaks for the week and the queue for each finding. A project it could
+only `[SILENT]` on success (silence on Hermes, and under an AgentSchedule with `delivery.silentWhenClean: true`): the brief speaks for the week and the queue for each finding. `--dry-run` runs the reports and prints the summary without registering or writing anything; the script parameter `dry_run`, read as the watch reads it, does the same with the summary on stderr, only `[SILENT]` on stdout, and a failure line led by `dry run:`. A project it could
 not read is one line naming it; a batch the findings queue refused, or a sandbox copy that failed,
 is one line each, since both leave the week's findings where the brief cannot act on them; a
 failure of the run is one line, once per distinct failure (numbers aside), with the recovery line
@@ -416,7 +426,7 @@ Why the queue and not a weekly chat line per finding: a line is read once; the q
 until a person answers, keeps the answer, and stops. That is the contract the review needs for a
 finding a user may have missed, and the one that lets a user say "ignore this" once.
 
-## `sa-role-watch` says when the agent's account holds more than `read-only`
+## `sa-role-watch` says when an install's Google account holds more than it should
 
 The install grants the agent's Google service account the `read-only`
 permission set, and the installer warns about an admin role in a `custom` set,
@@ -433,22 +443,54 @@ container's own credentials resolve to; the CR's
 `spec.security.workloadIdentityFederation`, when both its fields are set, is the
 one the broker impersonates instead, and both are checked. With federation
 armed, an absent annotation is said once, since the agent container then has no
-Google credential of its own; with neither, there is no account to check and the
-job reports a check failure, once. A role bound to the ServiceAccount's own
-Workload Identity principal is not checked (#3450). Then `gcloud projects get-iam-policy` runs for the management project and
+Google credential of its own; with no annotation, declaration or federation,
+there is no account to check and the job reports a check failure, once. The
+account the CR itself declares in `spec.security.serviceAccountAnnotations` stays
+checked whatever the live ServiceAccount says, since a namespace admin can edit
+that annotation. A live annotation that is absent, names another account or is
+not an email is said once, and so is its return to agreeing with the CR.
+
+The install's other Google identities are checked beside those two:
+
+- each account in `spec.security.scopedServiceAccountPool`, in the project it is
+  mapped to as well as the management project and the scope (a mapped project past
+  the scope's `maxProjects` is not read), and allowed no role at all, since
+  Terraform provisions it with no grant of its own;
+- with Chat on, the Google Chat account the broker impersonates
+  (`spec.integration.googleChat.serviceAccountEmail`), in the management project
+  and the scope. Its own project isn't read, since the agent holds no role there;
+  the watch says so once, and again only if the account or project changes;
+- every ServiceAccount in the agent's namespace and its profiles namespace whose
+  `iam.gke.io/gcp-service-account` annotation names a Google service account, such
+  as the LiteLLM gateway's, checked like the agent's own. A helper in the agent's
+  namespace may also hold the roles Terraform grants it (`HELPER_BASELINES`:
+  `roles/aiplatform.user` for LiteLLM, by the chart's default name or, renamed
+  through `litellm.vertex.serviceAccountName`, by the chart's
+  `app.kubernetes.io/name: litellm` label). LiteLLM's grant goes to the Vertex AI
+  serving project, which the chart's values name and the CR does not; that
+  project is checked only when it is the management project or in the scope.
+
+An account named in two places is checked by the stricter rule. A role bound to a
+ServiceAccount's own Workload Identity principal is not checked (#3450). Then
+`gcloud projects get-iam-policy` runs for the management project and
 each project in the resolved `spec.scope` (`fleet_scope_targets`), four at a
 time, and every role bound to one of those accounts that is not in the script's
-`READ_ONLY_ROLES` is a finding. `tests/test_agent_iam_ceiling.py` holds that
-list equal to `read_only_roles` in the full-install composition.
+`READ_ONLY_ROLES` (or the account's own allowance above) is a finding, with one exception: on an install that sets
+`spec.integration.billingExport`, the custom role `kubeAgentsBillingExportJobs` is
+expected of the agent's own accounts on that setting's `jobProject`, matched by its name, whether the project or an
+organisation owns the role. `tests/test_agent_iam_ceiling.py` holds that
+list equal to `read_only_roles` in the full-install composition, and each helper
+baseline and the scoped pool's empty one to what Terraform grants.
 
 It keeps a ledger at `profiles/platform/cron/sa_role_watch.json`, the way
 `stall-watch` does, so chat hears a role on the tick it first appears and again
-when it goes. A role still held is said again once a day, on the first tick from
+when it goes. A reported job role that the billing setting then starts to expect leaves the ledger
+with no line. A role still held is said again once a day, on the first tick from
 12:00 UTC (`REMIND_HOUR_UTC`), for the reason `kanban-board-health` repeats a
 stuck card weekly: a grant said once in a busy channel can be missed, and nothing else would raise it
 again. Any other tick on an unchanged account prints nothing. That is why it can run
 hourly: a fresh install or a new grant is named within the hour, and a quiet
-hour costs one `kubectl` pair and one policy read per project, no model turn. A
+hour costs four `kubectl` reads and one policy read per project, no model turn. A
 project whose policy cannot be read keeps its last answer and its failure is
 said once. So does a project missing from a scope the tick could read only in part (the
 render unreadable, or members the reconcile has not resolved), and the partial
@@ -989,7 +1031,9 @@ itself is down. Its product is a GitHub ledger issue and an `ALERT` line in
 which passes through chat, and a chat delivery for it would be circular. The
 design is in
 [`docs/designs/cron-report-relay.md`](../../../docs/designs/cron-report-relay.md)
-under "Detecting a broken leg".
+under "Detecting a broken leg". It reads the reports Hermes schedules; for an
+`AgentSchedule`, the PlatformAgent's `ChatDeliveryHealthy` condition does the
+same.
 
 `test_every_watchdog_declares_all_delivery` in
 `../skills/fleet-audit/scripts/test_audit_report.py` enforces this, and carries
@@ -1081,9 +1125,21 @@ into `KUBE_AGENTS_BUILTIN_SCHEDULES` on the gateway container, and the
 entrypoint passes that to `profile_scaffold.py --cron-suspend` in the platform
 scaffold and force-sync steps. `suspend_cron_jobs` then writes `enabled: false`
 on each suspended job this roster ships, in the same write as the merge. It is
-the one exception to "the image wins every key it ships": a volume can hold
+one of two exceptions to "the image wins every key it ships": a volume can hold
 `enabled: false` for a job this file enables. It can only hold a job off, and
-it never touches a job this file does not ship.
+it never touches a job this file does not ship. The other is the Hermes cron
+off-switch's mark (#5625, `deploy/docker/patches/cron_off_gate.py`): a job
+carrying `disabled_by: kube-agents-hermes-cron` stays off while the operator's
+yield list still marks it, because its built-in `AgentSchedule` runs it.
+
+`spec.schedules.destinations`, the list beside those two, does not reach this
+roster. It moves the reports of a built-in `AgentSchedule` only, and the
+operator reports an entry under a job id here on the `BuiltinSchedules`
+condition and writes nothing for it. A roster job's report keeps the home
+channel: the job id on `/v1/cron-reports` is a body field the model's own
+`report_to_chat` argument can fill, so it cannot choose a channel
+(`docs/designs/scheduling-on-profiles.md`, "A destination override per
+schedule").
 
 An on-demand run turns a suspended job on: `cron.jobs.trigger_job` writes
 `enabled: true`. `agents/chat/scripts/cron_suspend_policy.py` runs in
@@ -1168,7 +1224,9 @@ Step 2c-bis closes that gap: `cron_jobs_sync.py` reconciles
 `$HERMES_HOME/cron/jobs.json` against the shipped roster by job id, per key,
 under the rule `merge_cron_store` applies on this roster — the image wins every
 key it ships, `enabled` among them, and a key it ships nothing for stays as the
-volume had it. Two rosters obeying opposite merge rules would be a trap for
+volume had it. The Hermes cron off-switch's mark is the exception here too
+(`merge_job`): a job carrying it that the operator's yield list still marks
+stays off. Two rosters obeying opposite merge rules would be a trap for
 whoever edits either. The cron-retirement step 2c (the entrypoint labels two
 steps `2c`; this is the one immediately before 2c-bis) forces exactly one id
 (`--cron-jobs "profile-cron-tick"`); that narrowness is a deliberate subset of
@@ -1238,6 +1296,21 @@ SOP itself, and `make docs-check` runs the generator's `--check`, so an edit
 that skips regenerating fails there rather than at 06:20 in production. Run
 `make docs-generate` after touching anything in `../governance/`.
 
+A prompt whose SOP many pull requests edit holds two placeholders in place of
+the numbers, `{sop-line-count}` and `{section-line-range}`: two branches that
+each add a line to the SOP then change no byte of `jobs.json`, and merge with
+no conflict there. `deploy/docker/Dockerfile` copies the roster and the SOPs
+into the image and runs the generator with `--fill` on that copy, so the agent
+gets the numbers of the SOP that the image ships. The build stops if a
+placeholder would stay, the generator's `--check` refuses a placeholder that
+the fill does not reach or that has another spelling, and the test above grades
+the filled text. `PLACEHOLDER_JOBS` in `scripts/test_generate_sop_geography.py`
+names the prompts in this form, and a test there fails when one of them states
+numbers again. A reader of the committed file that gives a prompt to an agent
+outside the image needs the fill before a prompt of this form: the manual
+install does it by hand (its page has the command), and
+`hack/eval/unstructured-reasoning-replay/build_fixture.py` reads another job.
+
 No prompt is quoted here on purpose. A copy in prose is one more place for the
 same numbers to go stale, and the test above checks the roster against the SOPs
 — not this file against the roster.
@@ -1291,8 +1364,18 @@ tier default fail-closed to `"high"` under `cron_run_scope.py` and `cron_risk_ga
   `github-repo-watcher`), as well as unannotated dispatches. For agentic (prompt-driven) jobs,
   this applies a fail-closed read-only command policy (`cron_command_policy_block`): every command
   segment must be an allowlisted inspection command (`kubectl get/describe/logs/top`, `gcloud … list/describe`,
-  read-only text utilities, `--dry-run` validations); mutating, unknown, or unanalyzable commands
-  are refused while the run continues. For `no_agent: true` jobs like `github-repo-watcher`, there is
+  read-only text utilities, `--dry-run=client` or `--dry-run=server` validations); mutating, unknown, or unanalyzable commands
+  are refused while the run continues. A listed verb is still refused with a flag that changes the
+  identity or the server or writes a file (`--as`, `--token`, `--server`, `--profile-output` and
+  `--cache-dir` among them), with a `--raw` path outside the credential broker's collections and
+  `/metrics`, with a flag in front of the verb, written without `=`, that the gate does not know
+  for that tool, or with shell syntax the gate does not follow: brace expansion, a `${VAR:-x}` form,
+  a pattern that can match a flag, or a line continuation. A `kubectl`, `gcloud`, `gh`, `helm`, `oc` or
+  `bq` command with a `$VAR` in any argument is refused, because the shell splits the value into
+  words after the gate reads the line; `printf -v`, which sets a variable, is refused too. A text
+  utility (`grep $NAME`) can take a variable. `kubectl config view --raw` is refused. The gate removes
+  a `#` comment before it reads the words, so a read with a comment after it still runs.
+  For `no_agent: true` jobs like `github-repo-watcher`, there is
   no agent loop and therefore no tool-approval surface to gate; `"high"` is a threat classification of
   the untrusted input the subprocess ingests (runtime isolation is tracked in #913; today the tier is
   metadata only for those jobs).

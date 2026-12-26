@@ -264,6 +264,28 @@ class IdentityWithNoRepositoryTest(VcsTestCase):
         self.assertEqual(code, 0)
         self.assertIn("repository", self.broker.payload("identity"))
 
+    def test_managed_sends_no_repository_with_a_working_copy_present(self):
+        self.clone()
+        code, _ = self.run_vcs("identity", "--managed")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.broker.payload("identity"), {})
+
+    def test_managed_off_a_profile_worker_is_refused_without_a_call(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+            code, answer = self.run_vcs("identity", "--managed")
+        self.assertEqual(code, 1)
+        self.assertIn("profile worker", answer["error"])
+        self.assertFalse(any(name == "identity" for name, _ in self.broker.calls))
+
+    def test_managed_takes_no_repository_login_or_bot(self):
+        for extra in (("--repo", "local.test/acme/infra"), ("--login", "someone"), ("--bot",)):
+            with self.subTest(extra=extra):
+                code, answer = self.run_vcs("identity", "--managed", *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("--managed", answer["error"])
+        self.assertFalse(any(name == "identity" for name, _ in self.broker.calls))
+
 
 # ---------------------------------------------------------------------------
 # clone

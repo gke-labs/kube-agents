@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 
 from kube_agents_bench import rejudge
-from kube_agents_bench.scoring import DELEGATION_CEILING_MARKER, INFRA_FAILURE_MARKER
+from kube_agents_bench.scoring import DELEGATION_CEILING_MARKER, INFRA_FAILURE_MARKER, NOT_INDEPENDENT_MARKER
 
 GATED = ("OutcomeValidity",)
 
@@ -98,7 +98,7 @@ def test_a_second_failure_records_the_exception_and_its_root():
     assert "still missing after a re-judge" in lines[0]
 
 
-@pytest.mark.parametrize("marker", [INFRA_FAILURE_MARKER, DELEGATION_CEILING_MARKER])
+@pytest.mark.parametrize("marker", [INFRA_FAILURE_MARKER, DELEGATION_CEILING_MARKER, NOT_INDEPENDENT_MARKER])
 def test_a_record_the_scorer_sets_aside_is_left_alone(marker):
     record = _record(errors=[f"{marker}: set aside"])
     assert rejudge.rejudge_record(record, GATED, _no_judge, {"OutcomeValidity": _scored(1.0)}) == []

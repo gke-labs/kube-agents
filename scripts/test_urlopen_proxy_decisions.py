@@ -121,8 +121,10 @@ DECISIONS = (
     Decision(SCRIPTS + "credential_proxy.py", "SlackRelay.download", BUILD_OPENER, TAKES, KEEP, "slack.com", PUBLIC_HOST),
     Decision(SCRIPTS + "credential_proxy.py", "<module>._TEAMS_OPENER", BUILD_OPENER, TAKES, KEEP, "the Microsoft identity and Bot Framework hosts", PUBLIC_HOST),
     Decision(SCRIPTS + "credential_proxy_client.py", "<module>._BROKER_OPENER", BUILD_OPENER, REFUSES, REFUSE, BROKER, BROKER_BEARER),
+    Decision(SCRIPTS + "credential_proxy_client.py", "open_broker_request", BUILD_OPENER, REFUSES, REFUSE, BROKER, BROKER_BEARER),
     Decision(SCRIPTS + "dial_state.py", "<module>._BROKER_OPENER", BUILD_OPENER, REFUSES, REFUSE, BROKER, "an in-cluster http call with the broker token"),
-    Decision(SCRIPTS + "feedback_broker.py", "_fetch", URLOPEN, TAKES, KEEP, "api.github.com, github.io and docs.google.com", PUBLIC_HOST),
+    Decision(SCRIPTS + "feedback_broker.py", "_fetch", URLOPEN, TAKES, KEEP, "api.github.com, kubeagents.dev and docs.google.com", PUBLIC_HOST),
+    Decision(SCRIPTS + "findings_listener.py", "forward_to_session_kv", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),
     Decision(SCRIPTS + "findings_nudge.py", "<module>._SESSION_KV_OPENER", BUILD_OPENER, REFUSES, REFUSE, SESSION_KV, LOOPBACK_BEARER),
     Decision(SCRIPTS + "github_token_refresh.py", "<module>.metadata_open", BUILD_OPENER, REFUSES, REFUSE, METADATA, "a link-local address must never go through a proxy"),
     Decision(
@@ -171,6 +173,12 @@ DECISIONS = (
         "agents/platform/skills/fleet-audit/scripts/report_status.py", "_broker_opener", BUILD_OPENER, REFUSES, REFUSE, BROKER,
         "a call to the broker that carries two credentials of the caller",
     ),
+    # The gke-kueue-troubleshooting skill, mirrored from google/skills.
+    Decision(
+        "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py", "_http_get_text", URLOPEN, TAKES, KEEP,
+        "github.com and kueue.sigs.k8s.io",
+        "a public host with no credential; the skill passes --no-remote-schema in the sandbox, so the call is not made there",
+    ),
     # The LiteLLM hook of the chart.
     Decision(
         "charts/kube-agents/files/litellm_oauth2_callback.py", "fetch_token", BUILD_OPENER, TAKES, KEEP,
@@ -211,6 +219,7 @@ AUDITED_FILES = (
     SCRIPTS + "credential_proxy_client.py",
     SCRIPTS + "dial_state.py",
     SCRIPTS + "feedback_broker.py",
+    SCRIPTS + "findings_listener.py",
     SCRIPTS + "findings_nudge.py",
     SCRIPTS + "github_token_refresh.py",
     SCRIPTS + "google_chat_relay_patch.py",
@@ -228,6 +237,7 @@ AUDITED_FILES = (
     SCRIPTS + "wif_credentials.py",
     "agents/platform/skills/decision-memory/scripts/decision_memory.py",
     "agents/platform/skills/fleet-audit/scripts/report_status.py",
+    "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py",
     "charts/kube-agents/files/litellm_oauth2_callback.py",
     PATCHES + "cron_job_template.py",
     PATCHES + "eval_run_tag.py",

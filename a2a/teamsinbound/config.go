@@ -1,14 +1,21 @@
-// Package teamsinbound is the Microsoft Teams inbound receiver: the one
-// component of an install that accepts connections from the internet.
+// Package teamsinbound is the Microsoft Teams inbound receiver: under https
+// delivery, the one component of an install that accepts connections from
+// the internet.
 //
-// Bot Framework delivers each Teams message as an HTTPS request to the
-// address registered for the bot; it offers no queue to pull and no socket to
-// hold open. This receiver is that address. It holds no credential of the
-// install's own: it verifies Microsoft's signed token on every request
-// (Verifier), pins the tenant, and hands the activity to the credential
-// broker's existing Teams queue (POST /v1/chat/teams/events), which the
-// gateway's Teams backend already reads. Everything else about Teams stays
-// where it is.
+// Under https delivery, the default, Bot Framework delivers each Teams
+// message as an HTTPS request to the address registered for the bot, and
+// this receiver is that address. It holds no credential of the install's
+// own: it verifies Microsoft's signed token on every request (Verifier),
+// pins the tenant, and hands the activity to the credential broker's
+// existing Teams queue (POST /v1/chat/teams/events), which the gateway's
+// Teams backend already reads. Everything else about Teams stays where it
+// is.
+//
+// Under socket delivery (Microsoft's socket mode, a preview) the receiver
+// opens no public listener. It opens one connection per geo outward to
+// Microsoft, on a ticket the broker fetches, and reads the activities from
+// those connections (socket.go, signalr.go). The checks and the hand-off
+// are the same, with the envelope's bot id in place of the signed token.
 package teamsinbound
 
 import (
@@ -44,6 +51,17 @@ const (
 	// EnvOpenIDConfigURL overrides where Microsoft's OpenID configuration is
 	// read from; tests point it at a fake. The default is Bot Framework's.
 	EnvOpenIDConfigURL = "TEAMS_INBOUND_OPENID_CONFIG_URL"
+	// EnvDelivery is how Microsoft hands over the bot's activities:
+	// DeliveryHTTPS, or absent, for requests to the public listener;
+	// DeliverySocket for sockets the receiver opens outward. The operator
+	// sets it in socket mode alone.
+	EnvDelivery = "TEAMS_INBOUND_DELIVERY"
+)
+
+// The values EnvDelivery takes.
+const (
+	DeliveryHTTPS  = "https"
+	DeliverySocket = "socket"
 )
 
 // Defaults.
@@ -73,6 +91,8 @@ type Config struct {
 	RelayURL        string
 	TokenPath       string
 	OpenIDConfigURL string
+	// Delivery is DeliveryHTTPS or DeliverySocket.
+	Delivery string
 }
 
 // FromEnv reads the receiver's settings. lookup is os.Getenv or a test's
@@ -92,6 +112,7 @@ func FromEnv(lookup func(string) string) (Config, error) {
 		RelayURL:        strings.TrimSuffix(get(EnvRelayURL), "/"),
 		TokenPath:       get(EnvTokenPath),
 		OpenIDConfigURL: get(EnvOpenIDConfigURL),
+		Delivery:        get(EnvDelivery),
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
@@ -101,6 +122,9 @@ func FromEnv(lookup func(string) string) (Config, error) {
 	}
 	if cfg.OpenIDConfigURL == "" {
 		cfg.OpenIDConfigURL = DefaultOpenIDConfigURL
+	}
+	if cfg.Delivery == "" {
+		cfg.Delivery = DeliveryHTTPS
 	}
 	var errs []error
 	if !guidPattern.MatchString(cfg.AppID) {
@@ -117,6 +141,9 @@ func FromEnv(lookup func(string) string) (Config, error) {
 	}
 	if u, err := url.Parse(cfg.OpenIDConfigURL); err != nil || u.Scheme != "https" || u.Host == "" {
 		errs = append(errs, fmt.Errorf("%s must be an https URL", EnvOpenIDConfigURL))
+	}
+	if cfg.Delivery != DeliveryHTTPS && cfg.Delivery != DeliverySocket {
+		errs = append(errs, fmt.Errorf("%s must be %s or %s", EnvDelivery, DeliveryHTTPS, DeliverySocket))
 	}
 	return cfg, errors.Join(errs...)
 }

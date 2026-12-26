@@ -120,6 +120,7 @@ func refuseAll(subjects []string) map[string]bool {
 // blackboard only), so both halves of what used to be one answer are asked
 // separately below.
 func TestNoBrokerCanReadTheCapabilityStore(t *testing.T) {
+	t.Parallel()
 	h, serverLog := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 
 	for _, user := range []string{"gateway", "bridge", "seed"} {
@@ -206,6 +207,7 @@ func TestNoBrokerCanReadTheCapabilityStore(t *testing.T) {
 // second hop in the product yet, so the write a hop would need is deliberately
 // ungranted rather than granted early (see sessionGrants).
 func TestACapabilityWriterCannotWriteOutsideItsOwnNamespace(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 
 	gw, gwViolations := connectStatic(t, h, "gateway", renderedGatewayPassword)
@@ -264,6 +266,7 @@ func TestACapabilityWriterCannotWriteOutsideItsOwnNamespace(t *testing.T) {
 // mechanism still works end to end — the gateway mints, the verifier reads,
 // the session asks and is answered, and the answer is right.
 func TestTheShippedGrantsLetTheVerifierWorkAndNobodyElse(t *testing.T) {
+	t.Parallel()
 	h, vl := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -417,6 +420,7 @@ func startCapabilityVerifier(t *testing.T, ctx context.Context, h *harness) {
 // refuses the subscription" are different claims, and only the second one is
 // the control.
 func TestTheWebCredentialCannotReachTheVerifyPlane(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	nc, violations := connectStatic(t, h, "web", "pw-web")
 
@@ -442,25 +446,26 @@ func TestTheWebCredentialCannotReachTheVerifyPlane(t *testing.T) {
 	}
 }
 
-// The console credential, the same hole and the same deny. consoleIdentity
-// copied web's `a2a.>` read surface and shipped without web's subtraction, and
-// its password is handed to a browser too (the PoC console server's
-// /config.json). It holds no publish under `a2a.cap.reply.>` either, so the
-// hazard is the same swallowed request, not a forged answer.
-func TestTheConsoleCredentialCannotReachTheVerifyPlane(t *testing.T) {
+// The MCP server's console-mcp credential, the same hole and the same deny: it
+// holds web's `a2a.>` read surface, so it carries web's subtraction too. It
+// holds no publish under `a2a.cap.reply.>` either, so the hazard is the same
+// swallowed request, not a forged answer. (The retired A2A console's own
+// login, which held the same surface, is no longer rendered.)
+func TestTheConsoleMCPCredentialCannotReachTheVerifyPlane(t *testing.T) {
+	t.Parallel()
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
-	nc, violations := connectStatic(t, h, "console", "pw-console")
+	nc, violations := connectStatic(t, h, "console-mcp", "pw-console-mcp")
 
 	if !queueSubscribeRefused(t, nc, violations, capability.VerifySubscribe, capability.VerifyQueue) {
-		t.Errorf("console joined queue group %q on %s; it can swallow verify requests and every swallowed one is a task rejected",
+		t.Errorf("console-mcp joined queue group %q on %s; it can swallow verify requests and every swallowed one is a task rejected",
 			capability.VerifyQueue, capability.VerifySubscribe)
 	}
 	if !subscribeRefused(t, nc, violations, capability.ReplyPrefix+">") {
-		t.Errorf("console may subscribe to %s>", capability.ReplyPrefix)
+		t.Errorf("console-mcp may subscribe to %s>", capability.ReplyPrefix)
 	}
-	// The control: the console still reads the task plane its page renders.
+	// The control: console-mcp still reads the task plane its tools report.
 	if subscribeRefused(t, nc, violations, "a2a.tasks.>") {
-		t.Error("console can no longer subscribe to the task plane; the deny is too wide")
+		t.Error("console-mcp can no longer subscribe to the task plane; the deny is too wide")
 	}
 }
 
@@ -470,6 +475,7 @@ func TestTheConsoleCredentialCannotReachTheVerifyPlane(t *testing.T) {
 // (sessionGrants, profileGrants), so a widening in either would otherwise
 // ship with no test asking this question.
 func TestCalloutMintedPrincipalsCannotJoinTheVerifyQueue(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name, pod, token string
 		addressee        string // the principal's own verify token
@@ -515,6 +521,7 @@ func TestCalloutMintedPrincipalsCannotJoinTheVerifyQueue(t *testing.T) {
 // keeps the verifier's subject-derived caller identity from being a
 // self-assertion.
 func TestTheBridgeVerifiesOverItsShippedGrants(t *testing.T) {
+	t.Parallel()
 	h, vl := startHarnessWithServerLogMap(t, capMap(t), capTokens())
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

@@ -44,10 +44,10 @@ func TestARepoReadCredentialRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatalf("refused: %v", err)
 	}
-	if !got.RepoRead || !got.RepoReadOnly() {
+	if !got.RepoRead || !got.RepoReadOnly(nil) {
 		t.Fatalf("claims = %+v, want a repository-read credential", got)
 	}
-	if got.ClaimsOnly() || got.ReportOnly() {
+	if got.ClaimsOnly(nil) || got.ReportOnly(nil) {
 		t.Fatal("a repository-read credential reads as claims-only or report-only")
 	}
 	if _, ok := natsBlock(t, mint(t, kp, proxyClaims(now)))["repo_read"]; ok {
@@ -58,7 +58,7 @@ func TestARepoReadCredentialRoundTrips(t *testing.T) {
 	c := repoReadClaims(now)
 	c.Requester = &testRequester
 	got, err = Verify(mint(t, kp, c), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
-	if err != nil || !got.RepoReadOnly() {
+	if err != nil || !got.RepoReadOnly(nil) {
 		t.Fatalf("with a requester: %+v, %v", got, err)
 	}
 }
@@ -104,7 +104,6 @@ func TestMintRefusesABadRepoRead(t *testing.T) {
 		"with a trigger":                    func(c *Claims) { c.Trigger = &trig },
 		"interactive":                       func(c *Claims) { c.Requester, c.Interactive = &testRequester, true },
 		"with a scheduled run":              func(c *Claims) { c.ScheduledRun = &testScheduledRun },
-		"with a report run":                 func(c *Claims) { c.ReportRun = &testReportRun },
 		"at the report tier":                func(c *Claims) { c.Tier = ReportTier },
 		"at the report tier with a trigger": func(c *Claims) { c.Tier, c.Trigger = ReportTier, &trig },
 	} {

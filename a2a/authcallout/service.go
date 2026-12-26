@@ -562,11 +562,14 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 		return decision{}, fmt.Errorf("token rejected: %w", err)
 	}
 
-	id, ok := m.Lookup(att.ServiceAccount)
+	id, ok := m.Lookup(att.ServiceAccount, att.Audience)
 	if !ok {
 		// The cluster vouches for this identity and this deployment has no
 		// entry for it. Named in the log because it is the single most
 		// likely thing to be wrong after a rename.
+		if att.Audience != "" {
+			return decision{}, fmt.Errorf("%s has no identity map entry for audience %q (version %s)", att.ServiceAccount, att.Audience, m.Version)
+		}
 		return decision{}, fmt.Errorf("%s is not in the identity map (version %s)", att.ServiceAccount, m.Version)
 	}
 
@@ -659,9 +662,8 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				return decision{}, fmt.Errorf("%s narrows on its profile's pod, but the token attests no pod UID", att.ServiceAccount)
 			}
 			if taskToken == "" {
-				// The pod connection: hand-off, lease and topics, and,
-				// until #3889's worker PR, the profile-wide task plane
-				// (see the TODO on profileWorkerGrants).
+				// The pod connection: hand-off, lease, inbox and topics,
+				// and no task subject (profileWorkerGrants).
 				var topics TopicGrants
 				if id.Topics != nil {
 					topics = *id.Topics
@@ -669,6 +671,13 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				g, err := profileGrants(id.Profile, id.Tier, att.PodName, topics)
 				if err != nil {
 					return decision{}, fmt.Errorf("%s narrows on profile %q, but %w", att.ServiceAccount, id.Profile, err)
+				}
+				// The helpers profile's scripts reach the decision-memory
+				// curator, while it is rendered (#9951): never a task
+				// connection, never another profile.
+				if c, ok := helpersCuratorGrants(m, id.Profile, id.Tier, att.PodName); ok {
+					g.Publish = append(g.Publish, c.Publish...)
+					g.Subscribe = append(g.Subscribe, c.Subscribe...)
 				}
 				grants, user = g, att.PodName
 				break

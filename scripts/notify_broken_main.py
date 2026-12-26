@@ -168,6 +168,7 @@ HISTORY_DEPTH = 50
 WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Conformance",
     "Docker Build",
     "Documentation Checks",
     "k8s-api-proxy Tests",

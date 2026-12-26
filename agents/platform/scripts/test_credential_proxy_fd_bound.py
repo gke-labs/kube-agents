@@ -14,7 +14,7 @@ databases, starts a streamed turn whose upstream holds after its first chunk,
 and counts `/proc/self/fd` while the stream is open. The count may exceed the
 idle count by the request's own sockets, never by anything that grows with
 `PROFILE_COUNT`. It lives in its own file so changes to the door's own tests in
-`test_credential_proxy.py` and this gate do not collide.
+`test_credential_proxy_api.py` and this gate do not collide.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from credential_proxy import AgentAPIProxyHandler
+
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
 
 # The issue's fleet size: enough that a per-profile handle is unmistakable
 # against the request's own sockets, and well under a default 1024 soft limit.
@@ -100,7 +102,7 @@ class AgentAPIProxyFdBoundTest(unittest.TestCase):
         AgentAPIProxyHandler.workspace_root = self.workspace_dir.name
         self.proxy = ThreadingHTTPServer(("127.0.0.1", 0), AgentAPIProxyHandler)
         for server in (self.upstream, self.proxy):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def tearDown(self):
         self.release_second_chunk.set()

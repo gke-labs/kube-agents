@@ -74,21 +74,33 @@ func TestTheCalloutReservesExactlyTheNATSConfStaticUsers(t *testing.T) {
 	if len(authUsers) == 0 {
 		t.Fatal("the rendered auth_users list is empty; the comparison below would pass vacuously")
 	}
-	for _, want := range []string{"gateway", "web", "console", "bridge", "seed"} {
+	for _, want := range []string{"gateway", "web", "bridge", "seed"} {
 		if !slices.Contains(authUsers, want) {
 			t.Errorf("auth_users %v has no %q", authUsers, want)
 		}
+	}
+	// The retired A2A console's login is withheld (consoleLoginWithheld), so
+	// it has no user block and leaves auth_users, but its name stays reserved.
+	if slices.Contains(authUsers, a2aConsoleConfUser) {
+		t.Errorf("auth_users %v lists the withheld %q", authUsers, a2aConsoleConfUser)
 	}
 
 	got, found := envValue(calloutContainer(t, agent), a2aCalloutReservedPrincipalsEnvVar)
 	if !found {
 		t.Fatalf("the callout Deployment does not render %s; the callout refuses to start without it", a2aCalloutReservedPrincipalsEnvVar)
 	}
-	// Exact, including order and spelling: a bare comma between names is the
-	// format the render promises. authcallout.ParseReservedPrincipals trims
-	// spaces around a name but refuses an empty element.
-	if want := strings.Join(authUsers, ","); got != want {
-		t.Errorf("%s = %q, want %q (nats.conf's auth_users); a static user missing here is one a narrowed pod can impersonate",
+	// Exact in spelling: a bare comma between names is the format the render
+	// promises. authcallout.ParseReservedPrincipals trims spaces around a name
+	// but refuses an empty element. The set is nats.conf's auth_users plus the
+	// withheld console login, in render order.
+	reserved := strings.Split(got, ",")
+	want := slices.Clone(authUsers)
+	want = append(want, a2aConsoleConfUser)
+	gotSorted, wantSorted := slices.Clone(reserved), slices.Clone(want)
+	slices.Sort(gotSorted)
+	slices.Sort(wantSorted)
+	if !slices.Equal(gotSorted, wantSorted) || strings.Contains(got, " ") {
+		t.Errorf("%s = %q, want the names %q (nats.conf's auth_users and the withheld console login), comma-separated; a static user missing here is one a narrowed pod can impersonate",
 			a2aCalloutReservedPrincipalsEnvVar, got, want)
 	}
 }

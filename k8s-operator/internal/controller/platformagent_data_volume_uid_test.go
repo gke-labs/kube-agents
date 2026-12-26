@@ -105,7 +105,6 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	a2aDispatcher := buildA2ADispatcherDeployment(agent)
 	poolProfile := testAgentProfile(agent.Namespace, "auditor")
 	profilePool := buildProfilePool(agent, &poolProfile, agentv1alpha1.AgentProfileTierRead, "agentprofile-auditor-read", false)
-	a2aConsole := buildA2AConsoleDeployment(agent)
 	a2aMCP := buildA2AMCPDeployment(agent)
 	a2aCurator := buildA2ACuratorDeployment(agent)
 	// The Teams inbound receiver renders only with Teams, its inbound switch
@@ -113,10 +112,12 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	teamsInbound := buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent))
 	gatewayStatefulSet := buildStatefulSet(agent, "c", "f", "s", "p", nil, opts)
 	sandbox := buildShellSandboxStatefulSet(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s")
+	sandboxAutopilot := buildShellSandboxStatefulSetFor(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s", true)
 	nats := buildA2ANATSStatefulSet(agent, "c")
 	provision := buildA2AProvisionJob(agent)
-	provisionThird := a2aProvisionJobForm(agent, true)
+	provisionThird := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
 	kvCompact := buildA2ASessionStateCompactJob(agent, time.Time{})
+	capRaise := buildCapRaiseJob(agent, capRaiseAttempt{RunID: "20261210-120000", TargetSeconds: 604800})
 	// The bus migration's pin and unpin Jobs share one builder, its
 	// snapshot, restore and rollback pods another, and its hashing pod a
 	// third; none mounts the agent's claim.
@@ -139,22 +140,23 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildA2AVerifierDeployment", a2aVerifier.Name, a2aVerifier.Spec.Template.Spec},
 		{"buildA2ADispatcherDeployment", a2aDispatcher.Name, a2aDispatcher.Spec.Template.Spec},
 		{"buildProfilePool", profilePool.Name, profilePool.Spec.Template.Spec},
-		{"buildA2AConsoleDeployment", a2aConsole.Name, a2aConsole.Spec.Template.Spec},
 		{"buildA2AMCPDeployment", a2aMCP.Name, a2aMCP.Spec.Template.Spec},
 		{"buildA2ACuratorDeployment", a2aCurator.Name, a2aCurator.Spec.Template.Spec},
 		{"buildA2ATeamsInboundDeployment", teamsInbound.Name, teamsInbound.Spec.Template.Spec},
 		{"buildA2AProvisionJob", provision.Name, provision.Spec.Template.Spec},
 		{"a2aProvisionJobForm", provisionThird.Name, provisionThird.Spec.Template.Spec},
 		{"buildA2ASessionStateCompactJob", kvCompact.Name, kvCompact.Spec.Template.Spec},
+		{"buildCapRaiseJob", capRaise.Name, capRaise.Spec.Template.Spec},
 		{"buildBusMigrationJob", busPin.Name, busPin.Spec.Template.Spec},
 		{"buildBusStreamPod", busRestore.Name, busRestore.Spec},
 		{"buildBusHashPod", busHash.Name, busHash.Spec},
 		{"buildScopePublisherJob", scopePublisher.Name, scopePublisher.Spec.Template.Spec},
 	}
 	for builder, statefulSet := range map[string]*appsv1.StatefulSet{
-		"buildStatefulSet":             gatewayStatefulSet,
-		"buildShellSandboxStatefulSet": sandbox,
-		"buildA2ANATSStatefulSet":      nats,
+		"buildStatefulSet":                gatewayStatefulSet,
+		"buildShellSandboxStatefulSet":    sandbox,
+		"buildShellSandboxStatefulSetFor": sandboxAutopilot,
+		"buildA2ANATSStatefulSet":         nats,
 	} {
 		pods = append(pods, renderedPodTemplate{builder, statefulSet.Name, statefulSet.Spec.Template.Spec})
 	}

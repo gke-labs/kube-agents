@@ -78,7 +78,7 @@ def test_lead_terms_are_matched_like_report_phrases():
     # "memory" finds MemoryPressure once emphasis and case are folded.
     assert _run("**No node has `MemoryPressure`.** All three are fine.", lead_terms=["memory"]).success
     outcome = _run("**All good.** No node has memory pressure.", lead_terms=["memory"])
-    assert "no bold lead mentions ['memory']" in outcome.reason
+    assert "no bold lead mentions ⟦['memory']⟧" in outcome.reason
 
 
 def test_lead_terms_may_be_answered_across_two_cards():
@@ -125,7 +125,7 @@ def test_an_unpunctuated_lead_before_more_bold_labels_is_a_section_label():
 
 def test_a_link_target_is_not_part_of_the_lead():
     outcome = _run("**The [node](https://x/memory) is fine.** It is.", lead_terms=["memory"])
-    assert "no bold lead mentions ['memory']" in outcome.reason
+    assert "no bold lead mentions ⟦['memory']⟧" in outcome.reason
 
 
 def test_a_lead_on_its_own_line_needs_no_full_stop():
@@ -248,7 +248,8 @@ def test_the_step_line_grammar_is_the_presenters():
         slack_moments = importlib.import_module("slack_moments")
     finally:
         sys.path.remove(str(scripts))
-    for case in ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]"]:
+    for case in ["[next: drain node-b]", "[NEXT: drain]", "[next:]", "[next: a]b", "next: a", "[next: a\nb]", "- [next: a]",
+                 "[next: rotate [redacted]]", "[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]"]:
         assert (verifiers._STEP_LINE.fullmatch(case) is None) == (slack_moments.NEXT_STEP_LINE.fullmatch(case) is None), case
     answer = "**Done.**\n[next: drain node-b]\n\n  [Next: cordon node-b]  \n"
     assert verifiers._visible(answer) == slack_moments.visible_text(answer)

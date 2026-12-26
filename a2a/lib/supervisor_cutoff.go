@@ -517,21 +517,52 @@ func (c *Client) tasksStream(ctx context.Context, stream jetstream.Stream) (jets
 // that (one written by a rolled-back dispatcher's fallback after a
 // pre-latch one), and the reading it gives, not final, is the conservative
 // one for the callers that use it (a busy count, a no-first-event notice).
+//
+// The dispatcher's hold notice is returned like any head; a caller deciding
+// whether the task has started reads past it (IsDispatcherHoldNoticeOn), as
+// the busy count does.
 func (c *Client) TaskReplayHeads(ctx context.Context, stream jetstream.Stream, addressee, taskID string) ([]ReplayHead, error) {
-	return c.taskReplayHeads(ctx, stream, addressee, taskID, false)
+	return c.taskReplayHeads(ctx, stream, addressee, taskID, false, nil)
 }
 
-// TaskReplayEmpty reports whether TaskReplayHeads would find no heads, and
-// stops at the first head it takes. The events subject is read first, so a
+// TaskReplayEmpty reports whether TaskReplayHeads would find no heads other
+// than the dispatcher's hold notice, and stops at the first such head it
+// takes. The events subject is read first, so a
 // task with a first event costs one direct get, as before the cutoff; a task
 // with none reads all three subjects, and with a cutoff, so does one whose
 // only messages are refused.
 func (c *Client) TaskReplayEmpty(ctx context.Context, stream jetstream.Stream, addressee, taskID string) (bool, error) {
-	heads, err := c.taskReplayHeads(ctx, stream, addressee, taskID, true)
+	// The dispatcher's hold notice says the task is queued, not started
+	// (#4362): a subject whose newest message is only that notice is read
+	// past, and the scan still stops at the first other head, so a task
+	// that started costs one direct get.
+	heads, err := c.taskReplayHeads(ctx, stream, addressee, taskID, true, func(h ReplayHead) bool {
+		return IsDispatcherHoldNoticeOn(h.Subject, h.Data)
+	})
 	return len(heads) == 0, err
 }
 
-func (c *Client) taskReplayHeads(ctx context.Context, stream jetstream.Stream, addressee, taskID string, first bool) ([]ReplayHead, error) {
+// IsDispatcherHoldNoticeOn is whether data, a stored envelope on subject,
+// is the dispatcher's hold notice: IsDispatcherHoldNoticeEnvelope on it.
+func IsDispatcherHoldNoticeOn(subject string, data []byte) bool {
+	env, err := ParseEnvelope(data)
+	return err == nil && IsDispatcherHoldNoticeEnvelope(subject, env)
+}
+
+// IsDispatcherHoldNoticeEnvelope is whether env, read on subject, is the
+// dispatcher's hold notice (IsDispatcherHoldNotice) on a supervisor subject,
+// the only subject class it may be on. A look-alike on an events subject,
+// which a profile worker can write for the task that it runs, is not one.
+func IsDispatcherHoldNoticeEnvelope(subject string, env *Envelope) bool {
+	if env == nil || env.Kind != KindStatusUpdate || !strings.HasSuffix(subject, "."+TaskClassSupervisor) {
+		return false
+	}
+	var s StatusUpdate
+	return json.Unmarshal(env.Payload, &s) == nil && IsDispatcherHoldNotice(env, s)
+}
+
+// skip, when set, leaves a head out before first stops the scan.
+func (c *Client) taskReplayHeads(ctx context.Context, stream jetstream.Stream, addressee, taskID string, first bool, skip func(ReplayHead) bool) ([]ReplayHead, error) {
 	stream, err := c.tasksStream(ctx, stream)
 	if err != nil {
 		return nil, err
@@ -561,7 +592,11 @@ func (c *Client) taskReplayHeads(ctx context.Context, stream jetstream.Stream, a
 		if !c.AcceptSupervisorEvent(subject, storedAt) {
 			continue
 		}
-		heads = append(heads, ReplayHead{Subject: subject, Data: data, StoredAt: storedAt})
+		h := ReplayHead{Subject: subject, Data: data, StoredAt: storedAt}
+		if skip != nil && skip(h) {
+			continue
+		}
+		heads = append(heads, h)
 		if first {
 			break
 		}

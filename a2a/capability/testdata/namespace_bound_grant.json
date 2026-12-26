@@ -1,0 +1,6 @@
+{
+  "tier": "read",
+  "scope": "project/p1/location/us-east1/cluster/prod/namespace/team-a",
+  "delegate": "dispatcher",
+  "profile": "team"
+}

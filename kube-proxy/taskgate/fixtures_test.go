@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,7 +36,8 @@ type fixture struct {
 // The gate verifies with taskcred.Verify, for the audience, the skew and the ceiling the
 // fixtures were written for, so its verdict on each is Verify's: a credential Verify
 // refuses is refused here, and one it accepts is admitted when it names a cluster and the
-// caller is the pod, profile and tier it was minted for. Where the Python verifier is
+// caller is the pod, profile and tier it was minted for. One that names a project alone
+// (#6667) is refused for every cluster. Where the Python verifier is
 // stricter than Verify (proxy_ok false beside go_ok true: a non-canonical encoding, a
 // JSON null, an extra header key), the gate follows Verify.
 func TestSharedFixtures(t *testing.T) {
@@ -87,6 +89,19 @@ func TestSharedFixtures(t *testing.T) {
 				slog.New(slog.DiscardHandler), func() time.Time { return now })
 
 			err := hook(testAttrs(testWorker, clusterID, extra, tc.Token))
+			if verr == nil && claims.Target != nil && claims.Target.IsProject() {
+				// A project target (#6667) reaches no cluster, not even one of
+				// its own project: the gate refuses the credential itself.
+				refused++
+				assertRefused(t, err, ReasonTaskCredential, tc.Token)
+				own := fmt.Sprintf(clusterIDFormat, claims.Target.Project, "us-central1", "cluster-a")
+				err = hook(testAttrs(testWorker, own, extra, tc.Token))
+				assertRefused(t, err, ReasonTaskCredential, tc.Token)
+				if !strings.Contains(err.Error(), "whose target names no cluster") {
+					t.Fatalf("a project target was refused for another reason: %v", err)
+				}
+				return
+			}
 			if verr == nil && claims.Target != nil {
 				admitted++
 				if err != nil {

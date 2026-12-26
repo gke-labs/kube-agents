@@ -24,7 +24,7 @@ variables {
 }
 
 override_data {
-  target = data.google_project.this
+  target = data.google_project.this[0]
   values = {
     number = "123456789012"
   }
@@ -545,4 +545,109 @@ run "a_source_sink_name_over_the_cap_is_refused_before_the_api_sees_it" {
   }
 
   expect_failures = [google_logging_project_sink.source_drift_audit["drift-project-2"]]
+}
+
+# A caller that turns the module's reads off and passes the numbers
+# (full-install, which reads them outside its depends_on on this module) gets
+# grants named from them and no read of its own.
+# project_number_reads.tftest.hcl in full-install pins the reason.
+run "passed_numbers_name_the_grants_and_replace_the_modules_own_reads" {
+  command = plan
+
+  variables {
+    read_project_numbers   = false
+    project_number         = "555555555555"
+    source_projects        = ["drift-project-2", "drift-project-3"]
+    source_project_numbers = { "drift-project-2" = "666666666666", "drift-project-3" = "777777777777" }
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.sink_writer.member == "serviceAccount:service-555555555555@gcp-sa-logging.iam.gserviceaccount.com" && output.sink_writer_member == google_pubsub_topic_iam_member.sink_writer.member
+    error_message = "a passed project_number must name the host grant: ${google_pubsub_topic_iam_member.sink_writer.member}"
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.source_sink_writer["drift-project-2"].member == "serviceAccount:service-666666666666@gcp-sa-logging.iam.gserviceaccount.com" && google_pubsub_topic_iam_member.source_sink_writer["drift-project-3"].member == "serviceAccount:service-777777777777@gcp-sa-logging.iam.gserviceaccount.com"
+    error_message = "a passed source number must name that project's grant: ${jsonencode(output.source_sink_writer_members)}"
+  }
+
+  assert {
+    condition     = length(data.google_project.this) == 0 && length(data.google_project.source) == 0
+    error_message = "with read_project_numbers off the module must read no number itself; a read under the caller's depends_on is what defers the member"
+  }
+}
+
+run "by_default_the_module_reads_every_number_itself" {
+  command = plan
+
+  variables {
+    project_number         = "555555555555"
+    source_projects        = ["drift-project-2"]
+    source_project_numbers = { "drift-project-2" = "666666666666" }
+  }
+
+  override_data {
+    target = data.google_project.source["drift-project-2"]
+    values = {
+      number = "777777777777"
+    }
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.sink_writer.member == "serviceAccount:service-123456789012@gcp-sa-logging.iam.gserviceaccount.com" && google_pubsub_topic_iam_member.source_sink_writer["drift-project-2"].member == "serviceAccount:service-777777777777@gcp-sa-logging.iam.gserviceaccount.com"
+    error_message = "with read_project_numbers left on, every grant must come from the module's own reads, whatever the number inputs hold: ${google_pubsub_topic_iam_member.sink_writer.member}, ${jsonencode(output.source_sink_writer_members)}"
+  }
+}
+
+run "reads_off_without_a_project_number_is_refused" {
+  command = plan
+
+  variables {
+    read_project_numbers = false
+  }
+
+  expect_failures = [google_pubsub_topic_iam_member.sink_writer]
+}
+
+# A blanked override is the documented "off" (variables.tf), so it stands in for no
+# number and is refused like a missing one, as the source grants' precondition does.
+run "reads_off_with_a_blanked_override_and_no_number_is_refused" {
+  command = plan
+
+  variables {
+    read_project_numbers          = false
+    sink_writer_identity_override = ""
+  }
+
+  expect_failures = [google_pubsub_topic_iam_member.sink_writer]
+}
+
+run "reads_off_without_a_source_project_number_is_refused" {
+  command = plan
+
+  variables {
+    read_project_numbers   = false
+    project_number         = "555555555555"
+    source_projects        = ["drift-project-2", "drift-project-3"]
+    source_project_numbers = { "drift-project-2" = "666666666666", "drift-project-3" = "" }
+  }
+
+  expect_failures = [google_pubsub_topic_iam_member.source_sink_writer["drift-project-3"]]
+}
+
+# The override names the member without a number, so it stands in for one.
+run "reads_off_with_overrides_needs_no_number" {
+  command = plan
+
+  variables {
+    read_project_numbers                  = false
+    sink_writer_identity_override         = "serviceAccount:host-writer@drift-project-1.iam.gserviceaccount.com"
+    source_projects                       = ["drift-project-2"]
+    source_sink_writer_identity_overrides = { "drift-project-2" = "serviceAccount:source-writer@drift-project-2.iam.gserviceaccount.com" }
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.sink_writer.member == "serviceAccount:host-writer@drift-project-1.iam.gserviceaccount.com" && google_pubsub_topic_iam_member.source_sink_writer["drift-project-2"].member == "serviceAccount:source-writer@drift-project-2.iam.gserviceaccount.com"
+    error_message = "with reads off, an override must name the grant without a project number: ${google_pubsub_topic_iam_member.sink_writer.member}, ${jsonencode(output.source_sink_writer_members)}"
+  }
 }

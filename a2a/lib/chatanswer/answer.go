@@ -14,10 +14,22 @@
 //   - an answer that ends by asking which of its options to take offers them
 //     as choices (answer_choices, choices.go);
 //   - one that declares its next step on a last line of its own offers that
-//     step as its one choice (next_step).
+//     step as its one choice (next_step);
+//   - one that ends, step lines aside, on a confirm marker the gateway will
+//     take from the posted text, "[confirm: <summary>]", is laid out without
+//     it and makes no choice of it, since the gateway draws the offer's
+//     Confirm control (posted_offer, PostedOffer: one finder for both). The
+//     layout can't know a task's role, so it hides the marker too where the
+//     gateway makes no offer for other reasons (a delegated child's reply, a
+//     schedule's run, the console).
 //
 // The Hermes bridge and the worker adapter both lay out their answers with
 // it, so a chat user reads the same structure from either executor.
+//
+// The package also holds the card of an alert run's triage report
+// (FromTriage, triage.go): a port of the Python side that lays out a
+// built-in alert's triage, with bounds on what becomes a button
+// (docs/designs/alert-route-chat-cards.md). No executor calls FromTriage.
 package chatanswer
 
 import (
@@ -49,6 +61,9 @@ const (
 	abbreviationTail = 16
 	// codeHold wraps a held code span's index (CODE_PLACEHOLDER's NULs).
 	codeHold = "\x00"
+	// refusedStepLead opens the line that says a step too long for a button
+	// or holding a bracket (chat_message.REFUSED_STEP_LEAD).
+	refusedStepLead = "Next step: "
 )
 
 // FromAnswer is the answer's chat message, or false when it posts as text
@@ -64,8 +79,13 @@ func ResultPart(answer string) (lib.Part, bool) { return resultChatPart(answer) 
 // (visibleText).
 func VisibleText(answer string) string { return visibleText(answer) }
 
+// ProgressText is a streamed piece as progress shows it: no step line and
+// no confirm marker at its end (progressText).
+func ProgressText(piece string) string { return progressText(piece) }
+
 // HeldStepTail splits a piece of streamed prose before a last line that
-// may still become a step line once the next piece arrives (heldStepTail).
+// may still become a step line once the next piece arrives, with any step
+// lines directly above it, up to a bounded tail (heldStepTail).
 func HeldStepTail(text string) (head, tail string) { return heldStepTail(text) }
 
 // VisibleOr is the answer as shown, or a fallback when nothing is left
@@ -97,9 +117,18 @@ func pyStrip(s string) string { return strings.TrimFunc(s, isPySpace) }
 // cap. An answer is laid out without any step-shaped line at its end
 // (visibleText), and the step it declares (nextStep) is its one choice,
 // unless it offers options, which win, or the gateway would act on the step
-// as a command, which makes it no choice.
+// as a command, which makes it no choice. A step that can be no button for
+// its length or a bracket (refusedStep) is said in words at the end of the
+// rest instead, so the offer is not lost with its line; a command word is
+// not, since saying it would invite the typed command its button was
+// refused to prevent. The confirm marker the gateway will take from the
+// posted text (PostedOffer) comes off first, wherever the step lines around
+// it are, so a step line just above or below it is still the answer's step;
+// a marker it won't take stays, as prose.
 func answerChat(answer string) (chatmsg.Message, bool) {
+	answer = withoutPostedOffer(answer)
 	_, step := nextStep(answer)
+	refused := refusedStep(answer)
 	answer = visibleText(answer)
 	headline, body := splitAnswer(answer)
 	if headline == "" {
@@ -116,8 +145,20 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 	// characters go first (chatmsg.ButtonText), so the label shows what a
 	// click sends and the command check reads that.
 	step = strings.Join(strings.Fields(chatmsg.ButtonText(step)), " ")
-	if step != "" && !chattext.IsCommand(step) {
+	switch {
+	case step == "" || chattext.IsCommand(step):
+	case chattext.IsOptionReply(step):
+		// A step that reads as a fixed option reply is no button either: a
+		// click on it would arrive as a click on an incident option, which
+		// the gateway reads against the report of the clicked message, and
+		// an answer is no report. It is said in words, as a step too long
+		// for a button is: typed, it is a reply to this answer.
+		refused = step
+	default:
 		msg.Choices = []chatmsg.Choice{{Text: step, Next: true}}
+	}
+	if refused = strings.Join(strings.Fields(chatmsg.ButtonText(refused)), " "); refused != "" && !chattext.IsCommand(refused) {
+		rest = pyStrip(rest + "\n\n" + refusedStepLead + refused)
 	}
 	switch n := runeLen(rest); {
 	case n > chatFoldTextMax:
@@ -143,7 +184,10 @@ func offerChat(msg chatmsg.Message, rest string) (chatmsg.Message, bool) {
 	}
 	for _, option := range offer.options {
 		text := clipRunes(strings.Join(strings.Fields(chatmsg.ButtonText(option.label)), " "), buttonTextMax)
-		if text == "" || chattext.IsCommand(text) {
+		// A label that reads as a fixed option reply is no button, for the
+		// reason answerChat gives for such a step, so the offer keeps the
+		// plain layout, as for a command.
+		if text == "" || chattext.IsCommand(text) || chattext.IsOptionReply(text) {
 			return chatmsg.Message{}, false
 		}
 		msg.Choices = append(msg.Choices, chatmsg.Choice{Text: text, Primary: option.primary})

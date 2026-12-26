@@ -426,7 +426,7 @@ func TestTheExecTierDropsEverySecretBackedVolume(t *testing.T) {
 	kept := map[string]bool{}
 	for _, v := range dep.Spec.Template.Spec.Volumes {
 		kept[v.Name] = true
-		if volumeHoldsSecret(v) {
+		if volumeHoldsSecret(v) && v.Name != profileIdentitiesVolumeName {
 			t.Errorf("exec pod has Secret-backed volume %s", v.Name)
 		}
 	}
@@ -448,6 +448,19 @@ func TestTheExecTierDropsEverySecretBackedVolume(t *testing.T) {
 	}
 	if !kept["credential-proxy-policy"] {
 		t.Error("exec pod lost a volume that holds no Secret")
+	}
+	// The profile identity map, which holds no credential: an exec pod
+	// verifies profile callers against it, through the file its environment
+	// names.
+	if !kept[profileIdentitiesVolumeName] {
+		t.Error("exec pod lost the profile identity map's volume")
+	}
+	mounted := false
+	for _, m := range dep.Spec.Template.Spec.Containers[0].VolumeMounts {
+		mounted = mounted || (m.Name == profileIdentitiesVolumeName && m.MountPath == profileIdentitiesDir)
+	}
+	if !mounted {
+		t.Error("the exec pod's broker does not mount the profile identity map")
 	}
 	// The minter's token is projected, not a Secret, and the exec role has no
 	// use for it; the broker keeps it.

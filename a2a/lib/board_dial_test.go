@@ -12,6 +12,7 @@ import (
 // checks every field reaches lib.Board, so a renamed json tag on either side
 // fails here rather than as an empty panel.
 func TestBoardDialFixtureLandsInEveryField(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/board_dial.json")
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +49,7 @@ func TestBoardDialFixtureLandsInEveryField(t *testing.T) {
 // session-kv's POST /v1/board/actions reads them, and that a dial action
 // sends no tasks.
 func TestBoardDialActionCarriesItsRow(t *testing.T) {
+	t.Parallel()
 	out, err := json.Marshal(BoardAction{Action: DialActionRequest, User: "U0123", By: "Jayanti",
 		Kind: "no-pdb", Environment: "dev", RepoKey: "github.com/org/infra"})
 	if err != nil {

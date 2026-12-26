@@ -75,7 +75,7 @@ case "$1 $2" in
     [ "${FAKE_MANIFEST_PRESENT:-0}" = "1" ] && { echo '{"sha":"def"}'; exit 0; }
     [ "${FAKE_MANIFEST_READ_FAILS:-0}" = "1" ] && { echo "gh: HTTP 502" >&2; exit 1; }
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
-  "api /orgs/gke-agentic/installations") exit 0 ;;
+  "api --paginate") exit 0 ;;
   "api -X") echo '{}'; exit 0 ;;
 esac
 echo "fake gh: unexpected call: $*" >&2

@@ -61,7 +61,7 @@ func grantsExactly(t *testing.T, out persona.Output, want ...string) {
 // what the older check that the persona granted Claude Code's Skill tool
 // stood for.
 func TestAShippedPersonasSkillsAreLoadable(t *testing.T) {
-	for name, dir := range map[string]string{"cluster": clusterPersonaDir, "tse": tsePersonaDir} {
+	for name, dir := range map[string]string{"cluster": clusterPersonaDir, "tse": tsePersonaDir, "project-planner": projectPlannerPersonaDir} {
 		t.Run(name, func(t *testing.T) {
 			p := load(t, dir)
 			out := renderShipped(t, p)

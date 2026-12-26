@@ -22,6 +22,7 @@ func (s *fakeSpawner) SpawnWarm(_ context.Context, name string) error {
 func (s *fakeSpawner) WarmPods(context.Context) ([]warmPod, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.warmLists++
 	if s.warmErr != nil {
 		return nil, s.warmErr
 	}
@@ -47,4 +48,10 @@ func (s *fakeSpawner) dropWarm(names ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.warm = slices.DeleteFunc(s.warm, func(p warmPod) bool { return slices.Contains(names, p.Name) })
+}
+
+func (s *fakeSpawner) warmListCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.warmLists
 }

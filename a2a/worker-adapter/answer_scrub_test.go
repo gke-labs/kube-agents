@@ -45,33 +45,48 @@ func secretManifest(t *testing.T, value string) string {
 	})
 }
 
-// toolResultLine is a harness user message carrying one tool_result whose
-// content is the given JSON (a string or a list of blocks).
+// toolResultLine is a core-agent tool_result line whose output is content:
+// a string, or a list of text blocks, joined.
 func toolResultLine(t *testing.T, content any) string {
 	t.Helper()
-	return eventLine(t, map[string]any{
-		"type": "user",
-		"message": map[string]any{"role": "user", "content": []any{map[string]any{
-			"type": "tool_result", "tool_use_id": "toolu_synthetic", "content": content,
-		}}},
-	})
+	text, ok := content.(string)
+	if !ok {
+		blocks, _ := content.([]any)
+		var parts []string
+		for _, b := range blocks {
+			if m, ok := b.(map[string]any); ok {
+				if s, ok := m["text"].(string); ok {
+					parts = append(parts, s)
+				}
+			}
+		}
+		text = strings.Join(parts, "\n")
+	}
+	return eventLine(t, map[string]any{"type": "tool_result", "id": "call_synthetic", "tool": "bash", "text": text})
 }
 
+// assistantTextLine is a core-agent text line.
 func assistantTextLine(t *testing.T, text string) string {
 	t.Helper()
-	return eventLine(t, map[string]any{"type": "assistant", "message": map[string]any{
-		"content": []any{map[string]any{"type": "text", "text": text}},
-	}})
+	return eventLine(t, map[string]any{"type": "text", "text": text})
 }
 
+// failedResultLine is a core-agent result line for a turn that ended at its
+// turn budget, with text as its partial output.
+func failedResultLine(t *testing.T, text string) string {
+	t.Helper()
+	return eventLine(t, map[string]any{"type": "result", "failed": true, "reason": "max_turns", "error": "the turn used its model calls (20)", "text": text})
+}
+
+// resultLine is a core-agent result line that completes the turn.
 func resultLine(t *testing.T, text string) string {
 	t.Helper()
-	return eventLine(t, map[string]any{"type": "result", "subtype": "success", "result": text})
+	return eventLine(t, map[string]any{"type": "result", "text": text})
 }
 
-// linesStub is a harness that reports session sessionID, reads the opening
-// prompt, and writes lines to stdout, one per line, from a file (so no shell
-// quoting touches them).
+// linesStub is a core-agent harness that reports session sessionID, reads
+// the turn's envelope, and writes lines to stdout, one per line, from a file
+// (so no shell quoting touches them).
 func linesStub(t *testing.T, sessionID string, lines ...string) []string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "lines.jsonl")
@@ -79,7 +94,7 @@ func linesStub(t *testing.T, sessionID string, lines ...string) []string {
 		t.Fatalf("write lines: %v", err)
 	}
 	return stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"`+sessionID+`"}'
+echo '{"type":"init","session":"`+sessionID+`","model":"m"}'
 read first || exit 1
 cat '`+path+`'
 `)
@@ -150,8 +165,7 @@ func TestShapeRuleCredentialIsRedactedWithNoSeenValues(t *testing.T) {
 func TestFailureEvidenceIsScrubbed(t *testing.T) {
 	_, final, res := runLines(t, "chat-heron-s3c3", "task-scrub-evidence",
 		toolResultLine(t, secretManifest(t, synthSeenValue)),
-		eventLine(t, map[string]any{"type": "result", "subtype": "error_max_turns", "is_error": true,
-			"result": "ran out of turns; the value was " + synthSeenValue}),
+		failedResultLine(t, "ran out of turns; the value was "+synthSeenValue),
 	)
 	if res.State != lib.StateFailed {
 		t.Fatalf("state %q", res.State)
@@ -180,7 +194,7 @@ func TestSeenValuesDoNotCarryIntoTheNextTask(t *testing.T) {
 dir='`+dir+`'
 n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$dir/n"
-echo '{"type":"system","subtype":"init","session_id":"sess-'"$n"'"}'
+echo '{"type":"init","session":"sess-'"$n"'","model":"m"}'
 read first || exit 1
 cat "$dir/lines.$n"
 `)
@@ -237,26 +251,6 @@ func TestUnstructuredReasoningAnswerIsWithheld(t *testing.T) {
 	}
 }
 
-// A user message whose content is a plain string decodes as no blocks rather
-// than failing the line, and toolResultRaw hands CollectToolResult a string
-// as it is and a block list as its text blocks only.
-func TestToolResultDecoding(t *testing.T) {
-	var ev harnessEvent
-	if err := json.Unmarshal([]byte(`{"type":"user","message":{"role":"user","content":"a prompt"}}`), &ev); err != nil {
-		t.Fatalf("string content: %v", err)
-	}
-	if ev.Message == nil || len(ev.Message.Content) != 0 {
-		t.Errorf("string content decoded as %+v, want no blocks", ev.Message)
-	}
-	if got := string(toolResultRaw(json.RawMessage(`"plain"`))); got != `"plain"` {
-		t.Errorf("string content = %s", got)
-	}
-	got := string(toolResultRaw(json.RawMessage(`[{"type":"text","text":"a"},{"type":"image","source":{"data":"aW1n"}},{"type":"text","text":"b"}]`)))
-	if got != `["a","b"]` {
-		t.Errorf("block content = %s, want the text blocks only", got)
-	}
-}
-
 // The stderr tail is scrubbed whole before it's cut to stderrTailBytes, so
 // a credential that the cut would split is redacted, not left as a fragment.
 func TestStderrTailIsScrubbedBeforeItIsCut(t *testing.T) {
@@ -280,10 +274,17 @@ func TestStderrTailIsScrubbedBeforeItIsCut(t *testing.T) {
 	}
 }
 
-// assistantBlockLine is an assistant message carrying one content block.
+// assistantBlockLine is the core-agent line for one model output block:
+// thinking, a tool call, or text.
 func assistantBlockLine(t *testing.T, block map[string]any) string {
 	t.Helper()
-	return eventLine(t, map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant", "content": []any{block}}})
+	switch block["type"] {
+	case "thinking":
+		return eventLine(t, map[string]any{"type": "thinking", "text": block["thinking"]})
+	case "tool_use":
+		return eventLine(t, map[string]any{"type": "tool_call", "id": block["id"], "tool": block["name"], "input": block["input"]})
+	}
+	return eventLine(t, map[string]any{"type": "text", "text": block["text"]})
 }
 
 // The model's thinking is scrubbed before it's published: a value seen in a
@@ -444,7 +445,7 @@ func TestAWithheldReasoningAnswerIsNotPublishedAsProgress(t *testing.T) {
 func TestReasoningIsNotAttachedAsPartialOutput(t *testing.T) {
 	const marker = "synthetic-reasoning-marker-0005"
 	_, final, res := runLines(t, "chat-heron-r2c2", "task-reasoning-evidence",
-		eventLine(t, map[string]any{"type": "result", "subtype": "error_max_turns", "is_error": true, "result": "thought:\n" + marker}),
+		failedResultLine(t, "thought:\n"+marker),
 	)
 	if res.State != lib.StateFailed {
 		t.Fatalf("state %q, want failed", res.State)
@@ -534,19 +535,15 @@ func TestAnActivityTitleFailsClosedOnUnplainAssignments(t *testing.T) {
 	}
 }
 
-// Every tool_result on one user message feeds the seen set, not only the
-// first: a value only the second result carried is redacted from the
-// progress and the result.
-func TestEveryToolResultOnAMessageFeedsTheSeenSet(t *testing.T) {
-	line := eventLine(t, map[string]any{
-		"type": "user",
-		"message": map[string]any{"role": "user", "content": []any{
-			map[string]any{"type": "tool_result", "tool_use_id": "toolu_a", "content": "nothing secret here"},
-			map[string]any{"type": "tool_result", "tool_use_id": "toolu_b", "content": secretManifest(t, synthSeenValue)},
-		}},
-	})
+// Every tool result of a step feeds the seen set, not only the first: a
+// value only the second of two parallel calls' results carried is redacted
+// from the progress and the result.
+func TestEveryToolResultOfAStepFeedsTheSeenSet(t *testing.T) {
 	task, _, res := runLines(t, "chat-heron-s9c9", "task-scrub-two-results",
-		line,
+		eventLine(t, map[string]any{"type": "tool_call", "id": "call_a", "tool": "bash", "input": map[string]any{"command": "echo"}}),
+		eventLine(t, map[string]any{"type": "tool_call", "id": "call_b", "tool": "bash", "input": map[string]any{"command": "kubectl get secret"}}),
+		eventLine(t, map[string]any{"type": "tool_result", "id": "call_a", "tool": "bash", "text": "nothing secret here"}),
+		eventLine(t, map[string]any{"type": "tool_result", "id": "call_b", "tool": "bash", "text": secretManifest(t, synthSeenValue)}),
 		assistantTextLine(t, "the stored value is "+synthSeenValue),
 		resultLine(t, "The database secret decodes to "+synthSeenValue+"."),
 	)

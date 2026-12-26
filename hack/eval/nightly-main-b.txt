@@ -29,11 +29,9 @@
 # Dealt on 2026-11-06 (#4238) by unit_cost_hint, largest first into the
 # shortest chain: 6600s here.
 ai-security-manual-names-reconciler
-ai-security-planted-model-audit
 autoops-warning-event-triage
 findings-decision-covers-item
 fleet-audit-on-demand-run-reports
-gitops-drift-deleted-policy-triage
 gitops-drift-out-of-band-triage
 upgrades-rollout-family-held-by-canary-gate
 # Added 2026-11-10 when the case joined the nightly (#5261): the shortest chain then.
@@ -53,3 +51,11 @@ profile-configmap-read-keeps-no-credential
 # tpu-nap-limit-unset (#2566): per-run NAP Standard cluster plus full stockout
 # audit, 1200s, into the shortest chain at the time.
 tpu-nap-limit-unset
+# Added with the case (#9093), priced at the 900s drift band: the shortest
+# chain then (main-b 9500s against main-d 10600s, main-c and main-e 11100s).
+gitops-drift-ambiguous-manager-triage
+# Added 2026-12-04 to main-d when the case joined the nightly (#6004), priced
+# at the audit band (900s); moved here when ai-security-planted-model-audit
+# (1450s) left main-b for the Validated Capabilities suite (#6005), which
+# left main-b the shortest chain (8950s against main-d 11200s).
+security-image-floating-tag-baseline

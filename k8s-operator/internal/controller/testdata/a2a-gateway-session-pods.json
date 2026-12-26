@@ -725,6 +725,16 @@
               "value": "default"
             },
             {
+              "name": "SANDBOX_MEMORY_LIMIT_BYTES",
+              "valueFrom": {
+                "resourceFieldRef": {
+                  "containerName": "worker",
+                  "resource": "limits.memory",
+                  "divisor": "0"
+                }
+              }
+            },
+            {
               "name": "KUBE_PROXY_CA_FILE",
               "value": "/var/run/secrets/kubeagents/kube-proxy-ca/ca.crt"
             }

@@ -9,14 +9,19 @@ from kube_agents_bench import inject_transport as inject
 
 
 def _fold(
-    route: str, posts: list[str], children: list[inject.ProbeChild] | None
+    route: str, posts: list[str | tuple[str, bool]], children: list[inject.ProbeChild] | None
 ) -> inject.Fold:
+    """A fold of the root's posts. A post given as ``(text, True)`` is one
+    the door marked as continuing the post before it: a chunk after the
+    first of one long message (#9076)."""
     fold = inject.Fold("root")
     fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "root"})
-    for n, text in enumerate(posts, start=2):
-        fold.apply(
-            {"seq": n, "kind": inject.ENTRY_POST, "text": text, "messageId": f"m-{n}"}
-        )
+    for n, post in enumerate(posts, start=2):
+        text, continues = post if isinstance(post, tuple) else (post, False)
+        entry: dict[str, Any] = {"seq": n, "kind": inject.ENTRY_POST, "text": text, "messageId": f"m-{n}"}
+        if continues:
+            entry[inject.ENTRY_CONTINUES_FIELD] = True
+        fold.apply(entry)
     fold.route = route
     fold.children = None if children is None else tuple(children)
     return fold
@@ -210,11 +215,11 @@ def test_a_child_s_answer_cut_inside_a_fence_or_a_table_still_matches() -> None:
         inject.ProbeChild("kid-fence", state="completed", final=True, result=fenced),
         inject.ProbeChild("kid-table", state="completed", final=True, result=table),
     ]
-    posts = [
+    posts: list[str | tuple[str, bool]] = [
         "Pods:\n```\napi-1 Running\n```",
-        "```\napi-2 Running\n```\nAll up.",
+        ("```\napi-2 Running\n```\nAll up.", True),
         "| node | ready |\n| --- | --- |\n| a | yes |\n",
-        "| node | ready |\n| --- | --- |\n| b | yes |",
+        ("| node | ready |\n| --- | --- |\n| b | yes |", True),
     ]
     sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, children))
     assert sections == [
@@ -239,6 +244,39 @@ def test_a_folded_child_s_posts_leave_the_text_by_position() -> None:
     assert harness._lift_posts("something else", posts, lifted) == "something else"
 
 
+def test_a_platform_child_whose_cards_were_found_is_left_in_the_text() -> None:
+    """The conversation's session filed cards, which only a child addressed
+    to the platform agent can have done: its result is the acknowledgement it
+    ended on, the cards carry the answer, and the acknowledgement is not a
+    delivered result. A profile's child is folded as before, and so is a
+    platform child's question."""
+    kids = [
+        inject.ProbeChild("kid-platform", addressee="platform", state="completed", final=True, result="checking 3 clusters."),
+        inject.ProbeChild("kid-profile", addressee="cost", state="completed", final=True, result="spend is flat"),
+    ]
+    posts = ["On it.", "checking 3 clusters.", "spend is flat", "More to come."]
+    fold = _fold(inject.ROUTE_SESSION, posts, kids)
+
+    sections, lifted = harness._session_child_fold(fold, cards_found=True)
+    assert sections == ["Result of delegated task kid-profile:\nspend is flat"] and lifted == {2}
+
+    # With no card found, the platform child's result is its answer.
+    sections, lifted = harness._session_child_fold(fold)
+    assert [s.partition(":")[0] for s in sections] == [
+        "Result of delegated task kid-platform",
+        "Result of delegated task kid-profile",
+    ] and lifted == {1, 2}
+
+    # A child the door named no addressee for might be the platform agent's.
+    unnamed = inject.ProbeChild("kid-unnamed", state="completed", final=True, result="checking 3 clusters.")
+    fold = _fold(inject.ROUTE_SESSION, ["checking 3 clusters."], [unnamed])
+    assert harness._session_child_fold(fold, cards_found=True) == ([], set())
+
+    asked = inject.ProbeChild("kid-ask", addressee="platform", state="input-required", question="Which cluster?")
+    fold = _fold(inject.ROUTE_SESSION, ["❓ Which cluster?"], [asked])
+    assert harness._session_child_fold(fold, cards_found=True)[0] == ["Question from delegated task kid-ask:\nWhich cluster?"]
+
+
 def test_two_children_with_the_same_answer_each_take_their_own_post() -> None:
     """Two children that returned the same text each match a post of their
     own, so both posts are lifted and both sections are kept."""
@@ -256,13 +294,79 @@ def test_a_fence_hard_cut_mid_word_still_matches() -> None:
     blob = "x" * 40
     result = f"Payload:\n```\n{blob}\n```"
     child = inject.ProbeChild("kid-1", state="completed", final=True, result=result)
-    hard_cut = [f"Payload:\n```\n{blob[:25]}\n```", f"```\n{blob[25:]}\n```"]
+    hard_cut: list[str | tuple[str, bool]] = [f"Payload:\n```\n{blob[:25]}\n```", (f"```\n{blob[25:]}\n```", True)]
     assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, hard_cut, [child])) == [
         f"Result of delegated task kid-1:\n{result}"
     ]
     two_lines = f"Log:\n```\nline one\nline two\n```"
     kid = inject.ProbeChild("kid-2", state="completed", final=True, result=two_lines)
-    line_cut = ["Log:\n```\nline one\n```", "```\nline two\n```"]
+    line_cut: list[str | tuple[str, bool]] = ["Log:\n```\nline one\n```", ("```\nline two\n```", True)]
     assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, line_cut, [kid])) == [
         f"Result of delegated task kid-2:\n{two_lines}"
     ]
+
+
+def test_a_profile_addressed_turn_folds_its_children_on_either_door() -> None:
+    """A turn addressed to a profile delegates through child tasks whatever
+    the install's front door, so its children are folded on the platform door
+    too (#7904); a platform-door turn that isn't addressed to a profile still
+    takes its sections from its cards."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="3 namespaces")
+    posts = ["3 namespaces", "There are 3 namespaces, kubeagents-system among them."]
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        sections, lifted = harness._session_child_fold(_fold(route, posts, [child]), profile=True)
+        assert sections == ["Result of delegated task kid-1:\n3 namespaces"] and lifted == {0}, route
+    assert harness._session_child_fold(_fold(inject.ROUTE_PLATFORM, posts, [child])) == ([], set())
+
+
+def test_a_profile_task_s_status_note_is_lifted_with_its_children() -> None:
+    """The working note the relay posts while a profile task's children run
+    ("ℹ️ waiting on 1 delegated task") is progress, not the answer: it leaves
+    the turn's text, so the text is the profile's own answer and the child's
+    answer is its section. It is lifted even when no child's text was shown.
+    A session-routed turn's notes are left as they were."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="3 namespaces")
+    note = "ℹ️ waiting on 1 delegated task"
+    answer = "There are 3 namespaces, kubeagents-system among them."
+    posts = [note, "3 namespaces", answer]
+    fold = _fold(inject.ROUTE_SESSION, posts, [child])
+    sections, lifted = harness._session_child_fold(fold, profile=True)
+    assert lifted == {0, 1}
+    text = harness._fold_sections(harness._lift_posts("".join(posts), posts, lifted), sections)
+    assert text.startswith(answer) and note not in text and text.count("3 namespaces") == 2
+    assert text.endswith("Result of delegated task kid-1:\n3 namespaces")
+    # No child's text shown (the gateway posted only the note and the answer).
+    shown = [note, answer]
+    sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, shown, [child]), profile=True)
+    assert sections == [] and lifted == {0}
+    assert harness._lift_posts("".join(shown), shown, lifted) == answer
+    # A session-routed turn not addressed to a profile keeps its notes.
+    _, lifted = harness._session_child_fold(fold)
+    assert lifted == {1}
+
+
+def test_only_the_working_note_is_lifted() -> None:
+    """The relay prefixes every non-final status text with "ℹ️ ", but only the
+    worker's working note is progress to drop: a steer refusal stays, as does
+    an answer that happens to open with the emoji. A profile turn that
+    delegated nothing folds nothing, notes included."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="3 namespaces")
+    posts = [
+        "ℹ️ waiting on 2 delegated tasks",
+        "ℹ️ steer refused: the task is waiting on its delegated tasks",
+        "3 namespaces",
+        "ℹ️ Summary: 3 namespaces, kubeagents-system among them.",
+    ]
+    sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
+    assert lifted == {0, 2} and len(sections) == 1
+    assert harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, []), profile=True) == ([], set())
+    # A count of any width is the note; an answer that opens with the note's
+    # words and goes on is not.
+    posts = [
+        "ℹ️ waiting on 12 delegated tasks",
+        "ℹ️ waiting on 1 delegated task, then I will summarise what came back.",
+        "3 namespaces",
+    ]
+    _, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
+    assert lifted == {0, 2}
+

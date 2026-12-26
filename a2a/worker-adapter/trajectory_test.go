@@ -326,11 +326,11 @@ func TestTheAdapterCapturesEachActivity(t *testing.T) {
 	const session, taskID = "chat-otter-c0p1", "task-capture-1"
 	submit(t, testClient(t, url), session, taskID, "list the clusters")
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-cap"}'
+echo '{"type":"init","session":"stub-cap","model":"m"}'
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"gcloud container clusters list","token":"tok-should-not-survive"}}]}}'
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/scratch/notes.md"}}]}}'
-echo '{"type":"result","subtype":"success","result":"two clusters"}'
+echo '{"type":"tool_call","tool":"bash","input":{"command":"gcloud container clusters list","token":"tok-should-not-survive"}}'
+echo '{"type":"tool_call","tool":"read_file","input":{"file_path":"/scratch/notes.md"}}'
+echo '{"type":"result","text":"two clusters"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.Trajectory = NewTrajectoryStore()
@@ -339,7 +339,7 @@ echo '{"type":"result","subtype":"success","result":"two clusters"}'
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 	}
 	got := cfg.Trajectory.Task(taskID)
-	if !got.Known || len(got.Calls) != 2 || got.Calls[0].Tool != "Bash" || got.Calls[1].Tool != "Read" {
+	if !got.Known || len(got.Calls) != 2 || got.Calls[0].Tool != "bash" || got.Calls[1].Tool != "read_file" {
 		t.Fatalf("capture = %+v", got)
 	}
 	in := string(got.Calls[0].Input)

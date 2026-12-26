@@ -500,7 +500,7 @@ class StoreStatesTest(unittest.TestCase):
             brief = json.loads((out / "brief.json").read_text())
             self.assertIsNone(brief["trend"], "every page polls brief.json; the block rides in trend.json")
             self.assertEqual(json.loads((out / "trend.json").read_text())["records"], 4)
-            self.assertEqual(sorted(p.name for p in out.iterdir()), ["brief.json", "cases.html", "data.json", "grid.html", "index.html", "nightly.html", "run.html", "store.json", "trend.html", "trend.json"])
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["brief.json", "cases.html", "data.json", "grid.html", "index.html", "nightly.html", "run.html", "store.json", "trend.html", "trend.json", "validated.html"])
             self.assertEqual(json.loads((out / "store.json").read_text())["records"][0]["case"], "case-19")
             self.assertIsNone(json.loads((without / "trend.json").read_text())["source"])
             self.assertFalse((without / "store.json").exists())

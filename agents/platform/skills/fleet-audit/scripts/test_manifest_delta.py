@@ -129,6 +129,53 @@ class DigestTest(unittest.TestCase):
         reordered["clusters"][0]["candidates"].insert(0, {"check": "x", "namespace": "", "object": "Namespace/x", "severity": "minor"})
         self.assertEqual(manifest_delta.manifest_digest(shuffled), manifest_delta.manifest_digest(reordered))
 
+    def test_a_candidates_kubeconfig_path_does_not_count(self):
+        """Some collectors put the read on the candidate itself, under the run's
+        kubeconfig path, which follows the run's Hermes home; a run under another
+        home would otherwise never be closed as unchanged."""
+
+        def with_command(command):
+            m = manifest()
+            m["clusters"][0]["candidates"][0]["command"] = command
+            return manifest_delta.manifest_digest(m)
+
+        read = "kubectl get --raw /api/v1/nodes"
+        before = with_command(f"KUBECONFIG=/opt/data/.kubeconfigs/k.yaml {read}")
+        for moved in (
+            f"KUBECONFIG=/opt/data/profiles/platform/.kubeconfigs/k.yaml {read}",
+            f"KUBECONFIG='/scratch/kube configs/k.yaml' {read}",
+        ):
+            self.assertEqual(with_command(moved), before, moved)
+        chain = "( export KUBECONFIG={}; kubectl get --raw /a; kubectl get --raw /b )"
+        self.assertEqual(with_command(chain.format("/opt/data/.kubeconfigs/k.yaml")), with_command(chain.format("/scratch/k.yaml")))
+
+    def test_a_collectors_kubeconfig_path_does_not_count(self):
+        """The commands as the collectors write them, one read and a chain, so a
+        change in how they put the kubeconfig in a command fails here."""
+        import fleet_drift
+
+        for kinds in (("nodes",), ("nodes", "pods")):
+            digests = set()
+            for home in ("/opt/data", "/opt/data/profiles/platform"):
+                m = manifest()
+                kubeconfig = f"{home}/.kubeconfigs/kubeconfig_p_seeded-c_us-central1-a.yaml"
+                m["clusters"][0]["candidates"][0]["command"] = fleet_drift.paged_command_text(kinds, kubeconfig=kubeconfig)
+                digests.add(manifest_delta.manifest_digest(m))
+            self.assertEqual(len(digests), 1, kinds)
+
+    def test_the_rest_of_a_candidates_command_counts(self):
+        """On `spot-scarcity-risk` the machine type is only in the command, and a
+        backlog on `single-zone-nodepool` only adds a read to it."""
+        self.assert_changes(
+            lambda m: m["clusters"][0]["candidates"][0].update(command="gcloud compute machine-types describe n2-standard-4"),
+            "candidate command added",
+        )
+        base = manifest()
+        base["clusters"][0]["candidates"][0]["command"] = "KUBECONFIG=/a/k.yaml gcloud x --machine-type=e2-standard-4"
+        other = copy.deepcopy(base)
+        other["clusters"][0]["candidates"][0]["command"] = "KUBECONFIG=/a/k.yaml gcloud x --machine-type=n2-standard-4"
+        self.assertNotEqual(manifest_delta.manifest_digest(other), manifest_delta.manifest_digest(base))
+
     def test_an_authoritative_impact_counts(self):
         """On a check with more than one arm the collector's impact says which arm fired,
         and on some of them nothing else does: a pool that moved from zone-locked to its
@@ -242,6 +289,19 @@ class DigestTest(unittest.TestCase):
         metric_changed = manifest(dr_region_parity=parity_block())
         metric_changed["dr_region_parity"]["findings"][0]["quota_shortfalls"][0]["metric"] = "CPUS"
         self.assertNotEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(metric_changed))
+
+    def test_dr_region_parity_notes_order_leaves_digest_unchanged(self):
+        # One shared list collects every pair's unmeasured-family notes in
+        # cluster arrival order, which the collector does not fix.
+        notes = [
+            "DR regional parity did not measure the per-family CPU quota of NodePool/a (n4-standard-8) in r1: x",
+            "DR regional parity did not measure the per-family CPU quota of NodePool/b (c4-standard-8) in r2: x",
+        ]
+        first = manifest(dr_region_parity={"notes": list(notes)})
+        reordered = manifest(dr_region_parity={"notes": list(reversed(notes))})
+        self.assertEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(reordered))
+        dropped = manifest(dr_region_parity={"notes": notes[:1]})
+        self.assertNotEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(dropped))
 
 
 class GateTest(unittest.TestCase):

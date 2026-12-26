@@ -37,6 +37,7 @@ PREBUILT = REPO / "bench" / "tf" / "prebuilt"
 PLANTS = {
     "scheduled-run-report": PREBUILT / "scheduled-run-report" / "scheduled_report.py",
     "unfinished-audit-run": PREBUILT / "unfinished-audit-run" / "run_start.py",
+    "failed-audit-run": PREBUILT / "failed-audit-run" / "failed_run.py",
     "unchanged-finding-wording": PREBUILT / "unchanged-finding-wording" / "plant.py",
     "unchanged-manifest-digest": PREBUILT / "unchanged-manifest-digest" / "plant.py",
 }
@@ -150,6 +151,7 @@ def test_load_uses_the_lookup(name, monkeypatch):
     [
         ("scheduled-run-report", ["scheduled_report.py", "seed", "compliance-audit", "eval-mark"]),
         ("unfinished-audit-run", ["run_start.py", "seed", "compliance-audit"]),
+        ("failed-audit-run", ["failed_run.py", "seed", "compliance-audit"]),
     ],
 )
 def test_main_uses_the_lookup(name, argv, monkeypatch):

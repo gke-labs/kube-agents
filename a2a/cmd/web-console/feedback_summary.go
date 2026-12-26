@@ -22,7 +22,7 @@ limitations under the License.
 // inputs the gateway does, the PlatformAgent resource and the API server's
 // /version, with the service account /api/environment reads through. It has
 // no access to the gateway's session records, so it hands the render no task
-// roll-up and the chat-turns line reads unavailable, over the render's full
+// roll-up and the gateway tasks line reads unavailable, over the render's full
 // window: the gateway's own window follows its session lifetime, which the
 // console is not told.
 //

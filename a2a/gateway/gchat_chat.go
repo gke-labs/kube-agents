@@ -42,6 +42,17 @@ const (
 	gchatChatFunction    = "kage.choice"
 	gchatChatParamReply  = "reply"
 	gchatChatParamChoice = "choice"
+	// gchatChatParamGateway marks a gateway-owned choice's button
+	// (chatmsg.Choice.Gateway, #8959): its click is the clicker's message
+	// alone, with nothing claimed or redrawn (gchat_clicks.go).
+	gchatChatParamGateway      = "gateway"
+	gchatChatParamGatewayValue = "1"
+	// gchatChatParamNewestOnly marks the button of a choice held to its
+	// thread's newest report (chatmsg.Choice.NewestOnly): the click brings
+	// the parameter back, and the click reader gives the mark to the gateway
+	// (gchat_clicks.go).
+	gchatChatParamNewestOnly      = "newest"
+	gchatChatParamNewestOnlyValue = "1"
 	// gchatChatParamHome marks a home post's choice buttons. The click's
 	// binding does not read it; new cards keep carrying it so an older
 	// gateway still binds them.
@@ -105,6 +116,9 @@ type gchatChatLayout struct {
 // An error is a message the renderer will not send -- too large for Chat, or
 // empty -- and the caller posts the fallback instead.
 func renderGchatChat(m *chatmsg.Message) (gchatChatLayout, error) {
+	if _, err := chatmsg.GatewayOwned(m.Choices); err != nil {
+		return gchatChatLayout{}, err
+	}
 	var sections []string
 	add := func(s string) {
 		if strings.TrimSpace(s) != "" {
@@ -353,7 +367,8 @@ func gchatButtonList(buttons []map[string]any) []map[string]any {
 // choice's click sends gchatChatFunction with the choice's reply (its text
 // when it has none) and index, which the adapter turns into the clicker's
 // message; a link button opens its url. The one primary entry is drawn
-// filled.
+// filled. A choice held to its thread's newest report carries one more
+// parameter, its mark (gchatChatParamNewestOnly).
 func gchatChatButtons(choices []chatmsg.Choice, links []chatmsg.Link) []map[string]any {
 	var buttons []map[string]any
 	for i, c := range choices {
@@ -362,12 +377,19 @@ func gchatChatButtons(choices []chatmsg.Choice, links []chatmsg.Link) []map[stri
 			reply = c.Text
 		}
 		b := gchatChatButton(c.Text, c.Primary)
+		params := []map[string]any{
+			{"key": gchatChatParamReply, "value": reply},
+			{"key": gchatChatParamChoice, "value": strconv.Itoa(i)},
+		}
+		if c.Gateway {
+			params = append(params, map[string]any{"key": gchatChatParamGateway, "value": gchatChatParamGatewayValue})
+		}
+		if c.NewestOnly {
+			params = append(params, map[string]any{gchatParamKey: gchatChatParamNewestOnly, gchatParamValue: gchatChatParamNewestOnlyValue})
+		}
 		b["onClick"] = map[string]any{"action": map[string]any{
-			"function": gchatChatFunction,
-			"parameters": []map[string]any{
-				{"key": gchatChatParamReply, "value": reply},
-				{"key": gchatChatParamChoice, "value": strconv.Itoa(i)},
-			},
+			"function":   gchatChatFunction,
+			"parameters": params,
 		}}
 		buttons = append(buttons, b)
 	}

@@ -28,14 +28,23 @@
 #               The soak window runs the eval cases hack/eval/sized-fleet-cases.txt
 #               lists, once each; SCALE_EVAL_CASES=false skips them
 #
+# The eval cases take the gateway's inject door, which `install` arms
+# (A2A_INJECT_BACKEND=true). SCALE_AGENT_TRANSPORT=api sends them through the legacy
+# agent API door instead, for the one night that measures the old transport against
+# the new (#10235); set it on the periodic for that night only. Any other value is a
+# setup failure. The verdict records which door the night took.
+#
 # Runs main only, as its own identity, sized-fleet-runner: never a presubmit. The
 # identity's roles on the scale project are in the design, "How the fleet is built,
 # and who may build it". A run by hand works too, from a main checkout:
 #
 #   SCALE_PROJECT_ID=<project> SCALE_FLEET_SIZE=S hack/ci-scale-nightly.sh
 #
+# hack/install-opentofu.sh installs Linux builds only, into /usr/local/bin: on a
+# Mac, or without root, put `tofu` on PATH first.
+#
 # Exit: the run's own, 0 green and 1 red; 2 is a step before the run that could not run
-# (sweep, install, up); 143 is a signal.
+# (the OpenTofu install, sweep, install, up); 143 is a signal.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,12 +54,16 @@ HOST_CLUSTER="${SCALE_HOST_CLUSTER:-scale-host}"
 HOST_LOCATION="${SCALE_HOST_LOCATION:-us-central1-c}"
 RESULTS_BUCKET="${SCALE_RESULTS_BUCKET:-}"
 EVAL_CASES="${SCALE_EVAL_CASES:-true}"
+# The door the prompts take; hack/sized_fleet.py reads it (operations.agent_transport).
+AGENT_TRANSPORT_DEFAULT="inject"
+AGENT_TRANSPORT_LEGACY="api"
+export SCALE_AGENT_TRANSPORT="${SCALE_AGENT_TRANSPORT:-$AGENT_TRANSPORT_DEFAULT}"
 # Prow sets BUILD_ID; a run by hand gets the time. Both are valid GCP label values.
 RUN_ID="nightly-${BUILD_ID:-manual-$(date -u +%Y%m%d%H%M%S)}"
 OUT="${ARTIFACTS:-$(mktemp -d)}/scale"
 # The tools the CI image lacks, each installed at a pinned version.
-TOFU_INSTALLER_URL="https://get.opentofu.org/install-opentofu.sh"
-TOFU_VERSION="1.12.6"
+# OpenTofu's pin and checksums live in the installer it runs.
+TOFU_INSTALLER="$REPO/hack/install-opentofu.sh"
 HELM_VERSION="v3.19.0"
 HELM_INSTALLER_URL="https://raw.githubusercontent.com/helm/helm/${HELM_VERSION}/scripts/get-helm-3"
 UV_VERSION="0.11.7"
@@ -67,9 +80,7 @@ log() { printf '%s ci-scale-nightly: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 ensure_tools() {
   if ! command -v tofu >/dev/null; then
     log "installing OpenTofu"
-    curl --proto '=https' --tlsv1.2 -fsSL "$TOFU_INSTALLER_URL" -o /tmp/install-opentofu.sh
-    chmod +x /tmp/install-opentofu.sh
-    /tmp/install-opentofu.sh --install-method standalone --opentofu-version "$TOFU_VERSION" >/dev/null
+    bash "$TOFU_INSTALLER" >/dev/null || exit "$EXIT_SETUP"
   fi
   if ! command -v helm >/dev/null; then
     log "installing Helm"
@@ -114,9 +125,16 @@ on_signal() {
 }
 
 main() {
+  case "$SCALE_AGENT_TRANSPORT" in
+    "$AGENT_TRANSPORT_DEFAULT" | "$AGENT_TRANSPORT_LEGACY") ;;
+    *)
+      log "SCALE_AGENT_TRANSPORT=$SCALE_AGENT_TRANSPORT: expected $AGENT_TRANSPORT_DEFAULT or $AGENT_TRANSPORT_LEGACY"
+      exit "$EXIT_SETUP"
+      ;;
+  esac
   ensure_tools
   mkdir -p "$OUT"
-  log "run $RUN_ID: size $SIZE in $PROJECT, host $HOST_CLUSTER"
+  log "run $RUN_ID: size $SIZE in $PROJECT, host $HOST_CLUSTER, prompts on the $SCALE_AGENT_TRANSPORT door"
   trap cleanup EXIT
   trap on_signal TERM INT
   fleet sweep || exit "$EXIT_SETUP"

@@ -15,73 +15,56 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona/claudecode"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
-// parityRelay is a relay both renderings accept, so every persona's MCP
+// parityRelay is a relay the rendering accepts, so every persona's MCP
 // servers are rendered.
 var parityRelay = persona.Relay{URL: "http://relay.test", Command: "/bin/relay", Args: []string{"--target", "{url}"}}
 
-// The Claude Code tool names the parity test reads, as claudecode maps the
-// neutral built-ins.
-var (
-	parityClaudeRead  = []string{"Read", "Glob", "Grep", "LS", "NotebookRead"}
-	parityClaudeShell = []string{"Bash", "BashOutput", "KillShell"}
-	parityClaudeWrite = []string{"Write", "Edit", "MultiEdit", "NotebookEdit"}
-)
-
-// grantSummary is what a worker may do, in terms both harnesses' grants
-// can be read into.
+// grantSummary is what a worker may do, in terms a persona's manifest and
+// a core-agent wire policy can both be read into.
 type grantSummary struct {
 	Read, Write, Shell, WebSearch bool
 	// MCP are "<server>.<tool>" entries, sorted.
 	MCP []string
 }
 
-// claudeGrant reads a Claude Code persona rendering's allowlist and
-// denylist. An entry it doesn't know fails the test: a new kind of grant
-// on the Claude path must be mapped for core-agent before it ships.
-func claudeGrant(t *testing.T, out persona.Output) grantSummary {
+// declaredGrant reads what a persona declares: its manifest's built-ins and
+// MCP entries, a whole server meaning its mcp.yaml include list. An entry it
+// doesn't know fails the test: a new kind of grant must be mapped for
+// core-agent before it ships. No neutral built-in writes files.
+func declaredGrant(t *testing.T, p *persona.Persona) grantSummary {
 	t.Helper()
 	var g grantSummary
-	allows := func(names []string) bool {
-		n := 0
-		for _, name := range names {
-			if slices.Contains(out.Allowed, name) {
-				n++
-			}
-		}
-		if n != 0 && n != len(names) {
-			t.Fatalf("allowlist %q grants part of %q", out.Allowed, names)
-		}
-		return n == len(names)
-	}
-	g.Read, g.Shell, g.Write = allows(parityClaudeRead), allows(parityClaudeShell), allows(parityClaudeWrite)
-	for _, a := range out.Allowed {
-		switch {
-		case slices.Contains(parityClaudeRead, a), slices.Contains(parityClaudeShell, a), slices.Contains(parityClaudeWrite, a):
-		case a == "WebSearch":
+	for _, entry := range p.Manifest.Tools {
+		switch entry {
+		case persona.ToolReadFile:
+			g.Read = true
+		case persona.ToolShell:
+			g.Shell = true
+		case persona.ToolWebSearch:
 			g.WebSearch = true
-		case a == "Skill":
-			// core-agent's skill tools are always offered with the
-			// persona's skills.
-		case strings.HasPrefix(a, "mcp__"):
-			server, tool, ok := strings.Cut(strings.TrimPrefix(a, "mcp__"), "__")
-			if !ok {
-				t.Fatalf("allowlist entry %q grants a whole MCP server; core-agent lists tools", a)
-			}
-			g.MCP = append(g.MCP, server+"."+tool)
 		default:
-			t.Fatalf("allowlist entry %q has no core-agent mapping in this test", a)
-		}
-	}
-	for _, w := range parityClaudeWrite {
-		if !g.Write && !slices.Contains(out.Disallowed, w) {
-			t.Fatalf("denylist %q doesn't refuse %s", out.Disallowed, w)
+			name, tool, scoped := strings.Cut(entry, ".")
+			server, ok := p.MCP.Servers[name]
+			if !ok {
+				t.Fatalf("manifest entry %q names no built-in and no mcp.yaml server", entry)
+			}
+			if scoped {
+				g.MCP = append(g.MCP, name+"."+tool)
+				continue
+			}
+			if len(server.Include) == 0 {
+				t.Fatalf("manifest entry %q grants all of %s; core-agent lists tools", entry, name)
+			}
+			for _, tl := range server.Include {
+				g.MCP = append(g.MCP, name+"."+tl)
+			}
 		}
 	}
 	slices.Sort(g.MCP)
+	g.MCP = slices.Compact(g.MCP)
 	return g
 }
 
@@ -142,9 +125,9 @@ func coreAgentGrant(t *testing.T, p coreagentwire.Policy, workdir string) grantS
 			t.Errorf("deny rule %q isn't a broad deny of an unregistered file or shell tool", d)
 		}
 	}
-	// A persona's shell runs any command, compound ones included, as
-	// Claude Code's Bash does (AnyShellCommand); a shell never comes
-	// without it here, nor it without a shell.
+	// A persona's shell runs any command, compound ones included
+	// (AnyShellCommand); a shell never comes without it here, nor it
+	// without a shell.
 	if g.Shell != p.AnyShellCommand {
 		t.Errorf("shell %v but any-command %v: a persona's shell runs any command", g.Shell, p.AnyShellCommand)
 	}
@@ -158,12 +141,11 @@ func coreAgentGrant(t *testing.T, p coreagentwire.Policy, workdir string) grantS
 	return g
 }
 
-// TestEveryShippedPersonaGrantsCoreAgentWhatItGrantsClaudeCode: for each
-// persona under agents/, its core-agent grant equals its Claude Code
-// grant: reads, writes, the shell, web search and every MCP tool. The
-// shell runs any command, compound ones included, as Claude Code's Bash
-// does (pinned in coreAgentGrant).
-func TestEveryShippedPersonaGrantsCoreAgentWhatItGrantsClaudeCode(t *testing.T) {
+// TestEveryShippedPersonaGrantsCoreAgentWhatItDeclares: for each persona
+// under agents/, its core-agent grant equals what its manifest declares:
+// reads, writes, the shell, web search and every MCP tool. The shell runs
+// any command, compound ones included (pinned in coreAgentGrant).
+func TestEveryShippedPersonaGrantsCoreAgentWhatItDeclares(t *testing.T) {
 	dirs, err := filepath.Glob("../../agents/*/persona")
 	if err != nil {
 		t.Fatal(err)
@@ -175,10 +157,6 @@ func TestEveryShippedPersonaGrantsCoreAgentWhatItGrantsClaudeCode(t *testing.T) 
 	for _, dir := range dirs {
 		t.Run(filepath.Base(filepath.Dir(dir)), func(t *testing.T) {
 			p, err := persona.Load(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			claude, err := claudecode.Adapter{}.Render(p, persona.Target{Relay: parityRelay})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,13 +176,13 @@ func TestEveryShippedPersonaGrantsCoreAgentWhatItGrantsClaudeCode(t *testing.T) 
 			if err := json.Unmarshal(line, &env); err != nil {
 				t.Fatal(err)
 			}
-			want, got := claudeGrant(t, claude), coreAgentGrant(t, env.Policy, workdir)
+			want, got := declaredGrant(t, p), coreAgentGrant(t, env.Policy, workdir)
 			wantMCP := make([]string, len(want.MCP))
 			for i, m := range want.MCP {
 				wantMCP[i] = strings.Replace(m, ".", "_", 1)
 			}
 			if got.Read != want.Read || got.Write != want.Write || got.Shell != want.Shell || got.WebSearch != want.WebSearch || !slices.Equal(got.MCP, wantMCP) {
-				t.Errorf("core-agent grant %+v, Claude Code grant %+v (MCP as %q)", got, want, wantMCP)
+				t.Errorf("core-agent grant %+v, declared grant %+v (MCP as %q)", got, want, wantMCP)
 			}
 			// The servers the harness starts list exactly the granted
 			// tools, so registration and the gate agree.
@@ -216,7 +194,7 @@ func TestEveryShippedPersonaGrantsCoreAgentWhatItGrantsClaudeCode(t *testing.T) 
 			}
 			slices.Sort(started)
 			if !slices.Equal(started, want.MCP) {
-				t.Errorf("rendered MCP servers list %q, Claude Code grants %q", started, want.MCP)
+				t.Errorf("rendered MCP servers list %q, the persona declares %q", started, want.MCP)
 			}
 		})
 	}
@@ -261,7 +239,7 @@ func TestAPersonaGrantThatDoesntMatchItsRenderingIsRefused(t *testing.T) {
 	if _, err := coreAgentProfileDriver(NewCoreAgentDriver(coreagentwire.Policy{}, nil), persona.Output{Allowed: []string{"shell"}}, "scratch"); err == nil {
 		t.Error("a relative workdir rendered")
 	}
-	if _, err := coreAgentProfileDriver(claudeDriver{}, persona.Output{Allowed: []string{"shell"}}, "/scratch"); err == nil {
+	if _, err := coreAgentProfileDriver(agyDriver{}, persona.Output{Allowed: []string{"shell"}}, "/scratch"); err == nil {
 		t.Error("a driver without a policy took one")
 	}
 }
@@ -310,7 +288,7 @@ echo '{"type":"result","text":"ok"}'
 	go func() {
 		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
 			Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second,
-			PersonaDir: "../../agents/cluster/persona", Harness: persona.CoreAgent, ConfigRoot: t.TempDir(),
+			PersonaDir: "../../agents/cluster/persona", Harness: persona.CoreAgent,
 			Relay: parityRelay, Workdir: "/scratch",
 		})
 	}()
@@ -345,8 +323,8 @@ echo '{"type":"result","text":"ok"}'
 func TestACoreAgentProfileWorkerWithoutAUsableGrantStops(t *testing.T) {
 	url := startServer(t)
 	for name, pw := range map[string]ProfileWorkerConfig{
-		"no persona":       {Tier: pwTier, Harness: persona.CoreAgent, ConfigRoot: t.TempDir(), Workdir: "/scratch"},
-		"relative workdir": {Tier: pwTier, PersonaDir: "../../agents/fleet-audit/persona", Harness: persona.CoreAgent, ConfigRoot: t.TempDir(), Workdir: "scratch"},
+		"no persona":       {Tier: pwTier, Harness: persona.CoreAgent, Workdir: "/scratch"},
+		"relative workdir": {Tier: pwTier, PersonaDir: "../../agents/fleet-audit/persona", Harness: persona.CoreAgent, Workdir: "scratch"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := profileWorkerConfig(t, url, stub(t, "exit 0"))

@@ -101,8 +101,8 @@ type proxyFixtureClaims struct {
 	Requester    *Requester    `json:"requester,omitempty"`
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
-	// ReportRun (#7950), omitted when the credential carries none.
-	ReportRun *ReportRun `json:"report_run,omitempty"`
+	// ChildScript (#8282), omitted when the credential carries none.
+	ChildScript string `json:"child_script,omitempty"`
 	// RepoRead (#8290), omitted when the credential does not claim it.
 	RepoRead bool `json:"repo_read,omitempty"`
 	// ReportOnly, ClaimsOnly and RepoReadOnly are Claims.ReportOnly,
@@ -111,6 +111,11 @@ type proxyFixtureClaims struct {
 	ReportOnly   bool `json:"report_only,omitempty"`
 	ClaimsOnly   bool `json:"claims_only,omitempty"`
 	RepoReadOnly bool `json:"repo_read_only,omitempty"`
+	// AuditReportRead, omitted when the credential does not claim it, and
+	// Claims.AuditReportReadOnly, which the proxy's audit_report_read_only
+	// must match.
+	AuditReportRead     bool `json:"audit_report_read,omitempty"`
+	AuditReportReadOnly bool `json:"audit_report_read_only,omitempty"`
 }
 
 // fixtureKey is a task-signing key from a fixed 32-byte seed.
@@ -269,6 +274,31 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("no target, a trigger, at a custom tier",
 		report("nightly", `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit"}`)))
 	add(refused("no target, unattended, no trigger", report("unattended", "")))
+
+	// A migrated schedule's run (#9880): a schedule/<name> trigger with no
+	// stream and no script, at the unattended tier only, beside a target. It is
+	// no report credential and never carries the unattended write permit.
+	const migratedTrigger = `{"name":"schedule/nightly-digest","origin":"migrated"}`
+	migrated := Trigger{Name: "schedule/nightly-digest", Origin: TriggerOriginMigrated}
+	migratedClaims := *wantClaims
+	migratedClaims.Tier = "unattended"
+	migratedClaims.Trigger = &migrated
+	unattendedWith := func(trigger string) string {
+		return edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"trigger":`+trigger)
+	}
+	add(proxyFixture{Name: "a migrated schedule trigger, unattended, a target", Token: unattendedWith(migratedTrigger),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &migratedClaims})
+	add(refused("a migrated schedule trigger at the read tier", withTrigger(migratedTrigger)))
+	add(refused("a migrated schedule trigger with a stream",
+		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","stream":"nightly-digest"}`)))
+	add(refused("a migrated schedule trigger with a script",
+		unattendedWith(`{"name":"schedule/nightly-digest","origin":"migrated","script":"feedback-prompt"}`)))
+	add(refused("a migrated trigger on a bare source", unattendedWith(`{"name":"stall-watch","origin":"migrated"}`)))
+	add(refused("no target, unattended, a migrated schedule trigger", report("unattended", migratedTrigger)))
+	add(refused("a requester beside a migrated schedule trigger",
+		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"trigger":`+migratedTrigger+`,"requester":{"backend":"slack","subject":"hmac:0123456789abcdef0123456789abcdef"}`)))
+	add(refused("the unattended permit, a migrated schedule trigger",
+		edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,"permits":["vcs:unattended-write"],"trigger":`+migratedTrigger)))
 
 	// Go accepts, the proxy refuses: stricter by design.
 	add(proxyFixture{Name: "a null target, unattended, a trigger",
@@ -469,6 +499,70 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a trigger origin as a number", withTrigger(`{"name":"schedule/a","origin":1}`)))
 	add(refused("an empty target field", edited(`"cluster":"cluster-a"`, `"cluster":""`)))
 
+	// A project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+	// row 2): {project} with no location or cluster key, at the read tier
+	// (a child below a scheduled run) or unattended with a builtin schedule
+	// trigger (the run's top task), and a script run's. No other key set is a target, a key that
+	// is present is never empty, and a permit never rides beside it. The
+	// release before refuses every one of these: its readers require all
+	// three keys, non-empty (test_task_credential.py holds that verdict).
+	const clusterTargetJSON = `"target":{"project":"proj-a","location":"us-central1","cluster":"cluster-a"}`
+	projectTarget := func(target string, more ...string) string {
+		return edited(append([]string{clusterTargetJSON, `"target":` + target}, more...)...)
+	}
+	projectClaims := *wantClaims
+	projectClaims.Target = &Target{Project: "proj-a"}
+	add(proxyFixture{Name: "a project target", Token: projectTarget(`{"project":"proj-a"}`), Now: fixtureNow, GoOK: true, ProxyOK: true,
+		Claims: &projectClaims})
+	projectTopClaims := projectClaims
+	projectTopClaims.Tier = ReportTier
+	projectTopClaims.Trigger = &builtin
+	add(proxyFixture{Name: "a project target, unattended, a builtin schedule trigger",
+		Token: projectTarget(`{"project":"proj-a"},"trigger":`+scheduleTrigger, `"tier":"read"`, `"tier":"unattended"`),
+		Now:   fixtureNow, GoOK: true, ProxyOK: true, Claims: &projectTopClaims})
+	projectScriptClaims := projectTopClaims
+	projectScriptClaims.Trigger = &scripted
+	add(proxyFixture{Name: "a project target, a builtin schedule trigger naming a script",
+		Token: projectTarget(`{"project":"proj-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`,
+			`"tier":"read"`, `"tier":"unattended"`),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &projectScriptClaims})
+	add(refused("a project target with a permit", projectTarget(`{"project":"proj-a"},"permits":["vcs:proposal-create"]`)))
+	add(refused("a project target with the unattended permit",
+		projectTarget(`{"project":"proj-a"},"permits":["vcs:unattended-write"],"trigger":`+scheduleTrigger)))
+	add(refused("a project target with an empty location and cluster", projectTarget(`{"project":"proj-a","location":"","cluster":""}`)))
+	add(refused("a target with a location and no cluster", projectTarget(`{"project":"proj-a","location":"us-central1"}`)))
+	add(refused("a target with a cluster and no location", projectTarget(`{"project":"proj-a","cluster":"cluster-a"}`)))
+	add(refused("a target with a location, an empty cluster key", projectTarget(`{"project":"proj-a","location":"us-central1","cluster":""}`)))
+	add(refused("a target with an empty location key, a cluster", projectTarget(`{"project":"proj-a","location":"","cluster":"cluster-a"}`)))
+	add(refused("a project target with repo_read", projectTarget(`{"project":"proj-a"},"repo_read":true`)))
+	add(refused("a target with no project", projectTarget(`{"location":"us-central1","cluster":"cluster-a"}`)))
+	add(refused("a project target with an empty project", projectTarget(`{"project":""}`)))
+	add(refused("an empty target object", projectTarget(`{}`)))
+	add(refused("a project target with a null location", projectTarget(`{"project":"proj-a","location":null}`)))
+	add(refused("a project target on the nats audience",
+		projectTarget(`{"project":"proj-a"}`, `"aud":"credential-proxy"`, `"aud":"nats"`)))
+
+	// A namespace target (#3009, docs/designs/profile-namespace-bound.md):
+	// the three keys of a cluster target with the key namespace beside them,
+	// and the near shapes. Neither verifier knows the key, and both refuse a
+	// key that comes twice, which is the reason for the duplicate, so both
+	// refuse every one of these. The last case differs from "a builtin
+	// schedule trigger naming a script", which both accept, by the key alone.
+	// A later change makes the four-key target valid; the names stay.
+	add(refused("a namespace target",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with no location and no cluster", projectTarget(`{"project":"proj-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with an empty namespace",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`)))
+	add(refused("a namespace target with a null namespace",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`)))
+	add(refused("a namespace target with a case-variant namespace key",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`)))
+	add(refused("a namespace target with a duplicate namespace key",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`)))
+	add(refused("a namespace target, a builtin schedule trigger naming a script",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`)))
+
 	// The run claims (#4685, Track 7): optional, read by both verifiers, and
 	// refused when present and malformed.
 	withRun := func(claims string) string { return edited(trig, trig+claims) }
@@ -542,55 +636,59 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a requester on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+requesterJSON)))
 	add(refused("a scheduled run on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+scheduledJSON)))
 
-	// The report run (#7950): optional, read by both verifiers, standing
-	// alone, and refused when present and malformed. Nothing mints it yet.
+	// The report run (#7950) was read and never minted, and the broker now
+	// computes the run's declared-intent record itself: it is no claim, so
+	// both verifiers refuse a credential carrying it, as any unknown key.
 	reportRunJSON := `"report_run":{"task":"task-0123456789abcdef0123456789abcdef","stream":"compliance-audit"}`
-	reportRun := ReportRun{Task: "task-0123456789abcdef0123456789abcdef", Stream: "compliance-audit"}
-	reportRunClaims := *wantClaims
-	reportRunClaims.ReportRun = &reportRun
-	add(proxyFixture{Name: "a report run alone", Token: withRun(`,` + reportRunJSON),
-		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &reportRunClaims})
-	mintedReportRun, err := Mint(kp, Claims{
+	add(refused("a report run alone", withRun(`,`+reportRunJSON)))
+	add(refused("a null report run", withRun(`,"report_run":null`)))
+
+	// The child script (#8282): optional, read by both verifiers, only at
+	// the read tier, never beside a trigger or interactive, and refused when
+	// present and malformed or empty. The dispatcher mints it on a script
+	// child's credential.
+	childScriptJSON := `"child_script":"drift-record"`
+	childScriptClaims := *wantClaims
+	childScriptClaims.ChildScript = "drift-record"
+	add(proxyFixture{Name: "a child script alone", Token: withRun(`,` + childScriptJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &childScriptClaims})
+	mintedChildScript, err := Mint(kp, Claims{
 		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
 		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
-		Expires: mintNow.Add(10 * time.Minute), Target: &fixtureTarget, ReportRun: &reportRun,
+		Expires: mintNow.Add(10 * time.Minute), Target: &fixtureTarget, ChildScript: "drift-record",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mintedReportRunClaims := mintedClaims
-	mintedReportRunClaims.ReportRun = &reportRun
-	add(proxyFixture{Name: "a report run minted by taskcred.Mint", Token: mintedReportRun, Now: mintNow.Unix(), GoOK: true, ProxyOK: true, Claims: &mintedReportRunClaims})
-	add(proxyFixture{Name: "a null report run", Token: withRun(`,"report_run":null`), Now: fixtureNow, GoOK: true})
-	// Beside a permit: no rule pairs them, so both verifiers take it.
-	reportRunPermitClaims := reportRunClaims
-	reportRunPermitClaims.Permits = []Permit{PermitVCSProposalCreate}
-	add(proxyFixture{Name: "a report run with a permit", Token: withRun(`,` + reportRunJSON + `,"permits":["vcs:proposal-create"]`),
-		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &reportRunPermitClaims})
+	mintedChildScriptClaims := mintedClaims
+	mintedChildScriptClaims.ChildScript = "drift-record"
+	add(proxyFixture{Name: "a child script minted by taskcred.Mint", Token: mintedChildScript, Now: mintNow.Unix(), GoOK: true, ProxyOK: true, Claims: &mintedChildScriptClaims})
+	// Beside a requester (a person's chain, not their own turn): no rule
+	// pairs them, so both verifiers take it.
+	childScriptRequesterClaims := childScriptClaims
+	childScriptRequesterClaims.Requester = &Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	add(proxyFixture{Name: "a child script with a requester", Token: withRun(`,` + childScriptJSON + `,` + requesterJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &childScriptRequesterClaims})
 	for _, c := range []struct{ name, claims string }{
-		{"a report run with a trigger", `,` + reportRunJSON + `,` + scheduleTriggerJSON},
-		{"a report run with a requester", `,` + reportRunJSON + `,` + requesterJSON},
-		{"a report run with interactive", `,` + reportRunJSON + `,` + requesterJSON + `,"interactive":true`},
-		{"a report run with a scheduled run", `,` + reportRunJSON + `,` + scheduledJSON},
-		{"a report run with a dotted task", `,"report_run":{"task":"task.1","stream":"compliance-audit"}`},
-		{"a report run with no task", `,"report_run":{"stream":"compliance-audit"}`},
-		{"a report run with an uppercase stream", `,"report_run":{"task":"task-1","stream":"Compliance-audit"}`},
-		{"a report run with no stream", `,"report_run":{"task":"task-1"}`},
-		{"a report run with a slashed stream", `,"report_run":{"task":"task-1","stream":"a/b"}`},
-		{"a report run task as a number", `,"report_run":{"task":1,"stream":"compliance-audit"}`},
-		{"a report run with an unknown key", `,"report_run":{"task":"task-1","stream":"compliance-audit","key":"x"}`},
-		{"a report run with a case-variant key", `,"report_run":{"Task":"task-1","stream":"compliance-audit"}`},
-		{"a case-variant report_run claim", `,"Report_Run":{"task":"task-1","stream":"compliance-audit"}`},
-		{"a camelCase reportRun claim", `,"reportRun":{"task":"task-1","stream":"compliance-audit"}`},
-		{"a report run that is a string", `,"report_run":"task-1"`},
-		{"a duplicate report run", `,` + reportRunJSON + `,` + reportRunJSON},
-		{"a report run with a duplicate task", `,"report_run":{"task":"task-1","task":"task-2","stream":"compliance-audit"}`},
+		{"an empty child script", `,"child_script":""`},
+		{"a null child script", `,"child_script":null`},
+		{"a child script with a trigger", `,` + childScriptJSON + `,` + scheduleTriggerJSON},
+		{"a child script with interactive", `,` + childScriptJSON + `,` + requesterJSON + `,"interactive":true`},
+		{"a child script with a report run", `,` + childScriptJSON + `,` + reportRunJSON},
+		{"a child script that is a path", `,"child_script":"../drift-record"`},
+		{"a dotted child script", `,"child_script":"drift.record"`},
+		{"an uppercase child script", `,"child_script":"Drift-record"`},
+		{"a child script that is a number", `,"child_script":1`},
+		{"a child script that is an object", `,"child_script":{"name":"drift-record"}`},
+		{"a case-variant child_script claim", `,"Child_Script":"drift-record"`},
+		{"a camelCase childScript claim", `,"childScript":"drift-record"`},
+		{"a duplicate child script", `,` + childScriptJSON + `,"child_script":"retro-review"`},
 	} {
 		add(refused(c.name, withRun(c.claims)))
 	}
-	add(refused("a report run at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+reportRunJSON)))
-	add(refused("a report run on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+reportRunJSON)))
-	add(refused("no target and a report run", edited(trig, `,`+reportRunJSON)))
+	add(refused("a child script at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+childScriptJSON)))
+	add(refused("a child script on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+childScriptJSON)))
+	add(refused("no target and a child script", edited(trig, `,`+childScriptJSON)))
 
 	// A claims-only credential (#5624): no target, a requester and
 	// interactive, nothing else, at any tier but the report tier. Both
@@ -640,7 +738,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	// A repository-read credential (#8290): no target, repo_read true, no
 	// permit, trigger, interactive or run claim, at any tier but the report
 	// tier; a requester may come with it. Both verifiers take it, and neither
-	// reads it as a report or claims-only credential. Nothing mints it yet.
+	// reads it as a report or claims-only credential. The dispatcher mints it
+	// for an opted-in profile's read-tier task naming no cluster.
 	repoRead := func(tier, claims string) string {
 		edits := []string{trig, `,"repo_read":true` + claims}
 		if tier != "read" {
@@ -680,6 +779,9 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		{"a repository-read credential with interactive", repoRead("read", `,`+requesterJSON+`,"interactive":true`)},
 		{"a repository-read credential with a scheduled run", repoRead("read", `,`+scheduledJSON)},
 		{"a repository-read credential with a report run", repoRead("read", `,`+reportRunJSON)},
+		// A script child is held to its cluster; a repository-read
+		// credential names none (#8282, #8290).
+		{"a repository-read credential with a child script", repoRead("read", `,`+childScriptJSON)},
 		{"a repository-read credential at the report tier", repoRead(ReportTier, "")},
 		{"a repository-read credential at the report tier with a trigger", repoRead(ReportTier, `,`+scheduleTriggerJSON)},
 		{"a repository-read credential with a target", withRun(`,"repo_read":true`)},
@@ -694,6 +796,65 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 			edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, `,"repo_read":true`)},
 	} {
 		add(refused(c.name, c.token))
+	}
+
+	// An audit-report-read credential
+	// (docs/designs/platform-as-profile-persona.md row 12): no target,
+	// audit_report_read true, at the read tier, with no permit, trigger,
+	// interactive, scheduled run, child script or repo_read; a requester may
+	// come with it. Both verifiers take it, and neither reads it as a report,
+	// claims-only or repository-read credential. Nothing mints it in this
+	// release (Mint refuses it), so no case here is minted by taskcred.Mint.
+	auditReportRead := func(tier, claims string) string {
+		edits := []string{trig, `,"audit_report_read":true` + claims}
+		if tier != AuditReportReadTier {
+			edits = append(edits, `"tier":"read"`, `"tier":"`+tier+`"`)
+		}
+		return edited(edits...)
+	}
+	auditReportReadClaims := *wantClaims
+	auditReportReadClaims.Target, auditReportReadClaims.AuditReportRead, auditReportReadClaims.AuditReportReadOnly = nil, true, true
+	add(proxyFixture{Name: "an audit-report-read credential: audit_report_read, no target", Token: auditReportRead(AuditReportReadTier, ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &auditReportReadClaims})
+	auditReportReadRequesterClaims := auditReportReadClaims
+	auditReportReadRequesterClaims.Requester = &requester
+	add(proxyFixture{Name: "an audit-report-read credential with a requester", Token: auditReportRead(AuditReportReadTier, `,`+requesterJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &auditReportReadRequesterClaims})
+	for _, c := range []struct{ name, token string }{
+		{"an audit-report-read credential at a custom tier", auditReportRead("nightly", "")},
+		{"an audit-report-read credential at the report tier", auditReportRead(ReportTier, "")},
+		{"an audit-report-read credential at the report tier with a trigger", auditReportRead(ReportTier, `,`+scheduleTriggerJSON)},
+		{"an audit-report-read credential with a write permit", auditReportRead(AuditReportReadTier, `,"permits":["vcs:proposal-create"]`)},
+		{"an audit-report-read credential with the unattended write permit", auditReportRead(AuditReportReadTier, `,"permits":["vcs:unattended-write"]`)},
+		{"an audit-report-read credential with a trigger", auditReportRead(AuditReportReadTier, `,`+scheduleTriggerJSON)},
+		{"an audit-report-read credential with interactive", auditReportRead(AuditReportReadTier, `,`+requesterJSON+`,"interactive":true`)},
+		{"an audit-report-read credential with a scheduled run", auditReportRead(AuditReportReadTier, `,`+scheduledJSON)},
+		{"an audit-report-read credential with a report run", auditReportRead(AuditReportReadTier, `,`+reportRunJSON)},
+		{"an audit-report-read credential with a child script", auditReportRead(AuditReportReadTier, `,`+childScriptJSON)},
+		{"an audit-report-read credential claiming repo_read", auditReportRead(AuditReportReadTier, `,"repo_read":true`)},
+		{"an audit-report-read credential with a target", withRun(`,"audit_report_read":true`)},
+		{"a project target with audit_report_read", projectTarget(`{"project":"proj-a"},"audit_report_read":true`)},
+		{"audit_report_read false", edited(trig, `,"audit_report_read":false`)},
+		{"audit_report_read null", edited(trig, `,"audit_report_read":null`)},
+		{"audit_report_read as a string", edited(trig, `,"audit_report_read":"true"`)},
+		{"audit_report_read as a number", edited(trig, `,"audit_report_read":1`)},
+		{"a case-variant audit_report_read claim", edited(trig, `,"Audit_Report_Read":true`)},
+		{"a camelCase auditReportRead claim", edited(trig, `,"auditReportRead":true`)},
+		{"a duplicate audit_report_read", auditReportRead(AuditReportReadTier, `,"audit_report_read":true`)},
+		{"an audit-report-read credential on the nats audience",
+			edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, `,"audit_report_read":true`)},
+	} {
+		add(refused(c.name, c.token))
+	}
+	// Go reads a null object claim as none, as on each other shape; the
+	// proxy refuses a null.
+	for _, c := range []struct{ name, claims string }{
+		{"an audit-report-read credential with a null target", `,"target":null`},
+		{"an audit-report-read credential with a null trigger", `,"trigger":null`},
+		{"an audit-report-read credential with a null scheduled run", `,"scheduled_run":null`},
+		{"an audit-report-read credential with a null requester", `,"requester":null`},
+	} {
+		add(proxyFixture{Name: c.name, Token: auditReportRead(AuditReportReadTier, c.claims), Now: fixtureNow, GoOK: true})
 	}
 
 	return proxyFixtureFile{
@@ -775,10 +936,11 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				(got.Requester == nil) != (w.Requester == nil) || (got.Requester != nil && *got.Requester != *w.Requester) ||
 				got.Interactive != w.Interactive ||
 				(got.ScheduledRun == nil) != (w.ScheduledRun == nil) || (got.ScheduledRun != nil && *got.ScheduledRun != *w.ScheduledRun) ||
-				(got.ReportRun == nil) != (w.ReportRun == nil) || (got.ReportRun != nil && *got.ReportRun != *w.ReportRun) ||
+				got.ChildScript != w.ChildScript ||
 				!slices.Equal(got.Permits, w.Permits) ||
-				got.RepoRead != w.RepoRead ||
-				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly || got.RepoReadOnly() != w.RepoReadOnly {
+				got.RepoRead != w.RepoRead || got.AuditReportRead != w.AuditReportRead ||
+				got.ReportOnly(nil) != w.ReportOnly || got.ClaimsOnly(nil) != w.ClaimsOnly || got.RepoReadOnly(nil) != w.RepoReadOnly ||
+				got.AuditReportReadOnly() != w.AuditReportReadOnly {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}
 		}

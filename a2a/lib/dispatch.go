@@ -53,10 +53,19 @@ const ProfileLeaseRefusedPod = "_refused"
 
 // DispatcherSession is the `from.session` of the terminals the profile
 // dispatcher writes on a profile task's `…supervisor` subject (a refusal at
-// admission, a lease or deadline failure). A consumer that names its
+// admission, a lease or deadline failure), and of its hold notice there. A consumer that names its
 // supervisor (AgreementPolicy.Supervisor) lists it in OtherSupervisors to
 // read them.
 const DispatcherSession = "dispatcher"
+
+// IsDispatcherHoldNotice is whether s, on env, is the profile dispatcher's
+// hold notice: the one non-final status a supervisor subject carries, a
+// submitted status from DispatcherSession saying the task is held queued
+// (#4362). A reader that decides a task never started, or never sent its
+// first event, reads past it: the task is still queued, not started.
+func IsDispatcherHoldNotice(env *Envelope, s StatusUpdate) bool {
+	return env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted
+}
 
 // DispatchSubject is where the dispatcher hands a task to one worker pod of
 // a (profile, tier) pool.
@@ -158,8 +167,8 @@ type DispatchMessage struct {
 	Reason string `json:"reason,omitempty"`
 	// TaskCredential and ProxyToken are the task's own credentials (#3889,
 	// a2a/taskcred), minted for the confirmed pod. A confirm only, and only
-	// when the dispatcher has a task-signing key; without them the worker
-	// keeps its pod-level grants. TaskCredential (audience nats) is what the
+	// when the dispatcher has a task-signing key; without TaskCredential the
+	// worker runs no task. TaskCredential (audience nats) is what the
 	// worker presents on its task connection to the bus. ProxyToken
 	// (audience credential-proxy) confines the task to the cluster the
 	// dispatcher checked at admission. A task that names no cluster gets
@@ -168,7 +177,11 @@ type DispatchMessage struct {
 	// routes (#5619), and a top-level interactive turn whose run claims the
 	// verifier checked, which gets a claims-only credential with no target,
 	// carrying its requester and interactive, that grants nothing (#5624,
-	// taskcred.Claims.ClaimsOnly). Both name the task, its profile and tier, the pod and its UID,
+	// taskcred.Claims.ClaimsOnly), and a read-tier task of a profile that set
+	// spec.repositoryReads, which gets a repository-read credential with no
+	// target that the broker holds to the version-control read verbs (#8290,
+	// taskcred.Claims.RepoRead) and takes precedence over the claims-only
+	// one. Each names the task, its profile and tier, the pod and its UID,
 	// and expire at the task's deadline plus a clock-skew allowance, never
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`
@@ -230,6 +243,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.
@@ -256,6 +276,13 @@ type LeaseRenewal struct {
 	// still gets a lease-expired terminal, which the fold drops as a write
 	// after the final event.)
 	Final bool `json:"final,omitempty"`
+	// State is the terminal state the worker says it published, on its
+	// final renewal only: the worker's own word, which the dispatcher counts
+	// under a label that says so and nothing else reads (no alert, no gate,
+	// no breaker: docs/designs/profile-pod-telemetry.md, the row "Metrics").
+	// Optional in both directions: a worker that predates it sends none, and
+	// a dispatcher that predates it ignores it, so it is never validated.
+	State TaskState `json:"state,omitempty"`
 }
 
 // Validate reports whether r names a task.
@@ -301,6 +328,11 @@ type LeaseRecord struct {
 	// ends (#5646). A record from a dispatcher that predates the field
 	// leaves it unset; such a task ran on a Job only at an unattended tier.
 	OnJob bool `json:"onJob,omitempty"`
+	// ScriptShare says the task held a slot of the script share (#9351), so
+	// a restarted dispatcher that re-adopts it counts it there again, not on
+	// the ceiling. A record from a dispatcher that predates the field leaves
+	// it unset, and its task counts on the ceiling, as before.
+	ScriptShare bool `json:"scriptShare,omitempty"`
 }
 
 // Finished reports whether the record is a tombstone.
@@ -387,6 +419,13 @@ type DispatchConfig struct {
 	Ceiling            int `json:"ceiling"`
 	InteractiveReserve int `json:"interactiveReserve"`
 	ChildReserve       int `json:"childReserve"`
+	// ScriptReserve is the script share (#9351): slots outside the ceiling
+	// that only a top-level script run (a trigger naming a profile script,
+	// which runs no model) takes. While it is above 0 a script run waits for
+	// it and never takes a ceiling slot, so helper scripts can't hold the
+	// shared slots scheduled model runs need. 0, or absent (an older
+	// operator's config), keeps a script run on the ceiling's shared slots.
+	ScriptReserve int `json:"scriptReserve,omitempty"`
 	// The intervals; see DispatchMessage and LeaseRecord.
 	LeaseSeconds         int `json:"leaseSeconds"`
 	RenewSeconds         int `json:"renewSeconds"`
@@ -537,11 +576,39 @@ type DispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []ProfileParameter `json:"parameters,omitempty"`
+	// Pinned says the profile is pinned to one cluster (spec.clusterRef):
+	// the gateway sets its tasks' three target parameters from the pin
+	// whatever its card declares, so a pinned profile keeps its cluster
+	// target even when it declares project alone (#6667,
+	// docs/designs/profile-reads-with-no-cluster.md rows 3 and 4). Omitted
+	// when false, and ignored by a dispatcher from before it, which decodes
+	// the config without refusing unknown fields.
+	Pinned bool `json:"pinned,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The dispatcher reads it into the line and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a line
+	// with another mark decodes, and Validate does not refuse it, so one such
+	// line does not hold the whole config.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Scripts are the helper scripts the profile allowlists
 	// (spec.scripts, #5622). The dispatcher refuses a submission naming a
 	// script not listed here. A script-run task's path comes from here,
 	// never from the task.
 	Scripts []DispatchScript `json:"scripts,omitempty"`
+	// RepositoryReads is the profile's spec.repositoryReads (#8290): its
+	// read-tier tasks that name no cluster and carry no trigger are minted a
+	// repository-read credential (taskcred.Claims.RepoRead), which the
+	// broker admits to the version-control read verbs alone. False, they are
+	// minted none, as before.
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
+	// ScriptsOnly, set, makes the profile take script-run tasks alone
+	// (spec.scriptsOnly, #5622): the dispatcher refuses a submission whose
+	// trigger names no script and that carries no child script. The
+	// gateway refuses the same first, from the card; this holds one an
+	// older gateway sent. An older dispatcher ignores the field and admits
+	// it, as it does today.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// JobTemplateRef says which rendering of the profile's own
 	// DispatchJobTemplates in the profile namespace holds its Job template.
 	// The operator writes those objects, the admission policy's params,
@@ -605,7 +672,21 @@ type DispatchScript struct {
 	Name           string `json:"name"`
 	Path           string `json:"path"`
 	TimeoutSeconds int    `json:"timeoutSeconds"`
+	// Bus is the AgentProfile's spec.scripts[].bus (#9951): the worker hands
+	// the script its own bus connection settings (ScriptBusProfile's ScriptBusTier only).
+	// Omitted when false. A dispatcher or worker from before it drops the
+	// field, so the script gets no bus settings: it fails closed.
+	Bus bool `json:"bus,omitempty"`
 }
+
+// ScriptBusProfile and ScriptBusTier are the one profile and tier whose
+// scripts may be handed the bus (#9951): the auth callout grants the
+// decision-memory curator's subjects to those pods alone
+// (authcallout.helpersCuratorProfile and helpersCuratorTier).
+const (
+	ScriptBusProfile = "helpers"
+	ScriptBusTier    = "unattended"
+)
 
 // DrainingTier is one tier a live profile drains, until Until.
 type DrainingTier struct {
@@ -651,6 +732,10 @@ type DispatchDurable struct {
 // without overflow.
 const MaxDispatchSeconds = math.MaxInt32
 
+// MaxScriptReserve bounds DispatchConfig.ScriptReserve, as the PlatformAgent
+// CRD bounds spec.harness.tuning.profiles.scriptReserve.
+const MaxScriptReserve = 100
+
 // Validate reports the first way c can't be dispatched on, or nil. The
 // operator renders only configs that pass; the dispatcher checks again and
 // keeps its last good config rather than run on a broken one.
@@ -662,6 +747,8 @@ func (c DispatchConfig) Validate() error {
 		return fmt.Errorf("dispatch config: ceiling %d", c.Ceiling)
 	case c.ChildReserve < 0 || c.InteractiveReserve < 0 || c.ChildReserve+c.InteractiveReserve > max(0, c.Ceiling-1):
 		return fmt.Errorf("dispatch config: childReserve %d and interactiveReserve %d must leave a slot of ceiling %d reserved for neither", c.ChildReserve, c.InteractiveReserve, c.Ceiling)
+	case c.ScriptReserve < 0 || c.ScriptReserve > MaxScriptReserve:
+		return fmt.Errorf("dispatch config: scriptReserve %d is not between 0 and %d", c.ScriptReserve, MaxScriptReserve)
 	case c.RenewSeconds <= 0 || c.LeaseSeconds < 3*c.RenewSeconds:
 		return fmt.Errorf("dispatch config: lease %ds must be at least three renewals of %ds", c.LeaseSeconds, c.RenewSeconds)
 	case c.RestartGraceSeconds < 2*c.RenewSeconds:

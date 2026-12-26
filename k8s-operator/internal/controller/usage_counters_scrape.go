@@ -123,6 +123,20 @@ const (
 	// autonomousNegativeFeedbackTotal, each summed over the family's other
 	// labels and never into the answer counters (a2a/gateway/metrics.go).
 	a2aPostFeedbackSeries = "kubeagents_a2a_gateway_post_feedback_total"
+	// a2aEventReportsSeries is the A2A gateway's count of event trigger
+	// reports settled after their record write succeeded, by trigger and
+	// status (a2a/gateway/metrics.go). Under trigger event-watcher/ccc-stockout,
+	// status posted feeds stockoutReportsPostedTotal and status local plus
+	// stored_no_home feed stockoutReportsStoredNoHomeTotal; post_failed,
+	// post_unknown, silent, no_delivery, other and all other triggers are
+	// excluded from both.
+	a2aEventReportsSeries      = "kubeagents_a2a_gateway_event_reports_total"
+	a2aEventTriggerLabel       = "trigger"
+	a2aEventStatusLabel        = "status"
+	a2aTriggerCCCStockout      = "event-watcher/ccc-stockout"
+	a2aEventStatusPosted       = "posted"
+	a2aEventStatusLocal        = "local"
+	a2aEventStatusStoredNoHome = "stored_no_home"
 	// a2aMessagesInboundSeries is the A2A gateway's counter of the chat
 	// messages it accepted as turns, by platform: the same counter on a
 	// next-mode install, where Chat ingress is the A2A gateway's rather than
@@ -196,6 +210,7 @@ const (
 	vcsTouchesSeries            = "kubeagents_vcs_proposal_touches"
 	vcsTouchesPerProposalSeries = "kubeagents_vcs_proposal_touches_per_proposal"
 	vcsProposalsIgnoredSeries   = "kubeagents_vcs_proposals_ignored"
+	vcsStockoutProposalsSeries  = "kubeagents_vcs_stockout_proposals"
 	vcsReadingsAgeSeries        = "kubeagents_vcs_readings_age_seconds"
 	// The same sweep's report of the forges the managed repositories live on,
 	// by provider: whether every repository answered, the repositories by
@@ -209,6 +224,28 @@ const (
 	vcsForgeCheckedAgeSeries   = "kubeagents_vcs_forge_checked_age_seconds"
 	// vcsProviderLabel names the forge on those three and on vcsRequestsSeries.
 	vcsProviderLabel = "provider"
+	// The broker's pace series (forge_budget.Pace), for a forge that reports
+	// no request quota and is paced at the figure the broker assumes: how long
+	// the budget has watched, the figure by where it came from, the managed
+	// repositories on the forge and the figure they need, the forge's
+	// rate-limit refusals in the last hour, and the two warnings as 0 or 1.
+	// They set the ForgePaceBehind and ForgePaceRefused conditions
+	// (usage_forge_pace.go) and project to no status.usage field.
+	vcsForgePaceWatchedSeries      = "kubeagents_vcs_forge_pace_watched_seconds"
+	vcsForgePaceCallsSeries        = "kubeagents_vcs_forge_pace_calls_per_hour"
+	vcsForgePaceRepositoriesSeries = "kubeagents_vcs_forge_pace_repositories"
+	vcsForgePaceNeededSeries       = "kubeagents_vcs_forge_pace_needed_calls_per_hour"
+	vcsForgePaceRefusalsSeries     = "kubeagents_vcs_forge_pace_refusals"
+	vcsForgePaceWarningSeries      = "kubeagents_vcs_forge_pace_warning"
+	// The labels of the figure's and the warning's series, and their values.
+	vcsPaceSourceLabel      = "source"
+	vcsPaceSourceDefault    = "default"
+	vcsPaceSourceConfigured = "configured"
+	vcsPaceWarningLabel     = "warning"
+	vcsPaceWarningBehind    = "behind"
+	vcsPaceWarningRefused   = "refused"
+	// vcsPaceWarningRaised is the warning gauge's value while it is raised.
+	vcsPaceWarningRaised = 1
 	// The connection states of vcsForgeRepositoriesSeries's state label
 	// (vcs_readings.CONNECTION_STATES), worst first as the broker orders them.
 	vcsConnectionUnauthorized = "unauthorized"
@@ -245,6 +282,17 @@ const (
 	// at clusterUpMonitored the clusters monitored.
 	clusterUpSeries    = "k8s_event_watcher_cluster_up"
 	clusterUpMonitored = 1
+	// Fleet-shape gauges exported by k8s-event-watcher (fleetshape.go), read
+	// alongside cluster_up into usageFleetShape once at least one cluster is
+	// counted (fleetShapeClustersSeries{outcome="counted"} > 0).
+	fleetNodesSeries          = "k8s_event_watcher_fleet_nodes"
+	fleetNodePoolsSeries      = "k8s_event_watcher_fleet_node_pools"
+	fleetControllersSeries    = "k8s_event_watcher_fleet_controllers"
+	fleetPodsSeries           = "k8s_event_watcher_fleet_pods"
+	fleetMaxClusterPodsSeries = "k8s_event_watcher_fleet_max_cluster_pods"
+	fleetShapeClustersSeries  = "k8s_event_watcher_fleet_shape_clusters"
+	fleetShapeOutcomeLabel    = "outcome"
+	fleetShapeOutcomeCounted  = "counted"
 	// watchSetReadySeries is 0 while buildWatchSet is assembling the initial
 	// watch set and watchSetReadyDone once every initial cluster's cluster_up
 	// series is published. A value below watchSetReadyDone suppresses
@@ -487,6 +535,16 @@ func usageSeriesFor(counter string) (family string, filter usageLabelFilter) {
 		return a2aPostFeedbackSeries, usageLabelFilter{a2aRatingLabel: {a2aRatingDown: true}}
 	case usageCounterAutonomousPositiveFeedback:
 		return a2aPostFeedbackSeries, usageLabelFilter{a2aRatingLabel: {a2aRatingUp: true}}
+	case usageCounterStockoutReportsPosted:
+		return a2aEventReportsSeries, usageLabelFilter{
+			a2aEventTriggerLabel: {a2aTriggerCCCStockout: true},
+			a2aEventStatusLabel:  {a2aEventStatusPosted: true},
+		}
+	case usageCounterStockoutReportsStoredNoHome:
+		return a2aEventReportsSeries, usageLabelFilter{
+			a2aEventTriggerLabel: {a2aTriggerCCCStockout: true},
+			a2aEventStatusLabel:  {a2aEventStatusLocal: true, a2aEventStatusStoredNoHome: true},
+		}
 	case usageCounterInputTokens:
 		return litellmInputSeries, nil
 	case usageCounterOutputTokens:
@@ -549,15 +607,19 @@ func usageSiblingsFor(counter string) []usageSibling {
 // every broker body carries (a broker that has run nothing carries an empty
 // one), read beside the counters the same series feeds and projected, not
 // folded, as status.usage.topTools. The fifth is the chat plugin's origins
-// reading, the pull requests the agent opened by the origin of the work.
+// reading, the pull requests the agent opened by the origin of the work. The
+// sixth is the broker's stockout proposals reading, the Stockout Investigator
+// proposals by state, gated on the details reading's age series so an older
+// broker without the series leaves the details reading intact.
 type usageReadingKind string
 
 const (
-	usageReadingOutcomes usageReadingKind = "outcomes"
-	usageReadingDetails  usageReadingKind = "details"
-	usageReadingPeople   usageReadingKind = "people"
-	usageReadingTopTools usageReadingKind = "topTools"
-	usageReadingOrigins  usageReadingKind = "origins"
+	usageReadingOutcomes          usageReadingKind = "outcomes"
+	usageReadingDetails           usageReadingKind = "details"
+	usageReadingPeople            usageReadingKind = "people"
+	usageReadingTopTools          usageReadingKind = "topTools"
+	usageReadingOrigins           usageReadingKind = "origins"
+	usageReadingStockoutProposals usageReadingKind = "stockoutProposals"
 )
 
 // usageToolPair is one tool and subcommand the broker's tool counter labels.
@@ -604,10 +666,14 @@ var usageReadingSpecs = []usageReadingSpec{
 	{field: usageExportProposalsFromScheduled, family: proposalsOpenedSeries, filter: usageLabelFilter{proposalsOriginLabel: {proposalOriginScheduled: true}}, reading: usageReadingOrigins, sum: true},
 	{field: usageExportProposalsFromIssue, family: proposalsOpenedSeries, filter: usageLabelFilter{proposalsOriginLabel: {proposalOriginIssue: true}}, reading: usageReadingOrigins, sum: true},
 	{field: usageExportProposalsFromOther, family: proposalsOpenedSeries, filter: usageLabelFilter{proposalsOriginLabel: {proposalOriginOther: true}}, reading: usageReadingOrigins, sum: true},
+	{field: usageExportStockoutProposalsAuthored, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateOpen: true, vcsStateMerged: true, vcsStateClosed: true}}, reading: usageReadingStockoutProposals, sum: true},
+	{field: usageExportStockoutProposalsOpen, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateOpen: true}}, reading: usageReadingStockoutProposals},
+	{field: usageExportStockoutProposalsMerged, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateMerged: true}}, reading: usageReadingStockoutProposals},
+	{field: usageExportStockoutProposalsClosed, family: vcsStockoutProposalsSeries, filter: usageLabelFilter{vcsReadingsStateLabel: {vcsStateClosed: true}}, reading: usageReadingStockoutProposals},
 }
 
 // usageReadingKinds is every reading, in a fixed order.
-var usageReadingKinds = []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingPeople, usageReadingTopTools, usageReadingOrigins}
+var usageReadingKinds = []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingPeople, usageReadingTopTools, usageReadingOrigins, usageReadingStockoutProposals}
 
 // usageReadingKindsOf is the entries of specs whose reading is one of kinds,
 // in their order.
@@ -621,10 +687,27 @@ func usageReadingKindsOf(specs []usageReadingSpec, kinds ...usageReadingKind) []
 	return out
 }
 
+// usageReadingAgeKey returns the broker reading label whose age series gates
+// kind's presence, and whether kind is gated on a broker age series. Stockout
+// proposals ride the broker's details sweep, so they share the details age
+// series while remaining an independent reading kind so an older broker that
+// does not export kubeagents_vcs_stockout_proposals does not fail
+// usageReadingDetails.
+func usageReadingAgeKey(kind usageReadingKind) (usageReadingKind, bool) {
+	switch kind {
+	case usageReadingOutcomes, usageReadingDetails:
+		return kind, true
+	case usageReadingStockoutProposals:
+		return usageReadingDetails, true
+	}
+	return "", false
+}
+
 // usageReadingAged reports whether kind is one of the broker's readings, whose
 // presence needs its age series in the body.
 func usageReadingAged(kind usageReadingKind) bool {
-	return kind == usageReadingOutcomes || kind == usageReadingDetails
+	_, ok := usageReadingAgeKey(kind)
+	return ok
 }
 
 // usageReadingPresence is kind's rule for whether a body carried it. A
@@ -690,6 +773,7 @@ type usageReading struct {
 	Samples         map[string]int64
 	StartTime       *float64
 	Clusters        *usageClusterGauges
+	FleetShape      *usageFleetShape
 	Readings        map[string]int64
 	ReadingsPresent map[usageReadingKind]bool
 	// DataVolume is the watcher's data volume reading, nil when the body
@@ -711,6 +795,10 @@ type usageReading struct {
 	// (no managed repository, no sweep yet, or a broker that predates the
 	// series).
 	Forges *usageForgeReading
+	// Pace is the stateful broker's pace reading, nil for any body that
+	// carries no watched gauge: another target's, or a broker that predates
+	// the series.
+	Pace *usageForgePaceReading
 	// SlackConnected is the A2A gateway's kubeagents_a2a_gateway_slack_connected
 	// gauge reading (true when >= a2aSlackConnectedUp, false when 0); nil when
 	// the body is not an A2A gateway's or does not export the series.
@@ -733,6 +821,31 @@ type usageForge struct {
 	// Repositories is the managed repositories by connection state, the states
 	// with none left out.
 	Repositories map[string]int64
+}
+
+// usageForgePaceReading is one broker body's pace series: how long its budget
+// has watched, and the providers it paces at the assumed figure, in provider
+// order.
+type usageForgePaceReading struct {
+	WatchedSeconds int64
+	Forges         []usageForgePace
+}
+
+// usageForgePace is one provider's forge that reports no request quota. A
+// field a body does not carry is zero, and the Has fields say which.
+type usageForgePace struct {
+	Provider string
+	// CallsPerHour is the figure the broker assumes, and Configured whether
+	// the install set it; HasCalls is false for an entry with no such series.
+	CallsPerHour int64
+	Configured   bool
+	HasCalls     bool
+	// Repositories and Needed are the managed repositories on the forge and
+	// the figure they need, zero when the broker could not say.
+	Repositories int64
+	Needed       int64
+	Behind       bool
+	Refused      bool
 }
 
 // vcsConnectionStates is the closed vocabulary of the repositories series's
@@ -791,6 +904,19 @@ type usageClusterGauges struct {
 	// one per Registered; read by the ScopeUndeclared condition (usage_scope.go).
 	// The values are the peer's text, unvalidated here.
 	Refs []usageClusterRef
+}
+
+// usageFleetShape is the watcher's fleet-shape totals in one body, populated
+// when k8s_event_watcher_fleet_shape_clusters{outcome="counted"} > 0.
+type usageFleetShape struct {
+	Nodes     int64
+	NodePools int64
+	// NodePoolsSeen is whether the body carried the node pool series. A
+	// watcher older than that series carries the others without it.
+	NodePoolsSeen  bool
+	Controllers    int64
+	Pods           int64
+	MaxClusterPods int64
 }
 
 // usageClusterRef is one cluster_up series' labels: the cluster's name, project
@@ -961,6 +1087,8 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 	// each through its own filter: the broker's tool counter is read into
 	// two, over disjoint statuses.
 	var clusters *usageClusterGauges
+	var fleetShape *usageFleetShape
+	var fleetShapeCounted int64
 	// volume collects the data volume series; a reading needs both kinds.
 	var volume map[string]float64
 	// dispatcher collects the kanban dispatcher's failing boards, for the
@@ -971,6 +1099,10 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 	// forges collects the forge connection series by provider, for the
 	// stateful broker's body alone.
 	var forges map[string]*usageForge
+	// pace collects the pace series by provider, and paceWatched the watched
+	// gauge, for the same body.
+	var pace map[string]*usageForgePace
+	var paceWatched *int64
 	// slackConnected is the A2A gateway's Slack Socket Mode gauge when exported.
 	var slackConnected *bool
 	// readsOf is every (counter, filter) pair a family feeds, so a sibling
@@ -993,8 +1125,11 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 		}
 		if family == eventsInjectedSeries {
 			clusters = &usageClusterGauges{}
+			fleetShape = &usageFleetShape{}
 			volume = map[string]float64{}
-			wanted = append(wanted, clusterUpSeries, watchSetReadySeries, dataVolumeSeries)
+			wanted = append(wanted, clusterUpSeries, watchSetReadySeries, dataVolumeSeries,
+				fleetNodesSeries, fleetNodePoolsSeries, fleetControllersSeries,
+				fleetPodsSeries, fleetMaxClusterPodsSeries, fleetShapeClustersSeries)
 		}
 		if family == kanbanGaveUpSeries {
 			dispatcher = &usageDispatcherReading{}
@@ -1007,6 +1142,8 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 		if family == vcsRequestsSeries && forges == nil {
 			forges = map[string]*usageForge{}
 			wanted = append(wanted, vcsForgeConnectedSeries, vcsForgeRepositoriesSeries, vcsForgeCheckedAgeSeries)
+			pace = map[string]*usageForgePace{}
+			wanted = append(wanted, usageForgePaceSeries...)
 		}
 		if family == a2aAnswerFeedbackSeries && !slices.Contains(wanted, a2aSlackConnectedSeries) {
 			wanted = append(wanted, a2aSlackConnectedSeries)
@@ -1137,6 +1274,28 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 						// report is over an hour old it has no other series.
 						continue
 					}
+					if slices.Contains(usageForgePaceSeries, name) {
+						// Bounded to what a time.Duration holds, as the ages are.
+						if value >= float64(math.MaxInt64/int64(time.Second)) {
+							return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+						}
+						if name == vcsForgePaceWatchedSeries {
+							watched := int64(value)
+							paceWatched = &watched
+							continue
+						}
+						provider := usageLabelValue(metric, vcsProviderLabel)
+						entry := pace[provider]
+						if entry == nil {
+							if len(pace) >= usageForgeProviderCeiling {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							entry = &usageForgePace{Provider: provider}
+							pace[provider] = entry
+						}
+						usageFoldForgePace(entry, name, metric, value)
+						continue
+					}
 					if name == kanbanDispatcherFailedTicksSeries {
 						if len(dispatcher.Failing) >= usageDispatcherBoardCeiling || value >= float64(math.MaxInt64) {
 							return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
@@ -1189,6 +1348,49 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 						})
 						continue
 					}
+					if fleetShape != nil {
+						switch name {
+						case fleetNodesSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.Nodes = int64(value)
+							continue
+						case fleetNodePoolsSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.NodePools = int64(value)
+							fleetShape.NodePoolsSeen = true
+							continue
+						case fleetControllersSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.Controllers = int64(value)
+							continue
+						case fleetPodsSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.Pods = int64(value)
+							continue
+						case fleetMaxClusterPodsSeries:
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+							}
+							fleetShape.MaxClusterPods = int64(value)
+							continue
+						case fleetShapeClustersSeries:
+							if usageLabelValue(metric, fleetShapeOutcomeLabel) == fleetShapeOutcomeCounted {
+								if value >= float64(math.MaxInt64) {
+									return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+								}
+								fleetShapeCounted = int64(value)
+							}
+							continue
+						}
+					}
 					if pairs != nil && name == toolInvocationsSeries {
 						// Into the table and on to the counters the same
 						// series feeds.
@@ -1230,13 +1432,23 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 	}
 	if watchSetStarting {
 		clusters = nil
+		fleetShape = nil
 		volume = nil
 	}
-	out := usageReading{Samples: samples, StartTime: start, Clusters: clusters, DataVolume: usageDataVolumeReading(volume), Dispatcher: dispatcher, SlackConnected: slackConnected}
+	if fleetShapeCounted <= 0 {
+		fleetShape = nil
+	}
+	out := usageReading{Samples: samples, StartTime: start, Clusters: clusters, FleetShape: fleetShape, DataVolume: usageDataVolumeReading(volume), Dispatcher: dispatcher, SlackConnected: slackConnected}
 	if forges != nil {
 		out.Forges = &usageForgeReading{}
 		for _, provider := range slices.Sorted(maps.Keys(forges)) {
 			out.Forges.Forges = append(out.Forges.Forges, *forges[provider])
+		}
+	}
+	if paceWatched != nil {
+		out.Pace = &usageForgePaceReading{WatchedSeconds: *paceWatched}
+		for _, provider := range slices.Sorted(maps.Keys(pace)) {
+			out.Pace.Forges = append(out.Pace.Forges, *pace[provider])
 		}
 	}
 	if readings != nil {
@@ -1368,9 +1580,11 @@ func (f *usageReadingFold) families() []string {
 // whether name is a readings family.
 func (f *usageReadingFold) fold(name string, metric *dto.Metric, value float64) bool {
 	if name == vcsReadingsAgeSeries && slices.ContainsFunc(f.kinds, usageReadingAged) {
-		kind := usageReadingKind(usageLabelValue(metric, vcsReadingsReadingLabel))
-		if slices.Contains(f.kinds, kind) && usageReadingAged(kind) {
-			f.aged[kind] = true
+		labelKind := usageReadingKind(usageLabelValue(metric, vcsReadingsReadingLabel))
+		for _, requested := range f.kinds {
+			if ageKey, ok := usageReadingAgeKey(requested); ok && ageKey == labelKind {
+				f.aged[requested] = true
+			}
 		}
 		return true
 	}

@@ -11,9 +11,8 @@ type harnessSpec struct {
 	// sends SIGTERM at the deadline and SIGKILL a kill grace later, so this
 	// keeps a harness's own wall-clock bound clear of both: the harness
 	// ends the turn with a result rather than being stopped (agyBuilder).
-	// TODO(#6710 PR 2): with one agy process per turn, each spawn's bound
-	// must come from the time left on the task deadline, not this budget
-	// fixed once at startup.
+	// The budget is fixed once at startup and becomes agy's --print-timeout,
+	// so it is not recomputed from the time left on the task deadline.
 	turnBudget time.Duration
 }
 
@@ -22,10 +21,9 @@ type harnessSpec struct {
 // workeradapter.Driver's.
 type harnessBuilder interface {
 	command(harnessSpec) []string
-	// env adds the harness's model-auth and switch defaults to base, the pod
-	// environment minus the bus credential; has reports whether the pod set
-	// a variable.
-	env(base []string, has func(string) bool) []string
+	// env is the harness's environment from base, the pod environment minus
+	// the bus credential.
+	env(base []string) []string
 	// userSettings is the settings file the harness reads for its user
 	// source, or "".
 	userSettings(getenv func(string) string) string

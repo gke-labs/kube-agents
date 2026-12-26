@@ -48,17 +48,6 @@ review-time hope. Four sources feed it:
   ``contributing.md`` is exempt from this shape alone: it is the one site
   page written for contributors.
 
-The pages that carried findings when a shape arrived are pinned in
-``scripts/docs_audience_allowlist.txt``: one line per page and shape, with
-the count the page has today. Only the shapes that arrived with a backlog
-can be pinned; a denylist shape that has always held at zero stays
-unpinnable, so the list cannot be used to ship a workflow secret or a
-project ID. The list only shrinks. A page with more findings than its entry
-fails as a rise; a page with fewer fails until the entry is lowered or
-removed; an entry naming a page that is gone, another shape, a zero count,
-a repeated page and shape, or a malformed line fails the run. A page with
-no entry is held at zero.
-
 The check also fails when it finds no site page at all, or derives no project
 ID from ``hack/ci-env.sh``: either would otherwise turn the gate green with
 nothing checked, the moment the site root moves or the export is reworded.
@@ -89,8 +78,7 @@ REPO = Path(__file__).resolve().parent.parent
 SITE_ROOT = REPO / "docs" / "site" / "src" / "content" / "docs"
 SITE_SUFFIXES = (".md", ".mdx")
 
-# One regular expression per line; `#` lines and blank lines are ignored, as
-# in every list file this check reads.
+# One regular expression per line; `#` lines and blank lines are ignored.
 DENYLIST = REPO / "scripts" / "docs_audience_denylist.txt"
 LIST_FILE_COMMENT_PREFIX = "#"
 
@@ -189,39 +177,9 @@ QUOTE_MARKER = ">"
 MARKDOWN_COMMENTS = (HTML_COMMENT,)
 MDX_COMMENTS = (HTML_COMMENT, MDX_COMMENT)
 
-# The shrinking allowlist: `<page> <count> <shape>` per line, the page relative
-# to the site root, the shape exactly as this check reports it. `#` lines and
-# blank lines are ignored. An entry pins the findings a page carried when its
-# shape arrived; the count may only go down. Only the shapes that arrived with
-# a backlog can be pinned: the citation shape and the `evalcand_` denylist
-# line. Every other shape has held at zero since it arrived and has nothing to
-# pin, so an entry naming one is refused rather than becoming the first way a
-# maintainer identifier passes the gate.
-ALLOWLIST = REPO / "scripts" / "docs_audience_allowlist.txt"
-ALLOWLIST_FIELDS = 3
-PINNABLE_SHAPES = (CITATION_SHAPE, "denylist: evalcand_")
-
 # How a denylist line or a derived project ID is named in the report.
 DENYLIST_SHAPE = "denylist: {pattern}"
 CI_ENV_SHAPE = "project ID exported by hack/ci-env.sh"
-
-# How an allowlist entry that no longer matches the site is reported.
-ALLOWLIST_MALFORMED_ERROR = "{allowlist}:{line}: expected `<page> <count> <shape>` with a count above zero, got {text!r}"
-ALLOWLIST_UNPINNABLE_ERROR = "{allowlist}:{line}: shape {shape!r} cannot be pinned; only {pinnable} arrived with a backlog"
-ALLOWLIST_DUPLICATE_ERROR = "{allowlist}:{line}: {page} already has an entry of shape {shape!r} at line {first}"
-ALLOWLIST_MISSING_PAGE_ERROR = "{allowlist}:{line}: {page} is not a site page; remove the entry"
-ALLOWLIST_RISE_ERROR = (
-    "{page}: {found} finding(s) of shape {shape!r}, the allowlist entry at {allowlist}:{line} allows {allowed}; "
-    "the list only shrinks, so remove enough of the {found} listed below to return to {allowed}"
-)
-ALLOWLIST_DROP_ERROR = (
-    "{page}: {found} finding(s) of shape {shape!r}, the allowlist entry at {allowlist}:{line} allows {allowed}; "
-    "lower the entry to {found}"
-)
-ALLOWLIST_CLEAN_ERROR = (
-    "{page}: no finding of shape {shape!r} left, the allowlist entry at {allowlist}:{line} allows {allowed}; "
-    "remove the entry"
-)
 
 # Why the check refuses to report a clean run.
 NO_PAGES_ERROR = "no .md/.mdx page found under {root}; the site root moved and this check scans nothing"
@@ -243,32 +201,14 @@ class Finding:
         return f"Finding({self.path!s}:{self.line}, {self.shape!r}, {self.text!r})"
 
 
-class AllowlistEntry:
-    """One pinned (page, shape) count and the allowlist line that carries it."""
-
-    __slots__ = ("page", "count", "shape", "line")
-
-    def __init__(self, page: str, count: int, shape: str, line: int) -> None:
-        self.page = page
-        self.count = count
-        self.shape = shape
-        self.line = line
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"AllowlistEntry({self.page} {self.count} {self.shape!r} @{self.line})"
-
-
-def list_file_lines(path: Path) -> Iterator[tuple[int, str]]:
-    """(line number, stripped line) for every line of a list file that is not blank or a comment."""
-    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw.strip()
-        if line and not line.startswith(LIST_FILE_COMMENT_PREFIX):
-            yield number, line
-
-
 def load_denylist(path: Path = DENYLIST) -> list[re.Pattern[str]]:
     """Compile every non-comment, non-blank line of the denylist."""
-    return [re.compile(line) for _, line in list_file_lines(path)]
+    patterns: list[re.Pattern[str]] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith(LIST_FILE_COMMENT_PREFIX):
+            patterns.append(re.compile(line))
+    return patterns
 
 
 def ci_env_project_ids(path: Path = CI_ENV) -> list[str]:
@@ -382,74 +322,6 @@ def citation_findings(path: Path, text: str) -> list[Finding]:
     return findings
 
 
-def load_allowlist(path: Path = ALLOWLIST) -> tuple[list[AllowlistEntry], list[str]]:
-    """Every entry of the allowlist, and the lines that are not one."""
-    entries: list[AllowlistEntry] = []
-    errors: list[str] = []
-    seen: dict[tuple[str, str], int] = {}
-    shown = display_path(path)
-    for number, line in list_file_lines(path):
-        fields = line.split(None, ALLOWLIST_FIELDS - 1)
-        count = int(fields[1]) if len(fields) == ALLOWLIST_FIELDS and fields[1].isdecimal() else 0
-        if count < 1:
-            errors.append(ALLOWLIST_MALFORMED_ERROR.format(allowlist=shown, line=number, text=line))
-            continue
-        page, shape = fields[0], fields[2]
-        if shape not in PINNABLE_SHAPES:
-            pinnable = ", ".join(repr(s) for s in PINNABLE_SHAPES)
-            errors.append(ALLOWLIST_UNPINNABLE_ERROR.format(allowlist=shown, line=number, shape=shape, pinnable=pinnable))
-            continue
-        if (page, shape) in seen:
-            first = seen[(page, shape)]
-            errors.append(ALLOWLIST_DUPLICATE_ERROR.format(allowlist=shown, line=number, page=page, shape=shape, first=first))
-            continue
-        seen[(page, shape)] = number
-        entries.append(AllowlistEntry(page, count, shape, number))
-    return entries, errors
-
-
-def reconcile(
-    findings: Iterable[Finding],
-    entries: Iterable[AllowlistEntry],
-    root: Path = SITE_ROOT,
-    allowlist: Path = ALLOWLIST,
-) -> tuple[list[Finding], list[str]]:
-    """Findings the allowlist does not cover, and the entries the site no longer matches exactly.
-
-    An entry covers the first ``count`` findings of its shape on its page and no
-    more; a page with fewer findings than its entry is reported too, so the list
-    only shrinks. A page with no entry is held at zero.
-    """
-    by_key: dict[tuple[str, str], list[Finding]] = {}
-    for finding in findings:
-        by_key.setdefault((finding.path.relative_to(root).as_posix(), finding.shape), []).append(finding)
-    pages = {page.relative_to(root).as_posix() for page in site_pages(root)}
-    shown = display_path(allowlist)
-    uncovered: list[Finding] = []
-    problems: list[str] = []
-    for entry in entries:
-        if entry.page not in pages:
-            problems.append(ALLOWLIST_MISSING_PAGE_ERROR.format(allowlist=shown, line=entry.line, page=entry.page))
-            continue
-        matched = by_key.pop((entry.page, entry.shape), [])
-        if len(matched) == entry.count:
-            continue
-        fields = dict(
-            page=entry.page, found=len(matched), shape=entry.shape, allowlist=shown, line=entry.line, allowed=entry.count
-        )
-        if len(matched) > entry.count:
-            problems.append(ALLOWLIST_RISE_ERROR.format(**fields))
-            uncovered.extend(matched)
-        elif matched:
-            problems.append(ALLOWLIST_DROP_ERROR.format(**fields))
-        else:
-            problems.append(ALLOWLIST_CLEAN_ERROR.format(**fields))
-    for matched in by_key.values():
-        uncovered.extend(matched)
-    uncovered.sort(key=lambda f: (str(f.path), f.line, f.shape))
-    return uncovered, problems
-
-
 def site_pages(root: Path = SITE_ROOT) -> list[Path]:
     return sorted(p for p in root.rglob("*") if p.suffix in SITE_SUFFIXES and p.is_file())
 
@@ -458,18 +330,23 @@ def scan(
     root: Path = SITE_ROOT,
     denylist: Path = DENYLIST,
     ci_env: Path = CI_ENV,
+    *,
+    pages: list[Path] | None = None,
+    project_ids: list[str] | None = None,
 ) -> list[Finding]:
-    """Every finding across the site, for the four sources described above, before the allowlist."""
+    """Every finding across the site, for the four sources described above."""
     shapes: list[tuple[str, re.Pattern[str]]] = [
         (DENYLIST_SHAPE.format(pattern=p.pattern), p) for p in load_denylist(denylist)
     ]
+    resolved_projects = ci_env_project_ids(ci_env) if project_ids is None else project_ids
     shapes.extend(
         (CI_ENV_SHAPE, re.compile(WORD_BOUNDARY + re.escape(project) + WORD_BOUNDARY))
-        for project in ci_env_project_ids(ci_env)
+        for project in resolved_projects
     )
 
+    resolved_pages = site_pages(root) if pages is None else pages
     findings: list[Finding] = []
-    for page in site_pages(root):
+    for page in resolved_pages:
         text = page.read_text(encoding="utf-8")
         findings.extend(pattern_findings(page, text, shapes))
         findings.extend(service_account_findings(page, text))
@@ -479,12 +356,18 @@ def scan(
     return findings
 
 
-def preconditions(root: Path = SITE_ROOT, ci_env: Path = CI_ENV) -> list[str]:
+def preconditions(
+    root: Path = SITE_ROOT,
+    ci_env: Path = CI_ENV,
+    *,
+    pages: list[Path] | None = None,
+    project_ids: list[str] | None = None,
+) -> list[str]:
     """Reasons a run cannot be trusted to have checked anything."""
     errors = []
-    if not site_pages(root):
+    if not (site_pages(root) if pages is None else pages):
         errors.append(NO_PAGES_ERROR.format(root=root))
-    if not ci_env_project_ids(ci_env):
+    if not (ci_env_project_ids(ci_env) if project_ids is None else project_ids):
         errors.append(NO_PROJECT_ERROR.format(ci_env=ci_env))
     return errors
 
@@ -501,34 +384,26 @@ def main(
     root: Path = SITE_ROOT,
     denylist: Path = DENYLIST,
     ci_env: Path = CI_ENV,
-    allowlist: Path = ALLOWLIST,
 ) -> int:
-    errors = preconditions(root, ci_env)
-    entries, malformed = load_allowlist(allowlist)
-    errors.extend(malformed)
+    pages = site_pages(root)
+    project_ids = ci_env_project_ids(ci_env)
+    errors = preconditions(root, ci_env, pages=pages, project_ids=project_ids)
     if errors:
         for error in errors:
             print(f"ERROR: {error}")
         return 1
-    findings, problems = reconcile(scan(root, denylist, ci_env), entries, root, allowlist)
-    pages = len(site_pages(root))
-    if findings or problems:
+    findings = scan(root, denylist, ci_env, pages=pages, project_ids=project_ids)
+    if findings:
         print(
-            f"{len(findings)} maintainer identifier(s) or pull-request citation(s) on the published site outside "
-            f"or above what {display_path(allowlist)} allows, and {len(problems)} allowlist entr(y/ies) out of step "
-            f"with the site (rule: .agents/rules/documentation.md; shapes: {display_path(denylist)}). "
+            f"{len(findings)} maintainer identifier(s) or pull-request citation(s) on the published site "
+            f"(rule: .agents/rules/documentation.md; shapes: {display_path(denylist)}). "
             "Move the page to the home the AGENTS.md canonical-home table names, replace "
             "the value with a placeholder the reader fills in, or state the reason in prose:"
         )
-        for problem in problems:
-            print(f"  {problem}")
         for finding in findings:
             print(f"  {display_path(finding.path)}:{finding.line}: {finding.shape} -- {finding.text!r}")
         return 1
-    print(
-        f"No maintainer identifiers or pull-request citations on the {pages} published site pages "
-        f"beyond the {len(entries)} allowlist entr(y/ies), each matched exactly."
-    )
+    print(f"No maintainer identifiers or pull-request citations on the {len(pages)} published site pages.")
     return 0
 
 

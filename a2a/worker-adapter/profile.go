@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,30 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
+// EnvProfileRestartAfterTask set to profileRestartAfterTaskOn turns on
+// ProfileWorkerConfig.RestartAfterTask: the worker ends after each task that
+// reached its start, and the kubelet starts its container again. The operator
+// renders it on the warm pool of a profile with the mark (spec.targetShape:
+// namespace), under the same name (k8s-operator's
+// profileWorkerRestartAfterTaskEnv). Any other value, and no value, is off
+// (ProfileRestartAfterTask).
+const (
+	EnvProfileRestartAfterTask = "A2A_PROFILE_RESTART_AFTER_TASK"
+	profileRestartAfterTaskOn  = "true"
+)
+
+// finalRenewalRetryPause is the pause between two tries to flush a final
+// renewal that the first flush did not send (flushFinalRenewal).
+const finalRenewalRetryPause = 250 * time.Millisecond
+
+// ProfileRestartAfterTask reads EnvProfileRestartAfterTask through getenv:
+// whether the worker ends after each task that reached its start
+// (ProfileWorkerConfig.RestartAfterTask). Only the value the operator renders
+// is on.
+func ProfileRestartAfterTask(getenv func(string) string) bool {
+	return getenv(EnvProfileRestartAfterTask) == profileRestartAfterTaskOn
+}
+
 // ProfileWorkerConfig is what a profile worker needs beyond Config, which
 // must be a profile executor (ProfileExecutor, a pod name and the bus token).
 type ProfileWorkerConfig struct {
@@ -47,22 +72,40 @@ type ProfileWorkerConfig struct {
 	// after an abandon, or when no confirm arrives in time. A Job's pod runs
 	// this way (PR 6); a warm pool's pods don't.
 	OneShot bool
+	// RestartAfterTask ends the worker, with no error, after each task that
+	// reached its start (its confirm came in time, and start ran for it):
+	// after the after-task reset and, for a task that owes a final renewal,
+	// after a flush of that renewal passed or the task's lease is over. The
+	// worker of a warm pool runs this way when the operator sets
+	// EnvProfileRestartAfterTask: the kubelet then starts the container
+	// again (the pool's restartPolicy is Always). The worker empties
+	// ResetPaths after the task and again at its start, and each process of
+	// the container ends with the container. The worker does not end for a
+	// task that did not reach its start (an abandon before the confirm, no
+	// confirm in time, a confirm too late to run). The worker says so in
+	// each answer to an offer (lib.DispatchAccept.RestartsAfterTask). It is
+	// not OneShot: a script still runs only in Job mode.
+	RestartAfterTask bool
 	// ReadyAddr is the pod-local address the readiness endpoint listens on.
 	// /readyz answers 200 only once the dispatch subscription is live, so
 	// the dispatcher, which offers only to Ready pods, never offers into a
 	// worker that isn't listening yet. Empty disables the listener.
 	ReadyAddr string
 	// PersonaDir is the profile's persona, mounted read-only (/persona,
-	// #3662). It is loaded once, at start, and rendered for the harness into
-	// a fresh CLAUDE_CONFIG_DIR under ConfigRoot for each task, so nothing a
-	// task leaves in its config reaches the next. Empty runs the harness as
-	// configured, which only tests do.
+	// #3662). It is loaded once, at start, for the profile's tool grant and
+	// MCP servers; the harness reads its own sealed rendering. Empty runs the
+	// harness as configured, which only tests do.
 	PersonaDir string
 	// RequirePersonaIntegrity refuses a persona that carries no build-time
 	// content manifest (lib.EnvPersonaIntegrity). A manifest that is
 	// present is checked either way.
 	RequirePersonaIntegrity bool
-	// Harness is the persona adapter to render with (persona.ClaudeCode).
+	// HarnessPersonaDir is the persona as the harness reads it, rendered by
+	// the operator's init container (/var/lib/agent-persona for core-agent):
+	// the paths the persona's text points the model at. Empty when the
+	// harness reads none.
+	HarnessPersonaDir string
+	// Harness is the persona adapter to render with (persona.CoreAgent).
 	Harness persona.Harness
 	// Workdir is the harness's working directory, the workspace a
 	// core-agent grant's file tools are confined to. A persona that grants
@@ -70,18 +113,14 @@ type ProfileWorkerConfig struct {
 	// anywhere it can reach anyway), and grants no file write.
 	Workdir string
 	// Relay is how the rendered persona's MCP servers reach the broker's
-	// relay (ProfileRelay, #5495). Empty drops every MCP server the persona
-	// declares, and the render says so.
+	// relay (ProfileRelay, #5495). Empty refuses a persona that declares a
+	// broker server.
 	Relay persona.Relay
-	// Delegate is the delegate tool's MCP server (ProfileDelegate), for a
-	// profile that delegates (lib.EnvProfileDelegates) and a Config with a
-	// delegate socket. It is rendered beside the persona's servers for a
-	// task the tool is on for; a child or a wake (a task with via) gets the
-	// persona without it. Zero renders no tool.
-	Delegate persona.Delegate
-	// ConfigRoot is where each task's config directory is made: its own
-	// emptyDir, not the harness's working directory.
-	ConfigRoot string
+	// MCPServersOff are the broker MCP servers that are off for this
+	// profile (lib.EnvProfileMCPServersOff). A persona server with such a
+	// broker loses its tools entries before the render, so the adapter
+	// drops it and no bridge starts for it.
+	MCPServersOff []string
 	// TaskTokenFile is where the confirm's proxy token is written for the
 	// task's lifetime (CREDENTIAL_PROXY_TASK_TOKEN_FILE, a tmpfs emptyDir),
 	// for the kubectl and gcloud shims to send to the broker. Empty skips it.
@@ -139,10 +178,15 @@ const resetTimeout = 30 * time.Second
 // its view lagged.
 const declineBusy = "busy: this pod already holds a task"
 
+// errNoTaskCredential ends a task whose confirm carries no task credential.
+// The pod connection holds no grant on a task subject (#3889), so the task's
+// events and input have no connection to go on.
+var errNoTaskCredential = errors.New("the confirm carries no task credential, and a task runs on a task connection only")
+
 // RunProfileWorker serves dispatched tasks until ctx ends or, with OneShot,
-// after the first. A SIGTERM during a task is the eviction path execute
-// already has: the task fails as worker-evicted and the final renewal goes
-// out.
+// after the first, or, with RestartAfterTask, after the first that reached
+// its start. A SIGTERM during a task is the eviction path execute already
+// has: the task fails as worker-evicted and the final renewal goes out.
 func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) error {
 	cfg.applyDefaults()
 	switch {
@@ -156,11 +200,19 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	if err := cfg.validate(); err != nil {
 		return err
 	}
+	// A worker pod serves one profile at one tier: the worker's logger has
+	// both from here, so each line of the worker and of its tasks carries
+	// them, and no line passes them again.
+	cfg.Logger = cfg.Logger.With(lib.LogKeyProfile, cfg.Profile, lib.LogKeyTier, pw.Tier)
 	if pw.deadlineMargin <= 0 {
 		pw.deadlineMargin = cfg.KillGrace + defaultDeadlineMargin
 	}
 	// Before the bus: a kube-proxy the pod names but can't be reached
 	// through stops the worker before it can be offered a task.
+	pw.KubeProxy.ActiveSkillFile = strings.TrimSpace(pw.KubeProxy.ActiveSkillFile)
+	if pw.KubeProxy.ActiveSkillFile == "" {
+		pw.KubeProxy.ActiveSkillFile = ActiveSkillPathForTokenFile(pw.TaskTokenFile)
+	}
 	kubeProxy, err := startKubeProxyLoopback(pw.KubeProxy, cfg.Logger)
 	if err != nil {
 		return err
@@ -178,23 +230,14 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	w := &profileWorker{cfg: cfg, pw: pw, b: b, msgs: make(chan *nats.Msg, 16), kubeProxy: kubeProxy}
 	// Before anything can be offered: whatever a previous process in this
 	// container left (it died mid-task, or its reset failed) goes first.
-	if err := w.resetWorkspace("startup", ""); err != nil {
+	if err := w.resetWorkspace(cfg.Logger, "startup"); err != nil {
 		return err
 	}
 	if pw.PersonaDir != "" {
-		if w.persona, w.skills, err = renderPersona(pw, persona.Delegate{}, cfg.Logger); err != nil {
+		if w.persona, w.skills, err = renderPersona(pw, cfg.Logger); err != nil {
 			return err
 		}
 		logPersonaWarnings(cfg.Logger, w.persona)
-		// A harness that takes its delegate tool from the persona render
-		// (Claude Code) gets a second rendering with it. core-agent takes it
-		// from the per-turn delegate server instead (Config.DelegateMCP), so
-		// it needs none.
-		if cfg.DelegateSocket != "" && pw.Delegate.Command != "" && pw.Harness != persona.CoreAgent {
-			if w.personaDelegate, _, err = renderPersona(pw, pw.Delegate, nil); err != nil {
-				return err
-			}
-		}
 	}
 	// core-agent takes its tool grant in each turn's envelope, from the
 	// driver: the persona's replaces the empty grant a profile pod's driver
@@ -228,7 +271,7 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 		defer stop()
 	}
 	w.ready.Store(true)
-	cfg.Logger.Info("profile worker listening", "profile", cfg.Profile, "tier", pw.Tier, "pod", cfg.PodName, "oneShot", pw.OneShot)
+	cfg.Logger.Info("profile worker listening", "pod", cfg.PodName, "oneShot", pw.OneShot, "restartAfterTask", pw.RestartAfterTask)
 	return w.loop(ctx)
 }
 
@@ -246,10 +289,6 @@ type profileWorker struct {
 	// kubeProxy is the loopback in front of the pod's kube-proxy, nil when
 	// the pod names none.
 	kubeProxy *KubeProxyLoopback
-	// personaDelegate is the same persona rendered with the delegate tool,
-	// for a profile that delegates on a harness whose render carries it; nil
-	// otherwise, and always on core-agent (Config.DelegateMCP carries it).
-	personaDelegate *persona.Output
 }
 
 // renderPersona loads the profile's persona and renders it for the harness,
@@ -259,8 +298,10 @@ type profileWorker struct {
 // takes a task. That includes a persona whose files don't match its
 // build-time content manifest, and, under RequirePersonaIntegrity, one with
 // no manifest. Which of verified or unverified it loaded as is logged, when
-// log is set: the delegate render of the same persona passes nil.
-func renderPersona(pw ProfileWorkerConfig, delegate persona.Delegate, log *slog.Logger) (*persona.Output, []string, error) {
+// log is set. A server whose broker is off for the profile (pw.MCPServersOff)
+// is left out before the render. The delegate tool isn't rendered: a
+// core-agent turn gets it from the delegate server (Config.DelegateMCP).
+func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, []string, error) {
 	// The persona loads, and its files are checked, before the harness is
 	// looked at: the check is the same for every harness, and a persona that
 	// differs from its build is refused as that, whichever driver the
@@ -277,19 +318,49 @@ func renderPersona(pw ProfileWorkerConfig, delegate persona.Delegate, log *slog.
 	// harness doesn't follow a success line.
 	if log != nil {
 		logPersonaIntegrity(log, pw.PersonaDir, p)
+		logPersonaIgnoredOptional(log, pw.PersonaDir, p)
 	}
-	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay, Delegate: delegate})
+	for _, name := range withoutServersOff(p, pw.MCPServersOff) {
+		if log != nil {
+			log.Info("persona MCP server left out: its broker server is off for this profile", "server", name, "broker", p.MCP.Servers[name].Broker)
+		}
+	}
+	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay})
 	if err != nil {
 		return nil, nil, fmt.Errorf("rendering the persona: %w", err)
 	}
 	if err := render.CheckOutput(out); err != nil {
 		return nil, nil, err
 	}
+	if p.Manifest.Answer != nil {
+		out.AnswerOpensWith = slices.Clone(p.Manifest.Answer.OpensWith)
+	}
 	skills := make([]string, 0, len(p.Skills))
 	for _, s := range p.Skills {
 		skills = append(skills, s.Name)
 	}
 	return &out, skills, nil
+}
+
+// withoutServersOff takes out of p's tools every entry of a server whose
+// broker is in off, and returns the names of those servers. The adapter
+// renders no server that nothing grants, and the grant refuses a tools entry
+// with no rendered server, so the entries go before the render.
+func withoutServersOff(p *persona.Persona, off []string) []string {
+	var names []string
+	for _, name := range p.SortedServers() {
+		if slices.Contains(off, p.MCP.Servers[name].Broker) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	p.Manifest.Tools = slices.DeleteFunc(p.Manifest.Tools, func(t string) bool {
+		server, _, _ := strings.Cut(t, ".")
+		return slices.Contains(names, server)
+	})
+	return names
 }
 
 // logPersonaIntegrity says whether the persona's files were checked against
@@ -301,6 +372,17 @@ func logPersonaIntegrity(log *slog.Logger, dir string, p *persona.Persona) {
 		return
 	}
 	log.Warn("persona integrity unverified: it carries no build-time manifest", "dir", dir, "manifest", persona.IntegrityManifestFile)
+}
+
+// logPersonaIgnoredOptional logs the persona's optional fields this worker
+// doesn't act on (#9071), naming each, so a persona ahead of its worker, or a
+// rollback that drops a field's effect, shows in the worker's log. Nothing is
+// logged when there are none.
+func logPersonaIgnoredOptional(log *slog.Logger, dir string, p *persona.Persona) {
+	if len(p.IgnoredOptional) == 0 {
+		return
+	}
+	log.Warn("persona optional fields ignored: this worker doesn't act on them", "dir", dir, "fields", strings.Join(p.IgnoredOptional, ", "))
 }
 
 // ParsePersonaIntegrity reads lib.EnvPersonaIntegrity: empty is false,
@@ -330,84 +412,23 @@ func logPersonaWarnings(log *slog.Logger, out *persona.Output) {
 	}
 }
 
-// userSettingsFile is the harness's user settings, the only settings source
-// it reads (--setting-sources user). Settings can carry hooks, which run
-// commands, so the worker owns this file and the model never writes it.
-const userSettingsFile = "settings.json"
-
-// taskConfigDir writes the rendered persona into a fresh config directory
-// for one task and returns it, with what removes it.
-//
-// What keeps the model from configuring its own harness is that no harness
-// ever reads a config directory after a model could have touched it: each
-// task gets a fresh one, written before that task's only harness start
-// (the profile worker never resumes or restarts a harness on it) and
-// removed after, and the harness takes its hooks and instructions at
-// startup. Everything the worker writes here is also made read-only, with
-// an empty settings.json, as defence in depth. That stops an in-place
-// overwrite, not an unlink or a rename, since the directory itself stays
-// writable for the harness's own session state.
-func (w *profileWorker) taskConfigDir(task string) (string, func(), error) {
-	dir, err := os.MkdirTemp(w.pw.ConfigRoot, "config-"+task+"-")
-	if err != nil {
-		return "", nil, err
-	}
-	remove := func() {
-		// Give the owner back write on the read-only tree so it can be
-		// removed.
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err == nil && d.IsDir() {
-				_ = os.Chmod(p, 0o755) // #nosec G122 G302 -- gives the owner write back on the worker's own temp tree so it can be removed
-			}
-			return nil
-		})
-		_ = os.RemoveAll(dir)
-	}
-	files := append(append([]persona.File(nil), w.persona.Files...), persona.File{Path: userSettingsFile, Data: []byte("{}\n")})
-	if err := render.WriteFiles(dir, files); err != nil {
-		remove()
-		return "", nil, err
-	}
-	if err := lockRendered(dir); err != nil {
-		remove()
-		return "", nil, err
-	}
-	return dir, remove, nil
-}
-
-// lockRendered makes everything under dir read-only (files 0444, or 0555
-// when executable; directories 0555), leaving dir itself writable. A
-// directory is chmodded after WalkDir has listed it, so the walk still
-// reaches what's inside.
-func lockRendered(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == dir {
-			return err
-		}
-		if d.IsDir() {
-			return os.Chmod(p, 0o555) // #nosec G122 G302 -- 0555 locks the worker's own rendered tree read-only; that is the point
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0o444)
-		if info.Mode()&0o100 != 0 {
-			mode = 0o555
-		}
-		return os.Chmod(p, mode) // #nosec G122 -- the worker's own rendered tree, as above
-	})
-}
-
 // held is the task the worker has accepted: pending until the confirm, then
 // running.
 type held struct {
 	offer   lib.DispatchMessage
 	origin  *lib.Envelope
 	running bool
+	// log is the task's logger (tasklog.go): the worker's, with the task
+	// keys of the offer and its envelope. Each line of the worker for the
+	// held task is on it.
+	log *slog.Logger
 	// stopRenew ends the renewal loop; renewDone closes when it has.
 	stopRenew context.CancelFunc
 	renewDone chan struct{}
+	// releaseRedial ends the task's hold on the pod connection's redial. The
+	// loop calls it when it releases the task, after the final renewal and
+	// any flush of it, not when the renewal loop stops.
+	releaseRedial func()
 	// abandon reaches the running task's supervise loop.
 	abandon chan string
 	// taskCredential and proxyToken are the confirm's task credentials, when
@@ -437,6 +458,7 @@ func (w *profileWorker) loop(ctx context.Context) error {
 		if cur != nil {
 			cur.stopRenew()
 			<-cur.renewDone
+			cur.endRedialHold()
 		}
 		cur, acceptTimer, taskDone, resetDone = nil, nil, nil, nil
 		return w.pw.OneShot
@@ -457,7 +479,7 @@ func (w *profileWorker) loop(ctx context.Context) error {
 				// (or, abandoned, nothing); wait for it so the final
 				// renewal still goes out when it's owed.
 				out := <-taskDone
-				w.finish(cur, out)
+				_ = w.finish(cur, out)
 			}
 			if cur != nil {
 				release()
@@ -465,13 +487,23 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			return nil
 
 		case <-acceptTimer:
-			log.Warn("no confirm or abandon within the accept window; dropping the task", "task", cur.offer.TaskID)
+			cur.log.Warn("no confirm or abandon within the accept window; dropping the task")
 			if release() {
 				return nil
 			}
 
 		case out := <-taskDone:
-			w.finish(cur, out)
+			// RestartAfterTask: the worker ends after this task, and a final
+			// renewal that its flush did not send would end with the bus
+			// client's buffer. So after the reset the worker flushes again,
+			// until a flush passes or the task's lease time is over: the
+			// dispatcher counts that time from the last renewal it got, which
+			// is before now.
+			var flushUntil time.Time
+			leaseEnd := time.Now().Add(time.Duration(cur.offer.LeaseSeconds) * time.Second)
+			if err := w.finish(cur, out); err != nil && w.pw.RestartAfterTask {
+				flushUntil = leaseEnd
+			}
 			// The workspace is emptied after the terminal and the final
 			// renewal are out, so the reset never eats into the deadline
 			// margin, and before the task is released, so no offer is
@@ -479,7 +511,13 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			// answering offers (busy) meanwhile.
 			taskDone, finished = nil, out
 			rd := make(chan error, 1)
-			go func(task string) { rd <- w.resetWorkspace("after-task", task) }(cur.offer.TaskID)
+			go func(log *slog.Logger) {
+				err := w.resetWorkspace(log, "after-task")
+				if !flushUntil.IsZero() {
+					w.flushFinalRenewal(ctx, log, flushUntil)
+				}
+				rd <- err
+			}(cur.log)
 			resetDone = rd
 
 		case resetErr := <-resetDone:
@@ -494,7 +532,10 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			if out.podBroken {
 				return fmt.Errorf("this pod can't run a harness (%v); ending so it restarts", out.err)
 			}
-			if oneShot {
+			// RestartAfterTask: this task reached its start, so the worker
+			// ends here, after its final renewal and its reset, and the
+			// kubelet starts the container again.
+			if oneShot || w.pw.RestartAfterTask {
 				return nil
 			}
 
@@ -511,30 +552,31 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			switch m.Type {
 			case lib.DispatchOffer:
 				if cur != nil {
-					w.answer(m.TaskID, false, declineBusy)
+					w.answer(withTaskKey(log, m.TaskID), m.TaskID, false, declineBusy)
 					continue
 				}
 
 				origin, why := w.admitOffer(m)
 				if why != "" {
-					log.Warn("declining an offer", "task", m.TaskID, "reason", why)
-					w.answer(m.TaskID, false, why)
+					declined := withTaskKey(log, m.TaskID)
+					declined.Warn("declining an offer", "reason", why)
+					w.answer(declined, m.TaskID, false, why)
 					continue
 				}
 				cur = w.hold(ctx, m, origin)
-				w.answer(m.TaskID, true, "")
+				w.answer(cur.log, m.TaskID, true, "")
 				acceptTimer = time.After(time.Duration(m.AcceptSeconds) * time.Second)
 
 			case lib.DispatchConfirm:
 				if cur == nil || cur.running || cur.offer.TaskID != m.TaskID {
-					log.Warn("a confirm for a task this pod isn't waiting on; ignoring it", "task", m.TaskID)
+					log.Warn("a confirm for a task this pod isn't waiting on; ignoring it", lib.LogKeyTask, m.TaskID)
 					continue
 				}
 				if time.Until(cur.offer.Deadline) <= w.pw.deadlineMargin {
 					// Too late to run anything inside the deadline. Dropping
 					// it lets the lease lapse; starting would spend a turn
 					// on a harness killed at once.
-					log.Warn("confirmed past the point the task could finish in time; dropping it", "task", m.TaskID)
+					cur.log.Warn("confirmed past the point the task could finish in time; dropping it")
 					if release() {
 						return nil
 					}
@@ -548,7 +590,7 @@ func (w *profileWorker) loop(ctx context.Context) error {
 				if cur == nil || cur.offer.TaskID != m.TaskID {
 					continue
 				}
-				log.Info("the dispatcher abandoned the task", "task", m.TaskID, "reason", m.Reason)
+				cur.log.Info("the dispatcher abandoned the task", "reason", m.Reason)
 				if !cur.running {
 					if release() {
 						return nil
@@ -609,18 +651,28 @@ func (w *profileWorker) admitOffer(m lib.DispatchMessage) (*lib.Envelope, string
 	return origin, ""
 }
 
-func (w *profileWorker) answer(task string, accepted bool, reason string) {
-	a := lib.DispatchAccept{TaskID: task, Accepted: accepted, Reason: reason}
+// answer tells the dispatcher whether the pod takes the offer. log has the
+// task id: the task's logger for an accept, the worker's for a decline.
+func (w *profileWorker) answer(log *slog.Logger, task string, accepted bool, reason string) {
+	a := lib.DispatchAccept{TaskID: task, Accepted: accepted, Reason: reason, RestartsAfterTask: w.pw.RestartAfterTask}
 	if err := w.publish(lib.DispatchAcceptSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), a); err != nil {
-		w.cfg.Logger.Warn("could not answer an offer", "task", task, "accepted", accepted, "err", err)
+		log.Warn("could not answer an offer", "accepted", accepted, "err", err)
 	}
 }
 
 // hold takes the offered task and starts renewing its lease, which the
-// contract runs from acceptance.
+// contract runs from acceptance. Until the loop releases the task, after its
+// final renewal and any flush of it, the raw connection the renewals go out
+// on redials on today's delay rather than backing off to the longer cap a
+// lasting refusal earns: the lease lapses after a gap in renewals as long as
+// the lease, and the dispatcher doesn't run a task whose lease lapsed again.
 func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin *lib.Envelope) *held {
 	renewCtx, stop := context.WithCancel(ctx)
-	h := &held{offer: m, origin: origin, stopRenew: stop, renewDone: make(chan struct{}), abandon: make(chan string, 1)}
+	h := &held{offer: m, origin: origin, log: withEnvelopeKeys(withTaskKey(w.cfg.Logger, m.TaskID), origin),
+		stopRenew: stop, renewDone: make(chan struct{}), abandon: make(chan string, 1)}
+	if w.b != nil {
+		h.releaseRedial = w.b.redial.Hold()
+	}
 	go func() {
 		defer close(h.renewDone)
 		t := time.NewTicker(time.Duration(m.RenewSeconds) * time.Second)
@@ -630,17 +682,35 @@ func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin 
 			case <-renewCtx.Done():
 				return
 			case <-t.C:
-				w.renew(m.TaskID, false)
+				w.renew(h, false, "")
 			}
 		}
 	}()
 	return h
 }
 
-func (w *profileWorker) renew(task string, final bool) {
-	if err := w.publish(lib.DispatchLeaseSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), lib.LeaseRenewal{TaskID: task, Final: final}); err != nil {
-		w.cfg.Logger.Warn("lease renewal not sent", "task", task, "final", final, "err", err)
+// endRedialHold ends the task's hold on the pod connection's redial; a
+// second call does nothing.
+func (h *held) endRedialHold() {
+	if h.releaseRedial != nil {
+		h.releaseRedial()
 	}
+}
+
+// renew sends a renewal of the held task; a final one carries the terminal
+// state the worker published (LeaseRenewal.State), "" on every other.
+func (w *profileWorker) renew(h *held, final bool, state lib.TaskState) {
+	if err := w.publish(lib.DispatchLeaseSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), lib.LeaseRenewal{TaskID: h.offer.TaskID, Final: final, State: state}); err != nil {
+		h.log.Warn("lease renewal not sent", "final", final, "err", err)
+	}
+}
+
+// toolLines is a task's per-tool log settings: the persona's skill names,
+// and the roots a failed read's path is written under: the workspace first
+// (what a relative path is read against), then the persona as the harness
+// reads it and as it is mounted.
+func (w *profileWorker) toolLines() *ToolLines {
+	return &ToolLines{Skills: w.skills, PathRoots: []string{w.pw.Workdir, w.pw.HarnessPersonaDir, w.pw.PersonaDir}}
 }
 
 func (w *profileWorker) publish(subject string, v any) error {
@@ -652,65 +722,59 @@ func (w *profileWorker) publish(subject string, v any) error {
 }
 
 // start runs the confirmed task through execute and returns where its
-// outcome arrives. With a task credential, the task's events and input go
-// on a task connection that reaches only that task; without one (a
-// dispatcher with no signing key), on the pod connection.
+// outcome arrives. The task's events and input go on a task connection that
+// reaches only that task, which the confirm's task credential opens. A
+// confirm with no credential (a dispatcher with no signing key) runs
+// nothing: the pod connection reaches no task subject.
 func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg := w.cfg
 	cfg.TaskID = h.offer.TaskID
+	// The task's Config has the task's logger.
+	cfg.Logger = h.log
 	// A copy: this task's additions must not land in the worker's slice.
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
 	// A profile task's tool calls go on the worker's log (toollog.go).
-	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	cfg.ToolLines = w.toolLines()
+	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
-	bus, closeTaskBus := w.b, func() {}
-	if h.taskCredential != "" {
-		cfg.TaskStem = lib.TaskConsumerStem(cfg.PodName, cfg.TaskID)
-		tb, closeTB, err := dialTaskBus(ctx, cfg, h.taskCredential)
-		if err != nil {
-			// Fail closed: nothing runs on the pod connection's wider
-			// grants, renewals stop when the loop releases the task, and
-			// the dispatcher fails it as lease-expired.
-			w.cfg.Logger.Error("the task connection was refused; not running the task", "task", cfg.TaskID, "err", err)
-			h.done <- turnOutcome{err: err}
-			return h.done
-		}
-		bus, closeTaskBus = tb, closeTB
+	if h.taskCredential == "" {
+		// Fail closed, as for a refused task connection below: nothing
+		// runs on the pod connection, renewals stop when the loop
+		// releases the task, and the dispatcher fails it as lease-expired.
+		cfg.Logger.Error("the confirm carries no task credential; not running the task")
+		h.done <- turnOutcome{err: errNoTaskCredential}
+		return h.done
 	}
-	removeConfig := func() {}
+	cfg.TaskStem = lib.TaskConsumerStem(cfg.PodName, cfg.TaskID)
+	bus, closeTaskBus, err := dialTaskBus(ctx, cfg, h.taskCredential)
+	if err != nil {
+		// Fail closed: nothing runs on the pod connection, renewals stop
+		// when the loop releases the task, and the dispatcher fails it as
+		// lease-expired.
+		cfg.Logger.Error("the task connection was refused; not running the task", "err", err)
+		h.done <- turnOutcome{err: err}
+		return h.done
+	}
+	// The task connection carries the task's events and terminal, so while
+	// its task runs it redials on today's delay too, as the pod connection
+	// does while the task is held (NR-6). The hold ends with the connection.
+	if bus.redial != nil {
+		releaseTaskRedial, closeConns := bus.redial.Hold(), closeTaskBus
+		closeTaskBus = func() {
+			closeConns()
+			releaseTaskRedial()
+		}
+	}
 	var plan turnPlan
+	// The persona's MCP servers go in each turn's envelope (core-agent
+	// takes them in-process); its grant is the driver's (coreAgentProfileDriver).
+	// The harness reads the persona itself, sealed by the operator's
+	// persona-render init, so the worker writes no per-task copy of it.
 	if w.persona != nil {
-		dir, remove, err := w.taskConfigDir(cfg.TaskID)
-		if err != nil {
-			// The config root is the pod's: every task would fail the same
-			// way. The run publishes this task's failed terminal and runs
-			// nothing, and the pod then ends rather than taking the next.
-			w.cfg.Logger.Error("could not write the task's persona config; not running the task", "task", cfg.TaskID, "err", err)
-			plan.setupErr = err
-		} else {
-			removeConfig = remove
-			// The persona's flags (its tool allowlist and denylist, MCP and
-			// setting sources) after the base argv, which carries none. A
-			// harness that takes MCP in-process (core-agent) has no flags
-			// for it; its servers go in PersonaMCP, for each turn's envelope.
-			// A profile that delegates runs with the delegate tool rendered
-			// in, and without it for a task the tool is off for
-			// (delegateOffForTask).
-			base := cfg.HarnessCommand
-			cfg.HarnessCommand = append(append([]string(nil), base...), w.persona.Args...)
-			cfg.HarnessCommandNoDelegate = nil
-			if w.personaDelegate != nil {
-				cfg.HarnessCommandNoDelegate = cfg.HarnessCommand
-				cfg.HarnessCommand = append(append([]string(nil), base...), w.personaDelegate.Args...)
-			}
-			// A harness that reads no config dir names none.
-			if kv := cfg.driver().ConfigDirEnv(dir); kv != "" {
-				cfg.HarnessEnv = append(cfg.HarnessEnv, kv)
-			}
-			cfg.PersonaMCP = w.persona.MCPServers
-		}
+		cfg.PersonaMCP = w.persona.MCPServers
+		cfg.AnswerOpensWith = w.persona.AnswerOpensWith
 	}
-	removeToken := w.writeTaskToken(h.proxyToken)
+	removeToken := w.writeTaskToken(h.proxyToken, cfg.Logger)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
 	removeRefusals := w.makeWriteRefusalFile(&cfg)
 	removeActiveSkill := w.makeActiveSkillFile(&cfg)
@@ -727,19 +791,22 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		switch {
 		case err != nil:
 			plan.scriptRefusal = "the submission's authority block can't be read (" + err.Error() + "), so the task may be a script's, and a script task never runs as a model turn"
-			cfg.Logger.Warn("refusing a model turn for a task whose authority block can't be read", "task", cfg.TaskID, "err", err)
+			cfg.Logger.Warn("refusing a model turn for a task whose authority block can't be read", "err", err)
 		case script != "":
 			plan.scriptRefusal = fmt.Sprintf("the %s names script %q but the confirm carries none, and a script task never runs as a model turn", from, script)
-			cfg.Logger.Warn("refusing a model turn for a script task", "task", cfg.TaskID, "script", script, "namedBy", from)
+			cfg.Logger.Warn("refusing a model turn for a script task", "script", script, "namedBy", from)
 		}
 	}
 	if h.script != nil {
 		plan.script, plan.scriptRefusal = w.prepareScript(h, cfg.TaskDeadline)
 		if plan.scriptRefusal != "" {
-			cfg.Logger.Warn("refusing the script-run task", "task", cfg.TaskID, "script", h.script.Name, "reason", plan.scriptRefusal)
+			cfg.Logger.Warn("refusing the script-run task", "script", h.script.Name, "reason", plan.scriptRefusal)
 		}
 	}
 	cfg.HarnessEnv = append(cfg.HarnessEnv, taskParameterEnv(h.origin, cfg.Logger)...)
+	// The task's own cap on its model turns, below the worker's budget
+	// (#8121), in this task's copy of the driver only.
+	cfg.Driver = taskTurnBudget(cfg.driver(), taskMaxTurns(h.origin), cfg.Logger)
 	// After the parameters, so that even a name they could spell can't stand
 	// in for the trigger's (they can't: their prefix is PROFILE_TASK_).
 	cfg.HarnessEnv = append(withoutTriggerEnv(cfg.HarnessEnv), taskTriggerEnv(h.origin, cfg.Logger)...)
@@ -753,10 +820,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		out := a.execute(ctx, h.origin, 0, plan)
 		// Cleaned up before the outcome is reported, so the final renewal,
 		// and with it the next task, never overlaps this task's token,
-		// config or connections to kube-proxy. The connections go first:
-		// a watch a leftover process still holds ends here.
+		// or connections to kube-proxy. The connections go first: a watch a
+		// leftover process still holds ends here.
 		endKubeProxy()
-		removeConfig()
 		removeToken()
 		removeRefusals()
 		removeActiveSkill()
@@ -772,8 +838,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 // process left, and after every task. It's bounded by resetTimeout. A reset
 // that fails or runs over is returned, and the worker ends on it: the kubelet
 // restarts the container, whose startup reset tries again, and a reset that
-// keeps failing shows as a restart loop, never as a pod taking tasks.
-func (w *profileWorker) resetWorkspace(phase, task string) error {
+// keeps failing shows as a restart loop, never as a pod taking tasks. log is
+// the worker's logger at startup and the task's logger after a task.
+func (w *profileWorker) resetWorkspace(log *slog.Logger, phase string) error {
 	if len(w.pw.ResetPaths) == 0 {
 		return nil
 	}
@@ -804,10 +871,10 @@ func (w *profileWorker) resetWorkspace(phase, task string) error {
 		err = fmt.Errorf("the reset took longer than %s", w.resetTimeout())
 	}
 	if err != nil {
-		w.cfg.Logger.Error("workspace reset failed; the worker ends", "phase", phase, "task", task, "paths", len(w.pw.ResetPaths), "err", err)
+		log.Error("workspace reset failed; the worker ends", "phase", phase, "paths", len(w.pw.ResetPaths), "err", err)
 		return fmt.Errorf("workspace reset (%s): %w", phase, err)
 	}
-	w.cfg.Logger.Info("workspace reset", "phase", phase, "task", task, "paths", len(w.pw.ResetPaths), "ok", true)
+	log.Info("workspace reset", "phase", phase, "paths", len(w.pw.ResetPaths), "ok", true)
 	return nil
 }
 
@@ -819,9 +886,8 @@ func (w *profileWorker) resetTimeout() time.Duration {
 }
 
 // removeAllWritable removes path and everything under it, first making
-// directories writable again: the persona's rendered files are locked
-// read-only (lockRendered), and a directory without its write bit can't
-// have its entries removed.
+// directories writable again: a task can leave a directory without its write
+// bit, and such a directory can't have its entries removed.
 func removeAllWritable(path string) error {
 	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
@@ -835,8 +901,8 @@ func removeAllWritable(path string) error {
 // writeTaskToken writes the proxy token where the shims read it, for the
 // task's lifetime, and returns what removes it. A task with no token (no
 // target and not a report credential, or no signing key) leaves no file, so the broker gives its calls
-// no cluster.
-func (w *profileWorker) writeTaskToken(token string) func() {
+// no cluster. log is the task's logger.
+func (w *profileWorker) writeTaskToken(token string, log *slog.Logger) func() {
 	path := w.pw.TaskTokenFile
 	if path == "" {
 		return func() {}
@@ -846,7 +912,7 @@ func (w *profileWorker) writeTaskToken(token string) func() {
 		return func() {}
 	}
 	if err := os.WriteFile(path, []byte(token), 0o600); err != nil {
-		w.cfg.Logger.Error("could not write the proxy token; the task's cluster calls will be refused", "path", path, "err", err)
+		log.Error("could not write the proxy token; the task's cluster calls will be refused", "path", path, "err", err)
 		return func() {}
 	}
 	return func() { _ = os.Remove(path) }
@@ -869,7 +935,7 @@ func (w *profileWorker) beginKubeProxyTask(cfg *Config, h *held) func() {
 	}
 	// One reading of the credential: the context the harness is given is
 	// the one the loopback holds the task to.
-	target, end := w.kubeProxy.BeginTask(cfg.TaskID, h.proxyToken)
+	target, end := w.kubeProxy.BeginTask(cfg.Logger, cfg.TaskID, h.proxyToken)
 	cfg.HarnessEnv = kubeProxyTaskEnv(env, w.kubeProxy.URL, target)
 	return end
 }
@@ -890,7 +956,7 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 	_ = os.Remove(path)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- the worker's own per-task file
 	if err != nil {
-		w.cfg.Logger.Warn("could not make the write-refusal record; the task won't stop at a write refusal", "path", path, "err", err)
+		cfg.Logger.Warn("could not make the write-refusal record; the task won't stop at a write refusal", "path", path, "err", err)
 		return func() {}
 	}
 	_ = f.Close()
@@ -900,9 +966,10 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 }
 
 // makeActiveSkillFile binds the per-task active-skill file beside
-// TaskTokenFile (outside the model's writable workdir) so core-agent-harness
-// can record loaded skills for mcp-relay and credential_proxy_client. Any
-// leftover file from an earlier task is removed first and again on task exit.
+// TaskTokenFile (on the task-token tmpfs off /scratch) so core-agent-harness
+// can record loaded skills for mcp-relay, credential_proxy_client, and
+// KubeProxyLoopback. Any leftover file from an earlier task is removed first
+// and again on task exit.
 func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 	path := ActiveSkillPathForTokenFile(w.pw.TaskTokenFile)
 	if path == "" {
@@ -915,23 +982,52 @@ func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 
 // finish sends the final renewal for a task whose terminal went out. A task
 // that ended without one (abandoned, or refused before any publish) gets
-// none, and its lease settles the way the dispatcher decides.
-func (w *profileWorker) finish(h *held, out turnOutcome) {
+// none, and its lease settles the way the dispatcher decides. It returns the
+// error of the final renewal's flush, nil when the flush passed or no
+// renewal was owed.
+func (w *profileWorker) finish(h *held, out turnOutcome) error {
 	if out.err != nil {
-		w.cfg.Logger.Warn("the task ended with an error", "task", h.offer.TaskID, "err", out.err)
+		h.log.Warn("the task ended with an error", "err", out.err)
 	}
 	// An error means no terminal went out (the publish of working or of
 	// the terminal itself failed), so there's nothing for a final renewal
 	// to vouch for: the lease settles it, as for an abandon.
 	if out.res.State == "" || out.res.Abandoned || out.err != nil {
-		return
+		return nil
 	}
 	// Renewals stop before the final one, so Final is the last word.
 	h.stopRenew()
 	<-h.renewDone
-	w.renew(h.offer.TaskID, true)
-	if err := w.b.nc.Flush(); err != nil {
-		w.cfg.Logger.Warn("flushing the final renewal", "task", h.offer.TaskID, "err", err)
+	w.renew(h, true, out.res.State)
+	err := w.b.nc.Flush()
+	if err != nil {
+		h.log.Warn("flushing the final renewal", "err", err)
+	}
+	return err
+}
+
+// flushFinalRenewal flushes the pod connection again, for a final renewal
+// that finish's flush did not send, until a flush passes, until is over, or
+// ctx ends. The bus client keeps the renewal in its buffer while it
+// reconnects and sends it once it is connected again; a flush that passes
+// says the server has it. log is the task's logger.
+func (w *profileWorker) flushFinalRenewal(ctx context.Context, log *slog.Logger, until time.Time) {
+	flushCtx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	for {
+		err := w.b.nc.FlushWithContext(flushCtx)
+		if err == nil {
+			log.Info("the final renewal is out after a new flush")
+			return
+		}
+		if flushCtx.Err() != nil || w.b.nc.IsClosed() {
+			log.Warn("the final renewal was not flushed before the end of the task's lease", "err", err)
+			return
+		}
+		select {
+		case <-flushCtx.Done():
+		case <-time.After(finalRenewalRetryPause):
+		}
 	}
 }
 
@@ -957,7 +1053,7 @@ const (
 func taskTriggerEnv(origin *lib.Envelope, log interface{ Warn(string, ...any) }) []string {
 	trigger, err := capability.TriggerFromAuthority(origin.Authority)
 	if err != nil {
-		log.Warn("the submission's trigger can't be read; none is passed on", "task", origin.TaskID, "err", err)
+		log.Warn("the submission's trigger can't be read; none is passed on", "err", err)
 		return nil
 	}
 	if trigger == nil {
@@ -994,7 +1090,7 @@ func withoutTriggerEnv(env []string) []string {
 func taskParameterEnv(origin *lib.Envelope, log interface{ Warn(string, ...any) }) []string {
 	params, err := taskParameters(origin)
 	if err != nil {
-		log.Warn("the submission's task parameters are malformed; none are passed on", "task", origin.TaskID, "err", err)
+		log.Warn("the submission's task parameters are malformed; none are passed on", "err", err)
 		return nil
 	}
 	env := make([]string, 0, len(params))
@@ -1002,6 +1098,21 @@ func taskParameterEnv(origin *lib.Envelope, log interface{ Warn(string, ...any) 
 		env = append(env, "PROFILE_TASK_"+strings.ToUpper(name)+"="+value)
 	}
 	return env
+}
+
+// taskMaxTurns is the submission's cap on the task's model turns, zero
+// (none) when it carries none or its task parameters can't be read (which
+// taskParameterEnv logs).
+func taskMaxTurns(origin *lib.Envelope) int32 {
+	var msg lib.Message
+	if err := json.Unmarshal(origin.Payload, &msg); err != nil {
+		return 0
+	}
+	params, ok, err := lib.TaskParametersOf(msg.Parts)
+	if err != nil || !ok {
+		return 0
+	}
+	return params.MaxTurns
 }
 
 // taskParameters is the submission's declared parameters, none when it
@@ -1019,13 +1130,16 @@ func taskParameters(origin *lib.Envelope) (map[string]string, error) {
 }
 
 // scriptMarker is the script a held task is marked with, and what marks
-// it: the task credential's trigger, else the submission's own (its
-// authority block's trigger, which admission checked). Both are "" for a
-// model task.
+// it: the task credential's trigger or child script (#8282), else the
+// submission's own (its authority block's trigger or child script, which
+// admission checked). Both are "" for a model task.
 func scriptMarker(h *held) (from, script string, err error) {
 	if h.proxyToken != "" {
 		if tr, err := taskcred.UnverifiedTrigger(h.proxyToken); err == nil && tr != nil && tr.Script != "" {
 			return "task credential", tr.Script, nil
+		}
+		if cs, err := taskcred.UnverifiedChildScript(h.proxyToken); err == nil && cs != "" {
+			return "task credential", cs, nil
 		}
 	}
 	if h.origin != nil {
@@ -1037,6 +1151,13 @@ func scriptMarker(h *held) (from, script string, err error) {
 		}
 		if tr != nil && tr.Script != "" {
 			return "submission's trigger", tr.Script, nil
+		}
+		cs, err := capability.ChildScriptFromAuthority(h.origin.Authority)
+		if err != nil {
+			return "", "", err
+		}
+		if cs != "" {
+			return "submission's child script", cs, nil
 		}
 	}
 	return "", "", nil
@@ -1065,6 +1186,7 @@ func (w *profileWorker) prepareScript(h *held, taskDeadline time.Duration) (*scr
 	if err != nil {
 		return nil, err.Error()
 	}
+	env = append(env, scriptBusEnv(*sc, w.cfg, w.pw.Tier, os.Getenv)...)
 	timeout := min(time.Duration(sc.TimeoutSeconds)*time.Second, taskDeadline)
 	if timeout <= 0 {
 		return nil, "no time is left in the task's deadline to run the script"
@@ -1094,6 +1216,14 @@ func (w *profileWorker) serveReadiness(addr string, ln net.Listener) (func(), er
 	// Alive while its bus connection is: one that has closed for good (it
 	// reconnects forever, so only a fatal error closes it) can't take a task
 	// again, so liveness fails and the kubelet restarts the worker.
+	//
+	// A bus that refuses the worker's credential after it has connected does
+	// not close the connection: the raw connection ignores nats.go's close
+	// after repeated authentication errors (dialBus). With a projected token (BusTokenFile) it reads the
+	// file again on every dial, so a rotated token is picked up without a
+	// restart; a static user and password is what a restart would dial with
+	// too. A worker refused for good therefore stays alive but not Ready,
+	// and takes no offers; the kubelet does not restart it.
 	mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
 		if w.b.nc.IsClosed() {
 			http.Error(rw, "the bus connection is closed", http.StatusServiceUnavailable)

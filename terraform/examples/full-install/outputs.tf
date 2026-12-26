@@ -211,6 +211,11 @@ output "calendar_mode_advice_role" {
   value       = module.kube_agents_iam.calendar_mode_advice_role
 }
 
+output "billing_export_grants_to_make" {
+  description = "For the billing export queries: what the owner of a project left out of billing_export.manage_iam_in_projects must create and bind (the role id, its permissions, the dataset or project, and the member). Empty when this apply made every grant, or when billing_export is null. Until these exist the queries answer with BigQuery's permission error."
+  value       = module.kube_agents_iam.billing_export_grants_to_make
+}
+
 output "kube_agents_helm_release" {
   description = "How to install the kube-agents chart from a pipeline of your own when install_helm_releases is false: the release name, namespace, chart directory (relative to the root of this repository or a release bundle) and chart version, with the values in kube_agents_helm_values. Install cert-manager first (cert_manager_helm_release) when enable_cert_manager is true: the chart's Certificate and Issuer need its webhook serving."
   value = {

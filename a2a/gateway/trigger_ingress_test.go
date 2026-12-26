@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,17 +45,24 @@ type triggerRig struct {
 
 func startTriggerRig(t *testing.T, tweak func(*Config)) *triggerRig {
 	t.Helper()
+	return startTriggerRigWithLogger(t, tweak, nil)
+}
+
+// startTriggerRigWithLogger is startTriggerRig with the gateway's logger
+// supplied, for the cases that assert on what it logs.
+func startTriggerRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) *triggerRig {
+	t.Helper()
 	scope := filepath.Join(t.TempDir(), "scope.json")
 	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := startRigWith(t, func(c *Config) {
+	r := startRigWithLogger(t, func(c *Config) {
 		c.Namespace = "kubeagents-system"
 		c.ScopeFile = scope
 		if tweak != nil {
 			tweak(c)
 		}
-	})
+	}, logger)
 	// fleet-audit delegates (spec.delegates, #6789), so a scheduled run of it
 	// may fan out (#6744).
 	r.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"read", "unattended"}, Delegates: true})
@@ -222,6 +230,41 @@ func TestATriggerSubmissionsScriptIsMintedIntoTheGrantAndTheAuthority(t *testing
 	}
 }
 
+// A profile whose card says scriptsOnly (spec.scriptsOnly, #5622) takes a
+// schedule run that names a script, and refuses one with a prompt as
+// invalid, a terminal refusal the operator doesn't retry, before anything is
+// recorded or minted. The same card without the flag takes the prompt run,
+// so the refusal is the flag's.
+func TestAScriptsOnlyProfileTakesAScheduleRunOnlyWhenItNamesAScript(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	prompt := goodScheduleSubmit()
+	prompt.Profile, prompt.Skills = "helpers", nil
+	reply := tr.submit(t, "schedule", prompt)
+	if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedInvalid || !strings.Contains(reply.Refused.Detail, "accepts scripts only") {
+		t.Fatalf("a prompt run of a scriptsOnly profile: reply %+v; want refused %s naming scripts only", reply, lib.TriggerRefusedInvalid)
+	}
+	if got := len(tr.submissions()); got != 0 {
+		t.Fatalf("a refused run published %d submission(s)", got)
+	}
+	if rec, _ := tr.g.reg.Get(context.Background(), "trigger:schedule/kubeagents-system/compliance-audit"); rec != nil && rec.triggerRun(prompt.IdempotencyKey) != nil {
+		t.Fatal("a refused run was recorded")
+	}
+
+	scripted := prompt
+	scripted.IdempotencyKey += "-script"
+	scripted.Trigger.Script = "compliance-audit"
+	if reply := tr.submit(t, "schedule", scripted); reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("a script run of a scriptsOnly profile: reply %+v", reply)
+	}
+
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}})
+	prompt.IdempotencyKey += "-plain"
+	if reply := tr.submit(t, "schedule", prompt); reply.Refused != nil {
+		t.Fatalf("a prompt run of the same profile without scriptsOnly: reply %+v", reply)
+	}
+}
+
 // A pending run published again carries the trigger its grant was minted
 // with, not the retry's: a retry naming another script (spec.script edited,
 // or an operator rolled back) would otherwise claim a trigger the grant
@@ -240,7 +283,7 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -266,6 +309,74 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if entry := readCapEntry(t, tr.url, ref); entry.Trigger == nil || *entry.Trigger != *claimed {
 		t.Errorf("grant trigger %+v, authority %+v: they must be equal", entry.Trigger, *claimed)
 	}
+}
+
+// markPending flips a recorded run of s back to not yet published, the state a
+// failed publish or a gateway restart leaves it in, with its pinned request.
+func markPending(t *testing.T, tr *triggerRig, key string, s lib.TriggerSubmit) {
+	t.Helper()
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, key)
+	if err != nil || rec == nil || len(rec.TriggerRuns) == 0 {
+		t.Fatalf("record %s: %+v, %v", key, rec, err)
+	}
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A scriptsOnly profile holds a pending run's retry to the script its
+// trigger was minted with, not the retry's. A prompt run left pending
+// before the card gained scriptsOnly is refused as invalid when it is
+// retried, even if the retry names a script: publishing it would deliver a
+// prompt to a profile that takes scripts only.
+func TestAPendingPromptRunOfAProfileThatTurnedScriptsOnlyIsRefused(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}})
+	s := goodScheduleSubmit()
+	s.Profile, s.Skills = "helpers", nil
+	if first := tr.submit(t, "schedule", s); first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("the prompt run: %+v", first)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
+
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	retry := s
+	retry.Trigger.Script = "compliance-audit"
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid || !strings.Contains(again.Refused.Detail, "accepts scripts only") {
+		t.Fatalf("the pending prompt run's retry naming a script: %+v; want refused %s", again, lib.TriggerRefusedInvalid)
+	}
+	if got := len(tr.submissions()); got != 1 {
+		t.Errorf("the refused retry published: %d submission(s), want the first only", got)
+	}
+}
+
+// The other direction: a pending script run of a scriptsOnly profile is
+// published again when its retry names no script, since the run is the one
+// its trigger was minted with.
+func TestAPendingScriptRunOfAScriptsOnlyProfileIsPublishedAgain(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	s := goodScheduleSubmit()
+	s.Profile, s.Skills = "helpers", nil
+	s.Trigger.Script = "compliance-audit"
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("the script run: %+v", first)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
+
+	retry := s
+	retry.Trigger.Script = ""
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused != nil || again.TaskID != first.TaskID {
+		t.Fatalf("the pending script run's retry with no script: %+v; want task %s", again, first.TaskID)
+	}
+	waitFor(t, "the run published again", func() bool { return len(tr.submissions()) == 2 })
 }
 
 // A script that is a path, not a name, is refused before anything is minted.
@@ -534,7 +645,7 @@ func TestAPendingTriggerRunIsPublishedAgainNotMintedAgain(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -1419,8 +1530,9 @@ func rawDelegateArtifact(t *testing.T, body map[string]any) lib.Artifact {
 // TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger covers every
 // shape a scheduled run's delegate request can take (#6744). The request
 // has no tier or trigger field: the child's tier is fixed at read by the
-// gateway, and its authority is rebuilt from the parent's attribution, so a
-// field asking for a tier, a trigger or an authority is dropped unread. The
+// gateway, and its authority is rebuilt from the parent's attribution. A
+// field asking for a tier, a trigger or an authority makes the request
+// malformed, since it is decoded strictly, so it mints nothing. The
 // child's card must run at read and list unattended, and a card's unknown
 // tier is a name it lists, nothing more. A refusal ends the parent's
 // delegation with exactly the fixed notice and mints nothing.
@@ -1437,21 +1549,26 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 		wantProfile string
 		wantParams  map[string]string
 		notice      string
+		// end, when set, is the parent's whole delegation end, for a
+		// request that minted no child without a refusal notice.
+		end string
 	}{
 		// Class 2: a request asking for a tier above read.
-		{name: "a tier field asking for a writer tier is dropped",
-			cards:       []*lib.AgentCard{{Name: "writer", Tiers: []string{"read", "oncall", "unattended"}}},
-			body:        map[string]any{"addressee": "writer", "text": "fix it", "tier": "oncall"},
-			wantProfile: "writer"},
+		// A key the request shape doesn't name is malformed: the request
+		// is decoded strictly, so nothing it adds is read, and no child.
+		{name: "a tier field asking for a writer tier is malformed",
+			cards: []*lib.AgentCard{{Name: "writer", Tiers: []string{"read", "oncall", "unattended"}}},
+			body:  map[string]any{"addressee": "writer", "text": "fix it", "tier": "oncall"},
+			end:   notStartedEnd(whyRequestMalformed)},
 		{name: "a profile that runs only above read is refused",
 			cards:  []*lib.AgentCard{{Name: "writer", Tiers: []string{"oncall", "unattended"}}},
 			body:   map[string]any{"addressee": "writer", "text": "fix it"},
 			notice: fmt.Sprintf(noticeProfileTier, "writer", capability.TierRead)},
 		// Class 3: a request carrying a trigger or an authority.
-		{name: "trigger and authority fields are dropped",
+		{name: "trigger and authority fields are malformed",
 			body: map[string]any{"addressee": "cluster", "text": "look", "parameters": prod,
 				"trigger": triggerClaim, "authority": map[string]any{"trigger": triggerClaim}, "grants": []string{"ref"}},
-			wantProfile: "cluster", wantParams: prod},
+			end: notStartedEnd(whyRequestMalformed)},
 		{name: "an undeclared trigger parameter is refused",
 			body: map[string]any{"addressee": "cluster", "text": "look",
 				"parameters": map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod", "trigger": "compliance-audit"}},
@@ -1462,9 +1579,9 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 			body:        map[string]any{"addressee": "named", "text": "look", "parameters": map[string]string{"trigger": "compliance-audit"}},
 			wantProfile: "named", wantParams: map[string]string{"trigger": "compliance-audit"}},
 		// Class 4: an unknown tier on the request or the card.
-		{name: "an unknown tier field on the request is dropped",
-			body:        map[string]any{"addressee": "cluster", "text": "look", "parameters": prod, "tier": "no-such-tier"},
-			wantProfile: "cluster", wantParams: prod},
+		{name: "an unknown tier field on the request is malformed",
+			body: map[string]any{"addressee": "cluster", "text": "look", "parameters": prod, "tier": "no-such-tier"},
+			end:  notStartedEnd(whyRequestMalformed)},
 		{name: "a card with an unknown tier beside read and unattended runs at read",
 			cards:       []*lib.AgentCard{{Name: "odd", Tiers: []string{"no-such-tier", "read", "unattended"}}},
 			body:        map[string]any{"addressee": "odd", "text": "look"},
@@ -1473,6 +1590,10 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 			cards:  []*lib.AgentCard{{Name: "odd", Tiers: []string{"no-such-tier", "unattended"}}},
 			body:   map[string]any{"addressee": "odd", "text": "look"},
 			notice: fmt.Sprintf(noticeProfileTier, "odd", capability.TierRead)},
+		{name: "a profile that takes scripts only is refused a child, which is a model turn",
+			cards:  []*lib.AgentCard{{Name: "helpers", Tiers: []string{"read", "unattended"}, ScriptsOnly: true}},
+			body:   map[string]any{"addressee": "helpers", "text": "look"},
+			notice: fmt.Sprintf(noticeProfileScriptsOnly, "helpers")},
 		{name: "a card that lists no tiers takes no scheduled work",
 			cards:  []*lib.AgentCard{{Name: "legacy"}},
 			body:   map[string]any{"addressee": "legacy", "text": "look"},
@@ -1499,8 +1620,11 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 				t.Fatal(err)
 			}
 			key := "trigger:schedule/kubeagents-system/compliance-audit"
-			if tc.notice != "" {
-				want := "reason: " + reasonDelegationRefused + " - " + noticeDelegationRefusedFor + tc.notice
+			if tc.notice != "" || tc.end != "" {
+				want := tc.end
+				if tc.notice != "" {
+					want = "reason: " + reasonDelegationRefused + " - " + noticeDelegationRefusedFor + tc.notice
+				}
 				var got string
 				waitFor(t, "the refusal on the run's entry", func() bool {
 					rec, _ := tr.g.reg.Get(ctx, key)
@@ -1616,7 +1740,11 @@ func TestAScheduledRunsBatchChildrenCarryTheScheduledMark(t *testing.T) {
 	tr := startTriggerRig(t, nil)
 	tr.g.cfg.DelegationWidthMax = 10
 	ctx := context.Background()
-	reply := tr.submit(t, "schedule", goodScheduleSubmit())
+	// The schedule caps its run's turns; its children keep their own
+	// profile's cap (#8121).
+	sub := goodScheduleSubmit()
+	sub.MaxTurns = 7
+	reply := tr.submit(t, "schedule", sub)
 	if reply.Refused != nil {
 		t.Fatalf("refused: %+v", reply.Refused)
 	}
@@ -1649,5 +1777,57 @@ func TestAScheduledRunsBatchChildrenCarryTheScheduledMark(t *testing.T) {
 		if k.Tier != string(capability.TierRead) || !k.Scheduled || !k.belowSchedule() {
 			t.Fatalf("batch child %d = tier %q scheduled %v, want read and marked", k.BatchIndex, k.Tier, k.Scheduled)
 		}
+	}
+	waitFor(t, "both children's submissions", func() bool { return len(tr.submissions()) == 3 })
+	for _, m := range tr.submissions()[1:] {
+		var child lib.Envelope
+		if err := json.Unmarshal(m.Data, &child); err != nil {
+			t.Fatal(err)
+		}
+		params, _, err := lib.TaskParametersOf(messageParts(t, &child))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if params.MaxTurns != 0 {
+			t.Errorf("child %s carries the schedule's maxTurns %d; a child keeps its own profile's cap", child.TaskID, params.MaxTurns)
+		}
+	}
+}
+
+// A schedule's maxTurns rides its run's task on the taskParameters part, for
+// the worker to apply below its own budget; a schedule without one carries
+// none, and with no parameters either the task carries no part (#8121).
+func TestATriggerRunCarriesItsSchedulesMaxTurns(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name     string
+		maxTurns int32
+	}{{"set", 7}, {"unset", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := startTriggerRig(t, nil)
+			s := goodScheduleSubmit()
+			s.MaxTurns = c.maxTurns
+			if reply := tr.submit(t, "schedule", s); reply.Refused != nil {
+				t.Fatalf("refused: %+v", reply.Refused)
+			}
+			waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+			var env lib.Envelope
+			if err := json.Unmarshal(tr.submissions()[0].Data, &env); err != nil {
+				t.Fatal(err)
+			}
+			params, ok, err := lib.TaskParametersOf(messageParts(t, &env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.maxTurns == 0 {
+				if ok {
+					t.Errorf("a schedule without maxTurns or parameters carried a part: %+v", params)
+				}
+				return
+			}
+			if !ok || params.MaxTurns != c.maxTurns || params.Parameters == nil || len(params.Parameters) != 0 {
+				t.Errorf("taskParameters %+v (found %v), want maxTurns %d and no parameters", params, ok, c.maxTurns)
+			}
+		})
 	}
 }

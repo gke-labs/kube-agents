@@ -66,6 +66,10 @@ readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
 readonly KUBE_AGENTS_VALUES_SCHEMA="charts/kube-agents/values.schema.json"
 readonly SIZING_PROFILE_SCHEMA_JQ='.properties.platformAgent.properties.deployment.properties.sizingProfile != null'
 readonly RETAG_SIZING_PROFILE_JQ='.platformAgent.deployment.sizingProfile // ""'
+# The once-only notice for an install.env that records request redaction off
+# (#8467), and the file beside install.env that records it was given.
+readonly REDACTION_DEFAULT_NOTICE_ID="redaction-on-by-default-8467"
+readonly INSTALL_NOTICES_FILE_NAME=".install-notices"
 readonly PLATFORM_AGENT_SIZING_PROFILE_DEFAULT="auto"
 readonly UPGRADE_PLATFORM_AGENT_CRD_NAME="platformagents.kubeagents.x-k8s.io"
 readonly UPGRADE_CRD_SIZING_PROFILE_JQ='[.spec.versions[]? | select(.storage == true or .served == true) | .schema.openAPIV3Schema.properties.spec.properties.deployment.properties.sizingProfile] | map(select(. != null)) | length > 0'
@@ -82,7 +86,7 @@ readonly BREAKING_CHANGE_SUBJECT_REGEX='^[a-z]+(\([^)]+\))?!:'
 readonly BREAKING_CHANGE_FOOTER_REGEX='^[[:space:]]*BREAKING[ -]CHANGE:[[:space:]]+'
 # The site's rollback page, which a refused downgrade names: it has the steps a
 # breaking change asks for.
-readonly ROLLBACK_DOC="https://gke-labs.github.io/kube-agents/deploy/rollback/"
+readonly ROLLBACK_DOC="https://kubeagents.dev/deploy/rollback/"
 # The downgrade check reads commit messages and ancestry only, so a history it
 # has to fetch carries commits and no trees or file contents.
 readonly DOWNGRADE_HISTORY_FETCH_FILTER="--filter=tree:0"
@@ -95,6 +99,25 @@ readonly DOWNGRADE_AGENT_DEPLOYMENT_DEFAULT="platform-agent-gateway"
 readonly DOWNGRADE_AGENT_CONTAINER="platform-agent"
 readonly DOWNGRADE_OPERATOR_DEPLOYMENT_DEFAULT="kube-agents-controller-manager"
 readonly DOWNGRADE_OPERATOR_CONTAINER="manager"
+# The upgrade support window (#10344, #10346): an install
+# moves forward straight from a release published in the last
+# UPGRADE_WINDOW_DAYS days, and from an older one only through the stepping
+# stone. It applies to 0.x now, by decision, ahead of 1.0.0. The publish dates
+# are read from UPGRADE_RELEASE_DATES_FILE in the sources this run applies,
+# which the release job extends after each release
+# (scripts/release/open_upgrade_relabel_pr.sh); a release it does not list is
+# not checked. The site's upgrade page has the steps.
+readonly UPGRADE_WINDOW_DAYS=30
+readonly UPGRADE_RELEASE_DATES_FILE="scripts/release/release-dates.txt"
+readonly UPGRADE_DOC="https://kubeagents.dev/install/upgrade/"
+# The one stepping stone until the release job marks one each month (#10347),
+# when the check reads those tags instead: 0.63.0, the newest release when the
+# window was first enforced. An install older than it and outside the window
+# upgrades to it first.
+readonly UPGRADE_STEPPING_STONE="0.63.0"
+# A release's own script, which upgrades to that release: the stone's is the
+# step a refusal names, since this script refuses sources of another release.
+readonly UPGRADE_RELEASE_SCRIPT_URL_BASE="https://raw.githubusercontent.com/gke-labs/kube-agents"
 # Admission budget defaults matching the operator (platformagent_manifests.go);
 # used to flag live CRs whose overrides put memoryBudgetMiB below workerRssCapMiB.
 readonly ADMISSION_DEFAULT_MEMORY_BUDGET_MIB=4096
@@ -122,6 +145,10 @@ PARAM_DRY_RUN="false"
 # environment has drifted from the composition on main.
 PARAM_PLAN="false"
 PARAM_KEEP_IMAGE_TAG="false"
+# Off by default: the run asks the registry for the target's images before its
+# first write (check_target_images_exist). The flag is the way through for a
+# registry that answers "not found" for an image the cluster can still pull.
+PARAM_SKIP_IMAGE_CHECK="false"
 # Off by default: a key the target chart no longer declares is as often a
 # renamed setting as a newer release's addition, and dropping it silently would
 # take the setting off the release. A rollback to an older release passes it.
@@ -276,6 +303,9 @@ cleanup() {
   if [ -n "$DOWNGRADE_HISTORY_DIR" ] && [ -d "$DOWNGRADE_HISTORY_DIR" ]; then
     rm -rf -- "$DOWNGRADE_HISTORY_DIR"
   fi
+  if declare -F remove_run_kubeconfig >/dev/null; then
+    remove_run_kubeconfig
+  fi
 }
 trap cleanup EXIT
 
@@ -388,6 +418,10 @@ Options:
                            baked release version already has one, and refuses it,
                            unless it runs from a release-line checkout past that
                            release, which carries no version of its own to keep.
+  --skip-image-check       Do not ask the registry for the target's images
+                           before the first write. By default an image the
+                           registry does not hold, and this install uses,
+                           stops the upgrade with nothing changed.
   --drop-undeclared-values With --upgrade-mode=operator or harness, drop the
                            release's recorded values the target chart's schema
                            does not declare, instead of refusing the upgrade
@@ -715,8 +749,9 @@ harness_retag_keys() {
 # the whole upgrade (#2109).
 #
 # A key is dropped only where Helm would refuse it: under an object the schema
-# closes with `additionalProperties: false`. An open object keeps everything,
-# and a node using a keyword the walk does not model (`$ref`, `allOf`, ...) is
+# closes with `additionalProperties: false` (including through a local
+# `#/...` `$ref`). An open object keeps everything,
+# and a node using a keyword the walk does not model (`allOf`, `anyOf`, ...) is
 # left for Helm to judge. A chart without a schema drops nothing. Names are
 # printed, never values: the recorded values carry the install's credentials.
 # A name is printed through `echo -e`, so its backslashes and unprintable
@@ -766,7 +801,8 @@ import json
 import re
 import sys
 
-UNMODELLED_KEYWORDS = ("$ref", "allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
+UNMODELLED_KEYWORDS = ("allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
+LOCAL_REF_PREFIX = "#/"
 BELOW_ASTRAL = re.compile("[\u007f-\uffff]")
 PLATFORM_AGENT_KEY = "platformAgent"
 DEPLOYMENT_KEY = "deployment"
@@ -806,7 +842,22 @@ def visible(key):
     return "".join(out)
 
 
+def deref(node_schema):
+    if not isinstance(node_schema, dict) or "$ref" not in node_schema:
+        return node_schema
+    ref = node_schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith(LOCAL_REF_PREFIX):
+        return None
+    target = schema
+    for part in ref[len(LOCAL_REF_PREFIX) :].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part)
+    return target if isinstance(target, dict) else None
+
+
 def prune(node, node_schema, path):
+    node_schema = deref(node_schema)
     if not isinstance(node_schema, dict) or any(k in node_schema for k in UNMODELLED_KEYWORDS):
         return
     if isinstance(node, dict):
@@ -1338,6 +1389,69 @@ breaking_commits_between() {
   rm -f -- "$log_file"
 }
 
+# Prints the day number (days since 1970-01-01) of a YYYY-MM-DD date, in shell
+# arithmetic alone: GNU and BSD date parse dates with different flags.
+civil_day_number() {
+  local y m d era yoe doy doe
+  [[ "${1:-}" =~ ^([0-9]{4})-([0-9]{2})-([0-9]{2})$ ]] || return 1
+  y=$((10#${BASH_REMATCH[1]}))
+  m=$((10#${BASH_REMATCH[2]}))
+  d=$((10#${BASH_REMATCH[3]}))
+  [ "$m" -ge 1 ] && [ "$m" -le 12 ] && [ "$d" -ge 1 ] && [ "$d" -le 31 ] || return 1
+  [ "$m" -gt 2 ] || y=$((y - 1))
+  era=$((y / 400))
+  yoe=$((y - era * 400))
+  if [ "$m" -gt 2 ]; then doy=$(((153 * (m - 3) + 2) / 5 + d - 1)); else doy=$(((153 * (m + 9) + 2) / 5 + d - 1)); fi
+  doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+  printf '%s\n' "$((era * 146097 + doe - 719468))"
+}
+
+# Prints the publish date UPGRADE_RELEASE_DATES_FILE in $1 lists for release
+# $2, or nothing when the file or the release is not there.
+release_published_date() {
+  local file="$1/${UPGRADE_RELEASE_DATES_FILE}" version="" date="" rest=""
+  [ -f "$file" ] || return 0
+  # The `||` reads a last line that lost its newline to a hand edit.
+  while read -r version date rest || [ -n "$version" ]; do
+    if [ "$version" = "$2" ]; then
+      printf '%s\n' "$date"
+      return 0
+    fi
+  done <"$file"
+}
+
+# Refuses a forward move to $2 from a release $3 published more than
+# UPGRADE_WINDOW_DAYS days ago, naming the stepping stone, and exits before
+# anything changes. It says nothing inside the window, for a move to the stone
+# or older, from the stone or newer, across a major version (the window resets
+# there, and that move is verified on its own), for a tag that is not a GA
+# release, and for a release the dates file does not list. A plan warns.
+check_upgrade_window() {
+  local repo_dir="$1" target="$2" installed="$3" component="${4:-the install}"
+  local published="" published_day="" today="" age=""
+  is_ga_version "$target" && is_ga_version "$installed" || return 0
+  ga_version_is_older "$installed" "$target" || return 0
+  [ "${installed%%.*}" = "${target%%.*}" ] || return 0
+  ga_version_is_older "$installed" "$UPGRADE_STEPPING_STONE" || return 0
+  ga_version_is_older "$UPGRADE_STEPPING_STONE" "$target" || return 0
+  published="$(release_published_date "$repo_dir" "$installed")"
+  if ! published_day="$(civil_day_number "$published")"; then
+    print_info "${UPGRADE_RELEASE_DATES_FILE} gives no publish date for ${installed}, so the upgrade window is not checked for ${component}."
+    return 0
+  fi
+  today="$(($(date -u +%s) / 86400))"
+  age="$((today - published_day))"
+  [ "$age" -gt "$UPGRADE_WINDOW_DAYS" ] || return 0
+  if [ "$PARAM_PLAN" = "true" ]; then
+    print_warning "${component} runs ${installed}, published ${published}, ${age} days ago: outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window."
+    print_info "A real run refuses to move it to ${target}. Upgrade to ${UPGRADE_STEPPING_STONE} first with that release's own upgrade.sh, then to ${target}."
+    return 0
+  fi
+  print_error "${component} runs ${installed}, published ${published}, ${age} days ago. That is outside the ${UPGRADE_WINDOW_DAYS}-day upgrade window, so it cannot move straight to ${target}."
+  print_info "Upgrade to ${UPGRADE_STEPPING_STONE} first with that release's own upgrade.sh (${UPGRADE_RELEASE_SCRIPT_URL_BASE}/${UPGRADE_STEPPING_STONE}/upgrade.sh, or the ${UPGRADE_STEPPING_STONE} release bundle), then run ${target}'s again. ${UPGRADE_DOC} has the steps."
+  exit 1
+}
+
 # Prints the tag a Deployment's named container runs, or nothing when it cannot
 # be read or carries no tag (an untagged image, or a registry port's colon).
 deployment_image_tag() {
@@ -1352,7 +1466,8 @@ deployment_image_tag() {
   printf '%s\n' "${image##*:}"
 }
 
-# Checks the move to $3 against the tag of each component the mode moves: the
+# Checks the move to $3, for a downgrade and against the upgrade window, against
+# the tag of each component the mode moves: the
 # operator in operator mode, the agent in harness mode, both in full mode. The
 # two run different tags between the steps of a mode-by-mode move, so reading
 # only the agent would let an operator-mode rollback through unchecked.
@@ -1364,12 +1479,14 @@ check_downgrade_for_mode() {
   if [ "$mode" != "operator" ]; then
     agent_tag="$(deployment_image_tag "$namespace" "$agent_deployment" "$DOWNGRADE_AGENT_CONTAINER")"
     check_downgrade "$repo_dir" "$target" "$agent_tag" "deployment/${agent_deployment}"
+    check_upgrade_window "$repo_dir" "$target" "$agent_tag" "deployment/${agent_deployment}"
   fi
   if [ "$mode" != "harness" ]; then
     local operator_tag=""
     operator_tag="$(deployment_image_tag "$namespace" "$operator_deployment" "$DOWNGRADE_OPERATOR_CONTAINER")"
     if [ "$mode" = "operator" ] || [ "$operator_tag" != "$agent_tag" ]; then
       check_downgrade "$repo_dir" "$target" "$operator_tag" "deployment/${operator_deployment}"
+      check_upgrade_window "$repo_dir" "$target" "$operator_tag" "deployment/${operator_deployment}"
     fi
   fi
 }
@@ -1754,6 +1871,7 @@ parse_args() {
       --non-interactive|-y) PARAM_NON_INTERACTIVE="true"; shift ;;
       --plan) PARAM_PLAN="true"; shift ;;
       --keep-image-tag) PARAM_KEEP_IMAGE_TAG="true"; shift ;;
+      --skip-image-check) PARAM_SKIP_IMAGE_CHECK="true"; shift ;;
       --drop-undeclared-values) PARAM_DROP_UNDECLARED_VALUES="true"; shift ;;
       --allow-breaking-downgrade) PARAM_ALLOW_BREAKING_DOWNGRADE="true"; shift ;;
       --allow-node-pool-destroy) PARAM_ALLOW_NODE_POOL_DESTROY="true"; shift ;;
@@ -1970,6 +2088,63 @@ acquire_upgrade_sources() {
   printf -v "$checkout_var" '%s' "$found_checkout"
 }
 
+# Gateway request redaction has been on by default since #8467, but every
+# install.sh first run before it recorded LITELLM_REDACTION_ENABLED=false in
+# install.env, and this script renders from that file, so those installs stay
+# off. Say so once, and how to turn it on; change nothing in install.env (the
+# maintainers' decision on #8467). "Once" is a line in a notices file beside
+# install.env, not a key in it: install.env is the install's configuration,
+# and this is a record of what was said, not a setting. A preview says it
+# without recording it, so the real run says it too.
+# Whether the loaded install.env records LITELLM_REDACTION_ENABLED as a
+# spelling of off: what the tfvars generator would render as enabled = false.
+# A misspelling is not off; the generator refuses it.
+install_env_records_redaction_off() {
+  local file="$1"
+  grep -qE '^[[:space:]]*(export[[:space:]]+)?LITELLM_REDACTION_ENABLED=' "$file" 2>/dev/null || return 1
+  [ -n "${LITELLM_REDACTION_ENABLED:-}" ] || return 1
+  is_bool_spelling "$LITELLM_REDACTION_ENABLED" || return 1
+  ! is_truthy "$LITELLM_REDACTION_ENABLED"
+}
+
+# retag_keeps_redaction_off <install.env> <release values JSON>: a chart-only
+# retag sets litellm.redaction.enabled=false only when install.env records it
+# off and the release's own values don't set it (#8467). Read with python3,
+# which every mode requires (jq is not required for --upgrade-mode=operator).
+# Only a clean "not set" adds the off: values that don't parse, or a python3
+# that fails to run, leave the release's own value (or the chart default, on)
+# in place rather than overriding it.
+retag_keeps_redaction_off() {
+  install_env_records_redaction_off "$1" || return 1
+  local rc=0
+  printf '%s' "$2" | python3 -c '
+import json, sys
+try:
+    values = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+litellm = values.get("litellm") if isinstance(values, dict) else None
+redaction = litellm.get("redaction") if isinstance(litellm, dict) else None
+sys.exit(0 if isinstance(redaction, dict) and "enabled" in redaction else 1)
+' 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
+}
+
+notice_recorded_redaction_off() {
+  local file="$1"
+  install_env_records_redaction_off "$file" || return 0
+  local notices
+  notices="$(dirname "$file")/${INSTALL_NOTICES_FILE_NAME}"
+  if [ -f "$notices" ] && grep -qxF "$REDACTION_DEFAULT_NOTICE_ID" "$notices"; then
+    return 0
+  fi
+  print_info "Gateway request redaction is now on by default, but ${file} records LITELLM_REDACTION_ENABLED=${LITELLM_REDACTION_ENABLED}, so this install keeps it off. Nothing is changed."
+  print_info "To turn it on with the new defaults, empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION in ${file}, then run upgrade.sh again; LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals unless LITELLM_REDACTION_IP_ACTION names another action. This notice is shown once."
+  if [ "${PARAM_DRY_RUN:-false}" != "true" ] && [ "${PARAM_PLAN:-false}" != "true" ]; then
+    { printf '%s\n' "$REDACTION_DEFAULT_NOTICE_ID" >>"$notices"; } 2>/dev/null || true
+  fi
+}
+
 main() {
   parse_args "$@"
   print_banner
@@ -1983,7 +2158,7 @@ main() {
   # An UPGRADE can ask for the same thing, but only by saying so:
   # --keep-image-tag means "converge everything except the images". That is
   # what a scheduled reconcile of autopush wants, because autopush tracks
-  # main's tip through GHCR publishes and pinning it to whichever commit the
+  # main's tip through image publishes and pinning it to whichever commit the
   # reconcile ran from would roll its images BACKWARDS to that commit.
   #
   # A flag rather than "empty means keep", because empty already means
@@ -2120,6 +2295,7 @@ main() {
   unset PROJECT_NUMBER
   if load_install_env "$install_env_file"; then
     print_success "Loaded install configuration from: ${install_env_file}"
+    notice_recorded_redaction_off "$install_env_file"
   else
     local searched="${repo_dir}"
     if [ -n "$install_checkout" ] && [ "$install_checkout" != "$repo_dir" ]; then
@@ -2280,6 +2456,14 @@ main() {
   # Unquoted on purpose: empty must contribute no argument at all.
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$target_cluster" --location="$target_region" --project="$target_project" $GKE_DNS_ENDPOINT_FLAG
+  # An older target tree's helpers have no isolate_kubeconfig: that run follows
+  # the kubeconfig's current context, as every run did before.
+  if ! declare -F isolate_kubeconfig >/dev/null; then
+    print_warning "The target revision's installer cannot pin this run to its cluster; it follows the kubeconfig's current context. Do not switch contexts until it finishes."
+  elif ! isolate_kubeconfig; then
+    print_error "Could not pin this run to context '$(gke_context_name)': kubectl is missing, has no such context, or could not copy it to a private kubeconfig under ${TMPDIR:-/tmp}; refusing to run against whichever cluster is current."
+    exit 1
+  fi
 
   # --agent-namespace beats the loaded configuration for this run, the way the
   # three coordinates above do. Empty falls through to install.env's NAMESPACE
@@ -2340,6 +2524,31 @@ main() {
     check_downgrade_for_mode "$target_namespace" "$PARAM_UPGRADE_MODE" "$PARAM_IMAGE_TAG" "$repo_dir"
   fi
 
+  # And the image check, on every run: a kept tag moves no tag, but a full
+  # apply renders the registry from the configuration, and that can move. A
+  # plan and a full apply render REGISTRY_PREFIX; operator and harness keep the
+  # registry the install serves for the image they move, and move the tag. A plan applies nothing, so
+  # the check speaks there and does not refuse. Guarded: an older target's
+  # installer_common.sh lacks it.
+  if [ "$PARAM_SKIP_IMAGE_CHECK" = "true" ]; then
+    print_warning "--skip-image-check: not asking the registry whether it holds the images at ${PARAM_IMAGE_TAG}."
+  elif declare -F check_target_images_exist >/dev/null; then
+    local image_check_registry="${REGISTRY_PREFIX:-$DEFAULT_REGISTRY_PREFIX}" image_check_mode="$IMAGE_CHECK_MODE_REFUSE" image_check_source=""
+    if [ "$PARAM_PLAN" = "true" ]; then
+      image_check_mode="$IMAGE_CHECK_MODE_WARN"
+    elif [ "$PARAM_UPGRADE_MODE" != "full" ]; then
+      local served_registry=""
+      served_registry="$(running_image_registry "$target_namespace" "$PARAM_UPGRADE_MODE")"
+      # A retag keeps the install's registry, so the refusal must not point at
+      # REGISTRY_PREFIX: the check is told whose registry it asks.
+      if [ -n "$served_registry" ]; then
+        image_check_registry="$served_registry"
+        image_check_source="${IMAGE_CHECK_REGISTRY_SERVED:-}"
+      fi
+    fi
+    check_target_images_exist "$repo_dir" "$image_check_registry" "$PARAM_IMAGE_TAG" "$target_namespace" "$image_check_mode" ${image_check_source:+"$image_check_source"} || exit 1
+  fi
+
   if [ "$PARAM_PLAN" = "true" ]; then
     # Both backfills PATCH a live Secret when a key is absent, which a plan may
     # not do. Skipping them costs the plan nothing: what they would add is not
@@ -2384,6 +2593,15 @@ main() {
     for set_key in "$@"; do
       set_args+=(--set "${set_key}=${PARAM_IMAGE_TAG}")
     done
+    # Request redaction is on by default since #8467, and a release rendered
+    # before it carries no litellm.redaction key when it was off, so a retag
+    # over the new chart would turn it on. An install.env that records it off
+    # keeps it off here, unless the release's own values set it (an
+    # extra_helm_values or a Helm change turned it on): those are re-applied
+    # above and win, as they do in --upgrade-mode=full.
+    if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then
+      set_args+=(--set "litellm.redaction.enabled=false")
+    fi
     printf '%s\n' "$RETAG_VALUES_JSON" | helm upgrade "$KUBE_AGENTS_HELM_RELEASE" "${repo_dir}/charts/kube-agents" \
       --namespace "$target_namespace" --reset-values --values - \
       "${set_args[@]}" ${HARNESS_EXTRA_SET_ARGS[@]+"${HARNESS_EXTRA_SET_ARGS[@]}"} --wait --timeout 10m
@@ -2502,26 +2720,37 @@ main() {
     if declare -F print_gateway_home_channel_unset_summary >/dev/null; then
       print_gateway_home_channel_unset_summary
     fi
+    if declare -F print_target_image_check_summary >/dev/null; then
+      print_target_image_check_summary
+    fi
     exit "$plan_status"
   fi
 
   # UPGRADE_APPLY_STARTED is set inside each arm below rather than here, and
   # the difference is load-bearing. Both previews have exited above, so it is
   # tempting to read "past the previews" as "past the point of no return" — but
-  # every arm can still refuse after the dispatch and before it writes anything:
-  # full runs the scope check, the container preflight, the minter/KMS guard
-  # and the service-account 409 check, and operator and harness read the
-  # release's values to re-tag it (harness also takes from them which plugin
-  # tags to move). A run
+  # every arm can still refuse after the dispatch and before it applies any of
+  # the new release: full runs the scope check, the container preflight, the
+  # minter/KMS guard and the service-account 409 check, and operator and harness
+  # read the release's values to re-tag it (harness also takes from them which
+  # plugin tags to move). Operator and full then run the CRD step's spec.mode
+  # pin (pin_unset_platform_agent_mode): a read that can refuse, and a write
+  # that stores only the spec.mode the running operator already reads. A run
   # that stops on one of those has applied none of the new release, so the
   # checkout this run detached has to go back. Each arm therefore flips the gate
-  # on its own last line before its first mutating command, and
+  # on its own last line before its first write of the new release, and
   # UpgradeRunContractTest.test_the_apply_gate_sits_after_every_refusal_in_its_arm
   # pins that placement, which is otherwise unreachable from the test suite.
   case "$PARAM_UPGRADE_MODE" in
     operator)
       print_step "4. Upgrading Kubernetes Operator (CRDs & Controller Manager)"
       retag_values "$KUBE_AGENTS_HELM_RELEASE" "$target_namespace" "${repo_dir}/${KUBE_AGENTS_VALUES_SCHEMA}"
+      # The pin is apply_crd_upgrades' first step; run here, its refusal comes
+      # before the gate, and the call there returns at once. Guarded: an older
+      # target's installer_common.sh lacks it.
+      if declare -F pin_unset_platform_agent_mode >/dev/null; then
+        pin_unset_platform_agent_mode || exit 1
+      fi
       UPGRADE_APPLY_STARTED="true"
       apply_crd_upgrades "$repo_dir"
       helm_retag "operator.image.tag"
@@ -2690,8 +2919,12 @@ main() {
       # new fixed-name GSA on an install that has been running without one, so
       # the 409 check install.sh runs before its apply runs here too.
       check_service_account_ownership || exit 1
+      # And the CRD step's spec.mode pin, as in the operator arm.
+      if declare -F pin_unset_platform_agent_mode >/dev/null; then
+        pin_unset_platform_agent_mode || exit 1
+      fi
       # Every guard above is a refusal, and apply_crd_upgrades is the first
-      # write this arm makes, so the gate belongs between them.
+      # write of the new release this arm makes, so the gate belongs between them.
       UPGRADE_APPLY_STARTED="true"
       apply_crd_upgrades "$repo_dir"
       # A full terraform apply against the regenerated tfvars: both image tags
@@ -2746,8 +2979,16 @@ main() {
         project_number="$(gcloud projects describe "$PROJECT_ID" --format="value(projectNumber)" 2>/dev/null || echo "")"
       fi
     fi
+    # A temporary engine is gone when the prompt returns, so its re-run remedy
+    # names a checkout at the release rather than a path under it. A full
+    # upgrade that found an install checkout ran its engine from there.
+    local checklist_temp_engine_release=""
+    if [ -n "$TEMP_REPO_DIR" ]; then
+      checklist_temp_engine_release="$PARAM_IMAGE_TAG"
+    fi
     CHAT_TOPIC_NAME="${CHAT_TOPIC_NAME:-$DEFAULT_CHAT_TOPIC_NAME}" \
       PROJECT_NUMBER="$project_number" CHAT_PROJECT_NUMBER="$chat_project_number" INSTALL_ENV_FILE="$install_env_file" \
+      CHAT_CHECKLIST_TEMP_ENGINE_RELEASE="$checklist_temp_engine_release" \
       print_chat_setup_checklists
   fi
   if declare -F print_gateway_home_channel_unset_summary >/dev/null; then

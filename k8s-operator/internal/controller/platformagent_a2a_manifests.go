@@ -54,6 +54,7 @@ import (
 	"time"
 	"unicode"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -131,7 +132,38 @@ const (
 	// a2aScheduleThreadsBucket is lib.ScheduleThreadsBucket: each
 	// schedule's home-channel thread for a UTC day, the gateway's alone.
 	a2aScheduleThreadsBucket = "SCHEDULE_THREADS"
-	a2aKVStreamPrefix        = "KV_"
+	// a2aNotifyThreadsBucket is lib.NotifyThreadsBucket: the home-channel
+	// threads the gateway opened with a keyed notify post, its alone.
+	a2aNotifyThreadsBucket = "NOTIFY_THREADS"
+	// a2aScheduleProposalsBucket is lib.ScheduleProposalsBucket: a schedule
+	// change awaiting the confirm of the person who asked, the gateway's
+	// alone.
+	a2aScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
+	// a2aEventReportsBucket is lib.EventReportsBucket: an event trigger's
+	// finished runs, written by the gateway alone.
+	a2aEventReportsBucket = "EVENT_REPORTS"
+	// a2aScheduledRunStepsBucket is lib.ScheduledRunStepsBucket: a schedule
+	// trigger's finished runs' steps, kept as long as their reports, written
+	// by the gateway alone.
+	a2aScheduledRunStepsBucket = "SCHEDULED_RUN_STEPS"
+	// a2aEventRunStepsBucket is lib.EventRunStepsBucket: an event trigger's
+	// finished runs' steps, kept as long as their reports, written by the
+	// gateway alone.
+	a2aEventRunStepsBucket = "EVENT_RUN_STEPS"
+	// a2aUserMemoryBucket is lib.UserMemoryBucket: per-user and shared
+	// conversational memory notes for the gateway's file-mode memory store,
+	// read and written by the gateway alone.
+	a2aUserMemoryBucket         = "user-memory"
+	a2aUserMemoryMaxBucketBytes = 64 * 1024 * 1024
+	a2aUserMemoryMaxValueBytes  = 64 * 1024
+	a2aKVStreamPrefix           = "KV_"
+
+	// a2aMemoryModeEnvVar names the gateway's conversational memory mode,
+	// derived from spec.harness.memory.provider (resolveA2AMemoryMode).
+	a2aMemoryModeEnvVar    = "A2A_MEMORY_MODE"
+	a2aMemoryModeOff       = "off"
+	a2aMemoryModeHindsight = "hindsight"
+	a2aMemoryModeFile      = "file"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -183,10 +215,10 @@ const (
 	// A bump changes this string, images.json and the docs table together,
 	// and rolls every running bus once.
 	a2aNATSImageEnvVar      = "A2A_NATS_IMAGE"
-	defaultA2ANATSImage     = "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+	defaultA2ANATSImage     = "nats:2.14.11-alpine@sha256:072b45f71237871f0e79137aadfcf3bec7b43dec8419f8aa3318f54f9b78c055"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
-	defaultA2AProvisionImage = "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
+	defaultA2AProvisionImage = "natsio/nats-box:0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
 	// prometheus-nats-exporter, the metrics sidecar in the NATS pod
 	// (a2aNATSExporterContainer); images.json carries it as
 	// prometheus-nats-exporter. Pinned by digest as well as tag, the OCI
@@ -288,11 +320,11 @@ const (
 	a2aGatewayImageEnvVar = "A2A_GATEWAY_IMAGE"
 	// The first-party next-stack images the operator renders — this one, the
 	// worker below, the auth callout (platformagent_a2a_callout.go), the
-	// capability verifier (platformagent_a2a_verifier.go) and the console
-	// server (platformagent_a2a_console.go) — are release surface:
-	// .github/workflows/docker-publish-ghcr.yml builds them beside the other
-	// first-party images, images.json carries them (as a2a-gateway,
-	// a2a-worker, a2a-authcallout, a2a-verifier and a2a-console), and
+	// capability verifier (platformagent_a2a_verifier.go) and the tools image
+	// the MCP server and curator run (platformagent_a2a_mcp.go) — are release
+	// surface: .github/workflows/docker-publish-ghcr.yml builds them beside
+	// the other first-party images, images.json carries them (as a2a-gateway,
+	// a2a-worker, a2a-authcallout, a2a-verifier and a2a-tools), and
 	// hack/check-image-inventory.sh holds these names to the inventory's
 	// entries (the name, and the repository as that name under the agent
 	// image's registry). Bare names, like shellSandboxRepositoryName: the
@@ -493,8 +525,7 @@ const (
 	// changes nothing, and a backend taken away (the discord-bot Secret
 	// deleted, its key removed, Chat or Slack disabled) leaves a
 	// console-only gateway rather than a crash loop. So every next install
-	// runs a gateway, and the console's chat pane and the MCP server always
-	// have one behind them.
+	// runs a gateway, and the MCP server always has one behind it.
 	a2aConsoleDoorEnvVar = "A2A_CONSOLE_DOOR"
 
 	// The one caller the door admits and the principal it stands for. The
@@ -621,11 +652,10 @@ const (
 	// port wants an int32.
 	a2aNATSClientPort = 4222
 
-	// The other two listeners, named for the same reason: each is written in
-	// the config, the container port and the Service, and the ingress fence
+	// The monitor listener, named for the same reason: it is written in the
+	// config, the container port and the Service, and the ingress fence
 	// argues about all three by number.
-	a2aNATSMonitorPort   = 8222
-	a2aNATSWebSocketPort = 9222
+	a2aNATSMonitorPort = 8222
 
 	// The cluster route listener: server to server only, on a multi-server
 	// bus (a2aNATSReplicas above 1). Written in the config's cluster block,
@@ -984,12 +1014,12 @@ const (
 	// an existing stream. The safe wording is for a stream holding under half
 	// the new cap, where the lower evicts nothing. Format arguments, both
 	// forms: Job name, stream, live, this render's cap, held, then the edit's
-	// stream and cap.
+	// stream and its cap as the nats CLI takes it (a2aNATSCLIBytes).
 	reasonStreamCapAboveRender = "A2ABusStreamCapAboveRender"
 	streamCapSafeMessage       = "provision Job %s found stream %s at max_bytes %s, above this render's %d bytes; it holds %d bytes, under half the new cap, " +
-		"so lowering it evicts nothing. Provisioning does not edit an existing stream; to apply it: nats stream edit %s --max-bytes=%d"
+		"so lowering it evicts nothing. Provisioning does not edit an existing stream; to apply it: nats stream edit %s --max-bytes=%s"
 	streamCapUnsafeMessage = "provision Job %s found stream %s at max_bytes %s, above this render's %d bytes; it holds %d bytes, half the new cap or more, " +
-		"and a lower that close to what a stream holds can evict. Provisioning does not edit an existing stream; once it holds less: nats stream edit %s --max-bytes=%d"
+		"and a lower that close to what a stream holds can evict. Provisioning does not edit an existing stream; once it holds less: nats stream edit %s --max-bytes=%s"
 	topicsStateSubjectEventMessage = "provision Job %s found the TOPICS-STATE stream without subject %s; " +
 		"this render creates the stream with it and provisioning does not change an existing stream's subjects, so nothing can publish to that topic " +
 		"until an operator appends it to the stream's current subject list (read it with nats stream info TOPICS-STATE): " +
@@ -1448,12 +1478,39 @@ const (
 	// is created, so the caps together are the room the store has left;
 	// TestProvisionedJetStreamCapsFitTheStore holds their sum under it. TASKS
 	// was 20 GiB and TOPICS-JOURNAL 5 GiB, which with the rest reserved
-	// 28.875 of the 32 GiB store; at 8 and 1 the reservation is 12.875. 8 GiB
+	// 28.875 of the 32 GiB store; at 8 and 1 the reservation was 12.875. The
+	// buckets added since, the run-steps pair's 1.25 GiB and user-memory's
+	// 64 MiB among them, bring it to 14.618 GiB. 8 GiB
 	// on TASKS is not yet from a busy install's measured use; it can be raised
 	// once #4477 measures one. An existing stream above its cap keeps it;
 	// the provision Job reports it with the edit (a2aProvisionCapLowerBlock).
 	a2aTasksMaxBytes         int64 = 8 << 30
 	a2aTopicsJournalMaxBytes int64 = 1 << 30
+
+	// reasonA2ACredsSecretUnowned parks the CR Degraded on an
+	// a2aCredsSecretUnownedError.
+	reasonA2ACredsSecretUnowned = "A2ACredsSecretUnowned" // #nosec G101 -- Condition reason, not a credential
+	// a2aCredsSecretUnownedRequeue is how soon a pass parked on it looks
+	// again. Deleting a Secret the PlatformAgent does not control raises no
+	// event it watches, so the timer is what picks up the remedy.
+	a2aCredsSecretUnownedRequeue = 30 * time.Second
+	// a2aCredsSecretUnownedMessageFormat is that condition's text: namespace,
+	// name.
+	a2aCredsSecretUnownedMessageFormat = "refusing to adopt unowned Secret %s/%s as the A2A bus credentials: it is not controlled by this PlatformAgent, " +
+		"so its passwords are of unknown origin. The agent workload and its bus are not reconciled until it is gone; " +
+		"delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt those passwords as they are)"
+)
+
+// The nats CLI reads a stream's --max-bytes at 32 bits: the digits must fit,
+// bare or before a unit (B, or K, M, G, T with an optional B or iB, each a
+// power of 1024). It refuses 8589934592 ("invalid bytes specification") and
+// takes 8388608K. That holds from natscli v0.3.0, where stream_command.go
+// first calls ParseStringAsBytes(..., 32); v0.2.4 has no bit size. natscli
+// v0.1.5 takes both spellings and sends the same max_bytes. a2aNATSCLIBytes
+// writes K, M and G only, which both take.
+const (
+	a2aNATSCLIByteUnits       = "KMG"
+	a2aNATSCLIByteUnit  int64 = 1 << 10
 )
 
 // a2aGatewayMetricsPort is the A2A gateway's metrics-only listener
@@ -1482,8 +1539,9 @@ const (
 // (a2aNATSExporterContainer), where it serves the bus's JetStream stream and
 // storage series in Prometheus format. Its own port, so the managed-Prometheus
 // collector is admitted to the exporter and not to the server: the exporter
-// reads the monitor port over the pod's loopback, and the monitor port keeps
-// no pod-network peer. One constant for the container port, the exporter's
+// reads the monitor port over the pod's loopback, and the monitor port's one
+// pod-network peer is the operator's own pod (buildA2ANATSNetworkPolicy). One
+// constant for the container port, the exporter's
 // -port flag, and the collector's ingress rule in buildA2ANATSNetworkPolicy;
 // the chart's PodMonitoring scrapes it by number, held to this one by
 // tests/test_chart_platform_agent_monitoring.py. 7777 is the exporter's own
@@ -1525,6 +1583,24 @@ var a2aGatewayProxyEnvNames = map[string]bool{
 	"http_proxy":  true,
 	"https_proxy": true,
 	"no_proxy":    true,
+}
+
+// a2aNATSCLIBytes spells a byte count for the nats CLI's --max-bytes, on a
+// create line or in an edit an operator is told to run: the bare count where
+// it fits 32 bits, else the count in the smallest unit that makes it fit. A
+// count no unit divides stays bare, which the CLI refuses;
+// TestTheProvisionScriptSpellsByteCapsTheCLITakes holds the script and the
+// Event to spellings it takes.
+func a2aNATSCLIBytes(n int64) string {
+	unit := ""
+	for _, next := range a2aNATSCLIByteUnits {
+		if n <= math.MaxInt32 || n%a2aNATSCLIByteUnit != 0 {
+			break
+		}
+		n /= a2aNATSCLIByteUnit
+		unit = string(next)
+	}
+	return strconv.FormatInt(n, 10) + unit
 }
 
 func a2aNATSImage() string {
@@ -1742,6 +1818,92 @@ func a2aInjectNotifyImportLines() string {
 	return b.String()
 }
 
+// a2aMemoryProjectExportLines is APP's export of the project memory query to
+// TRUSTED as a service, and a2aMemoryProjectImportLines is TRUSTED's import
+// of it, both under A2A_CURATOR alone (no curator, nobody answers), ""
+// otherwise. A service, not a stream: the requester's reply subject is
+// minted per request by the server in APP (a2aServiceReplySubjects), so
+// nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
+// export, which is what keeps every _R_ reply in APP the project query's.
+// Inert until a TRUSTED user may publish the subject: the gateway's grant
+// renders only when a planner is named too (gatewayAsksProjectMemory).
+func a2aMemoryProjectExportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: %q, accounts: [ TRUSTED ] }\n", a2aMemoryProjectSubject)
+}
+
+func a2aMemoryProjectImportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
+}
+
+// The triage-watchers principal's cross-account plumbing
+// (platformagent_triage_watchers.go), with
+// spec.harness.tuning.triage.watcherSubmit on, and "" with it off, so an
+// install without it renders nats.conf byte for byte as before. The cap verifier's pair is the precedent, and these follow it
+// exactly: a request APP publishes is APP's stream export to TRUSTED,
+// imported by TRUSTED, where the gateway subscribes (a2a.cap.verify.*); the
+// answer the gateway publishes in TRUSTED is TRUSTED's stream export to
+// APP, imported by APP (a2a.cap.reply.>). Streams, not services: the
+// submission names its reply subject in the trigger reply namespace and the
+// watcher subscribes there before it publishes, so the reply is a plain
+// publish in TRUSTED, which a stream export carries back; a service import
+// would mint an _R_ reply the gateway would drop (ValidTriggerReplySubject).
+// Each subject by name, no wildcard: no other source's submit or answers
+// crosses.
+//
+// triageWatchersAppExportLines is APP's export of the submit subjects to
+// TRUSTED, and triageWatchersTrustedImportLines TRUSTED's import of them.
+func triageWatchersAppExportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersSubmitSubjects() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\n", subject)
+	}
+	return b.String()
+}
+
+func triageWatchersTrustedImportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersSubmitSubjects() {
+		fmt.Fprintf(&b, "      { stream: { account: APP, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
+// triageWatchersTrustedExportLines is TRUSTED's export of the reply
+// namespaces to APP, and triageWatchersAppImportLines APP's import of them.
+func triageWatchersTrustedExportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersReplySubjects() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ APP ] }\n", subject)
+	}
+	return b.String()
+}
+
+func triageWatchersAppImportLines(agent *agentv1alpha1.PlatformAgent) string {
+	if !triageWatcherSubmitEnabled(agent) {
+		return ""
+	}
+	var b strings.Builder
+	for _, subject := range triageWatchersReplySubjects() {
+		fmt.Fprintf(&b, "      { stream: { account: TRUSTED, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -1797,11 +1959,28 @@ func a2aTierMembershipEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	}
 	entries := make([]string, 0, len(agent.Spec.Tiers.Membership))
 	seen := map[string]bool{}
+	// The gateway has a console login check only when the operator renders
+	// one: a setting a2aConsoleIdentityEnv refuses (bad jwks, a port other
+	// than 443, a cluster-local host) is no check, so console entries are
+	// left out then too.
+	consoleEnv, _ := a2aConsoleIdentityEnv(agent)
+	consoleLoginChecked := consoleEnv != nil
 	for _, m := range agent.Spec.Tiers.Membership {
-		if key := tierMemberKey(m); !seen[key] {
-			seen[key] = true
-			entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+		key := tierMemberKey(m)
+		if seen[key] {
+			continue
 		}
+		seen[key] = true
+		// A console person is the login token's subject, which the gateway
+		// keys under its login check's issuer (#9346). With no check, no
+		// console turn is verified as anyone, so the entry is left out.
+		if m.Backend == consoleMemberBackend && (!consoleLoginChecked || !consoleMemberUsable(m.User)) {
+			continue
+		}
+		entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
+	}
+	if len(entries) == 0 {
+		return nil
 	}
 	return []corev1.EnvVar{{Name: a2aTierMembershipEnvVar, Value: strings.Join(entries, ",")}}
 }
@@ -1943,7 +2122,15 @@ func a2aTeamsHomeConversation(agent *agentv1alpha1.PlatformAgent) string {
 	if agent.Spec.Integration == nil || agent.Spec.Integration.Teams == nil {
 		return ""
 	}
-	home := strings.TrimSpace(agent.Spec.Integration.Teams.HomeChannel)
+	return teamsConversationID(agent.Spec.Integration.Teams.HomeChannel)
+}
+
+// teamsConversationID is s trimmed when it is a Teams conversation id by the
+// gateway's rule for a home channel (one token, no whitespace inside, in one
+// of the two shapes Teams issues, no thread suffix), and "" otherwise. The
+// same rule reads teams.homeChannel and a schedule's Teams destination.
+func teamsConversationID(s string) string {
+	home := strings.TrimSpace(s)
 	if home == "" || strings.ContainsAny(home, a2aTeamsHomeRefused) || strings.Contains(strings.ToLower(home), a2aTeamsHomeThreadToken) || strings.IndexFunc(home, unicode.IsSpace) >= 0 {
 		return ""
 	}
@@ -2200,11 +2387,15 @@ func a2aNATSConfigSecretName(agent *agentv1alpha1.PlatformAgent) string {
 // inject door renders. One name for all four: they exist together, go
 // together, and naming them apart would only make the teardown list harder to
 // read.
-func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-inject" }
+func a2aInjectName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2AInjectName(agent.Name)
+}
 
 // a2aDoorName is the same four for the A2A door. Its own name, not the inject
 // door's, so each door's objects come and go with its own flag.
-func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-a2a-door" }
+func a2aDoorName(agent *agentv1alpha1.PlatformAgent) string {
+	return agentv1alpha1.A2ADoorName(agent.Name)
+}
 
 // a2aGatewayNetpolName is the gateway's own fence, the one no door flag
 // decides: it comes and goes with the gateway Deployment
@@ -2330,7 +2521,9 @@ var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
-	"KV_SCHEDULE_THREADS",
+	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
+	"KV_EVENT_REPORTS", "KV_SCHEDULED_RUN_STEPS", "KV_EVENT_RUN_STEPS",
+	"KV_user-memory",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2604,15 +2797,47 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_SCHEDULED_REPORTS, a schedule trigger's finished runs
 //     (a2a/gateway/scheduled_reports.go): STREAM.INFO to bind it and
 //     DIRECT.GET for the run's record, read back before each write so a
-//     redelivered terminal never posts twice. No consumer verb: the gateway
-//     lists no keys. Create and Update are publishes on
-//     $KV.SCHEDULED_REPORTS.>.
+//     redelivered terminal never posts twice; and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #scheduled read
+//     (a2a/gateway/console_reports.go), which lists the keys by their
+//     headers. Create and Update are publishes on $KV.SCHEDULED_REPORTS.>.
 //
 //   - KV_SCHEDULE_THREADS, each schedule's home-channel thread for a UTC
 //     day (a2a/gateway/schedule_threads.go): the same two verbs, STREAM.INFO
 //     to bind it and DIRECT.GET for the day's entry. Its claim's create,
 //     the thread's update and a failed claim's delete are publishes on
 //     $KV.SCHEDULE_THREADS.>.
+//
+//   - KV_NOTIFY_THREADS, the home-channel threads the gateway opened with a
+//     keyed notify post (a2a/gateway/notify_threads.go): the same two verbs,
+//     STREAM.INFO to bind it and DIRECT.GET for a thread's entry. The
+//     record's put is a publish on $KV.NOTIFY_THREADS.>.
+//
+//   - KV_SCHEDULE_PROPOSALS, a schedule change awaiting the confirm of the
+//     person who asked: the same two verbs, STREAM.INFO to bind it and
+//     DIRECT.GET for one entry. Its writes are publishes on
+//     $KV.SCHEDULE_PROPOSALS.>. No consumer verb: an entry is read by its
+//     key, and the bucket's max age clears old ones.
+//
+//   - KV_EVENT_REPORTS, an event trigger's finished runs
+//     (a2a/gateway/event_reports.go): the same two verbs, STREAM.INFO to
+//     bind it and DIRECT.GET for the read-back of a create that met an
+//     existing key and the console's page, and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
+//     Its creates are publishes on $KV.EVENT_REPORTS.>.
+//
+//   - KV_SCHEDULED_RUN_STEPS and KV_EVENT_RUN_STEPS, the steps of a
+//     schedule's and an event trigger's finished runs, under the same key
+//     as the run's report and kept as long: the same two verbs, STREAM.INFO
+//     to bind each and DIRECT.GET for one run's record. Their puts are
+//     publishes on $KV.SCHEDULED_RUN_STEPS.> and $KV.EVENT_RUN_STEPS.>. No
+//     consumer verb: a record is read by its key, never listed.
+//
+//   - KV_user-memory, per-user and shared conversational memory notes
+//     (a2a/usermemory): STREAM.INFO to bind it and DIRECT.GET to read one
+//     user's or the shared key. Its creates, updates and purges are
+//     publishes on $KV.user-memory.>. No consumer verb: every read addresses
+//     a known key directly.
 //
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
@@ -2698,6 +2923,12 @@ func a2aGatewayJetStreamGrants() []string {
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
+	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
+	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
+	kvEventReports := a2aKVStreamPrefix + a2aEventReportsBucket
+	kvScheduledRunSteps := a2aKVStreamPrefix + a2aScheduledRunStepsBucket
+	kvEventRunSteps := a2aKVStreamPrefix + a2aEventRunStepsBucket
+	kvUserMemory := a2aKVStreamPrefix + a2aUserMemoryBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2720,8 +2951,24 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduledReports,
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvScheduledReports + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvNotifyThreads,
+		"$JS.API.DIRECT.GET." + kvNotifyThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvScheduleProposals,
+		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
+		"$JS.API.STREAM.INFO." + kvEventReports,
+		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
+		"$JS.API.STREAM.INFO." + kvScheduledRunSteps,
+		"$JS.API.DIRECT.GET." + kvScheduledRunSteps + ".>",
+		"$JS.API.STREAM.INFO." + kvEventRunSteps,
+		"$JS.API.DIRECT.GET." + kvEventRunSteps + ".>",
+		"$JS.API.STREAM.INFO." + kvUserMemory,
+		"$JS.API.DIRECT.GET." + kvUserMemory + ".>",
 	}
 }
 
@@ -2758,12 +3005,25 @@ func (r *PlatformAgentReconciler) a2aReader() client.Reader {
 	return r.Client
 }
 
+// a2aCredsSecretUnownedError is a Secret at the bus credentials' name that this
+// PlatformAgent does not control. It is neither adopted nor repaired, so the
+// pass stops here and Reconcile parks Degraded with reasonA2ACredsSecretUnowned
+// and this message. It names the Secret and the remedy and nothing from the
+// Secret's data.
+type a2aCredsSecretUnownedError struct {
+	name types.NamespacedName
+}
+
+func (e *a2aCredsSecretUnownedError) Error() string {
+	return fmt.Sprintf(a2aCredsSecretUnownedMessageFormat, e.name.Namespace, e.name.Name)
+}
+
 // ensureA2ACredsSecret creates the per-user credential Secret once and then
 // leaves it alone: regenerating on reconcile would invalidate every connected
 // client every few seconds. The one thing it
 // changes on an existing Secret is a missing or empty key, which it fills.
 // An existing Secret at the name that this PlatformAgent doesn't control is
-// refused rather than adopted or repaired.
+// refused with an a2aCredsSecretUnownedError rather than adopted or repaired.
 func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*corev1.Secret, error) {
 	name := types.NamespacedName{Name: a2aCredsSecretName(agent), Namespace: agent.Namespace}
 	existing := &corev1.Secret{}
@@ -2773,7 +3033,7 @@ func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agen
 		// for the callout keys and the door's token: one created by anything
 		// else is neither trusted for its passwords nor overwritten.
 		if !metav1.IsControlledBy(existing, agent) {
-			return nil, fmt.Errorf("refusing to adopt unowned Secret %s/%s as the A2A NATS credentials; delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt passwords of unknown origin as they are)", name.Namespace, name.Name)
+			return nil, &a2aCredsSecretUnownedError{name: name}
 		}
 		repaired := false
 		if existing.Data == nil {
@@ -2945,44 +3205,6 @@ tls {
 # reads as the bus refusing a workload rather than as a size limit.
 max_control_line: 65536
 
-# Websocket listener for the console page and the read-only web user.
-#
-# TLS, from the same serving pair as the client listener (the tls block
-# above): the CONNECT frame carries a password, so the pod-network leg from
-# the console server is encrypted and verified against the bus CA. The
-# Service is ClusterIP, so nothing OUTSIDE the cluster reaches this listener.
-# An ingress NetworkPolicy fences the pod network too: 4222 from the
-# enumerated bus clients, 9222 from the console server alone, and 8222 from
-# the operator's pod alone. The console server is admitted because it is the
-# page's proxy. A browser reaches it through a kubectl port-forward and it
-# forwards the websocket here over wss, with the browser's headers intact. It
-# is not an in-cluster door for anything else. A port-forward straight to
-# 9222 still enters from the node, which NetworkPolicy does not govern, but it
-# now needs a TLS client that trusts the bus CA and names the Service as its
-# server name: a browser cannot, so the page always goes through the console.
-#
-# The origin allow-list is the console server's origin as the browser sees it
-# through the documented port-forward. The proxy forwards Origin unchanged,
-# so the list still applies. WebSockets are exempt from CORS, and for as long
-# as a port-forward runs, every page the operator's browser visits can try to
-# open a socket through it.
-#
-# allowed_origins, NOT same_origin: same_origin compares the browser's Origin
-# against the Host this listener sees, and behind the proxy that is the bus's
-# own service name, which no browser page is served from. A CLI or Node client
-# sends no Origin header at all, which both settings permit.
-#
-# Origin is browser-asserted, so this stops a browser page and nothing else.
-# The boundary is the grant lists below.
-websocket {
-  port: ` + strconv.Itoa(a2aNATSWebSocketPort) + `
-  tls {
-    cert_file: "` + a2aNATSTLSMountDir + `/` + a2aNATSTLSCertKey + `"
-    key_file: "` + a2aNATSTLSMountDir + `/` + a2aNATSTLSKeyKey + `"
-  }
-  allowed_origins: [` + a2aConsoleOriginList() + `]
-}
-
 jetstream {
   store_dir: ` + a2aNATSStoreDir + `
   # Under the 40Gi PV. Every stream's and bucket's max_bytes is reserved
@@ -3042,6 +3264,8 @@ accounts {
       { stream: "$KV.runtime-state.>", accounts: [ APP ] }
       { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
+      { stream: "credential.session.turnreply.>", accounts: [ APP ] }
+      { stream: "tools.session.reply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
       { stream: "chat.incident", accounts: [ APP ] }
@@ -3050,20 +3274,24 @@ accounts {
       { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
-    ]
+      { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
+` + triageWatchersTrustedExportLines(agent) + `    ]
     imports [
       { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
       { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
+      { stream: { account: CONSOLE, subject: "a2a.console.read.>" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
+      { stream: { account: APP, subject: "credential.session.turn.*" } }
+      { stream: { account: APP, subject: "tools.session.ask.*" } }
       { stream: { account: APP, subject: "chat.notify.gchat" } }
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
-` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+` + a2aInjectNotifyImportLines() + a2aMemoryProjectImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
-    ]
+` + triageWatchersTrustedImportLines(agent) + `    ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountControl, profiles) + `    ]
   }
@@ -3073,6 +3301,7 @@ accounts {
     exports [
       { stream: "chat.console.*.in", accounts: [ TRUSTED ] }
       { stream: "chat.console.*.confirm", accounts: [ TRUSTED ] }
+      { stream: "a2a.console.read.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -3086,6 +3315,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "chat.console.*.out" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
+      { stream: { account: TRUSTED, subject: "a2a.console.reply.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountConsole, profiles) + `    ]
@@ -3096,13 +3326,15 @@ accounts {
       { stream: "a2a.dispatch.*.*.*.accept", accounts: [ TRUSTED ] }
       { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
       { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
+      { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
+      { stream: "tools.session.ask.*", accounts: [ TRUSTED ] }
       { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
-` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+` + a2aInjectNotifyExportLines() + a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
-    ]
+` + triageWatchersAppExportLines(agent) + `    ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
       { service: { account: TRUSTED, subject: "$JS.API.STREAM.INFO.*" } }
@@ -3121,12 +3353,14 @@ accounts {
       { stream: { account: TRUSTED, subject: "$KV.runtime-state.>" } }
       { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
+      { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
+      { stream: { account: TRUSTED, subject: "tools.session.reply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
       { stream: { account: TRUSTED, subject: "chat.incident" } }
       { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
-    ]
+` + triageWatchersAppImportLines(agent) + `    ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountApp, profiles) + `    ]
   }
@@ -3665,11 +3899,6 @@ func buildA2ANATSService(agent *agentv1alpha1.PlatformAgent) *corev1.Service {
 			Ports: []corev1.ServicePort{
 				{Name: "client", Port: a2aNATSClientPort},
 				{Name: "monitor", Port: a2aNATSMonitorPort},
-				// The console server's transport to the bus, wss under the
-				// bus CA. ClusterIP on purpose: nothing outside the cluster
-				// is meant to reach it, and a browser reaches the console
-				// server, not this port.
-				{Name: "websocket", Port: a2aNATSWebSocketPort},
 			},
 		},
 	}
@@ -3881,34 +4110,38 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 }
 
 // buildA2ANATSNetworkPolicy governs ingress to the NATS pod. Without it every
-// pod in the cluster reaches 4222/8222/9222 while the deny-by-default bus
+// pod in the cluster reaches 4222/8222 while the deny-by-default bus
 // grants do the real refusing; with it the network layer agrees with the
 // grants: 4222 from exactly the enumerated bus clients (and every pod in the
-// AgentProfile namespace, once that namespace's own fence is in place), 9222 from exactly the
-// console server, the exporter sidecar's a2aNATSMetricsPort from the
+// AgentProfile namespace, once that namespace's own fence is in place), the
+// exporter sidecar's a2aNATSMetricsPort from the
 // managed-Prometheus collector's namespace and the operator's own pod (the
 // bus-stream check), nothing else.
 //
-// 8222 (monitor) gets one peer, the operator's own pod, which reads
-// config_load_time there to confirm a config reload (planA2ABusReload). It's
-// the same peer 4222 admits, and nothing else on the pod network reaches the
-// port. The kubelet's readiness probe enters from the node, which
+// 8222 (monitor) gets one peer, the operator's own pod, which reads it for
+// more than reloads:
+//   - /varz by pod IP, for config_load_time to confirm a config reload
+//     (planA2ABusReload) and for each server's running version
+//     (readA2ABusRunningVersions);
+//   - /jsz by pod IP, for the meta-group checks (checkA2ABusMeta before the
+//     provision Job, pollBusMeta after it) and the version walk's gate
+//     (readA2ABusWalkGate);
+//   - /jsz?streams=true by pod IP, for each server's stream replicas
+//     (repairBusMeta, readA2ABusWalkGate);
+//   - /jsz?streams=true&config=true by the Service name, for the bus
+//     migration, a reshape and the session cap (a2aBusStreamState).
+//
+// The deployment spec covers the port in its "Transport encryption" section.
+// It's the same peer 4222 admits, and nothing else on the pod network reaches
+// the port. The kubelet's readiness probe enters from the node, which
 // NetworkPolicy does not govern (Dataplane V2 exempts host-local traffic),
 // and the exporter sidecar (a2aNATSExporterContainer) reads it over the
 // pod's loopback. A scrape reaches the exporter's port instead, which serves
 // the derived series and nothing of the monitor's own endpoints. With no
-// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, a reload can't
-// be confirmed, and the operator restarts the bus pod instead.
-//
-// 9222 (ws) gets one peer, the console server. The browser reaches the console
-// server through a port-forward and the server proxies the page's websocket to
-// here, so it is the one in-cluster ws client that exists. It is admitted by
-// its own pods' app label and nothing wider. It is not an in-cluster door for
-// anything else, and a new ws client is a peer to decide on here, not a reason
-// to widen this one. A port-forward straight to 9222 still enters from the
-// node, for tooling that trusts the bus CA and names the Service as its TLS
-// server name; a browser cannot, so the page and the live web tests go
-// through the console server.
+// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, and none of
+// those reads can reach the port; for a reload, that means the operator
+// restarts the bus pod instead of confirming it.
+
 func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy {
 	tcp := corev1.ProtocolTCP
 
@@ -4010,6 +4243,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: busMigrationComponent,
 					}}},
+					// The cap bucket's age raise Job
+					// (platformagent_a2a_cap_raise.go), which authenticates
+					// as its run's identity.
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: capRaiseComponent,
+					}}},
 					// Seed tooling: hand-applied, not a render, but a
 					// legitimate bus client whose re-run must refuse at auth
 					// if anything, not hang at the dial.
@@ -4024,24 +4264,14 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 					// The MCP server and OKF curator, under their flags.
 				}, append(append(a2aOperatorNATSPeers(), a2aMCPNATSPeers(agent)...), a2aCuratorNATSPeers(agent)...)...),
 			}, {
-				// 9222 from the console server alone. See the doc comment
-				// for why it is the only one.
-				Ports: []networkingv1.NetworkPolicyPort{
-					{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSWebSocketPort))},
-				},
-				From: []networkingv1.NetworkPolicyPeer{
-					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
-						"app": a2aConsoleName(agent),
-					}}},
-				},
-			}, {
 				// The exporter sidecar's port from the managed-Prometheus
 				// collector's namespace, the shape of the A2A gateway's
 				// metrics rule (buildA2AGatewayNetworkPolicy), and from the
 				// operator's own pod (below).
 				// The exporter reads 8222 over loopback, so this rule is
 				// what the scrape needs, and the collector gets nothing on
-				// 8222, whose one peer is the operator's (planA2ABusReload).
+				// 8222, whose one peer is the operator's
+				// (buildA2ANATSNetworkPolicy lists what it reads there).
 				// The operator's own pod is the other peer here: the
 				// bus-stream check reads the stream list on this port
 				// (BusStreamPoller).
@@ -4063,7 +4293,35 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 		})
 	}
 	policy.Spec.Ingress = append(policy.Spec.Ingress, a2aNATSRouteIngress(agent)...)
+	if peer, ok := webConsoleBusPeer(agent); ok {
+		policy.Spec.Ingress = append(policy.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},
+			},
+			From: []networkingv1.NetworkPolicyPeer{peer},
+		})
+	}
 	return policy
+}
+
+// webConsoleBusPeer is the chart's web console pod as a bus NetworkPolicy
+// peer (#9346): its name label and its release's instance label, in the
+// agent's namespace (a peer with no namespace selector stays in the
+// policy's). Only while spec.integration.console.webConsoleBus is set, which
+// the chart sets while a web console feature that uses the bus is on; it is
+// the first network path from the web console to the bus, and its own rule
+// on the client port alone, so an install without it renders the policy as
+// before. What the pod may do there is its bus identity's grants
+// (webConsoleBusIdentity).
+func webConsoleBusPeer(agent *agentv1alpha1.PlatformAgent) (networkingv1.NetworkPolicyPeer, bool) {
+	in := agent.Spec.Integration
+	if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == "" {
+		return networkingv1.NetworkPolicyPeer{}, false
+	}
+	return networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+		labelName:     webConsolePodName,
+		labelInstance: in.Console.WebConsoleBus.Instance,
+	}}}, true
 }
 
 // a2aNATSRouteIngress admits the cluster routes: 6222 from the bus's own
@@ -4406,7 +4664,7 @@ NATS="nats --server ` + a2aNATSTLSScheme + server + ` --tlsca ` + a2aNATSCAFile(
 # fetchOriginAtSeq and docs/designs/spec-nats-deployment.md.
 $NATS stream info TASKS >/dev/null 2>&1 || $NATS stream add TASKS --allow-direct \
   --subjects='a2a.tasks.>' --storage=file --retention=limits \
-  --max-age=72h --max-bytes=` + strconv.FormatInt(a2aTasksMaxBytes, 10) + ` --discard=old --replicas="${STREAM_REPLICAS}" \
+  --max-age=72h --max-bytes=` + a2aNATSCLIBytes(a2aTasksMaxBytes) + ` --discard=old --replicas="${STREAM_REPLICAS}" \
   --max-msgs-per-subject=` + strconv.Itoa(a2aTasksMaxMsgsPerSubject) + ` \
   --max-consumers=` + strconv.Itoa(a2aTasksMaxConsumers(agent)) + ` --defaults
 
@@ -4473,7 +4731,7 @@ $NATS stream info TOPICS-STATE >/dev/null 2>&1 || $NATS stream add TOPICS-STATE 
 # Journal-class topics: annotations.
 $NATS stream info TOPICS-JOURNAL >/dev/null 2>&1 || $NATS stream add TOPICS-JOURNAL --allow-direct \
   --subjects='a2a.topics.shared.annotations' --storage=file --retention=limits \
-  --max-age=720h --max-bytes=` + strconv.FormatInt(a2aTopicsJournalMaxBytes, 10) + ` --discard=old --replicas="${STREAM_REPLICAS}" --max-consumers=64 --defaults
+  --max-age=720h --max-bytes=` + a2aNATSCLIBytes(a2aTopicsJournalMaxBytes) + ` --discard=old --replicas="${STREAM_REPLICAS}" --max-consumers=64 --defaults
 
 # Heartbeats (agents.hb.>) are core NATS, outside JetStream — no stream.
 
@@ -4485,17 +4743,60 @@ $NATS stream info TOPICS-JOURNAL >/dev/null 2>&1 || $NATS stream add TOPICS-JOUR
 # bucket growth eats the file store's headroom and stalls every JetStream
 # write.
 #
-# The cap bucket has no TTL and nothing deletes from it, so it fills — at a ~180-byte
-# entry that is order 1.5M tasks. KV is discard=new, so the bucket REFUSES
-# the write rather than evicting: the gateway cannot mint, and a gateway
-# that cannot mint refuses the turn. That is the fail-closed direction, and
-# it is the reason there is no TTL here — an entry that expired under a
-# running task would refuse that task mid-flight instead. Reclaiming is a
-# "nats kv del cap" against a finished task's key; no tooling ships for it
-# and the runbook says so.
+# Nothing deletes from the cap bucket, so without an age it fills — at a
+# ~180-byte entry that is order 1.5M tasks. KV is discard=new, so a full
+# bucket REFUSES the write rather than evicting: the gateway cannot mint,
+# and a gateway that cannot mint refuses the turn. So its entries age out
+# after ${` + a2aCapBucketMaxAgeEnv + `} seconds, the operator's bound on the longest
+# any of them can still be resolved (a2aCapBucketAge, #8910): at least 7
+# days, longer when a profile's queue timeout needs it. An entry that
+# expired under a running task would refuse that task mid-flight, which is
+# why the age is that bound and never less.
 $NATS kv info runtime-state >/dev/null 2>&1 || $NATS kv add runtime-state --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
 $NATS kv info session-state >/dev/null 2>&1 || $NATS kv add session-state --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
-$NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
+case "${` + a2aCapBucketMaxAgeEnv + `:-}" in
+  ''|0*|*[!0-9]*) echo "` + a2aCapBucketMaxAgeEnv + `=\"${` + a2aCapBucketMaxAgeEnv + `:-}\" is not a whole number of seconds; refusing to provision the cap bucket" >&2; exit 1 ;;
+esac
+if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeEnv + `}" -lt ` + strconv.Itoa(int(a2aCapBucketMinAge/time.Second)) + ` ]; then
+  echo "` + a2aCapBucketMaxAgeEnv + `=${` + a2aCapBucketMaxAgeEnv + `} is outside ` + strconv.Itoa(int(a2aCapBucketMinAge/time.Second)) + `s to 999999999s; refusing to provision the cap bucket" >&2
+  exit 1
+fi
+$NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
+# This Job leaves an existing cap bucket's age as it is: this principal cannot
+# edit a stream (no STREAM.UPDATE; see the provision identity). The operator
+# raises an existing bucket's age to the bound with a one-shot Job.
+#
+# The limits that make the bucket what it is are held on every run: the deny
+# on deletes, discard=new, its one subject, one value per key, and a byte
+# limit not below this render's (or none). A bucket that lost one fails the
+# run, and every retry, so the Job ends Failed once its backoff is spent
+# (A2AProvisionFailed). Not exit 2: a Job failed by its podFailurePolicy is
+# what the bus reshape reads as the TASKS width refusal
+# (busProvisionRefusedOnlyForWidth), whatever the code. natscli's JSON
+# (0.1.5 and 0.5.1 alike) escapes the subject's ">" as \u003e, so both
+# spellings count.
+cap_info="$($NATS stream info KV_` + a2aCapBucket + ` --json | tr -d ' \t\r\n')"
+cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//')"
+cap_info_age="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_age":[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+if [ -z "${cap_info_age}" ] || [ "${cap_info_cfg#\{\"config\":}" = "${cap_info_cfg}" ]; then
+  echo "could not read the config off the KV_` + a2aCapBucket + ` stream; refusing to report this install as provisioned" >&2
+  exit 1
+fi
+cap_bad=""
+case "${cap_info_cfg}" in *'"deny_delete":true'*) ;; *) cap_bad="${cap_bad} deny_delete" ;; esac
+case "${cap_info_cfg}" in *'"discard":"new"'*) ;; *) cap_bad="${cap_bad} discard" ;; esac
+case "${cap_info_cfg}" in *'"subjects":["$KV.` + a2aCapBucket + `.>"]'*|*'"subjects":["$KV.` + a2aCapBucket + `.\u003e"]'*) ;; *) cap_bad="${cap_bad} subjects" ;; esac
+case "${cap_info_cfg}" in *'"max_msgs_per_subject":1,'*|*'"max_msgs_per_subject":1}'*) ;; *) cap_bad="${cap_bad} max_msgs_per_subject" ;; esac
+cap_bytes="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_bytes":-\{0,1\}[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+if [ -z "${cap_bytes}" ] || { [ "${cap_bytes}" != "-1" ] && [ "${cap_bytes}" -lt 268435456 ]; }; then
+  cap_bad="${cap_bad} max_bytes"
+fi
+if [ -n "${cap_bad}" ]; then
+  echo "the KV_` + a2aCapBucket + ` stream no longer holds the limits this render gives it:${cap_bad}; refusing to report this install as provisioned" >&2
+  echo "  config: ${cap_info_cfg}" >&2
+  echo "  Put them back with nats stream edit KV_` + a2aCapBucket + `, or delete the bucket and let this Job recreate it, which drops every entry." >&2
+  exit 1
+fi
 
 # feedback: the 👍 and 👎 ratings chat users gave the gateway's answers, each with
 # the exchange it rated (a2a/gateway/feedback.go). User content, so the max
@@ -4541,6 +4842,58 @@ $NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORT
 # it. An entry is a few hundred bytes: 8MiB holds tens of thousands, and a
 # value is capped at 4KiB.
 $NATS kv info SCHEDULE_THREADS >/dev/null 2>&1 || $NATS kv add SCHEDULE_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h
+
+# NOTIFY_THREADS: the home-channel threads the gateway opened with a keyed
+# chat.notify post (an alert's), keyed <platform>.<hash of chat and thread>
+# (a2a/gateway/notify_threads.go). Written and read only by the gateway: a
+# thread delivery must name a thread on it. History 1; a 7-day max age
+# outlives an alert's triage and its replies. An entry is a few hundred
+# bytes: 8MiB holds tens of thousands, and a value is capped at 1KiB.
+$NATS kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=1024 --ttl=168h
+# SCHEDULE_PROPOSALS: a schedule change awaiting the confirm of the person
+# who asked for it, written and read only by the gateway, so a failover keeps
+# a pending confirm. History 1; the 1h max age clears an entry after that. An
+# entry holds the whole proposed schedule: a value is capped at 64KiB, and
+# 8MiB holds over a hundred at that cap.
+$NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOSALS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h
+
+# EVENT_REPORTS: one record per finished run of an event trigger (every
+# trigger source but schedule), the same record SCHEDULED_REPORTS holds
+# (a2a/gateway/event_reports.go). Written only by the gateway. Its own bucket
+# because both are discard=new: a burst of event runs fills this one and
+# refuses its later records, never a schedule's, whose record goes before
+# its post. History 1; a 14-day max age, a value capped at 256KiB like
+# SCHEDULED_REPORTS' for a cut report's JSON escaping, and 64MiB, about
+# 2,500 full-size records.
+$NATS kv info EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864 --max-value-size=262144 --ttl=336h
+
+# SCHEDULED_RUN_STEPS: one record per finished run of a schedule trigger, the
+# run's steps (progress and tool titles, never thinking) and its result, under
+# the same <jobKey>.<taskId> key as its SCHEDULED_REPORTS record, so the
+# console can show a run after TASKS has aged its events out. Written only by
+# the gateway. Its own bucket so the steps never eat the reports' byte budget
+# and an older gateway, which re-puts a report it reads back, never drops
+# them. History 1; the 90-day max age matches SCHEDULED_REPORTS', and a
+# change to one needs the same change to the other. A value is capped at
+# 256KiB, the record's own bound; 1GiB holds about ten thousand records at
+# an assumed 100KB each, not yet measured on a live install.
+$NATS kv info SCHEDULED_RUN_STEPS >/dev/null 2>&1 || $NATS kv add SCHEDULED_RUN_STEPS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=1073741824 --max-value-size=262144 --ttl=2160h
+
+# EVENT_RUN_STEPS: the same record for an event trigger's finished runs,
+# under the same key as its EVENT_REPORTS record. Written only by the
+# gateway. Its own bucket for the reason EVENT_REPORTS has one: both are
+# discard=new, so a burst of event runs fills this one and never refuses a
+# schedule's steps. History 1; the 14-day max age matches EVENT_REPORTS',
+# a value capped at 256KiB, and 256MiB, about 2,500 records at 100KB.
+$NATS kv info EVENT_RUN_STEPS >/dev/null 2>&1 || $NATS kv add EVENT_RUN_STEPS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --max-value-size=262144 --ttl=336h
+
+# user-memory: per-user and shared conversational memory notes for the
+# gateway's file-mode memory store (a2a/usermemory). Read and written only
+# by the gateway; session pods and profile workers hold no grant on it.
+# History 1; no TTL (memory persists until a user forgets it). A value is
+# capped at 64KiB (one user's note record, or the shared record), and 64MiB
+# holds over a thousand full-size records.
+$NATS kv info ` + a2aUserMemoryBucket + ` >/dev/null 2>&1 || $NATS kv add ` + a2aUserMemoryBucket + ` --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=` + strconv.Itoa(a2aUserMemoryMaxBucketBytes) + ` --max-value-size=` + strconv.Itoa(a2aUserMemoryMaxValueBytes) + `
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -4729,10 +5082,11 @@ fi
   echo "TASKS holds max_consumers=${live_consumers} but this PlatformAgent needs ${required_consumers}:" >&2
   echo "  ` + sessionsIs + `, each session ` + perSessionWhat + `," >&2
 ` + warmNote + `  echo "  plus ` + reserve + ` reserved for the standing durables, the web rail and tasks/get replays." >&2
-` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
-  echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
+` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream. A nats-server before 2.12" >&2
+  echo "  refuses any max_consumers change on a stream that exists:" >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.11, where that refusal holds." >&2
+  echo "On a bus whose servers all run 2.12 or later the change is accepted, but provisioning" >&2
+  echo "  does not make it yet." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -4871,7 +5225,7 @@ if [ "${cap_over}" = "1" ]; then
     echo "NOTE: ` + stream + ` carries max_bytes=${cap_live}, above this render's ` + w + `. It holds ${cap_held} bytes, half the" >&2
     echo "  new cap or more, and a lower that close to what it holds could evict. Once it holds less:" >&2
   fi
-  echo "    nats stream edit ` + stream + ` --max-bytes=` + w + `" >&2
+  echo "    nats stream edit ` + stream + ` --max-bytes=` + a2aNATSCLIBytes(want) + `" >&2
   report_findings="${report_findings}${report_findings:+,}\"` + key + `\":{\"` + a2aProvisionReportLiveKey + `\":${cap_live},\"` +
 		a2aProvisionReportHeldKey + `\":${cap_held},\"` + a2aProvisionReportWantKey + `\":` + w + `,\"` + a2aProvisionReportSafeKey + `\":${cap_safe}}"
 fi
@@ -4921,15 +5275,21 @@ fi
 // safe (a2aProvisionCapLowerBlock, #4476). Migrating an
 // existing install is a manual `nats stream edit` — stage 1 accepts that and
 // says it here rather than implying the digest-rename re-provisions.
+//
+// This is the five-token form. reconcileA2A creates a2aProvisionJobForm with
+// the third filter a2aProfileSupervisorFormAndHold gives, so code that looks
+// up the current Job by name derives the form the same way (#8956).
 func buildA2AProvisionJob(agent *agentv1alpha1.PlatformAgent) *batchv1.Job {
-	return a2aProvisionJobForm(agent, false)
+	return a2aProvisionJobForm(agent, false, a2aCapBucketMinAge)
 }
 
 // a2aProvisionJobForm is buildA2AProvisionJob with the relay durable's
-// third filter when profileForm is set (#5301). The script is part of the
-// Job's digested name, so the filter's arrival is a new Job and a fresh run,
-// and the durable add updates the existing durable to three filters.
-func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *batchv1.Job {
+// third filter when profileForm is set (#5301), and capAge the cap bucket's
+// age (a2aCapBucketAge, #8910). The script and its env are part of the Job's
+// digested name, so the filter's arrival or a new age is a new Job and a
+// fresh run, and the durable add updates the existing durable to three
+// filters.
+func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool, capAge time.Duration) *batchv1.Job {
 	script := a2aProvisionScriptForm(agent, profileForm)
 
 	job := &batchv1.Job{
@@ -5007,7 +5367,7 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *
 						Resources:       a2aProvisionResources(),
 						// nats-box ships WORKDIR /root and declares no USER,
 						// so it expects to run as root (measured with
-						// `crane config` on 0.14.5). The pod above runs it as
+						// `crane config` on 0.20.2). The pod above runs it as
 						// 1000, which cannot so much as stat a 0700 root-owned
 						// directory: the Job died on "stat .: permission
 						// denied" after printing its provisioning JSON, and a
@@ -5040,6 +5400,15 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *
 							// three (a2aStreamReplicas).
 							Name:  a2aStreamReplicasEnv,
 							Value: strconv.Itoa(a2aStreamReplicas(agent)),
+						}, {
+							// The cap bucket's age in seconds
+							// (a2aCapBucketAge): what the script creates
+							// the bucket with. An env var rather than script text, so a
+							// change of bound is a new Job name and a run,
+							// and a profile change that leaves it at the
+							// floor is neither.
+							Name:  a2aCapBucketMaxAgeEnv,
+							Value: strconv.FormatInt(int64(capAge/time.Second), 10),
 						}},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "tmp", MountPath: a2aProvisionWritablePath},
@@ -5281,7 +5650,7 @@ func (f *streamCapFinding) event(jobName string) (string, string, string) {
 	if f.safe {
 		format = streamCapSafeMessage
 	}
-	return corev1.EventTypeWarning, reasonStreamCapAboveRender, fmt.Sprintf(format, jobName, f.stream, live, f.render, f.held, f.stream, f.render)
+	return corev1.EventTypeWarning, reasonStreamCapAboveRender, fmt.Sprintf(format, jobName, f.stream, live, f.render, f.held, f.stream, a2aNATSCLIBytes(f.render))
 }
 
 // parseStreamCapFinding reads one byte-cap finding: every field present, a
@@ -5709,7 +6078,6 @@ func a2aStandingPods(agent *agentv1alpha1.PlatformAgent) int64 {
 		buildKubeProxyDeployment(agent, "", false, ""),
 		buildA2ACalloutDeployment(agent, "", 1), // the shard count changes nothing about the replicas
 		buildA2AVerifierDeployment(agent),
-		buildA2AConsoleDeployment(agent),
 		buildA2AGatewayDeployment(agent),
 	} {
 		n += int64(ptr.Deref(dep.Spec.Replicas, 1))
@@ -6048,6 +6416,15 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// a bus whose streams are there.
 		logf.FromContext(ctx).Info("a busReplicas change waits for the A2A bus's provisioning after the last migration",
 			"want", want, "running", running)
+	} else if running != 0 && want != running && r.a2aBusWalking(agent) {
+		// The bus is stepping its NATS server version (#8031): a migration
+		// restores at the running version and rolls the bus itself, so it
+		// starts once the walk has reached the operator's version.
+		r.noteBusMigrationWaitsForWalk(agent, want, running)
+	} else if msg, key := r.a2aBusRollInFlightForStart(ctx, agent, running, want); msg != "" {
+		// Nor over servers still rolling: the record reaches the operator's
+		// version before the roll to it finishes (#8986).
+		r.noteBusMigrationWaitsForRoll(agent, want, running, msg, key)
 	} else if running != 0 && want != running {
 		// A change between the counts starts a migration; the bus keeps the
 		// count it runs until the migration's phases convert it. Not
@@ -6291,6 +6668,10 @@ func a2aStreamReplicas(agent *agentv1alpha1.PlatformAgent) int {
 // a2aStreamReplicasEnv carries a2aStreamReplicas into the provision script.
 const a2aStreamReplicasEnv = "STREAM_REPLICAS"
 
+// a2aCapBucketMaxAgeEnv carries the cap bucket's age, in seconds, to the
+// provision Job (a2aCapBucketAge).
+const a2aCapBucketMaxAgeEnv = "CAP_BUCKET_MAX_AGE_SECONDS"
+
 const (
 	// a2aNATSLameDuckSeconds is lame_duck_duration: how long a stopping
 	// server spreads its clients' reconnects over. a2aNATSTerminationGrace
@@ -6483,7 +6864,6 @@ func a2aNATSContainerPorts(replicas int) []corev1.ContainerPort {
 	ports := []corev1.ContainerPort{
 		{Name: "client", ContainerPort: a2aNATSClientPort},
 		{Name: "monitor", ContainerPort: a2aNATSMonitorPort},
-		{Name: "websocket", ContainerPort: a2aNATSWebSocketPort},
 	}
 	if replicas > 1 {
 		ports = append(ports, corev1.ContainerPort{Name: "cluster", ContainerPort: a2aNATSRoutePort})
@@ -6696,7 +7076,7 @@ func a2aBridgeEnvFromUnread(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent == nil || agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, c := range agent.Spec.Deployment.Sidecars {
+	for _, c := range keptCRSidecars(agent) {
 		if len(c.EnvFrom) == 0 {
 			continue
 		}
@@ -7101,7 +7481,8 @@ func buildA2AGatewayServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1.S
 }
 
 // buildA2AGatewayRole carries exactly what the gateway's boot, its session
-// spawning and its "/feedback summary" answer need, and nothing else. Each
+// spawning, its "/feedback summary" answer and its migrated-run gate need,
+// and nothing else. Each
 // rule arrives with its consumer: the owner read shipped with the Deployment
 // that reads it, the pod verbs ship here with the worker image and the
 // A2A_SPAWN_SESSIONS that make the gateway use them, and the PlatformAgent
@@ -7158,8 +7539,10 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			},
 			// One more read, on one named object: "/feedback summary" prints
 			// the PlatformAgent's status.usage counters, mode, tag and age
-			// (a2a/gateway/feedback_summary.go). resourceNames pins it to this
-			// agent's resource; the gateway cannot list or write any.
+			// (a2a/gateway/feedback_summary.go). The migrated-run gate (#9880)
+			// reads the ProvenancePolicy condition through the same grant.
+			// resourceNames pins it to this agent's resource; the gateway
+			// cannot list or write any.
 			{
 				APIGroups:     []string{agentv1alpha1.GroupVersion.Group},
 				Resources:     []string{"platformagents"},
@@ -7191,15 +7574,51 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:         []string{"get", "update"},
 		})
 	}
-	// The resolved scope under mode next, one named ConfigMap, read only:
-	// the scope publisher writes it, for the gateway's admission check to
-	// read under the name in A2A_RESOLVED_SCOPE_CONFIGMAP. Rendered with the
-	// ConfigMap, so the grant never outlives the object it names.
+	// AgentSchedules in its own namespace, read only: the trigger ingress
+	// holds a schedule's submission to the AgentSchedule it names (its
+	// origin, profile, script and parameters) from a watch of them
+	// (a2a/gateway/schedule_check.go), so a run is one its schedule
+	// describes. Rendered with the
+	// reconciler that submits them (AgentSchedulesEnabled), so the grant
+	// never outlives its caller. A Role, so no other namespace's schedules.
+	//
+	// Update and delete for the schedule tool's writer (cron epic #4685,
+	// piece 4; a2a/gateway/schedule_writer.go and schedule_confirm.go),
+	// which acts as this account on a person's own schedules: an update the
+	// person confirmed, pause and resume (spec.suspend), and delete. Never
+	// the status. Create is granted beside it only while the creator policy
+	// is in place with this namespace's runners list
+	// (withA2AGatewayScheduleCreate). The creator admission policy
+	// (kube-agents-agentschedule-creator) lets this account, while the
+	// namespace's ScheduleRunners lists it, stamp a creator on create and
+	// change a creator's schedule's spec only with the creator unchanged
+	// (#9233). Rendered while the gateway mints run claims and the broker
+	// can relay a call (scheduleWriterRendered).
+	if AgentSchedulesEnabled() {
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+			Resources: []string{"agentschedules"},
+			Verbs:     []string{"get", "list", "watch"},
+		})
+		if scheduleWriterRendered(agent) {
+			role.Rules = append(role.Rules, rbacv1.PolicyRule{
+				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+				Resources: []string{"agentschedules"},
+				Verbs:     []string{"update", "delete"},
+			})
+		}
+	}
+	// The resolved scope and its cluster listings under mode next, two
+	// named ConfigMaps, read only: the scope publisher writes both, the
+	// first for the gateway's admission check (A2A_RESOLVED_SCOPE_CONFIGMAP),
+	// the second for its scopeClusters page (A2A_SCOPE_CLUSTERS_CONFIGMAP,
+	// #9662). Rendered with the ConfigMaps, so the grant never outlives the
+	// objects it names.
 	if scopePublisherRendered(agent) {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups:     []string{""},
 			Resources:     []string{"configmaps"},
-			ResourceNames: []string{scopeResolvedConfigMapName(agent)},
+			ResourceNames: []string{scopeResolvedConfigMapName(agent), scopeClustersConfigMapName(agent)},
 			Verbs:         []string{"get"},
 		})
 	}
@@ -7502,7 +7921,7 @@ func a2aInjectNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformAgent, 
 // does not govern the door's own caller: the eval runner reaches the Service
 // through `kubectl port-forward`, which the kubelet serves from inside the
 // pod's network namespace and is exempt from NetworkPolicy under Dataplane
-// V2 (the same path the NATS monitor and websocket ports rely on;
+// V2 (the same path the NATS monitor port relies on;
 // buildA2ANATSNetworkPolicy says so at length). What answers that caller is
 // the bearer token (ensureA2AInjectTokenSecret).
 //
@@ -7639,6 +8058,23 @@ func a2aGatewayProxyEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		out = append(out, ev)
 	}
 	return out
+}
+
+// resolveA2AMemoryMode maps the PlatformAgent's resolved memory provider to
+// the gateway's A2A_MEMORY_MODE value: "off" when memory is disabled
+// (spec.harness.memory.provider: "none", which resolveMemoryProvider
+// translates to ""), "hindsight" when Hindsight-backed, and "file" otherwise
+// (including the default "multiuser_memory").
+func resolveA2AMemoryMode(agent *agentv1alpha1.PlatformAgent) string {
+	provider := resolveMemoryProvider(agent)
+	switch {
+	case provider == "":
+		return a2aMemoryModeOff
+	case memoryProviderIsHindsightBacked(provider):
+		return a2aMemoryModeHindsight
+	default:
+		return a2aMemoryModeFile
+	}
 }
 
 // buildA2AGatewayDeployment renders the A2A gateway (the chatops gateway of
@@ -7948,6 +8384,36 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		env = append(env, corev1.EnvVar{Name: a2aPeopleSeenEnvVar, Value: strconv.FormatBool(false)})
 	}
 	env = append(env, a2aWarmSessionsEnv(agent)...)
+	// The console's login token check and the read route it gates (#9208).
+	// A setting that can't be rendered renders nothing, which fails closed;
+	// the reconcile says why in a Warning event
+	// (reasonConsoleIdentityNotRendered).
+	if consoleEnv, _ := a2aConsoleIdentityEnv(agent); consoleEnv != nil {
+		env = append(env, consoleEnv...)
+	}
+	// The gateway's conversational memory mode, derived from
+	// spec.harness.memory.provider (resolveA2AMemoryMode): "off" when memory
+	// is disabled ("none"), "hindsight" when Hindsight-backed, and "file"
+	// otherwise (the default "multiuser_memory"). Rendered explicitly at
+	// every value so the gateway Deployment states which store is armed.
+	env = append(env, corev1.EnvVar{Name: a2aMemoryModeEnvVar, Value: resolveA2AMemoryMode(agent)})
+	// The Hindsight endpoint, only on an install whose memory provider is
+	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
+	// for deploying Hindsight): the gateway recalls and retains per-user
+	// memory for the session route there (#6538), so session pods need no
+	// path to Hindsight. hindsight-api's NetworkPolicy already admits the
+	// gateway, and the gateway's egress policy admits hindsight-api under the
+	// same gate (buildA2AGatewayEgressPolicy). Gated, unlike the platform
+	// pod's copy, because the gateway reads the variable's presence as "this
+	// install chose Hindsight memory", and an install without it keeps the
+	// gateway's env, and its pod, as they were. The chart decides whether to
+	// deploy Hindsight from its own values (kube-agents.hindsightEnabled); a
+	// CR that names the provider while the chart deploys none leaves the
+	// gateway a URL with nothing behind it, which its recall reports as
+	// unreachable, the platform pod's behaviour on the same install.
+	if memoryProviderIsHindsightBacked(resolveMemoryProvider(agent)) {
+		env = append(env, corev1.EnvVar{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)})
+	}
 	env = append(env, []corev1.EnvVar{
 		// Always on (see a2aConsoleDoorEnvVar): the gateway starts
 		// on the console door when the install configures no chat
@@ -8081,11 +8547,21 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}...)
 	env = append(env, chatEnv...)
 	env = append(env, injectEnv...)
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	env = append(env, tierIdentityEnv(agent)...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
 	env = append(env, a2aTierMembershipEnv(agent)...)
 	if scopePublisherRendered(agent) {
-		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)})
+		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)},
+			corev1.EnvVar{Name: a2aScopeClustersConfigMapEnvVar, Value: scopeClustersConfigMapName(agent)})
+	}
+	// The schedule check (a2a/gateway/schedule_check.go), with the
+	// AgentSchedules read its Role carries under the same switch: the trigger
+	// ingress holds a schedule's submission to the AgentSchedule it names.
+	if AgentSchedulesEnabled() {
+		env = append(env, corev1.EnvVar{Name: a2aScheduleCheckEnvVar, Value: "true"})
 	}
 	// The session worker's harness (spec.harness.sessionWorker.type), only
 	// when set: an install that leaves it out renders the gateway it had,
@@ -8100,6 +8576,11 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if runClaimsDecide(agent).on {
 		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
 	}
+	// The watchers' event kinds and thread sources
+	// (spec.harness.tuning.triage.watcherSubmit), only while the field is
+	// on: absent otherwise, so an install that leaves it off renders the
+	// gateway it had.
+	env = append(env, triageWatchersGatewayEnv(agent)...)
 	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
 	// only when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway when no runtime class is
@@ -8212,10 +8693,16 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The project memory recall's inputs (project_planner.go), only while it runs.
+	withGatewayProjectRecall(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The capability-signing seed (platformagent_a2a_capsigningkey.go),
+	// mounted for the gateway alone, which signs the capability entries it
+	// mints with it.
+	withA2ACapSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8287,6 +8774,14 @@ type a2aProvisionState struct {
 	// renders the recorded image instead of the operator's own
 	// (guardA2ABusImage), "" otherwise.
 	busImageHeld string
+	// busVersion is the A2ABusServerVersion condition the version walk calls
+	// for, and busWalkRequeue how soon it reads its gate again (#8031).
+	busVersion     a2aBusVersionState
+	busWalkRequeue time.Duration
+	// keyRotation is the capability-signing key's rotation, for
+	// A2AKeyRotating and the requeue: its message is empty when none is in
+	// flight.
+	keyRotation a2aKeyRotationState
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8330,7 +8825,14 @@ type a2aProvisionState struct {
 	// reconcile has to look again: the next publisher run, or the moment
 	// the document goes stale, whichever is first; zero for no deadline.
 	scopeCondition *metav1.Condition
-	scopeRequeue   time.Duration
+	// scopeClustersCondition is the ScopeClustersListed condition
+	// (scopeClustersListedCondition), nil without an ok document.
+	scopeClustersCondition *metav1.Condition
+	scopeRequeue           time.Duration
+	// tierPermissions is the TierPermissionsRendered condition applyA2ATiers
+	// decided; the status writers carry it (tierPermissionsConditionCurrent,
+	// setTierPermissionsCondition). Undecided when Tiers couldn't be read.
+	tierPermissions tierPermissionsOutcome
 	// builtinSchedulesCondition is the BuiltinSchedules condition
 	// reconcileBuiltinSchedules computed, nil when there's nothing to say;
 	// builtinSchedulesRequeue is how soon the renderer wants to look again
@@ -8338,6 +8840,9 @@ type a2aProvisionState struct {
 	// for no need.
 	builtinSchedulesCondition *metav1.Condition
 	builtinSchedulesRequeue   time.Duration
+	// onboarding is the status.onboarding the pass writes
+	// (onboardingStatusFor), nil to leave it as it is.
+	onboarding *agentv1alpha1.PlatformAgentOnboardingStatus
 	// leaseRequeue is how long until a held-back recreate of the gateway's
 	// Lease is due (ensureA2AGatewayLease); zero when none is held.
 	leaseRequeue time.Duration
@@ -8401,10 +8906,18 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 	return r.ungatedDNSClusterIPs(ctx, agent)
 }
 
+// reconcileA2ANetworkFencesNow is reconcileA2ANetworkFences on a reading it
+// takes itself, for a caller outside reconcileA2AStack's pass (the refusal
+// path): that pass reads once and so must not use this.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
+	return r.reconcileA2ANetworkFences(ctx, agent, r.readProfileNamespace(ctx, agent))
+}
+
 // reconcileA2ANetworkFences applies the NetworkPolicies that fence the next
 // stack: the bus's ingress policy, the session pods' egress one, and the
 // capability verifier's, plus the gateway's own fence while the gateway
-// Deployment exists and each door's fence while its flag is set.
+// Deployment exists, the profile dispatcher's while its Deployment exists,
+// and each door's fence while its flag is set.
 //
 // Separate from the rest of reconcileA2A because a NetworkPolicy is not
 // rendering, it is a guardrail, and #1247 settled what that distinction costs:
@@ -8426,7 +8939,15 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // gatewayFenced reports whether this pass applied the gateway's own fence.
 // reconcileA2A reads it so that fence is written once per pass (see the
 // gateway section there); the refusal path has no use for it.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
+//
+// It works on a reading of the profile namespace the caller took:
+// reconcileA2AStack's, the one its identity map and dispatcher take too, so
+// profileFenced never says ready on a pass whose profile list was dropped as
+// absent (#9533). Callers outside that pass use reconcileA2ANetworkFencesNow.
+// dispatcherFenced reports the same of the profile dispatcher's fence
+// (buildA2ADispatcherNetworkPolicy), which reconcileA2A hands to the
+// dispatcher's render so that fence too is written once per pass.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
 	dnsClusterIPs := r.a2aSessionDNSClusterIPs(ctx, agent)
 	// The profile namespace's fence goes first, and the bus admits that
 	// namespace only once the fence is in place (agentprofile_namespace.go).
@@ -8434,7 +8955,7 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// a policy there refusing the write) must not cost the agent namespace
 	// its fences: the peer is withheld and the rest are applied before the
 	// error is returned.
-	profileFenced, profileErr := r.reconcileProfileFence(ctx, agent, dnsClusterIPs)
+	profileFenced, profileErr := r.reconcileProfileFenceRead(ctx, agent, dnsClusterIPs, ns)
 	if profileErr != nil {
 		profileFenced = false
 	}
@@ -8446,7 +8967,6 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 		nats,
 		buildA2ASessionNetworkPolicy(agent, dnsClusterIPs),
 		buildA2AVerifierNetworkPolicy(agent, dnsClusterIPs),
-		buildA2AConsoleNetworkPolicy(agent),
 	}
 	// The gateway fence rides here with the others, for the reason this
 	// function exists: it is what withholds a task-submission endpoint from
@@ -8484,28 +9004,51 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// renders a fence that the held path removes, or that fences the gateway
 	// the render path then creates; a stale miss skips it for one pass on the
 	// refusal path only (on the render path reconcileA2A picks it up).
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// Only a gateway this agent controls: another agent's Deployment can have
+	// this name (an agent named "<this>-a2a" renders "<this>-a2a-gateway" as
+	// its own agent Deployment), and fencing it would confine that agent's
+	// pods with this one's gateway policy.
+	gatewayDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gatewayDep); {
+	case err == nil && metav1.IsControlledBy(gatewayDep, agent):
 		fences = append(fences,
 			a2aGatewayFencePolicyWithOperatorPeer(agent, r.OperatorNamespace),
 			// Its egress policy goes with it, on the same terms (#6553).
 			r.a2aGatewayEgressPolicy(ctx, agent, dnsClusterIPs),
 		)
 		gatewayFenced = true
-	} else if !errors.IsNotFound(err) {
-		return false, false, err
+	case err != nil && !errors.IsNotFound(err):
+		return false, false, false, err
+	}
+	// The dispatcher's fence, on the gateway's terms: its metrics listener
+	// binds every interface whenever the pod runs, so a refused CR must not
+	// be a window in which deleting the fence sticks. Keyed on the
+	// dispatcher's Deployment, read from the cache (an Owns() kind); on the
+	// first render it is absent here and reconcileA2ADispatcherHolding writes
+	// the fence ahead of the Deployment, only when this pass did not. Only a
+	// dispatcher this agent controls, as for the gateway: fencing a Deployment
+	// of this name another agent controls would confine its pods with this
+	// one's dispatcher policy.
+	dispatcherDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, dispatcherDep); {
+	case err == nil && metav1.IsControlledBy(dispatcherDep, agent):
+		fences = append(fences, buildA2ADispatcherNetworkPolicy(agent))
+		dispatcherFenced = true
+	case err != nil && !errors.IsNotFound(err):
+		return false, false, false, err
 	}
 	for _, np := range fences {
 		if err := ctrl.SetControllerReference(agent, np, r.Scheme); err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		if err := r.applyManaged(ctx, agent, np); err != nil {
-			return false, false, fmt.Errorf("failed to apply A2A NetworkPolicy %s: %w", np.Name, err)
+			return false, false, false, fmt.Errorf("failed to apply A2A NetworkPolicy %s: %w", np.Name, err)
 		}
 	}
 	if profileErr != nil {
-		return gatewayFenced, false, &profileNamespaceError{err: profileErr}
+		return gatewayFenced, false, dispatcherFenced, &profileNamespaceError{err: profileErr}
 	}
-	return gatewayFenced, profileFenced, nil
+	return gatewayFenced, profileFenced, dispatcherFenced, nil
 }
 
 // reconcileA2A renders the A2A stack.
@@ -8528,6 +9071,21 @@ func (r *PlatformAgentReconciler) reconcileA2A(ctx context.Context, agent *agent
 
 func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profileErr *error, homeRec homeChannelRecord) (a2aProvisionState, error) {
 	state := a2aProvisionState{homeRecord: homeRec}
+	// The profile namespace, read once for the whole pass: the identity map,
+	// the fences and the dispatcher all take this answer. Read again later,
+	// a namespace turning ready mid-pass would open the pool gate on a pass
+	// that had already dropped its profiles, and the pool step would delete
+	// every warm pool (gke-labs/kube-agents#9533).
+	profileNS := r.readProfileNamespace(ctx, agent)
+	// Present, any hold window recorded on the dispatch config is over, here
+	// rather than at the dispatcher step so a pass that stops before it still
+	// ends it: a stale start would make a later absence's window short or
+	// nothing. A failed clear is retried by the next present pass.
+	if profileNS.err == nil && profileNS.ready {
+		if err := r.clearProfileNamespaceAbsentSince(ctx, agent); err != nil {
+			logf.FromContext(ctx).Error(err, "ending the dispatch config's absent-namespace hold window")
+		}
+	}
 
 	// First: everything below renders from the server count, and a count
 	// read before this would be last pass's, or the default.
@@ -8569,6 +9127,14 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
+	// Before the gateway, which mounts its seed, and the verifier, which is
+	// rendered with its public half, or both halves while a rotation
+	// overlaps two keys (platformagent_a2a_keyrotation.go).
+	capSigning, err := r.reconcileA2AKeyRotation(ctx, agent, a2aCapSigningRotation)
+	if err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
+	}
+	state.keyRotation = capSigning
 
 	// Before the config and every client: the server mounts the serving pair
 	// and each client mounts the bundle, and a pod started against a Secret
@@ -8589,6 +9155,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 			return state, fmt.Errorf("failed to list AgentProfiles: %w", err)
 		}
 	}
+	// Every bound profile, as a2aCapBucketAgeFor reads them, so the
+	// provision Job built below has the name the supervisor form looks for.
+	capAge, _ := a2aCapBucketAge(agent, profiles)
 	// A profile's identities are ServiceAccounts in the profile namespace,
 	// so without that namespace (marked as the chart's) there are none to
 	// render: whoever made a namespace of that name must not get them. A
@@ -8597,12 +9166,26 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// profile's identity on an API-server blip, and the map lives in the
 	// agent's namespace, so the profile-namespace rule (skip and carry on)
 	// doesn't apply to it.
+	// A pass that drops bound profiles this way keeps the dispatch config
+	// listing the admitted ones it listed live (dispatchHold): their absence
+	// is the namespace's, not theirs. The identity map, the bus config and
+	// the dispatcher's grant still drop them; the grant keeps their
+	// supervisor subjects through draining, read against the empty list
+	// below, which names every profile the applied config lists, so it
+	// covers what the held config lists.
+	var dispatchHold dispatchConfigHold
 	if len(profiles) > 0 {
-		ready, err := r.profileNamespaceExists(ctx, agent)
-		if err != nil {
-			return state, fmt.Errorf("failed to read the profile namespace for the identity map: %w", err)
+		if profileNS.err != nil {
+			return state, fmt.Errorf("failed to read the profile namespace for the identity map: %w", profileNS.err)
 		}
-		if !ready {
+		if !profileNS.ready {
+			dispatchHold.absent = true
+			resolved := resolveAgentProfileIdentities(agent, profiles)
+			for _, p := range profiles {
+				if resolved[p.Name].refused == nil {
+					dispatchHold.bound = append(dispatchHold.bound, p)
+				}
+			}
 			profiles = nil
 		}
 	}
@@ -8641,9 +9224,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// matter), before the identity map that may name one of them: an early
 	// return between the two then never leaves a map naming a tier whose
 	// file was not written.
-	if err := r.applyA2ATiers(ctx, agent, profiles); err != nil {
+	tierPermissions, err := r.applyA2ATiers(ctx, agent, profiles)
+	if err != nil {
 		return state, err
 	}
+	state.tierPermissions = tierPermissions
 	// The profile names the gateway and the MCP server take profile-ness
 	// from once latched (#5301): the same names as the bus's per-profile
 	// deny below, from the same call. Optional on both pods, so ordering
@@ -8652,7 +9237,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if err := r.applyA2AProfileNames(ctx, agent, gateProfiles, gateErr); err != nil {
 		return state, err
 	}
-	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining)
+	// The cap bucket's raise principal, while its run is open
+	// (platformagent_a2a_cap_raise.go), from the run record the operator
+	// writes, not from the PlatformAgent.
+	capRaise := r.capRaiseIdentities(ctx, agent, a2aKVCompactClock())
+	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining, capRaise)
 	if err != nil {
 		return state, fmt.Errorf("failed to render the A2A identity map: %w", err)
 	}
@@ -8716,12 +9305,14 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	profileNames, _ := dispatcherGrantNames(agent, profiles, draining)
 	// The version guard: the bus never runs an older server than it has,
 	// and a newer one is recorded before the roll that starts it.
-	guard, err := r.guardA2ABusVersion(ctx, agent)
+	confHash := a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint)
+	guard, err := r.guardA2ABusVersion(ctx, agent, confHash)
 	if err != nil {
 		return state, err
 	}
 	state.busImageHeld = guard.message
-	sts := buildA2ANATSStatefulSet(agent, a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint))
+	state.busVersion, state.busWalkRequeue = guard.version, guard.requeue
+	sts := buildA2ANATSStatefulSet(agent, confHash)
 	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)
 	if err != nil {
@@ -8796,7 +9387,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigning.list); err != nil {
 		return state, err
 	}
 
@@ -8804,7 +9395,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.
-	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFences(ctx, agent)
+	gatewayFenced, profileFenced, dispatcherFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
 	var pnErr *profileNamespaceError
 	if goerrors.As(err, &pnErr) {
 		*profileErr = pnErr.err
@@ -8814,10 +9405,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 
-	// The console server: the page, its credential, and its websocket proxy.
-	// After the fences, so its pod never runs unfenced, and ahead of the
-	// gateway's hold, because serving the page doesn't need the gateway.
-	if err := r.reconcileA2AConsole(ctx, agent); err != nil {
+	// The retired A2A console (#8701): an older release's server, Service
+	// and fence, removed where this PlatformAgent controls them.
+	if err := r.removeRetiredA2AConsole(ctx, agent); err != nil {
 		return state, err
 	}
 	if err := r.reconcileTeamsInbound(ctx, agent); err != nil {
@@ -8862,6 +9452,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 	state.scopeCondition = scopeOutcome.condition
+	state.scopeClustersCondition = scopeOutcome.clustersCondition
 	state.scopeRequeue = scopeOutcome.requeue
 
 	// The built-in AgentSchedules (platformagent_builtin_schedules.go).
@@ -8871,6 +9462,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.builtinSchedulesCondition = builtinCondition
 	state.builtinSchedulesRequeue = builtinRequeue
+	onboarding, err := r.onboardingStatus(ctx, agent)
+	if err != nil {
+		return state, err
+	}
+	state.onboarding = onboarding
 
 	// The session-pod quota, the enforcement half of the bound whose
 	// usability half is the gateway's own cap (see buildA2ASessionQuota for
@@ -8939,7 +9535,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.profileSupervisorFormLatch = profileSupervisorForm != ""
 	state.profileSupervisorFormHeldBy = profileSupervisorHeldBy
-	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherWithJobMode(ctx, agent, dispatchable, profileFenced, draining, profileSupervisorForm)
+	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchHold, draining, profileSupervisorForm, dispatcherFenced)
 	state.dispatcherJobMode = jobMode
 	if err != nil {
 		return state, err
@@ -8951,7 +9547,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// spec-digested name; a changed render — script or pod spec — is a new
 	// name and a fresh run. The superseded generation is swept below rather
 	// than left to its TTL, for the reason the sweep's own comment gives.
-	job := a2aProvisionJobForm(agent, profileSupervisorFilter)
+	job := a2aProvisionJobForm(agent, profileSupervisorFilter, capAge)
 	state.jobName = job.Name
 	if err := ctrl.SetControllerReference(agent, job, r.Scheme); err != nil {
 		return state, err
@@ -9082,13 +9678,19 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// so it goes out only on the refusal it fixes; the pod
 				// log still says what happened either way.
 				//
-				// No way out it names is a stream edit, because
+				// No way out it names is a stream edit. Before 2.12,
 				// max_consumers is the one limit nats-server will not
-				// change on a stream that exists — an update carrying
-				// a different MaxConsumers comes back "stream
-				// configuration update can not change MaxConsumers",
-				// and the bus this operator renders is pinned to
-				// nats:2.11, where that holds. What is left is
+				// change on a stream that exists (an update carrying a
+				// different MaxConsumers comes back "stream
+				// configuration update can not change MaxConsumers");
+				// a bus whose servers all run 2.12 or later takes the
+				// change (the controller package's
+				// TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion
+				// pins both, single-server and R3; on a mixed bus a
+				// 2.11 replica keeps the old width), but provisioning
+				// does not make it yet (#9620), and an edit by hand
+				// needs bus credentials most installs don't hand out.
+				// What is left is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its
@@ -9185,7 +9787,21 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if a2aKVCompactWanted(agent, state.done) {
 		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
 	}
+	// The cap bucket's age raise (platformagent_a2a_cap_raise.go): drives a
+	// run the bus poll opened, and removes what a closed one left. Gated as
+	// the compact is. Best effort: it returns no error.
+	if d := r.reconcileA2ACapRaise(ctx, agent, a2aKVCompactClock(), a2aKVCompactWanted(agent, state.done)); d > 0 && (state.kvCompactRequeue <= 0 || d < state.kvCompactRequeue) {
+		state.kvCompactRequeue = d
+	}
 
+	// The creator policy's uid, once for the pass: the Role's create and
+	// the gateway's copy of the uid rest on the same reading. A read that
+	// fails other than absent or forbidden fails the pass, so a blip never
+	// drops the uid and rolls the gateway.
+	creatorPolicyUID, err := r.agentScheduleCreatorPolicyUID(ctx, agent)
+	if err != nil {
+		return state, err
+	}
 	// Identity before workload: the gateway pod must not start before the
 	// ServiceAccount its pod spec names exists.
 	// The home-channel record and its projection ride with them: the Role
@@ -9195,13 +9811,13 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// pass's read of the record, so the file and the condition agree.
 	for _, obj := range []client.Object{
 		buildA2AGatewayServiceAccount(agent),
-		buildA2AGatewayRole(agent),
+		withA2AGatewayScheduleCreate(agent, buildA2AGatewayRole(agent), creatorPolicyUID),
 		buildA2AGatewayRoleBinding(agent),
 		buildHomeChannelRecord(agent),
 		buildHomeChannelProjection(agent, state.homeRecord),
 		// The schedule destinations table, which no Role names
 		// (platformagent_schedule_destinations.go).
-		buildScheduleDestinations(agent),
+		buildScheduleDestinations(agent, r.shippedBuiltinRows(agent)),
 	} {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return state, err
@@ -9278,8 +9894,16 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// applied (calloutGeneration, below) its only error direction is a false
 	// negative that gatewayHeld's requeue clears.
 	dep := buildA2AGatewayDeployment(agent)
+	withA2AGatewayTaskSigningKeys(agent, dep, taskSigningKey.Public)
+	withA2AGatewayCreatorPolicyUID(agent, dep, creatorPolicyUID)
+	withA2ASpanExportEnv(&dep.Spec.Template.Spec, a2aGatewayContainerName, a2aSpanExportEnv(agent, a2aGatewaySpanServiceSuffix, r.resolveA2ASpanCollector(ctx, agent)))
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
+	}
+	// A console login token setting the gateway can't use renders nothing
+	// (a2aConsoleIdentityEnv), which fails closed; say why on the CR.
+	if _, why := a2aConsoleIdentityEnv(agent); why != "" {
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonConsoleIdentityNotRendered, why)
 	}
 	// The gateway runs on every next install. With no chat backend it
 	// starts on the console door alone (a2aConsoleDoorEnvVar), so there is
@@ -9385,6 +10009,30 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// held gateway pays no Secret read; once one exists this is one Get per
 	// referenced Secret per pass, the cost the other two stamped pods already
 	// carry.
+	// A switch to Recreate that also changes the replica count goes in two
+	// writes, the count first (a2aGatewayRecreateStepFor, #9399). Both
+	// steps return before the Deployment apply and everything after it; the
+	// next pass runs them.
+	switch a2aGatewayRecreateStepFor(liveGateway, gatewayExists, dep) {
+	case a2aGatewayScaleFirst:
+		replicas := ptr.Deref(dep.Spec.Replicas, 1)
+		// A merge patch of spec.replicas alone: an apply that omitted the
+		// strategy and template would drop the operator's ownership of them.
+		// The next full apply forces ownership of the count back.
+		scale := client.RawPatch(types.MergePatchType, fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, replicas))
+		if err := r.Patch(ctx, liveGateway, scale, client.FieldOwner(fieldOwner)); err != nil {
+			return state, fmt.Errorf("failed to scale the A2A gateway Deployment before switching it to Recreate: %w", err)
+		}
+		logf.FromContext(ctx).Info("scaled the A2A gateway Deployment ahead of its switch to Recreate; the switch waits for the Deployment controller to observe it",
+			"deployment", dep.Name, "replicas", replicas)
+		state.leaseRequeue = minPositive(state.leaseRequeue, a2aGatewayScaleSettleRecheck)
+		return state, nil
+	case a2aGatewayWaitForScale:
+		r.noteA2AGatewayScaleHold(ctx, agent, liveGateway, time.Now())
+		state.leaseRequeue = minPositive(state.leaseRequeue, a2aGatewayScaleSettleRecheck)
+		return state, nil
+	}
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	if err := r.stampSecretEnvHash(ctx, agent, dep, &dep.Spec.Template); err != nil {
 		return state, err
 	}
@@ -10236,18 +10884,6 @@ func (r *PlatformAgentReconciler) deleteA2AAuthMapObjects(ctx context.Context, a
 	return nil
 }
 
-// deleteA2ANATSStatefulSet reaps the NATS StatefulSet.
-//
-// LAST, deliberately: its absence reads as "an earlier pass reached the end",
-// which is only true while nothing is deleted after it. It is placed after
-// the callout ClusterRoleBinding, provision Jobs, and NATS bus resources so
-// that a pass dying anywhere earlier leaves the StatefulSet standing to resume
-// the deletion (#2216).
-func (r *PlatformAgentReconciler) deleteA2ANATSStatefulSet(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: a2aNATSName(agent), Namespace: agent.Namespace}}
-	return r.deleteA2AObjectIfOwned(ctx, agent, sts, r.Client, nil)
-}
-
 // deleteA2AProvisionJobs deletes this agent's provision Jobs, found by label
 // because their names carry a content hash, except the one named keep:
 // reconcileA2A passes the current render's name so superseded generations go
@@ -10507,4 +11143,120 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 		r.recordEvent(agent, "Warning", sessionHarnessReasonNotSupported, msg)
 	}
 	return nil
+}
+
+// scheduleWriterRendered says the schedule tool's writer can serve a call:
+// the gateway mints run claims (runClaimsDecide), and the broker runs the
+// revocation process that relays the tool's calls, which it does under the
+// session pods' cluster view (credentialProxySessionRevocationsEnabled; the
+// session-signing key is ensured and rendered whenever that view is on). The
+// gateway's AgentSchedule writes and its task-signing key follow this, so
+// neither is granted where no broker can relay a call.
+func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
+	return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)
+}
+
+// a2aGatewayCreatorPolicyUIDEnvVar is the gateway's copy of the AgentSchedule
+// creator admission policy's uid (a2a/gateway/config.go, EnvCreatorPolicyUID).
+const a2aGatewayCreatorPolicyUIDEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY_UID"
+
+// agentScheduleCreatorPolicyUID is the live creator admission policy's uid,
+// for the schedule tool's writer to stamp as a creator's provenance, or ""
+// when the writer isn't rendered, or the policy isn't in place as shipped
+// with this namespace's ScheduleRunners list naming the A2A gateway
+// (creatorPolicyInPlace, and the param shape: creatorPolicyTakesRunners).
+// Absent and forbidden read as not in place; any other read error is
+// returned, for a requeue. With "", the gateway refuses create and update,
+// as it does with no confirm: a stamp under no live uid would read
+// NeedsAdoption. The operator reads the policy by name already, so the
+// gateway is handed the uid rather than a grant on the cluster-scoped
+// policy. A reinstall that recreates the policy changes the uid, and with
+// it the gateway's template, so the gateway rolls onto the new one.
+func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
+	if !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {
+		return "", nil
+	}
+	reader := r.a2aReader()
+	uid, why, err := creatorPolicyInPlace(ctx, agentScheduleCreatorPolicySignalled(), reader, r.creatorPolicyOperator, agent.Namespace)
+	if err != nil {
+		return "", err
+	}
+	if uid == "" {
+		logf.FromContext(ctx).V(1).Info("the schedule writer gets no creator policy uid", "why", why)
+		return "", nil
+	}
+	var policy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := reader.Get(ctx, types.NamespacedName{Name: agentScheduleCreatorPolicyName}, &policy); err != nil {
+		if _, _, err := creatorPolicyReadFailure("ValidatingAdmissionPolicy", err); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	// The paramless shape is in place too, but it lets no gateway stamp a
+	// creator, so a create under it would be refused at admission.
+	if policy.UID != uid || !creatorPolicyTakesRunners(&policy) {
+		return "", nil
+	}
+	return string(uid), nil
+}
+
+// creatorPolicyOperator is the operator's own username, for the creator
+// policy check: OperatorUsername when set (tests), otherwise operatorUsername,
+// asked of the API server once and kept.
+func (r *PlatformAgentReconciler) creatorPolicyOperator(ctx context.Context) (string, error) {
+	if r.OperatorUsername != nil {
+		return r.OperatorUsername(ctx)
+	}
+	return r.operatorUsername(ctx)
+}
+
+// withA2AGatewayScheduleCreate adds create on AgentSchedules to role, the
+// gateway's, only while the writer is rendered and the creator policy's uid
+// is known (agentScheduleCreatorPolicyUID): the grant and the stamp it
+// makes come and go together.
+func withA2AGatewayScheduleCreate(agent *agentv1alpha1.PlatformAgent, role *rbacv1.Role, creatorPolicyUID string) *rbacv1.Role {
+	if creatorPolicyUID == "" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {
+		return role
+	}
+	role.Rules = append(role.Rules, rbacv1.PolicyRule{
+		APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+		Resources: []string{"agentschedules"},
+		Verbs:     []string{"create"},
+	})
+	return role
+}
+
+// withA2AGatewayCreatorPolicyUID renders uid on the gateway, while the
+// schedule writer is rendered and the uid is known.
+func withA2AGatewayCreatorPolicyUID(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, uid string) {
+	if uid == "" || !scheduleWriterRendered(agent) {
+		return
+	}
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		if c.Name != a2aGatewayContainerName {
+			continue
+		}
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aGatewayCreatorPolicyUIDEnvVar, Value: uid})
+	}
+}
+
+// withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
+// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
+// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
+// claims-only credential with it (a2a/gateway/schedule_writer.go). The public
+// half only, as the callout and the broker get it. Off, or with no key, the
+// gateway gets nothing, renders the Deployment it had, and verifies session
+// turn credentials alone.
+func withA2AGatewayTaskSigningKeys(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, public string) {
+	if public == "" || !scheduleWriterRendered(agent) {
+		return
+	}
+	for i := range dep.Spec.Template.Spec.Containers {
+		c := &dep.Spec.Template.Spec.Containers[i]
+		if c.Name != a2aGatewayContainerName {
+			continue
+		}
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aCalloutTaskSigningKeysEnvVar, Value: public})
+	}
 }

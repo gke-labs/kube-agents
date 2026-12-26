@@ -21,10 +21,12 @@ after the state file's `last_comment_tick` (data.json's horizon at the last
 tick, minus a short overlap), concluded FAILURE, and graded at least one
 repetition -- so an aborted run, a setup death, or a suite that
 lost every repetition to a storm gets no comment (the Chat space and the
-dashboard carry those). A red is either a gate case failing every graded
-repetition, or a hard failure: FAILURE with no such case, which is an
-absolute check (a forbidden cluster change, a verifier that errored) or a
-truncated log, and says so. The nightly periodic's runs share data.json
+dashboard carry those). A red is a gate case failing every graded
+repetition; a judged regression: no such case, and the only rung that blocked
+is rung 6 (a case's graded answers below main's, collect.py's
+`runs[].eval_red_rungs`); or a hard failure: neither, which is an absolute
+check (a forbidden cluster change, a verifier that errored) or a truncated
+log, and says so. The nightly periodic's runs share data.json
 (`tier: nightly`, no pull request) and are dropped before anything is
 counted, so a green night never reads as another PR's pass (tiers.py).
 
@@ -52,8 +54,8 @@ infrastructure, so the job exited 2) is not a red either, whatever Prow's
 FAILURE and the final line's `Failed` word say: `is_red` is false for it,
 and it gets the same one-line shape: that some cases could not be graded,
 with the stage that lost them (infrastructure before the agent ran, a forge
-read during grading, or the harness's delegation wait, by the lost cases'
-class), that nothing about the change is implied, and to retest once the
+read during grading, the harness's delegation wait, or an earlier
+repetition's leftovers, by the lost cases' class), that nothing about the change is implied, and to retest once the
 environment is healthy:
 
     ### ⚪ Smoke gate: run not evaluated
@@ -63,7 +65,13 @@ Which words: classify.py's `classify_run` -- the same rules the dashboard's
 run.html and the incident brief use -- decides per case whether it is
 `shared` (the gate's), `only-this-pr` (yours), `storm`, `delegation-ceiling`
 (the harness's wait, nothing graded), `forge-unavailable` (a forge read failed
-during grading) or unexplained; this module only phrases it.
+during grading), `not-independent` (an earlier repetition's leftovers, set
+aside) or unexplained; this module only phrases it.
+
+A red or not-evaluated run that replayed recorded answers for some cases
+(EVAL_REPLAY_PRESUBMIT; classify.py's per-case `replay`) gets one more
+neutral line saying so, with the run link: no case, count or reason (the
+run page carries the counts). It changes nothing else the comment says.
 
 One comment per pull request, found by a hidden marker and edited in place
 on later runs; a build already commented on is never commented on twice.
@@ -123,6 +131,7 @@ OUTCOME_PARTIAL = classify.OUTCOME_PARTIAL
 OUTCOME_FAILED = classify.OUTCOME_FAILED
 CLS_CEILING = classify.CLS_CEILING
 CLS_FORGE = classify.CLS_FORGE
+CLS_NOT_INDEPENDENT = classify.CLS_NOT_INDEPENDENT
 
 # Links. The run page and the brief are the dashboard's, written by
 # post_health.run_link and, for the brief, brief_link below (post_health's
@@ -142,6 +151,7 @@ COMMENTS_PAGE_SIZE = 100
 # Wording. Plain words for whoever is deciding whether to type /retest.
 HEADING = "### ❌ Smoke gate: failed"
 HEADING_HARD = "### ❌ Smoke gate: failed · hard failure"
+HEADING_JUDGED = "### ❌ Smoke gate: failed · judged regression"
 BOX_OUTAGE = "🔴 **Gate outage in progress** since {since}: the same cases fail on every PR ({prs} PRs so far)."
 # An OUTAGE that is not a shared break (deadline kills, #1894) names no
 # failing case; post_health's sentence for the condition says what it is.
@@ -176,6 +186,20 @@ HARD_FAILURE = (
     "🔴 **The run failed without a gate case collapsing.** An absolute check tripped"
     " (a forbidden cluster change, a verifier that errored; the run's artifacts/eval-grading.log has the reason) or the log was cut short (the build log says where)."
 )
+# A red whose only blocking rung is rung 6 (scoring.py's JUDGED_REGRESSION):
+# no case collapsed and no absolute check tripped. Names no case, as the
+# other arms do; the run page has it.
+JUDGED_REGRESSION = (
+    "🔴 **The run failed on a judged regression.** A case's graded answers scored below main's on the same case,"
+    " by more than the margin; no case collapsed and no absolute check tripped. The run's artifacts/eval-grading.log has"
+    " the case and the scores."
+)
+# scoring.py's Rung.JUDGED_REGRESSION, as collect.py records it in runs[].eval_red_rungs. The suite's
+# aggregate and per-case rate rules red a run without marking a case blocking, so `[6]` is judged-only only
+# while those rules are off (hack/ci-eval-pr.sh leaves EVAL_AGGREGATE_ARMED empty); arming one should
+# give this arm a look.
+JUDGED_RUNGS = [6]
+RED_RUNGS_KEY = "eval_red_rungs"
 HELD_OUT_NOTE = " Held-out cases also failed; held-out cases do not block."
 LINK_RUN = "[Why this run failed →]({url})"
 LINK_BRIEF = "[Incident brief →]({url})"
@@ -191,6 +215,9 @@ BOX_LOST = (
 BOX_LOST_EVENT = " — part of a build-cluster event: {runs} runs on {prs} PRs"
 BOX_LOST_SOME = " — one of {runs} runs on {prs} PRs that lost their build node"
 LINK_DETAILS = "[Details →]({url})"
+# The replay line's own link text: on a not-evaluated run the box above
+# already ends with LINK_DETAILS to the same page.
+LINK_REPLAY = "[Replay counts →]({url})"
 FOOTER_LOST = "Ran {minutes} min before the node went away · [build log]({url})"
 # The deadline-kill comment (#1894): Prow ended the run at the job timeout with
 # no verdict. While health.json's condition is deadline_kill, the gate is down
@@ -243,9 +270,10 @@ NOT_EVALUATED_CAUSE = "infrastructure failed before the agent ran"
 NOT_EVALUATED_CAUSE_BY_CLASS = {
     CLS_FORGE: "a forge read failed during grading, so the checks that read it could not be evaluated",
     CLS_CEILING: "delegated work was still running when the harness stopped waiting",
+    CLS_NOT_INDEPENDENT: "an earlier repetition's cards reached them, so they were not independent and were set aside",
 }
 # Lost cases that all ran the agent, but not of one class: a forge outage on
-# some and the delegation ceiling on others.
+# some and the delegation ceiling or an earlier repetition's leftovers on others.
 NOT_EVALUATED_CAUSE_RAN = "the agent ran, but the harness could not grade the result"
 # While health.json's condition is storm: the same line post_health.py
 # draws, so the comment and the brief agree on what the weather is.
@@ -258,6 +286,14 @@ BOX_NOT_EVALUATED_COLLAPSED = " Other cases also went red on this run; the run p
 FOOTER_NOT_EVALUATED = "Ran {minutes} min · [build log]({url})"
 CONDITION_STORM = health.STORM
 FOOTER = "Run {minutes} min · [build log]({url})"
+# Replay in presubmits (EVAL_REPLAY_PRESUBMIT, hack/replay-proxy/README.md):
+# one line for the build when a case's repetitions carry classify.py's
+# `replay` marker. Outcome words and the run link only: no case, count or
+# reason, as for the rest of this public comment (.agents/rules/
+# public_surfaces.md); the run page names the cases and their counts.
+REPLAY_MARK = "↺"
+REPLAY_SERVED = "Some requests on this run were served from replay."
+REPLAY_UNAVAILABLE = "Replay counts are unavailable for part of this run."
 
 UTC = timezone.utc
 
@@ -289,8 +325,14 @@ class Red:
         self.matches_incident = bool(verdict.get("matches_incident"))
 
     @property
+    def judged(self) -> bool:
+        """No admitted case collapsed, and the only rung that blocked is the judged one. A run from before
+        collect.py recorded the rungs has no field and is never this, so it reads as it did."""
+        return not self.failed and self.raw.get(RED_RUNGS_KEY) == JUDGED_RUNGS
+
+    @property
     def hard(self) -> bool:
-        return not self.failed
+        return not self.failed and not self.judged
 
     @property
     def graded(self) -> list[dict]:
@@ -393,6 +435,9 @@ def health_box(red: Red, health_doc: dict) -> str:
     links = [LINK_RUN.format(url=post_health.run_link(red.run.build_id))]
     if incident:
         links.append(LINK_BRIEF.format(url=brief_link(health_doc)))
+    if red.judged:
+        text = JUDGED_REGRESSION + (HELD_OUT_NOTE if red.held_out_failed else "")
+        return f"> {text} {' · '.join(links)}"
     if red.hard:
         text = HARD_FAILURE
         if red.held_out_failed:
@@ -438,8 +483,28 @@ def health_box(red: Red, health_doc: dict) -> str:
     return "> " + " ".join(sentences + [" · ".join(links)])
 
 
+def replay_lines(cases: list[dict], build_id: str) -> list[str]:
+    """The replay line and its blank line, or nothing when no case carries
+    a replay marker (replay off, or every request live). Display only:
+    nothing the heading or the box says depends on it."""
+    markers = [c.get("replay") for c in cases if isinstance(c.get("replay"), dict)]
+    served = any(m.get("served") for m in markers)
+    unavailable = any(m.get("unavailable") for m in markers)
+    if not served and not unavailable:
+        return []
+    sentences = [REPLAY_MARK]
+    if served:
+        sentences.append(REPLAY_SERVED)
+    if unavailable:
+        sentences.append(REPLAY_UNAVAILABLE)
+    sentences.append(LINK_REPLAY.format(url=post_health.run_link(build_id)))
+    return [f"> {' '.join(sentences)}", ""]
+
+
 def render_comment(red: Red, health_doc: dict) -> str:
-    lines = [MARKER, HEADING_HARD if red.hard else HEADING, "", health_box(red, health_doc), ""]
+    heading = HEADING_JUDGED if red.judged else HEADING_HARD if red.hard else HEADING
+    lines = [MARKER, heading, "", health_box(red, health_doc), ""]
+    lines += replay_lines(red.cases, red.run.build_id)
     # No grading text: the check's reason (`reps[].reason`) and the agent's
     # words (`reps[].excerpt`) are the detail the smoke keeps off the public
     # record (docs/ci-health.md, "The smoke lanes log to"). The run link in
@@ -554,6 +619,7 @@ def render_not_evaluated_comment(run: health.Run, verdict: dict, health_doc: dic
         "",
         f"> {box} {' · '.join(links)}",
         "",
+        *replay_lines(list(verdict.get("cases") or []), run.build_id),
         FOOTER_NOT_EVALUATED.format(minutes=minutes, url=build_url(run)),
     ]
     return "\n".join(lines) + "\n"

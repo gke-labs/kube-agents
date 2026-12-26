@@ -538,7 +538,6 @@ func TestEveryEgressPolicyOnTheGatewayPodAdmitsSlack(t *testing.T) {
 		buildA2ASessionNetworkPolicy(agent, dns),
 		buildA2ANATSNetworkPolicy(agent),
 		buildA2AVerifierNetworkPolicy(agent, dns),
-		buildA2AConsoleNetworkPolicy(agent),
 		buildCredentialProxyNetworkPolicy(agent),
 		buildShellSandboxNetworkPolicy(agent, dns),
 		agentEgress,

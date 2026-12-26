@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,7 +101,7 @@ func TestTheVerifierAsksProfileRunOnTheCurrentConnection(t *testing.T) {
 	// Nobody answers: no verdict, so the dispatcher holds the submission
 	// rather than rejecting it. It ends within the caller's ctx.
 	nctx, ncancel := context.WithTimeout(ctx, 2*time.Second)
-	_, err = v.CheckProfileRun(nctx, ref, "tse", "read", "namespace/ka", nil, capability.RunClaims{})
+	_, err = v.CheckProfileRun(nctx, ref, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{})
 	ncancel()
 	if !errors.Is(err, dispatch.ErrVerifierUnreachable) {
 		t.Fatalf("with no verifier, got %v, want ErrVerifierUnreachable", err)
@@ -118,7 +119,8 @@ func TestTheVerifierAsksProfileRunOnTheCurrentConnection(t *testing.T) {
 		_ = json.Unmarshal(m.Data, &req)
 		asked.Store(&req)
 		// Echoes the request id, as the verifier does.
-		resp := capability.Response{Allowed: req.Ref.Key == "cap-ok", RequestID: req.RequestID, RunClaimsChecked: req.Ref.Key == "cap-ok"}
+		resp := capability.Response{Allowed: req.Ref.Key == "cap-ok", RequestID: req.RequestID, RunClaimsChecked: req.Ref.Key == "cap-ok",
+			ChildScriptChecked: req.Ref.Key == "cap-ok" && req.ChildScript != ""}
 		if !resp.Allowed {
 			resp.Reason = "not this one"
 		}
@@ -134,24 +136,33 @@ func TestTheVerifierAsksProfileRunOnTheCurrentConnection(t *testing.T) {
 	current.Load().Close()
 	current.Store(dial())
 	requester := capability.Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
-	checked, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, capability.RunClaims{Requester: &requester, Interactive: true})
-	if err != nil || !checked {
-		t.Fatalf("permitted ref: checked %v, err %v; want the claims checked", checked, err)
+	checked, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{Requester: &requester, Interactive: true})
+	if err != nil || !checked.RunClaimsChecked || checked.ChildScriptChecked {
+		t.Fatalf("permitted ref: answer %+v, err %v; want the claims checked and no child script", checked, err)
 	}
 	if req := asked.Load(); req == nil || req.Verb != capability.VerbProfileRun || req.Profile != "tse" ||
 		req.Tier != "read" || req.Resource != "namespace/ka" || req.Ref != ref ||
 		req.Requester == nil || *req.Requester != requester || !req.Interactive || req.ScheduledRun != nil {
 		t.Errorf("the verifier was asked %+v, want profile.run for tse at read on namespace/ka with the run claims", req)
 	}
-	checked, err = v.CheckProfileRun(ctx, capability.Ref{Key: "cap-bad", Revision: 1}, "tse", "read", "namespace/ka", nil, capability.RunClaims{})
-	if checked {
-		t.Errorf("a refusal said the claims were checked")
+	// A child script (#8282) is asked about, and the answer's flag that the
+	// verifier compared it is handed back, never assumed.
+	checked, err = v.CheckProfileRun(ctx, ref, "tse", "read", "projects/p/locations/l/clusters/c", nil, "stall-watch", capability.RunClaims{})
+	if err != nil || !checked.ChildScriptChecked {
+		t.Fatalf("child script: answer %+v, err %v; want it compared", checked, err)
+	}
+	if req := asked.Load(); req == nil || req.ChildScript != "stall-watch" {
+		t.Errorf("the verifier was asked %+v, want the child script", req)
+	}
+	checked, err = v.CheckProfileRun(ctx, capability.Ref{Key: "cap-bad", Revision: 1}, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{})
+	if checked.RunClaimsChecked || checked.ChildScriptChecked {
+		t.Errorf("a refusal said the claims were checked: %+v", checked)
 	}
 	if !errors.As(err, &r) || capability.Reason(err) != "not this one" || errors.Is(err, dispatch.ErrVerifierUnreachable) {
 		t.Errorf("refused ref: got %v, want the verifier's refusal", err)
 	}
 	current.Store(nil)
-	if _, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, capability.RunClaims{}); !errors.Is(err, dispatch.ErrVerifierUnreachable) {
+	if _, err := v.CheckProfileRun(ctx, ref, "tse", "read", "namespace/ka", nil, "", capability.RunClaims{}); !errors.Is(err, dispatch.ErrVerifierUnreachable) {
 		t.Errorf("with no connection, got %v, want ErrVerifierUnreachable", err)
 	}
 }
@@ -312,8 +323,8 @@ func TestTheTaskSigningKeyIsLoadedFromItsSeedFile(t *testing.T) {
 		t.Fatalf("unset: key %v, lifetime %v, err %v; want no key, the default and no error", kp, lifetime, err)
 	}
 	if n := strings.Count(out.String(), `"level":"WARN"`); n != 1 || !strings.Contains(out.String(), "running without a task-signing key") ||
-		!strings.Contains(out.String(), "confirms will carry no task credentials") || !strings.Contains(out.String(), "profile-wide bus reach") {
-		t.Errorf("unset: want one warning that confirms carry no task credentials, logged %s", out)
+		!strings.Contains(out.String(), "confirms will carry no task credentials") || !strings.Contains(out.String(), "profile workers will run no task") {
+		t.Errorf("unset: want one warning that confirms carry no task credentials and that workers run no task, logged %s", out)
 	}
 
 	signing, err := nkeys.CreateCluster()
@@ -497,5 +508,62 @@ func TestReadSettingsPreparesTheBucketConnectionsOnlyWhenBucketed(t *testing.T) 
 		"NATS_USER": "dispatcher", "NATS_PASSWORD": "pw", envBucketedGrants: "true"}
 	if _, err := readSettings(env(static)); err == nil {
 		t.Error("bucketed grants were accepted on a static NATS_USER")
+	}
+}
+
+// The metrics port is optional: unset is no listener, and a set value must
+// be an unprivileged port, so a typo fails the start instead of going dark.
+func TestTheMetricsPortIsOptionalAndBounded(t *testing.T) {
+	if envMetricsPort != "A2A_DISPATCHER_METRICS_PORT" {
+		t.Errorf("metrics port env %q", envMetricsPort)
+	}
+	for value, want := range map[string]int{"": 0, " ": 0, "9098": 9098, " 9098 ": 9098} {
+		if got, err := metricsPort(value); err != nil || got != want {
+			t.Errorf("metricsPort(%q) = %d, %v; want %d", value, got, err, want)
+		}
+	}
+	for _, value := range []string{"80", "0", "65536", "metrics", "9098x"} {
+		if _, err := metricsPort(value); err == nil {
+			t.Errorf("metricsPort(%q) took a bad port", value)
+		}
+	}
+}
+
+// The listener serves the handler on GET /metrics and nothing else.
+func TestTheMetricsListenerServesOnlyMetrics(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "series") })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	srv, err := serveMetrics(slog.New(slog.NewTextHandler(io.Discard, nil)), port, handler)
+	if err != nil {
+		t.Fatalf("serveMetrics: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	get := func(method, path string) (int, string) {
+		req, _ := http.NewRequest(method, base+path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	if code, body := get(http.MethodGet, metricsPath); code != http.StatusOK || body != "series" {
+		t.Errorf("GET %s = %d %q", metricsPath, code, body)
+	}
+	if code, _ := get(http.MethodGet, "/readyz"); code != http.StatusNotFound {
+		t.Errorf("GET /readyz = %d, want 404", code)
+	}
+	if code, _ := get(http.MethodPost, metricsPath); code != http.StatusMethodNotAllowed {
+		t.Errorf("POST %s = %d, want 405", metricsPath, code)
+	}
+	if _, err := serveMetrics(slog.New(slog.NewTextHandler(io.Discard, nil)), port, handler); err == nil {
+		t.Errorf("a second listener on a bound port started")
 	}
 }

@@ -16,6 +16,7 @@ scripts tree, so each caller imports the same module wherever it runs.
 
 from __future__ import annotations
 
+import bisect
 import re
 from typing import Any
 
@@ -43,10 +44,167 @@ HEADER_VALUE_REFUSE = re.compile(r"(?i)\b(?:bearer|basic)\s+(?=[A-Za-z0-9_.=+/-]
 URL_USER_GRAMMAR = r"(?:[^\s:/?#@\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\\/]))*"
 URL_PASSWORD_GRAMMAR = r"(?:[^\s/?#\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\"\\/]))+"
 
+# A JWT's first segment as the shape below reads it: `eyJ` and the segment's
+# alphabet, up to the first `.` or other character outside it.
+_JWT_FIRST_SEGMENT = re.compile(r"eyJ[A-Za-z0-9_-]*")
+_JWT_PREFIX = "eyJ"
+
+
+class _JwtShape:
+    """The JWT shape, searched in time linear in the text (#8322).
+
+    A compiled pattern's search tries every `eyJ` in turn, and each try reads
+    the rest of its run before it fails, so a long run of `eyJ-eyJ-...` with
+    no `.` took quadratic time. This answers `search`, `match`, `sub` and
+    `subn` as the compiled `regex` does, with the same matches (`subn`'s mask
+    runs on through overlapping JWTs, `end_through_overlap`), but a start
+    that fails past its leading boundary skips the rest of its first segment:
+    every later `eyJ` in that segment reaches the same `.` with a shorter
+    first segment and the same segments after it, so it fails too. A start
+    whose boundary doesn't hold skips nothing, since the next one's may.
+    """
+
+    def __init__(self, regex: re.Pattern[str]) -> None:
+        self.regex = regex
+        self.pattern = regex.pattern
+        lead, prefix, _ = regex.pattern.partition(_JWT_PREFIX)
+        if not prefix:
+            raise ValueError(f"a JWT shape must start with {_JWT_PREFIX!r}: {regex.pattern!r}")
+        self._lead = re.compile(lead + _JWT_PREFIX)
+        # The shape without its leading boundary, for a JWT that starts inside
+        # an earlier match's middle or last part, where an alphabet character
+        # always precedes it and no boundary can hold (`end_through_overlap`).
+        self._inside = re.compile(_JWT_PREFIX + regex.pattern[len(lead) + len(_JWT_PREFIX):], regex.flags)
+
+    def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        # A negative `pos` is 0, as `re` reads it; `str.find` would count it
+        # from the end.
+        at = text.find(_JWT_PREFIX, max(pos, 0))
+        while at != -1:
+            if self._lead.match(text, at) is None:
+                at = text.find(_JWT_PREFIX, at + 1)
+                continue
+            match = self.regex.match(text, at)
+            if match is not None:
+                return match
+            at = text.find(_JWT_PREFIX, _JWT_FIRST_SEGMENT.match(text, at).end())
+        return None
+
+    def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self.regex.match(text, pos)
+
+    def end_through_overlap(self, text: str, match: re.Match[str]) -> int:
+        """Where a match's mask ends: past any JWT that starts inside its middle or last part and runs on past it.
+
+        A part's alphabet takes in an `eyJ` and what follows it up to the next
+        `.`, so a JWT that starts in the match's middle or last part would
+        otherwise end at the match and keep its later parts. Every `eyJ` from
+        the end of the match's first part up to the end so far is tried, the
+        end moving out as each one reaches past it, so a JWT that starts in a
+        joined one's parts goes too. One that starts in the first part reads
+        the match's own later parts, so it ends where the match does.
+        A start that doesn't reach past the end skips the rest of its first
+        segment, as `search` does: every `eyJ` in that segment reaches the
+        same `.` with a shorter first part. Linear in what it reads.
+        """
+        end = match.end()
+        at = text.find(_JWT_PREFIX, match.start() + match.group(0).find(".") + 1, end)
+        while at != -1:
+            joined = self._inside.match(text, at)
+            if joined is not None and joined.end() > end:
+                end = joined.end()
+            at = text.find(_JWT_PREFIX, _JWT_FIRST_SEGMENT.match(text, at).end(), end)
+        return end
+
+    def subn(self, replacement: Any, text: str) -> tuple[str, int]:
+        pieces: list[str] = []
+        kept_from = count = 0
+        match = self.search(text)
+        while match is not None:
+            pieces.append(text[kept_from:match.start()])
+            pieces.append(replacement(match) if callable(replacement) else match.expand(replacement))
+            count += 1
+            kept_from = self.end_through_overlap(text, match)
+            match = self.search(text, max(kept_from, match.start() + 1))
+        if not count:
+            return text, 0
+        pieces.append(text[kept_from:])
+        return "".join(pieces), count
+
+    def sub(self, replacement: Any, text: str) -> str:
+        return self.subn(replacement, text)[0]
+
+
+class _UrlShape:
+    """The URL-password shape, whose mask never opens inside a JWT-shaped run.
+
+    The URL is read before the JWT (see CREDENTIAL_SHAPES), and its scheme may
+    hold `.` and `-` and run to 32 characters, so a match could open inside a
+    JWT's middle or last part that runs straight on into the scheme. Its mask
+    would then take the JWT's tail and leave the rest, its first two parts,
+    too short to read as a JWT. So a match whose start falls inside a run
+    `jwt` matches (`end_through_overlap` included) is masked from the run's
+    start instead: the run goes with the URL. `search` and `match` answer as
+    the compiled pattern does, since where a match opens doesn't change
+    whether a text holds one; `subn` and `sub` mask as above. Linear: one
+    pass of each shape and a bisection per match.
+    """
+
+    def __init__(self, regex: re.Pattern[str], jwt: _JwtShape) -> None:
+        self.regex = regex
+        self.pattern = regex.pattern
+        self._jwt = jwt
+
+    def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self.regex.search(text, pos)
+
+    def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self.regex.match(text, pos)
+
+    def _runs(self, text: str) -> tuple[list[int], list[int]]:
+        starts: list[int] = []
+        ends: list[int] = []
+        match = self._jwt.search(text)
+        while match is not None:
+            end = self._jwt.end_through_overlap(text, match)
+            starts.append(match.start())
+            ends.append(end)
+            match = self._jwt.search(text, max(end, match.start() + 1))
+        return starts, ends
+
+    def subn(self, replacement: Any, text: str) -> tuple[str, int]:
+        pieces: list[str] = []
+        kept_from = count = 0
+        runs: tuple[list[int], list[int]] | None = None
+        for match in self.regex.finditer(text):
+            if runs is None:
+                runs = self._runs(text)
+            start = match.start()
+            at = bisect.bisect_left(runs[0], start) - 1
+            if at >= 0 and runs[1][at] > start:
+                start = max(runs[0][at], kept_from)
+            pieces.append(text[kept_from:start])
+            pieces.append(replacement(match) if callable(replacement) else match.expand(replacement))
+            count += 1
+            kept_from = match.end()
+        if not count:
+            return text, 0
+        pieces.append(text[kept_from:])
+        return "".join(pieces), count
+
+    def sub(self, replacement: Any, text: str) -> str:
+        return self.subn(replacement, text)[0]
+
+
+# The proxy's grammar (8+ per segment) rather than the chart's (10+): the
+# looser one matches everything the stricter one does.
+_SIGNED_JWT = _JwtShape(re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))
+
+
 # (what the shape is, the pattern). The name is what a refusal says; it never
 # echoes the match. Patterns apply to raw text: a caller that lowercases first
 # loses the case-sensitive shapes (AKIA, the prefixed sk- tokens), so none does.
-CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
+CREDENTIAL_SHAPES: tuple[tuple[str, Any], ...] = (
     ("private key material", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     # No leading word boundary on the GitHub shapes, as in the chart's list and
     # the proxy's before it: a token glued to the text before it, as a log line
@@ -65,19 +223,23 @@ CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("a Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("an authorization header value", HEADER_VALUE_REDACT),
-    # The proxy's grammar (8+ per segment) rather than the chart's (10+): the
-    # looser one matches everything the stricter one does.
-    ("a signed JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    # Before the JWT, as in the gateway's redactor (`_redact_credentials`): a
+    # password that holds a JWT-shaped run goes whole with its scheme and user,
+    # where the JWT's mask first would leave the URL grammar nothing to match.
     (
         "a password in a URL",
-        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
+        _UrlShape(
+            re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
+            _SIGNED_JWT,
+        ),
     ),
+    ("a signed JWT", _SIGNED_JWT),
 )
 
 
 # What the gate refuses: the redactor's list with the header value in its
 # narrow form.
-REFUSAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+REFUSAL_SHAPES: tuple[tuple[str, Any], ...] = tuple(
     (name, HEADER_VALUE_REFUSE if pattern is HEADER_VALUE_REDACT else pattern)
     for name, pattern in CREDENTIAL_SHAPES
 )
@@ -258,8 +420,13 @@ HEADER_VALUE_TOOL_FORM = re.compile(
 )
 
 
-def _tool_output_form(pattern: re.Pattern[str]) -> re.Pattern[str]:
-    """`pattern` with its leading boundary widened to accept a preceding JSON escape."""
+def _tool_output_form(pattern: Any) -> Any:
+    """`pattern` with its leading boundary widened to accept a preceding JSON escape.
+
+    A `_JwtShape` comes back as one, around its widened pattern.
+    """
+    if isinstance(pattern, _JwtShape):
+        return _JwtShape(_tool_output_form(pattern.regex))
     source, flags = pattern.pattern, ""
     if source.startswith(_CASE_INSENSITIVE):
         flags, source = _CASE_INSENSITIVE, source[len(_CASE_INSENSITIVE):]
@@ -275,7 +442,7 @@ def _tool_output_form(pattern: re.Pattern[str]) -> re.Pattern[str]:
 _TOOL_OUTPUT_OWN_FORMS: dict[str, Any] = {
     PRIVATE_KEY_SHAPE_NAME: PRIVATE_KEY_BLOCK,
     HEADER_VALUE_SHAPE_NAME: HEADER_VALUE_TOOL_FORM,
-    URL_PASSWORD_SHAPE_NAME: URL_PASSWORD_TOOL_FORM,
+    URL_PASSWORD_SHAPE_NAME: _UrlShape(URL_PASSWORD_TOOL_FORM, _tool_output_form(_SIGNED_JWT)),
 }
 TOOL_OUTPUT_SHAPES: tuple[Any, ...] = tuple(
     _TOOL_OUTPUT_OWN_FORMS.get(name) or _tool_output_form(pattern) for name, pattern in CREDENTIAL_SHAPES
@@ -299,7 +466,24 @@ TOOL_OUTPUT_SHAPES: tuple[Any, ...] = tuple(
 CUT_TAIL_WINDOW_CHARS = 4096
 CUT_BODY_MIN_CHARS = 4
 _CUT_BODY = "{" + str(CUT_BODY_MIN_CHARS) + ",}"
-CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
+CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = (
+    # A URL's scheme with a mask in it or before it: a JWT-shaped run just
+    # before the scheme, or on it, is masked whole by the tool-output pass and
+    # may take the scheme's first characters, which leaves the scheme grammar
+    # nothing to read. So the scheme is read through the mask, with the user
+    # (through any mask in it too) and the cut password after it. The
+    # characters on each side of a mask are bounded as the scheme is; with
+    # none before it, the match opens on the mask itself, which no word
+    # boundary precedes. First, as the earliest start: a shape later in this
+    # list can only match inside its span.
+    re.compile(
+        "(?:" + JSON_ESCAPE_BOUNDARY + r"[a-zA-Z][a-zA-Z0-9+.-]{0,30}|(?=" + re.escape(REDACTED) + "))"
+        + "(?:" + re.escape(REDACTED) + r"[a-zA-Z0-9+.-]{0,31})+" + "://"
+        + _URL_USER + "(?:" + re.escape(REDACTED) + _URL_USER + ")*"
+        + ":" + "(?:" + _URL_PASSWORD_CHAR + "|" + re.escape(REDACTED) + ")*"
+        + r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
+    ),
+) + tuple(
     _tool_output_form(re.compile(source))
     for source in (
         r"gh[pousr]_[A-Za-z0-9]" + _CUT_BODY + r"\Z",
@@ -324,6 +508,199 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 )
 
 
+# A token a tool wrapped across a line break (#8296, the tool-output side of
+# #8092, under the same rule the answer scrubber takes). The head is a
+# token's prefix and as much of the joiner alphabet as follows it
+# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then any spaces
+# or tabs, a line break, the next line's indent, and the run that starts that
+# line. The head, the blanks, the break and the run become one REDACTED when:
+# - the run is all its line holds up to the line's end (trailing spaces or
+#   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that blanks
+#   and then a `:` or `=` don't follow. Anything else after the run is the
+#   output's own next line and keeps it: a key and its separator, a quoted
+#   value, a sentence, a command, a URL;
+# - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that runs
+#   on into the run. So a head shorter than its shape's minimum length still
+#   goes, a token already whole on its line keeps the next line, and a prefix
+#   with a word after it ("ya29." then "Thanks") is not a token.
+# A token wrapped more than once goes on past its rest (`_wrapped_chain_end`):
+# while the last run ends in a joiner and is alone on its line, the next line's
+# run is more of the token when it is a rest by the same rule. There is no cap
+# on the number of lines.
+# A token that ends in a letter or digit before the break isn't read as
+# wrapped, since a whole token may end there. The shapes whose alphabet holds
+# no joiner (GitHub's classic tokens, the bare sk- key, an AWS key id) can't
+# be read as wrapped; the header value, a URL's password and the PEM block
+# have forms of their own.
+WRAPPED_TOKEN_JOINERS = "-_."
+WRAPPED_TOKEN_ENDS = ")]}>"
+_WRAPPED_TOKEN_SHAPE_NAMES = (
+    "a fine-grained GitHub token",
+    "a Google API key",
+    "a Google OAuth token",
+    "a provider API key",
+    "a Slack token",
+    "a signed JWT",
+)
+WRAPPED_TOKEN_SHAPES: tuple[re.Pattern[str], ...] = tuple(
+    pattern for name, pattern in CREDENTIAL_SHAPES if name in _WRAPPED_TOKEN_SHAPE_NAMES
+)
+# The head is found by itself and the line after it is read from where the
+# head ends, so a head that isn't followed by a wrap costs no backtracking:
+# a text of many heads with no line break between them is read once. Each
+# head keeps its shape's leading boundary, in the tool-output form.
+# Each head is a lead (the token's prefix, with its shape's leading boundary)
+# and the alphabet that follows it.
+_WRAPPED_TOKEN_LEADS: tuple[tuple[str, str], ...] = (
+    (r"github_pat_", "A-Za-z0-9_"),
+    (r"\bAIza", "0-9A-Za-z_-"),
+    (r"\bya29\.", "0-9A-Za-z_.-"),
+    (r"(?<![\w-])sk-(?:ant|proj|svcacct|admin)-", "A-Za-z0-9_-"),
+    (r"\bxox[abprs]-", "A-Za-z0-9-"),
+    (r"\beyJ", "A-Za-z0-9_.-"),
+)
+# Every head runs on through the whole joiner alphabet, not only its own
+# shape's: the head finds candidates, and `_start_across` checks each shape
+# from where its token starts, so a token glued after a prefix whose own
+# alphabet stops short of it (`AIza-` before a JWT's `.`) is still inside the
+# head that reaches the break.
+_WRAPPED_HEAD_ALPHABET = "A-Za-z0-9_.-"
+WRAPPED_TOKEN_HEAD = re.compile(
+    "|".join(
+        "(?:" + _tool_output_form(re.compile(lead + "[" + _WRAPPED_HEAD_ALPHABET + "]*")).pattern + ")"
+        for lead, _ in _WRAPPED_TOKEN_LEADS
+    )
+)
+WRAPPED_TOKEN_REST = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)")
+_BLANKS = " \t"
+
+
+def _wrapped_rest_ends_its_line(text: str, at: int) -> bool:
+    """Whether what follows a wrapped token's rest, from `at`, lets the rest be taken (see WRAPPED_TOKEN_JOINERS)."""
+    end = len(text)
+    i = at
+    while i < end and text[i] in _BLANKS:
+        i += 1
+    if i == end or text[i] in "\r\n":
+        return True
+    if text[at] not in WRAPPED_TOKEN_ENDS:
+        return False
+    i = at
+    while i < end and text[i] in WRAPPED_TOKEN_ENDS:
+        i += 1
+    while i < end and text[i] in _BLANKS:
+        i += 1
+    return i == end or text[i] not in ":="
+
+
+def _wrapped_chain_end(text: str, end: int) -> int:
+    """Where a wrapped token whose rest ends at `end` ends, past any further lines it was wrapped across.
+
+    While the run before `end` ends in a joiner and only blanks follow it to
+    its line's end, the next line's run is taken too if it is a rest by the
+    same rule (`WRAPPED_TOKEN_REST`, `_wrapped_rest_ends_its_line`). No cap:
+    each line taken is consumed, so the work is linear in what is taken.
+
+    What this may swallow: after a wrapped token, a line that is one word
+    ending in a joiner ("pre-", "v1.") is read as more of it, and so is the
+    line after by the same rule, up to the first line that is not one run
+    alone or doesn't end in a joiner; that line, if it is a lone run (a word,
+    a bare key whose separator is on the next line), goes as the token's last
+    part. A false positive redacts text rather than leaking a credential.
+    A value folded at a fixed width (base64 at 64 or 76 characters) breaks
+    wherever the width falls, usually not after a joiner, so it isn't joined.
+    Whether it is a token is decided by the head and its first rest alone
+    (`_wrapped_token_span`), so a token wrapped so narrowly that those two
+    fall short of its shape isn't taken.
+    """
+    while text[end - 1] in WRAPPED_TOKEN_JOINERS:
+        at = end
+        while at < len(text) and text[at] in _BLANKS:
+            at += 1
+        rest = WRAPPED_TOKEN_REST.match(text, at)
+        if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
+            break
+        end = rest.end()
+    return end
+
+
+def _start_across(shape: Any, joined: str, split: int) -> int | None:
+    """Where the first match of `shape` in `joined` that runs from before `split` to past it starts, or None.
+
+    Matches are taken left to right without overlap, as `subn` takes them, so
+    a token whole before `split` is passed over and the search goes on after
+    it. A JWT match ends where its mask does (`end_through_overlap`), so one
+    whose run of overlapping JWTs crosses `split` starts the wrapped token.
+    Linear in `joined`: each search starts where the last match ended, and
+    the JWT shape searches in linear time itself (`_JwtShape`).
+    """
+    pos = 0
+    while pos < split:
+        match = shape.search(joined, pos)
+        if match is None or match.start() >= split:
+            return None
+        end = shape.end_through_overlap(joined, match) if isinstance(shape, _JwtShape) else match.end()
+        if end > split:
+            return match.start()
+        pos = max(end, match.start() + 1)
+    return None
+
+
+def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | None:
+    """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
+
+    The head and its first rest decide whether it is a token; the lines it
+    was wrapped across after that are taken by `_wrapped_chain_end`.
+    The token may start after the head does: an earlier prefix glued to it by
+    a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token) starts
+    the head too, and fails its own shape.
+    """
+    if head.end() == head.start() or text[head.end() - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
+    # Blanks between the joiner and the break are still the line's end, as
+    # `_wrapped_chain_end` reads them on every later line (#9003).
+    at = head.end()
+    while at < len(text) and text[at] in _BLANKS:
+        at += 1
+    rest = WRAPPED_TOKEN_REST.match(text, at)
+    if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
+        return None
+    joined = head.group(0) + rest.group(1)
+    starts = [
+        start for start in (_start_across(shape, joined, len(head.group(0))) for shape in WRAPPED_TOKEN_SHAPES)
+        if start is not None
+    ]
+    if not starts:
+        return None
+    return head.start() + min(starts), _wrapped_chain_end(text, rest.end())
+
+
+def redact_wrapped_tokens(text: str) -> tuple[str, int]:
+    """Tool output with each wrapped token replaced whole by REDACTED, and the count.
+
+    A head that isn't wrapped leaves its text alone, and the search resumes
+    at its end: the run after it may start the next token.
+    """
+    parts, last, pos, count = [], 0, 0, 0
+    while True:
+        head = WRAPPED_TOKEN_HEAD.search(text, pos)
+        if head is None:
+            break
+        span = _wrapped_token_span(text, head)
+        if span is None:
+            pos = max(head.end(), head.start() + 1)
+            continue
+        start, end = span
+        parts.append(text[last:start])
+        parts.append(REDACTED)
+        last = pos = end
+        count += 1
+    if not count:
+        return text, 0
+    parts.append(text[last:])
+    return "".join(parts), count
+
+
 def _kept_lead(match: re.Match[str]) -> str:
     """The part of a tool-output match that stays: a header's name, or nothing."""
     return match.groupdict().get(KEPT_LEAD_GROUP) or ""
@@ -343,8 +720,12 @@ def redact_counted(text: str) -> tuple[str, int]:
 
 
 def redact_tool_output_counted(text: str) -> tuple[str, int]:
-    """Tool output with every shape, in its tool-output form, replaced by REDACTED, and the count."""
-    total = 0
+    """Tool output with every shape, in its tool-output form, replaced by REDACTED, and the count.
+
+    Wrapped tokens go first, so the single-line shapes don't take a wrapped
+    token's head and leave its rest behind.
+    """
+    text, total = redact_wrapped_tokens(text)
     for pattern in TOOL_OUTPUT_SHAPES:
         text, replaced = pattern.subn(_tool_output_replacement, text)
         total += replaced
@@ -356,17 +737,110 @@ def redact(text: str) -> str:
     return redact_counted(text)[0]
 
 
+# A cut inside a wrapped token's rest (or right after its line break): the
+# text ends in a line break, the next line's indent and the start of a run,
+# and the line before the break ends in a joiner.
+# A cut between a `\r` and its `\n` ends in the `\r`; a bare `\r` is no line
+# break, as for `WRAPPED_TOKEN_REST`.
+_CUT_WRAPPED_REST = re.compile(r"(?:\r?\n[ \t]*(?:[A-Za-z0-9][A-Za-z0-9_.-]*)?|\r)\Z")
+
+
+def _character_set(ranges: str) -> frozenset[str]:
+    """The characters a regex class body such as `A-Za-z0-9_.-` names (a `-` last or first is itself)."""
+    chars: set[str] = set()
+    i = 0
+    while i < len(ranges):
+        if i + 2 < len(ranges) and ranges[i + 1] == "-":
+            chars.update(chr(c) for c in range(ord(ranges[i]), ord(ranges[i + 2]) + 1))
+            i += 3
+        else:
+            chars.add(ranges[i])
+            i += 1
+    return frozenset(chars)
+
+
+_WRAPPED_HEAD_CHARS = _character_set(_WRAPPED_HEAD_ALPHABET)
+_CUT_WRAPPED_LEADS: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = tuple(
+    (_tool_output_form(re.compile(lead)), _character_set(alphabet)) for lead, alphabet in _WRAPPED_TOKEN_LEADS
+)
+
+
+def _cut_wrapped_start(text: str) -> int | None:
+    """Where a wrapped token that a cut left at the end of `text` starts, or None.
+
+    The cut kept the head, its line break and part of the run after it, which
+    `redact_wrapped_tokens` can't read as wrapped (the run doesn't end its
+    line, and the joined value may be short of its shape's minimum) and the
+    single-line `CUT_PREFIX_SHAPES` can't reach (they stop at the break). What
+    goes starts at the earliest lead whose alphabet runs from it to the joiner
+    before the break, so a prefix glued to the token goes with it here, which
+    the uncut pass keeps: a cut text is redacted failing closed, and it goes when the head and the kept run hold at least
+    CUT_BODY_MIN_CHARS characters after the lead. Each lead's run is read back
+    from the break once, so the work is linear in the last line.
+    """
+    tail = _CUT_WRAPPED_REST.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
+    if tail is None:
+        return None
+    # Blanks between the joiner and the break are still the line's end, as
+    # the uncut pass reads them (`_wrapped_token_span`, #9003). Walked back
+    # from the break, so a long run of blanks is read once.
+    brk = tail.start()
+    while brk > 0 and text[brk - 1] in _BLANKS:
+        brk -= 1
+    if brk == 0 or text[brk - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
+    run = len(tail.group(0).lstrip("\r\n \t"))
+    line_start = max(text.rfind("\n", 0, brk) + 1, brk - CUT_TAIL_WINDOW_CHARS)
+    # A run that starts with a JWT's `.` straight after a mask is the rest of
+    # a JWT whose start, and whose lead, the mask already took
+    # (`_JwtShape.end_through_overlap`): it goes from the mask on.
+    head_start = brk
+    while head_start > line_start and text[head_start - 1] in _WRAPPED_HEAD_CHARS:
+        head_start -= 1
+    if text.startswith(".", head_start) and text.endswith(REDACTED, 0, head_start):
+        return head_start - len(REDACTED)
+    best = None
+    for lead, alphabet in _CUT_WRAPPED_LEADS:
+        run_start = brk
+        while run_start > line_start and text[run_start - 1] in alphabet:
+            run_start -= 1
+        found = lead.search(text, run_start, brk)
+        if found is None or (best is not None and found.start() >= best):
+            continue
+        if brk - found.end() + run >= CUT_BODY_MIN_CHARS:
+            best = found.start()
+    return best
+
+
+_CUT_PARTS_AFTER_MASK = re.compile(re.escape(REDACTED) + r"(?:\.[A-Za-z0-9_-]*){1,2}\Z")
+
+
 def redact_cut_tail(text: str) -> tuple[str, int]:
     """A text a byte cap cut, with a shape's partial start at its end replaced by REDACTED.
 
     Run after `redact_tool_output_counted`, which has already taken every whole shape, so
     what is left at the end is a token the cap cut short of its minimum
-    length. Returns the text and 1 when it replaced a tail, else 0.
+    length, or one the cap cut inside its wrapped rest (`_cut_wrapped_start`).
+    Returns the text and 1 when it replaced a tail, else 0.
     """
+    start = _cut_wrapped_start(text)
+    if start is not None:
+        return text[:start] + REDACTED, 1
+    # A mask then one or two dotted parts at the cut: a JWT whose mask ran
+    # into the start of the next one (`_JwtShape.end_through_overlap`), or
+    # one masked whole with a cut JWT glued to it, so the next one's `eyJ`
+    # is under the mask and the prefix shapes below can't see it. Masked to
+    # the end, failing closed.
+    after_mask = _CUT_PARTS_AFTER_MASK.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
+    if after_mask is not None:
+        return text[: after_mask.start()] + REDACTED, 1
     offset = max(0, len(text) - CUT_TAIL_WINDOW_CHARS)
     window = text[offset:]
-    for pattern in CUT_PREFIX_SHAPES:
-        match = pattern.search(window)
-        if match is not None:
-            return text[: offset + match.start()] + _kept_lead(match) + REDACTED, 1
+    # The match that starts first, whichever shape it is (list order breaks a
+    # tie): a later shape's start inside an earlier one's span (a JWT's lead in
+    # a URL's password) would otherwise leave the earlier one's start in place.
+    matches = [match for match in (pattern.search(window) for pattern in CUT_PREFIX_SHAPES) if match is not None]
+    if matches:
+        match = min(matches, key=lambda m: m.start())
+        return text[: offset + match.start()] + _kept_lead(match) + REDACTED, 1
     return text, 0

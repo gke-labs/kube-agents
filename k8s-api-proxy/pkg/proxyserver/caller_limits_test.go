@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 )
@@ -92,6 +93,34 @@ func TestCallerLimitFlagsReadTheEnvironment(t *testing.T) {
 	cfg = parseTestFlags(t, "--max-in-flight-per-caller=1")
 	if cfg.maxInFlightPerCaller != 1 || cfg.maxLongRunningPerCaller != 4 {
 		t.Errorf("limits = (%d, %d), want the flag's 1 over the environment's 5", cfg.maxInFlightPerCaller, cfg.maxLongRunningPerCaller)
+	}
+}
+
+// --connect-failure-ttl is off by default, reads its environment twin, and hands a positive
+// duration to k8sapiproxy.Config.ConnectFailureTTL, where zero is off as well.
+func TestConnectFailureTTLFlag(t *testing.T) {
+	clearProxyEnv(t)
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+		want time.Duration
+	}{
+		{name: "default is off", want: 0},
+		{name: "environment", env: "2s", want: 2 * time.Second},
+		{name: "flag over environment", env: "2s", args: []string{"--connect-failure-ttl=7s"}, want: 7 * time.Second},
+		{name: "flag turns the environment's off", env: "2s", args: []string{"--connect-failure-ttl=0"}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(connectFailureTTLEnv, tc.env)
+			got, err := connectFailureTTLConfig(parseTestFlags(t, tc.args...))
+			if err != nil || got != tc.want {
+				t.Errorf("Config.ConnectFailureTTL = %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+	if _, err := connectFailureTTLConfig(parseTestFlags(t, "--connect-failure-ttl=-1s")); err == nil || !strings.Contains(err.Error(), "negative") {
+		t.Errorf("--connect-failure-ttl=-1s: err = %v, want a negative-value error", err)
 	}
 }
 

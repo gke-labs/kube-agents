@@ -69,7 +69,11 @@ own. A card keeps its rows while it runs, or while a card in the fan-out it made
 other than a follow-up linked to its creator. What a purge keeps, or all of it when the board step
 fails, is written down in the agent pod, and every later purge retries it, the next repetition's
 before its agent is invoked included, each purge under its own start time, so a card an earlier purge owes goes even when a later
-run's create returned it; anything owed for over a day is given up. A card still running when the wait ran out is archived
+run's create returned it; anything owed for over a day is given up. When that retry, before the agent is invoked, leaves
+cards on the board or fails, the repetition is marked `KUBE_AGENTS_NOT_INDEPENDENT` on its errors
+([#4658](https://github.com/gke-labs/kube-agents/issues/4658)): their summaries could reach its
+role-history digest. The scorer sets a marked repetition aside as `infra` under a reason that leads
+with the marker, and the dashboard counts it as its own kind, apart from quota-storm repetitions. A card still running when the wait ran out is archived
 first, which stops its worker, and so are the cards its worker fanned out. A
 customer sees the card result relayed to their thread; they never see the files, the
 store reads, or the collecting turn, which is a model call the customer never made.
@@ -95,7 +99,7 @@ Service, off by default, rendered by the operator only under the eval flag. Its 
 the gateway spec's "The inject backend" section; this document records what the harness does
 with it. The direct-bus transport survives as a diagnostic, below.
 
-Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transport byte for byte (a developer's door; no CI lane uses it). The exchange:
+Selected by `AGENT_TRANSPORT=inject`, which is also the harness's default when the variable is unset (#10235); `api`, set explicitly, is the agent API transport byte for byte (a legacy door kept until the card-wake replay moves off it, and for the scale tooling's one comparison night, `SCALE_AGENT_TRANSPORT=api`; no CI lane uses it). The exchange:
 
 1. Port-forward the adapter's Service on `AGENT_CLUSTER_CONTEXT`, through the harness's existing
    forward machinery and its retry classes.
@@ -162,7 +166,10 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    (the `progress` artifact's last line goes to the harness result's `metadata`, which devops-bench
    does not write to the record, so it reaches the log and nothing graded); and the `chat` entry
    tagged with this task (`answerTo`, the chain's final answer), into `answer_chat` (`Fold.answer_chat`),
-   which `reply_chat` reads. The front door's
+   which `reply_chat` reads. When the turn's `terminal` entry carries `cards` (the turn handed the
+   ask to cards) and a card's result is delivered, the turn's own text, its acknowledgement, moves
+   behind the delivered sections, so the answer opens on the report and nothing the turn said is
+   dropped (`harness._lift_handoff_ack`, #8908); with no mark or no result, nothing changes. The front door's
    token counts come from one probed read after the terminal (`usage=chain`), which sums the `usage` artifact of the root
    turn and every wake that continued its chain
    (`input` and `output` and their `total`; Hermes reports no cached or reasoning split), reports
@@ -180,6 +187,29 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    blocks: the harness's deadline predicate (`Fold.started`) and the rung's are one rule,
    `shows_a_run`, held together by a test. The inject transport brings the scorer rule; the
    diagnostic transport reuses it.
+
+**A click on an option is the same exchange with two more requests.** The directive
+`[bench:click-on-planted-report]` ([bench-case-format.md](bench-case-format.md)) sends a click in
+place of a typed message ([inject-door-click.md](inject-door-click.md)). Before step 2 the harness
+plants a triage report on the fresh key (`POST /conversations/<key>/plant-report`). The door keeps
+the report under a root that it mints. With `incident_source: a2a-alert` in the directive, the plant
+carries `"alertRun": true`, and the harness ends the run as infrastructure when the door's answer
+has no such mark. The harness then reads the conversation and takes the
+`messageId` of the entry that carries that root. The `POST /inject` of step 2 has a fixed option
+reply as its text (`apply`, or `apply Option <letter>`) and that id as `clicked`. Its backend
+message id is `<run>/<case>/<rep>/click`. It has no
+`replyTo`, `intent`, `profile` or `parameters`. The door answers each of them, and any other text,
+with a 400, and the harness refuses such a request before it sends anything. Steps 3 and 4 follow
+the task that the click opened.
+
+For a click while a task runs, the harness first sends an ask on the key and reads the read route
+until the probe shows that task `working`. The budget of that task is the one limit of this wait.
+Then the harness sends the click. The gateway starts nothing for it: the door answers with the code
+`no-task`, no task id, and the gateway's refusal notice in `entries`. The harness then awaits the
+terminal of the first task and reads the transcript one more time. If the first task ended before
+the click arrived, the click opens a task, and the transcript shows the `terminal` entry of the
+first task before the `task` entry of the click. The harness then cancels the task of the click
+through the cancel route, and the run is infrastructure.
 
 The adapter binds the gateway pod's loopback, with a ClusterIP Service that gives the harness's
 port-forward a name and routes nothing. A NetworkPolicy edge fences it from every in-cluster pod
@@ -315,23 +345,28 @@ takes the token up to the next space, so `bus-publish-failed at working` reads a
 reasons, the bridge's `bridge-shutdown`, `bridge-queue-overflow`, `bus-publish-failed`,
 `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited` (a turn that gave
 up on the provider's rate limit or billing, Hermes's exit 75 or the API server's
-`X-Hermes-Failure-Reason` header, or the API server's concurrent-run cap answering 429) and
+`X-Hermes-Failure-Reason` header, the API server's concurrent-run cap still answering 429
+once the bridge's retry runs out, or any other 429 the API server answered) and
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
-`hermes-api-refused` (the API server answered a 4xx other than 429, before any turn ran) and
+`hermes-api-refused` (the API server refused the request before any turn ran: a 4xx other than
+429, or the 503 the API server answers while the Hermes gateway drains, still answered once the
+bridge's retry runs out), `hermes-provider-error` (the API server's `X-Hermes-Failure-Reason`
+header named the model provider's own server error, `server_error` or `overloaded`) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
 no request was sent) and `internal-panic` (the bridge or the worker adapter recovered a panic
 while handling the task and ended it with no answer), and the worker adapter's `worker-evicted`
 and `bus-subscribe-failed` (`spawn-failed` is both), are infrastructure, the class the api
 transport gives an exhausted transport retry, because they say the executor lost the task rather
 than the persona failing it, the same line the profiles spec draws with `worker-evicted`; the
-persona's reasons, `hermes-exited-nonzero` and `deadline-exceeded`, the API server's 5xx or failed turn,
+persona's reasons, `hermes-exited-nonzero` and `deadline-exceeded`, the API server's other 5xx or failed turn,
 unparseable, broken-off or oversize answers (`hermes-api-failed`, `hermes-api-unreadable`,
 `hermes-api-read-failed`, `hermes-api-oversize`), a `cli` child's stdout over the same cap
 (`hermes-cli-oversize`), an answer the bridge withheld as the model's own
 reasoning (`hermes-unstructured-reasoning`), and any reason the harness does not know, are graded failures. A `rejected` terminal, which both executors publish for a
 submission with no text parts, is infrastructure and never graded, because it is the harness's
 own defect. A `canceled` terminal after the harness's own cancel is the graded timeout above, and
-`canceled-before-start` the infrastructure outcome above. The rule is the same on both
+`canceled-before-start` the infrastructure outcome above, except after the harness's own stop for
+a session chain, where the stop hook grades what the stop left. The rule is the same on both
 transports: the diagnostic transport below folds the same terminals and classifies them the same
 way.
 
@@ -370,7 +405,13 @@ its own input keeps it; a count or name that disagrees, or a pod with no capture
 entry's args empty. A pod claimed from the warm pool carries no session-key annotation, so the
 harness then asks the live unannotated session pods and takes the capture from the one holding the
 task. A turn that delegated isn't filled: the door reads the wake turn's trace under the root
-task's id, and the capture for that id is another turn's. `worker_commands` reads
+task's id, and the capture for that id is another turn's. That capture is the opening turn's, so
+for every session turn the harness writes it as one entry, `harness_session_opening`: how many
+calls, and how many shell calls (the cluster view's reads), came before the first `delegate` (all
+of them on a turn that did not delegate), or the entry with its arguments withheld when no pod
+holds the capture whole or the door reported neither the front door nor a session pod. A turn
+that made no call has no capture (the adapter keeps a task from its first call), so when the door
+named the pod, minted no child and showed a whole, empty trace, the entry counts zero calls. `worker_commands` reads
 the kanban worker logs by card id (for the required checks, for the forbidden runs where a `terminal` entry holds no heredoc, for a card with no log line, and for every check with `after_result_pattern`, also the tagged `terminal` and `execute_code` entries
 the harness appends to the trajectory from the workers' sessions as well, present when the
 wait found the cards and the door showed the trace; a check with `after_result_pattern` and a forbidden set reads those entries alone); on
@@ -651,8 +692,8 @@ and polls `kanban.db` for their statuses until every card is terminal or the del
 passes; a card the board has no row for on three reads in a row is dropped from the wait with a
 line on the record's errors, and nothing is graded for it. A card created before the run started
 was not filed by this run, so the repetition is not independent: the wait logs a warning for it,
-and its dropped line, if it is dropped, says so; marking a settled one in the record would change
-grading. Then it reads `tasks.result` and the
+marks the record `KUBE_AGENTS_NOT_INDEPENDENT` on its errors, which the scorer sets aside as
+above, and its dropped line, if it is dropped, says so. Then it reads `tasks.result` and the
 newest `task_runs.summary` of the cards the board shows terminal, and for a blocked card the
 newest block's kind and reason. No status turn is sent, because
 none could carry a result back through the door. Only a terminal card reaches the settle step,
@@ -667,7 +708,9 @@ archived and purged (a card created before the run started is left, as above). A
 `cli` executor), or a first read of the store that fails three times running, before any card is
 found, falls back to the status-turn wait. That wait takes its card ids from the trajectory, which
 holds none on this path, so it settles at once on the reply and sends no status turn; the last of
-the three cases also puts a line on the record's errors. Once the wait has found the cards and is
+the three cases also puts a line on the record's errors. A session-routed turn whose child results
+were folded has no status-turn wait to fall back to: in the same three cases it is graded on the
+fold alone ([`bench/README.md`](../../bench/README.md)), with the same line on the errors in the last. Once the wait has found the cards and is
 polling, three failed reads in a row end it differently: the repetition is classed as
 infrastructure, the awaited cards' state is purged, and nothing is graded. It
 lives in the case runner and not in the transport, so it can be deleted without touching the
@@ -729,7 +772,7 @@ The dashboard's Trend page keeps a series per mode: it draws `next` by default, 
 `today` series stays selectable from the lines the store already holds until they age out of
 its window; its Nightly page reads the main nightly's runs, so it shows `next`.
 
-**The front door (#6539).** `EVAL_FRONT_DOOR` picks which front door a run deploys. `platform`, the default, sends a plain conversation to the platform agent, as every install does today. `session` sets the chart's `platformAgent.harness.tuning.defaultRoute` to `session`, so each new conversation gets a session pod of its own: the default session that the sessions-by-default change (#2371) makes the front door. The door takes the install's route, so the cases run unchanged. On the session route a session costs its conversation's replays too, 7 TASKS consumers rather than 3, and the floor would fit only 2 sessions at 4 parallel conversations. So a session run sizes `maxSessions` to the run's parallelism plus two (`EVAL_FRONT_DOOR_SESSIONS=fair`), and its fresh TASKS is created at that budget. The headroom matters because the gateway doesn't queue at the cap: it evicts the longest-idle pod or refuses the turn, and an eviction between a multi-turn case's turns would cost B for something that isn't the front door. `EVAL_FRONT_DOOR_SESSIONS=shipped` leaves the cap at the install default instead, which is what a customer install gets; an eviction or refusal there is a finding about that default. After its gates, the deploy reads the route the install resolved (the `A2A_DEFAULT_ADDRESSEE` the operator rendered on the gateway), writes the requested and the resolved route to `front-door.txt` in its artifacts, and fails when they differ (#6942). Today a mismatch means the chart or the CR lost the setting; once the operator can hold an explicit `session` back on `platform` (the session cap's guards, #6487), it also catches a run that would grade the wrong door. A session run keeps its records apart from the main nightly's: the gate files them under the version key's `next-session` mode, the dashboard publish skips the run, and it never records into the shared replay cache. `scripts/eval_front_door_ab.py <run A> <run B>` reads the two runs' `case-<name>.json` hand-offs and lists every case B fails where A passed. When both runs carry their `eval-grading.log`, it also compares each case's median answer words, infrastructure repetitions left out, and flags a case whose answer on B runs more than 25% and at least 10 words over A's; `--length-gate` makes that exit 1 too, since answer length is part of front-door parity, and exits 2 when a run has no shapes to compare. From the same logs it prints each case's median opening-turn seconds on each side (the timing lines' `turn1_s`, from the door accepting the task to its answer, so a cold session pod's start counts), and how many cases ran slower on B. Only an opening that completed inside the deadline carries a time, so each cell says how many graded repetitions were timed and the summary counts the untimed ones per side, since a slow door's worst repetitions are the ones that drop out. That is recorded, and never changes the exit code. It exits 1 on a regression, and 2 when the runs can't be compared: an empty run, swapped front doors, a run whose resolved front door differs from the one it asked for or wasn't recorded, or a B where no case was graded.
+**The front door (#6539).** `EVAL_FRONT_DOOR` picks which front door a run deploys. `platform`, the default, sends a plain conversation to the platform agent, as every install does today. `session` sets the chart's `platformAgent.harness.tuning.defaultRoute` to `session`, so each new conversation gets a session pod of its own: the default session that the sessions-by-default change (#2371) makes the front door. The door takes the install's route, so the cases run unchanged. On the session route a session costs its conversation's replays too, 7 TASKS consumers rather than 3, and the floor would fit only 2 sessions at 4 parallel conversations. So a session run sizes `maxSessions` to the run's parallelism plus two (`EVAL_FRONT_DOOR_SESSIONS=fair`), and its fresh TASKS is created at that budget. The headroom matters because the gateway doesn't queue at the cap: it evicts the longest-idle pod or refuses the turn, and an eviction between a multi-turn case's turns would cost B for something that isn't the front door. `EVAL_FRONT_DOOR_SESSIONS=shipped` leaves the cap at the install default instead, which is what a customer install gets; an eviction or refusal there is a finding about that default. After its gates, the deploy reads the route the install resolved (the `A2A_DEFAULT_ADDRESSEE` the operator rendered on the gateway), writes the requested and the resolved route to `front-door.txt` in its artifacts, and fails when they differ (#6942). Today a mismatch means the chart or the CR lost the setting; once the operator can hold an explicit `session` back on `platform` (the session cap's guards, #6487), it also catches a run that would grade the wrong door. A session run keeps its records apart from the main nightly's: the gate files them under the version key's `next-session` mode, the dashboard publish skips the run, and it never records into the shared replay cache. `scripts/eval_front_door_ab.py <run A> <run B>` reads the two runs' `case-<name>.json` hand-offs and lists every case B fails where A passed. When both runs carry their `eval-grading.log`, it also compares each case's median answer words, infrastructure repetitions left out, and flags a case whose answer on B runs more than 25% and at least 10 words over A's; `--length-gate` makes that exit 1 too, since answer length is part of front-door parity, and exits 2 when a run has no shapes to compare. From the same logs it prints each case's median opening-turn seconds on each side (the timing lines' `turn1_s`, from the door accepting the task to its answer, so a cold session pod's start counts), and how many cases ran slower on B. Only an opening that completed inside the deadline carries a time, so each cell says how many graded repetitions were timed and the summary counts the untimed ones per side, since a slow door's worst repetitions are the ones that drop out. That is recorded, and never changes the exit code. It exits 1 on a regression, and 2 when the runs can't be compared: an empty run, swapped front doors, a run whose resolved front door differs from the one it asked for or wasn't recorded, or a B where no case was graded. On a session nightly, `scripts/eval_front_door_nightly.py` runs this compare after the eval: it takes the same night's build of the platform job that ran the same cases as run A, waits for it to finish for as long as the job's own timeout leaves (three hours at most), and writes the table and the compare's exit code to `front-door-ab/` in the build's artifacts. When there is no table, the report says why: the session run or the platform run graded no case, no platform build started that night or it didn't finish inside the wait, a bucket read or copy failed, or the compare refused the two runs. It records only: its exit status never changes the job's.
 
 **The permit pairs (#6539).** That issue's other comparison, today's platform agent against a
 profile on the same ask, is the same script's `--pairs` mode: two cases, which can run on one

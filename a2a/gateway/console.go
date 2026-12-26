@@ -12,10 +12,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+	"unicode"
 
 	"github.com/nats-io/nats.go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 )
 
 // The console backend: the web console's chat door, over core NATS.
@@ -111,9 +114,19 @@ const (
 
 	// consoleFrameKindResult marks a frame carrying a task's terminal: its
 	// answer, or the failed, canceled or rejected notice. A notice about a
-	// turn (the placeholder, a refusal, a status answer) carries no kind, so
-	// a client waiting on a turn can tell the two apart.
+	// turn (the placeholder, a status answer) carries no kind, so a client
+	// waiting on a turn can tell the two apart.
 	consoleFrameKindResult = "result"
+	// consoleFrameKindRefused marks the notice for a frame the gateway
+	// refused, naming that frame (InReplyTo, #9982), on the frame's own
+	// reply subject: the frame's turn ends there, with no task and no result
+	// frame to wait for. Its copy on .out has no kind (PostRefusal).
+	consoleFrameKindRefused = "refused"
+	// consoleFrameKindNotice marks the end of a frame's turn that started no
+	// task (a stop, a status ask, a command, a steer), naming that frame
+	// (InReplyTo, #9982). It carries no text: the turn's answer is the
+	// notice the gateway posted before it.
+	consoleFrameKindNotice = "notice"
 	// consoleFrameKindNotify marks a frame carrying a chat.notify post aimed
 	// at the conversation (a kanban card's report), as distinct from a
 	// notice about a turn and from a task's terminal.
@@ -181,18 +194,94 @@ type ConsoleInFrame struct {
 	// running is steered into it and carries no replyTo; the report is
 	// attached on an opening turn only.
 	ReplyTo string `json:"replyTo,omitempty"`
+	// Token is the ingress gateway's login token the web console read for
+	// the person typing (#9208). With A2A_CONSOLE_IDENTITY_TOKEN set the
+	// gateway verifies it and attributes the turn to that person; a token
+	// it refuses drops the frame with a notice. Without the setting it is
+	// ignored. Never logged.
+	Token string `json:"token,omitempty"`
+	// ReplySubject, when set, names where this turn's output also goes
+	// (#9346): once the gateway admits the turn (on an owned conversation,
+	// only the owner's; an unowned one is the shared read-tier principal's,
+	// whose output any console reader already sees, so a no-token turn gets
+	// its answer this way), every frame it publishes on the conversation's
+	// .out is published there too, until the next admitted turn names another or
+	// none (a stop or a status ask included), or consoleReplyTTL passes; a
+	// session-cap retry leaves it unless the retry claims the conversation.
+	// A frame the gateway refuses gets its notice on .out and its own reply
+	// subject alone (PostRefusal), never on the current one.
+	// Only a2a.console.reply.<32 hex> is taken
+	// (lib.ValidConsoleTurnReplySubject); anything else is ignored, logged,
+	// and the output goes to .out alone. The mapping is the leader's, in
+	// memory: a restart or a lease handover drops it, and output then goes
+	// to .out alone. The web console, which can't read .out, names a random
+	// one on every frame, and reads what it missed through the read route.
+	ReplySubject string `json:"replySubject,omitempty"`
 }
+
+// consoleReplyTTL bounds how long a turn's reply subject keeps receiving the
+// conversation's output. A turn configured to run longer, or a card's report
+// that arrives later, lands on .out alone past it; the read route still has
+// it.
+const consoleReplyTTL = 2 * time.Hour
+
+// consoleReply is the reply subject a conversation's latest turn named.
+type consoleReply struct {
+	subject string
+	until   time.Time
+}
+
+// consolePersonPrefix marks a console AuthorID that names a verified person,
+// apart from the shared consoleAuthor.
+const consolePersonPrefix = "console-person:"
+
+// consolePersonID is a verified console person's id: the token's issuer and
+// subject, which is unique only within its issuer, so the same subject from
+// another issuer is another person (#9346). An issuer holds no whitespace
+// (the CRD's https pattern), so one space separates the two.
+func consolePersonID(issuer, subject string) string {
+	return issuer + " " + subject
+}
+
+// consoleSubjectUsable reports whether a verified token's subject can name a
+// person: non-empty, with no whitespace or control characters, so no two
+// subjects read as one person and a membership entry, which can't hold
+// them, names it exactly.
+func consoleSubjectUsable(subject string) bool {
+	if subject == "" {
+		return false
+	}
+	for _, r := range subject {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// consoleIdentityTimeout bounds one token check, a key fetch included.
+const consoleIdentityTimeout = 15 * time.Second
 
 // ConsoleOutFrame is what the gateway publishes back. Edit true means
 // MessageID names a frame already shown and Text replaces it.
 //
 // A terminal frame (Kind "result") also names its task (Addressee, TaskID)
-// and the state it ended in. The page reads a completed answer off TASKS and
-// skips that frame; another console client (the MCP server) reads it here,
-// and from TASKS for a frame it missed. A top-level profile task's status
-// line names its task too (Addressee, TaskID) and the inbound frame whose
-// turn started it (InReplyTo), since a console client cannot see the
-// profile's submission. Every other field is absent on a notice.
+// and the state it ended in. The console client (the MCP server) reads it
+// here, and from TASKS for a frame it missed. A profile task's status line
+// names its task too (Addressee, TaskID), since a console client cannot see
+// the profile's submission. A top-level task's line also names the inbound
+// frame whose turn started it (InReplyTo); a delegated child's line doesn't,
+// so a line with TaskID and no InReplyTo is a child's (#9238), and is never
+// the turn's own task. A child's line names the task that delegated it
+// instead (ParentTaskID, #9395).
+//
+// Two kinds end a turn that gets no terminal frame, each naming the frame
+// it answers (InReplyTo, #9982), on that frame's own reply subject: a
+// refusal's notice (Kind "refused", with its text), and the end of a turn
+// the gateway handled without starting a task (Kind "notice", no text), which
+// also goes to .out. A refusal's copy on .out is a plain notice (no kind, no
+// InReplyTo), the shape a client that predates these kinds reads as the
+// turn's answer. Every other field is absent on a notice.
 type ConsoleOutFrame struct {
 	MessageID string        `json:"messageId"`
 	Text      string        `json:"text"`
@@ -210,16 +299,27 @@ type ConsoleOutFrame struct {
 	// notifier's mark, lib.NotifyRequest.Report): the one post under which
 	// the gateway keeps a report for a reply, so the console page offers a
 	// reply under that frame alone and never under a progress note. (The MCP
-	// server does not read it yet and labels every gathered frame a report.)
+	// server does not read it: it labels every gathered notify frame a report,
+	// and a result frame the chain's result.)
 	Report bool `json:"report,omitempty"`
 	// CardsPending, on a completed terminal frame, says the task handed
 	// work to kanban cards, whose reports follow as notify frames naming it
 	// (ReplyTo). Absent, no handoff was seen, so a client need not wait.
 	CardsPending bool `json:"cardsPending,omitempty"`
-	// InReplyTo, on a profile task's status line, is the messageId of the
-	// inbound frame whose turn started the task, so a client takes only its
-	// own turn's task. Absent on every other frame.
+	// InReplyTo is the messageId of the inbound frame a frame answers: on a
+	// top-level profile task's status line and on a chain's terminal result
+	// frame, the frame whose turn started the task (#9346,
+	// ConsoleTerminal.InReplyTo); on a turn end (Kind "notice"), the frame
+	// whose turn it ends; on a refusal's copy on the refused frame's own
+	// reply subject (Kind "refused"), the frame refused (#9982). So a client
+	// takes only its own turn's line and answer. Absent on every other
+	// frame, a delegated child's line and a refusal's copy on .out included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
+	// ParentTaskID, on a delegated profile child's status line, is the task
+	// that delegated it, so a client can tie the child to the turn whose tree
+	// it is in (#9395). Absent on every other frame, a top-level line
+	// included; an older client ignores it.
+	ParentTaskID string `json:"parentTaskId,omitempty"`
 }
 
 // ConsoleTerminal is one task's end as a console conversation is told it.
@@ -229,6 +329,13 @@ type ConsoleTerminal struct {
 	State        lib.TaskState
 	Text         string
 	CardsPending bool
+	// InReplyTo is the messageId of the inbound frame whose turn started the
+	// chain (#9346): its root's AskMessageID, which the gateway took from
+	// the frame it received. One chain, one terminal frame, so a client
+	// takes the one result frame that answers its own frame, whatever the
+	// chain's shape (a delegation, a wake, cards). Empty when the root's
+	// entry has none (a click that continued no ask, an evicted root).
+	InReplyTo string
 }
 
 // consoleResultStash carries a completed task's deliverable from the
@@ -331,6 +438,19 @@ type ConsoleAdapter struct {
 	// repeat across gateway restarts, where a page still holding c-1 from
 	// the last boot would otherwise take a new c-1's edits as its own.
 	bootID string
+	// identity checks the login token a frame carries; nil checks none.
+	identity *identitytoken.Verifier
+	// replies holds each conversation's latest turn's reply subject, by
+	// conversation token (ConsoleInFrame.ReplySubject). Guarded by mu.
+	replies map[string]consoleReply
+	// now is the clock, for tests.
+	now func() time.Time
+}
+
+// SetIdentityVerifier makes the adapter check each frame's login token
+// (#9208). Called before Run.
+func (a *ConsoleAdapter) SetIdentityVerifier(v *identitytoken.Verifier) {
+	a.identity = v
 }
 
 // consolePublishViolationRe pulls the subject out of nats-server's
@@ -468,8 +588,10 @@ func (a *ConsoleAdapter) Run(ctx context.Context, handler func(InboundMessage)) 
 	deliver := func(m *nats.Msg) {
 		msg, notice, ok := a.inbound(m)
 		if notice != "" {
-			// Best effort; the frame was already refused.
-			_, _ = a.Post(msg.Conversation, notice)
+			// Best effort; the frame was already refused. Its notice goes to
+			// .out and to the refused frame's own reply subject, not the
+			// conversation's current one, which is another turn's.
+			_, _ = a.PostRefusal(msg.Conversation, notice, msg.ConsoleReplySubject, msg.MessageID)
 		}
 		if ok {
 			handler(msg)
@@ -577,6 +699,34 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		AuthorID: consoleAuthor, MessageID: f.MessageID,
 		Profile: f.Addressee, Parameters: f.Parameters, ReplyTo: f.ReplyTo,
 	}
+	// The turn's reply subject, checked here and taken only once the
+	// gateway admits the turn (Gateway.routeTurn, after the conversation's
+	// owner check), so a turn refused there can't redirect the owner's
+	// output.
+	if f.ReplySubject != "" {
+		if lib.ValidConsoleTurnReplySubject(f.ReplySubject) {
+			msg.ConsoleReplySubject = f.ReplySubject
+		} else {
+			a.log.Warn("console reply subject ignored: not a2a.console.reply.<32 hex>", "conversation", conversation, "messageId", f.MessageID, "replySubject", truncateRunes(f.ReplySubject, consoleMessageIDCap))
+		}
+	}
+	// A login token, checked when the gateway checks them: a verified one
+	// makes the turn that person's (and lets it own the conversation,
+	// Gateway.consoleOwnerCheck); a refused one drops the frame, said so,
+	// rather than sending it as the shared console principal.
+	if f.Token != "" && a.identity != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), consoleIdentityTimeout)
+		subject, err := a.identity.Verify(ctx, f.Token)
+		cancel()
+		if err != nil || !consoleSubjectUsable(subject) {
+			a.log.Warn("console frame dropped", "reason", "login token", "conversation", conversation, "messageId", f.MessageID, "err", err)
+			// msg, not an empty message: Run posts the notice to
+			// msg.Conversation, as the oversize refusal below does.
+			return msg, "⚠️ your login could not be checked, so this message was not sent; reload the page to sign in again", false
+		}
+		msg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)
+		msg.AuthorID = consolePersonPrefix + msg.ConsolePerson
+	}
 	if parts[3] == consoleConfirmSuffix {
 		msg.Intent = IntentConfirm
 	}
@@ -586,6 +736,69 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 	}
 	msg.Text = text
 	return msg, "", true
+}
+
+// AcceptReply records subject as conversation's reply subject
+// (ConsoleReplySink), for a turn the gateway admitted; an empty subject, or
+// one that isn't a console turn's (lib.ValidConsoleTurnReplySubject, checked
+// again here since the caller passes it on), clears the conversation's.
+func (a *ConsoleAdapter) AcceptReply(conversation, subject string) {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !lib.ValidConsoleTurnReplySubject(subject) {
+		delete(a.replies, token)
+		return
+	}
+	if a.replies == nil {
+		a.replies = map[string]consoleReply{}
+	}
+	now := a.clock()
+	// Drop expired entries as new ones arrive, so the map stays bounded by
+	// the conversations active within consoleReplyTTL.
+	for k, r := range a.replies {
+		if !now.Before(r.until) {
+			delete(a.replies, k)
+		}
+	}
+	a.replies[token] = consoleReply{subject: subject, until: now.Add(consoleReplyTTL)}
+}
+
+func (a *ConsoleAdapter) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// replyFor is the reply subject conversation token's output also goes to,
+// "" when none is current.
+func (a *ConsoleAdapter) replyFor(token string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.replies[token]
+	if !ok || !a.clock().Before(r.until) {
+		return ""
+	}
+	return r.subject
+}
+
+// publishOut publishes a frame's bytes on the conversation's .out, and on
+// its current turn's reply subject too. The .out publish is the answer of
+// record; a reply-subject publish that fails is logged, not returned.
+func (a *ConsoleAdapter) publishOut(token string, data []byte) error {
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return err
+	}
+	if reply := a.replyFor(token); reply != "" {
+		if err := a.nc.Publish(reply, data); err != nil {
+			a.log.Warn("console reply subject publish failed", "err", err)
+		}
+	}
+	return nil
 }
 
 func (a *ConsoleAdapter) publish(conversation, messageID, text string, edit bool) error {
@@ -601,7 +814,7 @@ func (a *ConsoleAdapter) publishFrame(conversation string, f ConsoleOutFrame) er
 	if err != nil {
 		return err
 	}
-	return a.nc.Publish(consoleOutSubject(token), data)
+	return a.publishOut(token, data)
 }
 
 // PostTerminal publishes one task's terminal frame (TerminalPoster), bounded
@@ -619,6 +832,7 @@ func (a *ConsoleAdapter) PostTerminal(conversation string, t ConsoleTerminal) er
 		Addressee:    t.Addressee,
 		TaskID:       t.TaskID,
 		CardsPending: t.CardsPending,
+		InReplyTo:    t.InReplyTo,
 	})
 }
 
@@ -658,7 +872,7 @@ func (a *ConsoleAdapter) publishBounded(token, note string, f ConsoleOutFrame) e
 			return err
 		}
 		if int64(len(data)) <= limit {
-			return a.nc.Publish(consoleOutSubject(token), data)
+			return a.publishOut(token, data)
 		}
 		// Shrink the text by the share of the frame that is over, and a
 		// tenth more, so the loop ends in a step or two.
@@ -687,6 +901,73 @@ func (a *ConsoleAdapter) mintID() string {
 	return fmt.Sprintf("c-%s-%d", a.bootID, a.nextID)
 }
 
+// PostRefusal publishes a refusal notice for a frame the gateway didn't
+// admit (ConsoleRefusalPoster): on .out, and on the refused frame's own reply
+// subject when it named a valid one, but never on the conversation's current
+// reply subject, which belongs to another turn (its owner's, on an owned
+// conversation). So the sender sees why, and the owner's stream doesn't
+// carry someone else's refusals.
+func (a *ConsoleAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return "", fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	id := a.mintID()
+	// .out's copy is a plain notice, as before #9982: no kind, and no frame
+	// named. A console client that predates the refused kind (the MCP
+	// server, which deploys apart from the gateway) reads only a frame
+	// with no kind as a notice, and would lose the refusal and wait out
+	// its turn. And anyone with the conversation's token can send a frame
+	// with any id, the owner's included, and have it refused, so a frame
+	// there naming an id would let them end the owner's turn for a client
+	// reading .out. The frame's own reply subject, which only its sender
+	// reads and which a client that predates #9982 doesn't read at all,
+	// gets the kind and the id.
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text})
+	if err != nil {
+		return "", err
+	}
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return "", err
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		named, err := json.Marshal(ConsoleOutFrame{MessageID: id, Text: text, Kind: consoleFrameKindRefused, InReplyTo: inReplyTo})
+		if err != nil {
+			return "", err
+		}
+		if err := a.nc.Publish(replySubject, named); err != nil {
+			a.log.Warn("console refusal notice to the frame's reply subject failed", "err", err)
+		}
+	}
+	return id, nil
+}
+
+// PostTurnEnd publishes the end of inReplyTo's turn (ConsoleTurnEnder): a
+// notice frame with no text, after whatever the turn posted, on that
+// frame's own reply subject, never the conversation's current one, as a
+// refusal's notice is, and on .out when onOut is set.
+func (a *ConsoleAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error {
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return fmt.Errorf("console adapter: malformed conversation id %q", conversation)
+	}
+	data, err := json.Marshal(ConsoleOutFrame{MessageID: a.mintID(), Kind: consoleFrameKindNotice, InReplyTo: inReplyTo})
+	if err != nil {
+		return err
+	}
+	if onOut {
+		if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+			return err
+		}
+	}
+	if lib.ValidConsoleTurnReplySubject(replySubject) {
+		if err := a.nc.Publish(replySubject, data); err != nil {
+			a.log.Warn("console turn end to the frame's reply subject failed", "err", err)
+		}
+	}
+	return nil
+}
+
 // Post publishes a new notice frame and returns its id.
 func (a *ConsoleAdapter) Post(conversation, text string) (string, error) {
 	id := a.mintID()
@@ -703,15 +984,16 @@ func (a *ConsoleAdapter) Edit(conversation, messageID, text string) error {
 
 // PostMessage and EditMessage publish text only: a chat message falls back
 // to its text (ErrTextOnly). A profile task's status line also names its
-// task and profile (addressee, taskId) and the inbound frame it answers
-// (inReplyTo), the one notice that does: a console client sees no profile
-// submission to learn the task from.
+// task and profile (addressee, taskId), and the inbound frame it answers
+// (inReplyTo) or, for a delegated child, the task that delegated it
+// (parentTaskId): the one notice that does. A console client sees no
+// profile submission to learn the task from.
 func (a *ConsoleAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
 	if m.Chat != nil || m.Stop == "" || m.Profile == "" {
 		return postTextOnly(a.Post, conversation, m)
 	}
 	id := a.mintID()
-	if err := a.publishFrame(conversation, ConsoleOutFrame{MessageID: id, Text: m.Text, Addressee: m.Profile, TaskID: m.Stop, InReplyTo: m.InReplyTo}); err != nil {
+	if err := a.publishFrame(conversation, ConsoleOutFrame{MessageID: id, Text: m.Text, Addressee: m.Profile, TaskID: m.Stop, InReplyTo: m.InReplyTo, ParentTaskID: m.ParentTaskID}); err != nil {
 		return "", err
 	}
 	return id, nil

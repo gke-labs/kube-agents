@@ -39,6 +39,7 @@ const fullUsageStatus = `{
 	"peopleSeen7d": 2, "peopleSeen30d": 4,
 	"proposalsFromChat": 3, "proposalsFromConsole": 1, "proposalsFromApi": 0, "proposalsFromEvent": 0,
 	"proposalsFromDrift": 0, "proposalsFromAudit": 0, "proposalsFromScheduled": 0, "proposalsFromIssue": 0, "proposalsFromOther": 0,
+	"stockoutProposalsAuthored": 3, "stockoutProposalsOpen": 1, "stockoutProposalsMerged": 1, "stockoutProposalsClosed": 1,
 	"inputTokensTotal": 1234567, "outputTokensTotal": 89012, "spendMicrosUSDTotal": 4567890,
 	"activeInterfaces": ["slack", "dashboard"],
 	"lastActiveTime": "2026-11-11T09:12:00Z", "lastHumanActiveTime": "2026-11-10T17:00:00Z",
@@ -79,6 +80,7 @@ var fullUsageLines = []string{
 	"  peopleSeen7d: 2 (as the gateway reports)",
 	"  peopleSeen30d: 4 (as the gateway reports)",
 	"  proposals by origin: chat 3, console 1 (as the agent reports)",
+	"  stockoutProposals: 3 authored (1 open, 1 merged, 1 closed) (as the forge reports)",
 	"  lastActive: 2026-11-11T09:12:00Z",
 	"  lastHumanActive: 2026-11-10T17:00:00Z",
 	"tools (top 5, since broker start):",
@@ -135,7 +137,7 @@ func TestDecodeUsageKeepsOnlyTheAllowlistedFields(t *testing.T) {
 			t.Errorf("decoded %q, a field outside the lists", decoy)
 		}
 	}
-	for _, list := range [][]string{usageCounters, usageOriginFields, usageTotalFields, usageTimestampFields} {
+	for _, list := range [][]string{usageCounters, usageOriginFields, usageStockoutFields, usageTotalFields, usageTimestampFields} {
 		for _, field := range list {
 			if field == "backgroundTasksGaveUpTotal" {
 				continue // absent from the fixture, as the operator omits a zero
@@ -208,6 +210,9 @@ func TestRenderUsageLinesOnAnEmptyBlock(t *testing.T) {
 	}
 	if _, ok := usageTotalsOf(got.Fields); ok {
 		t.Error("an empty block has no totals")
+	}
+	if strings.Contains(text, "stockoutProposals:") {
+		t.Errorf("an empty block should omit stockoutProposals:\n%s", text)
 	}
 	empty := "\n" + strings.Join(renderUsageLines(map[string]any{usageTopToolsKey: []map[string]any{}, "proposalsFromChat": int64(0)}), "\n") + "\n"
 	if !strings.Contains(empty, "\ntools (top 5, since broker start): none\n") {

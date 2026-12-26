@@ -237,9 +237,10 @@ this line before it checks the block, the removal
 design depends on: the line carries only fixed text (its label, the nine origin words, `none`,
 `no reading`, the suffix) and digits, so nothing on it can leak. Its label and suffix join each
 copy's own vocabulary, which the audit never refuses. An identifier spelled like an origin word is
-still refused on every other line, except where that word is already the copy's own: the gateway's
-block prints `chat turns`, so the gateway never refuses `chat` on any line, while the script
-refuses it everywhere but the two removed lines.
+still refused on every other line, except where that word is already the copy's own. Both copies
+also remove their `by trigger:` line, which prints `chat` as a trigger word. Neither copy prints
+`chat` on an audited line (the gateway's roll-up is labelled `gateway tasks`), so both refuse it
+everywhere but the removed lines.
 
 ### 2.5 Trust and privacy
 

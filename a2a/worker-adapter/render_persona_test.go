@@ -230,3 +230,41 @@ func TestARenderRerunReplacesWhatAnEarlierRunLeft(t *testing.T) {
 		t.Errorf("the rendering's top is %v, %v; want sealed 0555", info, err)
 	}
 }
+
+// A persona ahead of its worker renders, and the worker's log names each
+// optional field it doesn't act on (#9071): a key it doesn't know, and an
+// allowed key it doesn't honour yet. So a rollback that drops a field's
+// effect shows in the log. A persona with no optional block logs no line.
+func TestARenderLogsEachIgnoredOptionalField(t *testing.T) {
+	in := filepath.Join(t.TempDir(), "persona")
+	copyTree(t, "../../agents/cluster/persona", in)
+	_ = os.Remove(filepath.Join(in, persona.IntegrityManifestFile))
+	manifest := filepath.Join(in, persona.ManifestFile)
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, append(data, []byte("optional:\n  maxOutputTokens: 4096\n  laterField: true\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	out := filepath.Join(t.TempDir(), "out")
+	t.Cleanup(func() { unseal(t, filepath.Dir(out)) })
+	if err := RenderPersonaTo(in, out, persona.CoreAgent, renderRelay, false, slog.New(slog.NewTextHandler(&buf, nil))); err != nil {
+		t.Fatalf("a persona ahead of its worker didn't render: %v", err)
+	}
+	if !strings.Contains(buf.String(), `level=WARN msg="persona optional fields ignored: this worker doesn't act on them"`) ||
+		!strings.Contains(buf.String(), `fields="laterField, maxOutputTokens"`) {
+		t.Errorf("log = %q, want one line naming laterField and maxOutputTokens", buf.String())
+	}
+
+	buf.Reset()
+	plain := filepath.Join(t.TempDir(), "plain")
+	t.Cleanup(func() { unseal(t, filepath.Dir(plain)) })
+	if err := RenderPersonaTo("../../agents/cluster/persona", plain, persona.CoreAgent, renderRelay, false, slog.New(slog.NewTextHandler(&buf, nil))); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "optional fields ignored") {
+		t.Errorf("a persona without an optional block logged ignored fields: %q", buf.String())
+	}
+}

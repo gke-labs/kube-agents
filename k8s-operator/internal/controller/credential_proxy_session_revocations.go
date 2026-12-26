@@ -31,13 +31,38 @@ import (
 const (
 	// a2aSessionTurnEndSubject is lib.SessionTurnEndSubject: a top-level
 	// prefix of its own, outside a2a.*, so no a2a.> grant reaches it. The
-	// gateway alone publishes it, and sessionRevocationsIdentity alone
+	// gateway alone publishes it, and brokerBusIdentity alone
 	// subscribes.
 	a2aSessionTurnEndSubject = "credential.session.turnend"
 
-	// a2aSessionRevocationsUser is sessionrevoke.BusUser: the revocation
-	// process's principal and inbox prefix.
-	a2aSessionRevocationsUser = "session-revocations"
+	// lib.SessionTurnCredentialAskWildcard and
+	// lib.SessionTurnCredentialReplyWildcard (#7878): a session pod asks
+	// the gateway for the credential its turn's submission could not carry
+	// (credential.session.turn.<pod>, derived per pod by the callout), and
+	// the gateway answers on credential.session.turnreply.<pod>.<id>. The
+	// gateway is the asks' one reader and the answers' one writer. Outside
+	// a2a.*, beyond every a2a.> grant.
+	a2aSessionTurnCredentialAskWildcard   = "credential.session.turn.*"      // #nosec G101 -- a subject, not a credential
+	a2aSessionTurnCredentialReplyWildcard = "credential.session.turnreply.>" // #nosec G101 -- a subject, not a credential
+
+	// a2aBrokerBusUser is the broker's one bus identity's user, and its
+	// inbox prefix. The broker container carries it in A2A_BUS_USER
+	// (credentialProxySessionRevocationsEnv), which the revocation process
+	// reads as its inbox owner (sessionrevoke.InboxOwner). It was
+	// "session-revocations" until the identity also relayed schedule asks
+	// (gke-labs/kube-agents#9149).
+	a2aBrokerBusUser = "broker"
+
+	// a2aScheduleAskWildcard and a2aScheduleReplyWildcard are
+	// lib.ScheduleAskWildcard and lib.ScheduleReplyWildcard (cron epic #4685,
+	// piece 4): the broker asks the gateway to serve a schedule tool call on
+	// credential.schedule.ask.<calling pod>, and the gateway answers under
+	// credential.schedule.reply.>, a namespace the broker alone reads. A reply
+	// namespace rather than the broker's inbox, as the turn credential's
+	// answer has one: no principal names another's inbox. Outside a2a.*,
+	// beyond every a2a.> grant.
+	a2aScheduleAskWildcard   = "credential.schedule.ask.*"
+	a2aScheduleReplyWildcard = "credential.schedule.reply.>"
 
 	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
 	// the revocation process: "1" on a broker that verifies session
@@ -49,33 +74,51 @@ const (
 	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
 )
 
-// sessionRevocationsIdentity is the broker's revocation process as a bus
-// principal, keyed on the broker's own ServiceAccount (agentServiceAccountName,
-// the credential-proxy Deployment's). It subscribes to the session turn-end
-// subject and nothing else, and publishes nothing: the callout refuses an
-// entry with an empty publish list (an empty list is the server's spelling of
-// "unrestricted"), so the allow names the principal's own inbox, which nothing
-// subscribes to, and the deny of `>` takes even that away. Core NATS only: no
-// JetStream subject on either side.
+// brokerBusIdentity is the broker's one bus identity, keyed on the
+// broker's own ServiceAccount (agentServiceAccountName, the credential-proxy
+// Deployment's). The callout allows one identity per ServiceAccount, so two
+// processes in the broker's container share it, each on a connection of its
+// own:
+//   - the revocation process (a2a session-revocations), which subscribes to
+//     the session turn-end subject;
+//   - the schedule relay (cron epic #4685, piece 4), which publishes a
+//     schedule tool call on credential.schedule.ask.<pod> and reads the
+//     gateway's answer under credential.schedule.reply.>.
+//
+// So it publishes exactly the schedule asks and its own inbox, which nothing
+// reads, and subscribes to exactly the turn-end subject and the schedule
+// answers. No other identity reads the answers, and it subscribes to no inbox,
+// so it waits on no reply in one. Core NATS
+// only: no JetStream subject on either side.
 //
 // The ServiceAccount is also the exec tier's and the kube proxy's, which mount
 // no bus token (the exec tier drops the broker's), so only the broker pod
 // presents one.
-func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+func brokerBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
-		user:    a2aSessionRevocationsUser,
+		user:    a2aBrokerBusUser,
 		account: a2aAccountControl,
-		comment: "the broker's session-credential revocation process. Subscribes to the session " +
-			"turn-end subject alone and publishes nothing.",
+		comment: "the broker's one bus identity: its session-credential revocation process, which " +
+			"subscribes to the session turn-end subject, and its schedule relay, which asks the " +
+			"gateway on credential.schedule.ask.* and reads the answers under " +
+			"credential.schedule.reply.>.",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
-		publish:        []string{"_INBOX." + a2aSessionRevocationsUser + ".>"},
-		subscribe:      []string{a2aSessionTurnEndSubject},
-		denyPublish:    []string{">"},
+		publish: []string{
+			a2aScheduleAskWildcard,
+			// Its own inbox, the one every principal's publish list names
+			// (TestEveryNATSUserGrantIsEnumeratedAndStreamScoped, rule 4).
+			// Nothing reads it: the identity subscribes to no inbox.
+			"_INBOX.broker.>",
+		},
+		subscribe: []string{
+			a2aSessionTurnEndSubject,
+			a2aScheduleReplyWildcard,
+		},
 	}
 }
 
-// sessionRevocationsIdentityFor is sessionRevocationsIdentity, or false when
+// brokerBusIdentityFor is brokerBusIdentity, or false when
 // the broker's ServiceAccount is one another principal is keyed on, or one
 // every pod naming none runs as. spec.security.serviceAccountName names the
 // broker's account, and the webhook refuses an override naming an account
@@ -83,7 +126,7 @@ func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a
 // make the callout refuse the whole map, so the entry is left out instead.
 // The revocation process then cannot connect, and the broker refuses every
 // session credential: the closed side.
-func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string) (a2aIdentity, bool) {
+func brokerBusIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string) (a2aIdentity, bool) {
 	broker := agentServiceAccountName(agent)
 	for _, other := range []string{
 		"default",
@@ -99,6 +142,7 @@ func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string
 		scopePublisherName(agent),
 		a2aDispatcherName(agent),
 		teamsInboundName(agent),
+		webConsoleServiceAccountName(agent),
 	} {
 		if broker == other {
 			return a2aIdentity{}, false
@@ -107,7 +151,7 @@ func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string
 	if _, sa, ok := operatorBusPrincipal(); ok && sa == broker {
 		return a2aIdentity{}, false
 	}
-	return sessionRevocationsIdentity(agent, ns), true
+	return brokerBusIdentity(agent, ns), true
 }
 
 // credentialProxySessionRevocationsEnabled says the broker runs the
@@ -119,15 +163,27 @@ func credentialProxySessionRevocationsEnabled(agent *agentv1alpha1.PlatformAgent
 }
 
 // credentialProxySessionRevocationsEnv is what the revocation process reads
-// beyond the broker's own environment: the switch, the bus and its CA. The
+// beyond the broker's own environment: the switch, the bus, its CA, and the
+// identity's user, which the process takes as its inbox owner. The
 // lifetime ceiling (A2A_TASK_CREDENTIAL_MAX_LIFETIME) is already the broker's,
 // and the token is at lib.BusTokenPath, the default.
 func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
-	return []corev1.EnvVar{
+	env := []corev1.EnvVar{
 		{Name: credentialProxySessionRevocationsEnvVar, Value: "1"},
 		{Name: credentialProxyNATSURLEnvVar, Value: a2aNATSClientURL(agent)},
 		a2aNATSCAFileEnvVar(),
+		{Name: a2aBusUserEnv, Value: a2aBrokerBusUser},
 	}
+	// The schedule tool (cron epic #4685, piece 4): the broker offers it, and
+	// the revocation process relays its calls to the gateway, under the same
+	// switch the gateway mints run claims under (runClaimsDecide), so the
+	// route is live exactly where the claims it reads are minted. The gateway
+	// verifies every call again; this only stops the broker answering not
+	// available.
+	if runClaimsDecide(agent).on {
+		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
+	}
+	return env
 }
 
 // withCredentialProxySessionRevocations mounts the projected bus token and

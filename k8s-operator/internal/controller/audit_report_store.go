@@ -36,7 +36,7 @@ package controller
 //     ServiceAccount read the JWKS;
 //   - on the broker, a projected token bound to auditReportStoreAudience,
 //     which it presents to the listener, the listener's address, and the
-//     profiles whose tasks may use the store (auditReportProfilesEnv). The
+//     reports allowlist (auditReportProfilesEnv). The
 //     broker's /v1/audit-reports routes read all three;
 //   - the Service <agent>-report-store;
 //   - in <agent>-gateway-netpol, one more ingress rule: the broker's pods to
@@ -74,6 +74,11 @@ const (
 	auditReportStorePort     = int32(8700)
 	auditReportStorePortName = "report-store"
 	auditReportStoreSuffix   = "-report-store"
+	// auditReportStoreURLFormat takes the Service's name, its namespace and
+	// the port. Fully qualified, in the form kubeProxyURL and
+	// credentialProxyURL use, so the broker's pod resolves it as written
+	// (publicAPICallerPodNdots).
+	auditReportStoreURLFormat = "http://%s.%s.svc.cluster.local:%d"
 	// auditReportStoreAudience is the one audience the listener accepts
 	// (audit_report_store.AUDIENCE). Its own, so the broker's token for the
 	// store passes nowhere else, and no other token passes at the store.
@@ -101,10 +106,12 @@ const (
 	// On the broker: where the listener is, and the token it presents.
 	auditReportStoreURLEnv       = "AUDIT_REPORT_STORE_URL"
 	auditReportStoreTokenFileEnv = "AUDIT_REPORT_STORE_TOKEN_FILE" // #nosec G101 -- Environment variable name, not a credential
-	// And the AgentProfiles whose tasks may use the store through the broker
-	// (credential_proxy.REPORT_PROFILES_ENV): a task's profile must be named
-	// here to read, and to write with its schedule's trigger. Unset means no
-	// profile task reaches the store.
+	// And the reports allowlist the broker reads
+	// (credential_proxy.REPORT_PROFILES_ENV): a task whose profile is named
+	// here reads every stream, and writes with its schedule's trigger; with
+	// it set, a task of any other profile reads and writes only the stream
+	// its builtin schedule's trigger names. Unset means no profile
+	// task reaches the store.
 	auditReportProfilesEnv = "CREDENTIAL_PROXY_REPORT_PROFILES"
 	// The fleet-audit profile the builtin audits run on, and the platform
 	// specialist (docs/designs/scheduling-on-profiles.md §1 item 4).
@@ -146,7 +153,7 @@ func auditReportStoreName(agent *agentv1alpha1.PlatformAgent) string {
 
 // auditReportStoreURL is the address the broker dials.
 func auditReportStoreURL(agent *agentv1alpha1.PlatformAgent) string {
-	return fmt.Sprintf("http://%s.%s.svc:%d", auditReportStoreName(agent), agent.Namespace, auditReportStorePort)
+	return fmt.Sprintf(auditReportStoreURLFormat, auditReportStoreName(agent), agent.Namespace, auditReportStorePort)
 }
 
 // auditReportStoreAllowedSubject is the broker's ServiceAccount as a token

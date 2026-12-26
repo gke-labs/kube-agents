@@ -23,6 +23,7 @@ import (
 )
 
 func TestProcessConfigDefaultsAreValid(t *testing.T) {
+	t.Parallel()
 	if err := DefaultConfig().Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -46,6 +47,7 @@ func rawConfig(t *testing.T, cfg lib.DispatchConfig) []byte {
 // grace under two renewals, or a lease under three, is refused and the last
 // good config keeps serving.
 func TestConfigStoreRefusesUnsafeIntervalsAndKeepsTheLastGood(t *testing.T) {
+	t.Parallel()
 	s := NewConfigStore(quietLog())
 	if s.Ready() || len(s.Config().Profiles) != 0 {
 		t.Fatal("a new store serves a config")
@@ -270,6 +272,7 @@ func TestPodPoolReadsAPodsUIDFromTheWatchedPod(t *testing.T) {
 // accepts) and the lifetime cap must not be negative; zero is the callout's
 // default, and no key at all is valid.
 func TestConfigValidateChecksTheTaskSigningSettings(t *testing.T) {
+	t.Parallel()
 	cluster, err := nkeys.CreateCluster()
 	if err != nil {
 		t.Fatal(err)
@@ -305,5 +308,42 @@ func TestConfigValidateChecksTheTaskSigningSettings(t *testing.T) {
 		if _, err := New(c, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "dispatch config") {
 			t.Errorf("%s: New = %v, want the config refusal", name, err)
 		}
+	}
+}
+
+// Release skew in both directions for a profile field a later operator adds,
+// as pinned was (#6667): the store decodes without refusing unknown fields,
+// so a dispatcher loads a config carrying a field it doesn't know, keeps
+// everything else, and serves; and a config from an operator that writes no
+// pinned key loads with Pinned false.
+func TestTheConfigStoreLoadsAProfileFieldItDoesNotKnowAndOneThatIsMissing(t *testing.T) {
+	t.Parallel()
+	s := NewConfigStore(quietLog())
+	cfg := testDispatchConfig(6, testProfile("tse", 2))
+	cfg.Version = "v1"
+	var generic map[string]any
+	if err := json.Unmarshal(rawConfig(t, cfg), &generic); err != nil {
+		t.Fatal(err)
+	}
+	profile := generic["profiles"].([]any)[0].(map[string]any)
+	profile["aFieldFromALaterOperator"] = map[string]any{"nested": true}
+	raw, err := json.Marshal(generic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(raw); err != nil {
+		t.Fatalf("a config carrying a field this dispatcher doesn't know was refused: %v", err)
+	}
+	if got := s.Config(); got.Version != "v1" || len(got.Profiles) != 1 || got.Profiles[0].Name != "tse" || got.Profiles[0].Pinned {
+		t.Fatalf("loaded %+v", got)
+	}
+	delete(profile, "aFieldFromALaterOperator")
+	profile["pinned"] = true
+	generic["version"] = "v2"
+	if raw, err = json.Marshal(generic); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(raw); err != nil || !s.Config().Profiles[0].Pinned {
+		t.Fatalf("a pinned profile: err %v, loaded %+v", err, s.Config().Profiles[0])
 	}
 }

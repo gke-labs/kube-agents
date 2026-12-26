@@ -6,6 +6,7 @@
   "route_unavailable",
   "no_answer",
   "outcome_lost",
+  "no_time",
   "record_unavailable",
   "other"
 ]

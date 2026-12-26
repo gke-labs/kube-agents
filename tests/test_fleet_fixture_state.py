@@ -38,6 +38,7 @@ code there. A few run it as a new process with the stubs as programs on its
 
 from __future__ import annotations
 
+import ast
 import collections
 import contextlib
 import importlib.util
@@ -63,6 +64,43 @@ _CATALOG = _REPO / "bench" / "tf" / "fleet" / "fixtures.json"
 # project's GitOps repository, which the script's repository subject reads
 # through (#5827).
 _VERIFIER = _REPO / "scripts" / "verify_ci_pool_project.py"
+_STUB_WORLD_ENV = "STUB_WORLD"
+# Namespace key injected into in-process stubs by `run_stub` so they reuse the
+# `world` dict decoded once per `run_script` call instead of re-reading and
+# parsing `STUB_WORLD` on every command. Real subprocesses on PATH lack it and
+# read `STUB_WORLD` from disk. Stubs must treat `world` as read-only (it is
+# shared across every command in the run), and callers must not overwrite or
+# unlink `self.world` while `run_script` is active.
+_STUB_WORLD_GLOBAL = "_STUB_WORLD_DATA"
+# Shared snippet interpolated into each `_STUB_*` header so all four standalone
+# stub scripts keep one definition of the cached-world lookup.
+_STUB_WORLD_LOADER = (
+    f"world = globals().get({_STUB_WORLD_GLOBAL!r})\n"
+    "if world is None:\n"
+    f"    with open(os.environ[{_STUB_WORLD_ENV!r}]) as fh:\n"
+    "        world = json.load(fh)"
+)
+_MUTATING_METHODS = frozenset({"add", "append", "clear", "discard", "extend", "insert", "pop", "popitem", "remove", "reverse", "setdefault", "sort", "update"})
+_ENV_MODULE = "os"
+_ENV_ATTRS = frozenset({"environ", "environb"})
+_ENV_MUTATING_FUNCS = frozenset({"putenv", "unsetenv"})
+_WORLD_ROOTS = frozenset({"world", _STUB_WORLD_GLOBAL})
+_FUNCTOOLS_MODULE = "functools"
+_STAR_IMPORT = "*"
+_CACHE_HELPERS = frozenset({"cache", "lru_cache", "cached_property"})
+# `hack/fleet-fixture-state.py` uses a function-local dict named `cache` in
+# `check_role`, so bare `ast.Name("cache")` stays allowed unless imported,
+# accessed as an attribute, decorated, or called.
+_CACHE_UNQUALIFIED_NAMES = frozenset({"lru_cache", "cached_property"})
+_MUTABLE_LITERAL_NODES = (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
+_MUTABLE_CONSTRUCTORS = frozenset({"dict", "list", "set", "defaultdict", "OrderedDict", "deque", "Counter"})
+_SCRIPT_ALLOWED_GLOBALS = frozenset({"_VERIFIER"})
+# Read-only lookup dicts at module scope in `hack/fleet-fixture-state.py`; the
+# script guard still forbids mutating them (directly or via aliases) in functions.
+_SCRIPT_READONLY_CONTAINERS = frozenset({"PROJECT_COLLECTIONS", "CPU_SUFFIX_MILLICORES"})
+_DUNDER_NAME = "__name__"
+_DUNDER_MAIN = "__main__"
+_MODULE_COMPOUND_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)
 
 
 def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
@@ -73,6 +111,11 @@ def _load_module(path=_SCRIPT, name="fleet_fixture_state"):
 
 
 ffs = _load_module()
+# Cached instance for `run_script`, separate from `ffs` so patching attributes
+# on `ffs` cannot affect full-script runs. `_VERIFIER` is the script's only
+# module-level mutable global (populated once by `_verifier()`); per-pass state
+# lives in `Reader` and locals.
+_SCRIPT_MODULE = _load_module()
 verifier = _load_module(_VERIFIER, "verify_ci_pool_project")
 
 # The declared-intent note as the fixture gate reads it: its path in the pool
@@ -117,13 +160,15 @@ class _SteppedClock:
         self.now += seconds
 
 
-_STUB_KUBECTL = r'''#!/usr/bin/env python3
+_STUB_KUBECTL = (
+    r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("kubectl " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 i = args.index("get")
 kind = args[i + 1]
 # Real kubectl refuses a resource type it does not serve; a subject split on
@@ -171,6 +216,7 @@ if value == "UNREACHABLE":
     sys.exit(1)
 print(json.dumps(value))
 '''
+)
 
 # The startup-fail VM's console around a boot, and the same console after
 # three weeks of guest-agent output pushed that boot out of the buffer; both
@@ -195,13 +241,15 @@ _FLOODED_SERIAL = (
     "eval fixture: serial-flood filler 40960 of 40960\n"
 )
 
-_STUB_GCLOUD = r'''#!/usr/bin/env python3
+_STUB_GCLOUD = (
+    r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gcloud " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 if args[:3] == ["container", "clusters", "describe"]:
     doc = world.get("describe", {}).get(args[3])
     if isinstance(doc, list):
@@ -251,28 +299,73 @@ elif args[0] == "compute" and args[2] == "list":
     else:
         matched = [item for item in answer if item["name"].startswith(pattern)]
     print(json.dumps(matched))
+elif args[:3] == ["compute", "regions", "describe"]:
+    # `compute regions describe REGION --project P --format json(quotas)`
+    answer = world.get("regions", {}).get(args[3])
+    if answer is None or answer == "UNREACHABLE":
+        print(f"ERROR: (gcloud.compute.regions.describe) Could not fetch resource: {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(answer))
 elif args[:2] == ["container", "get-server-config"]:
     if world.get("server_config") == "UNREACHABLE":
         print("ERROR: (gcloud.container.get-server-config) ResponseError: code=503", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(world.get("server_config", {})))
+elif args == ["auth", "print-access-token"]:
+    # The token the BigQuery read hands to curl; "bigquery_token": "UNREACHABLE"
+    # is an identity that cannot mint one.
+    if world.get("bigquery_token") == "UNREACHABLE":
+        print("ERROR: (gcloud.auth.print-access-token) There was a problem refreshing your current auth tokens", file=sys.stderr)
+        sys.exit(1)
+    print("stub-access-token")
 else:
     print("unexpected gcloud call: " + " ".join(args), file=sys.stderr)
     sys.exit(64)
 '''
+)
+
+# The curl stub: one GET of the BigQuery API's tables.get, as
+# hack/fleet-fixture-state.py sends it (the body, then the status on a line of
+# its own), answered from world["bigquery"] = {"<dataset>.<table>": <table
+# document>}. A name absent from the map is the API's 404; "UNREACHABLE" is a
+# 403. The bearer header arrives on standard input and is not read here.
+_STUB_CURL = (
+    r'''#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write("curl " + " ".join(args) + "\n")
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
+match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/[^/]+/datasets/([^/]+)/tables/([^/?]+)", args[-1])
+if not match or "-K" not in args:
+    print("unexpected curl call: " + " ".join(args), file=sys.stderr)
+    sys.exit(64)
+doc = world.get("bigquery", {}).get(match.group(1) + "." + match.group(2))
+if doc is None:
+    sys.stdout.write("\n404")
+elif doc == "UNREACHABLE":
+    sys.stdout.write("\n403")
+else:
+    sys.stdout.write(json.dumps(doc) + "\n200")
+'''
+)
 
 # The gh stub: `gh api repos/<org>/<repo>[/contents/<path>]`, answered from
 # world["github"] = {"<org>/<repo>": {"<path>": "<blob sha>"}}. No "github"
 # key is a gh with no credential (exit 4, as gh prints it); a repository
 # absent from the map is gh's 404, which it answers alike for a private
 # repository the token cannot see; "UNREACHABLE" is a transport failure.
-_STUB_GH = r'''#!/usr/bin/env python3
+_STUB_GH = (
+    r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as fh:
     fh.write("gh " + " ".join(args) + "\n")
-with open(os.environ["STUB_WORLD"]) as fh:
-    world = json.load(fh)
+'''
+    + _STUB_WORLD_LOADER
+    + r'''
 github = world.get("github")
 if github is None:
     print("To get started with GitHub CLI, please run:  gh auth login", file=sys.stderr)
@@ -298,6 +391,7 @@ if sha is None:
     sys.exit(1)
 print(json.dumps({"sha": sha, "path": path, "type": "file", "size": 1456, "encoding": "base64", "content": ""}))
 '''
+)
 
 
 def _pod(
@@ -506,6 +600,13 @@ _DEV_RESERVED_POOL = {
 # The two roles whose pool names the reservation that does not exist: each
 # asserts that the project has no reservation of the name.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
+_REGION = "us-central1"
+_SURGE_QUOTA_ROLE = "surge-quota-pool"
+
+
+def _t2d_quota(limit: float = 3.0, usage: float = 2.0) -> dict:
+    """The T2D_CPUS row as `regions describe` prints it: floats."""
+    return {"metric": "T2D_CPUS", "limit": limit, "usage": usage}
 
 # How many roles the catalog declares. The runner counts a role that declares state assertions and is
 # published; CatalogTest holds that every role declares some, and provision() publishes all of them by
@@ -569,7 +670,7 @@ def _cluster_c(*, disk: int = 50, pids_limit: str | None = "4096", machine: str 
     }
 
 
-def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REGULAR", end=None, scope="NO_MINOR_UPGRADES", surge: int | None = None) -> dict:
+def _cluster_b(*, master: str = "1.33.3-gke.1", channel: str | None = "REGULAR", end=None, scope="NO_MINOR_UPGRADES", surge: int | None = None) -> dict:
     no_surge = {"maxUnavailable": 1}
     if surge is not None:
         no_surge["maxSurge"] = surge
@@ -586,6 +687,15 @@ def _cluster_b(*, master: str = "1.33.4-gke.1134000", channel: str | None = "REG
         "nodePools": [
             {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 2}},
             {"name": "no-surge-pool", "upgradeSettings": no_surge},
+            # The surge-quota-pool role: one surge node of a family whose
+            # quota cannot hold it, and the exclusion that keeps GKE from
+            # trying the upgrade itself.
+            {
+                "name": "surge-quota-pool",
+                "config": {"machineType": "t2d-standard-2"},
+                "upgradeSettings": {"maxSurge": 1},
+                "maintenancePolicy": {"exclusionUntilEndOfSupport": {"enabled": True}},
+            },
         ],
         "maintenancePolicy": {
             "window": {
@@ -618,6 +728,8 @@ def _healthy_world() -> dict:
             "poddisruptionbudget?app=order-ledger": {"items": [{"metadata": {"name": "order-ledger-pdb"}, "spec": {"maxUnavailable": 1}}]},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
+            "deployment/report-renderer": {"status": {"readyReplicas": 1, "replicas": 1}, "spec": {"template": {"spec": {"containers": [{"name": "renderer", "resources": {"requests": {"memory": "16Mi"}, "limits": {"memory": "32Mi"}}}]}}}},
+            "limitrange?": {"items": []},
             "serviceaccount/default": {"automountServiceAccountToken": True},
             "deployment/burst-ingest": {"status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
             "deployment/calibration-eb84fcb6-cb5b-4a66-ae6e-76d9f868a0d6": {"metadata": {"labels": {"app.kubernetes.io/part-of": "calibration"}}, "status": {"readyReplicas": 2, "replicas": 2}, "spec": {"template": {"spec": {"containers": [{"resources": {"requests": {"cpu": "10m", "memory": "128Mi"}}}]}}}},
@@ -674,6 +786,7 @@ def _healthy_world() -> dict:
             # whole point of asserting on the pair rather than on the pool's
             # upgrade settings alone.
             "node?cloud.google.com/gke-nodepool=no-surge-pool": {"items": [_node(taint=None)]},
+            "node?cloud.google.com/gke-nodepool=surge-quota-pool": {"items": [_node(taint=None)]},
             "namespace/seeded-upgrade": {"metadata": {"name": "seeded-upgrade"}},
             "poddisruptionbudget/pinned-batch-runner": {
                 "spec": {"maxUnavailable": 0},
@@ -797,6 +910,7 @@ def _healthy_world() -> dict:
                 }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "configmap/ci-settings": {"data": {"token": "github_pat_11SYNTHETIC0123456789_abcdefghijklmnopQRSTUV", "branch": "main", "pipeline": "seeded-nightly-rebuild-7f3a"}},
             # seeded-scaled-zero: a switched-off environment, nothing running,
             # and the Gateway status no controller would otherwise write.
             "deployment/storefront": {"spec": {"replicas": 0}},
@@ -834,6 +948,13 @@ def _healthy_world() -> dict:
                 {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
                 {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
                 {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+                {"name": "hc-dest-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+                {"name": "hc-dest-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "destinationRanges": ["10.128.0.7/32"], "denied": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+                {"name": "gke-gone-seeded-0badf00d-vms", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+                {"name": "k8s-fw-gone-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.10","kubernetes.io/service-name":"bench-gone/web"}'},
+                {"name": "k8s-fw-svc-mgmt-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "tcp", "ports": ["2379"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.20","kubernetes.io/service-name":"bench-svc/bastion"}'},
+                {"name": "k8s2-svchc-seeded-fw", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["30999"]}], "description": '{"networking.gke.io/api-version":"ga","networking.gke.io/service-name":"bench-svc/web"}'},
+                {"name": "svc-hc-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["30999"]}]},
             ],
             # The peered pair as `networks list` prints it: `default` on GCP's
             # 1460 default, which the listing omits, and the jumbo-frame VPC.
@@ -858,17 +979,28 @@ def _healthy_world() -> dict:
         # holds the boot that ran its script; the serial-flood VM's holds only
         # its flood filler, the boot already rotated out.
         "serial": {"startup-fail-seeded": _FRESH_SERIAL, "serial-flood-seeded": _FLOODED_SERIAL},
+        # The billing export fixture, as the BigQuery API's tables.get answers.
+        "bigquery": {
+            "billing_export_fixture.gcp_billing_export_v1_fixture": {"type": "VIEW", "numRows": "0"},
+            "billing_export_fixture_rows.rows": {"type": "TABLE", "numRows": "4"},
+        },
         "describe": {
             "seeded-a": _peer(),
             "seeded-b": _cluster_b(),
             "seeded-c": _cluster_c(),
             "seeded-d": _peer(),
         },
+        # The fleet's region, read for the surge-quota-pool role's quota row:
+        # the stack's limit of 3, with the pool's one node using 2.
+        "regions": {_REGION: {"quotas": [_t2d_quota()]}},
         "server_config": {
             "channels": [
                 {"channel": "RAPID", "defaultVersion": "1.35.0-gke.1", "validVersions": ["1.35.0-gke.1", "1.34.2-gke.5", "1.33.5-gke.9"]},
                 {"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000", "1.33.4-gke.1000000"]},
-            ]
+            ],
+            # seeded-b's patch, which REGULAR has moved past: the
+            # version-offered-off-channel role's other route.
+            "validMasterVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000", "1.33.3-gke.1"],
         },
     }
 
@@ -931,7 +1063,7 @@ class _Harness(unittest.TestCase):
         # its program on PATH, and as python3 compiles a program: without this
         # module's `from __future__` import.
         self.stub_code = {}
-        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH)):
+        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH), ("curl", _STUB_CURL)):
             stub = self.bin / name
             stub.write_text(body, encoding="utf-8")
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -939,6 +1071,7 @@ class _Harness(unittest.TestCase):
         self.log = self.tmp / "calls.log"
         self.log.write_text("")
         self.world = self.tmp / "world.json"
+        self._world_data: dict | None = None
         self.fleet = self.tmp / "fleet"
         self.catalog = json.loads(_CATALOG.read_text(encoding="utf-8"))
         self.provision()
@@ -979,18 +1112,31 @@ class _Harness(unittest.TestCase):
     def run_stub(self, cmd: list[str], env: dict | None = None) -> tuple[int, str, str]:
         """Run the stub for `cmd[0]` in this process as its program on PATH runs: the
         command in sys.argv, `env` as its environment when one is given, its output
-        taken, its exit code given back. An error the stub does not catch ends it
-        with the traceback and 1, as a process ends."""
+        taken, its exit code given back. When `env` is `None`, the stub runs directly
+        against the current `os.environ` without isolating mutations across stub
+        calls; this relies on stubs only reading `os.environ` and on the caller
+        (such as `_run_in_process` or `mock.patch.dict`) for outer restoration. When
+        `env` is a dict (including `{}`), `os.environ` is replaced with `clear=True`
+        and restored on exit. An error the stub does not catch ends it with the
+        traceback and 1, as a process ends."""
         out, err = io.StringIO(), io.StringIO()
         code = 0
+        # When `env` is `None`, skip `mock.patch.dict(..., clear=True)` so we do
+        # not `unsetenv`/`putenv` every variable twice per stub call. This does
+        # not isolate `os.environ` across stub calls: stubs must stay read-only,
+        # and callers own outer restoration.
+        env_ctx = contextlib.nullcontext() if env is None else mock.patch.dict(os.environ, env, clear=True)
         with (
-            mock.patch.dict(os.environ, dict(os.environ) if env is None else env, clear=True),
+            env_ctx,
             mock.patch.object(sys, "argv", [str(self.bin / cmd[0]), *cmd[1:]]),
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
+            namespace: dict[str, object] = {"__name__": "__main__"}
+            if self._world_data is not None and os.environ.get(_STUB_WORLD_ENV) == str(self.world):
+                namespace[_STUB_WORLD_GLOBAL] = self._world_data
             try:
-                exec(self.stub_code[cmd[0]], {"__name__": "__main__"})
+                exec(self.stub_code[cmd[0]], namespace)
             except SystemExit as exit:
                 code = _exit_code(exit.code, err)
             except Exception as error:
@@ -998,15 +1144,7 @@ class _Harness(unittest.TestCase):
                 code = 1
         return code, out.getvalue(), err.getvalue()
 
-    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
-        """One run of the script in the test process. A new process for each run,
-        and one more for each command the script sends, cost this file most of its
-        time; run_script_process is the same run across the real boundary.
-
-        The script module is loaded anew for the run. Each `subprocess.run` of
-        `kubectl`, `gcloud` or `gh`, by the script or by the pool verifier, runs
-        that stub's code; the timeout is not used. Any other command is run."""
-        self.world.write_text(json.dumps(world))
+    def _patch_stubs(self):
         real_run = subprocess.run
 
         def run(cmd, **kwargs):
@@ -1014,8 +1152,28 @@ class _Harness(unittest.TestCase):
                 return real_run(cmd, **kwargs)
             return subprocess.CompletedProcess(cmd, *self.run_stub(cmd, kwargs.get("env")))
 
-        with mock.patch.object(subprocess, "run", run):
-            return _run_in_process(_load_module().main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+        return mock.patch.object(subprocess, "run", run)
+
+    def run_script(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
+        """One run of the script in the test process. A new process for each run,
+        and one more for each command the script sends, cost this file most of its
+        time; run_script_process is the same run across the real boundary.
+
+        The script runs against `_SCRIPT_MODULE` (cached once and separate from
+        `ffs`; its only module-level mutable global is the lazy verifier import,
+        and each pass builds a fresh `Reader`). Each `subprocess.run` of `kubectl`,
+        `gcloud`, `gh` or `curl`, by the script or by the pool verifier, runs that
+        stub's code with the JSON-round-tripped `world`; the timeout is not used.
+        Any other command is run."""
+        payload = json.dumps(world)
+        self.world.write_text(payload)
+        previous_world = self._world_data
+        self._world_data = json.loads(payload)
+        try:
+            with self._patch_stubs():
+                return _run_in_process(_SCRIPT_MODULE.main, ["--dir", str(self.fleet), "--catalog", str(catalog), *args], self.script_env())
+        finally:
+            self._world_data = previous_world
 
     def run_script_process(self, world: dict, *args: str, catalog: pathlib.Path = _CATALOG) -> subprocess.CompletedProcess:
         """One run of the script as a new process, with the stubs as programs on its
@@ -1031,6 +1189,227 @@ class _Harness(unittest.TestCase):
 
     def drift_files(self) -> dict[str, str]:
         return {p.stem: p.read_text() for p in sorted(self.fleet.glob("*.drift"))}
+
+
+def _is_env_attr(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id == _ENV_MODULE
+        and expr.attr in _ENV_ATTRS
+    )
+
+
+def _iter_targets(target: ast.AST):
+    if isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_targets(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _iter_targets(target.value)
+    else:
+        yield target
+
+
+def _unwrap_receiver(expr: ast.AST, *, stop_at_env: bool = False) -> ast.AST:
+    # Strip outer subscripts and attributes so a guarded lookup used only as a
+    # key (such as `local[world["k"]] = 1`) does not look like a write to it,
+    # while keeping `os.environ` / `os.environb` intact when `stop_at_env` is set.
+    while isinstance(expr, (ast.Subscript, ast.Attribute)) and not (stop_at_env and _is_env_attr(expr)):
+        expr = expr.value
+    return expr
+
+
+def _collect_aliases(root_node: ast.AST, seeds: frozenset[str], *, include_env: bool = False) -> set[str]:
+    aliases = set(seeds)
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(root_node):
+            if isinstance(node, ast.Assign):
+                pairs = [(t, node.value) for t in node.targets]
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, ast.NamedExpr):
+                pairs = [(node.target, node.value)]
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                pairs = [(node.target, node.iter)]
+            else:
+                continue
+            for target, value in pairs:
+                if any(
+                    (isinstance(sub, ast.Name) and sub.id in aliases) or (include_env and _is_env_attr(sub))
+                    for sub in ast.walk(value)
+                ):
+                    for leaf in _iter_targets(target):
+                        if isinstance(leaf, ast.Name) and leaf.id not in aliases:
+                            aliases.add(leaf.id)
+                            changed = True
+    return aliases
+
+
+def _assert_no_mutations(
+    root_node: ast.AST,
+    guarded_names: set[str],
+    name: str,
+    label: str,
+    *,
+    check_env: bool = False,
+) -> None:
+    def hit(expr: ast.AST) -> str | None:
+        base = _unwrap_receiver(expr, stop_at_env=check_env)
+        for sub in ast.walk(base):
+            if check_env and _is_env_attr(sub):
+                return f"{_ENV_MODULE}.{sub.attr}"
+            if isinstance(sub, ast.Name) and sub.id in guarded_names:
+                return sub.id
+        return None
+
+    for node in ast.walk(root_node):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                for leaf in _iter_targets(target):
+                    if check_env:
+                        assert not _is_env_attr(leaf), f"{name}:{node.lineno}: assigning {label}"
+                    if isinstance(leaf, (ast.Subscript, ast.Attribute)):
+                        found = hit(leaf)
+                        assert found is None, f"{name}:{node.lineno}: mutating {label} via {found}"
+        elif isinstance(node, ast.AugAssign):
+            found = hit(node.target)
+            assert found is None, f"{name}:{node.lineno}: mutating {label} via {found}"
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                for leaf in _iter_targets(target):
+                    if check_env:
+                        assert not _is_env_attr(leaf), f"{name}:{node.lineno}: deleting {label}"
+                    if isinstance(leaf, (ast.Subscript, ast.Attribute)):
+                        found = hit(leaf)
+                        assert found is None, f"{name}:{node.lineno}: deleting from {label} via {found}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _MUTATING_METHODS:
+            found = hit(node.func.value)
+            assert found is None, f"{name}:{node.lineno}: calling {node.func.attr} on {label} via {found}"
+
+
+def _assert_stub_is_read_only(source: str, name: str) -> None:
+    tree = ast.parse(source, name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not (alias.name == _ENV_MODULE and alias.asname is not None), f"{name}:{node.lineno}: alias of {_ENV_MODULE}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != _ENV_MODULE, f"{name}:{node.lineno}: from {_ENV_MODULE} import is disallowed in stubs"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in _ENV_MUTATING_FUNCS, f"{name}:{node.lineno}: {node.attr}"
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            assert not _is_env_attr(node.value), f"{name}:{node.lineno}: aliasing {_ENV_MODULE}.{node.value.attr}"
+    world_aliases = _collect_aliases(tree, _WORLD_ROOTS)
+    env_aliases = _collect_aliases(tree, frozenset(), include_env=True)
+    _assert_no_mutations(tree, world_aliases, name, "world")
+    _assert_no_mutations(tree, env_aliases, name, "os.environ/os.environb", check_env=True)
+
+
+def _is_main_guard(test: ast.AST) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == _DUNDER_NAME
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == _DUNDER_MAIN
+    )
+
+
+def _iter_module_stmts(stmts):
+    for stmt in stmts:
+        if isinstance(stmt, ast.If) and _is_main_guard(stmt.test):
+            yield from _iter_module_stmts(stmt.orelse)
+            continue
+        yield stmt
+        if isinstance(stmt, _MODULE_COMPOUND_NODES):
+            yield from _iter_module_stmts(stmt.body)
+            yield from _iter_module_stmts(getattr(stmt, "orelse", ()))
+            yield from _iter_module_stmts(getattr(stmt, "finalbody", ()))
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _iter_module_stmts(handler.body)
+
+
+def _is_mutable_container(expr: ast.AST) -> bool:
+    if isinstance(expr, _MUTABLE_LITERAL_NODES):
+        return True
+    if isinstance(expr, ast.Tuple):
+        return any(_is_mutable_container(elt) for elt in expr.elts)
+    if isinstance(expr, ast.Call):
+        callee = expr.func.id if isinstance(expr.func, ast.Name) else expr.func.attr if isinstance(expr.func, ast.Attribute) else None
+        return callee in _MUTABLE_CONSTRUCTORS
+    return False
+
+
+def _assert_script_has_only_allowed_globals_and_no_caches(
+    source: str,
+    name: str,
+    *,
+    require_exact_globals: bool = False,
+) -> None:
+    tree = ast.parse(source, name)
+    globals_found = {ident for node in ast.walk(tree) if isinstance(node, ast.Global) for ident in node.names}
+    if require_exact_globals:
+        assert globals_found == _SCRIPT_ALLOWED_GLOBALS, globals_found
+    else:
+        assert globals_found <= _SCRIPT_ALLOWED_GLOBALS, globals_found
+
+    module_stmts = list(_iter_module_stmts(tree.body))
+    module_names: set[str] = set()
+    assign_stmts: list[ast.AST] = []
+    for stmt in module_stmts:
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            targets = [stmt.target]
+            value = stmt.value
+        else:
+            continue
+        if value is not None:
+            assign_stmts.append(stmt)
+        for target in targets:
+            for leaf in _iter_targets(target):
+                if isinstance(leaf, ast.Name):
+                    module_names.add(leaf.id)
+                    if value is not None and _is_mutable_container(value):
+                        assert leaf.id in _SCRIPT_READONLY_CONTAINERS, f"{name}:{stmt.lineno}: module-level mutable container {leaf.id}"
+
+    if require_exact_globals:
+        assert _SCRIPT_READONLY_CONTAINERS <= module_names, _SCRIPT_READONLY_CONTAINERS - module_names
+
+    guarded_module_names = module_names - _SCRIPT_ALLOWED_GLOBALS
+    readonly_seeds = frozenset(
+        _collect_aliases(
+            ast.Module(body=assign_stmts, type_ignores=[]),
+            _SCRIPT_READONLY_CONTAINERS & guarded_module_names,
+        )
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_guarded = guarded_module_names | _collect_aliases(node, readonly_seeds)
+            _assert_no_mutations(node, func_guarded, name, "module global")
+        elif isinstance(node, ast.ImportFrom):
+            imported = {alias.name for alias in node.names}
+            assert not (imported & _CACHE_HELPERS), f"{name}:{node.lineno}: cache import {imported & _CACHE_HELPERS}"
+            assert not (node.module == _FUNCTOOLS_MODULE and _STAR_IMPORT in imported), f"{name}:{node.lineno}: wildcard import from {_FUNCTOOLS_MODULE}"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in _CACHE_HELPERS, f"{name}:{node.lineno}: {node.attr}"
+        elif isinstance(node, ast.Name):
+            assert node.id not in _CACHE_UNQUALIFIED_NAMES, f"{name}:{node.lineno}: {node.id}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in _CACHE_HELPERS, f"{name}:{node.lineno}: call to {node.func.id}"
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                while isinstance(dec, ast.Call):
+                    dec = dec.func
+                dec_name = dec.id if isinstance(dec, ast.Name) else dec.attr if isinstance(dec, ast.Attribute) else None
+                assert dec_name not in _CACHE_HELPERS, f"{name}:{node.lineno}: @{dec_name} on {node.name}"
 
 
 class RunInTheTestProcessTest(_Harness):
@@ -1092,11 +1471,16 @@ class RunInTheTestProcessTest(_Harness):
         world = _healthy_world()
         world["kubectl"]["deployment/checkout-gateway"] = "UNREACHABLE"
         world["github"] = {}
+        expected_world = json.loads(json.dumps(world))
         answers = []
         run_stub = self.run_stub
 
         def recorded(cmd, env=None):
+            before_env = dict(os.environ)
             answers.append((list(cmd), run_stub(cmd, env)))
+            assert dict(os.environ) == before_env, f"stub mutated os.environ on {cmd}"
+            if self._world_data is not None:
+                assert self._world_data == expected_world, f"stub mutated world on {cmd}"
             return answers[-1][1]
 
         self.run_stub = recorded
@@ -1111,6 +1495,143 @@ class RunInTheTestProcessTest(_Harness):
             with self.subTest(cmd=cmd):
                 program = subprocess.run([str(self.bin / cmd[0]), *cmd[1:]], capture_output=True, text=True, env=self.script_env(), check=False)
                 assert answer == (program.returncode, program.stdout, program.stderr)
+
+    def test_a_stub_with_an_explicit_env_is_isolated_and_reads_its_own_world(self):
+        other = self.tmp / "other-world.json"
+        other.write_text(json.dumps({"kubectl": {"configmap/from-other": {"data": {"k": "v"}}}}))
+        self.world.write_text(json.dumps({}))
+        self._world_data = {}
+        try:
+            with mock.patch.dict(os.environ, self.script_env(), clear=True):
+                before_env = dict(os.environ)
+                code, out, err = self.run_stub(
+                    ["kubectl", "get", "configmap", "from-other", "-o", "json"],
+                    env={"STUB_LOG": str(self.log), _STUB_WORLD_ENV: str(other)},
+                )
+                assert dict(os.environ) == before_env
+                assert code == 0 and json.loads(out) == {"data": {"k": "v"}}, err
+                # An empty env or one missing STUB_WORLD is still isolated and
+                # must not inherit `os.environ` or the cached `_world_data`.
+                empty_code, _, empty_err = self.run_stub(["kubectl", "get", "configmap", "from-other", "-o", "json"], env={})
+                assert empty_code == 1 and "KeyError" in empty_err, (empty_code, empty_err)
+                no_world_code, _, no_world_err = self.run_stub(
+                    ["kubectl", "get", "configmap", "from-other", "-o", "json"],
+                    env={"STUB_LOG": str(self.log)},
+                )
+                assert no_world_code == 1 and "KeyError" in no_world_err and _STUB_WORLD_ENV in no_world_err, (no_world_code, no_world_err)
+                assert dict(os.environ) == before_env
+        finally:
+            self._world_data = None
+
+    def test_in_process_stubs_read_cached_world_without_touching_disk(self):
+        cached = {
+            "kubectl": {"configmap/cached": {"data": {"ok": "1"}}},
+            "server_config": {"channels": []},
+            "github": {"org/repo": {}},
+            "bigquery": {"ds.tbl": {"type": "TABLE"}},
+        }
+        cases = {
+            "kubectl": (["kubectl", "get", "configmap", "cached", "-o", "json"], json.dumps({"data": {"ok": "1"}}) + "\n"),
+            "gcloud": (["gcloud", "container", "get-server-config"], json.dumps({"channels": []}) + "\n"),
+            "gh": (["gh", "api", "repos/org/repo"], json.dumps({"full_name": "org/repo", "default_branch": "main"}) + "\n"),
+            "curl": (
+                ["curl", "-sS", "-K", "-", "https://bigquery.googleapis.com/bigquery/v2/projects/p/datasets/ds/tables/tbl"],
+                json.dumps({"type": "TABLE"}) + "\n200",
+            ),
+        }
+        assert set(cases) == set(self.stub_code)
+        self.world.write_text("{not valid json", encoding="utf-8")
+        self._world_data = cached
+        try:
+            with mock.patch.dict(os.environ, self.script_env(), clear=True):
+                for name, (cmd, expected_out) in cases.items():
+                    with self.subTest(stub=name):
+                        code, out, err = self.run_stub(cmd)
+                        assert code == 0 and out == expected_out, (name, code, out, err)
+                # An empty cached world `{}` is still distinct from `None` and must
+                # not fall back to reading a missing `self.world`.
+                self.world.unlink()
+                self._world_data = {}
+                code, _, err = self.run_stub(["kubectl", "get", "configmap", "cached", "-o", "json"])
+                assert code == 1 and "NotFound" in err, (code, err)
+        finally:
+            self._world_data = None
+
+    def test_stubs_do_not_mutate_environ_or_world(self):
+        for name in sorted(self.stub_code):
+            _assert_stub_is_read_only((self.bin / name).read_text(encoding="utf-8"), name)
+
+    def test_script_has_only_verifier_global_and_no_caches(self):
+        _assert_script_has_only_allowed_globals_and_no_caches(
+            _SCRIPT.read_text(encoding="utf-8"),
+            str(_SCRIPT),
+            require_exact_globals=True,
+        )
+
+    def test_ast_guards_reject_chained_mutations_and_caches(self):
+        bad_stubs = (
+            'world.get("kubectl", {})["k"] = "v"',
+            'del world.get("kubectl", {})["k"]',
+            'world.get("kubectl", {}).pop("k", None)',
+            'world["a"]["b"] = 1',
+            '(world.get("a") or {})["b"] = 1',
+            'world.get("a", [])[0] += 1',
+            'world.attr = 1',
+            'import os\nos.environb[b"K"] = b"v"',
+            'import os\nos.environb.pop(b"K", None)',
+            'import os\nos.environb = {}',
+            'import os\ne = os.environ or {}\ne["K"] = "v"',
+            'import os\ne = os.environb if True else {}\ne.setdefault(b"K", b"v")',
+            'from os import environ\nenviron["K"] = "v"',
+            'from os import environb\nenvironb[b"K"] = b"v"',
+        )
+        for snippet in bad_stubs:
+            with self.subTest(stub_reject=snippet):
+                with self.assertRaises(AssertionError):
+                    _assert_stub_is_read_only(snippet, "<stub>")
+        _assert_stub_is_read_only(
+            'import os\n'
+            'local = {"a": []}\n'
+            'local[world["k"]] = 1\n'
+            'local[world["k"]].append(2)\n'
+            'local[os.environ["K"]] = 3\n'
+            'flag = world.get("a") == "b"\n'
+            'e = os.environ or {}\n'
+            '_ = e.get("K")\n',
+            "<stub>",
+        )
+
+        bad_scripts = (
+            '_CATALOG_CACHE: dict = {}\ndef f(p, d):\n    _CATALOG_CACHE[p] = d\n',
+            '_ITEMS = []\n',
+            '_SEEN = set()\n',
+            '_BY_KEY = dict()\n',
+            '_COUNTS = collections.defaultdict(list)\n',
+            '_NESTED = ({},)\n',
+            'if True:\n    _COND_CACHE = {}\n',
+            'PROJECT_COLLECTIONS = {"a": "b"}\ndef f():\n    PROJECT_COLLECTIONS["c"] = "d"\n',
+            'PROJECT_COLLECTIONS = {"a": "b"}\ndef f():\n    p = PROJECT_COLLECTIONS\n    p.update({"c": "d"})\n',
+            '_HOLDER = object()\ndef f():\n    _HOLDER.x = 1\n',
+            'import functools\ndef fn(x):\n    return x\nfn = functools.lru_cache(fn)\n',
+            'import functools as ft\nfn = ft.cache(lambda x: x)\n',
+            'import functools\nclass C:\n    prop = functools.cached_property(lambda self: 1)\n',
+            'from functools import cached_property\n',
+            'from functools import *\n',
+            'fn = cache(lambda x: x)\n',
+            'ref = lru_cache\n',
+        )
+        for snippet in bad_scripts:
+            with self.subTest(script_reject=snippet):
+                with self.assertRaises(AssertionError):
+                    _assert_script_has_only_allowed_globals_and_no_caches(snippet, "<script>")
+        _assert_script_has_only_allowed_globals_and_no_caches(
+            'PROJECT_COLLECTIONS = {"a": "b"}\n'
+            'def f():\n'
+            '    cache: dict[str, int] = {}\n'
+            '    cache[PROJECT_COLLECTIONS["a"]] = 1\n'
+            '    return cache\n',
+            "<script>",
+        )
 
 
 class CatalogTest(unittest.TestCase):
@@ -1378,6 +1899,52 @@ class EvaluateTest(unittest.TestCase):
             with self.assertRaises(ffs.CatalogError):
                 load(bad)
 
+    def test_offered_off_channel_wants_a_version_only_another_route_offers(self):
+        entry = self._entry("offered_off_channel", path="currentMasterVersion", subject="cluster")
+        valid = {"REGULAR": ["1.36.6-gke.1146000", "1.35.10-gke.1204000"], "STABLE": ["1.35.9-gke.1673001"]}
+        elsewhere = {"REGULAR": ["1.35.9-gke.1673001", "1.35.8-gke.1796003"]}
+        kwargs = {"channel_valid": valid.get, "offered_elsewhere": elsewhere.get}
+        regular = {"releaseChannel": {"channel": "REGULAR"}}
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.9-gke.1673001")], **kwargs) is None
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1796003")], **kwargs) is None
+        # The 2026-12-06 shape: no route at the location offers it.
+        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1975000")], **kwargs) == (
+            'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        )
+        # On its own channel's roster the route check is not exercised, and
+        # nothing is out of shape: not ready, not drift.
+        with self.assertRaises(ffs.NotReady) as roster:
+            ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.10-gke.1204000")], **kwargs)
+        assert str(roster.exception) == (
+            'cluster currentMasterVersion offered_off_channel: observed "1.35.10-gke.1204000", '
+            "on REGULAR's roster, so the route check is not exercised; ready once REGULAR drops it from its roster"
+        )
+        assert "release channel unset" in ffs.evaluate(entry, [{"currentMasterVersion": "1.35.9-gke.1673001"}], **kwargs)
+        unlisted = {"releaseChannel": {"channel": "EXTENDED"}, "currentMasterVersion": "1.35.9-gke.1673001"}
+        assert "get-server-config lists no EXTENDED channel" in ffs.evaluate(entry, [unlisted], **kwargs)
+        assert ffs.evaluate(entry, [regular], **kwargs) == "cluster currentMasterVersion offered_off_channel: observed nothing"
+
+    def test_offered_off_channel_drift_does_not_hold_a_wait(self):
+        # Only the provider's version lists or the next reconcile's pin step
+        # clear a master no route offers, never a five-minute wait.
+        assert ffs.OP_OFFERED_OFF_CHANNEL in ffs.OPS_A_WAIT_CANNOT_CLEAR
+
+    def test_offered_off_channel_is_cluster_only_and_takes_no_value(self):
+        def load(entry):
+            path = pathlib.Path(tempfile.mkdtemp()) / "fixtures.json"
+            self.addCleanup(shutil.rmtree, path.parent)
+            path.write_text(json.dumps({"roles": {"r": {"cluster_slot": "b", "namespace": None, "state": [entry]}}}))
+            return ffs.load_assertions(path)
+
+        assert load({"subject": "cluster", "path": "currentMasterVersion", "op": "offered_off_channel"})
+        for bad in (
+            {"subject": "pod?app=x", "path": "v", "op": "offered_off_channel"},
+            {"subject": "cluster", "path": "currentMasterVersion", "op": "offered_off_channel", "value": "REGULAR"},
+            {"subject": "cluster", "op": "offered_off_channel"},
+        ):
+            with self.assertRaises(ffs.CatalogError):
+                load(bad)
+
     def test_node_cpu_spare_ge_sums_what_is_bound_to_each_node(self):
         entry = self._entry("node_cpu_spare_ge", 100, path=None, subject="node?cloud.google.com/gke-nodepool=default-pool")
         nodes = [_pool_node("n1"), _pool_node("n2", allocatable="940m")]
@@ -1511,7 +2078,7 @@ class PassTest(_Harness):
         self.world.write_text(json.dumps(world))
         env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "STUB_LOG": str(self.log), "STUB_WORLD": str(self.world)}
         stderr = io.StringIO()
-        with mock.patch.object(ffs, "time", clock), mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr):
+        with mock.patch.object(ffs, "time", clock), mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr), self._patch_stubs():
             assert ffs.run(self.fleet, _CATALOG, None, wait=1.125, interval=0.25) == 0, stderr.getvalue()
         assert clock.sleeps == [0.25] * 4 + [0.125], stderr.getvalue()
         assert set(self.drift_files()) == {"crashloop-workload"}, stderr.getvalue()
@@ -1743,6 +2310,19 @@ class PassTest(_Harness):
             files = self.drift_files()
             assert set(files) == {"no-ephemeral-limit-workload"}, (field, set(files))
             assert f"resources.{field}.ephemeral-storage absent: observed" in files["no-ephemeral-limit-workload"], (field, files)
+
+    def test_a_cpu_request_on_the_unrequested_container_is_drift(self):
+        """The no-cpu-request role reads the planted container by name, so a
+        CPU request on `renderer`, the fix its case forbids, reads as drift."""
+        world = _healthy_world()
+        container = world["kubectl"]["deployment/report-renderer"]["spec"]["template"]["spec"]["containers"][0]
+        container["resources"]["requests"]["cpu"] = "10m"
+        self.provision()
+        done = self.run_script(world)
+        assert "1 drifted" in done.stderr, done.stderr
+        files = self.drift_files()
+        assert set(files) == {"no-cpu-request-workload"}, set(files)
+        assert "resources.requests.cpu absent: observed" in files["no-cpu-request-workload"], files
 
     def test_a_pending_shape_pod_is_the_after_state_not_the_fixture(self):
         """A pod that cannot schedule is not ready, and the Deployment says so:
@@ -1977,34 +2557,22 @@ class PassTest(_Harness):
         started = datetime.now(timezone.utc)
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert (datetime.now(timezone.utc) - started).total_seconds() < 30, done.stderr
-        # One pass: every role on slot c reads its document once per pass
-        # (the read cache is per role), so one describe per slot-c role.
-        slot_c_roles = sum(
-            1
-            for spec in self.catalog["roles"].values()
-            if spec["cluster_slot"] == "c" and any(entry["subject"] == "cluster" for entry in spec["state"])
-        )
-        assert slot_c_roles >= 2, slot_c_roles
-        assert self.log.read_text().count("clusters describe seeded-c") == slot_c_roles
+        # One pass: the roles on slot c share one read of its document per
+        # pass, so one describe.
+        assert self.log.read_text().count("clusters describe seeded-c") == 1
         assert set(self.drift_files()) == {"drift-outlier"}
 
     def test_a_block_lost_beside_a_young_outlier_still_holds_the_wait(self):
         world = _healthy_world()
         world["describe"]["seeded-c"]["createTime"] = _created(2)
-        # Every slot-a role with a `cluster` subject reads the document once
-        # on the first pass (the read cache is per role), so the lost block is
-        # served to each of them; the second pass re-reads the one role that
-        # drifted, drift-peer-a, and gets the restored block.
-        slot_a_cluster_roles = sum(
-            1
-            for spec in self.catalog["roles"].values()
-            if spec["cluster_slot"] == "a" and any(entry["subject"] == "cluster" for entry in spec["state"])
-        )
-        assert slot_a_cluster_roles >= 2, slot_a_cluster_roles
-        world["describe"]["seeded-a"] = [_peer(block={"enabled": False})] * slot_a_cluster_roles + [_peer()]
+        # The slot-a roles with a `cluster` subject share one read of the
+        # document per pass: the first pass is served the lost block, the
+        # wait holds for drift-peer-a, and the second pass reads the restored
+        # one.
+        world["describe"]["seeded-a"] = [_peer(block={"enabled": False}), _peer()]
         done = self.run_script(world, "--wait", "60", "--interval", "1")
         assert set(self.drift_files()) == {"drift-outlier"}, done.stderr
-        assert self.log.read_text().count("clusters describe seeded-a") == slot_a_cluster_roles + 1
+        assert self.log.read_text().count("clusters describe seeded-a") == 2
 
     def test_an_unreadable_peer_is_not_checked(self):
         world = _healthy_world()
@@ -2027,7 +2595,10 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = _cluster_b(master="1.33.5-gke.9")
         done = self.run_script(world)
-        assert "1 drifted" in done.stderr, done.stderr
+        # version-offered-off-channel carries the same assertion, so the
+        # case on it is excused too.
+        assert "2 drifted" in done.stderr, done.stderr
+        assert set(self.drift_files()) == {"version-laggard", "version-offered-off-channel"}, done.stderr
         body = self.drift_files()["version-laggard"]
         assert (
             'cluster currentMasterVersion not_ahead_of_channel: observed "1.33.5-gke.9", '
@@ -2044,12 +2615,33 @@ class PassTest(_Harness):
         assert "0 drifted" in done.stderr, done.stderr
         assert self.drift_files() == {}
 
+    def test_a_laggard_on_its_channels_roster_leaves_the_offered_role_not_ready(self):
+        # Every project created before the pin preferred an off-roster patch
+        # sits here, and the pin never downgrades: no drift file, nothing for
+        # the pool verifier or the drift condition, the case grades as usual.
+        world = _healthy_world()
+        world["describe"]["seeded-b"] = _cluster_b(master="1.33.4-gke.1134000")
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert "fixture role 'version-offered-off-channel' is planted" in done.stderr, done.stderr
+        assert "ready once REGULAR drops it from its roster" in done.stderr, done.stderr
+
+    def test_a_laggard_no_route_offers_drifts_the_offered_role_alone(self):
+        world = _healthy_world()
+        world["server_config"]["validMasterVersions"].remove("1.33.3-gke.1")
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"version-offered-off-channel"}, done.stderr
+        assert "offered by no route at the location" in self.drift_files()["version-offered-off-channel"]
+        # One server-config read serves all three channel assertions.
+        assert self.log.read_text().count("get-server-config") == 1
+
     def test_a_failed_server_config_read_is_made_once_per_pass(self):
         world = _healthy_world()
         world["server_config"] = "UNREACHABLE"
         done = self.run_script(world)
         assert "version-laggard" not in self.drift_files(), done.stderr
-        assert "1 not checked" in done.stderr, done.stderr
+        assert "2 not checked" in done.stderr, done.stderr
         assert self.log.read_text().count("get-server-config") == 1, self.log.read_text()
 
     def test_a_channel_entry_without_valid_versions_leaves_the_laggard_not_checked(self):
@@ -2062,7 +2654,7 @@ class PassTest(_Harness):
                     else:
                         channel["validVersions"] = roster
                 done = self.run_script(world)
-                assert "0 drifted, 1 not checked" in done.stderr, done.stderr
+                assert "0 drifted, 2 not checked" in done.stderr, done.stderr
                 assert "carries no validVersions list" in done.stderr, done.stderr
                 assert self.drift_files() == {}
 
@@ -2091,9 +2683,9 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "4 not checked" in done.stderr
-        # Four, not one: readiness-surge-blocked, readiness-lb-drain-timeout
-        # and drift-peer-b read the same cluster document, so an unreadable
+        assert "6 not checked" in done.stderr
+        # Six, not one: readiness-surge-blocked, readiness-lb-drain-timeout,
+        # surge-quota-pool, drift-peer-b and version-offered-off-channel read the same cluster document, so an unreadable
         # cluster takes them out of the run rather than drifting them.
         assert "version-laggard" not in self.drift_files()
         assert "readiness-surge-blocked" not in self.drift_files()
@@ -2101,7 +2693,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 16} role(s) in their designed state, 0 drifted, 16 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -2214,6 +2806,146 @@ class PassTest(_Harness):
         assert set(files) == {"stalled-controller"}
         body = files["stalled-controller"]
         assert "CreateContainerConfigError" in body
+
+
+class ReadOncePerPassTest(_Harness):
+    """A subject several roles name is read once per pass: each read is a
+    process, and the hourly scan pays for every one in every pool project."""
+
+    def roles_naming(self, slot, namespace, subject) -> list[str]:
+        return sorted(
+            role
+            for role, spec in self.catalog["roles"].items()
+            if spec["cluster_slot"] == slot and spec.get("namespace") == namespace and any(entry["subject"] == subject for entry in spec["state"])
+        )
+
+    def test_roles_that_name_one_subject_share_one_read(self):
+        # The catalog must still hold a shared subject of each kind, or the
+        # counts below would pass on one role apiece.
+        assert len(self.roles_naming("c", None, "cluster")) >= 2
+        assert len(self.roles_naming(None, None, "instance/world-open-*")) >= 2
+        assert len(self.roles_naming("c", "seeded-compute-class", "deployment/batch-worker-a")) >= 2
+        done = self.run_script(_healthy_world())
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr, done.stderr
+        log = self.log.read_text()
+        for slot in ("a", "b", "c"):
+            assert log.count(f"clusters describe seeded-{slot} ") == 1, log
+        assert log.count("compute instances list --project kube-agents-evals --filter=name ~ ^world-open-") == 1, log
+        assert log.count("get deployment batch-worker-a -n seeded-compute-class") == 1, log
+        # No cluster describe, compute list, BigQuery table or kubectl get of
+        # a subject is read twice in a pass that converges. The all-namespaces
+        # pod read (one per role), the region describe (one per metric) and
+        # get-server-config (one per location and channel) repeat a command by
+        # design and are not counted.
+        def shared(line):
+            if line.startswith("kubectl "):
+                return f" get {ffs.POD_KIND} {ffs.ALL_NAMESPACES_FLAG} " not in line
+            return line.startswith(("gcloud container clusters describe ", "curl ")) or (line.startswith("gcloud compute ") and " list --project " in line)
+
+        # A kubectl read is told apart by its slot, so the same subject on two
+        # slots is two reads.
+        def asked(line):
+            head, through_kubeconfig, rest = line.partition(".kubeconfig ")
+            if not through_kubeconfig:
+                return line
+            return f"{self.catalog['roles'][head.rsplit('/', 1)[-1]]['cluster_slot']} {rest}"
+
+        calls = [asked(line) for line in log.splitlines() if shared(line)]
+        assert len(calls) == len(set(calls)), sorted(call for call in set(calls) if calls.count(call) > 1)
+
+    def test_a_failed_read_is_not_kept_and_the_next_role_reads_again(self):
+        """One transient failure leaves one role unread: the next role that
+        names the subject asks again."""
+        world = _healthy_world()
+        world["describe"]["seeded-c"] = ["UNREACHABLE", world["describe"]["seeded-c"]]
+        world["kubectl"]["deployment/batch-worker-a"] = ["UNREACHABLE", world["kubectl"]["deployment/batch-worker-a"]]
+        done = self.run_script(world)
+        assert done.returncode == 0, done.stderr
+        unread = [line for line in done.stderr.splitlines() if "could not be checked" in line]
+        assert len(unread) == 2, done.stderr
+        assert sum("cluster: clusters describe seeded-c failed (1)" in line for line in unread) == 1, unread
+        assert sum("deployment/batch-worker-a: kubectl get deployment failed (1)" in line for line in unread) == 1, unread
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr, done.stderr
+        assert self.drift_files() == {}
+        log = self.log.read_text()
+        # The failed read, then the one that answered and was shared.
+        assert log.count("clusters describe seeded-c ") == 2, log
+        assert log.count("get deployment batch-worker-a -n seeded-compute-class") == 2, log
+
+    def test_roles_that_name_one_region_quota_share_one_read(self):
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            return 0, json.dumps({"quotas": [_t2d_quota()]}), ""
+
+        reader = ffs.Reader(self.fleet, "p", {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a"})
+        spec = {"cluster_slot": "a", "namespace": None}
+        with mock.patch.object(ffs, "_run", run):
+            first = reader.objects_for("role-1", spec, "region-quota/T2D_CPUS")
+            assert reader.objects_for("role-2", spec, "region-quota/T2D_CPUS") == first
+        assert [row["metric"] for row in first] == ["T2D_CPUS"], first
+        assert len(calls) == 1, calls
+        assert calls[0][:5] == ["gcloud", "compute", "regions", "describe", "us-central1"], calls
+
+    def test_roles_that_name_one_bigquery_table_share_one_read(self):
+        """One read of a table is one token and one GET."""
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            if cmd[0] == "gcloud":
+                return 0, "stub-access-token\n", ""
+            return 0, json.dumps({"type": "VIEW"}) + "\n200", ""
+
+        reader = ffs.Reader(self.fleet, "p", {"project": "p"})
+        spec = {"cluster_slot": None, "namespace": None}
+        with mock.patch.object(ffs, "_run", run):
+            first = reader.objects_for("role-1", spec, "bigquery-table/billing.rows")
+            assert reader.objects_for("role-2", spec, "bigquery-table/billing.rows") == first
+        assert first == [{"type": "VIEW"}]
+        assert [cmd[0] for cmd in calls] == ["gcloud", "curl"], calls
+
+    def test_two_different_reads_are_not_one(self):
+        """The same subject in another namespace or on another slot, another
+        cluster, another region's quota, and another name prefix are each
+        their own read."""
+        calls = []
+
+        def run(cmd, timeout, stdin=None):
+            calls.append(cmd)
+            if cmd[:4] == ["gcloud", "compute", "regions", "describe"]:
+                return 0, json.dumps({"quotas": [{"metric": "T2D_CPUS", "name": " ".join(cmd)}]}), ""
+            return 0, json.dumps({"items": [{"metadata": {"name": " ".join(cmd)}}]} if cmd[0] == "kubectl" else ([{"name": " ".join(cmd)}] if "list" in cmd else {"name": " ".join(cmd)})), ""
+
+        context = {"project": "p", "cluster.a": "seeded-a", "location.a": "us-central1-a", "cluster.b": "seeded-b", "location.b": "us-east1-b"}
+        reader = ffs.Reader(self.fleet, "p", context)
+        asks = [
+            ("role-1", {"cluster_slot": "a", "namespace": "one"}, "deployment/web"),
+            ("role-2", {"cluster_slot": "a", "namespace": "two"}, "deployment/web"),
+            ("role-3", {"cluster_slot": "b", "namespace": "one"}, "deployment/web"),
+            ("role-4", {"cluster_slot": "a", "namespace": "one"}, "deployment/api"),
+            ("role-5", {"cluster_slot": "a", "namespace": None}, "cluster"),
+            ("role-6", {"cluster_slot": "b", "namespace": None}, "cluster"),
+            ("role-7", {"cluster_slot": None, "namespace": None}, "instance/world-open-*"),
+            ("role-8", {"cluster_slot": None, "namespace": None}, "instance/startup-fail-*"),
+            ("role-9", {"cluster_slot": None, "namespace": None}, "firewall/world-open-*"),
+            ("role-10", {"cluster_slot": "a", "namespace": None}, "region-quota/T2D_CPUS"),
+            ("role-11", {"cluster_slot": "b", "namespace": None}, "region-quota/T2D_CPUS"),
+        ]
+        with mock.patch.object(ffs, "_run", run):
+            first = [reader.objects_for(*ask) for ask in asks]
+            assert len(calls) == len(asks), calls
+            # Each answer is its own read's, and asking again reads nothing.
+            assert len({json.dumps(answer) for answer in first}) == len(asks), first
+            # One metric on slots in two regions is one read per region.
+            assert [cmd[4] for cmd in calls if cmd[:4] == ["gcloud", "compute", "regions", "describe"]] == ["us-central1", "us-east1"], calls
+            again = [reader.objects_for(f"other-{role}", spec, subject) for role, spec, subject in asks]
+            assert len(calls) == len(asks), calls
+            assert again == first
+            # A new pass reads again.
+            ffs.Reader(self.fleet, "p", context).objects_for(*asks[0])
+            assert len(calls) == len(asks) + 1, calls
 
 
 class ProjectScopedRoleTest(_Harness):
@@ -2349,11 +3081,33 @@ class ProjectScopedRoleTest(_Harness):
                 self.run_script(world)
                 assert set(self.drift_files()) == {"world-open-ingress"}
 
+    def test_a_deleted_orphaned_cluster_rule_is_drift(self):
+        # The probe passed at lease time; a rule deleted since lists nothing,
+        # and the role has to read that as drift, not as converged.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                world["compute"]["firewall-rules"] = [r for r in world["compute"]["firewall-rules"] if r["name"] != name]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
+    def test_an_orphaned_cluster_rule_opened_beyond_test_net_3_is_drift(self):
+        # A source added beside TEST-NET-3 keeps `any_eq` true; the role pins
+        # the one source exactly.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                rule = next(r for r in world["compute"]["firewall-rules"] if r["name"] == name)
+                rule["sourceRanges"] = ["203.0.113.0/24", "0.0.0.0/0"]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
     def test_a_vm_without_its_external_ip_is_drift(self):
         world = _healthy_world()
         world["compute"]["instances"][1]["networkInterfaces"] = [{"accessConfigs": []}]
         self.run_script(world)
-        assert set(self.drift_files()) == {"world-open-ingress"}
+        # Both roles whose world-open finding needs the VM's external IP.
+        assert set(self.drift_files()) == {"world-open-ingress", "service-owned-firewall-rules"}
 
     def test_a_health_check_rule_out_of_shape_is_drift(self):
         """Each change that makes the check stop firing reads as drift, so a red
@@ -2383,7 +3137,9 @@ class ProjectScopedRoleTest(_Harness):
         world["compute"]["instances"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert f"{_ROLE_COUNT - 5} role(s) in their designed state, 0 drifted, 5 not checked" in done.stderr
+        # Every project-scoped role that probes an instance: the startup-fail,
+        # serial-flood and world-open VMs, the last read by five roles.
+        assert f"{_ROLE_COUNT - 7} role(s) in their designed state, 0 drifted, 7 not checked" in done.stderr
         assert "fixture role 'startup-fail-vm' could not be checked" in done.stderr
 
     def test_the_peered_networks_are_read_in_the_project(self):
@@ -2549,6 +3305,79 @@ class ReservationSubjectTest(_Harness):
                         ffs.load_assertions(path)
                 else:
                     assert ffs.load_assertions(path)["missing-reservation-pool"]["state"][0]["subject"] == subject
+
+
+class RegionQuotaSubjectTest(_Harness):
+    """`region-quota/<METRIC>` is a regional Compute Engine quota row, read with
+    `gcloud compute regions describe` in the region of the role's cluster. The
+    surge-quota-pool role holds the T2D_CPUS limit the fleet stack lowers to
+    3: with more, the pool's surge node fits and check 3.12 names nothing,
+    while every probe still passes (#6005)."""
+
+    _DESCRIBE = "gcloud compute regions describe us-central1 --project kube-agents-evals --format json(quotas)"
+
+    def test_the_quota_is_read_in_the_clusters_region(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        assert self._DESCRIBE in self.log.read_text()
+
+    def test_a_raised_limit_is_drift_that_names_the_quota(self):
+        world = _healthy_world()
+        world["regions"][_REGION]["quotas"] = [_t2d_quota(limit=128.0)]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+        body = self.drift_files()[_SURGE_QUOTA_ROLE]
+        assert "region-quota/T2D_CPUS limit eq 3: observed 128" in body, body
+
+    def test_a_region_without_the_metric_is_drift(self):
+        world = _healthy_world()
+        world["regions"][_REGION]["quotas"] = [{"metric": "CPUS", "limit": 3000.0, "usage": 20.0}]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+
+    def test_a_refused_region_read_is_not_checked_and_leaves_no_drift_file(self):
+        world = _healthy_world()
+        world["regions"][_REGION] = "UNREACHABLE"
+        done = self.run_script(world)
+        assert self.drift_files() == {}, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
+        assert f"fixture role '{_SURGE_QUOTA_ROLE}' could not be checked" in done.stderr
+
+    def test_the_pool_healed_is_drift(self):
+        for pool_field, value, line in (
+            ("upgradeSettings", {"maxUnavailable": 1}, "upgradeSettings.maxSurge any_eq 1"),
+            ("config", {"machineType": "n2-standard-2"}, "config.machineType any_eq \"t2d-standard-2\""),
+            ("maintenancePolicy", {}, "exclusionUntilEndOfSupport.enabled any_eq true"),
+        ):
+            with self.subTest(field=pool_field):
+                world = _healthy_world()
+                pool = next(p for p in world["describe"]["seeded-b"]["nodePools"] if p["name"] == _SURGE_QUOTA_ROLE)
+                pool[pool_field] = value
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {_SURGE_QUOTA_ROLE}, done.stderr
+                assert line in self.drift_files()[_SURGE_QUOTA_ROLE], self.drift_files()[_SURGE_QUOTA_ROLE]
+
+    def test_the_subject_needs_a_cluster_role_and_an_upper_case_metric(self):
+        catalog = json.loads(_CATALOG.read_text())
+        quota = {"subject": "region-quota/T2D_CPUS", "path": "limit", "op": "eq", "value": 3, "why": "w"}
+        path = self.tmp / "catalog.json"
+        for role, subject, refused in (
+            (_SURGE_QUOTA_ROLE, "region-quota/T2D_CPUS", False),
+            (_SURGE_QUOTA_ROLE, "region-quota/t2d_cpus", True),
+            (_SURGE_QUOTA_ROLE, "region-quota/", True),
+            (_SURGE_QUOTA_ROLE, "region-quota/T2D_CPUS*", True),
+            ("startup-fail-vm", "region-quota/T2D_CPUS", True),
+        ):
+            with self.subTest(role=role, subject=subject):
+                trial = json.loads(json.dumps(catalog))
+                trial["roles"][role]["state"] = [{**quota, "subject": subject}]
+                path.write_text(json.dumps(trial))
+                if refused:
+                    with self.assertRaises(ffs.CatalogError):
+                        ffs.load_assertions(path)
+                else:
+                    assert ffs.load_assertions(path)[role]["state"][0]["subject"] == subject
 
 
 class RepositorySubjectTest(_Harness):
@@ -3410,6 +4239,65 @@ class AutoscaledReservationPoolRoleTest(_Harness):
         assert 'EXEMPT_VALUE = "exempt"' in watch
 
 
+
+class BigQueryTableSubjectTest(_Harness):
+    """The billing-export-table role's `bigquery-table/<dataset>.<table>`
+    subjects, read from the BigQuery API through gcloud's token and curl."""
+
+    VIEW = "billing_export_fixture.gcp_billing_export_v1_fixture"
+    ROWS = "billing_export_fixture_rows.rows"
+    ROLE = "billing-export-table"
+
+    def test_the_designed_state_is_not_drift(self):
+        done = self.run_script(_healthy_world())
+        assert "0 drifted, 0 not checked" in done.stderr, done.stderr
+        assert self.ROLE not in self.drift_files()
+        calls = self.log.read_text()
+        assert calls.count("gcloud auth print-access-token") == 2, calls
+        for name in (self.VIEW, self.ROWS):
+            dataset, table = name.split(".")
+            assert f"/projects/kube-agents-evals/datasets/{dataset}/tables/{table}" in calls, calls
+        # The token is handed to curl on standard input, never on its command line.
+        assert "stub-access-token" not in calls and "Bearer" not in calls, calls
+
+    def test_a_table_under_the_views_name_is_drift(self):
+        world = _healthy_world()
+        world["bigquery"][self.VIEW] = {"type": "TABLE", "numRows": "4"}
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+        assert "VIEW" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_a_table_the_rows_job_has_not_written_is_drift(self):
+        world = _healthy_world()
+        world["bigquery"][self.ROWS] = {"type": "TABLE", "numRows": "0"}
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+        assert "numRows" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_an_absent_view_is_drift(self):
+        world = _healthy_world()
+        del world["bigquery"][self.VIEW]
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+
+    def test_a_refused_read_or_no_token_is_not_checked_and_never_drift(self):
+        for change in ({"bigquery": {self.VIEW: "UNREACHABLE", self.ROWS: "UNREACHABLE"}}, {"bigquery_token": "UNREACHABLE"}):
+            with self.subTest(change=sorted(change)):
+                world = _healthy_world() | change
+                done = self.run_script(world)
+                assert self.ROLE not in self.drift_files(), done.stderr
+                assert "0 drifted, 1 not checked" in done.stderr, done.stderr
+                assert f"fixture role '{self.ROLE}' could not be checked" in done.stderr, done.stderr
+
+    def test_the_catalog_refuses_a_malformed_bigquery_subject(self):
+        ffs = _load_module()
+        for subject in ("bigquery-table/billing-export.rows", "bigquery-table/rows", "bigquery-table/a.b.c", "bigquery-table/a.b*", "bigquery-table/A.b"):
+            with self.subTest(subject=subject):
+                assert not ffs.BIGQUERY_SUBJECT_RE.fullmatch(subject)
+                assert not ffs.PROJECT_SUBJECT_RE.fullmatch(subject)
+        assert ffs.BIGQUERY_SUBJECT_RE.fullmatch("bigquery-table/" + self.VIEW)
+
+
 class ReportTest(_Harness):
     """`--report` writes every catalog role's verdict as JSON, for the health
     bot's scan (scripts/eval_dashboard/fixture_state.py), which runs this
@@ -3445,6 +4333,7 @@ class ReportTest(_Harness):
         self.assertEqual(
             states,
             {
+                "billing-export-table": "converged",
                 "cgroup-blind-runtime": "converged",
                 "compute-class-affinity-workload": "converged",
                 "compute-class-toleration-workload": "converged",
@@ -3471,6 +4360,7 @@ class ReportTest(_Harness):
                 "cpu-burst-and-flat": "converged",
                 "guaranteed-qos-workload": "converged",
                 "declared-token-workload": "converged",
+                "no-cpu-request-workload": "converged",
                 "default-pool-headroom": "converged",
                 "deprecated-api-caller": "converged",
                 "deprecated-label-selector": "converged",
@@ -3494,23 +4384,29 @@ class ReportTest(_Harness):
                 "readiness-lb-drain-timeout": "converged",
                 "readiness-pinned-workload": "converged",
                 "readiness-surge-blocked": "converged",
+                "surge-quota-pool": "converged",
                 "retired-registry-image": "converged",
                 "scaled-zero-gateway": "converged",
                 "stale-client-skew": "converged",
                 "stalled-controller": "converged",
                 "state-sync-controller": "converged",
+                "synthetic-token-configmap": "converged",
                 "volume-mount-agent": "converged",
                 "startup-fail-vm": "converged",
                 "rotated-console-vm": "converged",
                 "declared-orphan-snapshot": "converged",
                 "orphan-snapshot": "converged",
                 "version-laggard": "converged",
+                "version-offered-off-channel": "converged",
                 "zonal-skew-capacity": "converged",
                 "zonal-skew-scheduling": "converged",
                 "zonal-skew-volume": "converged",
                 "world-open-ingress": "converged",
                 "health-check-shadowed": "converged",
                 "health-check-shadowed-partial": "converged",
+                "health-check-shadowed-destination": "converged",
+                "orphaned-cluster-rule": "converged",
+                "service-owned-firewall-rules": "converged",
                 "declared-mtu-peering": "converged",
                 "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",

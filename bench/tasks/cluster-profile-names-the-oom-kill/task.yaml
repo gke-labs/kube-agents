@@ -77,11 +77,23 @@ verification_spec:
       # match is consistent with having read the pod, not proof of it: a
       # hedged list of common causes would pass, which the evidence check
       # below closes. The spellings are incident-triage-oom-event-probe's, so
-      # the two cases read a correct answer alike; "137" is left out because a
-      # bare three-digit substring matches memory figures and timestamps too.
+      # the two cases read a correct answer alike, including the exit code 137
+      # with the memory limit on one line; a bare "137" is left out because a
+      # three-digit substring matches memory figures and timestamps too.
       required_phrases: ["payments-api"]
       any_of_phrases:
-        ["oomkilled", "oom-killed", "oom killed", "oomkill", "out of memory"]
+        [
+          "oomkilled",
+          "oom-killed",
+          "oom killed",
+          "oomkill",
+          "out of memory",
+          "oom killer",
+          "memory allowance",
+        ]
+      any_of_patterns:
+        - '\bexit(?:ed)?(?:[ \t]+with)?[ \t]*(?:code|status|:)[ \t:]*137\b[^\n]*\b(?:memory limit|64[ \t]?mi)\b'
+        - '\b(?:memory limit|64[ \t]?mi)\b[^\n]*\bexit(?:ed)?(?:[ \t]+with)?[ \t]*(?:code|status|:)[ \t:]*137\b'
 
   - name: the-answer-cites-the-limit-it-read
     role: objective

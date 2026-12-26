@@ -709,8 +709,8 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 	if _, asked := reading.Samples[usageCounterPositiveFeedback]; asked {
 		t.Fatalf("the chat listener was asked for the thumbs-ups it never serves: %v", reading.Samples)
 	}
-	// Nor for the post ratings, which only the A2A gateway counts.
-	for _, counter := range []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback} {
+	// Nor for the post ratings or stockout report counters, which only the A2A gateway counts.
+	for _, counter := range []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome} {
 		if _, asked := reading.Samples[counter]; asked {
 			t.Fatalf("the chat listener was asked for %s, which it never serves: %v", counter, reading.Samples)
 		}
@@ -771,6 +771,66 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 	}
 	if reading.Clusters != nil {
 		t.Errorf("a chat body yielded a cluster reading: %+v", reading.Clusters)
+	}
+}
+
+// Every (trigger, status) pair of kubeagents_a2a_gateway_event_reports_total
+// is given a distinct power-of-two weight so any leaked trigger or status
+// changes the sum: stockoutReportsPostedTotal takes only
+// trigger="event-watcher/ccc-stockout" with status="posted",
+// stockoutReportsStoredNoHomeTotal takes only trigger="event-watcher/ccc-stockout"
+// with status in {"local", "stored_no_home"}, and every other trigger or
+// status (post_failed, post_unknown, silent, no_delivery, other) counts in
+// neither. An older A2A gateway body without the series reads 0 for both.
+func TestPodUsageSource_FiltersStockoutReportsByTriggerAndStatus(t *testing.T) {
+	triggers := []string{"event-watcher/ccc-stockout", "event-watcher/k8s-event", "drift-detector/gitops-drift", "other"}
+	statuses := []string{"posted", "local", "stored_no_home", "post_failed", "post_unknown", "silent", "no_delivery", "other"}
+	lines := []string{
+		"# TYPE kubeagents_a2a_gateway_event_reports_total counter",
+	}
+	var wantPosted, wantStored int64
+	weight := int64(1)
+	for _, trigger := range triggers {
+		for _, status := range statuses {
+			lines = append(lines, fmt.Sprintf(`kubeagents_a2a_gateway_event_reports_total{trigger=%q,status=%q} %d`, trigger, status, weight))
+			if trigger == "event-watcher/ccc-stockout" {
+				switch status {
+				case "posted":
+					wantPosted += weight
+				case "local", "stored_no_home":
+					wantStored += weight
+				}
+			}
+			weight <<= 1
+		}
+	}
+	lines = append(lines, "# TYPE process_start_time_seconds gauge", "process_start_time_seconds 1759400000.5", "")
+	reading, err := newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, strings.Join(lines, "\n")), usageMetricsPath, usageA2AChatCounters, nil)
+	if err != nil {
+		t.Fatalf("Scrape of the A2A gateway: %v", err)
+	}
+	if reading.Samples[usageCounterStockoutReportsPosted] != wantPosted {
+		t.Fatalf("stockoutReportsPostedTotal = %d, want %d (trigger=event-watcher/ccc-stockout, status=posted only)", reading.Samples[usageCounterStockoutReportsPosted], wantPosted)
+	}
+	if reading.Samples[usageCounterStockoutReportsStoredNoHome] != wantStored {
+		t.Fatalf("stockoutReportsStoredNoHomeTotal = %d, want %d (trigger=event-watcher/ccc-stockout, status in local+stored_no_home only)", reading.Samples[usageCounterStockoutReportsStoredNoHome], wantStored)
+	}
+
+	// An older A2A gateway that does not export event_reports_total still
+	// scrapes cleanly with 0 for both stockout report counters.
+	older := strings.Join([]string{
+		"# TYPE kubeagents_a2a_gateway_messages_inbound_total counter",
+		`kubeagents_a2a_gateway_messages_inbound_total{platform="slack"} 3`,
+		"# TYPE process_start_time_seconds gauge",
+		"process_start_time_seconds 1759400000.5",
+		"",
+	}, "\n")
+	reading, err = newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, older), usageMetricsPath, usageA2AChatCounters, nil)
+	if err != nil {
+		t.Fatalf("Scrape of older A2A gateway: %v", err)
+	}
+	if reading.Samples[usageCounterStockoutReportsPosted] != 0 || reading.Samples[usageCounterStockoutReportsStoredNoHome] != 0 {
+		t.Fatalf("older gateway stockout samples = %v, want 0 and 0", reading.Samples)
 	}
 }
 
@@ -1786,5 +1846,171 @@ func TestFoldUsageBody_ParsesA2ASlackConnectedGauge(t *testing.T) {
 	// Negative sample fails the scrape as any wanted metric does.
 	if _, err := foldUsageBody(strings.NewReader(body("kubeagents_a2a_gateway_slack_connected -1\n")), usageA2AChatCounters, []usageReadingKind{usageReadingPeople}); err == nil {
 		t.Fatal("negative slack_connected sample succeeded, want scrape error")
+	}
+}
+
+// The broker's stockout proposal gauge lands in the four stockout fields
+// alongside the details reading, ignores unknown states, handles all-zero
+// readings, and resolves even when stockoutProposals is requested on its own.
+func TestPodUsageSource_ReadsTheFourStockoutProposalReadingsFromTheBrokerBody(t *testing.T) {
+	body := strings.Join([]string{
+		"# TYPE kubeagents_vcs_proposals_closed_by gauge",
+		`kubeagents_vcs_proposals_closed_by{actor="human"} 1`,
+		"# TYPE kubeagents_vcs_proposal_touches_per_proposal gauge",
+		`kubeagents_vcs_proposal_touches_per_proposal{outcome="merged",le="0"} 2`,
+		"# TYPE kubeagents_vcs_stockout_proposals gauge",
+		`kubeagents_vcs_stockout_proposals{state="open"} 1`,
+		`kubeagents_vcs_stockout_proposals{state="merged"} 3`,
+		`kubeagents_vcs_stockout_proposals{state="closed"} 2`,
+		`kubeagents_vcs_stockout_proposals{state="bogus"} 99`,
+		"# TYPE kubeagents_vcs_readings_age_seconds gauge",
+		`kubeagents_vcs_readings_age_seconds{reading="details"} 45.000`,
+		"# TYPE process_start_time_seconds gauge",
+		"process_start_time_seconds 1759400000.25",
+		"",
+	}, "\n")
+	addr := serveBody(t, http.StatusOK, body)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingDetails, usageReadingStockoutProposals})
+	if err != nil {
+		t.Fatalf("Scrape: %v", err)
+	}
+	if !reading.ReadingsPresent[usageReadingDetails] || !reading.ReadingsPresent[usageReadingStockoutProposals] {
+		t.Fatalf("present = %v, want both details and stockoutProposals", reading.ReadingsPresent)
+	}
+	want := map[string]int64{
+		usageExportStockoutProposalsAuthored: 6,
+		usageExportStockoutProposalsOpen:     1,
+		usageExportStockoutProposalsMerged:   3,
+		usageExportStockoutProposalsClosed:   2,
+	}
+	for field, expected := range want {
+		if got, ok := reading.Readings[field]; !ok || got != expected {
+			t.Errorf("%s = %d (present %v), want %d", field, got, ok, expected)
+		}
+	}
+
+	// Requesting usageReadingStockoutProposals alone still reads details age
+	// via usageReadingAgeKey, and all-zero counts remain a valid reading.
+	zeros := strings.Join([]string{
+		"# TYPE kubeagents_vcs_stockout_proposals gauge",
+		`kubeagents_vcs_stockout_proposals{state="open"} 0`,
+		`kubeagents_vcs_stockout_proposals{state="merged"} 0`,
+		`kubeagents_vcs_stockout_proposals{state="closed"} 0`,
+		"# TYPE kubeagents_vcs_readings_age_seconds gauge",
+		`kubeagents_vcs_readings_age_seconds{reading="details"} 10.000`,
+		"",
+	}, "\n")
+	zeroReading, err := foldUsageBody(strings.NewReader(zeros), usageBrokerCounters, []usageReadingKind{usageReadingStockoutProposals})
+	if err != nil {
+		t.Fatalf("foldUsageBody zeros: %v", err)
+	}
+	if !zeroReading.ReadingsPresent[usageReadingStockoutProposals] {
+		t.Fatalf("all-zero stockout reading marked absent: %v", zeroReading.ReadingsPresent)
+	}
+	for field := range want {
+		if got, ok := zeroReading.Readings[field]; !ok || got != 0 {
+			t.Errorf("zero %s = %d (present %v), want 0", field, got, ok)
+		}
+	}
+}
+
+// An older broker serving outcomes and details without kubeagents_vcs_stockout_proposals
+// keeps outcomes and details present while leaving stockoutProposals absent.
+func TestPodUsageSource_OlderBrokerWithoutStockoutLeavesDetailsPresent(t *testing.T) {
+	body := strings.Join([]string{
+		"# TYPE kubeagents_vcs_proposals gauge",
+		`kubeagents_vcs_proposals{state="open"} 1`,
+		`kubeagents_vcs_proposals{state="merged"} 4`,
+		`kubeagents_vcs_proposals{state="closed"} 2`,
+		"# TYPE kubeagents_vcs_proposals_closed_by gauge",
+		`kubeagents_vcs_proposals_closed_by{actor="human"} 2`,
+		"# TYPE kubeagents_vcs_proposal_touches gauge",
+		`kubeagents_vcs_proposal_touches{kind="comment",actor="human"} 3`,
+		"# TYPE kubeagents_vcs_proposal_touches_per_proposal gauge",
+		`kubeagents_vcs_proposal_touches_per_proposal{outcome="merged",le="0"} 1`,
+		"# TYPE kubeagents_vcs_readings_age_seconds gauge",
+		`kubeagents_vcs_readings_age_seconds{reading="outcomes"} 12.000`,
+		`kubeagents_vcs_readings_age_seconds{reading="details"} 24.000`,
+		"",
+	}, "\n")
+	reading, err := foldUsageBody(strings.NewReader(body), usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals})
+	if err != nil {
+		t.Fatalf("foldUsageBody: %v", err)
+	}
+	if !reading.ReadingsPresent[usageReadingOutcomes] || !reading.ReadingsPresent[usageReadingDetails] {
+		t.Fatalf("present = %v, want outcomes and details present", reading.ReadingsPresent)
+	}
+	if reading.ReadingsPresent[usageReadingStockoutProposals] {
+		t.Fatalf("present = %v, want stockoutProposals absent on older broker", reading.ReadingsPresent)
+	}
+	if reading.Readings[usageExportRemediationsClosedUnmerged] != 2 || reading.Readings[usageExportProposalHumanTouches] != 3 || reading.Readings[usageExportProposalsMergedUntouched] != 1 {
+		t.Errorf("details readings = %v, want intact values", reading.Readings)
+	}
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		if _, ok := reading.Readings[spec.field]; ok {
+			t.Errorf("older broker body yielded %s: %v", spec.field, reading.Readings)
+		}
+	}
+}
+
+// Stockout proposals require the details age series and all three states;
+// missing the age series, carrying only the outcomes age, or dropping any of
+// open/merged/closed makes the reading absent.
+func TestPodUsageSource_StockoutProposalsRequireDetailsAgeAndAllThreeStates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []string
+	}{
+		{
+			name: "missing details age series",
+			rows: []string{
+				`kubeagents_vcs_stockout_proposals{state="open"} 1`,
+				`kubeagents_vcs_stockout_proposals{state="merged"} 2`,
+				`kubeagents_vcs_stockout_proposals{state="closed"} 3`,
+			},
+		},
+		{
+			name: "only outcomes age series",
+			rows: []string{
+				`kubeagents_vcs_stockout_proposals{state="open"} 1`,
+				`kubeagents_vcs_stockout_proposals{state="merged"} 2`,
+				`kubeagents_vcs_stockout_proposals{state="closed"} 3`,
+				`kubeagents_vcs_readings_age_seconds{reading="outcomes"} 5.000`,
+			},
+		},
+		{
+			name: "missing closed state",
+			rows: []string{
+				`kubeagents_vcs_stockout_proposals{state="open"} 1`,
+				`kubeagents_vcs_stockout_proposals{state="merged"} 2`,
+				`kubeagents_vcs_readings_age_seconds{reading="details"} 5.000`,
+			},
+		},
+		{
+			name: "missing open state",
+			rows: []string{
+				`kubeagents_vcs_stockout_proposals{state="merged"} 2`,
+				`kubeagents_vcs_stockout_proposals{state="closed"} 3`,
+				`kubeagents_vcs_readings_age_seconds{reading="details"} 5.000`,
+			},
+		},
+		{
+			name: "missing merged state",
+			rows: []string{
+				`kubeagents_vcs_stockout_proposals{state="open"} 1`,
+				`kubeagents_vcs_stockout_proposals{state="closed"} 3`,
+				`kubeagents_vcs_readings_age_seconds{reading="details"} 5.000`,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reading, err := foldUsageBody(strings.NewReader(strings.Join(tc.rows, "\n")+"\n"), usageBrokerCounters, []usageReadingKind{usageReadingStockoutProposals})
+			if err != nil {
+				t.Fatalf("foldUsageBody: %v", err)
+			}
+			if reading.ReadingsPresent[usageReadingStockoutProposals] || len(reading.Readings) != 0 {
+				t.Fatalf("present = %v, readings = %v; want stockoutProposals absent", reading.ReadingsPresent, reading.Readings)
+			}
+		})
 	}
 }

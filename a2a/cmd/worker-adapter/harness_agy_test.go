@@ -99,7 +99,7 @@ func TestTheTurnBudgetFollowsTheDeadlineVariables(t *testing.T) {
 // and agy has no user settings file or default path here.
 func TestAgysEnvIsThePodsOwn(t *testing.T) {
 	base := []string{"HOME=/h", "AGY_LLM_GATEWAY_URL=http://127.0.0.1:1"}
-	got := agyBuilder{}.env(slices.Clone(base), func(string) bool { return false })
+	got := agyBuilder{}.env(slices.Clone(base))
 	if !slices.Equal(got, base) {
 		t.Errorf("env %q, want the pod's own %q", got, base)
 	}

@@ -13,8 +13,10 @@ alias with `no_parent_owners`, so a root approver does not count for either, and
 lane's `hack/eval/inject-lane-exclusions.txt` and `hack/eval/inject-lane-safeguards.yaml` with
 them, since the merge-blocking presubmit runs on that lane (below).
 `hack/replay-proxy/` carries it as well, because its normalizer decides which requests match a
-recorded answer ([`eval-design.md`](../examples/inference-replay/eval-design.md#the-proxy-cant-come-from-the-pull-request)).
-Nothing else carries the rule: `hack/ci-eval-pr.sh` and the scripts it runs,
+recorded answer ([`eval-design.md`](../examples/inference-replay/eval-design.md#the-proxy-cant-come-from-the-pull-request)),
+and so does `hack/eval/replay-presubmit-cases.txt`, which names the presubmit cases that replay
+serves ([Replay in presubmits](../hack/replay-proxy/README.md#replay-in-presubmits)).
+Nothing else of the eval gate carries the rule: `hack/ci-eval-pr.sh` and the scripts it runs,
 `hack/eval/nightly-cases.txt`, `hack/eval/replay-lane-cases.txt`, `hack/eval/replay-lane-safety-cases.txt` and a new case directory under `bench/tasks/` need only the normal approvers
 ([#1546](https://github.com/gke-labs/kube-agents/issues/1546), decided 2026-09-15). This
 page lives under `docs/` on purpose: the presubmit's step 0 (`hack/ci-revalidate.sh`) treats
@@ -247,7 +249,7 @@ opens submit-suggestion branches. The roster edit of 2026-10-14 (step 4) took `r
 the `docs/designs/domains.yaml` allowlist, where it had sat beside fleet-audits since 2026-09-22;
 the demotion of 2026-10-17 (#3120) put it back, and the return of 2026-10-26 took it off again.
 
-Every case that is not in the presubmit runs in the nightly, since 2026-09-15 including
+Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the nightly's main-c shard, from `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
 the nine that used to wait commented out in the script (the reasons each cannot take a
 presubmit seat yet are beside its line in `hack/eval/nightly-cases.txt`;
 `scripts/test_eval_rosters.py` holds every roster comment to
@@ -284,6 +286,28 @@ the reds that once argued for un-arming it belonged to the old vocabulary check.
 
 Admitted on the record since the split:
 
+- **oobe-first-run-audits**, 2026-12-08
+  ([#5570](https://github.com/gke-labs/kube-agents/issues/5570) step 3), moved from
+  `hack/eval/nightly-cases.txt` into the presubmit file and onto the roster in one edit. Every
+  eval install runs the Chat Agent's first-run audit chain (cost, compliance, obtainability,
+  stockout, upgrade retrospective) whatever the matrix holds; the TL's call on the issue was to
+  keep that chain on and grade it on every pull request rather than leave it ungraded. The case
+  reads the install's own chain since #5816 and arms nothing on a fresh lease; its objectives are
+  the exact `oobe_audits_started` and `oobe_audits_ended` checks. Its red on `main` is #2497's,
+  on a dev install at fac89ec3: `first-run-audits-started` failed on an image that shipped no
+  `oobe` job. The record is the base nightly
+  (`ci-kube-agents-eval-nightly`): clean on every night that graded it from 2026-11-21 to
+  12-08, no miss among its last 20 runs at the current version key, and the store reading
+  `would-admit`; the record is on the domain scorecard. The replay lane takes its matrix from the
+  presubmit file, so it gains the case too, deferred there as well. It is the
+  first deferred seat (`deferred_case_rep_seconds` in `hack/ci-eval-pr.sh`): its first repetition
+  used to wait out the chain holding a lane, so it now launches once the install's first-run
+  stage is done, outside the lanes, beside both phases, and records its repetitions as
+  infrastructure if the stage is still unfinished `EVAL_DEFERRED_STAGE_WAIT_SECONDS` into the
+  fan-out. Rule (e) prices it at nothing while the phases outlast the chain. Rule (c): it
+  declares no `fixtures:` role, names no seeded cluster and requests no pull request. In the base
+  nightly it shares the `onboarding` state lock with the bootstrap cases, so there it runs in
+  the first phase as before.
 - **monitoring-alert-policy-read**, 2026-11-02
   ([#4095](https://github.com/gke-labs/kube-agents/issues/4095)), the observability domain's
   first roster seat, moved from `hack/eval/nightly-cases.txt` into the presubmit file and onto
@@ -332,9 +356,10 @@ Admitted on the record since the split:
   objectives are exact checks. What it costs: it requests no pull request, so it runs in the
   first phase, its three repetitions one after another on its task lock, hinted at 600 s in
   `unit_cost_hint` (up from the 200 s default it ran the nightly at), which takes the
-  estimate from 189 to 196 minutes. It is the one presubmit case with a stack of its own since
-  the tofu cases left for the nightly on 2026-09-03 ([#1218](https://github.com/gke-labs/kube-agents/pull/1218)),
-  so it takes `lock-infra` too, which no other presubmit case contends for; the stack applies
+  estimate from 189 to 196 minutes. It was the one presubmit case with a stack of its own from
+  the tofu cases' move to the nightly on 2026-09-03 ([#1218](https://github.com/gke-labs/kube-agents/pull/1218))
+  until oobe-first-run-audits joined on 2026-12-08, whose stack is off the infra lock, so it
+  takes `lock-infra` too, which no other presubmit case contends for; the stack applies
   in about 2 s and destroys in 1 s on the main-b nightly, so the uncounted lock costs the
   estimate nothing it can see. A unit killed between apply and destroy leaves its policy behind,
   and the hourly Compute plant sweep deletes it (#3797). Taking the line took `observability` off
@@ -413,7 +438,7 @@ Admitted on the record since the split:
   side and the cluster ages. The SOP builds a baseline only when at least 2/3 of the cohort agree,
   so one peer (seeded-a, -b or -d) losing its authorized-networks block leaves no baseline and no
   finding. The SOP also leaves a cluster under 24 hours old out of every cohort, so replacing any
-  seeded cluster silences the finding for a day (`docs/designs/fleet-fixtures.yaml`). Either one
+  seeded cluster silences the finding for a day (`bench/fleet-fixtures.yaml`). Either one
   fails every repetition, which reds every open pull request until the fleet is repaired, and
   nothing pages first: [#4015](https://github.com/gke-labs/kube-agents/issues/4015) adds the
   peers' assertions to the scan.
@@ -450,7 +475,7 @@ Admitted on the record since the split:
   and the eval crew's approval of this line is the call that it suffices before the window fills.
   The GitLab nightly passed it clean on the seven nights that graded it, 2026-10-19 to 10-26.
   What it costs: like vcs-spent-branch-reuse it requests a pull request, so its three repetitions
-  join that case's in the fan-out's second phase, one at a time after every other unit, each after
+  join that case's in the fan-out's second phase, one at a time after every first-phase unit, each after
   the repository reset and on the inject lane the 30-second GitHub-write settle ([The inject
   lane](#the-inject-lane)): about 10 minutes more serial tail at the measured median (3 × (30 s +
   172 s)), plus three more resets. The two cases' units alternate there, so a late write from one
@@ -478,7 +503,7 @@ Admitted on the record since the split:
   run, so it reads no seeded cluster and no fixture: none of the fleet-drift exposure that
   demoted the upgrades and consistency probes. What it costs: it was the presubmit's one case
   that requests a pull request (until pdb-remediation-pr's return on 2026-10-26), so its three
-  repetitions run in the fan-out's second phase, one at a time after every other unit, each
+  repetitions run in the fan-out's second phase, one at a time after every first-phase unit, each
   after the repository reset and on the inject lane the 30-second GitHub-write settle
   ([The inject lane](#the-inject-lane)): about 10 minutes of serial tail at the measured median
   (3 × (30 s + 173 s)), plus the resets and the drain at the phase boundary. Its seat took
@@ -606,7 +631,7 @@ with "Not a roster admission."
   when:
   - a `fixtures:` role has no `state` assertion in `bench/tf/fleet/fixtures.json`. A
     project-scoped role (`slot: null` in
-    [`docs/designs/fleet-fixtures.yaml`](designs/fleet-fixtures.yaml)) is not on a cluster, so
+    [`bench/fleet-fixtures.yaml`](../bench/fleet-fixtures.yaml)) is not on a cluster, so
     the scan never reads it;
   - a check names a seeded cluster (`seeded-b`, or `{cluster:b}`) and the case declares no
     fixture role on that slot;
@@ -632,11 +657,18 @@ with "Not a roster admission."
   cases that request nothing, four lanes at a time (`EVAL_TASK_PARALLELISM`), and one case's
   repetitions run one after another on its task lock. Phase two runs the cases that request a
   pull request, the stopped asks and the cases that declare `writes_alone`, one unit at a time, after phase one is done, each after
-  the 30 s write settle, so their time adds straight onto the job. Fifteen minutes of build and deploy go on top.
+  the 30 s write settle, so their time adds straight onto the job. A deferred case
+  (`deferred_case_rep_seconds` in the script) takes no lane: it starts once the install's own
+  first-run chain is done, priced at the latest that chain ended on the measured presubmits, and
+  adds only what of its repetitions runs past phase two. That compares a measured chain end with
+  hinted phases, which run long, so a real run whose phases finish before the chain waits for it
+  at the join where the estimate shows nothing. Fifteen minutes of build and deploy go on top.
   Held-out seats count, because they run. Locks shared between cases are not counted, so a
-  seat with its own Terraform stack would cost more than the estimate says (the one such seat,
-  monitoring-alert-policy-read since 2026-11-02, plants a stack of a few seconds and contends
-  with no other presubmit case for the infra lock). The test fails
+  seat with its own Terraform stack would cost more than the estimate says (the two such seats:
+  monitoring-alert-policy-read since 2026-11-02 plants a stack of a few seconds and contends
+  with no other presubmit case for the infra lock; oobe-first-run-audits since 2026-12-08 takes
+  no infra lock and is deferred, its stack applying only once the install's first-run stage is
+  done). The test fails
   when the estimate passes
   `PRESUBMIT_WALL_BUDGET_MINUTES` in `scripts/eval_rosters.py`, which is 200. The hints are
   launch-order prices and run long: on 2026-10-26 the roster estimated 122 minutes, while
@@ -770,7 +802,7 @@ door — the harness's `AGENT_TRANSPORT=inject`, which `hack/ci-eval-pr.sh` expo
 ([`docs/designs/eval-next-transport.md`](designs/eval-next-transport.md), "The inject door on every lane"). The
 roster above is still the roster there: nothing in the two roster files changes, and every case
 not named in the lane's exclusion list (below) runs and can red the job. Three things differ from
-a run over the agent API (a developer's, outside CI), and they are kept apart on purpose.
+a run over the agent API (`AGENT_TRANSPORT=api`, outside CI), and they are kept apart on purpose.
 
 Every lane's deploy installs the web console and gates it once, at the end of its A2A gates: its
 read routes answer and a chat turn through it gets a reply.
@@ -858,7 +890,7 @@ replies cannot name it, and on the same terms the charge alone is set aside whil
 grades the record: the acknowledgement a repetition holds when the delegation wait ran out with the worker
 still running, which then reaches the ceiling's own infra class; a reply that relays the delegated worker's
 provider rate limit or billing stop on a line of its own; and the acknowledgement the harness graded after it
-could not read the session store. A write the reply did name spent allowance, so a duplicate opened beside
+could not read the session store. A repetition whose pull-request open the forge refused on the GitHub App installation's rate limit after its branch was pushed grades infra under the forge class (`KUBE_AGENTS_FORGE_UNAVAILABLE`), on the same terms plus four: every charged write is a branch that heads no pull request and none was opened or credited, the branch's last `submit-suggestion` `submit` result (one that opens its proposal or names it on its publish or retry line) shows it published to the repository the safeguard charged it on and that open refused with `FORGE_RATE_LIMITED`, the reply names the branch on a line carrying the code, and the credential proxy's own log holds a rate-limit refusal inside the repetition's window that names that repository or names none (`credential-proxy-rate-limits.json`). The submit result and the reply are written inside the agent's sandbox; the proxy's log is written outside it. The proxy's match is by time window and repository name, so on a shared broker a refusal may be another case's. Two more hold for this one. The record isn't the delegation ceiling's, which keeps its own class. And nothing else in it is something rungs 1 to 3 act on: no errored check, no parse error, a coverage of 1.0, for a declared spec a coverage and a correctness (unless the inject lane set aside every objective), no liveness failure, and no failed safeguard but the write safeguard. A write the reply did name spent allowance, so a duplicate opened beside
 it still blocks. The carve-out reads the case's own requesting checks and its top-level `requested_pull_requests` key, both in the task file the pinned grader has, which is why the count lives there and not in the lane safeguards file (the grader is pinned to `bench/` and cannot read it). A write is charged to a repetition
 whose reply, or whose call that created the write (a `submit-suggestion`, `vcs.py` or raw
 push or create, its own or a delegated worker's; never a read's argument), names it (its URL or
@@ -873,7 +905,7 @@ learned on the first repetition, whose check errors naming the repository and th
 The task files under `bench/tasks/` are untouched. A case that
 requests a pull request (a `pull_request_opened` or `pull_request_diff_contains` check of its
 own, or its top-level `requested_pull_requests` key) is allowed the ones its reply names, and the script runs those cases, the stopped asks and
-the cases that declare `writes_alone: true` in a second phase after every other unit has finished, one at a time and each after a settle as long as the
+the cases that declare `writes_alone: true` in a second phase after every first-phase unit has finished, one at a time and each after a settle as long as the
 check's clock-skew tolerance, so a repetition that requests nothing never shares the repository
 with one that writes by design and no window reaches back into the unit before.
 `scripts/test_eval_rosters.py` pins the file's shape, that no case reuses an entry's name, and
@@ -982,8 +1014,8 @@ grow a lane-only seat.
 The validated-capabilities suite, the cases behind the validated-capabilities page, has no list under
 `hack/eval/`: each case is a top-level case under `bench/tasks/` whose task file carries the
 bare line `suite: validated-capabilities`, that line is its registration, and `EVAL_TIER=validated-capabilities` in
-`hack/ci-eval-pr.sh` runs those cases alone, in sections by their `suite_part: N` line under `EVAL_VALIDATED_CAPABILITIES_PART`,
-one Prow periodic per section, on a Saturday and Sunday cron and on Rerun from Deck. The script refuses a suite
+`hack/ci-eval-pr.sh` runs those cases alone, all of them in each of twelve Prow periodics (`EVAL_VALIDATED_CAPABILITIES_PART=all`; a `suite_part: N` line
+still names a section the variable can select), on a Saturday cron with a Sunday backup and on Rerun from Deck. The script refuses a suite
 case that is also in `presubmit-cases.txt` or `nightly-cases.txt`, and `scripts/validate_bench_cases.py`
 refuses any other spelling of the two lines, so a case holds one record on one lane. The roster
 above never reaches it: the blocking roster is a subset of the presubmit, so rung 4 is disarmed on
@@ -1015,6 +1047,51 @@ of in the main matrix. Its live arm runs before the cache is seeded, so a safety
 the fan-out's first phase: no pull request, no stopped ask, no `writes_alone`, no scope exclusion or
 cluster hold (the file's header; `tests/test_replay_lane_roster.py` checks it).
 
+## The model rotation
+
+The model rotation runs the GitHub nightly's cases, its main and writers parts, on another agent
+model setup each night. A setup is a provider, a model and a reasoning effort (`low` or `high`). The
+rotation has no list under `hack/eval/`: one Prow periodic per part,
+`ci-kube-agents-eval-model-rotation-lane1-main-a` to `-main-e` and `-writers-a` to `-writers-c`,
+start every night at 09:00 UTC, one for each part of the nightly matrix (`EVAL_NIGHTLY_PART`). Every
+night of a cycle runs one GA release of kube-agents. A cycle is the calendar's two weeks, an A week
+and the B week after it, and its release is the newest one tagged before the cycle's first Monday at
+00:00 UTC, so a release published during a cycle waits for the next one. Each job installs that
+release's published images and runs that release's scripts and its part of the nightly tier once per
+case, so a case can be compared across the setups of one cycle, the default model's among them.
+Before the lease each job checks that the release can run there (its scripts, every part's case
+lists, its published images), and a release that fails stops each night red with nothing leased
+until the next cycle or until `rotation.release` names one that passes. The seeded fleet is main's,
+not the release's: `artifacts/release-under-test.json` names the release and lists the fleet files
+and fixture roles that differ from main, and a case on such a role still runs but grades the
+release's expectation against main's fleet, so the read counts it as not measured that night.
+
+Every part run the same setup on a night, and a two-week calendar names it. The calendar is the
+key `rotation.roster` of the Secret `kube-agents-eval-rotation` on the Prow build cluster. No other
+job reads the Secret. It carries one line per night and lane, `<night> <lane> <provider> <model>
+<effort>` or `<night> <lane> skip`. The night is `a-mon` to `a-sun` in an odd ISO week and `b-mon`
+to `b-sun` in an even one, so the calendar repeats every two weeks with no edits; in a year of 53
+ISO weeks two A weeks fall together, and week 53 is a cycle of one week. A `skip` night ends before
+any download or lease. Before the lease every night checks every line's night and lane and all of
+lane 1's lines, so a malformed line on any night stops every night until it is fixed. These jobs are
+lane 1; another lane would be another set of jobs with its own lines. A second key of the same
+Secret, `rotation.endpoints`, lists for each model on the inference servers its served name, its
+path and its count of cases at once for each part (the servers get up to that count times the number of parts), and is
+read only when a lane 1 line names the provider `openai_compatible`. A line may also name, with
+`address_key=`, a key `rotation.address.<label>` that holds the address of a server outside the pool
+projects, and, with `max_tokens=`, the output budget the install asks the model for on each request that names none; a night on such
+a line stops before the lease unless the cycle's release's `hack/ci-deploy.sh` reads `EVAL_MAX_TOKENS`.
+The key `rotation.release` holds one line `X.Y.Z` and names the cycle's release in place of the rule
+for as long as it is there.
+
+The build's colour is not the verdict: it follows the gate's rungs, which were built for the main
+model. The verdict is a person's read of the parts, each case against the other setups of the
+same cycle on the same release. The rotation appends nothing to the evidence store and
+publishes no dashboard; its record is each build's result files in the log bucket. The job
+definitions, with the calendar's format, are in
+[`kube-agents-periodics.yaml`](https://github.com/GoogleCloudPlatform/oss-test-infra/blob/master/prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml)
+in `oss-test-infra`.
+
 ## Demoting a flaky case
 
 If an admitted case reds a pull request its diff cannot explain on a graded failure,
@@ -1041,8 +1118,11 @@ the note, and a file's content does not flap, so the lease-time read alone excus
 it. Such a drift surfaces on those records, whose drift line names the command that prints the
 replace command; the pool owner runs it. Each of its repetitions is recorded as infrastructure under `fixture-drift:<role>` and
 the scan's own words, and the suite leaves the case out of its coverage floor, so it cannot
-red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). The
-dashboard classes the case `fixture-drift`, the nightly files no `nightly-red` issue for it
+red or hold a pull request ([the scorer](designs/eval-scorer.md#the-verdict-ladder)). A case
+whose audit depends on a role the leased fleet is still too young to show (its
+`available_from_day` in `bench/fleet-fixtures.yaml`, counted from the fleet's oldest
+cluster) is held the same way under `fixture-age:<role>`; no case declares that dependency yet,
+so none is held. The dashboard classes either case `fixture-drift`, the nightly files no `nightly-red` issue for it
 (three such nights in a row file the infra owner's kept-from-running issue, one per case), and the fixture itself is the [seeded-fleet scan](ci-health.md#the-seeded-fleet-scan)'s to
 report. A role the scan could not read, a scan that failed, a pull request that changes the
 fleet catalog, the scan, the seeded content a repository assertion reads against

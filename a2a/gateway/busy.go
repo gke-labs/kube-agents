@@ -96,7 +96,7 @@ func (g *Gateway) showBusy(rec *SessionRecord, taskID string, ahead int) {
 	g.mu.Unlock()
 	if !lineStillSubmitted(rs) {
 		g.log.Info("busy notice skipped: the status line is already past submitted",
-			"conversation", rec.Key, "taskId", taskID)
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(active.CorrelationID))
 		return
 	}
 	stop := taskID
@@ -107,7 +107,7 @@ func (g *Gateway) showBusy(rec *SessionRecord, taskID string, ahead int) {
 		rs.lastLine = line
 		rs.busyShown = true
 		g.log.Info("busy notice shown on the status line",
-			"conversation", rec.Key, "taskId", taskID, "ahead", ahead)
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(active.CorrelationID), "ahead", ahead)
 	}
 }
 
@@ -160,7 +160,7 @@ func (g *Gateway) fixedRouteAhead(ctx context.Context, rec *SessionRecord, backe
 	n, err := g.fixedRouteBacklog(ctx, taskID)
 	if err != nil {
 		g.log.Warn("busy count failed; no busy notice for this turn",
-			"conversation", rec.Key, "err", err)
+			"conversation", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 		return 0, false
 	}
 	return n, n >= g.busyNoticeAt()
@@ -253,7 +253,7 @@ func (g *Gateway) busyTaskLeftOut(ctx context.Context, tasks *busyTasksStream, a
 	empty, final, err := tasks.readTask(ctx, addressee, active.TaskID)
 	if err != nil {
 		g.log.Warn("busy count: stream read failed; counting the task",
-			"taskId", active.TaskID, "err", err)
+			lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	return final || noFirstEventPastGrace(active, empty, g.cfg.FirstEventGrace, now)
@@ -288,8 +288,10 @@ func (b *busyTasksStream) handle(ctx context.Context) (jetstream.Stream, error) 
 // either subject in the retention window, the question the replay answers
 // with TaskNotFound; any message the replay would fold is a message here.
 // final is a terminal status as the newest message on either: the executor
-// writes nothing after its terminal, and the supervisor subject
-// carries only terminals. An error is the read failing, not the subjects
+// writes nothing after its terminal, and the supervisor subject carries
+// only terminals and the dispatcher's hold notice, which says the task is
+// queued and so counts as nothing here, as the replay doesn't count it
+// (#4362). An error is the read failing, not the subjects
 // being empty. A five-token supervisor message the cutoff refuses on a
 // profile's addressee is not read here, as the replay does not fold it.
 func (b *busyTasksStream) readTask(ctx context.Context, addressee, taskID string) (empty, final bool, err error) {
@@ -301,10 +303,15 @@ func (b *busyTasksStream) readTask(ctx context.Context, addressee, taskID string
 	if err != nil {
 		return false, false, err
 	}
+	empty = true
 	for _, h := range heads {
+		if lib.IsDispatcherHoldNoticeOn(h.Subject, h.Data) {
+			continue
+		}
+		empty = false
 		final = final || isFinalStatus(h.Data)
 	}
-	return len(heads) == 0, final, nil
+	return empty, final, nil
 }
 
 // isFinalStatus reports whether data is a status-update envelope marked

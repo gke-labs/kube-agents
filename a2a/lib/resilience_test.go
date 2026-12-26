@@ -11,7 +11,9 @@ package lib
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +21,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 )
 
 // logCapture is a slog.Handler that records formatted lines for assertions.
@@ -72,16 +76,17 @@ func (l *logCapture) String() string {
 // transient path (NR-1): the same client object rides it out, nothing is
 // rebuilt. NR-3's log evidence is asserted on the way.
 func TestAssertion19_SurvivesServerRestart(t *testing.T) {
-	dir := t.TempDir()
-	s1 := runJetStreamServer(t, -1, dir, nil)
-	port := serverPort(s1)
-	url := clientURL(s1)
+	t.Parallel()
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "r19", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
+	s1 := bustest.Start(t, o)
+	url := s1.ClientURL()
 	provisionTasksStream(t, url)
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, url, WithName("survivor"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, url, WithName("survivor"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -111,13 +116,15 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 	pub("env-r19-before")
 	waitFor(t, 5e9, "pre-restart delivery", func() bool { return col.count() == 1 })
 
-	// Transport-level kill: no drain, no lame duck; every connection drops.
+	// A server stop with no lame duck: every connection drops.
 	s1.Shutdown()
-	s1.WaitForShutdown()
+	release := holdPort(t, o.Port)
 	waitFor(t, 10e9, "disconnect logged", func() bool { return capture.contains("nats disconnected") })
 
-	s2 := runJetStreamServer(t, port, dir, nil)
-	t.Cleanup(s2.Shutdown)
+	// The same client port and store dir, so the client reconnects to the
+	// server it knew and finds its stream and consumer there.
+	release()
+	bustest.Restart(t, o, s1)
 
 	waitFor(t, 15e9, "reconnect logged", func() bool { return capture.contains("nats reconnected") })
 	pub("env-r19-after")
@@ -136,16 +143,17 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 // the restarted server accepts it, racing the consumer's reconnect; whichever
 // side wins the race, the consumer must deliver it.
 func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
-	dir := t.TempDir()
-	s1 := runJetStreamServer(t, -1, dir, nil)
-	port := serverPort(s1)
-	url := clientURL(s1)
+	t.Parallel()
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "a20", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
+	s1 := bustest.Start(t, o)
+	url := s1.ClientURL()
 	provisionTasksStream(t, url)
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, url, WithName("a20"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, url, WithName("a20"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -182,14 +190,16 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 	waitFor(t, 5e9, "pre-restart delivery", func() bool { return col.count() == 3 })
 
 	s1.Shutdown()
-	s1.WaitForShutdown()
+	release := holdPort(t, o.Port)
 	waitFor(t, 10e9, "disconnect logged", func() bool { return capture.contains("nats disconnected") })
 
-	s2 := runJetStreamServer(t, port, dir, nil)
-	t.Cleanup(s2.Shutdown)
+	// The same client port and store dir, so the client reconnects to the
+	// server it knew and finds its stream and consumer there.
+	release()
+	s2 := bustest.Restart(t, o, s1)
 
 	// Published before waiting for the consumer's reconnect: the no-gap half.
-	pubC, err := Connect(ctx, clientURL(s2), WithName("a20-pub"))
+	pubC, err := Connect(ctx, s2.ClientURL(), WithName("a20-pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
 	}
@@ -206,7 +216,7 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishRaw(t, clientURL(s2), subject, dup)
+	publishRaw(t, s2.ClientURL(), subject, dup)
 	pub(pubC, "env-a20-5")
 
 	waitFor(t, 15e9, "post-reconnect delivery", func() bool {
@@ -236,6 +246,7 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 // from their specs — and never issues a call against the dead connection's
 // objects.
 func TestNR2_TerminalCloseRebuild(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
 	port := serverPort(s1)
@@ -244,9 +255,10 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	// MaxReconnects(1) with a short wait forces the terminal path quickly.
+	// MaxReconnects(1) forces the terminal path quickly: the library's first
+	// reconnect delay is under 200ms.
 	c, err := Connect(ctx, url, WithName("terminal"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -267,10 +279,19 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port through the outage. The one reconnect has to fail for the
+	// connection to close terminally, and a free port can be taken by another
+	// package's test server, which the reconnect would then reach (#8931).
+	release := holdPort(t, port)
+	if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+		_ = l.Close()
+		t.Fatalf("port %d is free while the server is down; another server could take it and the reconnect would succeed", port)
+	}
 	// One reconnect attempt fails against a dead port; the connection flips to
 	// terminal closed and the rebuild loop starts retrying.
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
 
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "rebuild completes", func() bool { return c.rebuilds.Load() == 1 })
@@ -285,7 +306,7 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	// Delivery resumes on the rebuilt connection through the re-subscribed
 	// durable, publishing via a separate connection.
-	pubC, err := Connect(ctx, clientURL(s2), WithName("nr2-pub"))
+	pubC, err := Connect(ctx, s2.ClientURL(), WithName("nr2-pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
 	}
@@ -308,11 +329,11 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 // error — are registered at construction, and a forced disconnect produces
 // the log line carrying the server error.
 func TestNR3_CallbacksRegisteredAndLogged(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, clientURL(s), WithName("nr3"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, clientURL(s), WithName("nr3"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -358,6 +379,7 @@ func TestNR3_CallbacksRegisteredAndLogged(t *testing.T) {
 // restarted server here comes up with an empty store - no TASKS stream - so
 // re-subscribe fails until the stream is provisioned again.
 func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
+	t.Parallel()
 	s1 := runJetStreamServer(t, -1, t.TempDir(), nil)
 	port := serverPort(s1)
 	url := clientURL(s1)
@@ -366,7 +388,7 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, url, WithName("retry-sub"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -385,10 +407,13 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
 
 	// Same port, fresh store: the connection dial succeeds but the TASKS
 	// stream does not exist, so the durable cannot come back yet.
+	release()
 	s2 := runJetStreamServer(t, port, t.TempDir(), nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 10e9, "re-subscribe failure logged", func() bool {
@@ -398,10 +423,10 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 		t.Fatalf("rebuild declared complete (%d) while its durable is dead", got)
 	}
 
-	provisionTasksStream(t, clientURL(s2))
+	provisionTasksStream(t, s2.ClientURL())
 	waitFor(t, 15e9, "rebuild completes after stream returns", func() bool { return c.rebuilds.Load() == 1 })
 
-	pubC, err := Connect(ctx, clientURL(s2), WithName("rr-pub"))
+	pubC, err := Connect(ctx, s2.ClientURL(), WithName("rr-pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
 	}
@@ -420,6 +445,7 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 // reconnection attempts - a restart must not turn every client into one
 // synchronized thundering herd.
 func TestNR6_JitteredBackoff(t *testing.T) {
+	t.Parallel()
 	t.Run("registered_on_connection", func(t *testing.T) {
 		s := startServer(t)
 		ctx := testCtx(t)
@@ -458,5 +484,41 @@ func TestNR6_JitteredBackoff(t *testing.T) {
 				t.Fatalf("backoff(200) = %v, outside [0, %v)", d, backoffCap)
 			}
 		}
+	})
+}
+
+// NR-6: the library owns the reconnect delay. nats.go ignores ReconnectWait
+// and ReconnectJitter whenever a custom delay is set, as dial always does,
+// so a caller's option that sets them fails Connect before it connects,
+// rather than being accepted and silently never used (#8353).
+func TestNR6_ReconnectTimingOptionsAreRefused(t *testing.T) {
+	t.Parallel()
+	s := startServer(t)
+	for name, opt := range map[string]ClientOption{
+		"wait":                  WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)),
+		"jitter":                WithNATSOptions(nats.ReconnectJitter(500*time.Millisecond, 500*time.Millisecond)),
+		"jitter TLS only":       WithNATSOptions(nats.ReconnectJitter(nats.DefaultReconnectJitter, 0)),
+		"first dial":            WithFirstDialNATSOptions(nats.ReconnectWait(time.Second)),
+		"wait among later opts": WithNATSOptions(nats.Name("x"), nats.ReconnectWait(3*time.Second), nats.MaxReconnects(-1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := Connect(testCtx(t), clientURL(s), WithName("nr6-timing"), opt)
+			if err == nil {
+				c.Close()
+				t.Fatal("Connect accepted a reconnect timing option the library's delay overrides")
+			}
+			if !strings.Contains(err.Error(), "ReconnectWait") {
+				t.Errorf("error %q doesn't name the refused option", err)
+			}
+		})
+	}
+	t.Run("other options still connect", func(t *testing.T) {
+		c, err := Connect(testCtx(t), clientURL(s), WithName("nr6-timing"),
+			WithNATSOptions(nats.MaxReconnects(1), nats.Name("x")),
+			WithFirstDialNATSOptions(nats.RetryOnFailedConnect(true)))
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		c.Close()
 	})
 }

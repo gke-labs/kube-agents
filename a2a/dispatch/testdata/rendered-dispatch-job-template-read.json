@@ -14,7 +14,7 @@
     },
     "annotations": {
       "kubeagents.x-k8s.io/dispatch-profile": "tse",
-      "kubeagents.x-k8s.io/dispatch-template-hash": "4ce08b1bf14094e2",
+      "kubeagents.x-k8s.io/dispatch-template-hash": "265b0cd3c33e512a",
       "kubeagents.x-k8s.io/dispatch-tier": "read"
     }
   },
@@ -25,9 +25,6 @@
           "kubeagents.x-k8s.io/a2a-component": "agentprofile-worker",
           "kubeagents.x-k8s.io/agentprofile": "tse",
           "kubeagents.x-k8s.io/agentprofile-tier": "read"
-        },
-        "annotations": {
-          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
         }
       },
       "spec": {
@@ -326,8 +323,15 @@
                 "value": "true"
               },
               {
+                "name": "A2A_PROFILE_MCP_SERVERS_OFF",
+                "value": "datadog"
+              },
+              {
                 "name": "A2A_PROFILE_RESET_PATHS",
                 "value": "/scratch:/home/node:/tmp:/var/run/kube-agents/harness-config:/var/run/kube-agents/task-token"
+              },
+              {
+                "name": "A2A_PROFILE_SCRIPTS_ONLY"
               },
               {
                 "name": "A2A_TASK_SIGNING_PUBLIC_KEYS",

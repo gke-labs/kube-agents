@@ -32,7 +32,7 @@ func TestFakeCoreAgentHarness(t *testing.T) {
 	}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if k != coreAgentGatewayURLEnv && coreAgentWithheld(k) {
+		if k != coreAgentGatewayURLEnv && k != coreAgentStreamIdleEnv && coreAgentWithheld(k) {
 			fmt.Fprintf(os.Stderr, "the harness's env has %s\n", k)
 			os.Exit(5)
 		}
@@ -120,13 +120,13 @@ func TestACoreAgentWorkerCallsTheGatewayThroughOneProxy(t *testing.T) {
 	for k, v := range pod {
 		podEnv = append(podEnv, k+"="+v)
 	}
-	podEnv = append(podEnv, "PATH="+os.Getenv("PATH"), "HOME="+t.TempDir())
+	podEnv = append(podEnv, "PATH="+os.Getenv("PATH"), "HOME="+t.TempDir(), coreAgentStreamIdleEnv+"=1")
 	started := 0
 	start := func(gateway string, log *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		started++
 		return workeradapter.StartGatewayProxy(gateway, log)
 	}
-	env, closer, err := startHarnessGateway(persona.CoreAgent, coreAgentBuilder{}.env(podEnv, nil), func(k string) string { return pod[k] }, start, quietLog())
+	env, closer, err := startHarnessGateway(persona.CoreAgent, coreAgentBuilder{}.env(podEnv), func(k string) string { return pod[k] }, start, quietLog())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +136,11 @@ func TestACoreAgentWorkerCallsTheGatewayThroughOneProxy(t *testing.T) {
 	}
 	if got := envValue(env, coreAgentGatewayURLEnv); got != proxy.URL || !strings.HasPrefix(got, "http://127.0.0.1:") || envCount(env, coreAgentGatewayURLEnv) != 1 {
 		t.Errorf("%s=%q (x%d), want the proxy's loopback URL %q once", coreAgentGatewayURLEnv, got, envCount(env, coreAgentGatewayURLEnv), proxy.URL)
+	}
+	// The proxy's idle bound, for the harness's retry (#9058): the
+	// adapter's, never the pod's.
+	if got := envValue(env, coreAgentStreamIdleEnv); got != "120000" || envCount(env, coreAgentStreamIdleEnv) != 1 {
+		t.Errorf("%s=%q (x%d), want the proxy's bound, 120000, once", coreAgentStreamIdleEnv, got, envCount(env, coreAgentStreamIdleEnv))
 	}
 	for k := range pod {
 		if k != "A2A_MODEL" && k != coreAgentGatewayURLEnv && envCount(env, k) != 0 {
@@ -191,7 +196,7 @@ func TestCoreAgentsEnvWithholdsEveryModelRoute(t *testing.T) {
 	base := []string{"HOME=/h", "A2A_MODEL=m", "GOOGLE_API_KEY=k", "GOOGLE_GEMINI_BASE_URL=http://x", "GEMINI_API_KEY=g",
 		"GOOGLE_GENAI_USE_VERTEXAI=1", "CLOUD_ML_REGION=r", "ANTHROPIC_BASE_URL=http://g", "AICORE_CLIENT_SECRET=s",
 		"NOT_GOOGLE_X=kept", "GOOGLEX=kept", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=example.com", "PATH=/bin"}
-	got := coreAgentBuilder{}.env(slices.Clone(base), nil)
+	got := coreAgentBuilder{}.env(slices.Clone(base))
 	want := []string{"HOME=/h", "A2A_MODEL=m", "NOT_GOOGLE_X=kept", "GOOGLEX=kept", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=example.com", "PATH=/bin"}
 	if !slices.Equal(got, want) {
 		t.Errorf("env %q, want %q", got, want)

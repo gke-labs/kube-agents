@@ -6,8 +6,9 @@ package lib
 // it back as <untrusted_report>). The gateway publishes an IncidentKeep on
 // IncidentSubject; the Hermes bridge, the one process beside the agent that
 // holds the session KV's key, checks the thread is one of a channel this
-// install's chat backend serves (its home channel; whether the gateway in
-// fact posted in that thread is the gateway's word), stores it with
+// install's chat backend serves (its home channel, or one the schedule
+// destinations table names for the platform; whether the gateway in fact
+// posted in that thread is the gateway's word), stores it with
 // POST /v1/incidents, and
 // answers an IncidentKeepResult on the request's subject under
 // IncidentReplyPrefix. Named and shaped as the board route is
@@ -32,6 +33,12 @@ type IncidentKeep struct {
 	ChatID   string `json:"chat_id"`
 	ThreadID string `json:"thread_id"`
 	Report   string `json:"report"`
+	// Source names the writer on the stored row (session-kv's source,
+	// ValidKeptIncidentSource): a thread delivery's source, or
+	// IncidentSourceAlert for the post of an alert route's run. Empty is a
+	// scheduled report's, the only writer before the field; a bridge from
+	// before it ignores the field and stores the row as a scheduled report's.
+	Source string `json:"source,omitempty"`
 }
 
 // IncidentKeepResult is the bridge's answer: OK, or why the report was not

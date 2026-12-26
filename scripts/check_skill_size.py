@@ -44,8 +44,8 @@ HERMES_RESULT_CAP_CHARS = 100_000
 # Characters, as Hermes counts the result: len() of the decoded text.
 LIMIT_CHARS = 40_000
 # Contributor/developer skill roots read by coding-agent harnesses (kept separate from
-# deploy/docker/skill_documents.py so image builds and Tirith scans stay scoped to
-# shipped runtime skills).
+# deploy/docker/skill_documents.py so shipped-skill checks, prompt-asset rules, and
+# frontmatter/inline-command tests stay scoped to runtime skills).
 REPO_SKILL_ROOTS = (".agents/skills",)
 
 

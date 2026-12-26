@@ -21,6 +21,7 @@
 id: obtainability-service-port-name-unresolved
 name: "Service Whose Named targetPort No Container Declares (service-port-unresolved)"
 domain: reliability
+suite: validated-capabilities
 audit_streams:
   - obtainability-audit
 fixtures: []

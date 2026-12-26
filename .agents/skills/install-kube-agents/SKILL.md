@@ -103,7 +103,8 @@ in, where the operator sets it.
 4. **How the operator reaches the agent** — a terminal when no chat flag is passed (see
    [Handing over a chat-less install](#handing-over-a-chat-less-install)), `--enable-google-chat`,
    or `--enable-slack` (tokens in `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`).
-   `--enable-web-console` adds a browser chat page for chat-less installs, reached by port-forward
+   `--enable-web-console` adds a browser chat page for chat-less installs, reached by port-forward,
+   and through the install's ingress gateway when the Helm values set `webConsole.gateway`
    ([Web console](../../../docs/site/src/content/docs/deploy/web-console.mdx)).
    `--enable-hermes-dashboard=true` adds the Hermes Web UI (reached via `kubectl port-forward` by
    default, or via the exec relay if `<agent>-gateway` itself is opted into gVisor; the
@@ -277,7 +278,7 @@ Cloud access token `GITOPS_IDENTITY` there before `lifecycle.sh apply`. Otherwis
 `upgrade.sh` removes the GitLab or Bitbucket forge. After
 `lifecycle.sh apply`, the person who runs the install creates the Secrets by hand (Terraform only
 names them), as
-[Dry run and generate-only](https://gke-labs.github.io/kube-agents/install/gitlab/#dry-run-and-generate-only)
+[Dry run and generate-only](https://kubeagents.dev/install/gitlab/#dry-run-and-generate-only)
 shows.
 
 The interactive wizard also offers the same choice by answering `g` at the final confirmation step.

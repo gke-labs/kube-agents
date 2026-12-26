@@ -23,7 +23,9 @@ func runSeen(act *activityState) *answerscrub.Seen {
 	return &act.secrets
 }
 
-// scrubAnswer is answerscrub.Scrub with the run's own seen values.
+// scrubAnswer is answerscrub.Scrub with the run's own seen values, and then
+// the steps for a text that is not scrubbed again
+// (answerscrub.ScrubKeySeparatorForms, answerscrub.ScrubMarkerBracketRuns).
 func scrubAnswer(run *taskRun, text string) string {
-	return answerscrub.Scrub(text, runSeen(run.act.Load()))
+	return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(answerscrub.Scrub(text, runSeen(run.act.Load()))))
 }

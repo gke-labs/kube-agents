@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
@@ -160,9 +161,6 @@ const (
 	// slackChannelTypeChannel is a public channel's channel_type; a home
 	// channel is never a DM.
 	slackChannelTypeChannel = "channel"
-	// slackMinChannelIDLen is the shortest id slackIsHomeChannelID takes:
-	// the prefix letter and at least two characters after it.
-	slackMinChannelIDLen = 3
 )
 
 // Slack token prefixes, checked at construction so a swapped pair fails at
@@ -535,7 +533,8 @@ func (s *SlackAdapter) expireMark(key string) {
 // ShowsTaskStatus is the StatusShower answer: with Agent Sessions wired the
 // thread's Working… status, the ask's reaction and the plan rows are the
 // task's status, so the relay posts no rolling line, except for a child
-// delegated to an AgentProfile (childKeepsLine, #6532). An adapter built
+// delegated to an AgentProfile (childKeepsLine, #6532) and a turn on the
+// thread's own session pod (sessionTurnKeepsLine). An adapter built
 // without them (a test that fakes no sessions API) keeps the line, and so
 // does a conversation with no thread (a legacy top-level DM key), which
 // gets no Agent Session.
@@ -1025,20 +1024,10 @@ func (s *SlackAdapter) EditNotifyMessage(channel, thread, messageID string, m Ou
 	return s.EditMessage(slackConversationID(slackChannelTypeChannel, channel, thread), messageID, m)
 }
 
-// slackIsHomeChannelID reports a public ("C...") or private ("G...")
-// channel id: a prefix letter and upper-case letters or digits after it. A
-// DM ("D...") is not a home channel.
-func slackIsHomeChannelID(id string) bool {
-	if len(id) < slackMinChannelIDLen || (id[0] != 'C' && id[0] != 'G') {
-		return false
-	}
-	for _, r := range id[1:] {
-		if (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
-			return false
-		}
-	}
-	return true
-}
+// slackIsHomeChannelID is lib.SlackIsHomeChannelID, the shape a schedule
+// destination is held to as well, by this gateway and by the Hermes bridge: a public ("C...") or
+// private ("G...") channel id. A DM ("D...") is not a home channel.
+func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }
 
 // slackIsTS reports a Slack message ts: digits, one dot, digits.
 func slackIsTS(ts string) bool {
@@ -1155,7 +1144,7 @@ func (s *SlackAdapter) EditMessage(conversation, messageID string, m OutMessage)
 	if m.Feedback != "" && errors.Is(err, ErrLayoutRefused) {
 		// The rating controls must not cost the edit its layout, or the
 		// keyed edit its message: the same edit once more without them.
-		s.log.Warn("slack: a rated edit was refused; editing without the rating controls", "channel", channel, "err", err)
+		s.log.Warn("slack: a rated edit was refused; editing without the rating controls", "channel", channel, ratedLogKey(m.Feedback), m.Feedback, "err", err)
 		m.Feedback = ""
 		err = s.editMessage(channel, conversation, messageID, m)
 	}
@@ -1177,7 +1166,8 @@ func (s *SlackAdapter) editMessage(channel, conversation, messageID string, m Ou
 	} else {
 		opts, err = slackMessageOptions(m)
 	}
-	if line := s.answeredLine(channel, messageID); line != "" && (m.Chat == nil || !asksQuestion(m.Chat.Choices)) {
+	if line := s.answeredLine(channel, messageID); line != "" && (m.Chat == nil || !asksQuestion(m.Chat.Choices)) &&
+		!chatmsg.MessageGatewayOwned(m.Chat) {
 		// An answered question edited again without its choices (the card
 		// settling it on the notify route, laid out or as text) keeps the
 		// line that names who answered.

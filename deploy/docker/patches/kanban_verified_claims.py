@@ -201,8 +201,11 @@ CLAIM_TAG = "{claim} (checked {ran_at}{where})"
 RELAY_NOTE = ", from a specialist's card"
 #: ``slack_moments.NEXT_STEP_LINE``: a line of its own reading ``[next: <label>]``,
 #: the one next step an answer declares, which Slack draws as a button only
-#: when it is the answer's last and only step line.
-NEXT_STEP_LINE = re.compile(r"\[next:[^\]\n]*\]", re.IGNORECASE)
+#: when it is the answer's last and only step line. Its label may hold
+#: bracketed runs one level deep (a scrubbed ``[redacted]``), as the presenter's
+#: does; test_the_step_line_grammar_is_the_presenters pins the two equal.
+NEXT_STEP_LABEL = r"(?:[^\[\]\n]|\[[^\[\]\n]*\])*"
+NEXT_STEP_LINE = re.compile(r"\[next:" + NEXT_STEP_LABEL + r"\]", re.IGNORECASE)
 FENCE = "```"
 #: The other fence opener Markdown and the Slack renderers read.
 TILDE_FENCE = "~~~"
@@ -545,8 +548,12 @@ PREFLIGHT_MANAGED_NONE_RE = re.compile(r"(?:^|\s)MANAGED:\s+none\s+CONTEXT:(?:\s
 PREFLIGHT_MANAGED_REPOS_RE = re.compile(r"(?:^|\s)MANAGED:\s+(.+?)\s+CONTEXT:(?:\s|$)")
 PREFLIGHT_NONE_WORD = "none"
 #: A ``[next: ...]`` button proposing a pull/merge request.
+#: The line is a whole step line (NEXT_STEP_LINE's label, so a bracketed run in
+#: it doesn't hide the button); the lookahead finds the words in its label.
 PREFLIGHT_PR_NEXT_STEP_RE = re.compile(
-    r"(?im)^[^\S\n]*\[next:[^\]\n]*\b(?:pr|mr|pull\s+request|merge\s+request)\b[^\]\n]*\][^\S\n]*$"
+    r"(?im)^[^\S\n]*\[next:(?=[^\n]*\b(?:pr|mr|pull\s+request|merge\s+request)\b)"
+    + NEXT_STEP_LABEL
+    + r"\][^\S\n]*$"
 )
 #: Phrases that contradict an observed ``MANAGED: none`` preflight result.
 PREFLIGHT_CONTRADICTS_NO_REPO_RE = re.compile(

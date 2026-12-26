@@ -73,7 +73,7 @@ TRACKER_MATCH = json.dumps(
 )
 TRACKER_EMPTY = "[]"
 FALLBACK = {"tracker": "https://github.com/gke-labs/kube-agents/issues",
-            "form": "https://gke-labs.github.io/kube-agents/feedback"}
+            "form": "https://kubeagents.dev/feedback"}
 
 
 class FakeWire:

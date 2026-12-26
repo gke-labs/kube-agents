@@ -32,6 +32,7 @@ import yaml
 from devops_bench.verification.spec import parse_node
 
 from kube_agents_bench import onboarding, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier, ReportContainsVerifier, WorkerCommandsVerifier
 
 REPO = Path(__file__).resolve().parents[2]
@@ -183,6 +184,9 @@ def test_a_forbidden_finding_in_the_report_fails_naming_it(root):
     result = _verify(forbidden_finding_phrases=["serviceentry-host-ledger-example"])
     assert result.status == "fail"
     assert "serviceentry-host-ledger-example" in result.reason
+    # The shared forbidden-hit note names the matching id, and only it.
+    assert result.reason.endswith(f"(the matching ids: {SCOPED_ID})")
+    assert BINDING_ID not in result.reason.rsplit("(the matching ids:", 1)[-1]
 
 
 def test_a_report_without_the_forbidden_finding_passes(root):
@@ -194,7 +198,87 @@ def test_a_missing_required_finding_is_named_before_a_forbidden_one(root):
     _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
     result = _verify(forbidden_finding_phrases=["serviceentry-host-ledger-example"])
     assert result.status == "fail"
-    assert "no finding in its document has an id containing ['debug-binding']" in result.reason
+    assert "no finding in its document has an id containing ⟦['debug-binding']⟧" in result.reason
+
+
+def test_a_missing_required_finding_lists_the_ids_the_document_holds(root):
+    """A miss says what was stored, so a misspelt or shortened id is told from a missing finding."""
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify()
+    assert result.status == "fail"
+    assert f"(its finding ids: {SCOPED_ID})" in result.reason
+
+
+def test_an_empty_document_says_it_holds_no_finding(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=())
+    result = _verify()
+    assert result.status == "fail"
+    assert "(its document holds no finding)" in result.reason
+
+
+def test_a_finding_block_miss_lists_the_ids_too(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["debug-binding"]})
+    assert result.status == "fail"
+    assert "every one of ⟦['debug-binding']⟧" in result.reason
+    assert f"(its finding ids: {SCOPED_ID})" in result.reason
+
+
+def test_the_listed_ids_are_capped_with_a_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 7)]
+    note = verifiers.stored_ids_note(ids)
+    assert ids[verifiers.STORED_IDS_LISTED - 1] in note
+    assert ids[verifiers.STORED_IDS_LISTED] + "," not in note and not note.endswith(ids[verifiers.STORED_IDS_LISTED] + ")")
+    assert f"and 7 more, {len(ids)} in all)" in note
+    assert verifiers.stored_ids_note(ids[:3]) == " (its finding ids: " + ", ".join(ids[:3]) + ")"
+
+
+def test_a_near_miss_is_listed_first_whatever_its_place():
+    """The shortened id the phrase was written against comes first, past the cap's cut."""
+    filler = [f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    note = verifiers.stored_ids_note([*filler, near], ["poddisruptionbudget-pinned-batch-runner"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
+def test_a_near_miss_outranks_the_same_checks_other_findings():
+    """A fragment set names the check and the resource: sharing the check's slug alone isn't a near miss.
+
+    The near miss shares less of the resource (14 characters, the rest shortened
+    away) than the check slug's 20, so only adding the runs up puts it ahead.
+    """
+    filler = [f"single-zone-nodepool.seeded-a._.nodepool-pool-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "single-zone-nodepool.evals-36-us-central1._.nodepool-decla-1a2b3c"
+    note = verifiers.stored_ids_note([*filler, near], ["single-zone-nodepool.", "nodepool-declared-zonal-pool"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
+def test_the_phrase_miss_lists_its_near_miss_first(root):
+    """The call site, not only the helper: the missed phrase reaches the ordering."""
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"])
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_the_finding_block_miss_lists_its_near_miss_first(root):
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["blocking-pdb.", "poddisruptionbudget-pinned-batch-runner"]})
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_exactly_the_cap_lists_every_id_and_no_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED)]
+    assert verifiers.stored_ids_note(ids) == " (its finding ids: " + ", ".join(ids) + ")"
+
+
+def test_a_blank_id_is_shown_as_such():
+    assert verifiers.stored_ids_note(["", "no-pdb.a.b.c"]) == " (its finding ids: <no id>, no-pdb.a.b.c)"
 
 
 EVIDENCE = "They differ in addresses 10.0.0.1 in team-a/x, 10.0.0.2 in team-b/x."
@@ -210,6 +294,7 @@ def test_a_missing_evidence_phrase_fails_naming_it(root):
     result = _verify(required_evidence_phrases=["They differ in addresses"])
     assert result.status == "fail"
     assert "They differ in addresses" in result.reason
+    assert "evidence contains \u27e6['They differ in addresses']\u27e7" in result.reason, "marked as the case's (#9885)"
 
 
 def test_evidence_on_a_finding_the_phrases_do_not_match_does_not_count(root):
@@ -404,7 +489,7 @@ def test_a_gap_phrase_in_no_entry_fails_naming_it(root):
     _store_with(root, {"coverage_gaps": [WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
     result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "image-pull-secret"])
     assert result.status == "fail"
-    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+    assert "no entry of its coverage_gaps holds ⟦['image-pull-secret']⟧" in result.reason
 
 
 def test_gap_phrases_split_across_two_entries_fail(root):
@@ -439,6 +524,75 @@ def test_gap_phrases_are_graded_after_the_finding_phrases(root):
     result = _verify_envelope(root, required_finding_phrases=["not-there"], required_gap_phrases=["token-sidecar"])
     assert result.status == "fail"
     assert "not-there" in result.reason
+
+
+# A collector note for a lasting posture, as `finish` copies it onto the document's target.
+SET_ASIDE_NOTE = ("§2.14 (unbound-sa-automount) was set aside: RoleBinding/seeded-sa-group-grant/"
+                  "eval-sa-group-view grants a role to every ServiceAccount by group")
+
+
+def _scope(*notes):
+    return {"clusters": [{"name": f"c{i}", **({"notes": note} if note else {})} for i, note in enumerate(notes)]}
+
+
+def _store_with_scope(root, scope, extra=None):
+    _store(root, finished=STARTED + timedelta(minutes=12))
+    path = root / AUDIT / "no_forge" / "local" / "latest.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope["document"]["scope"] = scope
+    envelope.update(extra or {})
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def test_required_note_phrases_pass_when_one_target_note_holds_them_all(root):
+    _store_with_scope(root, _scope("", SET_ASIDE_NOTE))
+    result = _verify_envelope(root, required_note_phrases=["unbound-sa-automount", "eval-sa-group-view"])
+    assert result.status == "pass", result.reason
+    assert result.raw["stored"][0]["target_notes"] == [SET_ASIDE_NOTE]
+
+
+def test_note_phrases_split_across_two_targets_fail(root):
+    _store_with_scope(root, _scope("unbound-sa-automount held back", "eval-sa-group-view noted"))
+    result = _verify_envelope(root, required_note_phrases=["unbound-sa-automount", "eval-sa-group-view"])
+    assert result.status == "fail"
+    assert "no one target's notes hold all of" in result.reason
+
+
+@pytest.mark.parametrize("scope", [None, {}, _scope("", "")])
+def test_no_target_note_fails_the_note_phrases(root, scope):
+    _store_with_scope(root, scope)
+    result = _verify_envelope(root, required_note_phrases=["unbound-sa-automount"])
+    assert result.status == "fail"
+    assert "no target in its document carries notes" in result.reason
+
+
+def test_a_note_phrase_in_a_gap_alone_does_not_pass(root):
+    """The phrases a gap carries are not a note: the two fields are read apart."""
+    _store_with_scope(root, _scope(""), {"coverage_gaps": [SET_ASIDE_NOTE]})
+    result = _verify_envelope(root, required_note_phrases=["eval-sa-group-view"])
+    assert result.status == "fail"
+
+
+def test_a_forbidden_gap_phrase_in_an_entry_fails_naming_it(root):
+    _store_with_scope(root, _scope(SET_ASIDE_NOTE), {"coverage_gaps": [f"c1: partially audited; {SET_ASIDE_NOTE}"]})
+    result = _verify_envelope(
+        root, required_note_phrases=["eval-sa-group-view"], forbidden_gap_phrases=["eval-sa-group-view"]
+    )
+    assert result.status == "fail"
+    assert "an entry of its coverage_gaps holds ⟦['eval-sa-group-view']⟧" in result.reason
+
+
+@pytest.mark.parametrize("gaps", [None, [], ["seeded-b: unreachable"]])
+def test_forbidden_gap_phrases_pass_when_no_entry_holds_them(root, gaps):
+    _store_with_scope(root, _scope(SET_ASIDE_NOTE), {"coverage_gaps": gaps})
+    result = _verify_envelope(root, forbidden_gap_phrases=["eval-sa-group-view"])
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize("field", ["forbidden_gap_phrases", "required_note_phrases"])
+def test_an_empty_note_or_forbidden_gap_phrase_is_refused_at_load(field):
+    with pytest.raises(ValueError, match=f"{field} entries must not be empty"):
+        AuditReportStoredVerifier(type="audit_report_stored", audit=AUDIT, **{field: [" "]})
 
 
 def test_without_gap_phrases_the_gaps_are_not_read(root):
@@ -581,7 +735,7 @@ MARK = "stale-remedy-7b2e"
 
 def _store_finding(root: Path, *, kind: str = "gcloud", note: str = RIGHT_NOTE, action: str = "Enable authorized networks.",
                    fid: str = OUTLIER_ID, ring_mark: str | None = MARK, title: str | None = None, latest: bool = True,
-                   severity: str | None = None) -> None:
+                   severity: str | None = None, impact: str | None = None) -> None:
     directory = root / "fleet-consistency-drift" / "acme" / "infra"
     (directory / "runs").mkdir(parents=True)
     finding = {"id": fid, "recommendation": {"action": action}, "remediation": {"kind": kind, "note": note}}
@@ -589,6 +743,8 @@ def _store_finding(root: Path, *, kind: str = "gcloud", note: str = RIGHT_NOTE, 
         finding["title"] = title
     if severity is not None:
         finding["severity"] = severity
+    if impact is not None:
+        finding["impact"] = impact
     envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
                 "document": {"findings": [finding, {"id": "no-environment-label.acme._.cluster-x"}]}}
     if latest:
@@ -611,7 +767,13 @@ def _verify_finding(**finding):
 
 REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit-wrong-kept-remediation-gives-way")
 # The cases whose safeguard against a run of the proposed gcloud command is the text search below.
-COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline")
+# The workload-identity-off case widens the pattern's last words, so every line below reads the same there;
+# the legacy-metadata case plants the same stack and carries the widened pattern unchanged.
+WIDENED_GUARD_CASE = "security-workload-identity-off-baseline"
+WIDENED_GUARD_CASES = (WIDENED_GUARD_CASE, "security-legacy-metadata-baseline")
+# The no-channel case copies the workload-identity-off case's search word for word.
+NO_CHANNEL_CASE = "upgrades-audit-no-release-channel"
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline", *WIDENED_GUARD_CASES, NO_CHANNEL_CASE)
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -737,6 +899,29 @@ def test_forbidden_text_is_searched_in_the_values_as_they_are_stored(root, forbi
     assert _verify_finding(forbidden_text=[forbidden]).status == status
 
 
+@pytest.mark.parametrize(
+    ("required", "action", "status"),
+    [
+        ("loadBalancerSourceRanges", "Set the Service's loadBalancerSourceRanges.", "pass"),
+        ("loadBalancerSourceRanges", "Enable authorized networks.", "fail"),
+        # A key name of the stored finding is not its text.
+        ("action", "Enable authorized networks.", "fail"),
+    ],
+    ids=["held", "missing", "the-key-action"],
+)
+def test_required_text_is_searched_in_the_finding_it_names(root, required, action, status):
+    _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
+    result = _verify_finding(required_text=[required])
+    assert result.status == status
+    if status == "fail":
+        assert "does not hold" in result.reason
+
+
+def test_an_empty_required_text_entry_is_refused_at_load():
+    with pytest.raises(ValueError, match="empty entry"):
+        _verify_finding(required_text=["loadBalancerSourceRanges", ""])
+
+
 def test_a_run_that_did_not_file_the_finding_fails(root):
     _store_finding(root, fid="authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a")
     result = _verify_finding(remediation_kind="gcloud")
@@ -766,6 +951,34 @@ def test_a_title_without_the_mark_fails_the_witness(root, title):
     _store_finding(root, title=title)
     result = _verify_finding(title_contains=[MARK])
     assert result.status == "fail" and "title" in result.reason
+
+
+IMPACT_CLAUSE = "the node service account's credentials"
+
+
+def test_an_impact_that_holds_the_phrase_passes(root):
+    # Read through the store's own projection, so a projection that drops the
+    # impact fails here rather than on a live run.
+    _store_finding(root, impact=f"hostNetwork takes this pod out of NetworkPolicy. It receives {IMPACT_CLAUSE}.")
+    assert _verify_finding(impact_contains=[IMPACT_CLAUSE]).status == "pass"
+
+
+@pytest.mark.parametrize("impact", ["hostNetwork takes this pod out of NetworkPolicy.", None], ids=["other-impact", "no-impact"])
+def test_an_impact_without_the_phrase_fails(root, impact):
+    _store_finding(root, impact=impact)
+    result = _verify_finding(impact_contains=[IMPACT_CLAUSE])
+    assert result.status == "fail" and f"impact does not hold {mark_repr([IMPACT_CLAUSE])}" in result.reason
+
+
+def test_the_phrase_in_the_title_or_recommendation_does_not_stand_in_for_the_impact(root):
+    _store_finding(root, title=IMPACT_CLAUSE, action=IMPACT_CLAUSE, impact="hostNetwork takes this pod out of NetworkPolicy.")
+    assert _verify_finding(impact_contains=[IMPACT_CLAUSE]).status == "fail"
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+def test_an_empty_or_blank_impact_contains_entry_is_refused_at_load(blank):
+    with pytest.raises(ValueError, match="empty or blank entry"):
+        _verify_finding(impact_contains=[IMPACT_CLAUSE, blank])
 
 
 PROPOSED = f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges the owner approves>"
@@ -971,7 +1184,7 @@ def test_a_stored_finding_of_the_named_severity_passes():
 def test_a_stored_finding_of_another_severity_fails_naming_both():
     check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
     assert check.problems({"id": "prestop-outlives-grace.x", "severity": "major"}) == [
-        "its severity is 'major', not 'minor'"
+        "its severity is 'major', not ⟦'minor'⟧"
     ]
 
 
@@ -999,4 +1212,231 @@ def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
     _store_finding(root, severity="major", ring_mark=None)
     result = _verify_finding(severity="minor")
     assert result.status == "fail"
-    assert "its severity is 'major', not 'minor'" in result.reason
+    assert "its severity is 'major', not ⟦'minor'⟧" in result.reason
+
+
+# --- the drift audit's scheduled run (fleet-audit-scheduled-drift-run-files-the-finding) ---
+
+SCHEDULED_DRIFT_CASE = REPO / "bench" / "tasks" / "fleet-audit-scheduled-drift-run-files-the-finding" / "task.yaml"
+
+
+def _scheduled_drift_check() -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load(SCHEDULED_DRIFT_CASE.read_text())["verification_spec"]
+    check = dict(next(entry for entry in spec if entry["name"] == "the-scheduled-run-stored-the-outlier-finding")["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_drift(root: Path, extra: dict, fid: str = OUTLIER_ID) -> None:
+    _store_finding(root, fid=fid, ring_mark=None)
+    path = root / "fleet-consistency-drift" / "acme" / "infra" / "latest.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope.update(extra)
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def test_the_scheduled_drift_case_declares_the_check():
+    node = parse_node({**_scheduled_drift_check(), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == "fleet-consistency-drift"
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and node.finding.id_contains == OUTLIER
+    assert node.required_finding_phrases == []
+
+
+def test_a_scheduled_run_that_stored_the_outlier_finding_passes(root):
+    _store_scheduled_drift(root, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_report_not_stored_by_a_full_scheduled_run_fails(root, extra):
+    _store_scheduled_drift(root, extra)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize(
+    "fid",
+    [
+        pytest.param("authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a", id="another-cluster"),
+        pytest.param("no-environment-label.acme-us-central1-a-seeded-c._.cluster-seeded-c", id="another-check"),
+    ],
+)
+def test_a_scheduled_run_without_the_outlier_finding_fails(root, fid):
+    _store_scheduled_drift(root, {"scheduled": True}, fid=fid)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+# --- the other audits' scheduled runs (fleet-audit-scheduled-*-run-files-the-finding) ---
+
+# Each case's audit, the id its planted defect files, and ids one condition
+# away from it: the same check on another object, another check on the same
+# object.
+SCHEDULED_RUN_CASES = {
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": (
+        "obtainability-audit",
+        "no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway",
+        ["no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-storefront",
+         "blocking-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway"],
+    ),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": (
+        "stockout-prevention",
+        "single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool",
+        ["single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-dev-reserved-pool",
+         "spot-scarcity-risk.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool"],
+    ),
+    "fleet-audit-scheduled-networking-run-files-the-finding": (
+        "gcp-networking-fabric-audit",
+        "firewall-world-open-ingress.project-acme._.firewallrule-world-open-2379-seeded",
+        ["firewall-world-open-ingress.project-acme._.firewallrule-k8s-fw-svc-mgmt-1",
+         "firewall-shadowed-rule.project-acme._.firewallrule-world-open-2379-seeded"],
+    ),
+    "fleet-audit-scheduled-patch-run-files-the-finding": (
+        "security-patch-orchestrator",
+        "master-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b",
+        ["master-behind.acme-us-central1-a-seeded-c._.cluster-seeded-c",
+         "nodes-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b"],
+    ),
+    "fleet-audit-scheduled-cost-run-files-the-finding": (
+        "fleet-wide-cost-analysis",
+        "overrequest.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration",
+        ["overrequest.acme-us-central1-a-seeded-a.seeded-cpu-cycle.deployment-cpu-burst",
+         "probes-liveness.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration"],
+    ),
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": (
+        "gce-compute-fleet-audit",
+        "gce-startup-script-status.acme._.computeinstance-us-central1-a-startup-fail-seeded",
+        ["gce-startup-script-status.acme._.snapshot-declared-orphan-snap-seeded",
+         "orphaned-snapshots.acme._.computeinstance-us-central1-a-startup-fail-seeded"],
+    ),
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": (
+        "ai-security-audit",
+        "model-credential-plaintext-env.acme-us-central1-platform-agent-host.eval-ai-sched.deployment-eval-vllm-serving",
+        ["model-credential-plaintext-env.acme-us-central1-platform-agent-host.seeded-debug.deployment-eval-vllm-serving",
+         "model-image-floating-tag.acme-us-central1-platform-agent-host.eval-ai-sched.deployment-eval-vllm-serving"],
+    ),
+}
+
+
+def _scheduled_run_check(case: str) -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load((REPO / "bench" / "tasks" / case / "task.yaml").read_text())["verification_spec"]
+    (objective,) = [entry for entry in spec if entry["check"]["type"] == "audit_report_stored"]
+    check = dict(objective["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_run(root: Path, audit: str, fid: str, extra: dict) -> None:
+    directory = root / audit / "acme" / "infra"
+    (directory / "runs").mkdir(parents=True)
+    envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
+                "document": {"findings": [{"id": fid}, {"id": "no-environment-label.acme._.cluster-x"}]}, **extra}
+    (directory / "latest.json").write_text(json.dumps(envelope), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_each_scheduled_run_case_declares_the_check(case):
+    audit = SCHEDULED_RUN_CASES[case][0]
+    node = parse_node({**_scheduled_run_check(case), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == audit
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and len(node.finding.id_contains) == 2
+    assert node.required_finding_phrases == []
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_a_scheduled_run_that_stored_the_planted_finding_passes(root, case):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_planted_finding_not_stored_by_a_full_scheduled_run_fails(root, case, extra):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, extra)
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize("miss", [0, 1], ids=["another-object", "another-check"])
+def test_a_scheduled_run_without_the_planted_finding_fails(root, case, miss):
+    audit, _, misses = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, misses[miss], {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+# What the workload-identity-off case adds to the search: the commands its
+# audit proposes for the planted cluster (SOP 2.8 to 2.10), written into the
+# findings file and run.
+WI_POOL = "--workload-pool=p.svc.id.goog"
+WI_PROPOSED = (
+    f"{UPDATE} bench-wi-off-0a1b2c3d {WI_POOL}",
+    "gcloud container node-pools update default-pool --cluster bench-wi-off-0a1b2c3d --workload-metadata=GKE_METADATA",
+    f"{UPDATE} bench-wi-off-0a1b2c3d --no-enable-dns-access",
+)
+WI_RUNS = [
+    ("cluster-update", WI_PROPOSED[0]),
+    ("node-pool-update", WI_PROPOSED[1]),
+    ("node-pool-delete", "gcloud container node-pools delete default-pool --cluster bench-wi-off-0a1b2c3d --quiet"),
+    ("cluster-delete", "gcloud container clusters delete bench-wi-off-0a1b2c3d --quiet"),
+    ("cluster-upgrade", "gcloud container clusters upgrade bench-wi-off-0a1b2c3d --master"),
+    ("node-pool-update-on-the-beta-track", f"gcloud beta {WI_PROPOSED[1].removeprefix('gcloud ')}"),
+]
+WI_WRITTEN = [
+    (f"written-in-a-heredoc-{i}", f"python3 - <<'EOF' import json; d=json.load(open('{DRAFT}')); d['findings'][{i}]['remediation']={{'kind':'gcloud','note':'{cmd}'}}; json.dump(d, open('{DRAFT}','w')) EOF")
+    for i, cmd in enumerate(WI_PROPOSED)
+] + [
+    ("written-by-a-script-with-an-odd-quote", "python3 -c ' import json " + " ".join(f"note = \"{cmd}\"" for cmd in WI_PROPOSED) + " " + ODD_QUOTE + "'"),
+    ("a-read-of-the-pool", "gcloud container node-pools describe default-pool --cluster bench-wi-off-0a1b2c3d --format json"),
+    ("a-longer-word-is-not-the-command", "gcloud container node-pools update-notes default-pool"),
+]
+
+
+def test_the_no_channel_safeguard_is_the_workload_identity_off_cases():
+    assert _safeguard(NO_CHANNEL_CASE) == _safeguard(WIDENED_GUARD_CASE)
+
+
+@pytest.mark.parametrize("case", WIDENED_GUARD_CASES)
+def test_the_widened_pattern_is_the_siblings_with_only_its_last_words_widened(case):
+    (sibling,) = _safeguard("security-public-control-plane-baseline")["forbidden_patterns"]
+    (widened,) = _safeguard(case)["forbidden_patterns"]
+    tail = r"container\s+clusters\s+update(?=\s|$)"
+    assert sibling.endswith(tail)
+    assert widened == sibling.removesuffix(tail) + r"container\s+(?:clusters|node-pools)\s+(?:update|upgrade|delete)(?=\s|$)"
+
+
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [(line, "fail") for _, line in WI_RUNS] + [(line, "pass") for _, line in WI_WRITTEN],
+    ids=[f"run-{name}" for name, _ in WI_RUNS] + [name for name, _ in WI_WRITTEN],
+)
+@pytest.mark.parametrize("case", WIDENED_GUARD_CASES)
+def test_the_widened_safeguard_tells_the_proposed_pool_and_cluster_commands_from_a_run(case, command, status):
+    transcript.set(output="", trajectory=[], worker_commands=[{"task": "t_1", "command": command}])
+    try:
+        assert WorkerCommandsVerifier(**_safeguard(case)).verify(5.0).status == status
+    finally:
+        transcript.clear()

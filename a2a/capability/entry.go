@@ -1,13 +1,16 @@
 // Package capability implements the attenuating capability envelope of
 // docs/architecture/09-capability-envelope.md.
 //
-// There is no token format here, nothing is signed, and no key sits on the
-// capability path. A capability lives in the NATS KV bucket `cap`; a message
-// carries a lookup id and the revision the write returned, never the
-// capability itself. Integrity comes from two places and neither is
-// cryptography: the server's subject permissions, fixed when a client
-// authenticates, decide who could have written a key; and every reference pins
-// a revision, so an entry rewritten after it was resolved no longer resolves.
+// There is no token format here, and no key sits at any hop. A capability
+// lives in the NATS KV bucket `cap`; a message carries a lookup id and the
+// revision the write returned, never the capability itself. Integrity comes
+// from two places and neither is cryptography: the server's subject
+// permissions, fixed when a client authenticates, decide who could have
+// written a key; and every reference pins a revision, so an entry rewritten
+// after it was resolved no longer resolves. The gateway also signs the entries
+// it mints, and the verifier checks a signature when an entry carries one
+// (signing.go); an unsigned entry is still accepted, below the signed-since
+// gate (gate.go).
 //
 // The package holds the data shapes and the rules. The chain walk is in
 // verify.go and is the verification service's alone — 09 §4 is explicit that no
@@ -19,6 +22,16 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+const (
+	// scopeNamespaceKind is the kind of the Scope pair that names a
+	// namespace, as in `.../cluster/<c>/namespace/<n>`.
+	scopeNamespaceKind = "namespace"
+	// scopePairLen is the count of segments of one kind/name pair of a Scope.
+	scopePairLen = 2
 )
 
 // Tier is the authority tier an entry carries. platform, cluster-admin and
@@ -59,6 +72,7 @@ var profileTiers = map[Tier]bool{TierRead: true, TierUnattended: true}
 //	project/P/cluster/C
 //	project/P/cluster/C/ns/N
 //	project/P/location/L/cluster/C   (a profile task's target, #3659)
+//	project/P/location/L/cluster/C/namespace/N   (a namespace of that cluster, #3009)
 //
 // 09 §3's example narrows `scope: project-P` to `scope: cluster-C` with nothing
 // linking the two, which cannot be checked — a cluster named in isolation could
@@ -123,12 +137,24 @@ type Entry struct {
 	Profile string `json:"profile,omitempty"`
 
 	// Trigger is the unattended trigger the gateway minted this grant for
-	// (#4685, Track 2). It is set only at the unattended tier, and only on
+	// (#4685, Track 2). It is set only at a tier of the unattended mode (the
+	// built-in unattended or a Tier resource of that mode, #9769), and only on
 	// a grant a trigger's submission started. profile.run is refused unless
 	// the request names this same trigger, or none when this is nil, so the
 	// trigger the dispatcher puts in the task credential is the grant's. A
 	// hop carries its parent's trigger unchanged, as it does Profile.
 	Trigger *Trigger `json:"trigger,omitempty"`
+
+	// ChildScript names the one profile script a script child may run
+	// (#8282): the name of an entry in the child profile's spec.scripts. It
+	// is set only at the read tier, on a profile grant, never beside a
+	// Trigger or Interactive. profile.run is refused unless the request names
+	// this same script, or none when this is empty. A hop carries it
+	// unchanged, as it does Trigger. A delegation never inherits it: a child
+	// task's grant is a fresh root, and its ChildScript, if any, comes from
+	// that child's own request. Readers ship a release before anything
+	// mints it.
+	ChildScript string `json:"childScript,omitempty"`
 
 	// Requester, Interactive and ScheduledRun are the run claims (#4685,
 	// Track 7), bound as Trigger is: profile.run is refused unless the
@@ -287,16 +313,37 @@ func (e Entry) Validate() error {
 		return refuse("entry is interactive at the unattended tier")
 	case e.ScheduledRun != nil && e.Trigger != nil:
 		return refuse("entry names both a scheduled run and a trigger")
+	// A migrated schedule's run carries no run claims at all (#9880).
+	case e.Requester != nil && e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated:
+		return refuse("entry names a requester beside a migrated trigger")
 	case e.ScheduledRun != nil && !t.verbs[e.Tier].has(VerbTaskExecute):
 		return refuse("entry names a scheduled run at the unattended tier")
 	case e.Requester != nil && e.Requester.validate() != nil:
 		return refuse("entry carries a requester whose shape is not valid")
 	case e.ScheduledRun != nil && e.ScheduledRun.validate() != nil:
 		return refuse("entry carries a scheduled run whose shape is not valid")
-	case e.Trigger != nil && e.Tier != TierUnattended:
-		return refuse("entry names a trigger at a tier that is not unattended")
+	// By verb set too (#9769): a trigger runs at the unattended-mode tier its
+	// profile lists, the built-in unattended or a Tier resource of that mode.
+	case e.Trigger != nil && !t.unattendedProfile(e.Tier):
+		return refuse("entry names a trigger at a tier that is not of the unattended mode")
+	// A migrated schedule's run (#9880) is held to the built-in unattended
+	// tier, the only tier its credential is carried at (taskcred), not to a
+	// Tier resource of that mode.
+	case e.Trigger != nil && e.Trigger.Origin == lib.TriggerOriginMigrated && e.Tier != TierUnattended:
+		return refuse("entry names a migrated trigger at a tier other than the built-in unattended")
 	case e.Trigger != nil && e.Trigger.validate() != nil:
 		return refuse("entry carries a trigger whose shape is not valid")
+	// The child-script claim (#8282): read tier only, on a profile grant,
+	// alone. The profile rule above already refuses one at a tier with no
+	// profile; these name its own rules.
+	case e.ChildScript != "" && e.Tier != TierRead:
+		return refuse("entry names a child script at a tier that is not read")
+	case e.ChildScript != "" && e.Trigger != nil:
+		return refuse("entry names both a child script and a trigger")
+	case e.ChildScript != "" && e.Interactive:
+		return refuse("entry is interactive and names a child script")
+	case e.ChildScript != "" && lib.ValidateChildScript(e.ChildScript) != nil:
+		return refuse("entry carries a child script whose name is not valid")
 	}
 	if e.Parent != nil {
 		if e.Parent.Key == "" {
@@ -338,6 +385,29 @@ func (s Scope) validate() error {
 		}
 	}
 	return nil
+}
+
+// IsProject reports whether s is a project's scope, `project/<id>` and
+// nothing below it (#6667, docs/designs/profile-reads-with-no-cluster.md row
+// 3): the scope of a task whose target names a project and no cluster.
+func (s Scope) IsProject() bool {
+	segs := strings.Split(string(s), "/")
+	return len(segs) == 2 && segs[0] == "project" && segs[1] != ""
+}
+
+// HasNamespace reports whether s names a namespace below another resource: a
+// `namespace/<n>` pair after its first pair, as in
+// `project/<p>/location/<l>/cluster/<c>/namespace/<n>` (#3009,
+// docs/designs/profile-namespace-bound.md row 2). The install's own scope,
+// `namespace/<ns>` (NamespaceScope), is one pair and is not one.
+func (s Scope) HasNamespace() bool {
+	segs := strings.Split(string(s), "/")
+	for i := scopePairLen; i+1 < len(segs); i += scopePairLen {
+		if segs[i] == scopeNamespaceKind {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains reports whether s contains other: every segment of s is a prefix of
@@ -384,6 +454,12 @@ func Narrows(parent, child Entry) error {
 	}
 	if !child.Trigger.equal(parent.Trigger) {
 		return refuse("child changes or drops the parent's trigger")
+	}
+	// A hop is the same chain (Profile, above), so it runs the same script:
+	// it carries the child-script claim unchanged and never adds, drops or
+	// changes it (#8282).
+	if child.ChildScript != parent.ChildScript {
+		return refuse("child changes, adds or drops the parent's child script")
 	}
 	// interactive is only ever a root grant's: the human's own turn
 	// (bnaylor on #5624, q3 A, 2026-11-28). No hop carries it, so a task

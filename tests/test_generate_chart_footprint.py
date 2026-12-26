@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import copy
+import functools
 import importlib.util
 import io
 import pathlib
@@ -35,6 +37,8 @@ _spec.loader.exec_module(gcf)
 
 _MIB = 1024**2
 _GIB = 1024**3
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 # Names that exist in no golden, so a test using one is asserting about the guard rather
 # than about something the operator happens to render today.
@@ -142,12 +146,27 @@ def _scale_gateway_deployment(docs):
     doc["spec"]["replicas"] = 2
 
 
+@functools.lru_cache(maxsize=None)
+def _cached_golden_docs(path: pathlib.Path) -> tuple[dict, ...]:
+    """Parse a committed golden manifest once; callers must copy before mutating."""
+    return tuple(
+        doc
+        for doc in yaml.load_all(path.read_text(), Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader with SafeLoader fallback
+        if doc
+    )
+
+
+def _golden_docs(path: pathlib.Path) -> list[dict]:
+    """Return a fresh mutable copy of a golden manifest's parsed documents."""
+    return copy.deepcopy(list(_cached_golden_docs(path)))
+
+
 def _mutated_copy(golden, mutate):
-    docs = [doc for doc in yaml.safe_load_all(golden.read_text()) if doc]
+    docs = _golden_docs(golden)
     if mutate:
         mutate(docs)
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
-        yaml.safe_dump_all(docs, fh)
+        yaml.dump_all(docs, fh, Dumper=_YAML_DUMPER)
         return pathlib.Path(fh.name)
 
 
@@ -178,8 +197,8 @@ def _drop_nats_exporter(docs):
     spec["containers"] = [c for c in spec["containers"] if c["name"] != "nats-exporter"]
 
 
-def _drop_console_cpu_limit(docs):
-    doc = _find_doc(docs, "Deployment", "platformagent-a2a-console")
+def _drop_verifier_cpu_limit(docs):
+    doc = _find_doc(docs, "Deployment", "platformagent-a2a-verifier")
     for container in doc["spec"]["template"]["spec"]["containers"]:
         container.get("resources", {}).get("limits", {}).pop("cpu", None)
 
@@ -502,11 +521,11 @@ class A2AStackFootprintTest(unittest.TestCase):
     def setUpClass(cls):
         cls.data = gcf.extract_footprint()
         cls.following = cls.data["operatorRendered"]
-        cls.docs = [doc for doc in yaml.safe_load_all(gcf._GOLDEN_MANIFEST.read_text()) if doc]
+        cls.docs = _golden_docs(gcf._GOLDEN_MANIFEST)
 
     def test_shape(self):
         for key in (
-            "agentPod", "a2aNats", "a2aCallout", "a2aVerifier", "a2aConsole", "a2aGateway",
+            "agentPod", "a2aNats", "a2aCallout", "a2aVerifier", "a2aGateway",
             "a2aProvision", "storage",
         ):
             self.assertIn(key, self.following)
@@ -587,16 +606,16 @@ class A2AStackFootprintTest(unittest.TestCase):
 
     def test_the_standing_delta_is_the_documented_figure(self):
         """The A2A stack's standing requests, the provisioning and session-state compact
-        Jobs aside: 1680m and 3024Mi,
+        Jobs aside: 1580m and 2896Mi,
         with the default three NATS servers, each with the JetStream metrics exporter
-        beside it (#4477), the MCP server and the profile dispatcher (1060m and 1776Mi with one server)."""
+        beside it (#4477), the MCP server and the profile dispatcher (960m and 1648Mi with one server)."""
         standing = [
             k for k in self.following if k.startswith("a2a") and k not in ("a2aProvision", "a2aKvCompact")
         ]
         bridge = self.following["agentPod"]["hermesBridge"]
         cpu = sum(self.following[k]["cpuMillisRequest"] for k in standing) + bridge["cpuMillisRequest"]
         memory = sum(self.following[k]["memoryBytesRequest"] for k in standing) + bridge["memoryBytesRequest"]
-        self.assertEqual((cpu, memory), (1680, 3024 * _MIB))
+        self.assertEqual((cpu, memory), (1580, 2896 * _MIB))
 
     def test_replicas_scale_a_workload(self):
         with _golden_with(_scale_callout_deployment):
@@ -613,12 +632,12 @@ class A2AStackFootprintTest(unittest.TestCase):
 
     def test_a_summed_container_without_a_cpu_limit_is_an_error(self):
         """A limits.cpu quota refuses such a pod, and the preflight would sum its limit as
-        zero and never see it (#3847, the console)."""
-        with _golden_with(_drop_console_cpu_limit):
+        zero and never see it (#3847)."""
+        with _golden_with(_drop_verifier_cpu_limit):
             with self.assertRaises(ValueError) as caught:
                 gcf.extract_footprint()
         message = str(caught.exception)
-        self.assertIn("'console'", message)
+        self.assertIn("'verifier'", message)
         self.assertIn("declares no cpu limit", message)
 
     def test_a_missing_a2a_container_is_an_error(self):
@@ -637,12 +656,12 @@ class A2AStackFootprintTest(unittest.TestCase):
 
     def test_a_golden_without_an_a2a_workload_is_an_error(self):
         """A golden rendered without the A2A stack must not pass as a smaller footprint."""
-        def drop_console(docs):
-            docs[:] = [d for d in docs if (d.get("metadata") or {}).get("name") != "platformagent-a2a-console"]
-        with _golden_with(drop_console):
+        def drop_verifier(docs):
+            docs[:] = [d for d in docs if (d.get("metadata") or {}).get("name") != "platformagent-a2a-verifier"]
+        with _golden_with(drop_verifier):
             with self.assertRaises(ValueError) as caught:
                 gcf.extract_footprint()
-        self.assertIn("container 'console' of Deployment/platformagent-a2a-console not found", str(caught.exception))
+        self.assertIn("container 'verifier' of Deployment/platformagent-a2a-verifier not found", str(caught.exception))
 
     def test_a_golden_without_the_provisioning_job_is_an_error(self):
         def drop_job(docs):
@@ -872,7 +891,7 @@ class CompletenessGuardTest(unittest.TestCase):
         Every pod-bearing workload in the golden counts, not only the gateway: the
         shell sandbox StatefulSet has an ordinary init container of its own.
         """
-        docs = [doc for doc in yaml.safe_load_all(gcf._GOLDEN_MANIFEST.read_text()) if doc]
+        docs = _golden_docs(gcf._GOLDEN_MANIFEST)
         ordinary_init = {
             gcf._container_key(gcf._workload_key(doc["kind"], doc["metadata"]["name"]), container["name"])
             for doc in docs
@@ -905,7 +924,7 @@ class ExecTierFootprintTest(unittest.TestCase):
         data = gcf.extract_footprint()
         self.assertNotIn("credentialProxyExecTier", data["operatorRendered"])
         entry = data["operatorRenderedPerReplica"]["credentialProxyExecTier"]
-        golden = yaml.safe_load_all(gcf._EXEC_TIER_GOLDEN_MANIFEST.read_text())
+        golden = _golden_docs(gcf._EXEC_TIER_GOLDEN_MANIFEST)
         container = next(
             c
             for doc in golden
@@ -923,14 +942,14 @@ class ExecTierFootprintTest(unittest.TestCase):
         self.assertGreater(entry["ephemeralStorageBytesLimit"], 0)
 
     def test_an_extra_container_in_the_exec_pod_fails_rather_than_undercounts(self):
-        docs = list(yaml.safe_load_all(gcf._EXEC_TIER_GOLDEN_MANIFEST.read_text()))
+        docs = _golden_docs(gcf._EXEC_TIER_GOLDEN_MANIFEST)
         for doc in docs:
             if doc and doc.get("kind") == "Deployment" and doc["metadata"]["name"] == gcf._EXEC_TIER_WORKLOAD:
                 doc["spec"]["template"]["spec"]["containers"].append(
                     {"name": "new-sidecar", "resources": {"requests": {"cpu": "1"}}})
         with tempfile.TemporaryDirectory() as tmp:
             golden = pathlib.Path(tmp) / "platformagent-exec-1.yaml"
-            golden.write_text(yaml.safe_dump_all(docs))
+            golden.write_text(yaml.dump_all(docs, Dumper=_YAML_DUMPER))
             with unittest.mock.patch.object(gcf, "_EXEC_TIER_GOLDEN_MANIFEST", golden):
                 with self.assertRaises(ValueError) as caught:
                     gcf._exec_tier_entry()
@@ -1000,7 +1019,7 @@ class SessionPodFootprintTest(unittest.TestCase):
         entry = data["operatorRenderedPerReplica"]["sessionPod"]
         env = {
             var["name"]: var["value"]
-            for var in _a2a_gateway_env(list(yaml.safe_load_all(gcf._GOLDEN_MANIFEST.read_text())))
+            for var in _a2a_gateway_env(_golden_docs(gcf._GOLDEN_MANIFEST))
             if "value" in var
         }
         self.assertEqual(entry["requests"]["cpu"], env["A2A_SESSION_CPU_REQUEST"])

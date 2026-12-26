@@ -15,16 +15,18 @@ through the same macro and only the concurrent one is new.
 
 Most of this drives `sweep_python_test_files` directly through a wrapper
 makefile rather than through `make test-python`, which is worth the indirection
-purely for time: the target's missing-import preflight starts twenty Python
-interpreters, and paying that six times would add half a minute to the suite
-this sweep exists to shorten. One case does go through the real target, since
+purely for time: the target's missing-import preflight imports every third-party
+package in `PYTHON_TEST_IMPORTS` (in a single Python process), and paying that
+on every case adds needless overhead. One case does go through the real target, since
 what the macro leaves in `$failed` matters only if the caller turns it into a
 non-zero exit.
 
 RunOrderTest at the end is about a different property of the same macro: the
-order it hands files to the workers. The long files go first, from a list the
-Makefile keeps by hand, and the cases there hold that list to files the globs
-still reach and the feed to a permutation of PYTHON_TEST_FILES.
+order it hands files to the workers. The long files go first, by the seconds
+recorded in scripts/python_test_durations.tsv, and the cases there hold the
+feed to a permutation of PYTHON_TEST_FILES. scripts/test_python_test_shards.py
+holds the script that reads the durations; these cases hold what make does
+with it.
 """
 
 import contextlib
@@ -63,6 +65,10 @@ EXAMPLE_PATTERN = re.compile(r'PYTHON_TEST_FILES="[^"]*"')
 #: that broke needs the glob to expand to more than one path to show itself.
 EXAMPLE_DIR = "tests"
 EXAMPLE_FILES = ("test_a.py", "test_b.py")
+#: Three dummy paths for malformed-shard tests: at least as many files as the
+#: largest shard denominator (`3`) in those cases so `"0/3"` cannot be masked
+#: by an empty trailing shard.
+MALFORMED_SHARD_FILES = "test_a.py test_b.py test_c.py"
 #: Expands a shell assignment and prints the value it assigned.
 EXPAND_ASSIGNMENT = 'eval "$1" && printf %s "$PYTHON_TEST_FILES"'
 #: The two fixture files `fixture_files` writes: one test that passes and one
@@ -86,6 +92,26 @@ class RedTest(unittest.TestCase):
     def test_fails(self):
         self.fail("planted")
 """
+#: Emptying it skips the target's missing-import preflight, which runs a
+#: Python process to import every listed package -- pure cost here.
+NO_PREFLIGHT = "PYTHON_TEST_IMPORTS="
+#: A tiny non-omitted module and test for CoverageStrictTest, so `coverage xml`
+#: and `coverage report` walk a one-file COVERAGE_ROOT instead of the whole
+#: repository.
+COVERAGE_SUBJECT_FILE = "subject.py"
+COVERAGE_SUBJECT_SOURCE = "VALUE = 1\n"
+COVERAGE_COVERED_FILE = "test_covered.py"
+COVERAGE_COVERED_SOURCE = """\
+import unittest
+
+import subject
+
+
+class CoveredTest(unittest.TestCase):
+    def test_passes(self):
+        self.assertEqual(subject.VALUE, 1)
+"""
+COVERAGE_SKIP_REPORT_MESSAGE = "Skipping coverage XML and report (COVERAGE_SKIP_REPORT=1)."
 #: Serial and concurrent are separate paths through sweep_python_test_files.
 JOB_COUNTS = (1, 2)
 #: Printed by the probe target below so the test can read `$failed` back.
@@ -159,7 +185,16 @@ sweep-probe:
 
 #: Markers for the run-order cases, in the same shape as the two above.
 ORDER_MARKER = "SWEEP-ORDER:"
-HEAVY_MARKER = "SWEEP-HEAVY:"
+#: Seconds for the durations fixtures: longer than the weight of a file with
+#: no entry, so a file given them runs before one that has none.
+LONG_SECONDS = 30
+LONGER_SECONDS = 60
+#: A path no glob reaches, for a durations entry whose file is gone.
+GONE_FILE = "tests/test_gone.py"
+#: The checked-in durations, and how one of its lines splits.
+DURATIONS_FILE = "scripts/python_test_durations.tsv"
+DURATIONS_SEPARATOR = "\t"
+DURATIONS_COMMENT = "#"
 
 #: Prints both lists as make expands them, for the derivation case.
 LISTS_MAKEFILE = f"""\
@@ -168,11 +203,11 @@ sweep-lists:
 \t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{DIRS_MARKER}$(PYTHON_TEST_DIRS)"
 """
 
-#: Prints the run order beside the two lists it is built from.
+#: Prints the run order beside the list it is built from.
 ORDER_MAKEFILE = f"""\
 include Makefile
 sweep-order:
-\t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{HEAVY_MARKER}$(PYTHON_TEST_HEAVY_FILES)"; echo "{ORDER_MARKER}$(PYTHON_TEST_RUN_ORDER)"
+\t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{ORDER_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
 """
 
 #: The verdict probe with the sweep's own output kept, for the case that reads
@@ -184,8 +219,8 @@ sweep-probe:
 """
 
 
-def _run_make(args, cwd=None):
-    return run_make(args, timeout=SWEEP_TIMEOUT_SECONDS, cwd=cwd)
+def _run_make(args, cwd=None, extra_env=None):
+    return run_make(args, timeout=SWEEP_TIMEOUT_SECONDS, cwd=cwd, extra_env=extra_env)
 
 
 def _with_wrapper(makefile, target, args, cwd=None, extra_env=None):
@@ -236,7 +271,7 @@ def _refuse_dirs_override(green):
             "test-python",
             DIRS_OVERRIDE,
             f"PYTHON_TEST_FILES={green}",
-            "PYTHON_TEST_IMPORTS=",
+            NO_PREFLIGHT,
         ]
     )
 
@@ -260,72 +295,102 @@ def _marked(stdout, marker):
 
 
 def _order_lists(args=()):
-    """(PYTHON_TEST_FILES, PYTHON_TEST_HEAVY_FILES, PYTHON_TEST_RUN_ORDER) as make expands them."""
+    """(PYTHON_TEST_FILES, PYTHON_TEST_SHARD_ORDER of the whole sweep) as make expands them."""
     done = _with_wrapper(ORDER_MAKEFILE, "sweep-order", list(args))
-    return (
-        _marked(done.stdout, FILES_MARKER),
-        _marked(done.stdout, HEAVY_MARKER),
-        _marked(done.stdout, ORDER_MARKER),
-    )
+    return _marked(done.stdout, FILES_MARKER), _marked(done.stdout, ORDER_MARKER)
+
+
+@contextlib.contextmanager
+def durations(seconds_by_file):
+    """Write a durations file and yield the make argument that names it."""
+    with tempfile.TemporaryDirectory() as out:
+        path = pathlib.Path(out, "durations.tsv")
+        lines = (f"{seconds}{DURATIONS_SEPARATOR}{name}\n" for name, seconds in seconds_by_file.items())
+        path.write_text("".join(lines))
+        yield f"PYTHON_TEST_DURATIONS={path}"
 
 
 class RunOrderTest(unittest.TestCase):
-    """The workers take the long files first, and the list of them stays true.
+    """The workers take the long files first, by their recorded seconds.
 
     xargs hands files out in feed order, so a 180 s file that sorts late by
     path ran alone at the end while the other workers idled. The Makefile
-    names the heavy files and feeds them first. What can go wrong from here is
-    quiet: a heavy file that moves or is deleted leaves a name in the list that
-    matches nothing, and the sweep is back to path order for that file with
-    no message; or a change to the feed sends the workers a different list
-    than the one the output loop prints, and a file runs twice or not at all.
+    feeds the files longest first, from a durations file. What can go wrong
+    from here is quiet: a change to the feed sends the workers a different
+    list than the one the output loop prints, and a file runs twice or not at
+    all; or the durations stop reaching the order, and the sweep is back to
+    path order with no message.
     """
 
-    def test_every_heavy_file_is_a_file_the_sweep_reaches(self):
-        files, heavy, _ = _order_lists()
-        self.assertTrue(heavy, "PYTHON_TEST_HEAVY_FILES expanded to nothing")
-        strays = [path for path in heavy if path not in files]
-        self.assertEqual(
-            strays,
-            [],
-            "PYTHON_TEST_HEAVY_FILES names files no PYTHON_TEST_FILES glob reaches; "
-            "the test moved or was deleted, so fix the path or drop the entry:\n  " + "\n  ".join(strays),
-        )
-
-    def test_the_run_order_is_the_sweep_with_the_heavy_files_first(self):
-        files, heavy, order = _order_lists()
-        self.assertEqual(order[: len(heavy)], heavy, "the run order does not start with the heavy files")
+    def test_the_run_order_is_a_permutation_of_the_sweep(self):
+        files, order = _order_lists()
+        self.assertTrue(files)
         self.assertEqual(sorted(order), sorted(files), "the run order is not a permutation of PYTHON_TEST_FILES")
         self.assertEqual(len(order), len(set(order)), "a file appears twice in the run order")
 
+    def test_the_checked_in_durations_reach_the_run_order(self):
+        # The longest recorded file does not sort first by path, so a feed
+        # that ignored the durations file would fail here.
+        files, order = _order_lists()
+        recorded = {}
+        for line in (REPO_ROOT / DURATIONS_FILE).read_text().splitlines():
+            if line and not line.startswith(DURATIONS_COMMENT):
+                seconds, name = line.split(DURATIONS_SEPARATOR)
+                recorded[name] = float(seconds)
+        in_sweep = [name for name in recorded if name in files]
+        self.assertTrue(in_sweep, "no recorded duration names a file the sweep reaches")
+        longest = max(recorded[name] for name in in_sweep)
+        self.assertEqual(recorded.get(order[0]), longest)
+        self.assertNotEqual(order[0], files[0])
+
+    def test_a_longer_file_runs_before_a_shorter_one_and_both_before_a_file_with_no_entry(self):
+        with fixture_files() as (green, red):
+            listed = [ABSENT_FILE, green, red]
+            with durations({green: LONG_SECONDS, red: LONGER_SECONDS}) as recorded:
+                _, order = _order_lists([f"PYTHON_TEST_FILES={' '.join(listed)}", recorded])
+        self.assertEqual(order, [red, green, ABSENT_FILE])
+
     def test_a_narrowed_run_order_holds_only_the_files_named(self):
-        # A run narrowed on the command line must not grow back to the whole
-        # heavy list: the filter has to go both ways.
-        _, heavy, _ = _order_lists()
+        # A run narrowed on the command line must not grow back to the files
+        # the durations name.
+        _, whole = _order_lists()
         with fixture_files() as (green, _red):
-            _, _, order = _order_lists([f"PYTHON_TEST_FILES={green} {heavy[0]}"])
-        self.assertEqual(order, [heavy[0], green])
+            _, order = _order_lists([f"PYTHON_TEST_FILES={green} {whole[0]}"])
+        self.assertEqual(order, [whole[0], green])
+
+    def test_a_duration_for_a_file_not_in_the_sweep_is_not_run(self):
+        # A test that moved or was deleted leaves its entry behind until the
+        # durations are next recorded. The entry must not put the file back.
+        with fixture_files() as (green, _red):
+            with durations({GONE_FILE: LONGER_SECONDS}) as recorded:
+                _, order = _order_lists([f"PYTHON_TEST_FILES={green}", recorded])
+        self.assertEqual(order, [green])
 
     def test_a_percent_in_the_override_is_a_word_to_run_not_a_pattern_to_match(self):
         # make reads `%` in a $(filter) pattern as a wildcard. The caller's
-        # list must only ever be the text, or a typed `tests/%` would pull
-        # every heavy file under tests/ into the feed while the output loop,
-        # which walks PYTHON_TEST_FILES, printed none of their blocks.
-        _, _, order = _order_lists(["PYTHON_TEST_FILES=tests/%"])
+        # list must only ever be text, or a typed `tests/%` would pull every
+        # file under tests/ into the feed while the output loop, which walks
+        # PYTHON_TEST_FILES, printed none of their blocks.
+        _, order = _order_lists(["PYTHON_TEST_FILES=tests/%"])
         self.assertEqual(order, ["tests/%"])
 
     def test_the_workers_take_files_in_run_order_and_the_blocks_stay_in_list_order(self):
         # One worker, so the `ok` lines come out in feed order. The listed
-        # order puts the fixture first; the feed puts the heavy file first;
-        # the printed blocks follow the list, not the feed.
-        _, heavy, _ = _order_lists()
-        with fixture_files() as (green, _red):
-            done, failed = sweep([green, heavy[0]], jobs=1, makefile=ORDER_PROBE_MAKEFILE)
+        # order puts the green fixture first; the feed puts the red one first,
+        # the longer by its recorded seconds; the printed blocks follow the
+        # list, not the feed. The command is `true`, so both read ok.
+        with fixture_files() as (green, red):
+            with durations({red: LONG_SECONDS}) as recorded:
+                done = _with_wrapper(
+                    ORDER_PROBE_MAKEFILE,
+                    "sweep-probe",
+                    [f"PYTHON_TEST_FILES={green} {red}", "PYTHON_TEST_JOBS=1", recorded],
+                )
             finished = [ln.split()[-1] for ln in done.stdout.splitlines() if ln.strip().startswith("ok ")]
             headers = [ln[len("==> ") :] for ln in done.stdout.splitlines() if ln.startswith("==> ")]
-        self.assertEqual(failed, "")
-        self.assertEqual(finished, [heavy[0], green])
-        self.assertEqual(headers, [green, heavy[0]])
+        self.assertEqual(_failed(done.stdout), "")
+        self.assertEqual(finished, [red, green])
+        self.assertEqual(headers, [green, red])
 
 
 class SweepVerdictTest(unittest.TestCase):
@@ -459,12 +524,14 @@ class TestPythonExitStatusTest(unittest.TestCase):
         # The one end-to-end case: `$failed` is only worth setting if the caller
         # acts on it, and a sweep that reports correctly into a target that
         # swallows the result is the same green-on-red as no sweep at all.
+        # ImportPreflightTest covers PYTHON_TEST_IMPORTS separately.
         with fixture_files() as (green, _):
             done = _run_make(
                 [
                     "test-python",
                     f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
                     f"PYTHON_TEST_JOBS={max(JOB_COUNTS)}",
+                    NO_PREFLIGHT,
                 ]
             )
             self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
@@ -478,30 +545,24 @@ class TestPythonExitStatusTest(unittest.TestCase):
 
 @unittest.skipUnless(_has_coverage(), "the coverage package is not installed")
 class CoverageStrictTest(unittest.TestCase):
-    """`make coverage COVERAGE_STRICT=1` turns the same `$failed` into an exit.
+    """`make coverage COVERAGE_STRICT=1` turns the same `$failed` into an exit,
+    and `COVERAGE_SKIP_REPORT=1` skips per-shard XML/text reporting while
+    leaving the combined `.coverage` and `failed-files.txt` intact.
 
     The argument is TestPythonExitStatusTest's, for the other caller of the
-    sweep. It matters more here: `coverage` is the target CI's required job
-    runs, and the target tolerates a failing file by default -- it is the
-    meter, and one red file must not hide the number for the rest. Strict
-    mode is the only thing making a red suite a red check, so an unnoticed
-    regression in it reports success on failing tests.
+    sweep. It matters more here: `coverage` is the target CI's shard jobs run,
+    and the target tolerates a failing file by default -- it is the meter, and
+    one red file must not hide the number for the rest. Strict mode is the only
+    thing making a red suite a red check, so an unnoticed regression in it
+    reports success on failing tests.
 
-    Two cases rather than four, because each one that reaches the end of the
-    target costs about nine seconds -- `coverage xml` and `coverage report`
-    walk the source tree whether or not the sweep produced any data, and
-    tests/ is already one of the slower directories in the sweep these run
-    inside. The pair below pins the gate to the flag in both directions. The
-    third case, strict mode passing on a green sweep, is what every green run
-    of the CI job already demonstrates, so buying it again here is nine
-    seconds for nothing.
+    Each run points `COVERAGE_ROOT` at a temporary one-module fixture directory
+    outside the repository so `coverage xml` and `coverage report` run in full
+    without walking the whole repository.
     """
 
-    #: Emptying it skips the target's missing-import preflight, which starts one
-    #: interpreter per entry -- pure cost here, since the sweep runs no tests.
-    NO_PREFLIGHT = "PYTHON_TEST_IMPORTS="
-
-    def _coverage(self, strict):
+    @contextlib.contextmanager
+    def _coverage(self, strict, skip_report=None, extra_env=None):
         # Every output path is redirected into a temp directory. tests/ is a
         # PYTHON_TEST_DIR, so under CI this runs *inside* `make coverage`, and
         # with the defaults the nested run's `rm -rf` would delete the outer
@@ -512,47 +573,69 @@ class CoverageStrictTest(unittest.TestCase):
         # path there is concatenated rather than used, so /tmp/x becomes
         # <repo>/tmp/x and the data lands in the working tree. It does that
         # quietly -- the run still passes.
-        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as out, fixture_files() as (
-            green,
-            _,
-        ):
-            relative = pathlib.Path(out).relative_to(REPO_ROOT)
-            return green, _run_make(
-                [
-                    "coverage",
-                    f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
-                    f"PYTHON_TEST_JOBS={max(JOB_COUNTS)}",
-                    f"COVERAGE_STRICT={strict}",
-                    "COVERAGE_SKIP_GO=1",
-                    self.NO_PREFLIGHT,
-                    f"COVERAGE_DIR={relative}/data",
-                    f"COVERAGE_XML={out}/coverage.xml",
-                    f"COVERAGE_GO_XML={out}/coverage-go.xml",
-                ]
-            )
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as out, tempfile.TemporaryDirectory() as src:
+            subject = pathlib.Path(src, COVERAGE_SUBJECT_FILE)
+            covered = pathlib.Path(src, COVERAGE_COVERED_FILE)
+            subject.write_text(COVERAGE_SUBJECT_SOURCE, encoding="utf-8")
+            covered.write_text(COVERAGE_COVERED_SOURCE, encoding="utf-8")
+            out_path = pathlib.Path(out)
+            relative = out_path.relative_to(REPO_ROOT)
+            args = [
+                "coverage",
+                f"PYTHON_TEST_FILES={covered} {MISSING_FILE}",
+                f"PYTHON_TEST_JOBS={max(JOB_COUNTS)}",
+                f"COVERAGE_ROOT={src}",
+                f"COVERAGE_STRICT={strict}",
+                "COVERAGE_SKIP_GO=1",
+                NO_PREFLIGHT,
+                f"COVERAGE_DIR={relative}/data",
+                f"COVERAGE_XML={out}/coverage.xml",
+                f"COVERAGE_GO_XML={out}/coverage-go.xml",
+            ]
+            if skip_report is not None:
+                args.append(f"COVERAGE_SKIP_REPORT={skip_report}")
+            yield str(covered), out_path, _run_make(args, extra_env=extra_env)
 
     def test_strict_fails_when_a_file_fails(self):
-        _, done = self._coverage(1)
-        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertIn(MISSING_FILE, done.stdout.split("FAIL (COVERAGE_STRICT=1)")[-1])
+        # Matches CI's shard invocation: strict mode with COVERAGE_SKIP_REPORT
+        # set in the process environment (so a regression from `?=` to `:=` in
+        # the Makefile is caught). The combined `.coverage` and
+        # `failed-files.txt` must still be written for `coverage-merge`, while
+        # `coverage.xml` and `TOTAL` are omitted.
+        with self._coverage(1, extra_env={"COVERAGE_SKIP_REPORT": "1"}) as (_, out, done):
+            self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn(MISSING_FILE, done.stdout.split("FAIL (COVERAGE_STRICT=1)")[-1])
+            self.assertIn(COVERAGE_SKIP_REPORT_MESSAGE, done.stdout)
+            self.assertNotIn("TOTAL", done.stdout)
+            self.assertFalse((out / "coverage.xml").exists())
+            self.assertTrue((out / "data" / ".coverage").is_file())
+            self.assertTrue((out / "data" / "failed-files.txt").is_file())
 
     def test_the_default_still_reports_the_number_on_a_red_file(self):
-        # The other direction. Strict mode is opt-in precisely so a local run
-        # against a tree with known-red files still prints a total.
-        _, done = self._coverage(0)
-        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertIn("TOTAL", done.stdout)
+        # The other direction. Strict mode is opt-in and reporting stays on by
+        # default so a local run against a tree with known-red files still
+        # writes coverage.xml and prints a total.
+        with self._coverage(0) as (_, out, done):
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn("TOTAL", done.stdout)
+            self.assertTrue((out / "coverage.xml").is_file())
 
     def test_a_value_that_is_neither_0_nor_1_is_refused(self):
         # Not guessed. Every truthy-looking spelling reads as "not 1" to the
         # gate, which turns it off silently -- the one failure the flag exists
         # to prevent. Refusing costs a typo'd run; guessing costs the gate.
-        green, done = self._coverage("true")
-        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
-        self.assertIn("COVERAGE_STRICT must be 0 or 1", done.stdout)
-        # And before the sweep, not after it: validated at the top of the
-        # target so a typo does not cost the whole suite first.
-        self.assertNotIn(f"==> {green}", done.stdout)
+        with self._coverage("true") as (covered, _, done):
+            self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn("COVERAGE_STRICT must be 0 or 1", done.stdout)
+            # And before the sweep, not after it: validated at the top of the
+            # target so a typo does not cost the whole suite first.
+            self.assertNotIn(f"==> {covered}", done.stdout)
+
+    def test_a_skip_report_value_that_is_neither_0_nor_1_is_refused(self):
+        with self._coverage(0, skip_report="true") as (covered, _, done):
+            self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+            self.assertIn("COVERAGE_SKIP_REPORT must be 0 or 1", done.stdout)
+            self.assertNotIn(f"==> {covered}", done.stdout)
 
 
 #: Marker and probe for the shard cases: the files one shard runs, as make expands them.
@@ -560,20 +643,28 @@ SHARD_MARKER = "SWEEP-SHARD:"
 SHARD_MAKEFILE = f"""\
 include Makefile
 sweep-shard:
-\t@echo "{ORDER_MARKER}$(PYTHON_TEST_RUN_ORDER)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
+\t@echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
+"""
+DEFAULT_SHARD_MAKEFILE = f"""\
+include Makefile
+sweep-shard:
+\t@echo "{ORDER_MARKER}$(call python_test_shard_files,1/1)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
 """
 #: The word a malformed PYTHON_TEST_SHARD expands to, which the worker refuses.
 SHARD_BAD = "invalid-PYTHON_TEST_SHARD"
+#: The shard counts the partition case splits the real sweep by: two, three,
+#: and five, the count of python-tests.yml's matrix when this was written.
+SHARD_COUNTS = (2, 3, 5)
 
 
 def _shard(value, args=()):
-    """(PYTHON_TEST_RUN_ORDER, PYTHON_TEST_SHARD_ORDER) for PYTHON_TEST_SHARD=value."""
+    """PYTHON_TEST_SHARD_ORDER for PYTHON_TEST_SHARD=value."""
     done = _with_wrapper(SHARD_MAKEFILE, "sweep-shard", [f"PYTHON_TEST_SHARD={value}", *args])
-    return _marked(done.stdout, ORDER_MARKER), _marked(done.stdout, SHARD_MARKER)
+    return _marked(done.stdout, SHARD_MARKER)
 
 
 class ShardTest(unittest.TestCase):
-    """CI runs the sweep as three shards; together they must be the sweep, once.
+    """CI runs the sweep as shards; together they must be the sweep, once.
 
     A file in no shard never runs and nothing says so; a file in two runs
     twice; a malformed shard that ran nothing would read green. Each of those
@@ -581,42 +672,70 @@ class ShardTest(unittest.TestCase):
     """
 
     def test_the_default_shard_is_the_whole_run_order(self):
-        order, shard = _shard("1/1")
+        done = _with_wrapper(DEFAULT_SHARD_MAKEFILE, "sweep-shard", ["PYTHON_TEST_SHARD=1/1"])
+        order = _marked(done.stdout, ORDER_MARKER)
+        shard = _marked(done.stdout, SHARD_MARKER)
         self.assertTrue(order)
         self.assertEqual(shard, order)
 
-    def test_three_shards_split_the_run_order_round_robin_once(self):
-        shards = []
-        for index in (1, 2, 3):
-            with self.subTest(shard=index):
-                order, shard = _shard(f"{index}/3")
-                self.assertEqual(shard, order[index - 1 :: 3])
+    def test_the_shards_hold_every_file_of_the_sweep_once(self):
+        lines = [
+            "include Makefile",
+            "sweep-shards:",
+            f'\t@echo "{ORDER_MARKER}$(call python_test_shard_files,1/1)"',
+        ]
+        for count in SHARD_COUNTS:
+            for index in range(1, count + 1):
+                spec = f"{index}/{count}"
+                lines.append(f'\t@echo "{SHARD_MARKER}{spec}:$(call python_test_shard_files,{spec})"')
+        done = _with_wrapper("\n".join(lines) + "\n", "sweep-shards", [])
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        order = _marked(done.stdout, ORDER_MARKER)
+        self.assertTrue(order)
+        for count in SHARD_COUNTS:
+            shards = []
+            for index in range(1, count + 1):
+                shard = _marked(done.stdout, f"{SHARD_MARKER}{index}/{count}:")
+                self.assertNotEqual(shard, [SHARD_BAD])
+                # A shard keeps the run order: its long files start first too.
+                members = set(shard)
+                self.assertEqual(shard, [path for path in order if path in members])
                 shards.append(shard)
-        joined = [path for shard in shards for path in shard]
-        self.assertEqual(sorted(joined), sorted(order), "the three shards are not a partition of the run order")
-        self.assertEqual(len(joined), len(set(joined)), "a file is in two shards")
+            joined = [path for shard in shards for path in shard]
+            with self.subTest(count=count):
+                self.assertEqual(sorted(joined), sorted(order), "the shards are not a partition of the run order")
+                self.assertEqual(len(joined), len(set(joined)), "a file is in two shards")
 
     def test_a_malformed_shard_is_a_word_the_worker_refuses(self):
-        for value in ("0/3", "4/3", "1/0", "x", "1", "2/x", "1/3/9", "1 2/3"):
+        bad_values = ("0/3", "4/3", "1/0", "x", "1", "2/x", "1/3/9", "1 2/3")
+        lines = ["include Makefile", "sweep-bad-shards:"]
+        for index, value in enumerate(bad_values):
+            lines.append(f'\t@echo "{SHARD_MARKER}{index}:$(call python_test_shard_files,{value})"')
+        done = _with_wrapper("\n".join(lines) + "\n", "sweep-bad-shards", [f"PYTHON_TEST_FILES={MALFORMED_SHARD_FILES}"])
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        for index, value in enumerate(bad_values):
             with self.subTest(value=value):
-                _, shard = _shard(value)
+                shard = _marked(done.stdout, f"{SHARD_MARKER}{index}:")
                 self.assertEqual(shard, [SHARD_BAD])
 
     def test_a_shard_that_would_get_no_file_is_refused(self):
         # A valid value over a list too short to give this shard a file: the
-        # END rule, not the value check, has to refuse it.
+        # empty shard, not the value check, has to refuse it.
         with fixture_files() as (green, _red):
-            _, shard = _shard("2/3", [f"PYTHON_TEST_FILES={green}"])
+            shard = _shard("2/3", [f"PYTHON_TEST_FILES={green}"])
         self.assertEqual(shard, [SHARD_BAD])
 
     def test_a_shard_runs_and_reports_only_its_own_files(self):
+        # The recorded seconds put the red file alone in the second of three
+        # shards: the longest file goes to the first, the next to the second.
         with fixture_files() as (green, red):
             files = [green, red, MISSING_FILE]
-            done = _with_wrapper(
-                DISCOVER_MAKEFILE,
-                "sweep-probe",
-                [f"PYTHON_TEST_FILES={' '.join(files)}", "PYTHON_TEST_JOBS=2", "PYTHON_TEST_SHARD=2/3"],
-            )
+            with durations({green: LONGER_SECONDS, red: LONG_SECONDS}) as recorded:
+                done = _with_wrapper(
+                    DISCOVER_MAKEFILE,
+                    "sweep-probe",
+                    [f"PYTHON_TEST_FILES={' '.join(files)}", "PYTHON_TEST_JOBS=2", "PYTHON_TEST_SHARD=2/3", recorded],
+                )
         self.assertEqual(_failed(done.stdout), red)
         self.assertIn(f"==> {red}", done.stdout)
         self.assertNotIn(f"==> {green}", done.stdout)
@@ -641,6 +760,25 @@ class ShardTest(unittest.TestCase):
             )
         self.assertIn(f"==> {green}", done.stdout, done.stdout + done.stderr)
         self.assertNotIn("PYTHON_TEST_SHARD", _block(done.stdout, green))
+
+    def test_a_test_the_coverage_sweep_runs_does_not_inherit_skip_report(self):
+        """CI sets COVERAGE_SKIP_REPORT in the environment, as it does
+        PYTHON_TEST_SHARD. Without `unexport`, swept tests that drive `make
+        coverage` would skip reporting by default."""
+        probe = (
+            "include Makefile\n"
+            "sweep-probe:\n"
+            '\t@$(call sweep_python_test_files,sh -c "env | grep -E \\"^(COVERAGE_SKIP_REPORT|MAKEFLAGS)=\\" ; true" probe)\n'
+        )
+        with fixture_files() as (green, _red):
+            done = _with_wrapper(
+                probe,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1"],
+                extra_env={"COVERAGE_SKIP_REPORT": "1"},
+            )
+        self.assertIn(f"==> {green}", done.stdout, done.stdout + done.stderr)
+        self.assertNotIn("COVERAGE_SKIP_REPORT", _block(done.stdout, green))
 
     def test_coverage_merge_refuses_a_strict_value_that_is_neither_0_nor_1(self):
         merge = "include Makefile\nmerge-probe: coverage-merge\n"
@@ -837,6 +975,10 @@ class SlowTolerantTest(unittest.TestCase):
         time.sleep({SLOW_FIXTURE_SECONDS})
         subprocess.run(["gcloud", "{GCLOUD_FIXTURE_COMMAND}", "slow"])
 """
+#: Two paths, as (folder, file), that the worker's `tr "/" "_"` turns into one
+#: stem, so the two files share one stand-in folder. The sweep's order holds a
+#: file one time, so the same path given two times no longer starts two workers.
+SAME_STEM_PATHS = (("a", "b_slow.py"), ("a_b", "slow.py"))
 GCLOUD_FIXTURES = {
     UNSTUBBED_FILE: UNSTUBBED_SOURCE,
     TOLERANT_FILE: TOLERANT_SOURCE,
@@ -932,14 +1074,215 @@ class GcloudStandInTest(unittest.TestCase):
                 self.assertIn("\nOK", blocks[SIBLING_FILE])
                 self.assertNotIn(files[SIBLING_FILE], failed)
 
-    def test_a_second_entry_of_a_file_does_not_remove_the_stand_in_of_the_first(self):
-        # The same file two times and two workers: one worker makes the folder,
+    def test_a_second_file_with_the_same_stem_does_not_remove_the_stand_in_of_the_first(self):
+        # Two files with one stem and two workers: one worker makes the folder,
         # the other cannot and stops at once. The first one's test runs gcloud
         # after that, and must still get the stand-in.
-        failed, files, blocks = self._sweep([SLOW_TOLERANT_FILE, SLOW_TOLERANT_FILE], jobs=2)
-        self.assertIn(files[SLOW_TOLERANT_FILE], failed)
-        self.assertIn(GCLOUD_RECORD_HEADER, blocks[SLOW_TOLERANT_FILE])
-        self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", blocks[SLOW_TOLERANT_FILE])
+        with tempfile.TemporaryDirectory() as out:
+            files = []
+            for folder, name in SAME_STEM_PATHS:
+                os.mkdir(os.path.join(out, folder))
+                files.append(os.path.join(out, folder, name))
+                pathlib.Path(files[-1]).write_text(SLOW_TOLERANT_SOURCE)
+            self.assertEqual(1, len({file.replace("/", "_") for file in files}))
+            done, failed = sweep(files, 2, DISCOVER_MAKEFILE)
+            self.assertEqual(sorted(files), sorted((failed or "").split()), done.stdout + done.stderr)
+            block = _block(done.stdout, files[0])
+            self.assertIn(GCLOUD_RECORD_HEADER, block)
+            self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", block)
+
+
+#: Linux's limit on one argument to exec, MAX_ARG_STRLEN: 32 pages of 4 KiB.
+#: make hands each recipe line to `sh -c` as one argument, so a line longer
+#: than this never starts.
+EXEC_ARGUMENT_LIMIT = 32 * 4096
+#: Ceiling on any default sweep recipe line. Default runs expand
+#: PYTHON_TEST_GLOBS in the shell rather than interpolating PYTHON_TEST_FILES,
+#: so recipe lines stay constant-size (~5 KiB); 16 KiB leaves headroom for the
+#: shell wrapper while catching any regression that puts the expanded file list
+#: back into `sh -c`.
+RECIPE_LINE_BUDGET = 16_384
+
+
+def _logical_recipe_lines(target):
+    """The recipe lines `make -n <target>` would run, joined as `sh -c` gets them.
+
+    make passes a backslash-continued recipe line to the shell whole, so the
+    physical lines `-n` prints are joined back up at each trailing backslash.
+    """
+    done = _run_make(["-n", target])
+    if done.returncode != 0:
+        raise AssertionError(f"make -n {target} failed:\n{done.stderr}")
+    lines, current = [], ""
+    for physical in done.stdout.split("\n"):
+        current += physical + "\n"
+        if not physical.endswith("\\"):
+            lines.append(current)
+            current = ""
+    return lines
+
+
+class RecipeLengthTest(unittest.TestCase):
+    """No sweep recipe line comes near the kernel's limit on one argument.
+
+    The agent-image job went red on main with `make: /bin/sh: Argument list
+    too long` when the sweep reached 984 files: the macro wrote the list out
+    three times, and the line passed 128 KiB. Nothing in the suite measured it,
+    so the first sign was the push run after the merge that crossed it.
+    """
+
+    def test_every_sweep_recipe_line_stays_under_the_budget(self):
+        self.assertLess(RECIPE_LINE_BUDGET, EXEC_ARGUMENT_LIMIT)
+        for target in ("test-python", "coverage", "python-test-durations-compare"):
+            longest = max(len(line.encode()) for line in _logical_recipe_lines(target))
+            with self.subTest(target=target):
+                self.assertLess(
+                    longest,
+                    RECIPE_LINE_BUDGET,
+                    f"a `make {target}` recipe line is {longest} bytes; Linux refuses one argument over "
+                    f"{EXEC_ARGUMENT_LIMIT}, so keep the expanded file list out of the recipe line",
+                )
+
+    def test_sweep_invokes_the_shard_script_once_and_dry_run_invokes_it_never(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            calls_log = pathlib.Path(out, "calls")
+            stub = pathlib.Path(out, "shards.py")
+            real = REPO_ROOT / "scripts" / "python_test_shards.py"
+            stub.write_text(
+                "import os, sys\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                f"os.execv(sys.executable, [sys.executable, {str(real)!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            for target in ("test-python", "coverage"):
+                dry = _run_make(["-n", target, f"PYTHON_TEST_SHARDS_SCRIPT={stub}"])
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                self.assertFalse(calls_log.exists(), f"{target}: {calls_log.read_text() if calls_log.exists() else ''}")
+            live = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
+            self.assertEqual(_failed(live.stdout), "")
+            self.assertEqual(len(calls_log.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_shard_script_failure_falls_back_to_bad_word_and_discards_partial_output(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            stub = pathlib.Path(out, "shards_fail.py")
+            stub.write_text(f"import sys\nprint({green!r}, flush=True)\nsys.exit(2)\n", encoding="utf-8")
+            done = _with_wrapper(
+                ORDER_PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(_failed(done.stdout), SHARD_BAD)
+            self.assertNotIn(f"==> {green}", done.stdout)
+
+    def test_shard_script_empty_stdout_fails_the_sweep(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, _):
+            stub = pathlib.Path(out, "shards_empty.py")
+            stub.write_text("pass\n", encoding="utf-8")
+            done = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("could not write the shard's file list", done.stdout)
+
+    def test_report_list_rejects_unlisted_shard_entry_even_with_duplicates(self):
+        with tempfile.TemporaryDirectory() as out, fixture_files() as (green, red):
+            # `all.list` has two copies of `green`; `shard.list` returns `green` and
+            # unlisted `red` (same line count, 2 == 2), so only true set inclusion fails.
+            stub = pathlib.Path(out, "shards_extra.py")
+            stub.write_text(f"print({green!r})\nprint({red!r})\n", encoding="utf-8")
+            done = _with_wrapper(
+                PROBE_MAKEFILE,
+                "sweep-probe",
+                [f"PYTHON_TEST_FILES={green} {green}", "PYTHON_TEST_JOBS=1", f"PYTHON_TEST_SHARDS_SCRIPT={stub}"],
+            )
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("could not build the shard's report list", done.stdout)
+
+    def test_default_glob_emission_matches_python_test_files(self):
+        emit = (
+            "include Makefile\n"
+            "emit:\n"
+            "\t@{ $(python_test_emit_files); }\n"
+        )
+        emitted = _with_wrapper(emit, "emit", [])
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        listed, _ = _order_lists()
+        self.assertEqual(emitted.stdout.splitlines(), listed)
+
+    def test_wrapper_reassignment_of_python_test_files_is_honored(self):
+        with fixture_files() as (green, red):
+            # Reverse order (`red green`) so unsorted list order is also exercised.
+            wrapper = (
+                "include Makefile\n"
+                f"PYTHON_TEST_FILES := {red} {green}\n"
+                "sweep-probe:\n"
+                f'\t@$(call sweep_python_test_files,true); echo "{FAILED_MARKER}[$$failed]"\n'
+            )
+            done = _with_wrapper(wrapper, "sweep-probe", ["PYTHON_TEST_JOBS=1"])
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual(_failed(done.stdout), "")
+            headers = [ln[len("==> ") :] for ln in done.stdout.splitlines() if ln.startswith("==> ")]
+            self.assertEqual(headers, [red, green])
+
+
+class ImportPreflightTest(unittest.TestCase):
+    """`python_test_probe_imports` checks PYTHON_TEST_IMPORTS in one process."""
+
+    def test_missing_noisy_and_system_exit_imports(self):
+        with tempfile.TemporaryDirectory() as mods, fixture_files() as (green, _):
+            pathlib.Path(mods, "probe_noisy.py").write_text(
+                "import sys\nprint('PROBE_NOISE_OUT')\nprint('PROBE_NOISE_ERR', file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(mods, "probe_exit0.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+            pathlib.Path(mods, "probe_exit_none.py").write_text("import sys\nsys.exit()\n", encoding="utf-8")
+            pathlib.Path(mods, "probe_exit1.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            done = run_make(
+                [
+                    "test-python",
+                    f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
+                    "PYTHON_TEST_IMPORTS=sys probe_noisy probe_exit0 probe_exit_none probe_exit1 probe_absent_mod",
+                    "PYTHON_TEST_JOBS=1",
+                ],
+                timeout=SWEEP_TIMEOUT_SECONDS,
+                extra_env={"PYTHONPATH": mods},
+            )
+            self.assertNotEqual(done.returncode, 0)
+            self.assertNotIn("PROBE_NOISE", done.stdout + done.stderr)
+            self.assertIn(
+                "Warning: missing third-party imports: probe_exit1 probe_absent_mod\n",
+                done.stdout,
+            )
+            self.assertIn(
+                "Missing third-party imports: probe_exit1 probe_absent_mod -- run: make test-python-deps",
+                done.stdout,
+            )
+
+    def test_abnormal_probe_exit_warns_instead_of_silent_empty(self):
+        with tempfile.TemporaryDirectory() as mods, fixture_files() as (green, _):
+            pathlib.Path(mods, "probe_crash.py").write_text("import os\nos._exit(1)\n", encoding="utf-8")
+            done = run_make(
+                [
+                    "test-python",
+                    f"PYTHON_TEST_FILES={green} {MISSING_FILE}",
+                    "PYTHON_TEST_IMPORTS=probe_crash",
+                    "PYTHON_TEST_JOBS=1",
+                ],
+                timeout=SWEEP_TIMEOUT_SECONDS,
+                extra_env={"PYTHONPATH": mods},
+            )
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("Warning: import preflight exited abnormally (status 1)", done.stdout)
+            self.assertIn("Import preflight exited abnormally (status 1) -- run: make test-python-deps", done.stdout)
 
 
 if __name__ == "__main__":

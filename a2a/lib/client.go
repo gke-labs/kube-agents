@@ -202,12 +202,18 @@ var (
 	streamWaitWarnEvery   = 10 * time.Minute
 	// bindBackoff spaces the first bind's attempts; a test may fix it.
 	bindBackoff = fullJitterBackoff
-	// reconnectPoll paces Reconnect's wait for the rebuild to complete.
+	// reconnectPoll paces Reconnect's wait for the rebuild to complete, and
+	// how often a rebuild waiting between dials or re-subscribe attempts
+	// checks for Close.
 	reconnectPoll = 20 * time.Millisecond
 	// afterBind, when set, runs between a first-bind attempt succeeding and
 	// startWithRetry checking that it landed on the current connection, so a
 	// test can replace the connection in that window. Nil outside tests.
 	afterBind func()
+	// afterRebuildDial, when set, runs after a rebuild's dial connects and
+	// before it re-subscribes, so a test can end the new connection there.
+	// Nil outside tests.
+	afterRebuildDial func(nc *nats.Conn)
 	// beforeBindAttempt, when set, runs before each first-bind attempt with
 	// its number, so a test can end the caller's context on a chosen attempt.
 	// Nil outside tests.
@@ -217,16 +223,205 @@ var (
 // fullJitterBackoff returns a delay drawn uniformly from [0, min(cap,
 // base*2^(attempt-1))) - AWS-style full jitter (NR-6).
 func fullJitterBackoff(attempt int) time.Duration {
+	return jitterBackoff(attempt, backoffCap)
+}
+
+// jitterBackoff is fullJitterBackoff with the cap given.
+func jitterBackoff(attempt int, limit time.Duration) time.Duration {
 	if attempt < 1 {
 		attempt = 1
 	}
-	ceil := backoffCap
+	ceil := limit
 	if attempt-1 < 30 {
-		if d := backoffBase << (attempt - 1); d < backoffCap {
+		if d := backoffBase << (attempt - 1); d < limit {
 			ceil = d
 		}
 	}
 	return rand.N(ceil) // #nosec G404 -- backoff jitter, not a secret
+}
+
+// refusedBackoffCap caps a rebuild's redial delay once the server has
+// refused the connection's credential for refusedBackoffAfter (#8752). Each
+// refused dial is a request to the auth callout, so a refusal that lasts is
+// redialed less often.
+const refusedBackoffCap = 30 * time.Second
+
+// refusedBackoffAfter is how long a rebuild's dials must have been refused
+// in a row before refusedBackoffCap applies (refusalTimer). Until then the
+// delay is the usual one, so a refusal shorter than this, such as an auth
+// callout restarting, recovers exactly as fast as before.
+const refusedBackoffAfter = 25 * time.Second
+
+// redialDelay is the delay before a rebuild's next dial, after attempt failed
+// dials ending in err, whose dials have been refused in a row for refusedFor
+// (refusalTimer): the refused cap when the server refused the credential and
+// has been refusing for refusedBackoffAfter, the usual delay otherwise.
+func redialDelay(attempt int, err error, refusedFor time.Duration) time.Duration {
+	if errors.Is(err, nats.ErrAuthorization) && refusedFor >= refusedBackoffAfter {
+		return jitterBackoff(attempt, refusedBackoffCap)
+	}
+	return fullJitterBackoff(attempt)
+}
+
+// rebuildRedialDelay is the delay rebuild uses; a test may record it.
+var rebuildRedialDelay = redialDelay
+
+// refusalTimer times how long a rebuild's dials have been refused in a row.
+// Any other failure, or a dial that connects, ends the run, so a later
+// refusal is timed from its own first dial.
+type refusalTimer struct{ since time.Time }
+
+// observe records a dial that failed with err at now, and returns how long
+// the dials have been refused in a row: zero unless err is a refusal.
+func (r *refusalTimer) observe(err error, now time.Time) time.Duration {
+	if !errors.Is(err, nats.ErrAuthorization) {
+		r.since = time.Time{}
+		return 0
+	}
+	if r.since.IsZero() {
+		r.since = now
+	}
+	return now.Sub(r.since)
+}
+
+// reset ends the run after a dial that connects.
+func (r *refusalTimer) reset() { r.since = time.Time{} }
+
+// ReconnectDelay is the library's jittered reconnect delay option (NR-6). A
+// caller that opens a raw nats.Conn beside its Client uses RawRedial, which
+// gives the same delay until the server refuses the connection for a while.
+func ReconnectDelay(o *nats.Options) error {
+	return nats.CustomReconnectDelay(func(attempts int) time.Duration {
+		return fullJitterBackoff(attempts)
+	})(o)
+}
+
+// RawRedial is the reconnect delay for a raw nats.Conn a caller opens beside
+// its Client, on the curve the Client's rebuild redials on (#8752): the
+// jittered delay ReconnectDelay gives, until the server has refused the
+// connection's credential for refusedBackoffAfter, then capped at
+// refusedBackoffCap. nats.go tells a reconnect delay only the attempt
+// count, so the failures reach it through the reconnect error callback.
+//
+// Use one per connection: pass Options to nats.Connect, and call Reconnected
+// from the connection's reconnect handler. It matters only on a connection
+// that keeps reconnecting after a refusal (nats.IgnoreAuthErrorAbort); nats.go
+// otherwise closes one on its second. nats.go asks for a delay once per pass
+// over its server pool, and any failure that isn't a refusal ends the run, so
+// a pool where one server refuses and another can't be dialed keeps today's
+// delay. The error callback is queued before the delay is asked for and runs
+// on nats.go's callback goroutine, so a run crossing refusedBackoffAfter can
+// take the longer cap one pass late.
+type RawRedial struct {
+	mu         sync.Mutex
+	timer      refusalTimer
+	last       error
+	refusedFor time.Duration
+	delays     int
+	holds      int
+	now        func() time.Time
+	// delayFn is what the connection's reconnect delay calls; a test may
+	// wrap it, before the connection is opened.
+	delayFn func(attempts int) time.Duration
+}
+
+// NewRawRedial returns a RawRedial with no failure seen.
+func NewRawRedial() *RawRedial {
+	r := &RawRedial{now: time.Now}
+	r.delayFn = r.delay
+	return r
+}
+
+// Options sets the connection's reconnect delay and its reconnect error
+// handler. A later nats.ReconnectErrHandler replaces the handler, and the
+// longer cap with it.
+func (r *RawRedial) Options() []nats.Option {
+	return []nats.Option{
+		nats.CustomReconnectDelay(func(attempts int) time.Duration { return r.delayFn(attempts) }),
+		nats.ReconnectErrHandler(r.failed),
+	}
+}
+
+// Hold keeps the connection on today's delay, whatever its refusals, until
+// the returned release is called; release is safe to call more than once.
+// A caller holds it while a reconnect delayed to the longer cap would cost
+// more than the attempts it saves: a profile worker holding a task, whose
+// lease lapses after a gap in renewals as long as the lease, on its pod
+// connection until the task is released and on the task's own connection
+// while the task runs. A nil RawRedial holds nothing.
+func (r *RawRedial) Hold() (release func()) {
+	if r == nil {
+		return func() {}
+	}
+	r.mu.Lock()
+	r.holds++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.holds--
+			r.mu.Unlock()
+		})
+	}
+}
+
+// Held is how many holds are in force.
+func (r *RawRedial) Held() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.holds
+}
+
+// Reconnected ends a run of refusals.
+func (r *RawRedial) Reconnected() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.timer.reset()
+	r.last, r.refusedFor = nil, 0
+}
+
+// RefusedFor is how long the connection's reconnects have been refused in a
+// row, as of the last failed attempt: zero after a reconnect or any other
+// failure.
+func (r *RawRedial) RefusedFor() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refusedFor
+}
+
+// LastFailure is the error of the last failed reconnect attempt since the
+// connection last reconnected; nil when there is none.
+func (r *RawRedial) LastFailure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+// Delays is how many reconnect delays the connection has asked for.
+func (r *RawRedial) Delays() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.delays
+}
+
+// failed records a reconnect attempt that failed with err.
+func (r *RawRedial) failed(_ *nats.Conn, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.last = err
+	r.refusedFor = r.timer.observe(err, r.now())
+}
+
+// delay is the delay before reconnect attempt attempts.
+func (r *RawRedial) delay(attempts int) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delays++
+	if r.holds > 0 {
+		return fullJitterBackoff(attempts)
+	}
+	return redialDelay(attempts, r.last, r.refusedFor)
 }
 
 // msgIDHeaderOverhead is the wire cost of the Nats-Msg-Id header beyond the
@@ -254,6 +449,11 @@ type Client struct {
 	// rebuildMu serializes terminal-close rebuilds so a flapping server can
 	// never leave a stale rebuild storing a dead connection last.
 	rebuildMu sync.Mutex
+	// resubscribeBackoff spaces a rebuild's re-subscribe retries; a test may
+	// set it on its own Client before calling resubscribe or resubscribeCore
+	// so it never races with background rebuilds of other tests. Nil uses
+	// fullJitterBackoff.
+	resubscribeBackoff func(int) time.Duration
 
 	// rebuilds counts terminal-close recoveries (NR-2); exposed for tests and
 	// health.
@@ -281,9 +481,11 @@ func (c *Client) ProtocolViolations() int64 {
 type ClientOption func(*clientOptions)
 
 type clientOptions struct {
-	name     string
-	logger   *slog.Logger
-	natsOpts []nats.Option
+	name   string
+	logger *slog.Logger
+	// loggerOfTask is WithTaskLogger's: logger is the logger of a task.
+	loggerOfTask bool
+	natsOpts     []nats.Option
 	// firstDialOpts apply to Connect's dial alone, never to a rebuild
 	// (WithFirstDialNATSOptions).
 	firstDialOpts []nats.Option
@@ -308,7 +510,7 @@ func WithName(name string) ClientOption {
 
 // WithLogger routes the connection-event log lines NR-3 requires.
 func WithLogger(l *slog.Logger) ClientOption {
-	return func(o *clientOptions) { o.logger = l }
+	return func(o *clientOptions) { o.logger, o.loggerOfTask = l, false }
 }
 
 // WithAgreementPolicy sets the envelope-subject agreement policy this client
@@ -319,10 +521,28 @@ func WithAgreementPolicy(p AgreementPolicy) ClientOption {
 	return func(o *clientOptions) { o.agreement = p }
 }
 
-// WithNATSOptions appends raw nats.go options (reconnect tuning in tests).
-// Connection callbacks are owned by the library and cannot be overridden.
+// WithNATSOptions appends raw nats.go options. Connection callbacks are owned
+// by the library and cannot be overridden. The reconnect delay is the
+// library's too (NR-6): an option that sets nats.go's ReconnectWait or
+// ReconnectJitter, which that delay would silently override, is refused at
+// Connect (refuseReconnectTiming).
 func WithNATSOptions(opts ...nats.Option) ClientOption {
 	return func(o *clientOptions) { o.natsOpts = append(o.natsOpts, opts...) }
+}
+
+// refuseReconnectTiming is a nats.go option dial applies after the caller's
+// options and before its own reconnect delay. The CustomReconnectDelay dial
+// always sets (NR-6) makes nats.go ignore ReconnectWait and ReconnectJitter,
+// so a caller's option that set them would be accepted and never used. The
+// dial fails instead, naming them. A value equal to nats.go's default can't
+// be told apart from no option, which is harmless: it asks for nothing
+// different.
+func refuseReconnectTiming(o *nats.Options) error {
+	def := nats.GetDefaultOptions()
+	if o.ReconnectWait != def.ReconnectWait || o.ReconnectJitter != def.ReconnectJitter || o.ReconnectJitterTLS != def.ReconnectJitterTLS {
+		return errors.New("nats.ReconnectWait and nats.ReconnectJitter have no effect on an a2a client; the library sets the reconnect delay (NR-6)")
+	}
+	return nil
 }
 
 // WithFirstDialNATSOptions adds nats.go options to Connect's first dial
@@ -354,7 +574,11 @@ func Connect(ctx context.Context, url string, opts ...ClientOption) (*Client, er
 	if err != nil {
 		return nil, err
 	}
+	// Under the lock: the connection's closed handler reads c.nc, and it
+	// can run as soon as the dial returns.
+	c.mu.Lock()
 	c.nc, c.js = nc, js
+	c.mu.Unlock()
 	return c, nil
 }
 
@@ -374,10 +598,10 @@ func (c *Client) dial(extra ...nats.Option) (*nats.Conn, jetstream.JetStream, er
 	opts = append(opts, extra...)
 	opts = append(opts,
 		// NR-6: jittered backoff on every reconnection attempt, library-owned
-		// like the callbacks below.
-		nats.CustomReconnectDelay(func(attempts int) time.Duration {
-			return fullJitterBackoff(attempts)
-		}),
+		// like the callbacks below. A caller's reconnect timing is refused
+		// first, since this delay would silently override it.
+		refuseReconnectTiming,
+		ReconnectDelay,
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			// Transient (NR-1): nats.go reconnects; tear nothing down.
 			if c.closing.Load() {
@@ -449,17 +673,22 @@ func (c *Client) rebuild() {
 	defer c.rebuildMu.Unlock()
 	c.log.Warn("nats terminal close: rebuilding connection")
 	dialAttempt := 0
+	var refused refusalTimer
 	for {
 		if c.closing.Load() {
 			return
 		}
 		nc, js, err := c.dial()
 		if err != nil {
+			// dialAttempt runs for the whole rebuild, as before; the
+			// refusal timer only while the dials are refused in a row.
 			dialAttempt++
 			c.log.Error("nats rebuild dial failed; retrying", "err", err)
-			time.Sleep(fullJitterBackoff(dialAttempt))
+			refusedFor := refused.observe(err, time.Now())
+			c.sleepUnlessClosing(rebuildRedialDelay(dialAttempt, err, refusedFor))
 			continue
 		}
+		refused.reset()
 		c.mu.Lock()
 		if c.closing.Load() {
 			// Close won the race; do not leak the fresh connection.
@@ -471,6 +700,9 @@ func (c *Client) rebuild() {
 		subs := append([]*durableSub(nil), c.subs...)
 		cores := append([]*coreSub(nil), c.cores...)
 		c.mu.Unlock()
+		if afterRebuildDial != nil {
+			afterRebuildDial(nc)
+		}
 
 		// Core subscriptions first: they need no JetStream, so they are not
 		// held behind a durable whose stream is still recovering.
@@ -480,6 +712,9 @@ func (c *Client) rebuild() {
 			c.log.Info("nats rebuild complete")
 			return
 		}
+		if c.closing.Load() {
+			return
+		}
 		// The new connection died or its ClosedHandler fired mid-rebuild;
 		// that handler saw itself as current and could not schedule (this
 		// rebuild holds the lock), so go around and dial again.
@@ -487,11 +722,32 @@ func (c *Client) rebuild() {
 	}
 }
 
+func (c *Client) resubscribeDelay(attempt int) time.Duration {
+	if c.resubscribeBackoff != nil {
+		return c.resubscribeBackoff(attempt)
+	}
+	return fullJitterBackoff(attempt)
+}
+
+// sleepUnlessClosing waits d, or less if Close is called meanwhile, so a
+// rebuild waiting between dials or re-subscribe attempts doesn't outlive its
+// client by more than reconnectPoll.
+func (c *Client) sleepUnlessClosing(d time.Duration) {
+	end := time.Now().Add(d)
+	for !c.closing.Load() {
+		left := time.Until(end)
+		if left <= 0 {
+			return
+		}
+		time.Sleep(min(left, reconnectPoll))
+	}
+}
+
 // resubscribe re-establishes every durable on js, retrying failures — after a
 // server restart JetStream stream recovery can lag connection acceptance, and
 // abandoning a durable then would leave the process up, TCP green, and the
-// consumer silently deaf. Returns false if nc dies before every durable is
-// re-subscribed.
+// consumer silently deaf. Returns false if nc dies or Close is called before
+// every durable is re-subscribed.
 func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nats.Conn) bool {
 	pending := subs
 	attempt := 0
@@ -528,7 +784,7 @@ func (c *Client) resubscribe(subs []*durableSub, js jetstream.JetStream, nc *nat
 		}
 		pending = failed
 		attempt++
-		time.Sleep(fullJitterBackoff(attempt))
+		c.sleepUnlessClosing(c.resubscribeDelay(attempt))
 	}
 	return !nc.IsClosed()
 }
@@ -611,9 +867,10 @@ func (c *Client) conn() (*nats.Conn, jetstream.JetStream) {
 
 // Publish validates env, enforces the server's max message size client-side
 // (assertion 8 — the alternative is a silent drop at the server), and
-// publishes to subject with the envelopeId as the JetStream dedup id.
-func (c *Client) Publish(ctx context.Context, subject string, env *Envelope) error {
-	_, err := c.PublishSeq(ctx, subject, env)
+// publishes to subject with the envelopeId as the JetStream dedup id. opts
+// are as for PublishAck: with none, one attempt.
+func (c *Client) Publish(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) error {
+	_, err := c.PublishSeq(ctx, subject, env, opts...)
 	return err
 }
 
@@ -625,9 +882,9 @@ func (c *Client) Publish(ctx context.Context, subject string, env *Envelope) err
 // silently answer with a steer. A duplicate publish (same envelopeId inside
 // the dedup window) returns the ORIGINAL message's sequence with no second
 // copy stored, so a retried submission names the same message rather than a
-// sequence that does not exist.
-func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope) (uint64, error) {
-	seq, _, err := c.PublishAck(ctx, subject, env)
+// sequence that does not exist. opts are as for PublishAck.
+func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, error) {
+	seq, _, err := c.PublishAck(ctx, subject, env, opts...)
 	return seq, err
 }
 
@@ -636,9 +893,33 @@ func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope) 
 // duplicate window, on any subject, so nothing was stored for this publish
 // and the sequence is the earlier message's. A duplicate is the caller's own
 // write landing only when no other writer could have stored a message under
-// that id first: the dispatcher's six-token terminal draws its id at random
-// for that reason (#6883).
-func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) (uint64, bool, error) {
+// that id first: the dispatcher's terminal draws its id at random, on both
+// forms, for that reason (#6883).
+//
+// Without options PublishAck is one attempt. With WithResend, a
+// publish whose ack is lost is sent again under the same envelopeId
+// (publishResending): once per renewed connection, or after a short pause
+// when the stream answers that the first copy is still being replicated. No
+// responders is returned at once unless the caller also passes
+// ResendOnNoResponders. The stream stores one copy and acks a resend as a
+// duplicate, so after a resend a duplicate can be this call's own earlier
+// attempt landing. WithResend has a precondition the caller checks (see its
+// doc): nobody who sees the subject before storage may publish into the
+// stream (#6883).
+//
+// A resending publish is bounded by the caller's deadline or
+// publishResendLimit (60s), whichever is sooner, and that bound includes any
+// wait for a connection: a publish with no caller deadline can wait up to
+// 60s for one, where a single attempt failed after about 5s. Each attempt of
+// such a publish gets jetstream's 5s default. An attempt begins
+// only on a connected connection, so nothing is put in the reconnect buffer
+// on purpose; a connection that drops between that check and the write can
+// still take one copy into it, as a single publish always could.
+func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, bool, error) {
+	var o publishOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if err := env.ValidateEmit(); err != nil {
 		return 0, false, err
 	}
@@ -671,7 +952,7 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 			return 0, false, &ProtocolError{Msg: err.Error()}
 		}
 		c.protocolViolations.Add(1)
-		c.log.Warn("a2a publish disagrees with its subject (advisory)", "subject", subject, "err", err)
+		c.log.Warn("a2a publish disagrees with its subject (advisory)", c.taskAttr(env.TaskID), c.correlationAttr(env.CorrelationID), "subject", subject, "err", err)
 	}
 	// The topic plane has the same shape of rule: dot-free tokens, and the
 	// artifact's name is the topic the subject names (assertion 16).
@@ -696,7 +977,10 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 	if err != nil {
 		return 0, false, fmt.Errorf("marshal envelope: %w", err)
 	}
-	nc, js := c.conn()
+	nc, _ := c.conn()
+	if nc == nil {
+		return 0, false, fmt.Errorf("publish %s: %w", subject, nats.ErrConnectionClosed)
+	}
 	// The server counts headers against max message size, so the gate must
 	// too, or an envelope inside the header-width window would pass here and
 	// fail inside nats.go with a non-A2A error.
@@ -707,9 +991,11 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 			Message: fmt.Sprintf("envelope is %d bytes on the wire; bus max message size is %d", wire, max),
 		}
 	}
-	ack, err := js.Publish(ctx, subject, data, jetstream.WithMsgID(env.EnvelopeID))
+	ack, err := c.publishResending(ctx, subject, o, func(ctx context.Context, js jetstream.JetStream) (*jetstream.PubAck, error) {
+		return js.Publish(ctx, subject, data, jetstream.WithMsgID(env.EnvelopeID))
+	})
 	if err != nil {
-		return 0, false, fmt.Errorf("publish %s: %w", subject, err)
+		return 0, false, err
 	}
 	return ack.Sequence, ack.Duplicate, nil
 }
@@ -1198,7 +1484,7 @@ func (s *durableSub) deliver(msg jetstream.Msg) {
 			_ = msg.Term()
 			return
 		}
-		s.c.log.Warn("a2a envelope disagrees with its subject (advisory)", "subject", msg.Subject(), "err", err)
+		s.c.log.Warn("a2a envelope disagrees with its subject (advisory)", s.c.taskAttr(env.TaskID), "subject", msg.Subject(), "err", err)
 	}
 	// Assertion 4: a wildcard consumer ignores envelopes addressed elsewhere.
 	if env.To != nil && env.To.Session != s.cfg.Session {

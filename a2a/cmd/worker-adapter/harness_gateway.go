@@ -16,6 +16,12 @@ import (
 // reads its endpoint when no base URL is configured.
 const coreAgentGatewayURLEnv = "GOOGLE_GEMINI_BASE_URL"
 
+// coreAgentStreamIdleEnv tells the core-agent harness the proxy's idle bound,
+// in milliseconds, so it sends again only a call the proxy cut for silence
+// (a2a/cmd/core-agent-harness, cutRetry). Under coreAgentWithheldPrefixes, so
+// only this adapter sets it.
+const coreAgentStreamIdleEnv = "GW_PROXY_STREAM_IDLE_MS"
+
 // gatewayProxyStreamIdleEnv sets the gateway proxy's stream idle bound, in
 // whole seconds from 1 to gatewayProxyStreamIdleMaxSeconds
 // (workeradapter.GatewayProxyOptions.StreamIdle). Unset, empty or anything
@@ -102,20 +108,39 @@ func startHarnessGateway(harness persona.Harness, env []string, getenv func(stri
 	}
 	log.Info("the harness's model calls go through the loopback gateway proxy", "harness", string(harness), "proxy", proxy.URL, "gateway", gateway)
 	// coreAgentBuilder.env already dropped any pod value for it.
-	out := append(append([]string(nil), env...), coreAgentGatewayURLEnv+"="+proxy.URL)
+	out := append(append([]string(nil), env...), coreAgentGatewayURLEnv+"="+proxy.URL,
+		coreAgentStreamIdleEnv+"="+strconv.FormatInt(proxy.StreamIdle.Milliseconds(), 10))
 	return out, proxy, nil
 }
 
 // applyHarnessGateway is run()'s step: startHarnessGateway on cfg's harness
 // and env, with the result written back to cfg.HarnessEnv, which every
-// turn's harness process gets. The closer is nil for other harnesses.
+// turn's harness process gets, and the proxy to cfg.GatewayProxy, where each
+// task names its logger to it. The closer is nil for other harnesses.
 func applyHarnessGateway(cfg *workeradapter.Config, getenv func(string) string, start gatewayProxyStarter, log *slog.Logger) (io.Closer, error) {
 	env, closer, err := startHarnessGateway(cfg.Driver.Harness(), cfg.HarnessEnv, getenv, start, log)
 	if err != nil {
 		return nil, err
 	}
 	cfg.HarnessEnv = env
+	if proxy, ok := closer.(*workeradapter.GatewayProxy); ok {
+		cfg.GatewayProxy = proxy
+	}
 	return closer, nil
+}
+
+// withProxyLogger is start with the proxy's logger fixed to log, whichever
+// logger the caller hands it for its own start lines. The proxy gets the
+// pod's logger, with no task key, in each kind of pod: a model call takes
+// the logger of the task that runs when it starts
+// (workeradapter.GatewayProxy.BeginTask). A logger with the id that the pod
+// started with would write that id on a call that starts while no task
+// runs, on the proxy's stop line and on the lines of its HTTP server, also
+// after that task ended.
+func withProxyLogger(start gatewayProxyStarter, log *slog.Logger) gatewayProxyStarter {
+	return func(gateway string, _ *slog.Logger) (*workeradapter.GatewayProxy, error) {
+		return start(gateway, log)
+	}
 }
 
 // gatewayProxyStarterFromEnv is the starter run() uses: the proxy with the

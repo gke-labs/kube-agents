@@ -3,6 +3,10 @@
 # Releases strictly use pure numeric SemVer without 'v' prefix (e.g. 0.1.0, 0.2.0).
 set -euo pipefail
 
+readonly VEX_STATEMENTS_FILENAME="openvex_statements.json"
+readonly VEX_RENDERER_FILENAME="release_vex.py"
+readonly COSIGN_BUNDLE_SUFFIX=".bundle"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
 DIST_DIR="${DIST_DIR:-${REPO_ROOT}/build/dist}"
@@ -95,7 +99,19 @@ if gh release view "${RELEASE_VERSION}" --repo "${TARGET_REPO}" >/dev/null 2>&1;
     exit 0
   fi
   echo "ℹ️ GitHub Release '${RELEASE_VERSION}' already exists for repository ${TARGET_REPO}."
+  # The notes call below, which refuses an OpenVEX document with no Cosign
+  # bundle, runs for a new release only. The same refusal here, before any
+  # upload: --clobber would otherwise publish an unsigned document.
   if [ "${#dist_files[@]}" -gt 0 ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "❌ ERROR: 'python3' is mandatory in CI for naming the OpenVEX document but was not found in PATH." >&2
+      exit 1
+    fi
+    vex_name="$(python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" asset-name --version "${RELEASE_VERSION}")"
+    if [ -f "${DIST_DIR}/${vex_name}" ] && [ ! -f "${DIST_DIR}/${vex_name}${COSIGN_BUNDLE_SUFFIX}" ]; then
+      echo "❌ ERROR: ${DIST_DIR}/${vex_name} exists but its Cosign signature ${vex_name}${COSIGN_BUNDLE_SUFFIX} does not; nothing uploaded." >&2
+      exit 1
+    fi
     echo "🚀 Uploading/updating release assets to existing release '${RELEASE_VERSION}'..."
     gh release upload "${RELEASE_VERSION}" ${dist_files[@]+"${dist_files[@]}"} \
       --repo "${TARGET_REPO}" \
@@ -125,10 +141,39 @@ if [ -n "${NEWEST_GA_TAG}" ] && [ "$(compare_semver "${RELEASE_VERSION}" "${NEWE
   echo "ℹ️ ${RELEASE_VERSION} is below ${NEWEST_GA_TAG}; publishing without the 'latest' mark."
 fi
 
+# The "Known Issues & Security" section, rendered from the OpenVEX document in
+# DIST_DIR and the statements it was generated from (release_vex.py), so the
+# notes and the attached document cannot disagree. --require-signature fails
+# the step when the document is there and its Cosign bundle is not. gh puts --notes-file above
+# the notes GitHub generates. Only a new release gets it: the re-run path above
+# leaves the body alone, since maintainers add known issues to it after the
+# release.
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "❌ ERROR: 'python3' is mandatory in CI for rendering the release notes but was not found in PATH." >&2
+  exit 1
+fi
+release_image_args=()
+while IFS= read -r img; do release_image_args+=("--release-image" "${img}"); done < <(required_release_images_for_release "${RELEASE_VERSION}")
+if [ "${#release_image_args[@]}" -eq 0 ]; then
+  echo "❌ ERROR: no required release images resolved for release ${RELEASE_VERSION}; release notes not rendered." >&2
+  exit 1
+fi
+SECURITY_NOTES_FILE="$(mktemp)"
+trap 'rm -f "${SECURITY_NOTES_FILE}"' EXIT
+python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" notes \
+  --statements "${VEX_STATEMENTS_FILE:-${SCRIPT_DIR}/${VEX_STATEMENTS_FILENAME}}" \
+  --version "${RELEASE_VERSION}" \
+  --release-commit "${RELEASE_COMMIT}" \
+  --repo "${TARGET_REPO}" \
+  --dist-dir "${DIST_DIR}" \
+  --require-signature \
+  "${release_image_args[@]}" > "${SECURITY_NOTES_FILE}"
+
 gh release create "${RELEASE_VERSION}" ${dist_files[@]+"${dist_files[@]}"} \
   --repo "${TARGET_REPO}" \
   --target "${RELEASE_COMMIT}" \
   --title "Release ${RELEASE_VERSION}" \
+  --notes-file "${SECURITY_NOTES_FILE}" \
   --generate-notes \
   "${LATEST_FLAG}" \
   ${notes_args[@]+"${notes_args[@]}"}

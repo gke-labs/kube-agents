@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -51,13 +52,16 @@ import (
 
 const (
 	usageTestNamespace = "usage-test"
-	usageTestAgentName = "agent"
-	usageTestAgentUID  = "agent-uid-1"
-	usageTestGatewayIP = "10.0.0.10"
-	usageTestBrokerIP  = "10.0.0.20"
-	usageTestGatewayB  = "10.0.0.11"
-	usageTestA2AIP     = "10.0.0.12"
-	usageTestLiteLLMIP = "10.0.0.30"
+	// usageTestNamespaceB holds a second CR: only the cluster's active
+	// PlatformAgent is polled, and "usage-testz/" sorts after "usage-test/".
+	usageTestNamespaceB = "usage-testz"
+	usageTestAgentName  = "agent"
+	usageTestAgentUID   = "agent-uid-1"
+	usageTestGatewayIP  = "10.0.0.10"
+	usageTestBrokerIP   = "10.0.0.20"
+	usageTestGatewayB   = "10.0.0.11"
+	usageTestA2AIP      = "10.0.0.12"
+	usageTestLiteLLMIP  = "10.0.0.30"
 )
 
 func usageClock(minute int) time.Time {
@@ -232,7 +236,7 @@ func (s *stubUsageSource) Scrape(ctx context.Context, addr, path string, counter
 		return usageReading{}, &usageScrapeError{Kind: usageScrapeKindConnect}
 	}
 	// set's sample is the pod group's first counter; setSample names the rest.
-	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges}
+	out := usageReading{Samples: map[string]int64{}, StartTime: reading.StartTime, Clusters: reading.Clusters, FleetShape: reading.FleetShape, DataVolume: reading.DataVolume, Dispatcher: reading.Dispatcher, SlackConnected: reading.SlackConnected, Forges: reading.Forges, Pace: reading.Pace}
 	out.Readings, out.ReadingsPresent = stubReadingsOf(reading, kinds)
 	if slices.Contains(kinds, usageReadingTopTools) {
 		out.ToolPairs = reading.ToolPairs
@@ -377,6 +381,16 @@ func (s *stubUsageSource) setClusters(addr string, registered, monitored int64) 
 	s.readings[addr] = reading
 }
 
+// setFleetShape gives addr's reading the watcher's fleet-shape totals, which
+// set leaves in place; nil is a body whose probe counted no cluster.
+func (s *stubUsageSource) setFleetShape(addr string, shape *usageFleetShape) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reading := s.readings[addr]
+	reading.FleetShape = shape
+	s.readings[addr] = reading
+}
+
 // setDispatcher gives addr's reading the chat plugin's failing boards (none
 // for an idle dispatcher), which set leaves in place.
 func (s *stubUsageSource) setDispatcher(addr string, failing ...usageDispatcherFailure) {
@@ -483,6 +497,15 @@ func (p *UsageCounterPoller) expireNewerFieldsRecordForTest(agent *agentv1alpha1
 	}
 }
 
+// newerFieldPrunedAtForTest returns the timestamp recorded for one newer-field
+// pruning record on agent, and whether a record is held.
+func (p *UsageCounterPoller) newerFieldPrunedAtForTest(agent *agentv1alpha1.PlatformAgent, field string) (time.Time, bool) {
+	p.r.prunedNewerFieldsMu.Lock()
+	defer p.r.prunedNewerFieldsMu.Unlock()
+	ts, ok := p.r.prunedNewerFields[usagePollKey(agent)][field]
+	return ts, ok
+}
+
 // usageTestReadingsNulls is the six reading fields as merge-patch deletions,
 // what a CRD without them strips from a stored status.
 const usageTestReadingsNulls = `"remediationsMergedTotal":null,"remediationsOpen":null,"proposalsAuthored":null,"remediationsClosedUnmergedTotal":null,"proposalHumanTouches":null,"proposalsMergedUntouched":null`
@@ -493,22 +516,30 @@ const usageTestPeopleNulls = `"peopleSeen7d":null,"peopleSeen30d":null`
 // usageTestOriginsNulls is the nine origin readings as merge-patch deletions.
 const usageTestOriginsNulls = `"proposalsFromChat":null,"proposalsFromConsole":null,"proposalsFromApi":null,"proposalsFromEvent":null,"proposalsFromDrift":null,"proposalsFromAudit":null,"proposalsFromScheduled":null,"proposalsFromIssue":null,"proposalsFromOther":null`
 
+// usageTestStockoutNulls is the four stockout proposal readings as merge-patch deletions.
+const usageTestStockoutNulls = `"stockoutProposalsAuthored":null,"stockoutProposalsOpen":null,"stockoutProposalsMerged":null,"stockoutProposalsClosed":null`
+
 // usageTestInferenceNulls is the three inference totals as merge-patch
 // deletions.
 const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":null,"spendMicrosUSDTotal":null`
 
+// usageTestStockoutReportsNulls is the two stockout report totals as
+// merge-patch deletions.
+const usageTestStockoutReportsNulls = `"stockoutReportsPostedTotal":null,"stockoutReportsStoredNoHomeTotal":null`
+
 // usageHarness is a poller over a fake client, with the writes it makes
 // counted.
 type usageHarness struct {
-	t        *testing.T
-	cl       client.Client
-	r        *PlatformAgentReconciler
-	p        *UsageCounterPoller
-	stub     *stubUsageSource
-	recorder *record.FakeRecorder
-	clock    time.Time
-	patches  int
-	cmWrites int
+	t         *testing.T
+	cl        client.Client
+	r         *PlatformAgentReconciler
+	p         *UsageCounterPoller
+	stub      *stubUsageSource
+	recorder  *record.FakeRecorder
+	clock     time.Time
+	patches   int
+	lastPatch []byte
+	cmWrites  int
 	// cmUpdateErr, when set, is what the Update interceptor returns for a
 	// ConfigMap write, standing in for an API server that rejects it.
 	cmUpdateErr error
@@ -551,8 +582,12 @@ type usageHarness struct {
 	pruningTopTools bool
 	// pruningOrigins is a CRD serving all but the nine origin readings.
 	pruningOrigins bool
+	// pruningStockout is a CRD serving all but the four stockout proposal readings.
+	pruningStockout bool
 	// pruningInference is a CRD serving all but the three inference totals.
 	pruningInference bool
+	// pruningStockoutReports is a CRD serving all but the two stockout report totals.
+	pruningStockoutReports bool
 	// pruningStorage makes the fake behave like a served CRD from before
 	// status.storageStatus carried its byte fields.
 	pruningStorage bool
@@ -564,13 +599,20 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 	funcs := interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			h.patches++
+			if _, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+				data, dataErr := patch.Data(obj)
+				if dataErr != nil {
+					h.t.Fatalf("serializing status patch: %v", dataErr)
+				}
+				h.lastPatch = data
+			}
 			err := c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 			// A pruning CRD drops the fields from what is stored as well as from
 			// the echo, so the store is stripped with a second patch the poller
 			// never sees, and the echo the poller reads is stripped the same way.
 			pa, isAgent := obj.(*agentv1alpha1.PlatformAgent)
-			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningInference) {
-				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestInferenceNulls + `}}}`
+			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference || h.pruningStockoutReports) {
+				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `,` + usageTestStockoutReportsNulls + `}}}`
 				if h.pruningReadings {
 					strip = `{"status":{"usage":{` + usageTestReadingsNulls + `}}}`
 				}
@@ -613,8 +655,14 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 				if h.pruningOrigins {
 					strip = `{"status":{"usage":{` + usageTestOriginsNulls + `}}}`
 				}
+				if h.pruningStockout {
+					strip = `{"status":{"usage":{` + usageTestStockoutNulls + `}}}`
+				}
 				if h.pruningInference {
 					strip = `{"status":{"usage":{` + usageTestInferenceNulls + `}}}`
+				}
+				if h.pruningStockoutReports {
+					strip = `{"status":{"usage":{` + usageTestStockoutReportsNulls + `}}}`
 				}
 				if h.pruning {
 					strip = `{"status":{"usage":null}}`
@@ -680,10 +728,19 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 					*usageReadingStatusField(&pa.Status.Usage, spec.field) = nil
 				}
 			}
+			if isAgent && (h.pruningGauges || h.pruningStockout) {
+				for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+					*usageReadingStatusField(&pa.Status.Usage, spec.field) = nil
+				}
+			}
 			if isAgent && (h.pruningGauges || h.pruningInference) {
 				pa.Status.Usage.InputTokensTotal = 0
 				pa.Status.Usage.OutputTokensTotal = 0
 				pa.Status.Usage.SpendMicrosUSDTotal = 0
+			}
+			if isAgent && (h.pruningGauges || h.pruningStockoutReports) {
+				pa.Status.Usage.StockoutReportsPostedTotal = 0
+				pa.Status.Usage.StockoutReportsStoredNoHomeTotal = 0
 			}
 			if err == nil && isAgent && h.pruningStorage {
 				stored := pa.DeepCopy()
@@ -984,7 +1041,7 @@ func TestUsagePoller_RepairsAStatusBehindTheConfigMap(t *testing.T) {
 		Version:       usageDocumentVersion,
 		AgentUID:      usageTestAgentUID,
 		FirstRecorded: metav1.NewTime(usageClock(1)),
-		Totals:        map[string]int64{usageCounterToolExecutions: 10, usageCounterEventsIngested: 4, usageCounterRemediationsProposed: 0, usageCounterChatMessagesInbound: 0, usageCounterSessionsTriage: 0, usageCounterSessionsChat: 0, usageCounterToolExecutionsBlocked: 0, usageCounterBrokerFailures: 0, usageCounterChatTurnsErrored: 0, usageCounterBackgroundTasksGaveUp: 0, usageCounterNegativeFeedback: 0, usageCounterPositiveFeedback: 0, usageCounterAutonomousNegativeFeedback: 0, usageCounterAutonomousPositiveFeedback: 0, usageCounterInputTokens: 0, usageCounterOutputTokens: 0, usageCounterSpendMicros: 0},
+		Totals:        map[string]int64{usageCounterToolExecutions: 10, usageCounterEventsIngested: 4, usageCounterRemediationsProposed: 0, usageCounterChatMessagesInbound: 0, usageCounterSessionsTriage: 0, usageCounterSessionsChat: 0, usageCounterToolExecutionsBlocked: 0, usageCounterBrokerFailures: 0, usageCounterChatTurnsErrored: 0, usageCounterBackgroundTasksGaveUp: 0, usageCounterNegativeFeedback: 0, usageCounterPositiveFeedback: 0, usageCounterAutonomousNegativeFeedback: 0, usageCounterAutonomousPositiveFeedback: 0, usageCounterInputTokens: 0, usageCounterOutputTokens: 0, usageCounterSpendMicros: 0, usageCounterStockoutReportsPosted: 0, usageCounterStockoutReportsStoredNoHome: 0},
 		LastMoved:     &moved,
 		Pods: map[string]*usagePodEntry{
 			usagePodEntryKey("gw-a", usageCounterEventsIngested):            {Name: "agent-gateway-aaa", PodUID: "gw-a", Counter: usageCounterEventsIngested, Sample: 4, Marker: moved},
@@ -1356,10 +1413,15 @@ func TestUsagePoller_APollIsBoundedByItsBudget(t *testing.T) {
 	created := usageClock(0).Add(-time.Hour)
 	a := usageTestAgent(created) // usage-test/agent sorts first; its gateway hangs
 	b := usageTestAgent(created)
-	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-test/agent-zzz sorts last, unreached this poll
+	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-testz/agent-zzz sorts last, unreached this poll
+	// In a namespace of its own: the operator polls one PlatformAgent per
+	// namespace, the active one (#9261).
+	b.Namespace = usageTestNamespaceB
 	bGateway := usageGatewayPod("agent-zzz-gateway-aaa", "gw-b", usageTestGatewayB, created)
+	bGateway.Namespace = usageTestNamespaceB
 	bGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), b, bGateway)...)
+	h.p.polled = everyAgentKey
 	const budget = 50 * time.Millisecond
 	h.p.pollBudget = func() time.Duration { return budget }
 	h.stub.block(gatewayAddr())
@@ -3042,10 +3104,11 @@ func TestUsagePoller_MigratesAVersionOneDocument_BrokerFailsTheMigratingPoll(t *
 	if doc.Totals[usageCounterInputTokens] != 1_000_000 || doc.Totals[usageCounterOutputTokens] != 50_000 || doc.Totals[usageCounterSpendMicros] != 5_000_000 {
 		t.Fatalf("totals after the recovery poll: %v, want the LiteLLM pod's whole samples, added on its first read", doc.Totals)
 	}
-	// positiveFeedbackTotal and the two autonomous feedback totals alone stay
-	// unseen: only the A2A gateway serves them, and this install runs none, so
-	// their first samples, whenever they come, add whole.
-	if !slices.Equal(doc.Unfolded, []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterPositiveFeedback}) {
+	// positiveFeedbackTotal, the two autonomous feedback totals and the two
+	// stockout report totals alone stay unseen: only the A2A gateway serves
+	// them, and this install runs none, so their first samples, whenever they
+	// come, add whole.
+	if !slices.Equal(doc.Unfolded, []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterPositiveFeedback, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome}) {
 		t.Fatalf("the unfolded set outlived the first recorded sample: %v", doc.Unfolded)
 	}
 	if got := h.status().RemediationsProposedTotal; got != 2 {
@@ -3536,6 +3599,7 @@ func TestUsagePoller_StreaksSurviveAnotherCRsPoll(t *testing.T) {
 	secondGateway := usageGatewayPod("second-gateway-aaa", "gw-second", "10.0.1.10", created)
 	secondGateway.Namespace, secondGateway.Labels = second.Namespace, map[string]string{"app": second.Name + "-gateway"}
 	h := newUsageHarness(t, first, append(usageDefaultObjects(created), second, secondGateway)...)
+	h.p.polled = everyAgentKey
 	h.stub.set(brokerAddr(), 1, nil)
 	h.stub.fail(gatewayAddr(), usageScrapeKindConnect)
 	h.stub.fail("10.0.1.10:9095", usageScrapeKindConnect)
@@ -4077,10 +4141,15 @@ func TestUsagePoller_ABudgetCutResumesAtTheCutCRNextPoll(t *testing.T) {
 	created := usageClock(0).Add(-time.Hour)
 	a := usageTestAgent(created) // usage-test/agent
 	b := usageTestAgent(created)
-	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-test/agent-zzz sorts after A
+	b.Name, b.UID = "agent-zzz", "agent-uid-2" // usage-testz/agent-zzz sorts after A
+	// In a namespace of its own: the operator polls one PlatformAgent per
+	// namespace, the active one (#9261).
+	b.Namespace = usageTestNamespaceB
 	bGateway := usageGatewayPod("agent-zzz-gateway-aaa", "gw-b", "10.0.2.10", created)
+	bGateway.Namespace = usageTestNamespaceB
 	bGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), b, bGateway)...)
+	h.p.polled = everyAgentKey
 	const budget = 50 * time.Millisecond
 	h.p.pollBudget = func() time.Duration { return budget }
 	bAddr := "10.0.2.10:9095"
@@ -4098,7 +4167,7 @@ func TestUsagePoller_ABudgetCutResumesAtTheCutCRNextPoll(t *testing.T) {
 		t.Fatalf("poll 1 did not return within %s; its budget does not bound it", guard)
 	}
 
-	const keyA, keyB = usageTestNamespace + "/agent", usageTestNamespace + "/agent-zzz"
+	const keyA, keyB = usageTestNamespace + "/agent", usageTestNamespaceB + "/agent-zzz"
 	if h.p.cursor != keyA {
 		t.Fatalf("after a cut on B, the cursor is %q, want %q (the last finished CR)", h.p.cursor, keyA)
 	}
@@ -4152,10 +4221,15 @@ func TestUsagePoller_AStreakSurvivesASweepThatCompletesWithoutRevisitingTheCR(t 
 	created := usageClock(0).Add(-time.Hour)
 	a := usageTestAgent(created) // usage-test/agent sorts first
 	z := usageTestAgent(created)
-	z.Name, z.UID = "agent-zzz", "agent-uid-2" // usage-test/agent-zzz sorts last
+	z.Name, z.UID = "agent-zzz", "agent-uid-2" // usage-testz/agent-zzz sorts last
+	// In a namespace of its own: the operator polls one PlatformAgent per
+	// namespace, the active one (#9261).
+	z.Namespace = usageTestNamespaceB
 	zGateway := usageGatewayPod("agent-zzz-gateway-aaa", "gw-z", usageTestGatewayB, created)
+	zGateway.Namespace = usageTestNamespaceB
 	zGateway.Labels = map[string]string{"app": "agent-zzz-gateway"}
 	h := newUsageHarness(t, a, append(usageDefaultObjects(created), z, zGateway)...)
+	h.p.polled = everyAgentKey
 	const budget = 50 * time.Millisecond
 	h.p.pollBudget = func() time.Duration { return budget }
 
@@ -4348,7 +4422,7 @@ func TestUsagePoller_EachTargetAsksForItsListenersReadings(t *testing.T) {
 		gatewayAddr(): nil,
 		chatAddr():    {usageReadingOrigins},
 		a2aAddr():     {usageReadingPeople},
-		brokerAddr():  {usageReadingOutcomes, usageReadingDetails, usageReadingTopTools},
+		brokerAddr():  {usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals, usageReadingTopTools},
 	}
 	got := map[string][]usageReadingKind{}
 	for _, target := range targets {
@@ -5168,6 +5242,339 @@ func TestUsagePoller_TheInferenceTotalsShareOnePruningRecord(t *testing.T) {
 	}
 }
 
+// ComputeClass stockout report counts fold from A2A gateway pods into
+// stockoutReportsPostedTotal and stockoutReportsStoredNoHomeTotal: summing
+// across multiple pods, advancing independently (each moving lastActiveTime
+// alone and leaving lastHumanActiveTime untouched), staying monotonic across
+// gateway container restarts (reset to lower and reset to equal raw values),
+// same-process sample dips, scrape failures, pod disappearance and pod
+// replacement.
+func TestUsagePoller_StockoutReportsFoldAcrossGatewayRestartsAndPodRollouts(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	a2a1 := usageA2AGatewayPod("agent-a2a-gateway-ccc1", "a2a-c1", usageTestA2AIP, created)
+	a2a2 := usageA2AGatewayPod("agent-a2a-gateway-ccc2", "a2a-c2", "10.0.0.45", created)
+	a2a2Addr := "10.0.0.45:" + strconv.Itoa(int(a2aGatewayMetricsPort))
+	h := newUsageHarness(t, usageTestAgent(created), append(usageDefaultObjects(created), a2a1, a2a2)...)
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, nil)
+	h.stub.set(chatAddr(), 0, ptr.To(1.0))
+	h.stub.set(a2aAddr(), 0, ptr.To(100.0))
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 2)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 1)
+	h.stub.set(a2a2Addr, 0, ptr.To(100.0))
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsPosted, 5)
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsStoredNoHome, 3)
+
+	// Poll 1: baseline pre-existing pod history across both A2A gateway pods.
+	h.poll(5)
+	if status := h.status(); status.StockoutReportsPostedTotal != 0 || status.StockoutReportsStoredNoHomeTotal != 0 {
+		t.Fatalf("after baseline poll: %+v, want 0 and 0", status)
+	}
+
+	// Poll 2: posted advances ALONE across both pods (+3 on a2a1, +2 on a2a2 -> 5);
+	// moves lastActiveTime on its own and leaves lastHumanActiveTime nil.
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 5)
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsPosted, 7)
+	h.poll(10)
+	status := h.status()
+	if status.StockoutReportsPostedTotal != 5 || status.StockoutReportsStoredNoHomeTotal != 0 {
+		t.Fatalf("after posted-only multi-pod advance: %+v, want 5 and 0", status)
+	}
+	if status.LastActiveTime == nil || !status.LastActiveTime.Time.Equal(usageClock(10)) {
+		t.Fatalf("posted-only advance lastActiveTime = %v, want %v", status.LastActiveTime, usageClock(10))
+	}
+	if status.LastHumanActiveTime != nil {
+		t.Fatalf("posted-only advance moved lastHumanActiveTime: %v", status.LastHumanActiveTime)
+	}
+	doc := h.document()
+	for _, counter := range usageStockoutReportCounters {
+		if doc.Pods[usagePodEntryKey("a2a-c1", counter)] == nil || doc.Pods[usagePodEntryKey("a2a-c2", counter)] == nil || doc.Pods[usagePodEntryKey("gw-a", counter)] != nil {
+			t.Fatalf("the %s entry belongs to A2A gateway pods alone: %v", counter, doc.Pods)
+		}
+	}
+
+	// Poll 3: stored advances ALONE across both pods (+2 on a2a1 -> 3, +4 on a2a2 -> 7 -> 6);
+	// moves lastActiveTime on its own and leaves lastHumanActiveTime nil.
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 3)
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsStoredNoHome, 7)
+	h.poll(15)
+	status = h.status()
+	if status.StockoutReportsPostedTotal != 5 || status.StockoutReportsStoredNoHomeTotal != 6 {
+		t.Fatalf("after stored-only multi-pod advance: %+v, want 5 and 6", status)
+	}
+	if status.LastActiveTime == nil || !status.LastActiveTime.Time.Equal(usageClock(15)) {
+		t.Fatalf("stored-only advance lastActiveTime = %v, want %v", status.LastActiveTime, usageClock(15))
+	}
+	if status.LastHumanActiveTime != nil {
+		t.Fatalf("stored-only advance moved lastHumanActiveTime: %v", status.LastHumanActiveTime)
+	}
+
+	// Poll 4: in-place container restart on a2a1 (process_start_time_seconds advances):
+	// posted resets to a LOWER raw value (5 -> 1 -> adds 1 -> 6), while stored resets
+	// to an EQUAL raw value (3 -> 3 -> adds 3 -> 9).
+	h.stub.set(a2aAddr(), 0, ptr.To(200.0))
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 1)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, 3)
+	h.poll(20)
+	status = h.status()
+	if status.StockoutReportsPostedTotal != 6 || status.StockoutReportsStoredNoHomeTotal != 9 {
+		t.Fatalf("after gateway restart (posted 5->1 lower, stored 3->3 equal): %+v, want 6 and 9", status)
+	}
+
+	// Poll 5: same-process lower sample on a2a2 (startTime unchanged, posted 7 -> 2)
+	// must NOT move the total backwards.
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsPosted, 2)
+	h.poll(25)
+	if status := h.status(); status.StockoutReportsPostedTotal != 6 || status.StockoutReportsStoredNoHomeTotal != 9 {
+		t.Fatalf("after same-process lower sample: %+v, want monotonic 6 and 9", status)
+	}
+
+	// Poll 6: scrape failure on a2a2 while a2a1 advances (+1 posted) keeps folding a2a1
+	// without dropping a2a2's accumulated contribution.
+	h.stub.fail(a2a2Addr, usageScrapeKindConnect)
+	h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, 2)
+	h.poll(30)
+	if status := h.status(); status.StockoutReportsPostedTotal != 7 || status.StockoutReportsStoredNoHomeTotal != 9 {
+		t.Fatalf("during a2a2 scrape failure with a2a1 +1 posted: %+v, want 7 and 9", status)
+	}
+
+	// Poll 7: a2a2 recovers (+2 stored above its pre-failure baseline 7 -> 9).
+	h.stub.set(a2a2Addr, 0, ptr.To(100.0))
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsPosted, 2)
+	h.stub.setSample(a2a2Addr, usageCounterStockoutReportsStoredNoHome, 9)
+	h.poll(35)
+	if status := h.status(); status.StockoutReportsPostedTotal != 7 || status.StockoutReportsStoredNoHomeTotal != 11 {
+		t.Fatalf("after a2a2 scrape recovery (+2 stored): %+v, want 7 and 11", status)
+	}
+
+	// Poll 8: a2a2 disappears (deleted); totals stay monotonic and a2a2 entries are pruned.
+	if err := h.cl.Delete(context.Background(), a2a2); err != nil {
+		t.Fatal(err)
+	}
+	h.poll(40)
+	if status := h.status(); status.StockoutReportsPostedTotal != 7 || status.StockoutReportsStoredNoHomeTotal != 11 {
+		t.Fatalf("after a2a2 disappeared: %+v, want monotonic 7 and 11", status)
+	}
+	doc = h.document()
+	if doc.Pods[usagePodEntryKey("a2a-c2", usageCounterStockoutReportsPosted)] != nil {
+		t.Fatalf("disappeared gateway pod kept its entry: %v", doc.Pods)
+	}
+
+	// Poll 9: pod replacement for a2a1 (new UID created after FirstRecorded -> whole sample adds).
+	replacement := usageA2AGatewayPod("agent-a2a-gateway-ddd", "a2a-d", "10.0.0.44", usageClock(41))
+	if err := h.cl.Delete(context.Background(), a2a1); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cl.Create(context.Background(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	repAddr := "10.0.0.44:" + strconv.Itoa(int(a2aGatewayMetricsPort))
+	h.stub.set(repAddr, 0, ptr.To(300.0))
+	h.stub.setSample(repAddr, usageCounterStockoutReportsPosted, 2)
+	h.stub.setSample(repAddr, usageCounterStockoutReportsStoredNoHome, 1)
+	h.poll(45)
+	status = h.status()
+	if status.StockoutReportsPostedTotal != 9 || status.StockoutReportsStoredNoHomeTotal != 12 {
+		t.Fatalf("after gateway pod replacement (+2 posted, +1 stored): %+v, want 9 and 12", status)
+	}
+	doc = h.document()
+	if doc.Pods[usagePodEntryKey("a2a-c1", usageCounterStockoutReportsPosted)] != nil {
+		t.Fatalf("departed gateway pod kept its entry: %v", doc.Pods)
+	}
+	if doc.Pods[usagePodEntryKey("a2a-d", usageCounterStockoutReportsStoredNoHome)] == nil {
+		t.Fatalf("replacement gateway pod has no entry: %v", doc.Pods)
+	}
+}
+
+// Losing the <name>-usage-counters ConfigMap re-seeds both stockout report
+// totals from status.usage (tested independently for posted and stored) so
+// neither counter ever drops backward after ConfigMap loss.
+func TestUsagePoller_StockoutReportsReseedFromStatusAfterConfigMapLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		counter      string
+		initialDelta int64
+		afterDelta   int64
+		read         func(agentv1alpha1.AgentUsageStatus) int64
+	}{
+		{
+			name:         "posted",
+			counter:      usageCounterStockoutReportsPosted,
+			initialDelta: 6,
+			afterDelta:   1,
+			read:         func(u agentv1alpha1.AgentUsageStatus) int64 { return u.StockoutReportsPostedTotal },
+		},
+		{
+			name:         "stored",
+			counter:      usageCounterStockoutReportsStoredNoHome,
+			initialDelta: 5,
+			afterDelta:   2,
+			read:         func(u agentv1alpha1.AgentUsageStatus) int64 { return u.StockoutReportsStoredNoHomeTotal },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := usageClock(0).Add(-time.Hour)
+			agent := usageTestAgent(created)
+			a2a := usageA2AGatewayPod("agent-a2a-gateway-reseed", "a2a-rs", usageTestA2AIP, created)
+			h := newUsageHarness(t, agent, append(usageDefaultObjects(created), a2a)...)
+			h.stub.set(gatewayAddr(), 0, nil)
+			h.stub.set(brokerAddr(), 0, nil)
+			h.stub.set(chatAddr(), 0, ptr.To(1.0))
+			h.stub.set(a2aAddr(), 0, ptr.To(100.0))
+			h.stub.setSample(a2aAddr(), tc.counter, 1)
+			h.poll(5)
+			h.stub.setSample(a2aAddr(), tc.counter, 1+tc.initialDelta)
+			h.poll(10)
+			if got := tc.read(h.status()); got != tc.initialDelta {
+				t.Fatalf("before ConfigMap loss: %s = %d, want %d", tc.counter, got, tc.initialDelta)
+			}
+			// Delete the ConfigMap; the next poll must re-seed from status.usage
+			// without losing the accumulated total, and later deltas add on top.
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Namespace: usageTestNamespace,
+				Name:      usageCountersConfigMapName(agent),
+			}}
+			if err := h.cl.Delete(context.Background(), cm); err != nil {
+				t.Fatal(err)
+			}
+			h.poll(15)
+			if got := h.document().Totals[tc.counter]; got != tc.initialDelta {
+				t.Fatalf("after ConfigMap re-seed: doc total %s = %d, want %d", tc.counter, got, tc.initialDelta)
+			}
+			if got := tc.read(h.status()); got != tc.initialDelta {
+				t.Fatalf("after ConfigMap re-seed: status %s = %d, want %d", tc.counter, got, tc.initialDelta)
+			}
+			h.stub.setSample(a2aAddr(), tc.counter, 1+tc.initialDelta+tc.afterDelta)
+			h.poll(20)
+			want := tc.initialDelta + tc.afterDelta
+			if got := tc.read(h.status()); got != want {
+				t.Fatalf("after post-reseed advance: status %s = %d, want %d", tc.counter, got, want)
+			}
+		})
+	}
+}
+
+// A served CRD from before the two stockout report totals prunes them
+// together whether both move or only one moves (including headless installs
+// where only stored moves): their absence is one record
+// (usageNewerFieldStockoutReports), the other A2A counters keep landing,
+// unrelated patches while pruned omit both fields and do not refresh the
+// pruning timestamp, both gauge rows are held back, a quiet poll with only
+// those totals behind does not re-patch while fresh, and once the CRD lands
+// and the un-refreshed record expires at usageStatusReprobeInterval each
+// behind counter lands on a quiet poll even when lastActiveTime is current.
+func TestUsagePoller_TheStockoutReportTotalsShareOnePruningRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		posted int64
+		stored int64
+	}{
+		{name: "both", posted: 3, stored: 1},
+		{name: "posted_only", posted: 3, stored: 0},
+		{name: "stored_only", posted: 0, stored: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := usageClock(0).Add(-time.Hour)
+			agent := usageTestAgent(created)
+			a2a := usageA2AGatewayPod("agent-a2a-gateway-ccc", "a2a-c", usageTestA2AIP, created)
+			h := newUsageHarness(t, agent, append(usageDefaultObjects(created), a2a)...)
+			h.pruningStockoutReports = true
+			h.stub.set(gatewayAddr(), 0, nil)
+			h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+			h.stub.set(chatAddr(), 0, ptr.To(1.0))
+			h.stub.set(a2aAddr(), 0, ptr.To(100.0))
+			h.poll(5)
+			h.stub.setSample(a2aAddr(), usageCounterPositiveFeedback, 2)
+			h.stub.setSample(a2aAddr(), usageCounterStockoutReportsPosted, tc.posted)
+			h.stub.setSample(a2aAddr(), usageCounterStockoutReportsStoredNoHome, tc.stored)
+			h.poll(10)
+			if status := h.status(); status.PositiveFeedbackTotal != 2 || status.StockoutReportsPostedTotal != 0 || status.StockoutReportsStoredNoHomeTotal != 0 {
+				t.Fatalf("status under a CRD without stockout report totals: %+v, want 2 positive feedback and 0/0 stockout reports", status)
+			}
+			recordedAt, pruned := h.p.newerFieldPrunedAtForTest(agent, usageNewerFieldStockoutReports)
+			if !pruned || !recordedAt.Equal(usageClock(10)) {
+				t.Fatalf("pruning record = (%v, %v), want (%v, true)", recordedAt, pruned, usageClock(10))
+			}
+			for _, counter := range usageStockoutReportCounters {
+				if h.p.newerFieldPruned(agent, counter) {
+					t.Fatalf("a record was kept under %s alone", counter)
+				}
+			}
+			if h.r.usageStatusPruned(agent) {
+				t.Fatal("the absence of the stockout report totals was recorded as whole-status pruning")
+			}
+			if doc := h.document(); doc.Totals[usageCounterStockoutReportsPosted] != tc.posted || doc.Totals[usageCounterStockoutReportsStoredNoHome] != tc.stored {
+				t.Fatalf("the ConfigMap fell behind under the pruning CRD: %v", doc.Totals)
+			}
+
+			// Quiet poll inside usageStatusReprobeInterval: only stockout report
+			// total(s) are behind status.usage, so the pruning record holds the patch back.
+			patches := h.patches
+			h.poll(12)
+			if h.patches != patches {
+				t.Fatal("a poll with only the stockout report totals behind re-patched while their record was fresh")
+			}
+
+			// Unrelated quiet-counter patch while pruned (t=13m, inside 5m reprobe):
+			// lands PositiveFeedbackTotal, omits both pruned stockout fields from the
+			// merge patch, leaves LastActiveTime at t=10m, and does not refresh the
+			// pruning record timestamp.
+			h.stub.setSample(a2aAddr(), usageCounterPositiveFeedback, 4)
+			h.poll(13)
+			if h.patches != patches+1 {
+				t.Fatalf("unrelated counter patch count = %d, want %d", h.patches, patches+1)
+			}
+			if got := h.status().PositiveFeedbackTotal; got != 4 {
+				t.Fatalf("positiveFeedbackTotal = %d, want 4", got)
+			}
+			var patchBody struct {
+				Status struct {
+					Usage map[string]any `json:"usage"`
+				} `json:"status"`
+			}
+			if err := json.Unmarshal(h.lastPatch, &patchBody); err != nil {
+				t.Fatalf("parsing status patch %s: %v", string(h.lastPatch), err)
+			}
+			for _, field := range usageStockoutReportCounters {
+				if _, present := patchBody.Status.Usage[field]; present {
+					t.Errorf("unrelated patch while pruned carried %q: %s", field, string(h.lastPatch))
+				}
+			}
+			stillAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, usageNewerFieldStockoutReports)
+			if !stillPruned || !stillAt.Equal(usageClock(10)) {
+				t.Fatalf("unrelated patch refreshed pruning record: (%v, %v), want (%v, true)", stillAt, stillPruned, usageClock(10))
+			}
+
+			stored := &agentv1alpha1.PlatformAgent{}
+			if err := h.cl.Get(context.Background(), client.ObjectKey{Namespace: usageTestNamespace, Name: usageTestAgentName}, stored); err != nil {
+				t.Fatalf("reading the agent: %v", err)
+			}
+			held := h.r.heldUsageFields(stored)
+			for _, counter := range usageStockoutReportCounters {
+				if !held[counter] {
+					t.Errorf("held fields %v, want %s held", held, counter)
+				}
+			}
+			if held[usageCounterPositiveFeedback] {
+				t.Errorf("held fields %v, want positiveFeedbackTotal published", held)
+			}
+
+			// At t=15m (exactly usageStatusReprobeInterval after t=10m), the
+			// un-refreshed record expires naturally with no sample changes and
+			// LastActiveTime already equal to doc.LastMoved: the behind stockout
+			// counter(s) alone trigger the status patch and clear the record.
+			h.pruningStockoutReports = false
+			h.poll(15)
+			if status := h.status(); status.StockoutReportsPostedTotal != tc.posted || status.StockoutReportsStoredNoHomeTotal != tc.stored {
+				t.Fatalf("after CRD landed at natural reprobe: %+v, want %d and %d", status, tc.posted, tc.stored)
+			}
+			if h.p.newerFieldPruned(agent, usageNewerFieldStockoutReports) {
+				t.Fatal("the echo carried the stockout report totals and the record was not cleared")
+			}
+		})
+	}
+}
+
 // The Warning for a failing LiteLLM listener names the three status fields
 // and the response guidance, as a 307 from the bare path would: the listener
 // answered, and what it answered could not be used.
@@ -5392,4 +5799,294 @@ func TestUsagePoller_SlackConnectedTransitionsAndClearing(t *testing.T) {
 	if err := conflictPoller.projectSlackConnected(context.Background(), conflictAgent, ptr.To(false), true); err != nil {
 		t.Fatalf("projectSlackConnected returned error on 409 Conflict: %v, want nil", err)
 	}
+}
+
+func usageTestStockout(open, merged, closed int64) map[string]int64 {
+	return map[string]int64{
+		usageExportStockoutProposalsAuthored: open + merged + closed,
+		usageExportStockoutProposalsOpen:     open,
+		usageExportStockoutProposalsMerged:   merged,
+		usageExportStockoutProposalsClosed:   closed,
+	}
+}
+
+func usageCheckStockout(t *testing.T, status agentv1alpha1.AgentUsageStatus, want map[string]int64, label string) {
+	t.Helper()
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		expected := int64(-1)
+		if want != nil {
+			expected = want[spec.field]
+		}
+		if got := usageReadingValue(status, spec.field); got != expected {
+			t.Errorf("%s: %s = %d, want %d", label, spec.field, got, expected)
+		}
+	}
+}
+
+// The broker's stockout proposal readings land as four pointer fields, zero
+// included, never move lastActiveTime or lastHumanActiveTime, clear on two
+// consecutive misses independently of details, and fall when a repository
+// leaves the managed list.
+func TestUsagePoller_StockoutProposalReadingsLandClearAndFallIndependently(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	h := newUsageHarness(t, usageTestAgent(created), usageDefaultObjects(created)...)
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+
+	combined := map[string]int64{}
+	maps.Copy(combined, usageTestReadings(1))
+	maps.Copy(combined, usageTestStockout(1, 3, 0))
+	h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(5)
+	status := h.status()
+	usageCheckStockout(t, status, usageTestStockout(1, 3, 0), "first reading")
+	if status.LastActiveTime != nil || status.LastHumanActiveTime != nil {
+		t.Fatalf("stockout readings moved a time: lastActiveTime %v, lastHumanActiveTime %v", status.LastActiveTime, status.LastHumanActiveTime)
+	}
+
+	// Falling reading is projected as it stands (e.g., all zeros).
+	combinedZero := map[string]int64{}
+	maps.Copy(combinedZero, usageTestReadings(1))
+	maps.Copy(combinedZero, usageTestStockout(0, 0, 0))
+	h.stub.setReadings(brokerAddr(), combinedZero, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(10)
+	usageCheckStockout(t, h.status(), usageTestStockout(0, 0, 0), "all-zero reading")
+
+	// Missing stockoutProposals while details remains present: held on 1st miss, cleared on 2nd, leaving details intact.
+	h.stub.setReadings(brokerAddr(), usageTestReadings(2), usageReadingOutcomes, usageReadingDetails)
+	h.poll(15)
+	usageCheckStockout(t, h.status(), usageTestStockout(0, 0, 0), "one miss holds reading")
+	h.poll(20)
+	status = h.status()
+	usageCheckStockout(t, status, nil, "two misses clear reading")
+	if got := usageReadingValue(status, usageExportRemediationsClosedUnmerged); got != usageTestReadings(2)[usageExportRemediationsClosedUnmerged] {
+		t.Errorf("details reading cleared by stockout miss: remediationsClosedUnmergedTotal = %d", got)
+	}
+}
+
+// Stockout proposal readings carry their own pruning record so a served CRD
+// that predates them holds only those four fields back without disturbing the
+// existing proposal or people readings.
+func TestUsagePoller_StockoutProposalReadingsHaveTheirOwnPruningRecord(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	agent := usageTestAgent(created)
+	h := newUsageHarness(t, agent, usageDefaultObjects(created)...)
+	h.pruningStockout = true
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+
+	combined := map[string]int64{}
+	maps.Copy(combined, usageTestReadings(1))
+	maps.Copy(combined, usageTestStockout(1, 2, 1))
+	h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(5)
+	status := h.status()
+	usageCheckStockout(t, status, nil, "under a CRD without stockout fields")
+	if !h.p.newerFieldPruned(agent, usageNewerFieldStockoutProposals) || h.p.newerFieldPruned(agent, usageNewerFieldReadings) || h.p.newerFieldPruned(agent, usageNewerFieldOrigins) {
+		t.Fatal("stockout pruning was not recorded against usageNewerFieldStockoutProposals alone")
+	}
+	if h.r.usageStatusPruned(agent) {
+		t.Fatal("stockout pruning was recorded as full status.usage pruning")
+	}
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingOutcomes, usageReadingDetails) {
+		if got, want := usageReadingValue(status, spec.field), usageTestReadings(1)[spec.field]; got != want {
+			t.Errorf("existing reading %s = %d under a CRD without stockout fields, want %d", spec.field, got, want)
+		}
+	}
+
+	patches := h.patches
+	h.poll(7)
+	if h.patches != patches {
+		t.Fatal("a poll with only pruned stockout fields behind re-patched while their record was fresh")
+	}
+
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := h.cl.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+		t.Fatalf("reading agent: %v", err)
+	}
+	held := h.r.heldUsageFields(stored)
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		if !held[spec.field] {
+			t.Errorf("held fields %v, want %s held", held, spec.field)
+		}
+	}
+	if held[usageExportRemediationsMerged] || held[usageExportRemediationsClosedUnmerged] {
+		t.Fatalf("held fields %v, want existing proposal readings published", held)
+	}
+
+	// While stockout fields remain pruned, updates to existing proposal readings
+	// continue landing without losing isolation.
+	updated := map[string]int64{}
+	maps.Copy(updated, usageTestReadings(2))
+	maps.Copy(updated, usageTestStockout(1, 2, 1))
+	h.stub.setReadings(brokerAddr(), updated, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(9)
+	status = h.status()
+	usageCheckStockout(t, status, nil, "while CRD still prunes stockout fields")
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingOutcomes, usageReadingDetails) {
+		if got, want := usageReadingValue(status, spec.field), usageTestReadings(2)[spec.field]; got != want {
+			t.Errorf("existing reading %s = %d after update under stockout-pruning CRD, want %d", spec.field, got, want)
+		}
+	}
+
+	// Once the served CRD is upgraded and the pruning record expires, all four
+	// stockout fields land and the pruning/held state clears.
+	h.pruningStockout = false
+	h.p.expireNewerFieldsRecordForTest(agent)
+	h.poll(11)
+	status = h.status()
+	usageCheckStockout(t, status, usageTestStockout(1, 2, 1), "after CRD upgrade")
+	if h.p.newerFieldPruned(agent, usageNewerFieldStockoutProposals) {
+		t.Fatal("usageNewerFieldStockoutProposals pruning record stayed set after CRD upgrade")
+	}
+	stored = &agentv1alpha1.PlatformAgent{}
+	if err := h.cl.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+		t.Fatalf("reading agent after CRD upgrade: %v", err)
+	}
+	held = h.r.heldUsageFields(stored)
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		if held[spec.field] {
+			t.Errorf("held fields %v after CRD upgrade, want %s released", held, spec.field)
+		}
+	}
+}
+
+// While a reading record is pruned and fresh, a patch driven by an unrelated
+// counter moving must neither carry that record's fields nor advance its
+// pruning timestamp — otherwise steady counter traffic keeps re-stamping the
+// record and prevents reprobing once the CRD is upgraded.
+func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounterPatch(t *testing.T) {
+	cases := []struct {
+		name        string
+		record      string
+		kinds       []usageReadingKind
+		setPruning  func(*usageHarness, bool)
+		wantEntries map[string]int64
+	}{
+		{
+			name:        "proposal readings",
+			record:      usageNewerFieldReadings,
+			kinds:       []usageReadingKind{usageReadingOutcomes, usageReadingDetails},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningReadings = v },
+			wantEntries: usageTestReadings(1),
+		},
+		{
+			name:        "people readings",
+			record:      usageNewerFieldPeople,
+			kinds:       []usageReadingKind{usageReadingPeople},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningPeople = v },
+			wantEntries: map[string]int64{usageExportPeopleSeen7d: 3, usageExportPeopleSeen30d: 11},
+		},
+		{
+			name:        "origin readings",
+			record:      usageNewerFieldOrigins,
+			kinds:       []usageReadingKind{usageReadingOrigins},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningOrigins = v },
+			wantEntries: usageTestOrigins(7),
+		},
+		{
+			name:        "stockout proposal readings",
+			record:      usageNewerFieldStockoutProposals,
+			kinds:       []usageReadingKind{usageReadingStockoutProposals},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningStockout = v },
+			wantEntries: usageTestStockout(1, 2, 1),
+		},
+	}
+
+	patchUsageFields := func(t *testing.T, raw []byte) map[string]any {
+		t.Helper()
+		var body struct {
+			Status struct {
+				Usage map[string]any `json:"usage"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("parsing status patch %s: %v", string(raw), err)
+		}
+		return body.Status.Usage
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created := usageClock(0).Add(-time.Hour)
+			agent := usagePeopleTestAgent(created, false)
+			h := newUsageHarness(t, agent, usagePeopleObjects(created)...)
+			tc.setPruning(h, true)
+			h.stub.set(gatewayAddr(), 0, nil)
+			h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+			combined := map[string]int64{}
+			maps.Copy(combined, usageTestReadings(1))
+			maps.Copy(combined, usageTestStockout(1, 2, 1))
+			h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+			h.setPeople(3, 11)
+			h.stub.set(chatAddr(), 0, ptr.To(1.0))
+			h.stub.setReadings(chatAddr(), usageTestOrigins(7), usageReadingOrigins)
+
+			// Initial poll at t=5m stamps the pruned record.
+			h.poll(5)
+			recordedAt, ok := h.p.newerFieldPrunedAtForTest(agent, tc.record)
+			if !ok || !recordedAt.Equal(usageClock(5)) {
+				t.Fatalf("after initial poll: pruned=%v at %v, want true at %v", ok, recordedAt, usageClock(5))
+			}
+
+			prunedSpecs := usageReadingKindsOf(usageReadingSpecs, tc.kinds...)
+
+			// Unrelated counter traffic while the record is fresh (including at
+			// usageStatusReprobeInterval-1m) must patch the moving counter without
+			// carrying the pruned record's fields or advancing its timestamp.
+			for _, step := range []struct {
+				minute int
+				events int64
+			}{
+				{minute: 7, events: 4},
+				{minute: 9, events: 9},
+			} {
+				beforePatches := h.patches
+				h.stub.set(gatewayAddr(), step.events, nil)
+				h.poll(step.minute)
+				if h.patches != beforePatches+1 {
+					t.Fatalf("minute %d: patches = %d, want %d (unrelated counter moved)", step.minute, h.patches, beforePatches+1)
+				}
+				if got := h.status().EventsIngestedTotal; got != step.events {
+					t.Fatalf("minute %d: eventsIngestedTotal = %d, want %d", step.minute, got, step.events)
+				}
+				patchedUsage := patchUsageFields(t, h.lastPatch)
+				for _, spec := range prunedSpecs {
+					if _, present := patchedUsage[spec.field]; present {
+						t.Errorf("minute %d: unrelated counter patch carried pruned field %q: %s", step.minute, spec.field, string(h.lastPatch))
+					}
+				}
+				gotAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, tc.record)
+				if !stillPruned || !gotAt.Equal(usageClock(5)) {
+					t.Fatalf("minute %d: pruning record timestamp = %v (held=%v), want unchanged %v", step.minute, gotAt, stillPruned, usageClock(5))
+				}
+			}
+
+			// At t=10m (exactly usageStatusReprobeInterval after t=5m), the un-refreshed
+			// record expires on its own without manual expiry, so an upgraded CRD lands
+			// the readings and clears the pruning record.
+			tc.setPruning(h, false)
+			h.poll(10)
+			status := h.status()
+			for _, spec := range prunedSpecs {
+				if got, want := usageReadingValue(status, spec.field), tc.wantEntries[spec.field]; got != want {
+					t.Errorf("at reprobe boundary after CRD upgrade: %s = %d, want %d", spec.field, got, want)
+				}
+			}
+			if gotAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, tc.record); stillPruned {
+				t.Fatalf("after CRD upgrade reprobe: pruning record %s still held at %v, want cleared", tc.record, gotAt)
+			}
+		})
+	}
+}
+
+// everyAgentKey polls every CR in the list, for the tests of the cursor, the
+// budget and the per-CR streaks: one PlatformAgent per cluster polls one, the
+// active agent (activeAgentKeys), so those paths need more than one CR polled.
+func everyAgentKey(agents []agentv1alpha1.PlatformAgent) map[types.NamespacedName]bool {
+	keys := map[types.NamespacedName]bool{}
+	for i := range agents {
+		keys[client.ObjectKeyFromObject(&agents[i])] = true
+	}
+	return keys
 }

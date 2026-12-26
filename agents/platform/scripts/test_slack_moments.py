@@ -30,7 +30,7 @@ class StandaloneTest(unittest.TestCase):
                 roots.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 roots.add(node.module.split(".")[0])
-        self.assertEqual(roots - {"__future__", "re", "collections", "slack_presenter"}, set())
+        self.assertEqual(roots - {"__future__", "re", "unicodedata", "collections", "slack_presenter"}, set())
 
 
 class OpenedPrTest(unittest.TestCase):
@@ -251,6 +251,27 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(_contexts(blocks), ["Opened PR #412 &lt;!channel&gt;"])
         self.assertNotIn("<!channel>", text)
 
+    def test_a_draft_says_so_and_a_merged_one_says_it_merged(self):
+        blocks, text = m.pr_opened(PR, "fleet-config", "412", f"Opened PR {PR}", draft=True)
+        headline = "*I opened draft PR #412 in fleet-config. It's yours to review and mark ready.*"
+        self.assertEqual(blocks[0]["text"]["text"], headline)
+        self.assertEqual(text.split("\n")[0], headline)
+        mr_blocks, _ = m.pr_opened(MR, "infra", "12", f"Opened MR {MR}", state="open", draft=True)
+        self.assertEqual(
+            mr_blocks[0]["text"]["text"],
+            "*I opened draft merge request !12 in infra. It's yours to review and mark ready.*",
+        )
+        self.assertEqual(
+            m.pr_headline(PR, "fleet-config", "412", state="merged", draft=True),
+            "I opened PR #412 in fleet-config and it auto-merged.",
+        )
+        for not_true in (False, None, "true", 1):
+            with self.subTest(draft=not_true):
+                self.assertEqual(
+                    m.pr_headline(PR, "fleet-config", "412", draft=not_true),
+                    "I opened PR #412 in fleet-config. It's yours to review.",
+                )
+
     def test_merged_state_uses_auto_merged_headline_and_open_or_missing_asks_for_review(self):
         for state in ("merged", " MERGED "):
             with self.subTest(state=state):
@@ -306,6 +327,48 @@ class ProposalEventTest(unittest.TestCase):
         line = f"Opened {self.PR9}, after https://github.com/acme/fleet/pull/91."
         blocks, _ = m.pr_opened(self.PR9, "fleet", "9", line)
         self.assertEqual(_contexts(blocks), ["Opened PR #9, after https://github.com/acme/fleet/pull/91."])
+
+
+BITBUCKET_PR = "https://bitbucket.org/acme/infra/pull-requests/12"
+
+
+class BitbucketPullRequestTest(unittest.TestCase):
+    def test_proposal_ref_reads_a_bitbucket_cloud_pull_request(self):
+        self.assertEqual(m.proposal_ref(BITBUCKET_PR), (BITBUCKET_PR, "infra", "12"))
+        for tail in ("/diff", "#comment-1", "/_/diff#comment-42"):
+            self.assertEqual(m.proposal_ref(BITBUCKET_PR + tail), (BITBUCKET_PR, "infra", "12"), tail)
+
+    def test_a_lookalike_host_another_host_or_plain_http_is_not_announced(self):
+        for url in (
+            "https://bitbucket.org.evil.example/acme/infra/pull-requests/1",
+            "https://evilbitbucket.org/acme/infra/pull-requests/1",
+            "https://user@bitbucket.org/acme/infra/pull-requests/1",
+            "http://bitbucket.org/acme/infra/pull-requests/1",
+            "https://bitbucket.example.com/projects/ACME/repos/infra/pull-requests/1",
+            "https://bitbucket.org/acme/infra/issues/1",
+            "https://bitbucket.org/acme/pull-requests/1",
+            "https://bitbucket.org/acme/infra?next=/pull-requests/12",
+            "https://bitbucket.org/acme/infra#section/pull-requests/12",
+        ):
+            self.assertIsNone(m.proposal_ref(url), url)
+            self.assertIsNone(m.opened_pr(f"Opened {url}"), url)
+
+    def test_the_prose_fallback_finds_one_the_worker_opened(self):
+        text = f"Checked the limits.\nOpened PR #12: {BITBUCKET_PR}/diff for review."
+        self.assertEqual(m.opened_pr(text), (BITBUCKET_PR, "infra", "12", f"Opened PR #12: {BITBUCKET_PR}/diff for review."))
+        self.assertIsNone(m.opened_pr(f"Renovate opened {BITBUCKET_PR}"))
+        self.assertIsNone(m.opened_pr(f"Opened MR {BITBUCKET_PR}"))
+        found = list(m.opened_prs(f"- Opened {BITBUCKET_PR} and opened {PR}"))
+        self.assertEqual([f[0] for f in found], [BITBUCKET_PR, PR])
+
+    def test_headline_evidence_and_two_url_buttons(self):
+        blocks, text = m.pr_opened(BITBUCKET_PR, "infra", "12", f"Opened PR #12: {BITBUCKET_PR}/diff raising the limit")
+        self.assertEqual(blocks[0]["text"]["text"], "*I opened PR #12 in infra. It's yours to review.*")
+        self.assertEqual(_contexts(blocks), ["Opened PR #12 raising the limit"])
+        buttons = _buttons(blocks)
+        self.assertEqual([b["text"]["text"] for b in buttons], ["Open PR ↗", "Files changed ↗"])
+        self.assertEqual([b["url"] for b in buttons], [BITBUCKET_PR, BITBUCKET_PR + "/diff"])
+        self.assertEqual(text.split("\n")[1], "Opened PR #12 raising the limit")
 
 
 MR = "https://gitlab.com/acme/platform/infra/-/merge_requests/12"
@@ -989,6 +1052,52 @@ class NextStepTest(unittest.TestCase):
             started = time.monotonic()
             m.visible_text("Up.\n" + line)
             m.next_step("Up.\n" + line)
+            self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_label_with_a_bracketed_run_is_a_step_line_its_label_refuses(self):
+        for line in ("[next: rotate [redacted]]", "[next: [x] check]", "[NEXT: a [b] c [d]]"):
+            with self.subTest(line=line):
+                self.assertEqual(m.visible_text(f"Up.\n\n{line}"), "Up.")
+                self.assertEqual(m.next_step(f"Up.\n\n{line}"), (f"Up.\n\n{line}", ""))
+        self.assertEqual(m.refused_step("Up.\n\n[next: rotate [redacted]]"), "rotate [redacted]")
+
+    def test_a_markdown_link_in_a_label_is_no_button(self):
+        for text in ("Up.\n[next: open [the runbook](https://x.example/r)]", "Up.\n[next: [link](https://x/?q=<@U1>)]"):
+            with self.subTest(text=text):
+                self.assertEqual(m.next_step(text), (text, ""))
+                self.assertEqual(m.refused_step(text), "")
+                self.assertEqual(m.visible_text(text), "Up.")
+
+    def test_two_steps_or_a_deeper_bracket_on_one_line_are_no_step_line(self):
+        for line in ("[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]", "[next: a] b]"):
+            with self.subTest(line=line):
+                self.assertEqual(m.visible_text(f"Up.\n{line}"), f"Up.\n{line}")
+                self.assertEqual(m.refused_step(f"Up.\n{line}"), "")
+
+    def test_refused_step_is_the_label_next_step_turns_down(self):
+        long = "x" * (p.BUTTON_TEXT_MAX + 1)
+        self.assertEqual(m.refused_step(f"Up.\n[next: {long}]"), long)
+        self.assertEqual(m.refused_step("Up.\n[next: **rotate** [redacted]]"), "rotate [redacted]")
+        for text in (
+            "Up.\n[next: check seeded-a]",  # taken
+            "Up.",
+            "Up.\n[next: ask <@U1> [x]]",  # a mention is never said
+            "Up.\n[next: a [x]]\n[next: b [y]]",  # two steps
+            "Up.\n[next: [**]]",  # no letter or digit
+            "Up.\n[next: [x]]\nAnything else?",  # not the last line
+            "Up.\n[next: [redacted]]",  # nothing but a redacted value
+            "Up.\n[next: open [the runbook](https://x.example/r) " + "x" * 80 + "]",  # a link
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(m.refused_step(text), "")
+
+    def test_a_long_bracketed_run_in_a_broken_step_line_does_not_backtrack(self):
+        import time
+        for line in ("[next: " + "[a] " * 5000 + "[", "[next: [" + " " * 5000 + "x]]."):
+            started = time.monotonic()
+            m.visible_text("Up.\n" + line)
+            m.next_step("Up.\n" + line)
+            m.refused_step("Up.\n" + line)
             self.assertLess(time.monotonic() - started, 1.0)
 
     def test_visible_text_is_one_pass(self):

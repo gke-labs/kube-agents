@@ -11,8 +11,9 @@
 # listed here leaves the lane's main matrix and runs here instead. Each is
 # registered and on the inject lane (tests/test_replay_lane_roster.py), and
 # running in the fan-out's first phase (no pull request, no stopped ask, no
-# writes_alone, no scope exclusion or cluster hold), which the script checks at
-# run time and tests/test_replay_lane_roster.py before merge.
+# writes_alone, no scope exclusion or cluster hold, no stack that creates a
+# cluster), which the script checks at run time and
+# tests/test_replay_lane_roster.py before merge.
 #
 # Each forked between a passing and a failing run at a published answer in
 # the 2026-11-11..13 records.

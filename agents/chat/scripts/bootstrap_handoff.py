@@ -180,6 +180,18 @@ GAPS_HEADING = "## Gaps"
 MAX_REPORT_GAPS = 10
 # Placeholders a Cluster Agent writes where a field names more than one object.
 NOT_AN_OBJECT = ("", "multiple", "multiple workloads", "various", "n/a", "none")
+# Where a cluster card sorts in the raw file (#5610): by the identity its audit
+# reported, and a card with none (unfinished, blocked, or reported without a
+# project and cluster) after them, by key. Never by creation time or task id:
+# cards filed in one second sorted by their random id, so one fleet came out in
+# a different order on every run.
+IDENTIFIED_FIRST = 0
+UNIDENTIFIED_LAST = 1
+NO_IDENTITY = ("", "", "")
+# Where an audit sorts among audits of the same cluster: a Cluster Agent card's
+# before the sweep's own.
+CARD_AUDIT = 0
+SWEEP_AUDIT = 1
 
 
 def _log(msg: str) -> None:
@@ -370,7 +382,7 @@ def read_board(board: Path, sweep_id: str) -> dict | None:
         archived_keys = set()
         for tid, cstatus, key, title in conn.execute(
             "SELECT id, status, idempotency_key, title FROM tasks WHERE idempotency_key LIKE ? "
-            "AND created_at >= ? ORDER BY created_at, id",
+            "AND created_at >= ?",
             (CLUSTER_KEY_PREFIX + "%", created_at),
         ).fetchall():
             if cstatus == ARCHIVED:
@@ -382,6 +394,8 @@ def read_board(board: Path, sweep_id: str) -> dict | None:
                 "metadata": _metadata(conn, tid) if cstatus == DONE else {},
                 "block_reason": _block_reason(conn, tid) if cstatus in (BLOCKED, TRIAGE) else "",
             })
+        # In Python, not SQL: the order reads the cards' metadata (#5610).
+        clusters.sort(key=card_order)
         # Open onboarding cards the board would answer a create with instead of
         # filing a new one: an earlier run's, and a ranking card this hand-off
         # did not file, such as one a sweep worker filed before the raw file
@@ -530,6 +544,30 @@ def _named(meta) -> bool:
     return isinstance(meta, dict) and bool(_text(meta.get("cluster")) and _text(meta.get("project")))
 
 
+def _canonical(obj) -> str:
+    """The last tie-break between two entries naming one cluster: their content, never their arrival order."""
+    return json.dumps(obj, sort_keys=True, ensure_ascii=True, default=str)
+
+
+def card_order(card: dict) -> tuple:
+    """A cluster card's place in the raw file: by the identity its audit reported, then by key and id.
+
+    A card the report cannot list (still open, blocked, failed, or done
+    without a project and cluster) has no identity of its own and sorts after
+    the rest by key, which the gate builds from the profile name, itself a
+    function of the cluster's identity.
+    """
+    meta = card.get("metadata")
+    if card.get("status") == DONE and _named(meta):
+        return (IDENTIFIED_FIRST, cluster_identity(meta), card["key"] or "", card["id"])
+    return (UNIDENTIFIED_LAST, NO_IDENTITY, card["key"] or "", card["id"])
+
+
+def _entry_order(entry: dict) -> tuple:
+    """A sweep audit's or fleet entry's place: by identity, then by content."""
+    return (cluster_identity(entry), _canonical(entry))
+
+
 def _audited_by_hand(entry: dict) -> bool:
     """A card entry carrying the SOP's object: the by-hand walk the card
     prescribes where the collector cannot run. A names-only entry has no
@@ -592,14 +630,20 @@ def compose(state: dict, timed_out: bool, now: float | None = None) -> str:
     Agent, and those past the first-run cap) under ``metadata.clusters`` and the fleet it enumerated under
     ``metadata.fleet``; a fleet cluster nobody reported on is a gap, because a
     silent gap reads as a clean cluster.
+
+    Coverage, the fleet and workload tables, the remediation plan and the
+    findings block list clusters by (project, location, cluster); Gaps groups
+    its lines by kind, each group in a fixed order. One fleet gives one file
+    however the board ordered its cards (#5610).
     """
     sweep = state["sweep"]
-    audits: list[tuple[dict, str]] = []  # (metadata, source card)
+    # (order, metadata, source card): the order every per-cluster section lists audits in.
+    ranked: list[tuple[tuple, dict, str]] = []
     gaps: list[str] = []
-    for card in state["clusters"]:
+    for card in sorted(state["clusters"], key=card_order):
         meta = card["metadata"]
         if card["status"] == DONE and _named(meta):
-            audits.append((meta, card["id"]))
+            ranked.append(((cluster_identity(meta), CARD_AUDIT, card["key"] or "", card["id"]), meta, card["id"]))
         elif card["status"] == DONE:
             own = "; ".join(_cell(g) for g in _gap_list(meta))
             gaps.append(
@@ -615,15 +659,16 @@ def compose(state: dict, timed_out: bool, now: float | None = None) -> str:
             gaps.append(f"{_cell(card['title'] or card['key'])} ({card['id']}): {card['status']} before it reported")
         else:
             gaps.append(f"{_cell(card['title'] or card['key'])} ({card['id']}): still {_cell(card['status'])} when the hand-off ran")
-    for meta in _sweep_audits(sweep):
+    for meta in sorted((m for m in _sweep_audits(sweep) if isinstance(m, dict)), key=_entry_order):
         if _named(meta):
-            audits.append((meta, sweep["id"]))
+            ranked.append(((cluster_identity(meta), SWEEP_AUDIT, "", _canonical(meta)), meta, sweep["id"]))
             gaps.append(
                 f"{_cell(meta.get('cluster'))} ({_cell(meta.get('project'))}, {_cell(meta.get('location'))}): "
                 "no Cluster Agent card, so the sweep audited it itself"
             )
-        elif isinstance(meta, dict):
+        else:
             gaps.append(f"sweep {sweep['id']}: an audit it reported has no `project` and `cluster`, so it is not listed")
+    audits = [(meta, card_id) for _, meta, card_id in sorted(ranked, key=lambda r: r[0])]
     for meta, card_id in audits:
         for gap in _gap_list(meta):
             gaps.append(f"{_cell(meta.get('cluster'))} ({card_id}): {_cell(gap)}")
@@ -656,7 +701,7 @@ def compose(state: dict, timed_out: bool, now: float | None = None) -> str:
             "it would have listed or audited may be missing"
         )
     reported = {cluster_identity(m) for m, _ in audits}
-    fleet = [f for f in _list(sweep["metadata"].get("fleet")) if isinstance(f, dict)]
+    fleet = sorted((f for f in _list(sweep["metadata"].get("fleet")) if isinstance(f, dict)), key=_entry_order)
     for entry in fleet:
         status = _text(entry.get("status"))
         if status and status.upper() not in HEALTHY_CLUSTER_STATUSES:

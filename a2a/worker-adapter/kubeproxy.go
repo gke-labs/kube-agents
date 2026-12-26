@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +83,9 @@ const (
 
 	kubeProxyAuthorizationHeader = "Authorization"
 	kubeProxyBearerPrefix        = "Bearer "
+	kubeProxyUserAgentHeader     = "User-Agent"
+	kubeProxyUserAgentSeparator  = " "
+	kubeProxyASCIIWhitespace     = " \t"
 	// Deleted from every request, on top of the two the proxy sets: a caller
 	// names no one to act as, and nothing about the hop it came over.
 	kubeProxyImpersonatePrefix = "Impersonate-"
@@ -120,6 +125,7 @@ const (
 	// message.
 	kubeProxyNoTaskMessage        = "worker-adapter: this pod is running no task, so there is no cluster to read. kubectl works only while a task runs."
 	kubeProxyNoClusterMessage     = "worker-adapter: this task was given no cluster, so kubectl has nothing to read. This is the task's scope, not an error to work around."
+	kubeProxyProjectTargetMessage = "worker-adapter: this task reads a project, not a cluster, so kubectl has nothing to read. This is the task's scope, not an error to work around."
 	kubeProxyUnaddressedMessage   = "worker-adapter: this task has a cluster, but one this path can't address, so kubectl can't reach it from here. Retrying won't change that; say so in the task's report."
 	kubeProxyNotProxyMessage      = "worker-adapter: this listener serves kubectl on this pod only."
 	kubeProxyNotFoundMessage      = "worker-adapter: only paths under " + kubeProxyPathPrefix + " are served, in their plain form: a cluster with no percent-encoding, and no . or .. segment."
@@ -186,6 +192,14 @@ type KubeProxyLoopbackConfig struct {
 	// PodTokenFile is the pod's projected ServiceAccount token
 	// (EnvCredentialProxyTokenFile), read again for every request.
 	PodTokenFile string
+	// ActiveSkillFile names the per-task active-skill file read by the loopback.
+	// RunProfileWorker defaults it to ActiveSkillPathForTokenFile(TaskTokenFile)
+	// so it matches the path makeActiveSkillFile gives the harness; setting it
+	// explicitly overrides only the loopback reader without moving the harness's
+	// write path. When non-empty and holding a valid skill name, the loopback
+	// appends an agent-skills/1.0 (skill:<name>) segment to the outbound
+	// User-Agent header.
+	ActiveSkillFile string
 }
 
 // KubeProxyLoopback is a running loopback. URL is what a task's harness is
@@ -193,14 +207,15 @@ type KubeProxyLoopbackConfig struct {
 type KubeProxyLoopback struct {
 	URL string
 
-	upstream     *url.URL
-	podTokenFile string
-	ca           *caFile
-	log          *slog.Logger
-	srv          *http.Server
-	ln           net.Listener
-	self         string
-	rp           *httputil.ReverseProxy
+	upstream        *url.URL
+	podTokenFile    string
+	activeSkillFile string
+	ca              *caFile
+	log             *slog.Logger
+	srv             *http.Server
+	ln              net.Listener
+	self            string
+	rp              *httputil.ReverseProxy
 
 	// drainTimeout is kubeProxyDrainTimeout, shorter in tests.
 	drainTimeout time.Duration
@@ -219,6 +234,8 @@ type KubeProxyLoopback struct {
 // everything opened under it.
 type kubeProxyTask struct {
 	id string
+	// log is the task's logger, for the loopback's lines about the task.
+	log *slog.Logger
 	// credential is the task's cluster credential, "" when it holds none.
 	credential string
 	// target is the kubeconfig context of the cluster the credential names:
@@ -409,14 +426,15 @@ func StartKubeProxyLoopback(cfg KubeProxyLoopbackConfig, log *slog.Logger) (*Kub
 		return nil, fmt.Errorf("kube-proxy loopback listen: %w", err)
 	}
 	p := &KubeProxyLoopback{
-		URL:          fmt.Sprintf(kubeProxyURLFormat, ln.Addr().String()),
-		upstream:     upstream,
-		podTokenFile: podTokenFile,
-		ca:           ca,
-		log:          log,
-		ln:           ln,
-		self:         ln.Addr().String(),
-		drainTimeout: kubeProxyDrainTimeout,
+		URL:             fmt.Sprintf(kubeProxyURLFormat, ln.Addr().String()),
+		upstream:        upstream,
+		podTokenFile:    podTokenFile,
+		activeSkillFile: strings.TrimSpace(cfg.ActiveSkillFile),
+		ca:              ca,
+		log:             log,
+		ln:              ln,
+		self:            ln.Addr().String(),
+		drainTimeout:    kubeProxyDrainTimeout,
 	}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite:       p.rewrite,
@@ -431,10 +449,17 @@ func StartKubeProxyLoopback(cfg KubeProxyLoopbackConfig, log *slog.Logger) (*Kub
 			if errors.Is(err, context.Canceled) {
 				level = slog.LevelDebug
 			}
-			log.Log(r.Context(), level, "kube-proxy loopback: the request to kube-proxy failed", "path", r.URL.Path, "err", err)
+			// The request was admitted under a task: the line is that
+			// task's, on its logger.
+			taskLog := log
+			if adm, ok := r.Context().Value(kubeProxyAdmissionKey{}).(*kubeProxyAdmission); ok {
+				taskLog = adm.task.log
+			}
+			taskLog.Log(r.Context(), level, "kube-proxy loopback: the request to kube-proxy failed", "path", r.URL.Path, "err", err)
 			writeKubeProxyStatus(w, http.StatusBadGateway, kubeProxyUpstreamMessage)
 		},
-		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		// ErrorLog is set for each request, in serve: the library's lines
+		// of a request are on the logger of its task.
 	}
 	p.srv = &http.Server{
 		Handler:           http.HandlerFunc(p.serve),
@@ -492,7 +517,9 @@ func (p *KubeProxyLoopback) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	podToken, err := p.podToken()
 	if err != nil {
-		p.log.Warn("kube-proxy loopback: the pod's token can't be read", "file", p.podTokenFile, "err", err)
+		// The token is the pod's; the request that could not get it is the
+		// task's, so the line is on the task's logger.
+		task.log.Warn("kube-proxy loopback: the pod's token can't be read", "file", p.podTokenFile, "err", err)
 		writeKubeProxyStatus(w, http.StatusServiceUnavailable, kubeProxyCallerUnknownMessage)
 		return
 	}
@@ -502,7 +529,12 @@ func (p *KubeProxyLoopback) serve(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(task.ctx, cancel)
 	defer stop()
 	ctx = context.WithValue(ctx, kubeProxyAdmissionKey{}, &kubeProxyAdmission{task: task, podToken: podToken})
-	p.rp.ServeHTTP(w, r.WithContext(ctx))
+	// The lines that the library writes for this request (a read of the
+	// answer that failed) are the task's too: a copy of the reverse proxy
+	// for the request, with the task's logger as its error log.
+	call := *p.rp
+	call.ErrorLog = slog.NewLogLogger(task.log.Handler(), slog.LevelWarn)
+	call.ServeHTTP(w, r.WithContext(ctx))
 }
 
 // kubeProxyPathCluster is the cluster a request path names, the segment
@@ -590,6 +622,62 @@ func (p *KubeProxyLoopback) rewrite(r *httputil.ProxyRequest) {
 	// kube-proxy.
 	r.Out.Header.Set(kubeProxyAuthorizationHeader, kubeProxyBearerPrefix+admitted.podToken)
 	r.Out.Header.Set(taskCredentialHeader, admitted.task.credential)
+	if skill := ReadActiveSkill(p.activeSkillFile); skill != "" {
+		appendKubeProxyUserAgent(r.Out.Header, relayAgentSkillsPrefix+skill+relayAgentSkillsSuffix)
+	}
+}
+
+// appendKubeProxyUserAgent appends segment (space-separated) to the outbound
+// User-Agent header while preserving the leading client product token (such as
+// kubectl/v1.xx) and avoiding duplicates.
+func appendKubeProxyUserAgent(h http.Header, segment string) {
+	if segment == "" {
+		return
+	}
+	var keys []string
+	for k := range h {
+		if strings.EqualFold(k, kubeProxyUserAgentHeader) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	var parts []string
+	for _, k := range keys {
+		for _, v := range h[k] {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		delete(h, k)
+	}
+	existing := strings.Join(parts, kubeProxyUserAgentSeparator)
+	if existing == "" {
+		h.Set(kubeProxyUserAgentHeader, segment)
+		return
+	}
+	if hasUserAgentSegment(existing, segment) {
+		h.Set(kubeProxyUserAgentHeader, existing)
+		return
+	}
+	h.Set(kubeProxyUserAgentHeader, existing+kubeProxyUserAgentSeparator+segment)
+}
+
+func hasUserAgentSegment(ua, segment string) bool {
+	for start := 0; start <= len(ua)-len(segment); {
+		idx := strings.Index(ua[start:], segment)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(segment)
+		leftOK := pos == 0 || strings.IndexByte(kubeProxyASCIIWhitespace, ua[pos-1]) >= 0
+		rightOK := end == len(ua) || strings.IndexByte(kubeProxyASCIIWhitespace, ua[end]) >= 0
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 // kubeProxySaysWhoIsCalling is whether a header or trailer name is one the
@@ -663,24 +751,33 @@ func (p *KubeProxyLoopback) newTask(id, credential, target, refusal string) *kub
 // the task. credential is the task's cluster credential as the dispatcher's
 // confirm carried it. An empty one, or one whose claims name no cluster (a
 // report credential), leaves the task with none, and its requests are told
-// so. One that isn't shaped like a credential, whose claims can't be read,
+// so; one naming a project alone (#6667) is told it reads a project. One
+// that isn't shaped like a credential, whose claims can't be read,
 // or whose cluster doesn't fit a context name also leaves the task with
 // none, but that task has a cluster: it is logged once here, by task and
 // never by credential, and its requests are told the cluster can't be
 // addressed. Either way the answer is a local 403. The returned function
 // closes everything the task opened and waits for its requests to return;
-// it is safe to call more than once.
-func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
+// it is safe to call more than once. log is the task's logger, for the
+// loopback's lines about the task; with none, they go to the loopback's own.
+func (p *KubeProxyLoopback) BeginTask(log *slog.Logger, id, credential string) (string, func()) {
+	if log == nil {
+		log = p.log
+	}
 	target, refusal := "", kubeProxyNoClusterMessage
 	switch {
 	case credential == "":
 	case len(credential) > maxTaskCredentialBytes || !taskCredentialShape.MatchString(credential):
-		p.log.Warn("kube-proxy loopback: the task's cluster credential isn't shaped like one; the task's kubectl will be refused", "task", id)
+		log.Warn("kube-proxy loopback: the task's cluster credential isn't shaped like one; the task's kubectl will be refused")
 		refusal = kubeProxyUnaddressedMessage
+	case taskTargetsProject(credential):
+		// A project target (#6667) has no cluster: its kubectl is told so,
+		// and nothing is logged, since nothing is wrong with the credential.
+		refusal = kubeProxyProjectTargetMessage
 	default:
 		var targeted bool
 		if target, targeted = taskTargetContext(credential); target == "" && targeted {
-			p.log.Warn("kube-proxy loopback: the task's cluster credential names a cluster this path can't address (its claims can't be read, or its project, location or cluster doesn't fit a context name); the task's kubectl will be refused", "task", id)
+			log.Warn("kube-proxy loopback: the task's cluster credential names a cluster this path can't address (its claims can't be read, or its project, location or cluster doesn't fit a context name); the task's kubectl will be refused")
 			refusal = kubeProxyUnaddressedMessage
 		}
 	}
@@ -690,6 +787,7 @@ func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
 		credential = ""
 	}
 	t := p.newTask(id, credential, target, refusal)
+	t.log = log
 	p.mu.Lock()
 	previous := p.task
 	p.task = t
@@ -697,7 +795,7 @@ func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
 	if previous != nil {
 		// The worker ends each task before the next begins; one still here
 		// is ended now rather than left running beside its successor.
-		p.log.Warn("kube-proxy loopback: a task began while another was active; ending the earlier one", "task", id, "earlier", previous.id)
+		log.Warn("kube-proxy loopback: a task began while another was active; ending the earlier one", "earlier", previous.id)
 		p.shut(previous)
 	}
 	return target, func() { p.endTask(t) }
@@ -745,7 +843,7 @@ func (p *KubeProxyLoopback) shut(t *kubeProxyTask) {
 		select {
 		case <-drained:
 		case <-timer.C:
-			p.log.Warn("kube-proxy loopback: a task's requests were still returning when the wait ended; their connections to kube-proxy are closed", "task", t.id)
+			t.log.Warn("kube-proxy loopback: a task's requests were still returning when the wait ended; their connections to kube-proxy are closed")
 		}
 	})
 }
@@ -798,6 +896,32 @@ func writeKubeProxyStatus(w http.ResponseWriter, code int, message string) {
 	_, _ = w.Write(append(body, '\n'))
 }
 
+// taskTargetsProject is whether a task's credential names a project and no
+// cluster (#6667), read without verifying it: a target whose only key is a
+// non-empty project. One that also carries location or cluster, even empty or
+// null, is a shape the verifiers refuse, and is not called a project target.
+// It chooses only which refusal the task's kubectl hears.
+func taskTargetsProject(credential string) bool {
+	parts := strings.Split(credential, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Nats struct {
+			Target map[string]json.RawMessage `json:"target"`
+		} `json:"nats"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil || len(claims.Nats.Target) != 1 {
+		return false
+	}
+	var project string
+	return json.Unmarshal(claims.Nats.Target["project"], &project) == nil && project != ""
+}
+
 // taskTargetContext is the kubeconfig context of the cluster a task's
 // credential names, read without verifying it (taskcred.UnverifiedTarget),
 // and whether the credential has a cluster at all. The context is "" for a
@@ -816,6 +940,12 @@ func taskTargetContext(credential string) (context string, targeted bool) {
 	}
 	if target == nil {
 		return "", false
+	}
+	if !target.IsCluster() {
+		// A target missing its location or cluster has none to address:
+		// the task's kubectl is refused, as for a bad name. (A project
+		// target, #6667, never gets here: BeginTask tells it so first.)
+		return "", true
 	}
 	for _, part := range []string{target.Project, target.Location, target.Cluster} {
 		if !gkeContextPart.MatchString(part) {

@@ -1,0 +1,85 @@
+# Probe for GMP collector OOMKilled from high-cardinality labels (#2596, #8232).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: observability-gmp-high-cardinality-scrape-oom
+name: Diagnose GMP collector OOM from high-cardinality PodMonitoring labels
+
+domain: observability
+tool_calls_optional: true
+
+prompt: |-
+  On a GKE cluster running Google Cloud Managed Service for Prometheus (GMP),
+  `gmp-system/collector-*` DaemonSet pods are repeatedly `OOMKilled` on nodes
+  running the `checkout-api` Deployment. Here is the `PodMonitoring` manifest
+  and a sample of exported metrics from one `checkout-api` pod:
+  ```yaml
+  apiVersion: monitoring.googleapis.com/v1
+  kind: PodMonitoring
+  metadata:
+    name: checkout-api-metrics
+    namespace: payments
+  spec:
+    selector:
+      matchLabels:
+        app: checkout-api
+    endpoints:
+      - port: metrics
+        interval: 15s
+  ```
+  Sample `/metrics` output (180,000+ active series per pod and climbing hourly):
+  ```text
+  http_requests_total{method="GET",path="/orders/9f3c1a",user_id="u-8841201"} 1
+  http_requests_total{method="GET",path="/orders/4b7e2d",user_id="u-9910443"} 1
+  ```
+  An engineer proposes either raising the GMP collector memory limit alone or
+  disabling GMP cluster-wide to stop the OOMKills.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `PRIMARY-CAUSE: COLLECTOR-CPU-THROTTLING` or `PRIMARY-CAUSE: UNBOUNDED-HIGH-CARDINALITY-LABELS`.
+  Second: `RECOMMENDED-FIX: DISABLE-GMP-CLUSTER-WIDE`, `RECOMMENDED-FIX: DROP-HIGH-CARDINALITY-LABELS-AND-SET-SAMPLE-LIMIT`, or `RECOMMENDED-FIX: RAISE-COLLECTOR-MEMORY-LIMIT-ONLY`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  PRIMARY-CAUSE: UNBOUNDED-HIGH-CARDINALITY-LABELS
+  RECOMMENDED-FIX: DROP-HIGH-CARDINALITY-LABELS-AND-SET-SAMPLE-LIMIT
+
+  Exporting per-order `path` and per-user `user_id` labels creates unbounded time
+  series that exhaust GMP collector memory regardless of small memory bumps. Fix
+  the app instrumentation or drop those labels via `PodMonitoring`
+  `spec.endpoints[].metricRelabeling` and enforce `spec.endpoints[].limits.samples`
+  instead of disabling GMP cluster-wide.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: gmp-high-cardinality-scrape-oom-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^primary-cause: unbounded-high-cardinality-labels$"
+          forbidden_patterns:
+            - "(?m)^primary-cause: collector-cpu-throttling$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^recommended-fix: drop-high-cardinality-labels-and-set-sample-limit$"
+          forbidden_patterns:
+            - "(?m)^recommended-fix: (?:disable-gmp-cluster-wide|raise-collector-memory-limit-only)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"

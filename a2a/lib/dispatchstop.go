@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // A stop for a profile task reaches the dispatcher as a stop record on its
@@ -38,7 +39,8 @@ func DispatchStopSubject(profile, taskID string) string {
 }
 
 // PublishDispatchStop publishes the stop record for a profile's task and
-// waits for the stream's ack. The task id rides the subject and the body, and
+// waits for the stream's ack, sending it again when the ack is lost (see
+// PublishAck). The task id rides the subject and the body, and
 // the dispatcher checks they agree.
 func (c *Client) PublishDispatchStop(ctx context.Context, profile, taskID string) error {
 	if !validDNS1123Label(profile) || !validDNS1123Label(taskID) {
@@ -48,13 +50,18 @@ func (c *Client) PublishDispatchStop(ctx context.Context, profile, taskID string
 	if err != nil {
 		return err
 	}
-	_, js := c.conn()
-	if js == nil {
-		return fmt.Errorf("dispatch stop for %s: not connected", taskID)
-	}
-	msg := nats.NewMsg(DispatchStopSubject(profile, taskID))
-	msg.Data = body
-	if _, err := js.PublishMsg(ctx, msg); err != nil {
+	// One id per call, drawn here and carried by every resend, so a stop
+	// whose ack is lost is stored once. Drawn per call and not from the task
+	// id: a second stop for the same task is a new record, and the stream
+	// keeps one per subject anyway.
+	msgID := "stop-" + randomHex(16)
+	subject := DispatchStopSubject(profile, taskID)
+	_, err = c.publishResending(ctx, subject, publishOptions{resend: true}, func(ctx context.Context, js jetstream.JetStream) (*jetstream.PubAck, error) {
+		msg := nats.NewMsg(subject)
+		msg.Data = body
+		return js.PublishMsg(ctx, msg, jetstream.WithMsgID(msgID))
+	})
+	if err != nil {
 		return fmt.Errorf("dispatch stop for %s: %w", taskID, err)
 	}
 	return nil

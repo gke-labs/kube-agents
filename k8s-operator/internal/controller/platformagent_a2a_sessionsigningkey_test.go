@@ -341,8 +341,8 @@ func TestTheSessionGateCeilingIsTheInstallsLoweredValueOnce(t *testing.T) {
 			if _, keys := envValueCount(env, credentialProxySessionSigningKeysEnvVar); keys != 1 {
 				t.Fatalf("%s x%d, want the session view's key once", credentialProxySessionSigningKeysEnvVar, keys)
 			}
-			if _, identities := envValueCount(env, credentialProxyProfileIdentitiesEnvVar); (identities == 1) != withProfile {
-				t.Fatalf("%s x%d with a profile %v", credentialProxyProfileIdentitiesEnvVar, identities, withProfile)
+			if _, identities := envValueCount(env, credentialProxyProfileIdentitiesFileEnvVar); (identities == 1) != withProfile {
+				t.Fatalf("%s x%d with a profile %v", credentialProxyProfileIdentitiesFileEnvVar, identities, withProfile)
 			}
 			if value, count := envValueCount(env, credentialProxyTaskCredentialMaxLifetimeEnvVar); count != 1 || value != want {
 				t.Errorf("%s = %q (x%d), want the lowered ceiling %q once", credentialProxyTaskCredentialMaxLifetimeEnvVar, value, count, want)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 // that policy, or the gateway drops it as a protocol error and the task never
 // ends there.
 func TestTheDispatchersTerminalPassesTheGatewaysAgreement(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	got := make(chan *nats.Msg, 4)
@@ -50,12 +52,15 @@ func TestTheDispatchersTerminalPassesTheGatewaysAgreement(t *testing.T) {
 	}
 }
 
-// A task id is unique only within its (profile, tier, kind), so the
-// terminal's envelope id, which the TASKS stream deduplicates on, is keyed
-// by all four: two profiles refusing the same task id each store their
-// terminal, and a repeat publish of one (a redelivery after a lost ack) is
-// still dropped by the duplicate window.
+// A task id is unique only within its (profile, tier, kind), and the TASKS
+// stream deduplicates on the terminal's envelope id: two profiles refusing
+// the same task id each store their terminal, since each loop draws its own
+// id. A repeat under a new id (a retry after a send stored but whose ack was
+// lost, or a new retry loop after a restart between the publish and the
+// settle) stores a second identical final status, which readers fold past:
+// the cost #6883 named, on the five-token form too.
 func TestTwoProfilesSharingATaskIDEachStoreTheirTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0", "tse2-0")
 	b.ensure("tse", 2, 0, "read")
 	b.ensure("tse2", 2, 0, "read")
@@ -84,8 +89,11 @@ func TestTwoProfilesSharingATaskIDEachStoreTheirTerminal(t *testing.T) {
 	if err := d.publishTerminal(b.ctx, nil, hk, sub, lib.StateRejected, ReasonVerifierRefused, ""); err != nil {
 		t.Fatal(err)
 	}
-	if n := stored("tse"); n != 1 {
-		t.Errorf("a repeat terminal for the same task was stored again: %d stored", n)
+	if n := stored("tse"); n != 2 {
+		t.Errorf("a repeat terminal from a new loop: %d stored, want 2 under their own ids", n)
+	}
+	if n := stored("tse2"); n != 1 {
+		t.Errorf("the other profile's terminal: %d stored, want 1", n)
 	}
 }
 
@@ -94,6 +102,7 @@ func TestTwoProfilesSharingATaskIDEachStoreTheirTerminal(t *testing.T) {
 // gateway's agreement still takes it; without the switch it stays on the
 // five-token one.
 func TestTheTerminalTakesTheConfiguredSupervisorForm(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		form, want string
 	}{
@@ -168,6 +177,7 @@ func (b *bus) storedOn(subject string) uint64 {
 // DroppedTerminalGiveUp, then settles without a terminal: the tombstone
 // written, the submission terminated, the give-up counted.
 func TestARefusedSixTokenTerminalIsBoundedAndNeverFallsBack(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, noSixTokenUser(), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	var g grantSwitch
@@ -194,6 +204,10 @@ func TestARefusedSixTokenTerminalIsBoundedAndNeverFallsBack(t *testing.T) {
 	if rec, ok := b.tombstones()[key]; !ok || !rec.Finished() {
 		t.Errorf("no tombstone under %s: %v", key, b.records())
 	}
+	// Given up on, the end is still the one the dispatcher decided.
+	if n := endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 1 {
+		t.Errorf("rejected ends = %v, want 1", n)
+	}
 }
 
 // The held-task path (publishTerminalRetry) is bounded the same way on a
@@ -201,6 +215,7 @@ func TestARefusedSixTokenTerminalIsBoundedAndNeverFallsBack(t *testing.T) {
 // refused, is settled after DroppedTerminalGiveUp: its slot freed, its
 // tombstone written, the give-up counted, and nothing on either form.
 func TestAHeldTasksRefusedTerminalSettlesAfterTheBound(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, noSixTokenUser(), "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
@@ -217,6 +232,11 @@ func TestAHeldTasksRefusedTerminalSettlesAfterTheBound(t *testing.T) {
 	waitFor(t, 60*time.Second, "the held task settled without a terminal", func() bool {
 		return d.Health().SupervisorGiveUps == 1 && d.Health().Running["tse"] == 0 && len(b.leases()) == 0
 	})
+	// Given up on, the end is still the one the dispatcher decided
+	// (publishTerminalRetry sets it on the give-up too).
+	if n := endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedLease); n != 1 {
+		t.Errorf("failed_lease ends = %v, want 1", n)
+	}
 	for _, subject := range []string{lib.TaskSupervisorSubject("tse", "task-held"), lib.ProfileSupervisorSubject("tse", "task-held")} {
 		if n := b.storedOn(subject); n != 0 {
 			t.Errorf("%d messages on %s, want none", n, subject)
@@ -238,6 +258,7 @@ func refusedErr() error {
 // the six-token form. Only a permission refusal counts: a timeout with no
 // refusal heard is retried, latched or not.
 func TestOnlyALatchedInstallGivesUpOnARefusedTerminal(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	for _, tc := range []struct {
 		name string
@@ -272,9 +293,9 @@ func TestOnlyALatchedInstallGivesUpOnARefusedTerminal(t *testing.T) {
 	}
 }
 
-// sixTokenTerminalIDs is the envelope ids of the messages stored on a
-// six-token supervisor subject, oldest first.
-func (b *bus) sixTokenTerminalIDs(subject string) []string {
+// terminalIDs is the envelope ids of the messages stored on a
+// supervisor subject, oldest first.
+func (b *bus) terminalIDs(subject string) []string {
 	b.t.Helper()
 	cons, err := b.js.OrderedConsumer(b.ctx, "TASKS", jetstream.OrderedConsumerConfig{FilterSubjects: []string{subject}})
 	if err != nil {
@@ -296,8 +317,11 @@ func (b *bus) sixTokenTerminalIDs(subject string) []string {
 // subject that readers past the cutoff don't take as a profile task's
 // terminal, no longer swallows the real one: the six-token terminal goes out
 // under a random id no other writer can predict, with no read-back (TASKS
-// here has no direct gets) (#6883).
+// here has no direct gets) (#6883). No terminal id is derived from the hold
+// key any more, on either form; the test keeps the old id so that one
+// coming back fails here.
 func TestAPlantedTerminalIDDoesNotSwallowTheSixTokenTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -306,7 +330,7 @@ func TestAPlantedTerminalIDDoesNotSwallowTheSixTokenTerminal(t *testing.T) {
 	hk := holdKey{"tse", "read", lib.SubmitKindTop, "task-planted"}
 	sub := submissionEnv(t, "tse", "task-planted", "", map[string]string{})
 	plant := nats.NewMsg(lib.TaskSupervisorSubject("tse", "task-planted"))
-	plant.Header.Set(jetstream.MsgIDHeader, terminalEnvelopeID(hk))
+	plant.Header.Set(jetstream.MsgIDHeader, derivedTerminalID(hk))
 	plant.Data = []byte(`{}`)
 	if _, err := b.js.PublishMsg(b.ctx, plant); err != nil {
 		t.Fatal(err)
@@ -316,8 +340,8 @@ func TestAPlantedTerminalIDDoesNotSwallowTheSixTokenTerminal(t *testing.T) {
 		t.Fatalf("the terminal after a planted id: %v", err)
 	}
 	six := lib.ProfileSupervisorSubject("tse", "task-planted")
-	ids := b.sixTokenTerminalIDs(six)
-	if len(ids) != 1 || ids[0] != r.id || ids[0] == terminalEnvelopeID(hk) || !strings.HasPrefix(ids[0], terminalEnvelopePrefix) {
+	ids := b.terminalIDs(six)
+	if len(ids) != 1 || ids[0] != r.id || ids[0] == derivedTerminalID(hk) || !strings.HasPrefix(ids[0], terminalEnvelopePrefix) {
 		t.Fatalf("terminals on %s under %q, want the real one under the loop's random id %q", six, ids, r.id)
 	}
 }
@@ -328,6 +352,7 @@ func TestAPlantedTerminalIDDoesNotSwallowTheSixTokenTerminal(t *testing.T) {
 // publish and the settle) stores a second identical final status under its
 // own id, which readers fold past. That is the cost the random id carries.
 func TestTheSixTokenTerminalIDIsOnePerRetryLoop(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -348,31 +373,57 @@ func TestTheSixTokenTerminalIDIsOnePerRetryLoop(t *testing.T) {
 	if err := d.publishTerminal(b.ctx, nil, hk, sub, lib.StateRejected, ReasonVerifierRefused, ""); err != nil {
 		t.Fatal(err)
 	}
-	ids := b.sixTokenTerminalIDs(six)
+	ids := b.terminalIDs(six)
 	if len(ids) != 2 || ids[0] == ids[1] {
 		t.Fatalf("terminals after a second loop under %q, want two under their own ids", ids)
 	}
 }
 
-// The five-token form keeps its fixed id: on an unlatched install a
-// terminal re-published after a redelivery is still the stream's duplicate.
-func TestTheFiveTokenTerminalKeepsItsFixedID(t *testing.T) {
+// The five-token terminal draws its id as the six-token one does (#6883):
+// 128 random bits behind the prefix, kept while sends succeed, so a repeat
+// in one retry loop is the stream's duplicate, while a second loop (a
+// dispatcher that restarted between the publish and the settle) stores a
+// second identical final status under its own id, which readers fold past.
+func TestTheFiveTokenTerminalIDIsOnePerRetryLoop(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
 	d, _ := b.runDispatcher(testConfig(), ti, &fakeVerifier{})
 	hk := holdKey{"tse", "read", lib.SubmitKindTop, "task-five"}
 	sub := submissionEnv(t, "tse", "task-five", "", map[string]string{})
+	five := lib.TaskSupervisorSubject("tse", "task-five")
+	var r terminalRefusal
 	for range 2 {
-		if err := d.publishTerminal(b.ctx, nil, hk, sub, lib.StateRejected, ReasonVerifierRefused, ""); err != nil {
+		if err := d.publishTerminal(b.ctx, &r, hk, sub, lib.StateRejected, ReasonVerifierRefused, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	five := lib.TaskSupervisorSubject("tse", "task-five")
-	if ids := b.sixTokenTerminalIDs(five); len(ids) != 1 || ids[0] != terminalEnvelopeID(hk) {
-		t.Fatalf("five-token terminals under %q, want one under %q", ids, terminalEnvelopeID(hk))
+	if n := b.storedOn(five); n != 1 {
+		t.Fatalf("%d five-token terminals after a repeat in one loop, want 1", n)
+	}
+	if err := d.publishTerminal(b.ctx, nil, hk, sub, lib.StateRejected, ReasonVerifierRefused, ""); err != nil {
+		t.Fatal(err)
+	}
+	ids := b.terminalIDs(five)
+	if len(ids) != 2 || ids[0] == ids[1] || ids[0] != r.id {
+		t.Fatalf("five-token terminals after a second loop under %q, want two under their own ids, the first %q", ids, r.id)
+	}
+	for _, id := range ids {
+		if !terminalIDForm.MatchString(id) {
+			t.Errorf("five-token terminal id %q, want the prefix and 32 lowercase hex characters", id)
+		}
 	}
 }
+
+// derivedTerminalID is the id a terminal carried when it was derived from
+// its hold key, before #6883 and this change drew it at random.
+func derivedTerminalID(hk holdKey) string {
+	return terminalEnvelopePrefix + hk.profile + "." + hk.tier + "." + hk.kind + "." + hk.taskID
+}
+
+// terminalIDForm is a dispatcher terminal's envelope id on either form.
+var terminalIDForm = regexp.MustCompile(`^` + regexp.QuoteMeta(terminalEnvelopePrefix) + `[0-9a-f]{32}$`)
 
 // An outage is never a refusal (#5301): a NATS or TASKS outage, a partition,
 // a full stream or a leader loss fails every attempt for as long as it lasts,
@@ -380,6 +431,7 @@ func TestTheFiveTokenTerminalKeepsItsFixedID(t *testing.T) {
 // on the fake clock, past a 15-minute bound, never give up; and an outage
 // between two runs of refusals starts the bound again.
 func TestAnOutageNeverCountsTowardTheGiveUp(t *testing.T) {
+	t.Parallel()
 	outages := []error{
 		nats.ErrDisconnected,
 		nats.ErrConnectionClosed,
@@ -435,6 +487,7 @@ func TestAnOutageNeverCountsTowardTheGiveUp(t *testing.T) {
 // The server's refusal of a publish reaches nats.go as an async error naming
 // the subject; that, and nothing else, is a refusal of the subject.
 func TestOnlyAPublishPermissionViolationNamesARefusedSubject(t *testing.T) {
+	t.Parallel()
 	six := lib.ProfileSupervisorSubject("tse", "task-1")
 	for _, tc := range []struct {
 		err  error
@@ -459,6 +512,7 @@ func TestOnlyAPublishPermissionViolationNamesARefusedSubject(t *testing.T) {
 // back the refusal's terminal lands on the six-token subject and the
 // submission settles, with no give-up counted.
 func TestATasksOutageLongerThanTheBoundLandsTheTerminalAfterIt(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	tasks, err := b.js.Stream(b.ctx, "TASKS")
@@ -515,6 +569,7 @@ func TestATasksOutageLongerThanTheBoundLandsTheTerminalAfterIt(t *testing.T) {
 // own give-up: the dropped-profile log line, not terminalGivenUp's
 // terminal-unpublished, even though its six-token terminal is refused too.
 func TestADroppedProfileKeepsItsOwnGiveUpOnALatchedInstall(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, noSixTokenUser(), "tse-0")
 	var g grantSwitch
 	g.set("disp-nosix")
@@ -567,6 +622,7 @@ func (l *lockedBuffer) String() string {
 // terminal is its own message under its own random id: one tier's never
 // stands in for the other's.
 func TestAnotherTiersTerminalIsItsOwnMessage(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read", "write")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -578,7 +634,7 @@ func TestAnotherTiersTerminalIsItsOwnMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if ids := b.sixTokenTerminalIDs(lib.ProfileSupervisorSubject("tse", "task-shared")); len(ids) != 2 || ids[0] == ids[1] {
+	if ids := b.terminalIDs(lib.ProfileSupervisorSubject("tse", "task-shared")); len(ids) != 2 || ids[0] == ids[1] {
 		t.Fatalf("terminals under %q, want each tier's own", ids)
 	}
 }
@@ -590,6 +646,7 @@ func TestAnotherTiersTerminalIsItsOwnMessage(t *testing.T) {
 // leaves a second identical one, which readers fold past. Neither gives up or
 // logs at Error.
 func TestAFailedPublishRetriesUnderANewID(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		stored bool // the failed publish was stored, its ack lost
@@ -653,6 +710,7 @@ func TestAFailedPublishRetriesUnderANewID(t *testing.T) {
 // subject before the retry. The retry's new id isn't that one, so the real
 // terminal still lands.
 func TestAnIDSeenOnAnUnstoredSendDoesNotSwallowTheRetry(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	ti := oneProfile("tse", 2, "tse-0")
@@ -690,6 +748,7 @@ func TestAnIDSeenOnAnUnstoredSendDoesNotSwallowTheRetry(t *testing.T) {
 // naming the profile, tier and task and the terminal-unpublished settle. The
 // prefix is pinned literally: the docs' log filter quotes it.
 func TestAGiveUpLogsTheAlertLineANamedFilterMatches(t *testing.T) {
+	t.Parallel()
 	var buf lockedBuffer
 	base := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cfg := testDispatchConfig(6, testProfile("tse", 2))

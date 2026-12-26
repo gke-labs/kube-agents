@@ -66,6 +66,7 @@ const (
 	ReasonResourceBlocked          RejectionReason = "resource_blocked"
 	ReasonSecretSubresourceBlocked RejectionReason = "secret_subresource_blocked"
 	ReasonSecretWriteBlocked       RejectionReason = "secret_write_blocked"
+	ReasonNodeMetadataWriteBlocked RejectionReason = "node_metadata_write_blocked"
 	ReasonSubresourceBlocked       RejectionReason = "subresource_blocked"
 	ReasonDryRunRequired           RejectionReason = "dry_run_required"
 	ReasonVerbBlocked              RejectionReason = "verb_blocked"
@@ -173,6 +174,9 @@ var discoveryPaths = sets.New(
 )
 
 var readVerbs = sets.New(verbGet, verbList, verbWatch)
+
+// readMethods are the HTTP methods a get, list or watch request may use.
+var readMethods = sets.New(http.MethodGet, http.MethodHead)
 
 // dryRunVerbs are the verbs the API server honours dryRun=All on.
 var dryRunVerbs = sets.New(verbCreate, verbUpdate, verbPatch)
@@ -316,6 +320,9 @@ type Policy struct {
 	// a Secret of type kubernetes.io/service-account-token, which the token controller fills
 	// with a long-lived token for the ServiceAccount it names, and read it back. Evaluate does
 	// not read request bodies, so it cannot refuse that create.
+	//
+	// It also switches on the Config Connector node metadata redaction (nodemetadata.go), and
+	// the refusal of update and patch on those objects, for the same reasons.
 	RedactSecrets bool
 	// AllowUpgradeSubresources permits exec, attach, portforward and proxy in ModeReadWrite.
 	// Policy ignores this field in the read-only modes and when DenyStreaming is true.
@@ -326,6 +333,7 @@ type Policy struct {
 
 // Evaluate returns nil when r may be forwarded, or the refusal. info must come from
 // NewRequestInfoFactory over the path SplitClusterPath returned. Evaluate does not modify r.
+// A get, list or watch on a resource is admitted only with GET or HEAD.
 func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyError {
 	if r == nil || info == nil {
 		return invalidRoute("the request could not be classified")
@@ -341,6 +349,13 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 
 	if !info.IsResourceRequest {
 		return evaluateNonResource(r, info)
+	}
+
+	// A read verb is admitted only with a read method, in every mode.
+	if readVerbs.Has(info.Verb) && !readMethods.Has(r.Method) {
+		return forbidden(ReasonVerbBlocked, fmt.Sprintf(
+			"%sHTTP method %q with verb %q on resource %q: a get, list or watch request must use GET or HEAD.%s",
+			policyPrefix, r.Method, info.Verb, info.Resource, boundaryNotice))
 	}
 
 	if groups, ok := reviewResources[info.APIGroup]; ok && groups.Has(info.Resource) {
@@ -367,6 +382,16 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 				"%sverb %q on secrets: this proxy redacts Secret values, and changing a Secret through it could reveal them.",
 				policyPrefix, info.Verb), info))
 		}
+	}
+
+	// A write to one of the Config Connector kinds in kccMetadataKinds answers with the stored
+	// object, and a JSON patch can copy a metadata value to a field the redaction keeps
+	// (nodemetadata.go), so, as for Secrets, update and patch are refused on them and their
+	// subresources.
+	if p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {
+		return forbidden(ReasonNodeMetadataWriteBlocked, p.refusal(fmt.Sprintf(
+			"%sverb %q on %s: this proxy redacts VM metadata values, and changing the object through it could reveal them.",
+			policyPrefix, info.Verb, info.Resource), info))
 	}
 
 	upgradePermitted := p.permitsUpgrade(info)

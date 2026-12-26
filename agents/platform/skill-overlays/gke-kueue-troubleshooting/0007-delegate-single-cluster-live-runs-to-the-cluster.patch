@@ -1,0 +1,23 @@
+Subject: Delegate single-cluster live runs to the Cluster Agent
+
+Why: Upstream makes `live` the default mode, in which the agent fetches a cluster's credentials and inspects it directly. `agents/platform/SOUL.md` ("Delegate runtime debugging") forbids the Platform Agent that for a single-cluster scheduling issue unless the cluster has no Cluster Agent, so the skill says when the Platform Agent runs `live` mode itself and when it files a card instead.
+Local-Issue: none (adoption of gke-kueue-troubleshooting from google/skills)
+Eval-Case: none (the registered case is a logs-archive probe with no live cluster; a live-mode delegation case is left for a follow-up)
+Retire-When: never; the Platform Agent and Cluster Agent split is this repository's
+
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -104,7 +104,11 @@ Remediation YAML still uses the detected `apiVersion`.
+ **Choose the data mode** (`--mode` or `GKE_KUEUE_TROUBLESHOOTING_MODE`, default
+ `live`):
+ 
+-- `live`: when `kubectl` reaches the cluster.
++- `live`: when `kubectl` reaches the cluster. In kube-agents, run `live` mode
++  yourself only when the target cluster has no Cluster Agent profile
++  (`get_cluster_profile_name` reports `exists: false`); when it has one,
++  `SOUL.md` "Delegate runtime debugging" applies: create a card for that
++  Cluster Agent and do not fetch the cluster's credentials yourself.
+ - `offline_data`: directory of YAML/JSON manifests (optionally with `logs/`);
+   pass `--data-path <dir>`.
+ - `logs_archive`: exported logs only (no cluster or manifests); export to a

@@ -130,6 +130,10 @@ func a2aStateFrom(t *testing.T, ctx context.Context, r *PlatformAgentReconciler,
 	// The server count as the CR already carries it: a settled pass has
 	// nothing to write for it (busReplicasStatusCurrent).
 	state := a2aProvisionState{jobName: buildA2AProvisionJob(agent).Name, busReplicasPersisted: agent.Status.BusReplicas}
+	// So is the bus version the guard last reported.
+	if c := meta.FindStatusCondition(agent.Status.Conditions, a2aBusServerVersionConditionType); c != nil {
+		state.busVersion = a2aBusVersionState{status: c.Status, reason: c.Reason, message: c.Message}
+	}
 	gw := &appsv1.Deployment{}
 	if err := cl.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gw); err == nil {
 		state.gatewayWaking = gw.Status.ReadyReplicas < 1 && a2aGatewayConditionStands(agent)
@@ -1023,6 +1027,147 @@ func TestStaleCacheLaggingInformerDoesNotWriteSyncA2AConditions_BusProvisionedLi
 	if staleAgent.ResourceVersion != agent.ResourceVersion {
 		t.Fatalf("syncA2AConditions did not adopt live resourceVersion into agent; got %q, want %q", staleAgent.ResourceVersion, agent.ResourceVersion)
 	}
+}
+
+// TestSyncA2AConditionsPersistsVerifierConditionWithAPIReader verifies that
+// syncA2AConditions writes and clears A2AVerifier on a settled CR when it is
+// the sole condition changing and APIReader is set (as in production). If
+// liveAgentSatisfies omits a2aVerifierConditionCurrent, the live re-read treats
+// the unchanged CR as satisfied and silently drops both transitions.
+func TestSyncA2AConditionsPersistsVerifierConditionWithAPIReader(t *testing.T) {
+	t.Parallel()
+
+	newFixture := func(t *testing.T, initialConds []metav1.Condition, verifierReady int32) (*agentv1alpha1.PlatformAgent, client.Client, *statusWriteCounter, *PlatformAgentReconciler) {
+		t.Helper()
+		agent := splitReadinessNextAgent()
+		agent.Generation = 1
+		agent.Status.Conditions = initialConds
+		setNoChatPlatformCondition(agent, noChatPlatformMsg(agent), metav1.Now())
+		verifier := a2aVerifierWorkload(agent, verifierReady)
+		scheme := setupScheme()
+		base := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(agent, verifier).
+			WithStatusSubresource(agent, verifier).
+			Build()
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+			t.Fatalf("get initial agent: %v", err)
+		}
+		counter := &statusWriteCounter{}
+		tracked := interceptor.NewClient(base, counter.interceptors())
+		r := &PlatformAgentReconciler{Client: tracked, APIReader: base, Scheme: scheme}
+		return stored, base, counter, r
+	}
+
+	setVerifierReplicas := func(t *testing.T, base client.Client, agent *agentv1alpha1.PlatformAgent, ready int32) {
+		t.Helper()
+		dep := &appsv1.Deployment{}
+		key := types.NamespacedName{Namespace: agent.Namespace, Name: a2aVerifierName(agent)}
+		if err := base.Get(context.Background(), key, dep); err != nil {
+			t.Fatalf("get verifier deployment: %v", err)
+		}
+		dep.Status.ReadyReplicas = ready
+		if err := base.Status().Update(context.Background(), dep); err != nil {
+			t.Fatalf("update verifier status: %v", err)
+		}
+	}
+
+	persistedVerifierCond := func(t *testing.T, base client.Client, agent *agentv1alpha1.PlatformAgent) *metav1.Condition {
+		t.Helper()
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := base.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+			t.Fatalf("get persisted agent: %v", err)
+		}
+		return meta.FindStatusCondition(stored.Status.Conditions, a2aVerifierConditionType)
+	}
+
+	downCond := func() []metav1.Condition {
+		return []metav1.Condition{{
+			Type:               a2aVerifierConditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             a2aVerifierNotReadyReason,
+			Message:            a2aVerifierNotReadyMessage,
+			ObservedGeneration: 1,
+			LastTransitionTime: metav1.Now(),
+		}}
+	}
+
+	t.Run("writes A2AVerifier=False when verifier drops to zero replicas", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		agent, base, counter, r := newFixture(t, nil, 1)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("baseline syncA2AConditions: %v", err)
+		}
+		if counter.writes != 0 {
+			t.Fatalf("precondition: settled ready verifier made %d status writes, want 0", counter.writes)
+		}
+		setVerifierReplicas(t, base, agent, 0)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("syncA2AConditions: %v", err)
+		}
+		if counter.writes != 1 {
+			t.Fatalf("syncA2AConditions made %d status writes, want 1", counter.writes)
+		}
+		cond := persistedVerifierCond(t, base, agent)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != a2aVerifierNotReadyReason {
+			t.Fatalf("got persisted A2AVerifier=%+v, want False/%s", cond, a2aVerifierNotReadyReason)
+		}
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("repeat syncA2AConditions: %v", err)
+		}
+		if counter.writes != 1 {
+			t.Fatalf("settled down verifier made %d total status writes, want 1", counter.writes)
+		}
+	})
+
+	t.Run("clears A2AVerifier when verifier becomes ready", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		agent, base, counter, r := newFixture(t, downCond(), 0)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("baseline syncA2AConditions: %v", err)
+		}
+		if counter.writes != 0 {
+			t.Fatalf("precondition: settled down verifier made %d status writes, want 0", counter.writes)
+		}
+		setVerifierReplicas(t, base, agent, 1)
+		if err := r.syncA2AConditions(ctx, agent, a2aProvisionState{}); err != nil {
+			t.Fatalf("syncA2AConditions: %v", err)
+		}
+		if counter.writes != 1 {
+			t.Fatalf("syncA2AConditions made %d status writes, want 1", counter.writes)
+		}
+		if cond := persistedVerifierCond(t, base, agent); cond != nil {
+			t.Fatalf("A2AVerifier survived verifier recovery: %+v", cond)
+		}
+	})
+
+	t.Run("skips write and adopts live A2AVerifier=False when only cache is stale", func(t *testing.T) {
+		t.Parallel()
+		liveAgent, _, counter, r := newFixture(t, downCond(), 0)
+		staleAgent := liveAgent.DeepCopy()
+		staleAgent.ResourceVersion = "1"
+		if liveAgent.ResourceVersion == staleAgent.ResourceVersion {
+			t.Fatalf("precondition: live ResourceVersion %q must differ from stale %q", liveAgent.ResourceVersion, staleAgent.ResourceVersion)
+		}
+		meta.RemoveStatusCondition(&staleAgent.Status.Conditions, a2aVerifierConditionType)
+
+		if err := r.syncA2AConditions(context.Background(), staleAgent, a2aProvisionState{}); err != nil {
+			t.Fatalf("syncA2AConditions: %v", err)
+		}
+		if counter.writes != 0 {
+			t.Fatalf("syncA2AConditions made %d status writes, want 0 when live already holds A2AVerifier=False", counter.writes)
+		}
+		cond := meta.FindStatusCondition(staleAgent.Status.Conditions, a2aVerifierConditionType)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != a2aVerifierNotReadyReason {
+			t.Fatalf("did not adopt live A2AVerifier=False into stale agent: got %+v", cond)
+		}
+		if staleAgent.ResourceVersion != liveAgent.ResourceVersion {
+			t.Fatalf("did not adopt live resourceVersion: got %q, want %q", staleAgent.ResourceVersion, liveAgent.ResourceVersion)
+		}
+	})
 }
 
 // The ProfileSupervisorForm latch (#5301) has its own term in the unchanged-

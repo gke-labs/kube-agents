@@ -485,14 +485,15 @@ func TestDelegationStepsCarryTheCardID(t *testing.T) {
 }
 
 func TestParseRepositories(t *testing.T) {
-	got := parseRepositories(`[{"forge":"github","repository":"acme/infra","role":"gitops"},` +
+	got, _ := parseRepositories(`[{"forge":"github","repository":"acme/infra","role":"gitops"},` +
 		`{"forge":"in-cluster-gitea","provider":"gitea","host":"gitea-http.gitea.svc.cluster.local:3000","repository":"ops/gitops-repo","role":"managed"},` +
 		`{"repository":""}]`)
 	if len(got) != 2 || got[0].URL != "https://github.com/acme/infra" ||
 		got[1].URL != "http://gitea-http.gitea.svc.cluster.local:3000/ops/gitops-repo" || got[1].Role != "managed" {
 		t.Errorf("parseRepositories = %+v", got)
 	}
-	if n := len(parseRepositories("not json")); n != 0 {
+	if list, _ := parseRepositories("not json"); len(list) != 0 {
+		n := len(list)
 		t.Errorf("malformed env yielded %d repositories, want 0", n)
 	}
 }

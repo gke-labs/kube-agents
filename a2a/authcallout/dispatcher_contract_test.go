@@ -21,8 +21,6 @@ const (
 	dispatcherFixturePath = "testdata/rendered-identity-map-dispatcher.json"
 	renderedDispatcherSA  = "system:serviceaccount:kubeagents-system:agent-a2a-dispatcher"
 	tokenDispatcher       = "token-for-the-rendered-dispatcher-serviceaccount-padded-to-len"
-	// renderedConsolePassword is the console's in the rendered nats.conf.
-	renderedConsolePassword = "pw-console"
 )
 
 // The boundary probe is a control-plane principal that only
@@ -89,6 +87,7 @@ func renderedDispatcherMap(t *testing.T) string {
 // The map parses with the dispatcher in it, as a plain callout principal in the
 // control-plane account.
 func TestTheOperatorsDispatcherMapParses(t *testing.T) {
+	t.Parallel()
 	m, err := ParseIdentityMap([]byte(renderedDispatcherMap(t)))
 	if err != nil {
 		t.Fatalf("the operator's map with the dispatcher does not parse: %v", err)
@@ -113,7 +112,7 @@ func TestTheOperatorsDispatcherMapParses(t *testing.T) {
 			}
 		}
 	}
-	if _, ok := m.Lookup(renderedDispatcherSA); !ok {
+	if _, ok := m.Lookup(renderedDispatcherSA, ""); !ok {
 		t.Fatal("the operator's map has no dispatcher")
 	}
 }
@@ -123,6 +122,7 @@ func TestTheOperatorsDispatcherMapParses(t *testing.T) {
 // across the account boundary, while the exported worker and console paths
 // cross the boundary cleanly.
 func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
+	t.Parallel()
 	hooks := map[string]Attested{
 		tokenDispatcher:  {ServiceAccount: renderedDispatcherSA},
 		tokenVerifier:    {ServiceAccount: verifierSA},
@@ -192,7 +192,6 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 	sess, sessViolations := h.connectAs(t, podA, tokenPodA)
 	bridgeConn, bridgeViolations := connectStatic(t, h, "bridge", "pw-bridge")
 	webConn, webViolations := connectStatic(t, h, "web", "pw-web")
-	console, consoleViolations := connectStatic(t, h, "console", renderedConsolePassword)
 	consoleMCP, mcpViolations := connectStatic(t, h, "console-mcp", "pw-console-mcp")
 
 	// Seed stored messages in TASKS and TOPICS-STATE so DIRECT.GET and
@@ -297,7 +296,6 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 		{"session", sess, sessViolations},
 		{"bridge", bridgeConn, bridgeViolations},
 		{"web", webConn, webViolations},
-		{"console", console, consoleViolations},
 		{"console-mcp", consoleMCP, mcpViolations},
 	} {
 		if !subscribeRefused(t, caller.conn, caller.violations, "a2a.cap.reply.dispatcher.>") {
@@ -452,21 +450,9 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 		t.Fatalf("worker accept did not cross APP -> TRUSTED: %v", err)
 	}
 
-	// 2. console (CONSOLE) can publish chat.console.c1.confirm to gateway
-	// (TRUSTED), while console-mcp (CONSOLE) is refused.
-	confirmSub, err := gw.SubscribeSync("chat.console.c1.confirm")
-	if err != nil {
-		t.Fatalf("gateway subscribe confirm: %v", err)
-	}
-	if err := gw.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if publishRefused(t, console, consoleViolations, "chat.console.c1.confirm") {
-		t.Fatal("console was refused chat.console.c1.confirm")
-	}
-	if _, err := confirmSub.NextMsg(2 * time.Second); err != nil {
-		t.Fatalf("console confirm did not cross CONSOLE -> TRUSTED: %v", err)
-	}
+	// 2. console-mcp (CONSOLE) is refused chat.console.c1.confirm, which the
+	// gateway (TRUSTED) imports. The retired A2A console's login, the one
+	// principal that could publish there, is no longer rendered.
 	if !publishRefused(t, consoleMCP, mcpViolations, "chat.console.c1.confirm") {
 		t.Fatal("console-mcp was allowed to publish chat.console.c1.confirm")
 	}
@@ -477,6 +463,7 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 // submissions only through its durables, never a task's subjects; it writes
 // only PROFILE_LEASES among the buckets; it asks the verifier only as itself.
 func TestTheRenderedDispatcherReachesItsContractAndNothingNear(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), map[string]Attested{
 		tokenDispatcher: {ServiceAccount: renderedDispatcherSA},
 	})
@@ -534,6 +521,7 @@ func TestTheRenderedDispatcherReachesItsContractAndNothingNear(t *testing.T) {
 // nothing on TASKS. A create carries its filter in the subject, which is
 // what holds it there.
 func TestTheRenderedOperatorMakesOnlySubmitDurables(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), map[string]Attested{
 		tokenRenderedOperator: {ServiceAccount: renderedOperatorSA},
 	})
@@ -588,10 +576,11 @@ func TestTheRenderedOperatorMakesOnlySubmitDurables(t *testing.T) {
 	}
 }
 
-// The console and console-mcp principals read a profile submission by subject,
-// and can make no consumer on PROFILE_SUBMITS: they show a profile task's
-// prompt, and hold nothing that could pull a profile's queue.
+// The console-mcp principal reads a profile submission by subject, and can
+// make no consumer on PROFILE_SUBMITS: it shows a profile task's prompt, and
+// holds nothing that could pull a profile's queue.
 func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -614,7 +603,6 @@ func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
 		user string
 		pass string
 	}{
-		{"console", renderedConsolePassword},
 		{"console-mcp", "pw-console-mcp"},
 	} {
 		t.Run(tc.user, func(t *testing.T) {
@@ -645,6 +633,7 @@ func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
 // The dispatcher lists a (profile, tier)'s leases after a restart, through
 // the ordered consumer KV key listing runs, flow control and all.
 func TestTheRenderedDispatcherListsItsLeases(t *testing.T) {
+	t.Parallel()
 	h := startHarness(t, renderedDispatcherMap(t), map[string]Attested{
 		tokenDispatcher: {ServiceAccount: renderedDispatcherSA},
 	})

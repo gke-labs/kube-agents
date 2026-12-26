@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -77,7 +78,7 @@ func insightsReq() *http.Request {
 }
 
 func TestSumMetricsSkipsCreatedAndOtherSeries(t *testing.T) {
-	got, err := sumMetrics(strings.NewReader(replicaMetrics(1)))
+	got, _, err := sumMetricsByClass(strings.NewReader(replicaMetrics(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,9 +91,188 @@ func TestSumMetricsSkipsCreatedAndOtherSeries(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("kept series %v, want only the usage counters", got)
 	}
-	if _, err := sumMetrics(strings.NewReader("litellm_spend_metric_total{} abc\n")); err == nil || !strings.Contains(err.Error(), "has a value that is not a number") {
+	if _, _, err := sumMetricsByClass(strings.NewReader("litellm_spend_metric_total{} abc\n")); err == nil || !strings.Contains(err.Error(), "has a value that is not a number") {
 		t.Errorf("a garbled value gave %v, want 'has a value that is not a number'", err)
 	}
+}
+
+// classMetrics is one replica's exposition with the caller class on every
+// series the way LiteLLM writes it, plus the label shapes the split has to
+// survive: a class after a value holding braces, commas and escaped quotes, an
+// empty class, LiteLLM's "None" for an unset one, no class, and no label block.
+func classMetrics(scale int) string {
+	return fmt.Sprintf(`litellm_spend_metric_total{api_key_alias="agent",model="m",team="agent",user="None"} %d.5
+litellm_total_tokens_metric_total{api_key_alias="agent",model="m",team="agent"} %d
+litellm_input_tokens_metric_total{team="agent"} %d
+litellm_output_tokens_metric_total{team="agent"} %d
+litellm_spend_metric_total{model="a \"quoted\" one, with team=\"curator\" and } inside",team="tier-readonly"} %d.25
+litellm_total_tokens_metric_total{ team = "tier-readonly" , model="m" } %d
+litellm_spend_metric_total{model="m",team=""} %d.125
+litellm_spend_metric_total{model="m"} %d
+litellm_total_tokens_metric_total %d
+litellm_total_tokens_metric_total{api_key_alias="None",team="None"} %d
+litellm_total_tokens_metric_total{team="gateway-probe"} 0
+`, scale, 100*scale, 70*scale, 30*scale, scale, 40*scale, scale, scale, 7*scale, 2*scale)
+}
+
+func TestSeriesLabelReadsOddLabelBlocks(t *testing.T) {
+	for block, want := range map[string]string{
+		`team="agent"`:                             "agent",
+		`model="m",team="tier-a",user="u"`:         "tier-a",
+		`model="team=\"x\", }",team="curator"`:     "curator",
+		`model="back\\",team="keyless"`:            "keyless",
+		`team="a b}"`:                              "a b}",
+		`team="line\nbreak"`:                       "line\nbreak",
+		` team = "spaced" ,`:                       "spaced",
+		`api_key_alias="agent",team_alias="agent"`: "",
+		`model="m"`:                                "",
+		``:                                         "",
+		`team="unterminated`:                       "",
+		`model=bare,team="agent"`:                  "",
+		`model="m" team="agent"`:                   "agent",
+		`team`:                                     "",
+		`team="first",team="second"`:               "first",
+		`team="agent",broken`:                      "",
+		`team="agent" "stray"`:                     "",
+		`team="agent",model="unterminated`:         "",
+		`team="agent",model=bare`:                  "",
+		`team="agent",model="m"`:                   "agent",
+		`team="agent",`:                            "agent",
+	} {
+		if got := seriesLabel(block, callerClassLabel); got != want {
+			t.Errorf("seriesLabel(%q) = %q, want %q", block, got, want)
+		}
+	}
+}
+
+func TestSumMetricsByClassCountsEverySeriesOnce(t *testing.T) {
+	totals, byClass, err := sumMetricsByClass(strings.NewReader(classMetrics(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]float64{
+		"agent":         {metricSpendUSD: 1.5, metricTotalTokens: 100, metricInputTokens: 70, metricOutputTokens: 30},
+		"tier-readonly": {metricSpendUSD: 1.25, metricTotalTokens: 40},
+		"":              {metricSpendUSD: 2.125, metricTotalTokens: 9},
+		"gateway-probe": {metricTotalTokens: 0},
+	}
+	if !reflect.DeepEqual(byClass, want) {
+		t.Errorf("by class = %v, want %v", byClass, want)
+	}
+	sums := map[string]float64{}
+	for _, metrics := range byClass {
+		for name, v := range metrics {
+			sums[name] += v
+		}
+	}
+	if !reflect.DeepEqual(sums, totals) {
+		t.Errorf("the classes add up to %v, the totals are %v", sums, totals)
+	}
+	if _, _, err := sumMetricsByClass(strings.NewReader("litellm_spend_metric_total{team=\"agent\" 1\n")); err == nil {
+		t.Error("a series with no closing brace was read")
+	}
+}
+
+func TestUsageByClassOrdersNamesAndCaps(t *testing.T) {
+	rows := usageByClass(map[string]map[string]float64{
+		"curator":       {metricTotalTokens: 5},
+		"agent":         {metricSpendUSD: 2, metricTotalTokens: 10},
+		"":              {metricSpendUSD: 3},
+		"a2a-session":   {metricTotalTokens: 5},
+		"gateway-probe": {metricTotalTokens: 0},
+		// Equal spend: the one with more tokens goes first, though its name
+		// sorts last.
+		"tier-admin":    {metricSpendUSD: 1, metricTotalTokens: 3},
+		"tier-readonly": {metricSpendUSD: 1, metricTotalTokens: 7},
+	})
+	var got []string
+	for _, row := range rows {
+		got = append(got, row.Class+"/"+row.Kind)
+	}
+	if want := []string{"/" + usageClassKindUnlabelled, "agent/", "tier-readonly/", "tier-admin/", "a2a-session/", "curator/"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("rows = %v, want %v (largest spend first, then most tokens, then by name, an all-zero class left out)", got, want)
+	}
+
+	many := map[string]map[string]float64{}
+	for i := 0; i < maxUsageClasses+3; i++ {
+		many[fmt.Sprintf("tier-%02d", i)] = map[string]float64{metricSpendUSD: float64(100 - i), metricTotalTokens: 1}
+	}
+	// The smallest figure of all: without its own rule the row of calls with
+	// no class would be added into the row for the rest.
+	many[""] = map[string]float64{metricSpendUSD: 0.5, metricTotalTokens: 1}
+	rows = usageByClass(many)
+	if len(rows) != maxUsageClasses+2 {
+		t.Fatalf("%d rows, want %d classes, the row with no class and one row for the rest", len(rows), maxUsageClasses)
+	}
+	if noClass := rows[len(rows)-2]; noClass.Kind != usageClassKindUnlabelled || noClass.SpendUSD != 0.5 {
+		t.Errorf("row before the last = %+v, want the calls with no class kept as their own row", noClass)
+	}
+	last := rows[len(rows)-1]
+	if last.Kind != usageClassKindOther || last.Classes != 3 || last.TotalTokens != 3 {
+		t.Errorf("last row = %+v, want the 3 smallest classes added together", last)
+	}
+	var spend float64
+	for _, row := range rows {
+		spend += row.SpendUSD
+	}
+	var all float64
+	for _, metrics := range many {
+		all += metrics[metricSpendUSD]
+	}
+	if spend != all {
+		t.Errorf("capped rows add up to %v, the classes to %v", spend, all)
+	}
+}
+
+func TestInsightsSplitsTheScrapeByCallerClass(t *testing.T) {
+	resolver := &fakeResolver{addrs: []string{"10.0.0.1", "10.0.0.2"}}
+	cfg := config{LiteLLMPeersHost: "peers"}
+	bodies := map[string]string{"10.0.0.1": classMetrics(1), "10.0.0.2": classMetrics(2)}
+	want := []classUsage{
+		{Kind: usageClassKindUnlabelled, usageReading: usageReading{TotalTokens: 27, SpendUSD: 6.25}},
+		{Class: "agent", usageReading: usageReading{InputTokens: 210, OutputTokens: 90, TotalTokens: 300, SpendUSD: 4}},
+		{Class: "tier-readonly", usageReading: usageReading{TotalTokens: 120, SpendUSD: 3.5}},
+	}
+	adds := func(t *testing.T, rows []classUsage, to usageReading) {
+		t.Helper()
+		var sum usageReading
+		for _, row := range rows {
+			sum.InputTokens += row.InputTokens
+			sum.OutputTokens += row.OutputTokens
+			sum.TotalTokens += row.TotalTokens
+			sum.SpendUSD += row.SpendUSD
+		}
+		if sum != to {
+			t.Errorf("the rows add up to %+v, the scrape read %+v", sum, to)
+		}
+	}
+
+	t.Run("scrape as the headline", func(t *testing.T) {
+		u := decode[insightsResponse](t, serve(insightsServer(cfg, resolver, bodies, nil).routes(), insightsReq())).Usage
+		if !reflect.DeepEqual(u.ByClass, want) {
+			t.Errorf("by class = %+v, want %+v", u.ByClass, want)
+		}
+		adds(t, u.ByClass, u.usageReading)
+	})
+	t.Run("totals since install as the headline", func(t *testing.T) {
+		h := insightsServerWithStatus(t, cfg, resolver, bodies, fullUsageStatus).routes()
+		u := decode[insightsResponse](t, serve(h, insightsReq())).Usage
+		if u.Source != usageSourcePlatformAgent || u.Live == nil {
+			t.Fatalf("usage = %+v, want the status totals with a live reading", u)
+		}
+		if !reflect.DeepEqual(u.ByClass, want) {
+			t.Errorf("by class = %+v, want the scrape's split %+v", u.ByClass, want)
+		}
+		adds(t, u.ByClass, *u.Live)
+	})
+	t.Run("no replica answered", func(t *testing.T) {
+		down := &fakeResolver{err: &net.DNSError{IsNotFound: true}}
+		h := insightsServerWithStatus(t, cfg, down, nil, fullUsageStatus).routes()
+		body := serve(h, insightsReq()).Body.String()
+		if strings.Contains(body, `"by_class"`) {
+			t.Errorf("a read with no scrape carried a split: %s", body)
+		}
+	})
 }
 
 func TestInsightsSumsEveryReplica(t *testing.T) {

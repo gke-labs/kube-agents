@@ -24,6 +24,23 @@ readonly GOTOOLCHAIN_PIN='ENV GOTOOLCHAIN=local'
 # Where the agent plugins live; every <plugin>/Dockerfile under it must go
 # through check_literal_from, which check_plugin_dockerfiles_are_fenced enforces.
 readonly PLUGIN_DIR=agentplugins
+# The one RUN a plugin or persona Dockerfile holds, between its FROM and its
+# COPY (check_literal_from compares the line to this, byte for byte). The base
+# is pinned by digest, so without it the image keeps the packages of the day
+# that base was built until the pin moves; with it a build takes what Debian
+# has published since. Each command fails the build on its own status:
+# Error-Mode=any because a plain `apt-get update` exits 0 when it could not
+# fetch an index, and the image would ship as pinned with no error; the hold
+# list and the simulation are captured before they are tested, because `sh -c`
+# has no pipefail and a pipeline would report grep's status in place of apt's.
+# `upgrade` installs no new package and so leaves out an update that needs
+# one: the two tests after it fail the build, saying why, if a package is on
+# hold or was kept back.
+# shellcheck disable=SC2016 # the text of a Dockerfile line, not expanded here
+readonly DEBIAN_UPGRADE_RUN='RUN apt-get update -o APT::Update::Error-Mode=any && apt-get upgrade -y --no-install-recommends && held="$(apt-mark showhold)" && if [ -n "${held}" ]; then echo "held packages block the upgrade: ${held}" >&2; exit 1; fi && simulated="$(apt-get -s dist-upgrade)" && if printf "%s\n" "${simulated}" | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi && rm -rf /var/lib/apt/lists/*'
+# The Dockerfile a failure points to for the upgrade line, when the one it
+# read is the FROM and the COPY alone.
+readonly UPGRADE_RUN_EXAMPLE=a2a/Dockerfile.persona-cluster
 MIRROR=registry.example.invalid/mirror
 
 # The Terraform variable that picks the cert-manager chart version the
@@ -33,6 +50,26 @@ readonly CERT_MANAGER_VARIABLES_TF=terraform/examples/full-install/variables.tf
 readonly CERT_MANAGER_TFVARS_EXAMPLE=terraform/examples/full-install/terraform.tfvars.example
 # The inventory names every cert-manager image with this prefix.
 readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
+
+# The origins whose entries must pin a tag and a digest together (check 0b),
+# separated by spaces, and the form of that pin: a tag, then the sha256 digest
+# of the manifest the tag named when the pin was written. A tag alone is
+# whatever the registry serves under it on the day of the pull: an upstream
+# that rebuilds a tag in place, or one that loses control of it, changes what
+# an install runs with no change in this repository. A build-time entry is a
+# base or a builder of the images this repository builds, so its tag alone
+# changes what a release ships in the same way. A digest also holds an entry
+# to the packages of the day it was read: the weekly pin report
+# (scripts/image_pin_report.py) marks a pin whose tag has another digest now,
+# and the refresh moves it (docs/pull-request-workflow.md, "Refresh cadence").
+# Such a build-time pin is due at once; a third-party one when it is older
+# than the cadence.
+readonly DIGEST_PINNED_ORIGINS="third-party build-time"
+readonly DIGEST_PIN_RE='^[^@:]+@sha256:[0-9a-f]{64}$'
+# What the jq program of check 0b prints for a field the entry does not have,
+# an empty name included: `read` folds two tabs in a row into one and drops a
+# leading one, so an empty field would shift the fields after it.
+readonly NO_FIELD=-
 
 # githubMinter.org and githubMinter.repo are required when the minter is
 # enabled. Nothing the render produces depends on their values.
@@ -69,6 +106,10 @@ readonly VALUE_FIELD_RE='^[[:space:]]*value:[[:space:]]*'
 # The four of those names that are the A2A bus's, which check 3d reads out of
 # the reused-values render: the rest of that render is the default render's,
 # which checks 3a-3c already hold.
+# The NATS hop images (check 3e): one env var of comma-separated version=image
+# pairs, which IMAGE_ENV_NAME_RE's *_IMAGE does not match.
+readonly HOP_OVERRIDE=A2A_NATS_HOP_IMAGES
+readonly HOP_ENV_NAME_RE='^[[:space:]]*-[[:space:]]+name:[[:space:]]*A2A_NATS_HOP_IMAGES[[:space:]]*$'
 readonly BUS_IMAGE_ENV_NAME_RE='^[[:space:]]*-[[:space:]]+name:[[:space:]]*A2A_[A-Z0-9_]*_IMAGE[[:space:]]*$'
 
 # The *_IMAGE env vars the chart's default render must carry on the operator,
@@ -109,7 +150,7 @@ fail() {
   status=1
 }
 
-for tool in jq helm; do
+for tool in jq helm git; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "ERROR: $tool is required to check the image inventory." >&2
     exit 1
@@ -133,8 +174,10 @@ pin_of() {
 # The pin for a repository, or empty when the inventory carries no fixed tag
 # for it — first-party images are tagPolicy "release" and take the tag of
 # whatever release is being installed, so there is nothing to compare against.
+# The NATS hop images share the bus image's repository at other tags; they are
+# held by check 3e, not here, so the bus image keeps its one pin.
 pin_of_repo() {
-  jq -r --arg r "$1" '.images[] | select(.repository == $r) | .tag // empty' "$INVENTORY"
+  jq -r --arg r "$1" --arg hop "$HOP_OVERRIDE" '.images[] | select(.repository == $r and .override != $hop) | .tag // empty' "$INVENTORY"
 }
 
 repo_of() {
@@ -166,83 +209,66 @@ unknown_origins="$(jq -r '.images[].origin | select(. != "first-party" and . != 
   fail "$INVENTORY has unrecognised origin(s): $(tr '\n' ' ' <<<"$unknown_origins")— must be first-party, third-party, or build-time, or the entry is silently neither mirrored nor documented."
 
 # ---------------------------------------------------------------------------
-# 1. Build-time base images: the ARG defaults are what a plain `docker build`
-#    pulls, so they are the pins the inventory must mirror.
+# 0b. Digests. Every entry of an origin in DIGEST_PINNED_ORIGINS pins
+#     `tag@sha256:<digest>`: its own `tag`, or the value its `tagFrom` points
+#     at. The checks below hold each copy to the inventory byte for byte, so a
+#     digest that is in the inventory is in the chart value, the compiled
+#     constant, the example manifest and the Dockerfile ARG default too.
+#     First-party images are not here: the release sets their tag.
 # ---------------------------------------------------------------------------
-check_base_image() {
-  local name=$1 dockerfile=$2 image_arg=$3 version_arg=$4
-  local want_repo want_tag got_repo got_tag
-  want_repo="$(normalise "$(repo_of "$name")")"
-  want_tag="$(pin_of "$name")"
-  got_repo="$(normalise "$(arg_default "$dockerfile" "$image_arg")")"
-  got_tag="$(arg_default "$dockerfile" "$version_arg")"
-
-  [ "$got_repo" = "$want_repo" ] ||
-    fail "$dockerfile: ARG $image_arg defaults to '${got_repo:-<unset>}', but $INVENTORY has '$want_repo' for '$name'."
-  [ "$got_tag" = "$want_tag" ] ||
-    fail "$dockerfile: ARG $version_arg defaults to '${got_tag:-<unset>}', but $INVENTORY pins '$name' at '$want_tag'."
+check_digest_pins() {
+  local name origin pin file key
+  while IFS=$'\t' read -r name origin pin file key; do
+    [ "$name" != "$NO_FIELD" ] || {
+      fail "$INVENTORY: an entry of origin '$origin' has no name (its pin is '$pin'), so no check can name it and 'make mirror-images' has no destination for it."
+      continue
+    }
+    case " $DIGEST_PINNED_ORIGINS " in
+    *" $origin "*) ;;
+    *) continue ;;
+    esac
+    if [ "$pin" = "$NO_FIELD" ] && [ "$file" != "$NO_FIELD" ] && [ -f "$file" ]; then
+      pin="$(sed -n "s/^${key}=//p" "$file" | tail -n1)"
+    fi
+    [[ "$pin" =~ $DIGEST_PIN_RE ]] ||
+      fail "$INVENTORY: '$name' ($origin) is pinned at '$pin', which is not tag@sha256:<digest>. Read the digest of the tag (crane digest <repository>:<tag>; for a multi-platform image that is the digest of the index) and pin both, so the tag cannot move under the install."
+  done < <(jq -r --arg none "$NO_FIELD" '.images[] | [((.name // "") | if . == "" then $none else . end), .origin, (.tag // $none), (.tagFrom.file // $none), (.tagFrom.key // $none)] | @tsv' "$INVENTORY")
 }
+check_digest_pins
 
-check_base_image envoy deploy/docker/Dockerfile ENVOY_IMAGE ENVOY_VERSION
-check_base_image golang deploy/docker/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image golang deploy/kube-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static deploy/kube-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-# The stock proxy image is built and published but no install pulls it, so it has
-# no first-party inventory entry (nothing should mirror it); its bases are held here.
-check_base_image golang deploy/k8s-api-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static deploy/k8s-api-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-# The a2a images. All parameterize their builder bases: the auth callout and
-# the gateway already did, the worker arrived with #1334, and the capability
-# verifier and the console are added here, and the AgentProfile dispatcher
-# beside them.
-check_base_image golang a2a/Dockerfile.authcallout GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.authcallout DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.gateway GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.gateway DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.verifier GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.verifier DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.dispatcher GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.dispatcher DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
-check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
-check_base_image node a2a/Dockerfile.console NODE_IMAGE NODE_VERSION
-check_base_image golang a2a/Dockerfile.console GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.console DISTROLESS_IMAGE DISTROLESS_VERSION
-check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.teams-inbound DISTROLESS_IMAGE DISTROLESS_VERSION
-# The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge): the bridge binary
-# on the distroless base, like the a2a images above. The image itself is a
-# first-party inventory entry (hermes-bridge), published by the release
-# workflow beside the A2A images, and the operator renders it under next
-# (check 2 holds its compiled name).
-check_base_image golang a2a/Dockerfile.hermes-bridge GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE DISTROLESS_VERSION
-# The GHES proxy, an eval fixture (hack/ghes-proxy/README.md): built and
-# deployed by hand or by an eval lane, never by an install.
-check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
-# The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
-# built by hand or by an eval lane, never by an install.
-check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+# ---------------------------------------------------------------------------
+# 1. Build-time base images: scripts/check_dockerfile_sources.py (run beside
+#    this script by `make images-check`) parses every tracked Dockerfile and
+#    holds every FROM against images.json's build-time pins. Plugin and
+#    persona Dockerfiles also carry a fixed three-line crane contract below.
+# ---------------------------------------------------------------------------
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
-# rather than an ARG pair, so the ARG check above never reaches them. This
+# rather than an ARG pair, so the ARG check in scripts/check_dockerfile_sources.py
+# skips them. This
 # fence does not parse Dockerfiles and carries no grammar of its own: a plugin
-# Dockerfile is exactly `FROM <ref>` plus `COPY <src> /` (the shape both
-# builders read alike -- `docker build`, and the crane reader in
-# agentplugins/lib/plugin_image.sh, which takes the first word after `FROM`
-# as the base and stages the tree at `/`), so once comment and blank lines are
-# dropped the remainder must be exactly those two lines, byte for byte, with
-# the FROM reference normalised and compared to the inventory. Anything else
+# Dockerfile is exactly `FROM <ref>`, the upgrade line DEBIAN_UPGRADE_RUN and
+# `COPY <src> /`, so once comment and blank lines are dropped the remainder
+# must be exactly those three lines, byte for byte, with the FROM reference
+# normalised and compared to the inventory.
+#
+# Two builders read the file, and they do not build the same image.
+# `docker build` runs all three lines. The crane reader in
+# agentplugins/lib/plugin_image.sh, which a plugin installer falls back to
+# where no Docker daemon answers, cannot run a command: it takes the first
+# word after `FROM` as the base, stages the tree at `/`, and skips the RUN, so
+# its image has the payload of a docker build on the Debian packages of the
+# pinned base, not upgraded (it says so when it builds). The FROM and the COPY
+# are still the lines both read alike, which is why their shape is fixed. The
+# RUN is fixed so that a line which does anything else to the image (removes a
+# file, adds one, fetches something) cannot pass as the upgrade, and so that
+# every image here has the same one: the layer it makes is then one layer,
+# shared by all of them in a build that runs them together.
+#
+# Anything else
 # -- an indented or lowercase keyword, an empty reference, a flag, a tab, a
-# CR, a stage name, a continuation, a second stage, a RUN, a heredoc, another
+# CR, a stage name, a continuation, a second stage, a missing, altered, moved
+# or second RUN, a heredoc, another
 # COPY destination than the call names (the fourth argument, `/` by default;
 # a persona image's is `/files/`) --
 # fails closed with the expected lines and the lines found, printed through
@@ -258,7 +284,7 @@ check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # comment to Docker and to this fence alike.
 check_literal_from() {
   local name=$1 dockerfile=$2 src=$3 dest=${4:-/}
-  local want body other first second ref got
+  local want body other first second third ref got hint=""
   fenced_plugin_dockerfiles="${fenced_plugin_dockerfiles:-}$dockerfile"$'\n'
   want="$(normalise "$(repo_of "$name")"):$(pin_of "$name")"
   other="$(sed -n -e '/^[[:blank:]]*#/!q' -e '/^[[:blank:]]*#.*=/p' "$dockerfile" | head -n1)"
@@ -269,12 +295,15 @@ check_literal_from() {
   body="$(sed -e '/^[[:blank:]]*#/d' -e '/^[[:blank:]]*$/d' "$dockerfile")"
   first="$(printf '%s\n' "$body" | sed -n '1p')"
   second="$(printf '%s\n' "$body" | sed -n '2p')"
+  third="$(printf '%s\n' "$body" | sed -n '3p')"
   ref="${first#FROM }"
   got="$(normalise "$ref")"
-  if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" != 2 ] || [ "$ref" = "$first" ] || [ -z "$got" ] ||
-    [ "$ref" != "${ref%% *}" ] || [ "$second" != "COPY $src $dest" ] ||
+  if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" != 3 ] || [ "$ref" = "$first" ] || [ -z "$got" ] ||
+    [ "$ref" != "${ref%% *}" ] || [ "$second" != "$DEBIAN_UPGRADE_RUN" ] || [ "$third" != "COPY $src $dest" ] ||
     LC_ALL=C grep -q '[^[:print:]]' <<<"$body"; then
-    fail "$dockerfile: after comment and blank lines, a plugin or persona Dockerfile must be exactly two lines, 'FROM <ref>' (one space, nothing after the reference) and 'COPY $src $dest', the shape docker build and the crane reader in agentplugins/lib/plugin_image.sh read alike; found: $(printf '%s\n' "$body" | LC_ALL=C cat -vet | tr '\n' ' ')"
+    [ "$body" != "$first"$'\n'"COPY $src $dest" ] ||
+      hint="(the upgrade RUN is missing: copy the RUN line from $UPGRADE_RUN_EXAMPLE to between the FROM and the COPY)"
+    fail "$dockerfile: after comment and blank lines, a plugin or persona Dockerfile must be exactly three lines: 'FROM <ref>' (one space, nothing after the reference), the upgrade line '$DEBIAN_UPGRADE_RUN' (DEBIAN_UPGRADE_RUN in hack/check-image-inventory.sh, byte for byte) and 'COPY $src $dest'. docker build runs all three; the crane reader in agentplugins/lib/plugin_image.sh reads the FROM and the COPY and cannot run the upgrade; found: $(printf '%s\n' "$body" | LC_ALL=C cat -vet | tr '\n' ' ')$hint"
     return
   fi
   [ "$got" = "$want" ] ||
@@ -283,11 +312,15 @@ check_literal_from() {
 
 check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
 check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/
-# A persona image has the same two-line shape, with the persona directory as
+# A persona image has the same three-line shape, with the persona directory as
 # its build context and the payload under /files, where profilepod mounts it.
 check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
+check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/
+check_literal_from debian a2a/Dockerfile.persona-triage . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -353,29 +386,33 @@ check_go_directive() {
     fail "$dockerfile: ARG $version_arg defaults to '$builder_tag' (Go $builder_ver), below the 'go $directive' floor in $go_mod, so the image build fails under $GOTOOLCHAIN_PIN."
 }
 
-check_go_directive deploy/docker/Dockerfile GOLANG_VERSION
-check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION kube-proxy/go.mod
-check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION k8s-api-proxy/go.mod
-check_go_directive k8s-operator/Dockerfile GOLANG_VERSION
-check_go_directive a2a/Dockerfile.authcallout GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.verifier GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.dispatcher GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
-# The worker's build stage also builds go-licenses from this module.
-check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
-check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
-check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
-check_go_directive a2a/Dockerfile.web-console GOLANG_VERSION a2a/go.mod
+# Every tracked Dockerfile declaring ARG GOLANG_VERSION is checked against its
+# sibling go.mod if present, else GO_MOD; every tracked go.mod is also checked
+# against k8s-operator/Dockerfile so modules without a co-located Dockerfile
+# (such as kube-proxy, k8s-api-proxy, and hack/licenses) stay tied to the
+# Go builder major.minor.
+check_all_go_directives() {
+  local df go_mod checked=0
+  while IFS= read -r df; do
+    [ -n "$df" ] || continue
+    go_mod="$(dirname "$df")/go.mod"
+    [ -f "$go_mod" ] || go_mod="$GO_MOD"
+    check_go_directive "$df" GOLANG_VERSION "$go_mod"
+    checked=$((checked + 1))
+  done < <(git grep -l -E -e '^ARG GOLANG_VERSION(=|$)' -- '*Dockerfile*' ':(glob)**/Containerfile' ':!*.dockerignore')
+  [ "$checked" -gt 0 ] ||
+    fail "check_all_go_directives found no Dockerfile declaring ARG GOLANG_VERSION."
+  while IFS= read -r go_mod; do
+    [ -n "$go_mod" ] || continue
+    check_go_directive k8s-operator/Dockerfile GOLANG_VERSION "$go_mod"
+  done < <(git ls-files -- ':(glob)**/go.mod')
+}
+check_all_go_directives
 
 # hermes-agent is the one base image whose tag lives outside the Dockerfile —
 # the release workflows read tags.env — so the inventory points at that file
-# rather than copying the value. Check the pointer still resolves.
-hermes_repo="$(normalise "$(arg_default deploy/docker/Dockerfile HERMES_AGENT_IMAGE)")"
-[ "$hermes_repo" = "$(normalise "$(repo_of hermes-agent)")" ] ||
-  fail "deploy/docker/Dockerfile: ARG HERMES_AGENT_IMAGE defaults to '$hermes_repo', but $INVENTORY has '$(repo_of hermes-agent)'."
+# rather than copying the value. Check the pointer still resolves (its
+# HERMES_AGENT_IMAGE FROM reference is checked by scripts/check_dockerfile_sources.py).
 
 jq -r '.images[] | select(.tagFrom) | "\(.name)\t\(.tagFrom.file)\t\(.tagFrom.key)"' "$INVENTORY" |
   while IFS=$'\t' read -r name file key; do
@@ -402,7 +439,7 @@ jq -r '.images[] | select(.tagFrom) | "\(.name)\t\(.tagFrom.file)\t\(.tagFrom.ke
 #    is the string the operator renders into the pod template; the comparison
 #    is on the normalised form, the same way check 1 reads a Dockerfile ARG.
 #    The first-party next defaults (gateway, worker, callout, capability
-#    verifier, console, AgentProfile dispatcher, and the Hermes bridge sidecar) are release images with no fixed tag in the inventory,
+#    verifier, AgentProfile dispatcher, tools, Teams inbound receiver, and the Hermes bridge sidecar) are release images with no fixed tag in the inventory,
 #    so the operator compiles in the bare image name and takes registry and tag
 #    from its own or the agent image; the second check below holds each name to
 #    the inventory's entry, and that entry's repository to the name under the
@@ -460,7 +497,7 @@ check_compiled_image_name a2a-worker k8s-operator/internal/controller/platformag
 check_compiled_image_name a2a-authcallout k8s-operator/internal/controller/platformagent_a2a_callout.go a2aCalloutImageName
 check_compiled_image_name a2a-verifier k8s-operator/internal/controller/platformagent_a2a_verifier.go a2aVerifierImageName
 check_compiled_image_name a2a-dispatcher k8s-operator/internal/controller/platformagent_a2a_dispatcher.go a2aDispatcherImageName
-check_compiled_image_name a2a-console k8s-operator/internal/controller/platformagent_a2a_console.go a2aConsoleImageName
+check_compiled_image_name a2a-tools k8s-operator/internal/controller/platformagent_a2a_mcp.go a2aToolsImageName
 check_compiled_image_name a2a-teams-inbound k8s-operator/internal/controller/platformagent_teams_inbound.go a2aTeamsInboundImageName
 check_compiled_image_name hermes-bridge k8s-operator/internal/controller/platformagent_a2a_bridge.go a2aBridgeImageName
 check_compiled_image_name kube-proxy k8s-operator/internal/controller/kube_proxy_manifests.go kubeProxyRepositoryName
@@ -550,14 +587,14 @@ bus_image_env_refs() {
 # port (host:5000/name) is not mistaken for one. ref_pin keeps the digest
 # (tag@sha256:...), because that is the form images.json pins a tag and a digest
 # together with and what the chart's default render must match byte for byte.
-# Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
-# A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
-# carries with their digests (the mirrored render drops them, since `make
-# mirror-images` pushes by tag). images.json pins four more entries as
-# tag@digest — hindsight-api, hindsight-postgresql, debian and, through
-# tags.env, the Hermes base. debian and the Hermes base are build-time; the
-# Hindsight pair reaches that branch through the hindsight toggle's default
-# render, digests included.
+# Every third-party reference reaches that branch (check 0b): the `image:`
+# fields and the *_IMAGE env vars of the default render carry their digests,
+# and the mirrored render drops them, since `make mirror-images` pushes by tag.
+# The Hindsight pair reaches it through its toggle's default render (the
+# GitHub token minter, behind its own toggle, is a first-party image with no
+# pin), and the NATS hops through A2A_NATS_HOP_IMAGES,
+# which check 3e holds to their pins. The cert-manager entries are in no
+# render of this chart: check 6 holds them.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in
@@ -729,6 +766,12 @@ check_toggle profiles.cluster --set profiles.cluster.enabled=true
 check_toggle profiles.tse --set profiles.tse.enabled=true
 # The fleet-audit AgentProfile (#5623) adds its persona image the same way.
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
+# The helpers AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpers --set profiles.helpers.enabled=true
+# The helpers-cluster AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpersCluster --set profiles.helpersCluster.enabled=true
+# The project planner's AgentProfile (#8279) adds its persona image the same way.
+check_toggle profiles.projectPlanner --set profiles.projectPlanner.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.
@@ -757,6 +800,56 @@ check_inventory_pins "$LABEL_REUSED" "$reused_bus_images"
 check_mirror_prefix "$LABEL_REUSED_MIRRORED" "$(bus_image_env_refs <<<"$mirrored_reused_render")"
 check_mirror_names "$LABEL_REUSED_MIRRORED" "$(bus_image_env_refs <<<"$mirrored_reused_render")"
 
+# 3e. The NATS hop images: A2A_NATS_HOP_IMAGES, comma-separated version=image
+#     pairs from a2aBus.hopImages (kube-agents.a2aBusHopImageDefaults in the
+#     reused-values render). The inventory's hop entries (override
+#     A2A_NATS_HOP_IMAGES) and the render must name the same hops, each at its
+#     pin, its version the pin's leading semver, and, mirrored, under the
+#     prefix at the entry's name, the copy 'make mirror-images' writes.
+hop_pairs() {
+  image_env_refs "$HOP_ENV_NAME_RE" | tr ',' '\n' | sed '/^$/d'
+}
+
+check_hop_images() {
+  local label=$1 render=$2 mirrored=$3 pairs name repo tag version want pair rendered_version expected='' dup
+  pairs="$(hop_pairs <<<"$render")"
+  [ -n "$pairs" ] || {
+    fail "$label: the chart renders no $HOP_OVERRIDE, so a mirrored install has no reference to the hop images a bus upgrade steps through."
+    return
+  }
+  while IFS=$'\t' read -r name repo tag; do
+    [ -n "$name" ] || continue
+    version="${tag%%-*}"
+    version="${version%%@*}"
+    if [ "$mirrored" = 1 ]; then
+      want="$MIRROR/$name:${tag%%@*}"
+    else
+      want="$repo:$tag"
+    fi
+    expected+="$version=$want"$'\n'
+    grep -qxF "$version=$want" <<<"$pairs" ||
+      fail "$label: $INVENTORY lists hop image '$name' ($repo:$tag), but $HOP_OVERRIDE does not carry '$version=$want' — the operator would not know the copy 'make mirror-images' writes."
+  done < <(jq -r --arg hop "$HOP_OVERRIDE" '.images[] | select(.override == $hop) | "\(.name)\t\(.repository)\t\(.tag)"' "$INVENTORY")
+  while read -r pair; do
+    rendered_version="${pair%%=*}"
+    [ "$pair" != "$rendered_version" ] && [[ "$rendered_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+      fail "$label: $HOP_OVERRIDE carries '$pair', which is not a version=image pair."
+      continue
+    }
+    # The whole pair, not just its version: an extra pair reusing a pinned
+    # version with another image would otherwise pass.
+    grep -qxF "$pair" <<<"$expected" ||
+      fail "$label: $HOP_OVERRIDE carries '$pair', which is not a hop $INVENTORY pins (override $HOP_OVERRIDE) at that version and image — 'make mirror-images' would not copy it."
+  done <<<"$pairs"
+  dup="$(cut -d= -f1 <<<"$pairs" | sort | uniq -d | paste -sd, -)"
+  [ -z "$dup" ] ||
+    fail "$label: $HOP_OVERRIDE lists hop $dup more than once; each version must appear once, at its pin."
+}
+check_hop_images "$LABEL_DEFAULT" "$default_render" 0
+check_hop_images "$LABEL_MIRRORED" "$mirrored_render" 1
+check_hop_images "$LABEL_REUSED" "$reused_render" 0
+check_hop_images "$LABEL_REUSED_MIRRORED" "$mirrored_reused_render" 1
+
 # ---------------------------------------------------------------------------
 # 4. The example manifests. They are applied by hand rather than rendered by
 #    the chart, so nothing above sees them — and two of them hard-code the
@@ -774,7 +867,7 @@ while IFS=$'\t' read -r file line image; do
   split_ref "$image"
   want_tag="$(pin_of_repo "$ref_repo")"
   [ -n "$want_tag" ] || continue
-  [ "$ref_tag" = "$want_tag" ] ||
+  [ "$ref_pin" = "$want_tag" ] ||
     fail "${file}:${line} pins '$image', but $INVENTORY has '$want_tag' for '$ref_repo' — the mirror is populated from the inventory, so this example asks for a tag that was never copied."
 done <<<"$example_refs"
 
@@ -818,11 +911,15 @@ done <<<"$integration_refs"
 # ---------------------------------------------------------------------------
 # 6. cert-manager. The full-install composition installs the cert-manager
 #    chart at var.cert_manager_version, and the jetstack chart's version is the
-#    tag of every image it pulls. The inventory pins those images by tag for
-#    `make mirror-images`, so the variable's default and every cert-manager
-#    entry must name one version, or a mirrored install asks for tags the
-#    mirror never copied. The tfvars example repeats the default in a comment
-#    that people uncomment, so it is held to the same version.
+#    tag of every image it pulls. The inventory pins those images by tag and
+#    digest for `make mirror-images`, so the variable's default and the tag
+#    half of every cert-manager entry must name one version, or a mirrored
+#    install asks for tags the mirror never copied. The composition reads the
+#    pins from the inventory and gives them to the chart while the variable
+#    names that version (local.cert_manager_pin_values in its main.tf), so the
+#    digest half has no second copy to hold in step. The tfvars example repeats
+#    the default in a comment that people uncomment, so it is held to the same
+#    version.
 # ---------------------------------------------------------------------------
 check_cert_manager_version() {
   local tf_default example name tag
@@ -847,7 +944,7 @@ check_cert_manager_version() {
   while IFS=$'\t' read -r name tag; do
     [ -n "$name" ] || continue
     found=1
-    [ "$tag" = "$tf_default" ] ||
+    [ "${tag%%@*}" = "$tf_default" ] ||
       fail "$CERT_MANAGER_VARIABLES_TF: $CERT_MANAGER_VARIABLE defaults to '$tf_default', but $INVENTORY pins '$name' at '$tag'. The cert-manager chart pulls its images at its own version, so a mirror populated from $INVENTORY would lack the tags the install asks for. Move them together."
   done < <(jq -r --arg p "$CERT_MANAGER_NAME_PREFIX" '.images[] | select(.name | startswith($p)) | "\(.name)\t\(.tag)"' "$INVENTORY")
   [ "$found" -eq 1 ] ||

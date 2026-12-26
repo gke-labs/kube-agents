@@ -76,7 +76,9 @@ const (
 	// never starts while the last one is still going.
 	AgentScheduleConcurrencyForbid = "Forbid"
 
-	// AgentScheduleDeliveryChat posts a run's report to the home channel.
+	// AgentScheduleDeliveryChat posts a run's report to the home channel, or
+	// for a built-in schedule to its destination in the PlatformAgent's
+	// spec.schedules.destinations.
 	AgentScheduleDeliveryChat = "chat"
 	// AgentScheduleDeliveryLocal keeps a run's report and posts nothing.
 	AgentScheduleDeliveryLocal = "local"
@@ -134,6 +136,9 @@ const (
 	// AgentScheduleReportReasonOutcomeLost: a post started and its outcome
 	// was never recorded, as when the gateway stopped mid-post.
 	AgentScheduleReportReasonOutcomeLost = "outcome_lost"
+	// AgentScheduleReportReasonNoTime: the gateway had no time left to post
+	// and could not try again later.
+	AgentScheduleReportReasonNoTime = "no_time"
 	// AgentScheduleReportReasonRecordUnavailable: the gateway could not read
 	// or write the report's record.
 	AgentScheduleReportReasonRecordUnavailable = "record_unavailable"
@@ -152,7 +157,9 @@ type AgentScheduleProfileRef struct {
 
 // AgentScheduleDelivery is where a run's report goes.
 type AgentScheduleDelivery struct {
-	// Mode is chat (the home channel) or local (kept, not posted).
+	// Mode is chat (the home channel, or for a built-in schedule its
+	// destination in the PlatformAgent's spec.schedules.destinations) or local
+	// (kept, not posted).
 	// +kubebuilder:validation:Enum=chat;local
 	// +kubebuilder:default=chat
 	// +optional
@@ -178,11 +185,29 @@ type AgentScheduleDelivery struct {
 // +kubebuilder:validation:XValidation:rule="has(self.prompt) != has(self.script)",message="exactly one of spec.prompt and spec.script must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.script) || (!has(self.skills) && !has(self.maxTurns))",message="spec.skills and spec.maxTurns apply to a model run; a script run takes neither"
 type AgentScheduleSpec struct {
-	// Schedule is a 5-field cron expression, read in UTC.
+	// Schedule is a 5-field cron expression, read in spec.timeZone (UTC
+	// when unset).
 	// +kubebuilder:validation:XValidation:rule="self.trim().split(' ').filter(f, f != '').size() == 5",message="schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week)"
 	// +kubebuilder:validation:MaxLength=128
 	// +required
 	Schedule string `json:"schedule"`
+
+	// TimeZone is the IANA time zone spec.schedule is read in, such as
+	// Europe/Paris, as CronJob's spec.timeZone takes; unset or UTC reads it
+	// in UTC, and Local is refused. Every local time the schedule matches
+	// fires once: a time a daylight-saving change repeats fires at its first
+	// occurrence, and a time a change skips fires as far past the gap as it
+	// was into it (02:30 on a day 02:00 becomes 03:00 fires at 03:30), as
+	// Hermes' scheduler did. A name the operator's time zone database
+	// doesn't hold reads Accepted=False UnknownTimeZone and never fires. A
+	// built-in schedule is read in UTC: one that names another zone, Local
+	// included, reads Accepted=False InvalidSchedule (UTC or an alias of it
+	// is accepted, and an unknown zone reads UnknownTimeZone).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$`
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
 
 	// Suspend skips every run while true. A slot that passes while
 	// suspended is counted, not run later.
@@ -190,8 +215,8 @@ type AgentScheduleSpec struct {
 	Suspend bool `json:"suspend,omitempty"`
 
 	// ProfileRef is the AgentProfile the runs go to. A built-in schedule's
-	// must allow the unattended tier; a user schedule's need only exist,
-	// since its runs go at its creator's tier.
+	// must allow the unattended tier. A user schedule's must exist and not
+	// set scriptsOnly: its runs go at its creator's tier and ask a prompt.
 	// +required
 	ProfileRef AgentScheduleProfileRef `json:"profileRef"`
 
@@ -228,6 +253,27 @@ type AgentScheduleSpec struct {
 	// +optional
 	Skills []string `json:"skills,omitempty"`
 
+	// Writes are the write families the PlatformAgent's
+	// spec.schedules.unattendedWrites opts this schedule into, cut to the
+	// families its built-in takes. The operator copies them here so that the
+	// schedule shows them; nothing reads them to give a permit. Only a
+	// built-in schedule, one the PlatformAgent renders, may carry them: any
+	// other schedule that does is not accepted, and never runs.
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=set
+	// +optional
+	Writes []AgentScheduleWriteFamily `json:"writes,omitempty"`
+
+	// Settings are the install's settings for the built-in's helper script,
+	// which the operator copies from the PlatformAgent (stallWatch from
+	// spec.harness.stallWatch, always set, empty when the PlatformAgent sets
+	// nothing). The gateway hands them to the run's script and every script
+	// child of the run as one file. Only a built-in schedule, one the
+	// PlatformAgent renders, may carry them: any other schedule that does is
+	// not accepted, and never runs.
+	// +optional
+	Settings *AgentScheduleSettings `json:"settings,omitempty"`
+
 	// Delivery is where each run's report goes. Omitted, it is the home
 	// channel (chat).
 	// +kubebuilder:default={}
@@ -250,17 +296,29 @@ type AgentScheduleSpec struct {
 	// +optional
 	StartingDeadlineSeconds *int64 `json:"startingDeadlineSeconds,omitempty"`
 
-	// ActiveDeadlineSeconds bounds a run. Past it, plus a grace, a run that
-	// never reported a terminal is recorded Lost and the schedule moves on.
-	// Unset, it is the profile's lifecycle.activeDeadlineSeconds, the
-	// ceiling its Job runs under.
+	// ActiveDeadlineSeconds is a deadline for each run that isn't applied
+	// yet: the gateway validates it and doesn't pass it to the run, so a run
+	// is bounded by the profile's lifecycle.activeDeadlineSeconds (capped by
+	// the install's maxTaskDeadlineSeconds), counted from when the run
+	// starts. A run that reported no terminal past the profile's queue
+	// timeout, its Job's start, that deadline and a grace is recorded Lost. A
+	// value other than the deadline runs get is noted on the Accepted
+	// condition. Set a helper script's own bound
+	// with the profile's spec.scripts[].timeoutSeconds.
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=86400
 	// +optional
 	ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 
-	// MaxTurns caps the run's model turns. A script run takes none: set it
-	// only with prompt.
+	// MaxTurns caps how many model calls each turn of the run may make, as
+	// its profile's turn budget (spec.harness.maxTurns, else the worker's
+	// default of 20) does; a turn that resumes the run (a later message, the
+	// answer after a delegation) counts again from zero. The run's turns get
+	// the lower of the two: a schedule can lower the profile's cap, not raise
+	// it, and a value above it leaves the profile's cap, which the Accepted
+	// condition notes and the worker logs. A task the run delegates to keeps
+	// its own profile's cap. A script run takes none: set it only with
+	// prompt.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
@@ -291,6 +349,11 @@ type AgentScheduleSkipCounts struct {
 	MissedWindow int64 `json:"missedWindow"`
 	// Suspended: the schedule was suspended.
 	Suspended int64 `json:"suspended"`
+	// IdleHeld: nobody had written to the install for long enough that the
+	// idle hold kept a built-in, migrated or chat-made schedule's slot from
+	// running (the CRON_IDLE_THROTTLE_DAYS and CRON_IDLE_HIBERNATE_DAYS stages).
+	// +optional
+	IdleHeld int64 `json:"idleHeld,omitempty"`
 	// GatewayUnavailable: the gateway did not accept the run within the
 	// starting deadline.
 	GatewayUnavailable int64 `json:"gatewayUnavailable"`
@@ -341,7 +404,8 @@ type AgentScheduleRun struct {
 	// answered with a server error. route_unavailable: the gateway's notify
 	// route did not take the post. no_answer: the post was started and no
 	// answer came back in time. outcome_lost: a post started and its outcome
-	// was never recorded. record_unavailable: the gateway could not read or
+	// was never recorded. no_time: the gateway had no time left to post and
+	// could not try again later. record_unavailable: the gateway could not read or
 	// write the report's record. other: none of these. Empty on any other
 	// Delivery, and when the gateway sends none.
 	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
@@ -350,8 +414,12 @@ type AgentScheduleRun struct {
 	// Reason is why the run's task ended, as the gateway names it: the
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
-	// its detail. Empty when the run completed, when the task gave no token
-	// the gateway knows, and on a Lost run.
+	// its detail; or no-stored-report, a completed run whose schedule stores
+	// its report that stored none; or no-cluster-in-scope, such a run on an
+	// install whose scope holds no cluster; or scope-listing-unavailable,
+	// such a run whose cluster listing was unavailable. Empty when the run
+	// succeeded, when the task gave no token the gateway knows, and on a Lost
+	// run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional
 	Reason string `json:"reason,omitempty"`
@@ -373,6 +441,11 @@ type AgentScheduleStatus struct {
 	// spec.schedule that differs moves the next slot to the new schedule's.
 	// +optional
 	Schedule string `json:"schedule,omitempty"`
+	// TimeZone is the spec.timeZone NextScheduleTime was computed in, empty
+	// for UTC and its aliases. A spec.timeZone that differs moves the next
+	// slot to the new zone's.
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
 	// PendingSlot is a claimed run not yet accepted by the gateway.
 	// +optional
 	PendingSlot *AgentSchedulePendingSlot `json:"pendingSlot,omitempty"`
@@ -382,6 +455,10 @@ type AgentScheduleStatus struct {
 	// ActiveTaskStartedAt is when the run in flight was accepted.
 	// +optional
 	ActiveTaskStartedAt *metav1.Time `json:"activeTaskStartedAt,omitempty"`
+	// ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ActiveTaskDeadlineSeconds *int64 `json:"activeTaskDeadlineSeconds,omitempty"`
 	// LastTaskID is the most recent run's task.
 	// +optional
 	LastTaskID string `json:"lastTaskID,omitempty"`
@@ -410,8 +487,9 @@ type AgentScheduleStatus struct {
 	// SkipCounts counts slots that did not run.
 	// +optional
 	SkipCounts AgentScheduleSkipCounts `json:"skipCounts,omitempty"`
-	// PostFailed counts runs whose report the gateway couldn't post to chat
-	// after its redeliveries (Delivery post_failed).
+	// PostFailed counts runs whose report the gateway couldn't post to chat,
+	// after its redeliveries or with no time left to try (Delivery
+	// post_failed).
 	// +optional
 	PostFailed int64 `json:"postFailed,omitempty"`
 	// PostUnknown counts runs whose report post started or timed out with no
@@ -419,6 +497,19 @@ type AgentScheduleStatus struct {
 	// gateway never posts it again.
 	// +optional
 	PostUnknown int64 `json:"postUnknown,omitempty"`
+	// DeliveryFailing is true from the run whose post failed for the second
+	// time with no post between (post_failed twice in a row, silent, local
+	// and post_unknown runs being no evidence either way) until a run's
+	// report is posted again. It outlives the runs RecentRuns keeps, so a
+	// streak that silent runs push out of the list still counts: the
+	// PlatformAgent's ChatDeliveryHealthy condition reads it.
+	// +optional
+	DeliveryFailing bool `json:"deliveryFailing,omitempty"`
+	// DeliveryFailingReason is the gateway's reason token on the newest
+	// failed post while DeliveryFailing holds.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
+	// +optional
+	DeliveryFailingReason string `json:"deliveryFailingReason,omitempty"`
 	// RecentRuns are the last ten runs, newest first.
 	// +kubebuilder:validation:MaxItems=10
 	// +optional
@@ -435,7 +526,7 @@ type AgentScheduleStatus struct {
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileRef.name`
 // +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
-// +kubebuilder:printcolumn:name="Next",type=date,JSONPath=`.status.nextScheduleTime`
+// +kubebuilder:printcolumn:name="Next",type=string,JSONPath=`.status.nextScheduleTime`
 // +kubebuilder:printcolumn:name="Last",type=string,JSONPath=`.status.lastOutcome`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.lastReason`
 
@@ -461,4 +552,13 @@ type AgentScheduleList struct {
 
 func init() {
 	SchemeBuilder.Register(&AgentSchedule{}, &AgentScheduleList{})
+}
+
+// AgentScheduleSettings is a built-in schedule's helper settings, one section
+// per helper. Each section is the PlatformAgent's own field type, so its
+// limits are the PlatformAgent's.
+type AgentScheduleSettings struct {
+	// StallWatch is spec.harness.stallWatch, for the stall watch's script.
+	// +optional
+	StallWatch *StallWatchSpec `json:"stallWatch,omitempty"`
 }

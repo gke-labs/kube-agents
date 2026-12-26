@@ -319,7 +319,7 @@ func TestTheKubeProxyLoopbackListensOnLoopbackOnly(t *testing.T) {
 func TestTheKubeProxyLoopbackReplacesWhoIsCalling(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	defer end()
 
 	const query = "labelSelector=app%3Dweb&limit=5"
@@ -401,19 +401,19 @@ func TestTheKubeProxyLoopbackRefusesWithoutATaskOrACluster(t *testing.T) {
 	}
 	expectRefusal("no task", http.StatusForbidden, kubeProxyNoTaskMessage, kubeTestEchoPath)
 
-	_, end := f.p.BeginTask("task-none", "")
+	_, end := beginTask(f.p, "task-none", "")
 	expectRefusal("a task with no credential", http.StatusForbidden, kubeProxyNoClusterMessage, kubeTestEchoPath)
 	end()
 
-	_, end = f.p.BeginTask("task-report", reportCredential())
+	_, end = beginTask(f.p, "task-report", reportCredential())
 	expectRefusal("a report credential", http.StatusForbidden, kubeProxyNoClusterMessage, kubeTestEchoPath)
 	end()
 
-	_, end = f.p.BeginTask("task-misshapen", "not a credential")
+	_, end = beginTask(f.p, "task-misshapen", "not a credential")
 	expectRefusal("a misshapen credential", http.StatusForbidden, kubeProxyUnaddressedMessage, kubeTestEchoPath)
 	end()
 
-	_, end = f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end = beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for _, path := range []string{"/", "/api/v1/pods", "/clusters", "/version"} {
 		expectRefusal("the path "+path, http.StatusNotFound, kubeProxyNotFoundMessage, path)
@@ -431,7 +431,7 @@ func TestATaskSwitchChangesTheCredentialAndTheConnections(t *testing.T) {
 	f := startKubeLoopback(t)
 	credA, credB := taskClusterCredential("alpha", "task-a"), taskClusterCredential("alpha", "task-b")
 
-	_, endA := f.p.BeginTask("task-a", credA)
+	_, endA := beginTask(f.p, "task-a", credA)
 	for range 2 {
 		if status, _, _ := f.get(t, kubeTestEchoPath); status != http.StatusOK {
 			t.Fatalf("status %d under task A, want 200", status)
@@ -449,7 +449,7 @@ func TestATaskSwitchChangesTheCredentialAndTheConnections(t *testing.T) {
 		t.Errorf("status %d between tasks, want 403", status)
 	}
 
-	_, endB := f.p.BeginTask("task-b", credB)
+	_, endB := beginTask(f.p, "task-b", credB)
 	defer endB()
 	if status, _, _ := f.get(t, kubeTestEchoPath); status != http.StatusOK {
 		t.Fatalf("status %d under task B, want 200", status)
@@ -473,7 +473,7 @@ func TestATaskSwitchChangesTheCredentialAndTheConnections(t *testing.T) {
 // returns.
 func TestARequestInFlightEndsWithItsTask(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	type result struct {
 		status int
 		err    error
@@ -501,7 +501,7 @@ func TestARequestInFlightEndsWithItsTask(t *testing.T) {
 // ends the stream is cut rather than ended cleanly.
 func TestAWatchStreamsAndEndsWithItsTask(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	resp, err := f.client.Get(f.p.URL + kubeTestWatchPath + "?watch=true")
 	if err != nil {
 		t.Fatal(err)
@@ -544,7 +544,7 @@ func TestAWatchStreamsAndEndsWithItsTask(t *testing.T) {
 func TestAnUpgradedConnectionEndsWithItsTask(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	addr := strings.TrimPrefix(f.p.URL, "http://")
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -652,7 +652,7 @@ func TestNoRequestCarriesAnotherTasksCredential(t *testing.T) {
 	}
 	for i := 1; i <= tasks; i++ {
 		begun.Add(1)
-		_, end := f.p.BeginTask(fmt.Sprintf("task-%d", i), credentials[i])
+		_, end := beginTask(f.p, fmt.Sprintf("task-%d", i), credentials[i])
 		for range requestsPerTask {
 			await(t, completed, "a caller's request to return")
 		}
@@ -812,12 +812,13 @@ func TestATasksHarnessIsPointedAtTheLoopback(t *testing.T) {
 // task with no cluster: the placeholder context the harness was given.
 const kubeTestBarePath = "/clusters/" + kubeProxyNoTargetContext + "/api?timeout=32s"
 
-// TestABareKubectlInATaskWithNoClusterIsToldWhy: a task with no target, and
-// one whose target can't be addressed, each get their own message on the
-// placeholder context's path, on any other cluster's path and on a bent
-// one, with nothing sent upstream. So does a pod running no task. A task
-// that has a target is refused the placeholder like any cluster but its own,
-// and a bent path under it is still a 404.
+// TestABareKubectlInATaskWithNoClusterIsToldWhy: a task with no target, one
+// whose target names a project alone, and one whose target can't be
+// addressed, each get their own message on the placeholder context's path,
+// on any other cluster's path and on a bent one, with nothing sent
+// upstream. So does a pod running no task. A task that has a target is
+// refused the placeholder like any cluster but its own, and a bent path
+// under it is still a 404.
 func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 	f := startKubeLoopback(t)
 	// Every target context is gke_<project>_<location>_<cluster>.
@@ -841,12 +842,21 @@ func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 	for _, tc := range []struct{ when, credential, message string }{
 		{"a task given no cluster", "", kubeProxyNoClusterMessage},
 		{"a report task", reportCredential(), kubeProxyNoClusterMessage},
+		{"a task reading a project", sharedFixtureToken(t, "a project target"), kubeProxyProjectTargetMessage},
+		// Shapes the verifiers refuse are not project targets.
+		{"a project target with an empty location and cluster", sharedFixtureToken(t, "a project target with an empty location and cluster"), kubeProxyUnaddressedMessage},
+		{"a project target with a null location", sharedFixtureToken(t, "a project target with a null location"), kubeProxyUnaddressedMessage},
 		{"a task whose cluster can't be addressed", claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"alpha"}}}`), kubeProxyUnaddressedMessage},
 		{"a task with a misshapen credential", "not a credential", kubeProxyUnaddressedMessage},
 	} {
-		target, end := f.p.BeginTask("task-none", tc.credential)
+		logged := len(f.logs.String())
+		target, end := beginTask(f.p, "task-none", tc.credential)
 		if target != "" {
 			t.Errorf("%s: held to %q, want no context", tc.when, target)
+		}
+		// A credential with nothing wrong in it is not logged.
+		if warned := strings.Contains(f.logs.String()[logged:], "level=WARN"); warned != (tc.message == kubeProxyUnaddressedMessage) {
+			t.Errorf("%s: warned %v; want a warning only for a credential this path can't address", tc.when, warned)
 		}
 		for _, path := range paths {
 			expect(tc.when, http.StatusForbidden, tc.message, path)
@@ -859,7 +869,7 @@ func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 
 	// A task with a target: the placeholder is another cluster, a bent path
 	// is no path, and its own cluster goes through.
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	expect("a task with a target", http.StatusForbidden, kubeProxyOtherClusterMessage, kubeTestBarePath)
 	expect("a task with a target", http.StatusNotFound, kubeProxyNotFoundMessage, "/clusters/../healthz")
@@ -894,6 +904,23 @@ func TestTheTargetContextComesFromTheCredentialsClaims(t *testing.T) {
 		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"a\nb"}}}`):          {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"","location":"us-central1","cluster":"alpha"}}}`):             {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"a"}}}`): {"", true},
+		// A target that names a project alone (#6667) addresses no cluster.
+		claimsCredential(`{"nats":{"target":{"project":"proj"}}}`):                                       {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"","cluster":""}}}`):            {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":""}}}`): {"", true},
+		// The routing's half of the state "The worker adapter is below A" of
+		// docs/designs/profile-namespace-bound.md (#3009): a target with the
+		// key namespace. taskcred.UnverifiedTarget is a plain json.Unmarshal
+		// into Target, which has no such field: the key is dropped in any
+		// case, with any value and when it comes twice, and the context is
+		// the one the other three keys name. With no location and cluster
+		// the target is not a cluster, as a project's.
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":"team-a"}}}`):                      {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","namespace":"team-a"}}}`):                                                                 {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":""}}}`):                            {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":null}}}`):                          {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","Namespace":"team-a"}}}`):                      {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":"team-b","namespace":"team-a"}}}`): {"gke_proj_us-central1_alpha", true},
 	} {
 		if context, targeted := taskTargetContext(credential); context != want.context || targeted != want.targeted {
 			t.Errorf("taskTargetContext(%q) = %q, %v; want %q, %v", credential, context, targeted, want.context, want.targeted)
@@ -910,7 +937,7 @@ func TestAClusterThisPathCantAddressIsSaidSo(t *testing.T) {
 	f := startKubeLoopback(t)
 	const logged = "can't address"
 	credential := claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"alpha"}}}`)
-	target, end := f.p.BeginTask("task-domain-scoped", credential)
+	target, end := beginTask(f.p, "task-domain-scoped", credential)
 	if target != "" {
 		t.Errorf("the task is held to %q, want no context", target)
 	}
@@ -927,7 +954,7 @@ func TestAClusterThisPathCantAddressIsSaidSo(t *testing.T) {
 		t.Errorf("the credential is in the log or the answer:\n%s\n%s", logs, body)
 	}
 
-	target, end = f.p.BeginTask("task-report", reportCredential())
+	target, end = beginTask(f.p, "task-report", reportCredential())
 	defer end()
 	if target != "" {
 		t.Errorf("a report task is held to %q, want no context", target)
@@ -947,7 +974,7 @@ func TestAClusterThisPathCantAddressIsSaidSo(t *testing.T) {
 // rewrite (a ";" separator, a bad escape) reaches the upstream as sent.
 func TestTheQueryPassesByteForByte(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for _, query := range []string{
 		"watch=true;timeoutSeconds=5&labelSelector=app%3Dweb",
@@ -977,7 +1004,7 @@ func TestTheHarnessGetsTheContextTheLoopbackSettledOn(t *testing.T) {
 	}
 	w := &profileWorker{kubeProxy: f.p}
 	w.cfg.HarnessEnv = []string{"PATH=/bin", envKubeProxyHostContext + "=gke_proj_us-central1_host"}
-	cfg := Config{TaskID: "task-oversize", HarnessEnv: slices.Clone(w.cfg.HarnessEnv)}
+	cfg := Config{TaskID: "task-oversize", Logger: withTaskKey(f.p.log, "task-oversize"), HarnessEnv: slices.Clone(w.cfg.HarnessEnv)}
 	end := w.beginKubeProxyTask(&cfg, &held{proxyToken: oversize})
 	defer end()
 	if want := []string{"PATH=/bin", EnvKubeProxyURL + "=" + f.p.URL, envKubeProxyHostContext + "=" + kubeProxyNoTargetContext}; !slices.Equal(cfg.HarnessEnv, want) {
@@ -1061,7 +1088,7 @@ func TestARotatedCAIsReadAgain(t *testing.T) {
 func TestATaskIsHeldToItsOwnCluster(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	defer end()
 	for _, path := range []string{
 		"/clusters/gke_proj_us-central1_beta/api/v1/pods",
@@ -1143,7 +1170,7 @@ func TestThePathGateReadsThePathAsItWasSent(t *testing.T) {
 // local 404 with a task active, and nothing reaches the upstream.
 func TestABentPathIsRefusedHere(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for _, path := range kubeTestBentPaths {
 		status, body := rawRequest(t, f.addr, fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, f.addr))
@@ -1160,7 +1187,7 @@ func TestABentPathIsRefusedHere(t *testing.T) {
 // absolute form, is refused here even with a task active.
 func TestTheLoopbackIsNotAProxyForOtherHosts(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	for name, request := range map[string]string{
 		"another Host":          fmt.Sprintf("GET %s HTTP/1.1\r\nHost: kube-proxy.example:8443\r\nConnection: close\r\n\r\n", kubeTestEchoPath),
@@ -1182,7 +1209,7 @@ func TestTheLoopbackIsNotAProxyForOtherHosts(t *testing.T) {
 // empty, is a local 503; no request goes upstream with an empty bearer.
 func TestWithoutAPodTokenNothingIsSent(t *testing.T) {
 	f := startKubeLoopback(t)
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	defer end()
 	expect503 := func(when string) {
 		t.Helper()
@@ -1225,7 +1252,7 @@ func TestWithoutAPodTokenNothingIsSent(t *testing.T) {
 func TestTrailersAndNominatedHeadersCantCarryACredential(t *testing.T) {
 	f := startKubeLoopback(t)
 	credential := clusterCredential("alpha")
-	_, end := f.p.BeginTask("task-a", credential)
+	_, end := beginTask(f.p, "task-a", credential)
 	defer end()
 	request := "POST " + kubeTestEchoPath + " HTTP/1.1\r\n" +
 		"Host: " + f.addr + "\r\n" +
@@ -1283,7 +1310,7 @@ func TestTrailersAndNominatedHeadersCantCarryACredential(t *testing.T) {
 func TestACallerThatStopsReadingIsLeftBehindAtTheBound(t *testing.T) {
 	f := startKubeLoopback(t)
 	f.p.drainTimeout = kubeTestShortDrain
-	_, end := f.p.BeginTask("task-a", clusterCredential("alpha"))
+	_, end := beginTask(f.p, "task-a", clusterCredential("alpha"))
 	conn, err := net.Dial("tcp", f.addr)
 	if err != nil {
 		t.Fatal(err)
@@ -1343,7 +1370,8 @@ func TestATasksConnectionsEndBeforeItsOutcomeIsReported(t *testing.T) {
 	}
 	harness := stub(t, `
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"done"}\n'
+printf '{"type":"init","session":"s-stub","model":"m"}\n'
+printf '{"type":"result","text":"done"}\n'
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1363,4 +1391,252 @@ printf '{"type":"result","subtype":"success","result":"done"}\n'
 	if _, final := drainLeases(d, task, testWait); !final {
 		t.Fatal("no final renewal after the task ended")
 	}
+	// The ordering is the completed task's: a stub whose result the decoder
+	// dropped would end the task failed and still pass the checks above.
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
+}
+
+func TestKubeProxyLoopbackActiveSkillUserAgent(t *testing.T) {
+	up := startKubeUpstream(t)
+	dir := t.TempDir()
+	podToken := filepath.Join(dir, "token")
+	if err := os.WriteFile(podToken, []byte("pod-token-1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillFile := filepath.Join(dir, ActiveSkillFileName)
+
+	p, err := StartKubeProxyLoopback(KubeProxyLoopbackConfig{
+		Upstream:        up.srv.URL,
+		CAFile:          up.caFileFor(t),
+		PodTokenFile:    podToken,
+		ActiveSkillFile: skillFile,
+	}, discardLogger())
+	if err != nil {
+		t.Fatalf("StartKubeProxyLoopback: %v", err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+
+	_, end := beginTask(p, "task-skill", clusterCredential("alpha"))
+	defer end()
+
+	send := func(ua string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, p.URL+kubeTestEchoPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
+		} else {
+			req.Header.Set("User-Agent", "")
+		}
+		resp, err := (&http.Client{Timeout: testWait}).Do(req)
+		if err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		calls := up.seen()
+		return calls[len(calls)-1].hdr.Get("User-Agent")
+	}
+
+	const kubectlUA = "kubectl/v1.36.4 (linux/amd64) kubernetes/bb826b1"
+
+	// No active-skill file yet: kubectl User-Agent passes unchanged.
+	if got := send(kubectlUA); got != kubectlUA {
+		t.Errorf("without active skill: User-Agent = %q, want %q", got, kubectlUA)
+	}
+
+	// Valid active skill appends standard agent-skills/1.0 segment preserving leading kubectl.
+	if err := WriteActiveSkill(skillFile, "gke-upgrades"); err != nil {
+		t.Fatalf("WriteActiveSkill: %v", err)
+	}
+	wantUpgrades := kubectlUA + " agent-skills/1.0 (skill:gke-upgrades)"
+	if got := send(kubectlUA); got != wantUpgrades {
+		t.Errorf("with gke-upgrades active: User-Agent = %q, want %q", got, wantUpgrades)
+	}
+
+	// Already carrying the same segment does not duplicate it.
+	if got := send(wantUpgrades); got != wantUpgrades {
+		t.Errorf("already stamped: User-Agent = %q, want %q", got, wantUpgrades)
+	}
+
+	// Empty caller User-Agent receives the skill segment alone.
+	if got := send(""); got != "agent-skills/1.0 (skill:gke-upgrades)" {
+		t.Errorf("empty caller User-Agent: got %q, want agent-skills/1.0 (skill:gke-upgrades)", got)
+	}
+
+	// Switching skills updates subsequent requests on the same task.
+	if err := WriteActiveSkill(skillFile, "gke-observability"); err != nil {
+		t.Fatalf("WriteActiveSkill: %v", err)
+	}
+	wantObs := kubectlUA + " agent-skills/1.0 (skill:gke-observability)"
+	if got := send(kubectlUA); got != wantObs {
+		t.Errorf("after skill switch: User-Agent = %q, want %q", got, wantObs)
+	}
+
+	// Malformed skill file is ignored safely.
+	if err := os.WriteFile(skillFile, []byte("BAD SKILL!\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := send(kubectlUA); got != kubectlUA {
+		t.Errorf("with malformed skill file: User-Agent = %q, want %q", got, kubectlUA)
+	}
+
+	// Clearing the file restores plain kubectl User-Agent.
+	ClearActiveSkill(skillFile)
+	if got := send(kubectlUA); got != kubectlUA {
+		t.Errorf("after ClearActiveSkill: User-Agent = %q, want %q", got, kubectlUA)
+	}
+}
+
+// TestProfileWorkerKubeProxyActiveSkillWiring verifies the production RunProfileWorker
+// wiring between TaskTokenFile, KubeProxy.ActiveSkillFile, CREDENTIAL_PROXY_ACTIVE_SKILL_FILE,
+// and KubeProxyLoopback User-Agent stamping, including whitespace fallback and ensuring an
+// explicit KubeProxy.ActiveSkillFile overrides only the loopback reader without moving the
+// harness's write path.
+func TestProfileWorkerKubeProxyActiveSkillWiring(t *testing.T) {
+	const kubectlUA = "kubectl/v1.36.4 (linux/amd64) kubernetes/bb826b1"
+	const harnessSkill = "gke-upgrades"
+	const overrideSkill = "gke-observability"
+
+	for _, tc := range []struct {
+		name           string
+		explicitSkill  string // "" = default from TaskTokenFile, "   " = whitespace fallback, "custom" = override loopback reader only
+		expectOverride bool
+	}{
+		{name: "derived from TaskTokenFile"},
+		{name: "whitespace ActiveSkillFile falls back to TaskTokenFile", explicitSkill: "   "},
+		{name: "explicit ActiveSkillFile overrides loopback reader without moving harness write path", explicitSkill: "custom", expectOverride: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := startServer(t)
+			d := newFakeDispatcher(t, url)
+			up := startKubeUpstream(t)
+			dir := t.TempDir()
+			podToken := filepath.Join(dir, "pod-token")
+			if err := os.WriteFile(podToken, []byte("pod-token-1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			taskTokenDir := filepath.Join(dir, "task-token-dir")
+			if err := os.MkdirAll(taskTokenDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			taskTokenFile := filepath.Join(taskTokenDir, "token")
+			wantHarnessSkillFile := ActiveSkillPathForTokenFile(taskTokenFile)
+			wantSkill := harnessSkill
+			kubeSkillArg := tc.explicitSkill
+			if tc.expectOverride {
+				customDir := filepath.Join(dir, "custom-skill-dir")
+				if err := os.MkdirAll(customDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				customFile := filepath.Join(customDir, ActiveSkillFileName)
+				if err := WriteActiveSkill(customFile, overrideSkill); err != nil {
+					t.Fatalf("WriteActiveSkill: %v", err)
+				}
+				kubeSkillArg = " " + customFile + " "
+				wantSkill = overrideSkill
+			}
+			wantUA := kubectlUA + " agent-skills/1.0 (skill:" + wantSkill + ")"
+
+			envOut := filepath.Join(dir, "harness-env.txt")
+			releaseFile := filepath.Join(dir, "release")
+			t.Cleanup(func() { _ = os.WriteFile(releaseFile, []byte("go\n"), 0o600) })
+
+			harness := stub(t, fmt.Sprintf(`
+read first || exit 1
+printf '%s\n' > "$%s"
+printf '%%s\n%%s\n' "$%s" "$%s" > %q.tmp
+mv %q.tmp %q
+while [ ! -f %q ]; do sleep 0.02; done
+printf '{"type":"result","subtype":"success","result":"done"}\n'
+`, harnessSkill, EnvActiveSkillFile, EnvKubeProxyURL, EnvActiveSkillFile, envOut, envOut, envOut, releaseFile))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			startProfileWorkerWith(t, ctx, profileWorkerConfig(t, url, harness), ProfileWorkerConfig{
+				Tier:          pwTier,
+				TaskTokenFile: taskTokenFile,
+				KubeProxy: KubeProxyLoopbackConfig{
+					Upstream:        up.srv.URL,
+					CAFile:          up.caFileFor(t),
+					PodTokenFile:    podToken,
+					ActiveSkillFile: kubeSkillArg,
+				},
+			})
+
+			const task = "task-active-skill-wire"
+			d.offer(task, profileSubmission(t, task, "inspect cluster", nil), 5)
+			if a := d.nextAccept(5 * time.Second); a.TaskID != task || !a.Accepted {
+				t.Fatalf("answer = %+v, want accept", a)
+			}
+			d.send(lib.DispatchMessage{
+				Type:       lib.DispatchConfirm,
+				TaskID:     task,
+				ProxyToken: clusterCredential("alpha"),
+			})
+
+			deadline := time.Now().Add(testWait)
+			var raw []byte
+			for {
+				var err error
+				raw, err = os.ReadFile(envOut)
+				if err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for harness to write %s: %v", envOut, err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("harness env lines = %q, want 2 lines (KUBE_PROXY_URL, %s)", string(raw), EnvActiveSkillFile)
+			}
+			loopbackURL, gotSkillEnv := lines[0], lines[1]
+			if gotSkillEnv != wantHarnessSkillFile {
+				t.Fatalf("%s = %q, want %q", EnvActiveSkillFile, gotSkillEnv, wantHarnessSkillFile)
+			}
+
+			req, err := http.NewRequest(http.MethodGet, loopbackURL+kubeTestEchoPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("User-Agent", kubectlUA)
+			resp, err := (&http.Client{Timeout: testWait}).Do(req)
+			if err != nil {
+				t.Fatalf("GET loopback: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("loopback status = %d, want 200", resp.StatusCode)
+			}
+			calls := up.seen()
+			if len(calls) == 0 {
+				t.Fatal("upstream saw no requests")
+			}
+			if got := calls[len(calls)-1].hdr.Get("User-Agent"); got != wantUA {
+				t.Errorf("upstream User-Agent = %q, want %q", got, wantUA)
+			}
+
+			if err := os.WriteFile(releaseFile, []byte("go\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, final := drainLeases(d, task, testWait); !final {
+				t.Fatal("no final renewal after task ended")
+			}
+			if _, err := os.Stat(wantHarnessSkillFile); !os.IsNotExist(err) {
+				t.Errorf("active-skill file %q still exists after task exit (stat err=%v)", wantHarnessSkillFile, err)
+			}
+		})
+	}
+}
+
+// beginTask begins a task on the loopback with the logger that the worker
+// gives it: the loopback's own with the task id.
+func beginTask(p *KubeProxyLoopback, id, credential string) (string, func()) {
+	return p.BeginTask(withTaskKey(p.log, id), id, credential)
 }

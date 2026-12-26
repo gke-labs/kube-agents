@@ -75,6 +75,12 @@ variable "schedule" {
   }
 }
 
+variable "absent_schedule_fails_the_case" {
+  type        = bool
+  description = "Record a schedule the install does not have as absent in the state file and fire nothing, so the case's checks fail on it, instead of failing the apply. For a case written before the row it grades ships."
+  default     = false
+}
+
 variable "idle_wait" {
   type        = number
   description = "Seconds to wait for a run of the schedule already in flight or claimed to settle before firing"
@@ -91,4 +97,15 @@ variable "delivery_wait" {
   type        = number
   description = "Seconds to wait, after the run ends, for the gateway to say how its report was delivered; the operator asks for ten minutes after a run ends"
   default     = 660
+}
+
+variable "state_file" {
+  type        = string
+  description = "Path, in the gateway's agent container, of the file this apply records the fire in: what a case reads as since_state_file. A stack that fires the same schedule twice gives each fire its own."
+  default     = "/opt/data/.bench-builtin-schedule-run-now.json"
+
+  validation {
+    condition     = can(regex("^/opt/data/\\.bench-[a-z0-9-]+\\.json$", var.state_file))
+    error_message = "state_file must be /opt/data/.bench-<name>.json."
+  }
 }

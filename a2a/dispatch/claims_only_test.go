@@ -22,6 +22,7 @@ import (
 // is confirmed with a claims-only proxy token bound to the task, its pod, UID,
 // profile and tier, expiring with the bus credential.
 func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
+	t.Parallel()
 	w, pub, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, interactiveClaims, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -31,8 +32,8 @@ func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
 		t.Fatalf("%d confirms; want one carrying a proxy token", len(confirms))
 	}
 	c := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
-	if !c.ClaimsOnly() || c.ReportOnly() {
-		t.Fatalf("proxy token %+v: ClaimsOnly %v, ReportOnly %v; want a claims-only credential", c, c.ClaimsOnly(), c.ReportOnly())
+	if !c.ClaimsOnly(nil) || c.ReportOnly(nil) {
+		t.Fatalf("proxy token %+v: ClaimsOnly %v, ReportOnly %v; want a claims-only credential", c, c.ClaimsOnly(nil), c.ReportOnly(nil))
 	}
 	if *c.Requester != (taskcred.Requester{Backend: "slack", Subject: testSubject}) || c.Target != nil || c.Trigger != nil || c.ScheduledRun != nil || len(c.Permits) != 0 {
 		t.Errorf("proxy token carries more than the requester and interactive: %+v", c)
@@ -58,6 +59,7 @@ func TestATopTurnNamingNoClusterGetsAClaimsOnlyCredential(t *testing.T) {
 // (A2A_MINT_RUN_CLAIMS off, so the gateway sends none), the task is confirmed
 // as before, with no proxy token.
 func TestNoClaimsOnlyCredentialWithoutCheckedInteractiveClaims(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		v      *fakeVerifier
 		claims string
@@ -85,11 +87,16 @@ func TestNoClaimsOnlyCredentialWithoutCheckedInteractiveClaims(t *testing.T) {
 // interactive does. Admission already refuses an interactive child
 // (TestAChildClaimingInteractiveIsRefused); this holds the mint to it too.
 func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	ti := oneProfile("tse", 2, "tse-0")
 	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
 	ti.pool.Set("tse", taskcred.ReportTier, "tse-0")
 	ti.pool.SetUID("tse", taskcred.ReportTier, "tse-0", "uid-0")
+	for _, tier := range []string{"nightly", "oncall"} {
+		ti.pool.Set("tse", tier, "tse-0")
+		ti.pool.SetUID("tse", tier, "tse-0", "uid-0")
+	}
 	kp, pub := signingKey(t)
 	d, _, _ := b.runKeyed(ti, kp, 0)
 	req := &taskcred.Requester{Backend: "slack", Subject: testSubject}
@@ -112,8 +119,14 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 		}, ""},
 		{"no claims", func() *holding { return &holding{kind: lib.SubmitKindTop, tier: "read"} }, ""},
 		{"the report tier", func() *holding {
-			return &holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, claims: interactive}
+			return &holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, unattended: true, claims: interactive}
 		}, ""},
+		{"a custom unattended-mode tier", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: "nightly", unattended: true, claims: interactive}
+		}, ""},
+		{"a custom interactive-mode tier", func() *holding {
+			return &holding{kind: lib.SubmitKindTop, tier: "oncall", claims: interactive}
+		}, "claims-only"},
 		{"a cluster task", func() *holding {
 			return &holding{kind: lib.SubmitKindTop, tier: "read", claims: interactive,
 				cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}
@@ -140,8 +153,8 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 				t.Fatal("no proxy token minted")
 			}
 			c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy)
-			if (tc.mint == "claims-only") != c.ClaimsOnly() || (tc.mint == "target") != (c.Target != nil) {
-				t.Fatalf("proxy token %+v (ClaimsOnly %v); want %s", c, c.ClaimsOnly(), tc.mint)
+			if (tc.mint == "claims-only") != c.ClaimsOnly(nil) || (tc.mint == "target") != (c.Target != nil) {
+				t.Fatalf("proxy token %+v (ClaimsOnly %v); want %s", c, c.ClaimsOnly(nil), tc.mint)
 			}
 		})
 	}
@@ -154,13 +167,14 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy); !c.ClaimsOnly() || c.ScheduledRun != nil {
+	if c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy); !c.ClaimsOnly(nil) || c.ScheduledRun != nil {
 		t.Fatalf("proxy token %+v; want claims-only with no scheduled run", c)
 	}
 	// Said as the other dropped-claims line says it: by credential key, with
-	// the tier and pod, never a value.
+	// the pod, never a value. The tier is on the task's logger, which handle
+	// makes, not on the line.
 	if out := logs.String(); !strings.Contains(out, "run claims dropped:") || !strings.Contains(out, "claims=[scheduled_run]") ||
-		!strings.Contains(out, "tier=read") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
+		strings.Contains(out, "tier=") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
 		t.Errorf("the dropped scheduled run is not logged as the other dropped claims are:\n%s", out)
 	}
 }
@@ -171,10 +185,11 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 // both-ways equality and its downgrade), not a fake's copy of it.
 type permitsVerifier struct{ claims capability.RunClaims }
 
-func (v permitsVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
+func (v permitsVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
 	g := capability.Entry{Tier: tier, Scope: target, Profile: profile, Trigger: trigger,
 		Requester: v.claims.Requester, Interactive: v.claims.Interactive, ScheduledRun: v.claims.ScheduledRun}
-	return capability.PermitsProfile(g, profile, tier, target, trigger, claims)
+	checked, err := capability.PermitsProfileScript(g, profile, tier, target, trigger, childScript, claims)
+	return capability.Response{Allowed: err == nil, RunClaimsChecked: checked}, err
 }
 
 // The planner's three-layer test, layer 2 (layer 1 is capability's
@@ -216,7 +231,7 @@ func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
 				creds = append(creds, verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy))
 			}
 			for _, c := range creds {
-				if c.Requester != nil || c.Interactive || c.ScheduledRun != nil || c.ClaimsOnly() {
+				if c.Requester != nil || c.Interactive || c.ScheduledRun != nil || c.ClaimsOnly(nil) {
 					t.Errorf("a credential carries a run claim: %+v", c)
 				}
 			}

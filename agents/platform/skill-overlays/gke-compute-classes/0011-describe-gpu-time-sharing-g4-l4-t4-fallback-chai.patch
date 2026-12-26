@@ -1,0 +1,177 @@
+Subject: Describe GPU time-sharing (`g4`/`g2`/`n1`) fallback chains
+
+Why: Teams combining `g4-standard-48` and larger (`nvidia-rtx-pro-6000`), `g2-standard-*` (`nvidia-l4`), and `n1-standard-*` (`nvidia-tesla-t4`) tiers with GPU time-sharing or MPS hit scale-up deadlocks when fallback tiers lack matching `gpu.gpuSharing` configurations, target fractional-GPU `g4-standard-6`/`-12`/`-24` shapes, or use GKE NodePool field names (`gpuSharingConfig.gpuSharingStrategy` / `maxSharedClientsPerGpu`) instead of the `ComputeClass` CRD fields (`gpu.gpuSharing.sharingStrategy` and `maxSharedClientsPerGPU`, GKE `1.35.2-gke.1485000+`). The skill now documents the CRD GPU sharing schema and version floor, cross-family sharing fallback alignment and per-tier VRAM sizing, and Symptom 14 troubleshooting.
+Local-Issue: #3007
+Eval-Case: compute-class-gpu-timesharing-g4-zonal-skew-probe
+Retire-When: upstream documents `gpu.gpuSharing` `TIME_SHARING` and `MPS` cross-family fallback alignment across G4, L4, and T4 tiers
+
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -322,6 +322,9 @@ not block the user's initial request.** If asked for YAML/recommendations:
+     component. The autoscaler might take up to an hour to successfully
+     initialize and install the CRD. Instruct users to verify CRD existence using
+     `kubectl get crd computeclasses.cloud.google.com` before deploying.
++-   **`g4-standard-48` and larger (`nvidia-rtx-pro-6000`) & GPU time-sharing (`TIME_SHARING` / `MPS`) fallback chains:**
++    -   *CRD Schema, Version Floor & NodePool API*: In a `ComputeClass` priority rule (requires GKE `1.35.2-gke.1485000` or later), configure GPU sharing under `priorities[].gpu.gpuSharing` with `sharingStrategy: TIME_SHARING` (or `MPS`) and `maxSharedClientsPerGPU` (`2`–`48`, unquoted integer; note uppercase `GPU` in the `ComputeClass` CRD versus `gpuSharingConfig.gpuSharingStrategy` and `maxSharedClientsPerGpu` on GKE NodePools). Pair `nvidia-rtx-pro-6000` with `g4-standard-48` and larger (time-sharing and MPS require at least one whole GPU and cannot be enabled on fractional-GPU `g4-standard-6`, `g4-standard-12`, or `g4-standard-24` shapes), `nvidia-l4` with `g2-standard-*` (e.g., `g2-standard-8`), and `nvidia-tesla-t4` with `n1-standard-*` (e.g., `n1-standard-8`).
++    -   *Cross-Family Sharing Alignment & VRAM Sizing*: GKE labels shared-GPU nodes with `cloud.google.com/gke-gpu-sharing-strategy` (`time-sharing` or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu`. When a workload PodSpec selects those labels via `nodeSelector` or required `nodeAffinity`, **every GPU fallback priority tier** (`g4-standard-48` and larger -> `g2-standard-*` -> `n1-standard-*`) MUST declare a matching `gpu.gpuSharing` block (`sharingStrategy` and `maxSharedClientsPerGPU`). A fallback tier that omits `gpu.gpuSharing` (dedicated GPUs) or uses a different client count fails node-label matching and leaves pods `Pending` (`scale.up.no.scale.up`). Because sharing `N` clients across different GPU models divides unequal device VRAM (e.g., 4 clients get ~24 GB each on a 96 GB `nvidia-rtx-pro-6000` vs. ~6 GB on a 24 GB `nvidia-l4` and ~4 GB on a 16 GB `nvidia-tesla-t4`), size per-pod GPU memory to the smallest fallback tier's slice or drop `cloud.google.com/gke-max-shared-clients-per-gpu` from the PodSpec when tiers use per-family client counts (only omit `gpu.gpuSharing` on a dedicated GPU fallback rung when the PodSpec omits both hard GPU-sharing node selectors). Ref: `compute-class-crd-fields.md`, `compute-class-prioritization.md`, `compute-class-debug.md` (Symptom 14).
+ 
+ --------------------------------------------------------------------------------
+ 
+diff --git a/references/compute-class-crd-fields.md b/references/compute-class-crd-fields.md
+--- a/references/compute-class-crd-fields.md
++++ b/references/compute-class-crd-fields.md
+@@ -80,7 +80,9 @@ Applied to pools created by the autoscaler.
+     `topologySpreadConstraints`/`DoNotSchedule` (*workload* layer).
+ -   `reservations`: `affinity: Specific`, `AnyBestEffort` or `None`; `AnyThenFail` from GKE 1.36.0-gke.3204000.
+ -   `flexStart`: `{ enabled: true }` for DWS queued provisioning.
+--   `gpu` / `tpu`: Accelerator requests (count, type, topology).
++-   `gpu` / `tpu`: Accelerator requests (`count`, `type`, `driverVersion`,
++    `gpuSharing` with `sharingStrategy` and `maxSharedClientsPerGPU` on GKE
++    `1.35.2-gke.1485000+`; TPU `count`, `type`, `topology`).
+ -   `nodepools`: (Standard Only) List of manual pool names to target.
+ -   `nodeSystemConfig`:
+     -   `linuxNodeConfig`: `sysctls` (e.g., `net.ipv4.tcp_tw_reuse: true`,
+@@ -96,6 +98,37 @@ Applied to pools created by the autoscaler.
+     with `use-allowed-disk-topology: "true"` on GKE 1.35.3-gke.1290000+; see
+     [provisioning methods](./compute-class-provisioning-methods.md)).
+ 
++### `priorities[].gpu` & `gpu.gpuSharing` Schema
++
++`gpu.gpuSharing` requires GKE version `1.35.2-gke.1485000` or later.
++
++```yaml
++priorities:
++- machineType: g4-standard-48
++  gpu:
++    count: 1
++    type: nvidia-rtx-pro-6000
++    driverVersion: default
++    gpuSharing:
++      sharingStrategy: TIME_SHARING
++      maxSharedClientsPerGPU: 4
++```
++
++-   `gpu.type` and machine-family pairings:
++    -   `nvidia-rtx-pro-6000`: `g4-standard-48` and larger (e.g., `g4-standard-48`; GPU time-sharing and MPS require at least one whole GPU and cannot be enabled on fractional-GPU `g4-standard-6`, `g4-standard-12`, or `g4-standard-24` shapes).
++    -   `nvidia-l4`: `g2-standard-*` (e.g., `g2-standard-8`, `g2-standard-24`).
++    -   `nvidia-tesla-t4`: `n1-standard-*` (e.g., `n1-standard-8`).
++-   `gpu.count`: Unquoted integer accelerator count per node (e.g., `1`, `2`).
++-   `gpu.driverVersion`: `default` or `latest`.
++-   `gpu.gpuSharing.sharingStrategy` (GKE `1.35.2-gke.1485000+`): `TIME_SHARING` or `MPS`.
++-   `gpu.gpuSharing.maxSharedClientsPerGPU` (GKE `1.35.2-gke.1485000+`): Unquoted integer (`2`–`48`).
++    **CRD vs. GKE NodePool field names:** The `ComputeClass` CRD uses
++    `gpu.gpuSharing.sharingStrategy` and `gpu.gpuSharing.maxSharedClientsPerGPU`
++    (uppercase `GPU`), whereas GKE NodePool resources use
++    `gpuSharingConfig.gpuSharingStrategy` and `maxSharedClientsPerGpu`
++    (lowercase `Gpu`). Never place `gpuSharingConfig`, `gpuSharingStrategy`, or
++    `maxSharedClientsPerGpu` inside a `ComputeClass` manifest.
++
+ ## Important Schema Constraints
+ 
+ -   **Case Sensitivity**: `imageType` must be lowercase (e.g.,
+diff --git a/references/compute-class-debug.md b/references/compute-class-debug.md
+--- a/references/compute-class-debug.md
++++ b/references/compute-class-debug.md
+@@ -200,6 +200,42 @@ pool) on a pool that carries the compute-class label: see Symptom 13.
+     label is set. Adding the missing taint does not
+     start these Pods: a tainted pool takes only Pods that name the class.
+ 
++## Symptom 14: GPU Time-Sharing Fallback Blocked Across Machine Families (G4 / L4 / T4)
++
++-   **Symptom:** Primary shared GPU tiers (`g4-standard-48` and larger with
++    `nvidia-rtx-pro-6000` or `g2-standard-*` with `nvidia-l4`) hit a zonal
++    stockout (`scale.up.error.out.of.resources`), and a lower-priority GPU
++    fallback tier (such as `n1-standard-*` with `nvidia-tesla-t4`) has available
++    capacity and quota, but pods stay `Pending` with `scale.up.no.scale.up`
++    (`noScaleUp`).
++-   **Cause:** The PodSpec sets a hard `nodeSelector` (or required
++    `nodeAffinity`) on `cloud.google.com/gke-gpu-sharing-strategy: time-sharing`
++    (or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu: "<N>"`,
++    while the fallback priority rule in the `ComputeClass` (or the target manual
++    fallback node pool) either omits `gpu.gpuSharing` (dedicated GPUs only),
++    sets a different client count or strategy, targets a fractional-GPU G4 shape
++    (`g4-standard-6`, `g4-standard-12`, or `g4-standard-24`, which have less
++    than one GPU and do not support time-sharing or MPS), or uses GKE NodePool
++    field names (`gpuSharingConfig.gpuSharingStrategy` /
++    `maxSharedClientsPerGpu` instead of the `ComputeClass` CRD fields
++    `gpu.gpuSharing.sharingStrategy` and
++    `gpu.gpuSharing.maxSharedClientsPerGPU`, GKE `1.35.2-gke.1485000+`).
++-   **Fix:**
++    1.  Match the Pod's sharing strategy (`TIME_SHARING` for `time-sharing`, or
++        `MPS` for `mps`) and client count `<N>` across every fallback tier: on
++        every `ComputeClass` GPU fallback priority rule (`g4-standard-48` and
++        larger, `g2-standard-*`, and `n1-standard-*`), declare `gpu.gpuSharing`
++        with `sharingStrategy: TIME_SHARING` (or `MPS`) and
++        `maxSharedClientsPerGPU: <N>` (uppercase `GPU`); on any backing manual
++        GKE `NodePool`, configure the NodePool API fields
++        `gpuSharingConfig.gpuSharingStrategy: TIME_SHARING` (or `MPS`) and
++        `maxSharedClientsPerGpu: <N>` (lowercase `Gpu`).
++    2.  Or, if falling back to dedicated (non-shared) GPUs is acceptable, remove
++        `cloud.google.com/gke-gpu-sharing-strategy` and
++        `cloud.google.com/gke-max-shared-clients-per-gpu` from the Pod's
++        `nodeSelector` so it selects only `cloud.google.com/compute-class:
++        <NAME>` (plus the `nvidia.com/gpu: Exists` toleration).
++
+ ## Useful Commands
+ 
+ ```bash
+diff --git a/references/compute-class-prioritization.md b/references/compute-class-prioritization.md
+--- a/references/compute-class-prioritization.md
++++ b/references/compute-class-prioritization.md
+@@ -59,3 +59,55 @@ Latency Hybrid | Manual -> Auto-creation  | Skip auto-creation delay by hitting
+ -   **Mixed Architectures:** Mix ARM (`n4a`) and x86 (`n4`) in `priorities[]`. Autoscaler skips incompatible shapes based on Pod constraints. **Must use multi-platform image builds.**
+ -   **Spot Availability:** For CPU, if OD is out, Spot usually is too. For Accelerators, Spot often has capacity when OD doesn't.
+ 
++## Cross-Family GPU Time-Sharing Fallback (`g4-standard-48` and larger -> `g2-standard-*` -> `n1-standard-*`)
++
++-   **Matching `gpu.gpuSharing` Across Fallback Tiers (GKE `1.35.2-gke.1485000+`):** GKE applies the node labels `cloud.google.com/gke-gpu-sharing-strategy` (`time-sharing` or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu` (`"<N>"`) only to nodes with GPU sharing configured. When a workload PodSpec selects those labels via `nodeSelector` or required `nodeAffinity`, **every GPU priority rule in the `ComputeClass` fallback chain** (`g4-standard-48` and larger with `nvidia-rtx-pro-6000` -> `g2-standard-*` with `nvidia-l4` -> `n1-standard-*` with `nvidia-tesla-t4`) must declare a matching `gpu.gpuSharing` block (`sharingStrategy` and `maxSharedClientsPerGPU`). G4 time-sharing and MPS require at least one whole GPU (`g4-standard-48` or larger; fractional-GPU `g4-standard-6`, `g4-standard-12`, and `g4-standard-24` shapes cannot use time-sharing or MPS).
++-   **Dedicated GPU Fallback Trap & Per-Tier VRAM Sizing:** If a lower-priority rule (such as an `n1-standard-8` / `nvidia-tesla-t4` tier) omits `gpu.gpuSharing` or sets a different `maxSharedClientsPerGPU`, Cluster Autoscaler cannot match pods carrying the sharing `nodeSelector` to that tier (`scale.up.no.scale.up`), blocking fallback even when T4 capacity and quota are available. Because uniform `maxSharedClientsPerGPU: 4` across families divides unequal GPU memory (~24 GB per client on a 96 GB `nvidia-rtx-pro-6000`, ~6 GB on a 24 GB `nvidia-l4`, ~4 GB on a 16 GB `nvidia-tesla-t4`), size the workload's GPU memory footprint to the smallest fallback tier's per-client slice (or omit `cloud.google.com/gke-max-shared-clients-per-gpu` from the PodSpec if tiers use different per-family client counts; if falling back to dedicated GPUs is acceptable, omit both hard GPU-sharing node selectors and select only `cloud.google.com/compute-class: <NAME>`).
++
++```yaml
++# EXAMPLE TEMPLATE - DO NOT DEPLOY
++apiVersion: cloud.google.com/v1
++kind: ComputeClass
++metadata:
++  name: shared-gpu-inference
++spec:
++  # IMPORTANT: Align machineFamily with your existing CUDs/Reservations
++  nodePoolAutoCreation:
++    enabled: true
++  priorityDefaults:
++    location:
++      # Prefer ANY for scarce GPU obtainability across zones (BALANCED is for readily available accelerators and only balances at scale-up)
++      locationPolicy: ANY
++      zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']
++  priorities:
++  - machineType: g4-standard-48
++    spot: false
++    gpu:
++      count: 1
++      type: nvidia-rtx-pro-6000
++      driverVersion: default
++      gpuSharing:
++        sharingStrategy: TIME_SHARING
++        maxSharedClientsPerGPU: 4
++  - machineType: g2-standard-8
++    spot: false
++    gpu:
++      count: 1
++      type: nvidia-l4
++      driverVersion: default
++      gpuSharing:
++        sharingStrategy: TIME_SHARING
++        maxSharedClientsPerGPU: 4
++  - machineType: n1-standard-8
++    spot: false
++    gpu:
++      count: 1
++      type: nvidia-tesla-t4
++      driverVersion: default
++      gpuSharing:
++        sharingStrategy: TIME_SHARING
++        maxSharedClientsPerGPU: 4
++  whenUnsatisfiable: DoNotScaleUp
++```
++
++

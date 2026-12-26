@@ -81,7 +81,7 @@ func publishTerminal(t *testing.T, r *rig, origin *lib.Envelope, party lib.Party
 }
 
 // Each terminal the relay delivers logs one "task terminal" line that joins
-// its "ingress" line on taskId and names how the task ended: state, whose
+// its "ingress" line on task and names how the task ended: state, whose
 // word (executor or supervisor) and the executor's reason token. Before this
 // line the gateway logged a task going out and nothing about how it ended
 // (#2406).
@@ -157,7 +157,7 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 			line := got[0]
 			want := map[string]any{
 				"level":        "INFO",
-				"taskId":       origin.TaskID,
+				"task":         origin.TaskID,
 				"conversation": conv,
 				"addressee":    "platform",
 				"state":        string(tc.state),
@@ -178,7 +178,7 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 				t.Errorf("the executor's detail reached the line: %v", line)
 			}
 			// The pairing the issue asks for: the same keys as ingress.
-			for _, k := range []string{"taskId", "conversation", "addressee"} {
+			for _, k := range []string{"task", "conversation", "addressee"} {
 				if line[k] != ingress[0][k] {
 					t.Errorf("%s does not join ingress: %v vs %v", k, line[k], ingress[0][k])
 				}
@@ -412,7 +412,7 @@ func terminalLinesFor(t *testing.T, logs *syncBuffer, taskID string) []map[strin
 	t.Helper()
 	var out []map[string]any
 	for _, line := range logRecords(t, logs, "task terminal") {
-		if line["taskId"] == taskID {
+		if line["task"] == taskID {
 			out = append(out, line)
 		}
 	}
@@ -423,7 +423,7 @@ func terminalLinesFor(t *testing.T, logs *syncBuffer, taskID string) []map[strin
 // fails as loudly as a wrong one.
 func assertTerminalLine(t *testing.T, line map[string]any, want map[string]any) {
 	t.Helper()
-	for _, k := range []string{"level", "taskId", "conversation", "addressee", "state", "source", "reason"} {
+	for _, k := range []string{"level", "task", "conversation", "addressee", "state", "source", "reason"} {
 		if _, ok := line[k]; !ok {
 			t.Errorf("task terminal line has no %q key: %v", k, line)
 		}
@@ -439,7 +439,7 @@ func assertTerminalLine(t *testing.T, line map[string]any, want map[string]any) 
 // terminal the relay missed, the heal of a task no executor took, and a
 // submission that never reached the bus. Each of those paths calls
 // logTaskTerminal, as the relay does, so an operator joining "ingress" to
-// "task terminal" on taskId finds an outcome for each of these too (#2406,
+// "task terminal" on task finds an outcome for each of these too (#2406,
 // #2410 review).
 
 // The stale-task heal: the relay missed a final the stream holds, and the
@@ -493,7 +493,7 @@ func TestTaskTerminalLogCoversTheStaleTaskHeal(t *testing.T) {
 		t.Fatalf("want one line from the relay and one from the heal, got %d: %v", len(got), got)
 	}
 	assertTerminalLine(t, got[1], map[string]any{
-		"level": "INFO", "taskId": origin.TaskID, "conversation": conv, "addressee": "platform",
+		"level": "INFO", "task": origin.TaskID, "conversation": conv, "addressee": "platform",
 		"state": string(lib.StateFailed), "source": string(TerminalFromExecutor), "reason": "hermes-exited-nonzero",
 	})
 }
@@ -515,7 +515,7 @@ func TestTaskTerminalLogCoversTheNeverStartedHeal(t *testing.T) {
 		t.Fatalf("want one task terminal line, got %d: %v", len(got), got)
 	}
 	assertTerminalLine(t, got[0], map[string]any{
-		"level": "INFO", "taskId": "task-never", "conversation": conv, "addressee": "chat-otter-dead",
+		"level": "INFO", "task": "task-never", "conversation": conv, "addressee": "chat-otter-dead",
 		"state": string(lib.StateFailed), "source": string(TerminalNeverStarted), "reason": "",
 	})
 }
@@ -546,7 +546,7 @@ func TestTaskTerminalLogCoversThePublishFailure(t *testing.T) {
 		t.Fatalf("want one ingress and one task terminal line, got %d and %d: %v", len(ingress), len(got), got)
 	}
 	assertTerminalLine(t, got[0], map[string]any{
-		"level": "INFO", "taskId": ingress[0]["taskId"], "conversation": conv, "addressee": "platform",
+		"level": "INFO", "task": ingress[0]["task"], "conversation": conv, "addressee": "platform",
 		"state": string(lib.StateFailed), "source": string(TerminalFromGateway), "reason": "",
 	})
 }
@@ -585,7 +585,7 @@ func textLogLines(logs *lockedBuffer, msg string, kv ...string) []string {
 // turn that delegated, the child minted to platform, and the wake. Each
 // logs its own terminal by its own id and addressee, though the observers
 // hear of the chain only by its root (observedAs), so a join of "ingress"
-// to "task terminal" on taskId finds an outcome for every one.
+// to "task terminal" on task finds an outcome for every one.
 func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
 	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
@@ -601,7 +601,7 @@ func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
 	}
 	completeTask(t, exec, "the fleet could not be read")
 	waitFor(t, "the wake's terminal line", func() bool {
-		return len(textLogLines(r.logs, "task terminal", "taskId="+wake.TaskID)) > 0
+		return len(textLogLines(r.logs, "task terminal", "task="+wake.TaskID)) > 0
 	})
 
 	for _, tc := range []struct {
@@ -613,15 +613,15 @@ func TestTaskTerminalLogCoversEachTaskOfADelegationChain(t *testing.T) {
 		{"the child", child.TaskID, []string{"addressee=" + targetPlatform, "state=failed", "source=executor", "reason=quota"}},
 		{"the wake", wake.TaskID, []string{"addressee=" + wakeSession, "state=completed", "source=executor"}},
 	} {
-		if n := len(textLogLines(r.logs, "ingress", "taskId="+tc.id)); n != 1 {
+		if n := len(textLogLines(r.logs, "ingress", "task="+tc.id)); n != 1 {
 			t.Errorf("%s: %d ingress lines, want 1", tc.name, n)
 		}
-		all := textLogLines(r.logs, "task terminal", "taskId="+tc.id)
+		all := textLogLines(r.logs, "task terminal", "task="+tc.id)
 		if len(all) != 1 {
 			t.Errorf("%s: %d task terminal lines, want 1: %v", tc.name, len(all), all)
 			continue
 		}
-		if got := textLogLines(r.logs, "task terminal", append([]string{"taskId=" + tc.id, "conversation=" + conv}, tc.kv...)...); len(got) != 1 {
+		if got := textLogLines(r.logs, "task terminal", append([]string{"task=" + tc.id, "conversation=" + conv}, tc.kv...)...); len(got) != 1 {
 			t.Errorf("%s: terminal line %q, want %v", tc.name, all[0], tc.kv)
 		}
 	}
@@ -653,21 +653,21 @@ func TestTaskTerminalLogReportsAChainsWakeNotStartedEnd(t *testing.T) {
 		t.Fatalf("observer's end = %+v, want failed with %s", end, reasonWakeNotStarted)
 	}
 
-	chainEnd := []string{"taskId=" + origin.TaskID, "conversation=" + conv, "addressee=" + session,
+	chainEnd := []string{"task=" + origin.TaskID, "conversation=" + conv, "addressee=" + session,
 		"state=failed", "source=" + string(terminalLogChainEnd), "reason=" + reasonWakeNotStarted}
 	waitFor(t, "the chain's end on the root's terminal lines", func() bool {
 		return len(textLogLines(r.logs, "task terminal", chainEnd...)) > 0
 	})
 	holdsAt(t, "the root's task terminal lines", 2, func() int {
-		return len(textLogLines(r.logs, "task terminal", "taskId="+origin.TaskID))
+		return len(textLogLines(r.logs, "task terminal", "task="+origin.TaskID))
 	})
 	if got := textLogLines(r.logs, "task terminal", chainEnd...); len(got) != 1 {
 		t.Errorf("chain-end lines = %v, want one with %v", got, chainEnd)
 	}
-	if got := textLogLines(r.logs, "task terminal", "taskId="+origin.TaskID, "addressee="+session, "state=completed", "source=executor"); len(got) != 1 {
+	if got := textLogLines(r.logs, "task terminal", "task="+origin.TaskID, "addressee="+session, "state=completed", "source=executor"); len(got) != 1 {
 		t.Errorf("the root's own terminal lines = %v, want one completed from the executor", got)
 	}
-	if got := textLogLines(r.logs, "task terminal", "taskId="+child.TaskID); len(got) != 1 {
+	if got := textLogLines(r.logs, "task terminal", "task="+child.TaskID); len(got) != 1 {
 		t.Errorf("the child's terminal lines = %v, want 1", got)
 	}
 }
@@ -709,7 +709,7 @@ func TestTaskTerminalLogReportsAHandOffsEnd(t *testing.T) {
 			if end.state != lib.StateFailed || reasonToken(end.text) != tc.token {
 				t.Fatalf("observer's end = %+v, want failed with %s", end, tc.token)
 			}
-			want := []string{"taskId=" + origin.TaskID, "conversation=" + tc.conv, "addressee=" + session,
+			want := []string{"task=" + origin.TaskID, "conversation=" + tc.conv, "addressee=" + session,
 				"state=failed", "source=executor", "reason=" + tc.token}
 			lines := 1
 			if tc.heal {
@@ -728,9 +728,9 @@ func TestTaskTerminalLogReportsAHandOffsEnd(t *testing.T) {
 				lines = 2
 			}
 			waitFor(t, "the turn's terminal lines", func() bool {
-				return len(textLogLines(r.logs, "task terminal", "taskId="+origin.TaskID)) >= lines
+				return len(textLogLines(r.logs, "task terminal", "task="+origin.TaskID)) >= lines
 			})
-			all := textLogLines(r.logs, "task terminal", "taskId="+origin.TaskID)
+			all := textLogLines(r.logs, "task terminal", "task="+origin.TaskID)
 			if len(all) != lines {
 				t.Fatalf("%d task terminal lines for the turn, want %d: %v", len(all), lines, all)
 			}

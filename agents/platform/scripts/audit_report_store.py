@@ -92,10 +92,9 @@ run for a repository is not tracked.
 
 A run's declared-intent record (#7950) is another name on the run routes
 that is not a stamp: `declared-<run>`, with <run> the id of a scheduled
-built-in run, holding the result of the declared-intent search a task below
-that run ran for it. The broker lets only a task whose credential names that
-run and stream write it (credential_proxy.report_declared_permitted), and
-`finish` reads it back. It is kept outside every stream's store, under
+built-in run, holding the result of the declared-intent search the broker ran
+itself for that run when the run asked for it with an empty PUT
+(credential_proxy.report_declared_permitted), and `finish` reads it back. It is kept outside every stream's store, under
 `_declared/<audit>/<owner>/<name>/<run>.json`: `_` is no audit id, so the
 stream list never reads it, and a run that publishes nothing (a shadow run's
 preview) still has its record. So a PUT creates the directories it needs. A
@@ -114,9 +113,35 @@ REPORT_RECORD_MAX_BYTES) and history (STATE_HISTORY, REPORT_RECORD_HISTORY).
 They hold an audit's run-over-run state and the report a reader reads, for an
 audit that keeps them (the upgrade retrospective). Separate caps let the two
 grow independently. The broker lets only the run's own task write its
-records, or the shell write the one-time seed's
-(credential_proxy.report_run_record_permitted). Which record is current is the
+records, or the shell write the one-time seed's, on the retrospective's
+stream alone (credential_proxy.report_run_record_permitted). Which record is current is the
 reader's to decide (report_status.current_run_record).
+
+A stream's seed stops applying once one of its scheduled runs has completed
+(#10820): published a ring entry stamped `builtin-schedule:<audit>:<task>`
+and saved a state or report record named for the same task, in either order.
+Whichever of the two writes lands second leaves HAD_BUILTIN_RUN_NAME in the
+stream's store directory, under the store's lock, with the same temp-file
+and rename as every write; a stream with older history gets it on the first
+seed read that finds such a pair (_stream_had_builtin_run). From then a GET
+of `state-seed` or `report-seed` is refused 409 SEED_SUPERSEDED, whether or
+not a seed is stored, and the reader raises rather than start from the seed
+or from nothing (report_status.current_run_record). A PUT of either seed is
+refused the same way, a retry of its own bytes included, so no seed lands
+where nothing reads it. And a ring entry bound to a scheduled run's writer is
+replaced by that writer alone (_refuse_replacing_a_scheduled_entry): the
+shell can't rewrite it in place, though the ring prune can still drop it
+once newer entries arrive. The file is no route's
+name, and nothing here removes it: the ring prune works in `runs/`, the
+record prune in `_state/` and `_report/`, and `DELETE latest` names
+`latest` alone. So no rewrite of the ring or `latest` brings the stream back
+to its seed. A run that published and failed its save, or saved and failed
+to publish, completed nothing, so the seed still applies to the run after
+it. An operator removes the file, with the listener stopped, to let one run
+read the seed again; the project review's bench fixture moves the whole
+store directory aside, the file with it. Where the shell runs in the
+`platform-agent` container itself (no shell sandbox), it writes this volume
+directly, and none of this holds against it.
 
 The path is read from the raw request path, not the decoded one, because the
 key's `%2F` is what keeps it one segment. The token is never logged.
@@ -257,6 +282,13 @@ REPORT_RECORD_MAX_BYTES = 1 << 20
 # The one-time seed's run id (credential_proxy.REPORT_SEED_RUN): never pruned,
 # so a stream whose runs never saved a record still has it to start from.
 SEED_RUN = "seed"
+# Left in a stream's store directory once one of its scheduled runs completed
+# (#10820, the module docstring): no route's name, so no caller writes or
+# removes it.
+HAD_BUILTIN_RUN_NAME = "had-builtin-run"
+# The refusal of a GET of a stream's seed once the stream has that file;
+# report_status.SEED_SUPERSEDED restates it, and a test holds the two equal.
+SEED_SUPERSEDED = "seed-superseded"
 
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 AUDIT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -304,6 +336,13 @@ JWKS_ACCEPT = "application/jwk-set+json, application/json"
 DEFAULT_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 # The port. start-services.sh runs this module as a script, which binds it.
 LISTEN_PORT = 8700
+# Every IPv4 interface, not loopback: the caller is the credential broker, in
+# a pod of its own, through the Service <agent>-report-store. The gateway
+# NetworkPolicy admits the broker's pods alone to the port, and every request
+# passes the token check above, which holds where that policy is off or
+# not enforced.
+LISTEN_HOST = "0.0.0.0"  # nosec B104 -- the broker dials from another pod; the token check and the gateway NetworkPolicy bound it
+LISTEN_BACKLOG = 128
 DISCOVERY_PATH = "/.well-known/openid-configuration"
 JWKS_PATH = "/openid/v1/jwks"
 JWKS_TTL_SECONDS = 300.0
@@ -471,6 +510,19 @@ class TokenVerifier:
         Raises AuthRefused: 401 for a missing or failing token, 403 for a valid
         one whose subject is not the broker, 503 when the JWKS cannot be read.
         """
+        return self.verify_for(
+            authorization,
+            AUDIENCE,
+            os.environ.get(ALLOWED_SUBJECT_ENV, "").strip(),
+            os.environ.get(ALLOWED_POD_PREFIX_ENV, "").strip(),
+        )
+
+    def verify_for(self, authorization: str | None, audience_name: str, allowed: str, prefix: str) -> str:
+        """`verify` for a listener with an audience of its own (findings_listener.py).
+
+        `allowed` is the one subject that passes and `prefix` the name prefix of
+        the broker's pods; an empty one of either refuses every token.
+        """
         if not authorization:
             raise AuthRefused(401, "no bearer token")
         scheme, _, token = authorization.partition(" ")
@@ -510,7 +562,7 @@ class TokenVerifier:
             raise AuthRefused(401, "wrong issuer")
         audience = claims.get("aud")
         audiences = [audience] if isinstance(audience, str) else audience if isinstance(audience, list) else []
-        if AUDIENCE not in audiences:
+        if audience_name not in audiences:
             raise AuthRefused(401, "wrong audience")
         now = self._clock()
         exp = claims.get("exp")
@@ -522,11 +574,9 @@ class TokenVerifier:
         ):
             raise AuthRefused(401, "not yet valid")
         subject = claims.get("sub")
-        allowed = os.environ.get(ALLOWED_SUBJECT_ENV, "").strip()
         if not isinstance(subject, str) or not allowed or subject != allowed:
             raise AuthRefused(403, "subject is not the broker")
         # The pod the token is bound to: the broker Deployment's, by name.
-        prefix = os.environ.get(ALLOWED_POD_PREFIX_ENV, "").strip()
         kube = claims.get("kubernetes.io")
         pod = kube.get("pod") if isinstance(kube, dict) else None
         pod_name = pod.get("name") if isinstance(pod, dict) else None
@@ -1288,12 +1338,16 @@ def _handle_store(
         with _DirChain(root, store, create=True) as chain, _locked(chain.fd):
             runs_fd = _open_child_dir(chain.fd, REPORT_RUNS_DIR, create=True)
             try:
+                _refuse_replacing_a_scheduled_entry(runs_fd, stamp, stamp_writer, audit_id)
                 # The old writer goes first, so a failure below leaves the
                 # entry with no writer, never with the one it replaced.
                 _drop_at(runs_fd, stamp + REPORT_WRITER_SUFFIX)
                 _write_at(runs_fd, f"{stamp}.json", data)
                 if sidecar is not None:
                     _write_at(runs_fd, stamp + REPORT_WRITER_SUFFIX, sidecar)
+                task = _builtin_task(stamp_writer, audit_id)
+                if task is not None and _saved_record(root, store, task):
+                    _mark_builtin_run(chain.fd)
                 try:
                     _prune(runs_fd)
                 except Exception as exc:  # noqa: BLE001 - the entry is written; a long ring costs disk only
@@ -1302,6 +1356,29 @@ def _handle_store(
                 os.close(runs_fd)
         return 204, None, None
     raise Refused(405, "method not allowed")
+
+
+SCHEDULED_ENTRY_KEPT = "this ring entry is a scheduled run's, and only that run rewrites it"
+
+
+def _refuse_replacing_a_scheduled_entry(runs_fd: int, stamp: str, writer: str | None, audit_id: str) -> None:
+    """Refuse (409) a PUT that would replace a scheduled run's ring entry with another writer's (#10820).
+
+    An entry bound to `builtin-schedule:<audit_id>:<task>` is what marks a
+    completed run and what the reader walks to that run's record, so only the
+    same writer (its own retry) replaces it. A shell or another task writing
+    that stamp is refused. An entry with no bound writer, a shell's, or a
+    missing one is replaced as before.
+    """
+    try:
+        existing = _read_at(runs_fd, f"{stamp}.json")
+    except Refused as exc:
+        if exc.status == 404:
+            return
+        raise
+    bound = _bound_writer(runs_fd, stamp + REPORT_WRITER_SUFFIX, existing)
+    if _builtin_task(bound, audit_id) is not None and writer != bound:
+        raise Refused(409, SCHEDULED_ENTRY_KEPT)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1355,6 +1432,100 @@ def _validated_kept(kind: _KeptRecord, body: bytes, run_id: str) -> bytes:
     return body
 
 
+def _builtin_task(writer: str | None, audit_id: str) -> str | None:
+    """The task id a `builtin-schedule:<audit>:<task>` writer names for this audit, or None for any other writer."""
+    if writer is None or not REPORT_WRITER_RE.match(writer):
+        return None
+    kind, _, rest = writer.partition(":")
+    audit, _, task = rest.partition(":")
+    return task if kind == REPORT_WRITER_BUILTIN and audit == audit_id else None
+
+
+def _saved_record(root: str, store: list[str], run_id: str) -> bool:
+    """Whether the run `run_id` of the stream `store` saved a state or report record.
+
+    A record lands whole (temp file and rename), so a stat needs no lock.
+    """
+    for kind in (STATE_RECORD, REPORT_RECORD):
+        try:
+            with _DirChain(root, [kind.dir, *store], create=False) as chain:
+                if stat.S_ISREG(os.stat(f"{run_id}.json", dir_fd=chain.fd, follow_symlinks=False).st_mode):
+                    return True
+        except (_Missing, FileNotFoundError):
+            continue
+    return False
+
+
+def _builtin_tasks(store_fd: int, audit_id: str) -> list[str]:
+    """The tasks of this audit that `latest` and the ring entries name, by a writer bound to the entry's bytes."""
+    tasks = []
+    try:
+        data = _read_at(store_fd, REPORT_LATEST_NAME)
+    except Refused:
+        data = None
+    if data is not None:
+        tasks.append(_builtin_task(_bound_writer(store_fd, REPORT_WRITER_LATEST_NAME, data), audit_id))
+    try:
+        runs_fd = _open_child_dir(store_fd, REPORT_RUNS_DIR, create=False)
+    except _Missing:
+        return [t for t in tasks if t is not None]
+    try:
+        for entry in _ring_names(runs_fd):
+            try:
+                data = _read_at(runs_fd, entry)
+            except (Refused, OSError):
+                continue
+            tasks.append(_builtin_task(_bound_writer(runs_fd, entry[: -len(".json")] + REPORT_WRITER_SUFFIX, data), audit_id))
+    finally:
+        os.close(runs_fd)
+    return [t for t in tasks if t is not None]
+
+
+def _has_builtin_run_mark(store_fd: int) -> bool:
+    """Whether the store directory holds HAD_BUILTIN_RUN_NAME. Anything at the name counts: a stray there fails closed."""
+    try:
+        os.stat(HAD_BUILTIN_RUN_NAME, dir_fd=store_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _mark_builtin_run(store_fd: int) -> None:
+    """Leave HAD_BUILTIN_RUN_NAME in the store directory, once. The caller holds the store's lock."""
+    if not _has_builtin_run_mark(store_fd):
+        _write_at(store_fd, HAD_BUILTIN_RUN_NAME, b"")
+
+
+def _mark_if_published(root: str, audit_id: str, store: list[str], run_id: str) -> None:
+    """After run `run_id` saved a record: mark the stream if the run's ring entry or `latest` is there already.
+
+    Never creates the store directory: a stream with none has published nothing.
+    """
+    try:
+        chain = _DirChain(root, store, create=False)
+    except _Missing:
+        return
+    with chain, _locked(chain.fd):
+        if not _has_builtin_run_mark(chain.fd) and run_id in _builtin_tasks(chain.fd, audit_id):
+            _mark_builtin_run(chain.fd)
+
+
+def _stream_had_builtin_run(root: str, audit_id: str, store: list[str]) -> bool:
+    """Whether one of the stream's scheduled runs completed (#10820): the mark, or a pair found now, which leaves it."""
+    try:
+        chain = _DirChain(root, store, create=False)
+    except _Missing:
+        return False
+    with chain, _locked(chain.fd):
+        if _has_builtin_run_mark(chain.fd):
+            return True
+        for task in _builtin_tasks(chain.fd, audit_id):
+            if _saved_record(root, store, task):
+                _mark_builtin_run(chain.fd)
+                return True
+    return False
+
+
 def _handle_kept(
     kind: _KeptRecord, root: str, method: str, audit_id: str, store: list[str], run_id: str, body: bytes, writer: str | None
 ) -> tuple[int, bytes | list | None, str | None]:
@@ -1362,6 +1533,8 @@ def _handle_kept(
     parts = [kind.dir, *store]
     name = f"{run_id}.json"
     if method == "GET":
+        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):
+            raise Refused(409, SEED_SUPERSEDED)
         with _DirChain(root, parts, create=False) as chain, _locked(chain.fd):
             data = _read_at(chain.fd, name)
         if len(data) > kind.max_bytes:
@@ -1372,6 +1545,12 @@ def _handle_kept(
         # Checked as on a ring entry's PUT; not kept, since the record is no report.
         _validated_writer(writer, audit_id)
         data = _validated_kept(kind, body, run_id)
+        if run_id in kind.kept_runs and _stream_had_builtin_run(root, audit_id, store):
+            # A seed lands only before the stream's first completed run (#10820),
+            # a retry of the same bytes included: after it, nothing reads one.
+            # A run completing while this write is in flight can still leave
+            # a seed behind; the GET above refuses it all the same.
+            raise Refused(409, SEED_SUPERSEDED)
         with _DirChain(root, parts, create=True) as chain, _locked(chain.fd):
             # Written once, under the lock: the same bytes again is a retry.
             try:
@@ -1383,12 +1562,17 @@ def _handle_kept(
             if existing is not None:
                 if existing != data:
                     raise Refused(409, f"this run's {kind.label} is written already")
-                return 204, None, None
-            _write_at(chain.fd, name, data)
-            try:
-                _prune_kept(kind, chain.fd)
-            except Exception as exc:  # noqa: BLE001 - the record is written; extra records cost disk only
-                LOGGER.warning("%s prune failed for %s: %s", kind.label, audit_id, exc)
+            else:
+                _write_at(chain.fd, name, data)
+                try:
+                    _prune_kept(kind, chain.fd)
+                except Exception as exc:  # noqa: BLE001 - the record is written; extra records cost disk only
+                    LOGGER.warning("%s prune failed for %s: %s", kind.label, audit_id, exc)
+        if kind in (STATE_RECORD, REPORT_RECORD) and run_id not in kind.kept_runs:
+            # After the record's own lock is let go: the store's is taken alone.
+            # A retry of the same bytes marks too, so a crash between the two
+            # steps is mended by the write's own retry.
+            _mark_if_published(root, audit_id, store, run_id)
         return 204, None, None
     raise Refused(405, "method not allowed")
 
@@ -1603,7 +1787,7 @@ def bind_listener(port: int = LISTEN_PORT) -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        sock.bind(("0.0.0.0", port))
+        sock.bind((LISTEN_HOST, port))
     except OSError as exc:
         sock.close()
         if exc.errno == errno.EADDRINUSE:
@@ -1614,7 +1798,7 @@ def bind_listener(port: int = LISTEN_PORT) -> socket.socket:
             )
             raise SystemExit(1) from None
         raise
-    sock.listen(128)
+    sock.listen(LISTEN_BACKLOG)
     return sock
 
 

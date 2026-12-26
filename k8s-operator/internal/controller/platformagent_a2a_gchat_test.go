@@ -222,7 +222,7 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			for _, e := range c.Env {
 				names = append(names, e.Name)
 			}
-			want := []string{"NATS_URL", a2aNATSCAFileEnv, a2aNATSCAConfigMapEnv, "NATS_USER", "NATS_PASSWORD", "DISCORD_TOKEN", a2aConsoleDoorEnvVar, "A2A_MAX_SESSIONS",
+			want := []string{"NATS_URL", a2aNATSCAFileEnv, a2aNATSCAConfigMapEnv, "NATS_USER", "NATS_PASSWORD", "DISCORD_TOKEN", a2aMemoryModeEnvVar, a2aConsoleDoorEnvVar, "A2A_MAX_SESSIONS",
 				"A2A_SESSION_CPU_REQUEST", "A2A_SESSION_MEMORY_REQUEST", "A2A_SESSION_CPU_LIMIT", "A2A_SESSION_MEMORY_LIMIT", a2aGatewayRelayPrecreatedEnvVar,
 				a2aBusyNoticeAtEnvVar, a2aGatewayMetricsPortEnvVar, "A2A_SPAWN_SESSIONS", a2aDefaultAddresseeEnvVar, "A2A_WORKER_IMAGE", a2aStrictEventsWriterEnvVar, a2aCapabilityRequiredEnvVar, a2aCardStopEnvVar, a2aCardStopTimeoutEnvVar, a2aDelegationRoundsMaxEnvVar, "POD_NAMESPACE",
 				"SESSION_KV_SALT", "A2A_OWNER_DEPLOYMENT", "A2A_SESSION_SERVICE_ACCOUNT", a2aGatewayScopeFileEnv, a2aGatewayManagementProjectEnv, a2aPrincipalMapEnvVar}
@@ -235,7 +235,11 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			// The resolved scope's ConfigMap, last, whether or not Chat is
 			// armed.
 			if scopePublisherRendered(tc.agent) {
-				want = append(want, a2aResolvedScopeConfigMapEnvVar)
+				want = append(want, a2aResolvedScopeConfigMapEnvVar, a2aScopeClustersConfigMapEnvVar)
+			}
+			// The schedule check's switch, after it, with the reconciler on.
+			if AgentSchedulesEnabled() {
+				want = append(want, a2aScheduleCheckEnvVar)
 			}
 			// The report reader's pair, on every install (a2a_report_reader.go).
 			want = append(want, a2aReportStoreURLEnvVar, a2aReportStoreTokenFileEnvVar)
@@ -244,13 +248,15 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			// The session-signing seed's path, appended after the tiers file,
 			// and the credential lifetime ceiling beside it.
 			want = append(want, a2aSessionSigningSeedFileEnvVar, credentialProxyTaskCredentialMaxLifetimeEnvVar)
+			// The capability-signing seed's path, after it.
+			want = append(want, a2aCapSigningSeedFileEnvVar)
 			if strings.Join(names, ",") != strings.Join(want, ",") {
 				t.Errorf("unarmed env order %v, want %v", names, want)
 			}
-			if len(c.VolumeMounts) != 6 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
+			if len(c.VolumeMounts) != 7 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
 				c.VolumeMounts[2].Name != a2aGatewayScopeVolumeName || c.VolumeMounts[3].Name != a2aReportsTokenVolume || c.VolumeMounts[4].Name != a2aTiersVolume ||
-				c.VolumeMounts[5].Name != a2aSessionSigningSeedVolume {
-				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token, the tiers file and the session-signing seed alone", c.VolumeMounts)
+				c.VolumeMounts[5].Name != a2aSessionSigningSeedVolume || c.VolumeMounts[6].Name != a2aCapSigningSeedVolume {
+				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token, the tiers file and the session- and capability-signing seeds alone", c.VolumeMounts)
 			}
 		})
 	}

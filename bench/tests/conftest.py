@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from kube_agents_bench import harness
+from kube_agents_bench import broker_vcs_request, harness
 
 #: The variables that select and configure a forge: GitLab, a GitHub
 #: Enterprise Server host, another GitHub API root, a private CA, the renewed
@@ -157,6 +157,24 @@ def real_agent_shell(monkeypatch, no_cluster_exec) -> None:
     monkeypatch.setattr(harness, "_agent_shell", _REAL_AGENT_SHELL)
 
 
+@pytest.fixture(autouse=True)
+def no_broker_first_reading(monkeypatch) -> list[str]:
+    """No test reads the broker's counter through the harness.
+    `KubeAgentsHarness.run` takes that reading before a profile ask
+    (`broker_vcs_request.first_reading`), which starts `kubectl`. Each test gets
+    a stand-in that takes no reading, as the harness takes none for any other
+    prompt. Returns the prompts that would have got a reading. A test of the
+    reading itself calls the module's own function, which it imports by name."""
+    prompts: list[str] = []
+
+    def _record(prompt: str) -> None:
+        prompts.append(prompt)
+        return None
+
+    monkeypatch.setattr(broker_vcs_request, "first_reading", _record)
+    return prompts
+
+
 @pytest.fixture(scope="session")
 def _recording_kubectl(tmp_path_factory):
     """A `kubectl` first on PATH, from the first test to the last. It records
@@ -208,6 +226,14 @@ def _no_grader_sha_from_the_shell(monkeypatch):
     exports; a shell that has it would add a key and a line to every suite
     output the tests compare, the store-unset golden's included."""
     monkeypatch.delenv("EVAL_GRADER_SHA", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_lease_fleet_from_the_shell(monkeypatch):
+    """`bench-gate case` and `suite` read EVAL_LEASE_FLEET_FILE, which
+    hack/ci-eval-pr.sh exports at lease; a shell that has it would add a key
+    to every document the tests compare."""
+    monkeypatch.delenv("EVAL_LEASE_FLEET_FILE", raising=False)
 
 
 @pytest.fixture(autouse=True)

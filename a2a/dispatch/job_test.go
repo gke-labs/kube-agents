@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -86,6 +87,18 @@ func (f *fakeJobs) launchCount() int {
 	return len(f.launches)
 }
 
+func (f *fakeJobs) launchesOf(taskID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, id := range f.launches {
+		if id == taskID {
+			n++
+		}
+	}
+	return n
+}
+
 // unattendedInstall is an install with one profile allowing only the
 // unattended tier, with no warm pool.
 func unattendedInstall(concurrency int, edit func(*lib.DispatchConfig)) *testInstall {
@@ -102,6 +115,7 @@ func unattendedInstall(concurrency int, edit func(*lib.DispatchConfig)) *testIns
 // is offered the task once Ready, the task runs to its end, and the Job is
 // deleted after.
 func TestAnUnattendedTaskRunsOnItsOwnJob(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 1, 0, "unattended")
 	w := b.worker("inv", "unattended", "job-task-1", answerAccept, 500*time.Millisecond)
@@ -126,6 +140,7 @@ func TestAnUnattendedTaskRunsOnItsOwnJob(t *testing.T) {
 // fails no-worker (admitted, so failed) and is tombstoned, so a replay never
 // launches it again. It counts against the breaker.
 func TestAJobThatNeverStartsFailsItsTask(t *testing.T) {
+	t.Parallel()
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(-1)
@@ -147,6 +162,9 @@ func TestAJobThatNeverStartsFailsItsTask(t *testing.T) {
 	if got := d.Health().OpenBreakers; len(got) != 1 || got[0] != "inv/unattended" {
 		t.Errorf("open breakers %v; a Job that never starts counts as an expiry", got)
 	}
+	if n := endsOf(t, d.Metrics(), "inv", "unattended", lib.SubmitKindTop, EndFailedNoWorker); n != 1 {
+		t.Errorf("failed_no_worker ends = %v, want 1", n)
+	}
 }
 
 // A Job-mode no-worker task is tombstoned before its failed terminal goes
@@ -154,6 +172,7 @@ func TestAJobThatNeverStartsFailsItsTask(t *testing.T) {
 // a redelivery to adopt, and a crash between the two must not run a task
 // already reported failed.
 func TestAJobNoWorkerIsTombstonedBeforeItsTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "unattended")
 	key := lib.ProfileLeaseKey("inv", "unattended", lib.ProfileLeaseRefusedPod, "task-1")
@@ -190,6 +209,7 @@ func TestAJobNoWorkerIsTombstonedBeforeItsTerminal(t *testing.T) {
 // earlier pass) left, created longer ago than jobStartSeconds and still
 // with no ready pod, fails its task at once rather than waiting afresh.
 func TestAJobsStartWindowCountsFromItsCreation(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(-1)
@@ -209,6 +229,7 @@ func TestAJobsStartWindowCountsFromItsCreation(t *testing.T) {
 // A task whose stop is already heard when its Job would launch launches
 // nothing.
 func TestAStoppedTaskLaunchesNoJob(t *testing.T) {
+	t.Parallel()
 	d := bareDispatcher()
 	jobs := newFakeJobs(0)
 	d.jobs = jobs
@@ -226,6 +247,7 @@ func TestAStoppedTaskLaunchesNoJob(t *testing.T) {
 // A Job that fails before its pod is Ready ends its task at once, without
 // waiting out jobStartSeconds.
 func TestAFailedJobFailsItsTaskAtOnce(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(-1)
@@ -246,6 +268,7 @@ func TestAFailedJobFailsItsTaskAtOnce(t *testing.T) {
 // Jobs count against the same caps as warm workers: at a concurrency of 1,
 // a second unattended task waits until the first's Job is done.
 func TestJobsCountAgainstTheCaps(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1", "job-task-2")
 	b.ensure("inv", 2, 0, "unattended")
 	w1 := b.worker("inv", "unattended", "job-task-1", answerAccept, 2*time.Second)
@@ -266,6 +289,7 @@ func TestJobsCountAgainstTheCaps(t *testing.T) {
 // With no JobRunner, an unattended task goes to its tier's pool, when there
 // is one (the operator builds pools for the read tier only).
 func TestAnUnattendedTaskWithoutJobsUsesThePool(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "inv-0")
 	b.ensure("inv", 1, 0, "unattended")
 	w := b.worker("inv", "unattended", "inv-0", answerAccept, 200*time.Millisecond)
@@ -282,6 +306,7 @@ func TestAnUnattendedTaskWithoutJobsUsesThePool(t *testing.T) {
 // admission policy, so the operator rendered none) goes to its tier's pool,
 // when there is one, even with a JobRunner set.
 func TestAProfileWithoutAJobTemplateUsesThePool(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "inv-0")
 	b.ensure("inv", 1, 0, "unattended")
 	w := b.worker("inv", "unattended", "inv-0", answerAccept, 200*time.Millisecond)
@@ -345,6 +370,7 @@ func (b *bus) runDispatcherOpt(cfg Config, ti *testInstall, v Verifier, opt func
 // queue timeout (an hour here): with no JobRunner, and with one but no Job
 // template.
 func TestAnUnattendedTaskWithNoRunnerIsRefusedAtOnce(t *testing.T) {
+	t.Parallel()
 	for name, withJobs := range map[string]bool{"no JobRunner": false, "no Job template": true} {
 		t.Run(name, func(t *testing.T) {
 			b := newBus(t)
@@ -371,6 +397,7 @@ func TestAnUnattendedTaskWithNoRunnerIsRefusedAtOnce(t *testing.T) {
 // A dispatcher stopping while an unattended task runs leaves its Job: the
 // next instance re-adopts the task and needs it.
 func TestStoppingKeepsARunningTasksJob(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 1, 0, "unattended")
 	w := b.worker("inv", "unattended", "job-task-1", answerAccept, time.Hour)
@@ -389,6 +416,7 @@ func TestStoppingKeepsARunningTasksJob(t *testing.T) {
 // admission (stopped, or refused), is deleted: never confirmed, its pod would
 // otherwise wait for an offer until its deadline, outside every cap.
 func TestAnUnstartedTasksJobIsDeletedWhenItEndsAtAdmission(t *testing.T) {
+	t.Parallel()
 	for name, setup := range map[string]func(b *bus) Verifier{
 		"stopped": func(b *bus) Verifier {
 			withStopStream(b.t, b)
@@ -418,6 +446,7 @@ func TestAnUnstartedTasksJobIsDeletedWhenItEndsAtAdmission(t *testing.T) {
 // revoke, a tier removed): the Job's name follows from the task, not from the
 // current template, and the refusal here is that very template's absence.
 func TestAnUnstartedTasksJobIsDeletedAfterItsTemplateIsDropped(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(0)
@@ -462,6 +491,7 @@ func waitBound(t *testing.T, d *Dispatcher, ti *testInstall) {
 // offer it the task, so its pod would wait until its deadline, outside every
 // cap. The submission stays queued, and no Job is launched for it.
 func TestAnUnstartedTasksJobIsDeletedWhenItsProfileLeaves(t *testing.T) {
+	t.Parallel()
 	for name, edit := range leaveInstall {
 		t.Run(name, func(t *testing.T) {
 			b := newBus(t, "job-task-1")
@@ -494,6 +524,7 @@ func TestAnUnstartedTasksJobIsDeletedWhenItsProfileLeaves(t *testing.T) {
 // task left. The task runs to its end; a draining profile's is re-adopted,
 // and its Job goes when it ends.
 func TestARunningTasksJobIsKeptWhenItsProfileLeaves(t *testing.T) {
+	t.Parallel()
 	for name, edit := range leaveInstall {
 		t.Run(name, func(t *testing.T) {
 			b := newBus(t, "job-task-1")
@@ -535,6 +566,7 @@ func TestARunningTasksJobIsKeptWhenItsProfileLeaves(t *testing.T) {
 // A task re-adopted after its profile's Job template was dropped still ran on
 // a Job, which goes when the task ends.
 func TestAReadoptedTasksJobIsDeletedAfterItsTemplateIsDropped(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 1, 0, "unattended")
 	w := b.worker("inv", "unattended", "job-task-1", answerAccept, 4*time.Second)
@@ -556,6 +588,7 @@ func TestAReadoptedTasksJobIsDeletedAfterItsTemplateIsDropped(t *testing.T) {
 // failure: the task isn't failed, its Job isn't deleted, the breaker doesn't
 // count it, and the submission stays queued for the next pass.
 func TestAnUnsentJobOfferKeepsTheTaskQueued(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(0)
@@ -578,6 +611,7 @@ func TestAnUnsentJobOfferKeepsTheTaskQueued(t *testing.T) {
 // rendering the config names, is reported in Health (and logged as an error),
 // the task stays queued, and the report clears once a Job is admitted.
 func TestAJobRefusedByThePolicyIsReported(t *testing.T) {
+	t.Parallel()
 	for name, launchErr := range map[string]error{
 		"policy":      fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy),
 		"stale param": fmt.Errorf("%w: profile inv's param holds rendering \"b\", the config names \"a\"", ErrJobTemplateNotCurrent),
@@ -611,10 +645,83 @@ func jobRefusalIsReported(t *testing.T, launchErr error) {
 	}
 }
 
+// A refused Job's report goes with its task (#8159): once the only task
+// refused is canceled, Health reports no refusal, though no Job has been
+// admitted since and the policy still refuses.
+func TestARefusedJobsReportEndsWithItsTask(t *testing.T) {
+	t.Parallel()
+	b := newBus(t)
+	withStopStream(t, b)
+	b.ensure("inv", 1, 0, "unattended")
+	jobs := newFakeJobs(0)
+	jobs.launchErr = fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy)
+	d, _ := b.runDispatcherWith(testConfig(), unattendedInstall(1, nil), &fakeVerifier{}, jobs)
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-1")
+	waitFor(t, 10*time.Second, "the refusal in Health", func() bool { return d.Health().JobAdmission != "" })
+	b.stop("inv", "task-1")
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCanceled {
+		t.Fatalf("terminal %+v, want canceled", ts)
+	}
+	if h := d.Health(); h.JobAdmission != "" {
+		t.Errorf("Health still reports %q after the refused task was canceled", h.JobAdmission)
+	}
+}
+
+// A refusal is logged as an error once, when it starts, not again on each
+// pass that is refused again.
+func TestARefusedJobIsLoggedOnce(t *testing.T) {
+	t.Parallel()
+	b := newBus(t)
+	b.ensure("inv", 1, 0, "unattended")
+	jobs := newFakeJobs(0)
+	jobs.launchErr = fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy)
+	logs := &syncBuffer{}
+	b.runDispatcherOpt(testConfig(), unattendedInstall(1, nil), &fakeVerifier{}, func(d *Dispatcher) {
+		d.UseJobs(jobs)
+		d.log = slog.New(slog.NewTextHandler(logs, nil))
+	})
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-1")
+	waitFor(t, 10*time.Second, "three refused passes", func() bool { return jobs.launchesOf("task-1") >= 3 })
+	n := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "level=ERROR") && strings.Contains(line, "a Job couldn't be made") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d error lines for one task's refusals, want 1:\n%s", n, logs.String())
+	}
+}
+
+// Canceling one refused task leaves another's refusal reported: the other
+// task still waits on a Job the policy refuses.
+func TestARefusedJobsReportOutlivesAnotherTasksCancel(t *testing.T) {
+	t.Parallel()
+	b := newBus(t)
+	withStopStream(t, b)
+	b.ensure("inv", 2, 0, "unattended")
+	jobs := newFakeJobs(0)
+	jobs.launchErr = fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy)
+	d, _ := b.runDispatcherWith(testConfig(), unattendedInstall(2, nil), &fakeVerifier{}, jobs)
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-1")
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-2")
+	waitFor(t, 10*time.Second, "both tasks' Jobs refused", func() bool {
+		return jobs.launchesOf("task-1") > 0 && jobs.launchesOf("task-2") > 0
+	})
+	b.stop("inv", "task-1")
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCanceled {
+		t.Fatalf("terminal %+v, want canceled", ts)
+	}
+	if h := d.Health(); h.JobAdmission == "" {
+		t.Error("Health reports no refusal while task-2's Job is still refused")
+	}
+}
+
 // A Job that can't be read through its start limit (the API erroring, not
 // the Job seen failing) is no worker's fault: the task stays queued, its Job
 // isn't deleted, the breaker doesn't count it, and it shows as waiting.
 func TestAnUnreadableJobAtItsStartLimitKeepsTheTaskQueued(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1")
 	b.ensure("inv", 1, 0, "unattended")
 	jobs := newFakeJobs(0)
@@ -649,6 +756,7 @@ func TestAnUnreadableJobAtItsStartLimitKeepsTheTaskQueued(t *testing.T) {
 // the Job never gets a worker, which it wouldn't once the tier is torn down
 // (#6134).
 func TestATierEndedWhileItsJobStartsEndsTheTaskTierEnded(t *testing.T) {
+	// Serial: it asserts an upper bound on elapsed time, which parallel load can stretch.
 	b := newBus(t)
 	b.ensure("inv", 1, 0, "read", "unattended")
 	jobs := newFakeJobs(-1) // never ready
@@ -689,6 +797,7 @@ func TestATierEndedWhileItsJobStartsEndsTheTaskTierEnded(t *testing.T) {
 // task on (#5622): the worker takes the path from here, never from the task.
 // A model task's confirm carries none.
 func TestAScriptTasksConfirmCarriesTheProfilesScript(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "job-task-1", "job-task-2")
 	b.ensure("inv", 1, 0, "unattended")
 	w := b.worker("inv", "unattended", "job-task-1", answerAccept, 200*time.Millisecond)

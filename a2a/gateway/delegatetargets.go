@@ -10,7 +10,7 @@ import (
 
 // platformTargetDescription is how a session's delegate tool describes the
 // platform agent. It has no card on DIRECTORY, so the gateway words it.
-const platformTargetDescription = "the platform agent, which can read and act across the fleet"
+const platformTargetDescription = "the platform agent: fleet-wide reads and changes, alert history, first-run onboarding report, fleet-audit reports, curated runbooks, and upgrade readiness"
 
 // profileLister is what delegateTargets reads the profiles from: every card
 // the gateway holds, in name order. The profile directory serves it from the
@@ -33,7 +33,7 @@ type profileLister interface {
 // delegation would allow, never offer one it would refuse for these people.
 // approximate reports that branch, where an unknown set may be the
 // superset's overflow rather than the pod's (the primer drops turns to fit),
-// so the caller sends no list rather than an empty one.
+// so the list's caller sends no list rather than an empty one.
 func delegateAuthors(rec *SessionRecord, r TaskRequester) (authors []TaskRequester, unknown, approximate bool) {
 	var out []TaskRequester
 	add := func(a TaskRequester) {
@@ -130,6 +130,12 @@ func (g *Gateway) delegateTargetsFor(role string, r TaskRequester, authors []Tas
 		if len(c.Tiers) > 0 && !slices.Contains(c.Tiers, string(tier)) {
 			continue
 		}
+		// A scriptsOnly profile (#5622) takes no model child, which
+		// profileRouteRunning refuses, and a session turn asks for no
+		// script child (delegateEntryCheck), so it isn't offered.
+		if c.ScriptsOnly {
+			continue
+		}
 		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c)}
 		if !fits(lib.DelegateTargets{}, next) {
 			// A card whose parameters break the part's rules isn't offered;
@@ -160,11 +166,12 @@ func appendWakeNoTargets(parts []lib.Part, role string) []lib.Part {
 	return append(parts, part)
 }
 
-// advertisedWidth is the batch width a delegateTargets part offers: the
-// setting the delegation refuses a wider batch under (DelegationWidthMax, in
-// handleDelegateRequest), for a session parent and a profile parent alike.
-// It rides the part only when it offers a batch, so at one the part is the
-// shape a pod built before batches reads.
+// advertisedWidth is the batch width a session's delegateTargets part
+// offers: the setting the delegation refuses a wider batch under
+// (DelegationWidthMax, in handleDelegateRequest). A profile parent's part
+// offers widthFor(parent) instead (advertisedWidthFor). It rides the part
+// only when it offers a batch, so at one the part is the shape a pod built
+// before batches reads.
 func (g *Gateway) advertisedWidth() int {
 	if g.cfg != nil && g.cfg.DelegationWidthMax > 1 {
 		return g.cfg.DelegationWidthMax
@@ -172,15 +179,48 @@ func (g *Gateway) advertisedWidth() int {
 	return 0
 }
 
+// advertisedWidthFor is a profile parent's advertised width: widthFor(parent)
+// when over one, as advertisedWidth is for a session.
+func (g *Gateway) advertisedWidthFor(parent TaskRef) int {
+	if w := g.widthFor(parent); w > 1 {
+		return w
+	}
+	return 0
+}
+
+// widthFor is the batch width parent is held to and offered: a script run's
+// parent (TaskRef.TriggerScript, which only the gateway sets, from the
+// trigger bound into the run's minted grant) gets scriptDelegationWidth, and
+// every other parent the setting, DelegationWidthMax (1 when unset). A
+// gateway rolled back to before this offers and holds a script run to the
+// setting again, so the clusters past it are the ones its rotation leaves to
+// a later run, reported "not checked". A run already told 16 when the
+// rollback lands asks for a batch the older gateway refuses whole: that run
+// checks none and reports them all "not checked", and the next run is
+// offered the setting.
+func (g *Gateway) widthFor(parent TaskRef) int {
+	if parent.TriggerScript != "" {
+		return scriptDelegationWidth
+	}
+	if g.cfg != nil && g.cfg.DelegationWidthMax > 1 {
+		return g.cfg.DelegationWidthMax
+	}
+	return 1
+}
+
 // advertisedRounds is the delegation rounds a profile parent's
-// delegateTargets part offers: the setting its requests are refused past
-// (DelegationRoundsMax, under delegation.rounds in handleDelegateRequest). It
+// delegateTargets part offers: what its requests are refused past
+// (roundsFor, under delegation.rounds in handleDelegateRequest), so the
+// advertised and the enforced cap are one value. It
 // rides the part only when over one, so at one the part is the shape a worker
 // built before rounds reads. A session parent's part never carries it: the
 // rule is a profile parent's.
-func (g *Gateway) advertisedRounds() int {
-	if g.cfg != nil && g.cfg.DelegationRoundsMax > 1 {
-		return g.cfg.DelegationRoundsMax
+func (g *Gateway) advertisedRounds(parent TaskRef) int {
+	if g.cfg == nil {
+		return 0
+	}
+	if r := g.roundsFor(parent); r > 1 {
+		return r
 	}
 	return 0
 }
@@ -218,8 +258,16 @@ const probeTargetToken = "probe_target"
 // left to the delegation (profileRouteWith). The parent's chain and the
 // requester's lists are checked as they stand at submission; a steer during
 // the task is checked only when the delegation arrives.
+//
+// A script run's parent (TaskRef.TriggerScript), the one a script child may
+// come from (#8282), is told the gateway takes one (ScriptChildren), and each
+// target lists the scripts a script child to it would be accepted with
+// (offeredScripts). A scriptsOnly profile, which its prompt probe never
+// passes, is then listed for its scripts alone, marked ScriptsOnly. Every
+// other parent's list is as it was.
 func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib.DelegateTargets {
-	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidth(), RoundsMax: g.advertisedRounds()}
+	scriptRun := parent.TriggerScript != ""
+	out := lib.DelegateTargets{Targets: []lib.DelegateTarget{}, WidthMax: g.advertisedWidthFor(parent), RoundsMax: g.advertisedRounds(parent), ScriptChildren: scriptRun, LeftOut: parent.scriptLeftOut}
 	if parent.Requester == nil || parent.Depth >= g.cfg.DelegationDepthMax {
 		return out
 	}
@@ -253,11 +301,17 @@ func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib
 		if len(params) == 0 {
 			params = nil
 		}
-		if _, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Parameters: params}, scopeChecked); no != nil {
+		_, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Parameters: params}, scopeChecked)
+		var scripts []string
+		if scriptRun {
+			scripts = g.offeredScripts(rec, parent, c, params, scopeChecked)
+		}
+		if no != nil && len(scripts) == 0 {
 			continue
 		}
-		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c)}
-		if !fits(lib.DelegateTargets{}, next) {
+		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c),
+			Scripts: scripts, ScriptsOnly: no != nil}
+		if !fits(lib.DelegateTargets{ScriptChildren: scriptRun}, next) {
 			continue
 		}
 		if len(out.Targets) == lib.DelegateTargetsMax || !fits(out, next) {
@@ -265,6 +319,28 @@ func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib
 			break
 		}
 		out.Targets = append(out.Targets, next)
+	}
+	return out
+}
+
+// offeredScripts is the scripts of c's card a script child from parent would
+// be accepted with: each one, in the card's order, that the delegation's own
+// check (delegateEntryCheck) passes on the probe entry params with that
+// script, skipping a name no part may carry or one already offered, and at
+// most lib.DelegateTargetScriptsMax.
+func (g *Gateway) offeredScripts(rec *SessionRecord, parent TaskRef, c lib.AgentCard, params map[string]string, scopeChecked bool) []string {
+	var out []string
+	for _, sc := range c.Scripts {
+		if len(out) == lib.DelegateTargetScriptsMax {
+			break
+		}
+		// A child script's shape (the lib validator's own test).
+		if !lib.ValidSubjectToken(sc) || slices.Contains(out, sc) {
+			continue
+		}
+		if _, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Script: sc, Parameters: params}, scopeChecked); no == nil {
+			out = append(out, sc)
+		}
 	}
 	return out
 }
@@ -278,17 +354,52 @@ func (g *Gateway) profileDelegateTargets(rec *SessionRecord, parent TaskRef) lib
 // task started from a turn (startTaskWith) and a scheduled run
 // (publishTriggerRun) read it, so they carry the same list. Beside it goes
 // the scopeClusters part, one page of the clusters a `cluster` child would
-// be accepted for (profileScopeClusters), under the same gate.
+// be accepted for (profileScopeClusters), under the same gate, and with the
+// page the scopeClusterSet part, the same scope's per-project cluster set
+// (scopeClusterSetParts).
 func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID string) []lib.Part {
+	parts, _ := g.profileTargetsPartsWithPage(rec, parent, taskID)
+	return parts
+}
+
+// profileTargetsPartsWithPage is profileTargetsParts with the scopeClusters
+// page it attached, nil when it attached none: a profile that doesn't
+// delegate, or a part that couldn't be built. A scheduled run records what
+// that page said of its listing (TaskRef.ScopeListingUnavailable).
+func (g *Gateway) profileTargetsPartsWithPage(rec *SessionRecord, parent TaskRef, taskID string) ([]lib.Part, *lib.ScopeClusters) {
 	if !g.profileDelegates(parent.Addressee) {
-		return nil
+		return nil, nil
 	}
-	part, err := lib.DelegateTargetsPart(g.profileDelegateTargets(rec, parent))
+	targets := g.profileDelegateTargets(rec, parent)
+	if !offersAnotherProfile(targets, parent.Addressee) {
+		// The worker's tool then offers nobody (or only the parent's own
+		// profile), and a fleet-wide parent has no way to do its work
+		// (#8398): below a schedule, only a profile whose card lists
+		// unattended is offered.
+		g.log.Warn("a delegating profile's task may delegate to no other profile; its delegate tool will offer nobody to hand work to",
+			lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), lib.LogKeyProfile, parent.Addressee, "belowSchedule", parent.belowSchedule())
+	}
+	part, err := lib.DelegateTargetsPart(targets)
 	if err != nil {
-		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", "taskId", taskID, "err", err)
-		return nil
+		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
+		return nil, nil
 	}
-	return append([]lib.Part{part}, g.scopeClustersParts(parent, taskID)...)
+	view := g.profileScopeView(parent, taskID)
+	clusters := g.scopeViewParts(view, parent, taskID)
+	if len(clusters) == 0 {
+		return []lib.Part{part}, nil
+	}
+	return append([]lib.Part{part}, clusters...), &view.page
+}
+
+// offersAnotherProfile reports whether t lists a profile other than self.
+func offersAnotherProfile(t lib.DelegateTargets, self string) bool {
+	for _, x := range t.Targets {
+		if x.Name != self {
+			return true
+		}
+	}
+	return false
 }
 
 // fits reports whether t with next added is still a valid part: inside the

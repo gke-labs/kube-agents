@@ -83,6 +83,7 @@ func supervisorTerminal(t *testing.T, taskID string, state TaskState, final bool
 // server (the callout's session grants, proven in a2a/authcallout) and, for
 // any bytes that do land there wearing the wrong `from`, refused here.
 func TestAttacker_ForgedSupervisorTerminalOnTheExecutorsOwnSubject(t *testing.T) {
+	t.Parallel()
 	const taskID = "task-forge"
 	addressee := replayAddressee(taskID)
 	events := TaskEventsSubject(addressee, taskID)
@@ -228,6 +229,36 @@ func TestAttacker_ForgedSupervisorTerminalOnTheExecutorsOwnSubject(t *testing.T)
 			t.Errorf("a writer named nowhere passed (%v)", err)
 		}
 	})
+
+	t.Run("only_the_dispatchers_submitted_hold_notice_may_be_non_final", func(t *testing.T) {
+		// #4362: the dispatcher says once that it holds a task queued, a
+		// non-final submitted status. Nothing else on a supervisor subject
+		// may be non-final: not another state, not another session, and
+		// not the dispatcher on a policy that doesn't name it.
+		sup := TaskSupervisorSubject(addressee, taskID)
+		p := AgreementPolicy{Supervisor: agreementSupervisor, OtherSupervisors: []string{DispatcherSession}}
+		as := func(session string, state TaskState) *Envelope {
+			env := supervisorTerminal(t, taskID, state, false)
+			env.From = Party{Session: session, AgentType: "a2a-dispatcher"}
+			return env
+		}
+		if err := CheckSubjectAgreement(sup, as(DispatcherSession, StateSubmitted), p); err != nil {
+			t.Errorf("the dispatcher's hold notice disagreed: %v", err)
+		}
+		for name, c := range map[string]struct {
+			env *Envelope
+			p   AgreementPolicy
+		}{
+			"the dispatcher, working":               {as(DispatcherSession, StateWorking), p},
+			"the gateway, submitted":                {as(agreementSupervisor, StateSubmitted), p},
+			"another session, submitted":            {as("someone-else", StateSubmitted), p},
+			"the dispatcher, unnamed by the policy": {as(DispatcherSession, StateSubmitted), AgreementPolicy{Supervisor: agreementSupervisor}},
+		} {
+			if err := CheckSubjectAgreement(sup, c.env, c.p); err == nil || IsAdvisoryDisagreement(err) {
+				t.Errorf("%s: a non-final supervisor status passed (%v)", name, err)
+			}
+		}
+	})
 }
 
 // Condition 2, per class, closed-world on kind. Every row is an envelope
@@ -235,6 +266,7 @@ func TestAttacker_ForgedSupervisorTerminalOnTheExecutorsOwnSubject(t *testing.T)
 // subject does not imply; the two "agrees" rows pin the legitimate shapes so
 // the check cannot be satisfied by refusing everything.
 func TestRelocatedEnvelopeIsAProtocolError(t *testing.T) {
+	t.Parallel()
 	const taskID = "task-reloc"
 	addressee := replayAddressee(taskID)
 	origin, err := NewMessageEnvelope(Party{Session: agreementRequester}, taskID, "ctx-"+taskID, "corr-reloc",
@@ -362,6 +394,7 @@ func TestRelocatedEnvelopeIsAProtocolError(t *testing.T) {
 // before it reaches the wire, so a well-behaved component cannot relocate its
 // own envelopes by mistake, and the advisory check is counted there too.
 func TestPublishRefusesAnEnvelopeThatDisagreesWithItsSubject(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -408,6 +441,7 @@ func TestPublishRefusesAnEnvelopeThatDisagreesWithItsSubject(t *testing.T) {
 // exactly one final with everything after it dropped and counted, replay
 // equal to what a live two-subject subscriber saw.
 func TestTasksGet_FoldsTheSupervisorTerminalInStreamOrder(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	const taskID = "task-split"
@@ -495,6 +529,7 @@ func TestTasksGet_FoldsTheSupervisorTerminalInStreamOrder(t *testing.T) {
 // to look at both subjects, or the gateway's heal path would call such a task
 // unknown and never release the conversation.
 func TestTasksGet_FindsATaskThatOnlyItsSupervisorWroteTo(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	const taskID = "task-suponly"
@@ -523,6 +558,7 @@ func TestTasksGet_FindsATaskThatOnlyItsSupervisorWroteTo(t *testing.T) {
 // and this is the test that says what the strict flag costs if it is flipped
 // early.
 func TestTasksGet_ATaskThatPredatesTheSplitStillReplays(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	const taskID = "task-presplit"
@@ -573,6 +609,7 @@ func TestTasksGet_ATaskThatPredatesTheSplitStillReplays(t *testing.T) {
 // accepts, or the first gateway that ships the split fails at Run on a live
 // install.
 func TestSubscribeDurable_RebindsASingleFilterDurableToThePair(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)
@@ -645,6 +682,7 @@ func cloneEnvelope(e *Envelope) *Envelope {
 // that is not there yet. Here the stream is simply absent when the bind
 // starts and appears while it retries.
 func TestSubscribeDurable_RetriesABindThatRacesStreamRecovery(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s), WithName("relay"))
@@ -694,6 +732,7 @@ func TestSubscribeDurable_RetriesABindThatRacesStreamRecovery(t *testing.T) {
 // bounded, and the caller's context bounds it too. A consumer config no
 // server will accept must fail the process, not hang it.
 func TestSubscribeDurable_GivesUpOnABindTheServerWillNeverAccept(t *testing.T) {
+	// Serial: it bounds a real bind by wall clock, which parallel load can stretch.
 	s := startServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

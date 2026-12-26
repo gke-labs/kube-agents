@@ -143,6 +143,14 @@ func (r *PlatformAgentReconciler) busReshapeRefusal(ctx context.Context, agent *
 			return "the last bus migration failed and waits for a person (retry or abandon it first)", "failed", false
 		}
 	}
+	if r.a2aBusWalking(agent) {
+		// The version walk and a migration don't run together (#8031).
+		return "the bus is stepping its NATS server version; ask again once A2ABusServerVersion reads Current", "walking", false
+	}
+	if msg, _ := r.a2aBusRollInFlight(ctx, agent); msg != "" {
+		// Nor a reshape over servers still rolling (#8986).
+		return msg + "; ask again once it has", "rolling", false
+	}
 	refusedForWidth := false
 	if !busProvisioned(agent) {
 		if refusedForWidth = r.busProvisionRefusedOnlyForWidth(ctx, agent); !refusedForWidth {
@@ -199,6 +207,12 @@ func (r *PlatformAgentReconciler) busReshapeRefusal(ctx context.Context, agent *
 // refuses the narrow TASKS, so the condition would never come back and no
 // reshape could start (#6598). A Job failed any other way (its backoff
 // spent: the bus down, a stream missing) is not this, and refuses as before.
+//
+// "This render's name" is the one reconcileA2A creates: the relay's third
+// filter is in the script once a2aProfileSupervisorFormAndHold says so, and
+// the script is in the digested name. buildA2AProvisionJob is the five-token
+// form only, so it misses the current Job on such an install, and the
+// deadlock above comes back there (#8956).
 func (r *PlatformAgentReconciler) busProvisionRefusedOnlyForWidth(ctx context.Context, agent *agentv1alpha1.PlatformAgent) bool {
 	var jobs batchv1.JobList
 	if err := r.a2aReader().List(ctx, &jobs, client.InNamespace(agent.Namespace), client.MatchingLabels{
@@ -207,7 +221,15 @@ func (r *PlatformAgentReconciler) busProvisionRefusedOnlyForWidth(ctx context.Co
 	}); err != nil {
 		return false
 	}
-	current := buildA2AProvisionJob(agent).Name
+	thirdFilter, _, err := r.a2aProfileSupervisorFormFor(ctx, agent)
+	if err != nil {
+		return false
+	}
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		return false
+	}
+	current := a2aProvisionJobForm(agent, thirdFilter, capAge).Name
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
 		if job.Name != current || !metav1.IsControlledBy(job, agent) || job.DeletionTimestamp != nil {

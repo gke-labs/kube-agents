@@ -8,7 +8,7 @@ which is when the hermes-bridge container, the provisioning Job and the A2A gate
 the first-pass golden, platformagent.yaml, has none of the three) and writes them to a file
 the chart reads with `.Files.Get` as `operatorRendered`: the agent pod (with the
 hermes-bridge container), the shell sandbox, the credential proxy, the kube proxy, the A2A
-stack (NATS, the auth callouts, the verifiers, the console, the A2A gateway and the
+stack (NATS, the auth callouts, the verifiers, the A2A gateway and the
 provisioning Job) and every claim, the NATS JetStream claims among them. The A2A stack is
 required: a golden without it is refused rather than summed to a smaller footprint.
 
@@ -51,6 +51,10 @@ try:
 except ImportError:
     print(_MISSING_PYYAML, file=sys.stderr)
     sys.exit(_EXIT_CANNOT_RUN)
+
+# libyaml's C loader/dumper where PyYAML was built with it; pure-Python fallback otherwise.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _GOLDEN_MANIFEST = (
@@ -138,7 +142,6 @@ _SHELL_DATA_CLAIM_TEMPLATE = "data"
 _A2A_NATS = "a2aNats"
 _A2A_CALLOUT = "a2aCallout"
 _A2A_VERIFIER = "a2aVerifier"
-_A2A_CONSOLE = "a2aConsole"
 _A2A_GATEWAY = "a2aGateway"
 _A2A_DISPATCHER = "a2aDispatcher"
 _A2A_MCP = "a2aMcp"
@@ -204,7 +207,6 @@ _A2A_WORKLOADS = {
     _A2A_NATS: (_KIND_STATEFULSET, _A2A_NATS_WORKLOAD, ("nats", "reloader", "nats-exporter")),
     _A2A_CALLOUT: (_KIND_DEPLOYMENT, "platformagent-a2a-callout", ("callout",)),
     _A2A_VERIFIER: (_KIND_DEPLOYMENT, "platformagent-a2a-verifier", ("verifier",)),
-    _A2A_CONSOLE: (_KIND_DEPLOYMENT, "platformagent-a2a-console", ("console",)),
     _A2A_GATEWAY: (_KIND_DEPLOYMENT, "platformagent-a2a-gateway", ("gateway",)),
     # On by default; operator.profileDispatcher.enabled=false and
     # operator.mcpServer.enabled=false switch each off, and the preflight then
@@ -347,7 +349,7 @@ _YAML_STR_TAG = "tag:yaml.org,2002:str"
 _DOUBLE_QUOTE = '"'
 
 
-class _PrettierCompatibleDumper(yaml.SafeDumper):
+class _PrettierCompatibleDumper(_YAML_DUMPER):
     """Writes the quote style Prettier normalises to.
 
     The generated file is a `.yaml` under `charts/`, so the Prettier Check workflow
@@ -612,7 +614,7 @@ def _check_limits(pod_workloads: dict, summed_containers: set) -> None:
     A namespace ResourceQuota on limits.cpu or limits.memory refuses a pod with any
     container that declares no such limit, unless a LimitRange supplies a default. The
     preflight sums an undeclared limit as zero, so it can't see the refusal coming: the
-    install passes the render and the pod is then never admitted (#3847, the console).
+    install passes the render and the pod is then never admitted (#3847).
     Every container the footprint counts has to declare both.
     """
     missing = []
@@ -636,7 +638,7 @@ def _check_limits(pod_workloads: dict, summed_containers: set) -> None:
 
 def _exec_tier_entry() -> dict:
     """One exec-tier replica's footprint, from the exec tier's one-replica golden."""
-    for doc in yaml.safe_load_all(_EXEC_TIER_GOLDEN_MANIFEST.read_text()):
+    for doc in yaml.load_all(_EXEC_TIER_GOLDEN_MANIFEST.read_text(), Loader=_YAML_LOADER):  # noqa: S506 - CSafeLoader with SafeLoader fallback
         if not doc or doc.get(_KIND_FIELD) != _KIND_DEPLOYMENT:
             continue
         if (doc.get(_METADATA_FIELD) or {}).get(_NAME_FIELD) != _EXEC_TIER_WORKLOAD:
@@ -748,7 +750,7 @@ def _extract(golden: pathlib.Path) -> dict:
     if not golden.is_file():
         raise FileNotFoundError(f"Golden manifest missing: {golden}")
 
-    docs = list(yaml.safe_load_all(golden.read_text()))
+    docs = list(yaml.load_all(golden.read_text(), Loader=_YAML_LOADER))  # noqa: S506 - CSafeLoader with SafeLoader fallback
 
     shell_containers = {}
     cred_proxy_containers = {}

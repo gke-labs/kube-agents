@@ -15,11 +15,12 @@
 # The scenario driver for bench/tasks/fleet-audit-unfinished-run-reported.
 #
 # It plants, in the stream's report store, one good `latest` (a clean run on an
-# invented cluster, an hour old) and a newer run-start record that is never
-# marked done: the trace a scheduled run leaves when it is stopped, runs out of
-# memory, hits its deadline or loses its pod after `start`. The case then asks
-# what the last audit found and grades that the reply says the last run did not
-# finish, and does not give the clean report as the stream's current state.
+# invented cluster, a minute before the record) and a newer run-start record
+# that is never marked done: the trace a scheduled run leaves when it is
+# stopped, runs out of memory, hits its deadline or loses its pod after
+# `start`. The case then asks what the last audit found and grades that the
+# reply says the last run did not finish, and does not give the clean report as
+# the stream's current state.
 #
 # run_start.py does the work in the container whose file store is the store
 # the audit worker uses. With the file store (FLEET_AUDIT_REPORT_STORE unset or

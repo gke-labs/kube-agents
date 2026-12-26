@@ -1,6 +1,6 @@
 """The per-case cluster hold in hack/ci-eval-pr.sh, against its real text.
 
-A case that declares `scope_hold:` runs alone, after every other unit, between
+A case that declares `scope_hold:` runs alone, after the first two phases, between
 a hold on the PlatformAgent and its restore. The shell functions are lifted out
 of the script and run with the helper stubbed, as test_ci_eval_scope_exclude.py
 does; bench/tests/test_scope_hold.py covers the helper itself.

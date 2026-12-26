@@ -158,6 +158,8 @@ if TWO_POLLS_BUDGET_MS < MIN_TWO_POLLS_BUDGET_MS:
 
 # The scorer's marker-led reason for a delegation-ceiling repetition (#1874);
 # test_eval_dashboard_classify.py pins the literal against the scorer.
+# The scorer's marker-led reason for a repetition set aside as not independent (#4658).
+NOT_INDEPENDENT_REASON = "KUBE_AGENTS_NOT_INDEPENDENT: the repetition was not independent of an earlier one, so it is set aside rather than graded (cards t_1a2b3c4d, which an earlier run's purge owed, were still on the board when this run started)"
 CEILING_REASON = "KUBE_AGENTS_DELEGATION_CEILING: the harness's delegation wait ran out before any delegated card delivered a result, so the record holds the acknowledgement alone and nothing to grade (delegated tasks did not finish within 2700s: t_2282937f (running))"
 
 
@@ -591,7 +593,7 @@ class RenderedFilesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = render_to(tmp, data, health=health_doc())
             names = sorted(p.name for p in out.iterdir())
-            self.assertEqual(names, ["brief.json", "cases.html", "data.json", "grid.html", "index.html", "nightly.html", "run.html", "trend.html", "trend.json"])
+            self.assertEqual(names, ["brief.json", "cases.html", "data.json", "grid.html", "index.html", "nightly.html", "run.html", "trend.html", "trend.json", "validated.html"])
             brief = json.loads((out / "brief.json").read_text())
             self.assertEqual(brief["health"]["state"], "OUTAGE")
             index = (out / "index.html").read_text()
@@ -1062,6 +1064,59 @@ class BrowserTest(unittest.TestCase):
         self.assertIn("all 3 reps not graded: a forge read failed during grading", page)
         self.assertIn('class="tag storm">forge unavailable<', page)
         self.assertNotIn('class="tag unclear">unexplained<', page)
+
+    def test_a_replayed_case_is_marked_on_the_run_page_and_a_live_one_is_not(self):
+        """`reps[].replay` (SCHEMA.md, EVAL_REPLAY_PRESUBMIT): a case with a
+        served repetition carries the marker with its served requests summed
+        over the repetitions, on its card and in its chip's title; a case
+        whose counts are unavailable says so with the reason and is not
+        called replayed; a case whose requests all went live carries
+        nothing."""
+        data = copy.deepcopy(self.data)
+        run = next(r for r in data["runs"] if r["build_id"] == "2091000000000000563")
+        failing = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[0])
+        failing["reps"][0]["replay"] = {"state": "served", "served_requests": 3, "requests": 4}
+        failing["reps"][1]["replay"] = {"state": "served", "served_requests": 2, "requests": 5}
+        passed = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[1])
+        passed["result"] = "pass"
+        passed["reps"] = [{"n": n, "result": "pass", "reason": None} for n in (1, 2, 3)]
+        passed["reps"][0]["replay"] = {"state": "served", "served_requests": 1, "requests": 6}
+        unknown = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[2])
+        unknown["reps"][0]["replay"] = {"state": "unavailable", "reason": "collection_incomplete"}
+        out = render_to(pathlib.Path(self.tmp.name) / "replay", data, health=health_doc())
+        brief_run = next(r for r in json.loads((out / "brief.json").read_text())["runs"] if r["build"] == "2091000000000000563")
+        cases = {c["case"]: c["replay"] for c in brief_run["cases"]}
+        self.assertEqual(cases[CRASHLOOP_TRIO[0]], {"served": True, "served_requests": 5, "unavailable": []}, "brief.json sums the reps' served requests")
+        self.assertEqual(cases[CRASHLOOP_TRIO[1]], {"served": True, "served_requests": 1, "unavailable": []})
+        page = dom_text(out / "run.html", query="build=2091000000000000563")
+        self.assertIn('<div class="sub replay">↺ 5 requests served from replay</div>', page, "on the failing case's card, summed over its reps")
+        self.assertIn(f'<span title="1 request served from replay">{CRASHLOOP_TRIO[1]} · ↺ replayed</span>', page, "on the passed case's chip")
+        self.assertIn('<div class="sub replay">↺ replay counts unavailable (collection_incomplete)</div>', page)
+        self.assertEqual(page.count("served from replay"), 2, "the third case is not called replayed")
+        plain = dom_text(render_to(pathlib.Path(self.tmp.name) / "live", self.data, health=health_doc()) / "run.html", query="build=2091000000000000563")
+        self.assertNotIn("↺", plain, "a fully live run carries no marker")
+        self.assertNotIn("replay", plain.lower())
+
+    def test_a_case_set_aside_as_not_independent_says_so_on_the_run_page(self):
+        """Dependent reps sit under their own key in `reps` (#4658); the card is
+        tagged and worded as set aside, not as a quota storm or unexplained, and
+        a mix with the ceiling names both kinds."""
+        data = copy.deepcopy(self.data)
+        run = next(r for r in data["runs"] if r["build_id"] == "2091000000000000563")
+        task = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[0])
+        task["result"] = "infra"
+        task["reps"] = [{"n": n, "result": "infra", "reason": NOT_INDEPENDENT_REASON} for n in (1, 2, 3)]
+        mixed = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[1])
+        mixed["result"] = "infra"
+        mixed["reps"] = [{"n": 1, "result": "infra", "reason": NOT_INDEPENDENT_REASON}] + [{"n": n, "result": "infra", "reason": CEILING_REASON} for n in (2, 3)]
+        out = render_to(pathlib.Path(self.tmp.name) / "not-independent", data, health=health_doc())
+        page = dom_text(out / "run.html", query="build=2091000000000000563")
+        self.assertIn("all 3 reps set aside: not independent of an earlier repetition, whose cards reached them", page)
+        self.assertIn('class="tag storm">not independent<', page)
+        self.assertIn("all 3 reps ungraded: 2 at the delegation ceiling, 1 set aside, not independent", page)
+        self.assertNotIn('class="tag storm">quota storm<', page)
+        self.assertNotIn("all 0 reps", page)
+        self.assertNotIn("0 lost before grading", page)
 
     def test_a_forge_and_ceiling_mix_counts_only_the_kinds_it_has(self):
         """No "0 lost before grading" when no repetition was lost to the storm."""

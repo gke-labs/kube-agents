@@ -15,8 +15,10 @@
 # The deployer drops an injected variable this stack does not declare and
 # raises on a task.yaml variable it does not declare, so this file and the
 # `variables:` of each task on this stack are held together:
-# bench/tasks/fleet-audit-chat-report-is-the-report/task.yaml and
-# bench/tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml.
+# bench/tasks/fleet-audit-chat-report-is-the-report/task.yaml,
+# bench/tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml and the
+# other bench/tasks/fleet-audit-scheduled-*-run-files-the-finding/task.yaml
+# cases.
 
 variable "host_cluster_name" {
   type        = string
@@ -90,4 +92,32 @@ variable "unfinished_run_is_a_result" {
   type        = bool
   description = "Whether a fired run that has not ended within run_wait is left to the case's check rather than failing the apply"
   default     = false
+}
+
+# The ai-security case's plant (prebuilt/ai-model-defects' workload), applied
+# on the host cluster before the fire and removed after the stack's own
+# teardown. No seeded-fleet role carries an AI-security defect, and the fleet
+# is read-only from inside a run, so that case has nothing to find without it.
+variable "ai_model_defects" {
+  type        = bool
+  description = "Whether to plant prebuilt/ai-model-defects' workload on the host cluster before the fire"
+  default     = false
+}
+
+variable "ai_model_defects_namespace" {
+  type        = string
+  description = "Namespace the ai_model_defects plant is written in, and torn down with"
+  default     = "eval-ai-sched"
+}
+
+variable "prow_build_id" {
+  type        = string
+  description = "Prow BUILD_ID of the run, labelled on the ai_model_defects plant's namespace"
+  default     = ""
+}
+
+variable "prow_pull_number" {
+  type        = string
+  description = "Pull request number the run belongs to, labelled on the ai_model_defects plant's namespace"
+  default     = ""
 }

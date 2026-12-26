@@ -51,6 +51,7 @@ sys.path.insert(0, str(_HERE))
 from _run_make import run_make  # noqa: E402
 
 REPO_ROOT = _HERE.parent
+ROOT_MAKEFILE = REPO_ROOT / "Makefile"
 OPERATOR_DIR = REPO_ROOT / "k8s-operator"
 OPERATOR_MAKEFILE = OPERATOR_DIR / "Makefile"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
@@ -90,6 +91,8 @@ DOWNLOAD_SOURCES = (
     REPO_ROOT / "deploy" / "docker" / "Dockerfile",
     REPO_ROOT / "deploy" / "sandbox" / "Dockerfile",
     REPO_ROOT / "hack" / "ci-env.sh",
+    REPO_ROOT / "hack" / "install-opentofu.sh",
+    REPO_ROOT / "hack" / "install-terraform.sh",
     WORKFLOWS_DIR / "validate.yml",
 )
 
@@ -224,6 +227,8 @@ ENVTEST_VERSION_DECLARATION = re.compile(r"^%s \?= (.+)$" % ENVTEST_VERSION_VAR,
 #: rather than from a second copy of their own.
 RETRY_ATTEMPTS_VAR = "ENVTEST_DOWNLOAD_ATTEMPTS"
 RETRY_DELAY_VAR = "ENVTEST_RETRY_DELAY_SECONDS"
+TERRAFORM_TEST_INIT_ATTEMPTS_VAR = "TERRAFORM_TEST_INIT_ATTEMPTS"
+TERRAFORM_TEST_RETRY_DELAY_VAR = "TERRAFORM_TEST_RETRY_DELAY_SECONDS"
 RETRY_TUNABLE_DECLARATION = r"^%s \?= (\d+)$"
 
 #: Values `test -ge` accepts and `sleep` refuses: a trailing space and a signed
@@ -292,13 +297,13 @@ MODULE_DOWNLOAD_STEP = "Download the operator module's dependencies"
 #: seam test skips, and with it the test fetches whatever modules are missing.
 SETUP_GO_ACTION = "actions/setup-go@"
 
-#: The commands that run the sweep: the shard jobs' and the agent-image job's.
+#: The commands that run the sweep: the shard jobs' is `make coverage`.
 SWEEP_COMMANDS = (("make", "coverage"), ("make", "test-python"))
 
 #: The jobs known to run the sweep with Go set up. A floor rather than the
 #: list: the walk finds jobs by their setup-go step, and these must be among
 #: them, so a walk that finds nothing cannot pass.
-MODULE_DOWNLOAD_JOBS = ("test-shard", "test-agent-python")
+MODULE_DOWNLOAD_JOBS = ("test-shard",)
 
 #: Stands in for the Go toolchain under the download step. `go mod download`
 #: appends a line to a calls file and fails until that file holds more lines
@@ -525,14 +530,17 @@ def _recipe(target):
     return _make_ok(["-n", target])
 
 
-def _declared_retry_schedule():
-    """(attempts, delay) as k8s-operator/Makefile declares the two retry tunables."""
-    text = OPERATOR_MAKEFILE.read_text()
+def _declared_retry_schedule(
+    makefile=OPERATOR_MAKEFILE,
+    tunables=(RETRY_ATTEMPTS_VAR, RETRY_DELAY_VAR),
+):
+    """(attempts, delay) as `makefile` declares the two retry tunables."""
+    text = makefile.read_text()
     values = []
-    for name in (RETRY_ATTEMPTS_VAR, RETRY_DELAY_VAR):
+    for name in tunables:
         declared = re.search(RETRY_TUNABLE_DECLARATION % name, text, re.MULTILINE)
         if not declared:
-            raise AssertionError("k8s-operator/Makefile must declare %s as a whole number" % name)
+            raise AssertionError("%s must declare %s as a whole number" % (makefile.relative_to(REPO_ROOT), name))
         values.append(int(declared.group(1)))
     return tuple(values)
 
@@ -1175,7 +1183,7 @@ class ShippedDownloadsRetryTest(unittest.TestCase):
         self.assertGreaterEqual(
             len(fetches),
             6,
-            "expected at least the apt key, gh, yq, helm, ci-env helm and shellcheck "
+            "expected at least the apt key, gh, uv, helm, ci-env helm and shellcheck "
             "fetches; a walk finding fewer is matching the wrong shape",
         )
         exempt = [number for number, _, piped in fetches if piped]
@@ -1268,8 +1276,8 @@ class ShippedGitHubReleaseRetryTest(unittest.TestCase):
         ]
         self.assertGreaterEqual(
             len(found),
-            4,
-            "expected at least the gh, yq, leeway and OpenTofu downloads; a walk "
+            1,
+            "expected at least the uv download; a walk "
             "finding fewer is matching the wrong shape",
         )
 
@@ -1638,6 +1646,26 @@ class TerraformFloorInitRetryTest(TerraformInitRetryTest):
 
     STEP = TERRAFORM_FLOOR_STEP
     LEADING = []
+
+
+class TerraformTestInitRetryScheduleTest(unittest.TestCase):
+    """Makefile's `terraform-test` init retry tunables stay aligned with k8s-operator/Makefile's schedule (#9018)."""
+
+    def test_root_makefile_declares_the_same_retry_schedule(self):
+        self.assertEqual(
+            _declared_retry_schedule(
+                ROOT_MAKEFILE,
+                (TERRAFORM_TEST_INIT_ATTEMPTS_VAR, TERRAFORM_TEST_RETRY_DELAY_VAR),
+            ),
+            _declared_retry_schedule(),
+            "Makefile's %s and %s must stay aligned with k8s-operator/Makefile's %s and %s"
+            % (
+                TERRAFORM_TEST_INIT_ATTEMPTS_VAR,
+                TERRAFORM_TEST_RETRY_DELAY_VAR,
+                RETRY_ATTEMPTS_VAR,
+                RETRY_DELAY_VAR,
+            ),
+        )
 
 
 if __name__ == "__main__":

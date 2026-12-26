@@ -4,9 +4,12 @@ temporary repository and Hindsight is a local fake HTTP server.
 A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 """
 
+import ast
+import datetime
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -107,6 +110,12 @@ The node pool is sized for 832Mi of payments requests.
 """
 
 
+GIT_FIXTURE_CONFIG = (
+    ("maintenance.auto", "false"),
+    ("gc.auto", "0"),
+)
+
+
 def sh(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
 
@@ -119,6 +128,8 @@ class Repo:
         self.path = Path(self.tmp.name) / "repo"
         self.path.mkdir()
         sh(self.path, "init", "-q", "-b", "main")
+        for key, value in GIT_FIXTURE_CONFIG:
+            sh(self.path, "config", key, value)
         sh(self.path, "config", "user.email", "t@example.com")
         sh(self.path, "config", "user.name", "t")
         self.write("clusters/prod-eu/payments/checkout.yaml", DEPLOY.format(mem="64Mi"))
@@ -166,6 +177,10 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(out["records"], 2)
 
+    def test_fixture_disables_git_auto_maintenance(self):
+        self.assertEqual(sh(self.r.path, "config", "--local", "--get", "maintenance.auto").strip(), "false")
+        self.assertEqual(sh(self.r.path, "config", "--local", "--get", "gc.auto").strip(), "0")
+
     def test_load_records_and_external_docs_skip_log_md(self):
         self.r.write(".kube-agents/intent.yaml", "paths:\n  - knowledge\n")
         self.r.write("knowledge/log.md", "# History\n\n- Initial records.\n")
@@ -208,6 +223,368 @@ class RecordTests(unittest.TestCase):
         self.assertIn("256Mi", text)
 
 
+PROJECT_LESSON = """---
+type: lesson
+id: LES-2026-020
+title: Checkout crash loop fixed by raising memory
+status: proposed
+repo: acme/project
+role: project
+scope:
+  paths: [apps/checkout/**]
+{sources}---
+
+## Summary
+Checkout crash loop.
+"""
+
+SOURCES_FIXTURE = Path(__file__).resolve().parents[5] / "a2a" / "memory" / "testdata" / "record_sources.json"
+
+
+class ProjectRecordOutcomeTests(unittest.TestCase):
+    """The Python twin of the curator's outcome refusal: an outcome of any
+    kind naming a project record is refused, writes nothing, and a new draft
+    never takes a project record's id."""
+
+    KINDS = ("proposed", "approved", "modified-merged", "resolved-merged",
+             "pr-merged-persists", "refused", "retired")
+
+    def setUp(self):
+        self.r = Repo()
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(
+            sources="sources:\n  - type: pr\n    ref: acme/gitops#297\n"))
+        self.r.commit("docs: a project record (#45)")
+
+    def tearDown(self):
+        self.r.close()
+
+    def _run_outcome(self, **extra):
+        outcome = {"pull_request": "https://github.com/acme/gitops/pull/46",
+                   "title": "Raise checkout memory limit", "merged_at": "2026-12-08T10:00:00Z",
+                   "files": ["clusters/prod-eu/payments/checkout.yaml"],
+                   "root_cause": "Checkout ran out of memory.", "fix": "Raised the limit.",
+                   "prevention": "Keep checkout memory at 512Mi or more."}
+        outcome.update(extra)
+        f = self.r.path.parent / "outcome.json"
+        f.write_text(json.dumps(outcome))
+        return self.r.run("from-outcome", str(f), "--write", "--no-llm")
+
+    def test_every_outcome_kind_naming_a_project_record_is_refused(self):
+        before = (self.r.path / "knowledge/lessons/LES-2026-020-checkout.md").read_text()
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                _, out = self._run_outcome(outcome=kind, id="LES-2026-020")
+                self.assertFalse(out["written"], out)
+                self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        self.assertEqual((self.r.path / "knowledge/lessons/LES-2026-020-checkout.md").read_text(), before)
+        self.assertFalse([p for p in (self.r.path / "knowledge").rglob("LES-2026-020-*") if p.name != "LES-2026-020-checkout.md"])
+
+    def test_a_shared_record_id_is_not_refused(self):
+        _, out = self._run_outcome(outcome="resolved-merged", id="LES-2026-030")
+        self.assertFalse(any("project record" in p for p in out["problems"]), out["problems"])
+
+    EXTERNAL_DOC = """---
+id: LES-2026-021
+title: Checkout project note
+type: lesson
+status: active
+role: project
+sources:
+  - type: pr
+    ref: acme/gitops#297
+---
+
+# Checkout project note
+
+Raise checkout memory.
+"""
+
+    def test_an_external_project_doc_holds_its_id(self):
+        self.r.write("docs/adr/0021-project.md", self.EXTERNAL_DOC)
+        self.r.commit("docs: an external project doc (#47)")
+        docs = [r for r in dm.load_external_doc_records(self.r.path) if r.id == "LES-2026-021"]
+        self.assertEqual([d.role for d in docs], [dm.ROLE_PROJECT], "fixture: the doc should load as project")
+        _, out = self._run_outcome(outcome="refused", id="LES-2026-021")
+        self.assertFalse(out["written"], out)
+        self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        _, out = self._run_outcome(outcome="resolved-merged")
+        self.assertNotIn(out["id"], ("LES-2026-020", "LES-2026-021"))
+
+    def test_a_new_draft_never_takes_a_project_record_id(self):
+        _, out = self._run_outcome(outcome="resolved-merged")
+        self.assertNotEqual(out["id"], "LES-2026-020")
+
+
+class RecordSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.r = Repo()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_sources_agree_with_the_shared_fixture(self):
+        cases = json.loads(SOURCES_FIXTURE.read_text())["cases"]
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(type=c["type"], ref=c["ref"]):
+                self.assertEqual(dm.source_refusal({"type": c["type"], "ref": c["ref"]}), c["want"])
+
+    def test_record_sources_agree_with_the_shared_fixture(self):
+        # Each sources list is read from frontmatter as written, validated and
+        # tagged, as a2a/memory's TestRecordSourcesAgreeWithTheSharedFixture does.
+        cases = json.loads(SOURCES_FIXTURE.read_text())["records"]
+        self.assertGreaterEqual(len(cases), 15)
+        for c in cases:
+            with self.subTest(c["name"]):
+                role = "project" if c["role"] == "project" else "managed"
+                fm = ("id: LES-2026-150\ntype: lesson\nstatus: proposed\ntitle: Checkout crash loop\n"
+                      f"date: \"2026-12-01\"\nrepo: acme/plans\nrole: {role}\nscope:\n  paths: [apps/checkout/**]\n")
+                if "sources" in c:
+                    fm += "sources: " + json.dumps(c["sources"]) + "\n"
+                rec = dm.parse_record("---\n" + fm + "---\n\n## Summary\nx\n", "knowledge/lessons/LES-2026-150.md")
+                got = [e[len("sources: "):] for e in dm.validate_record(rec) if e.startswith("sources: ")]
+                self.assertEqual(got[0] if got else "", c["want"])
+                tags = sorted(t[len("source:"):] for t in rec.tags() if t.startswith("source:"))
+                self.assertEqual(tags, c["tags"])
+                # Written back and read again, the sources are unchanged.
+                again = dm.parse_record(dm.render_record(rec.meta, rec.body), rec.path)
+                self.assertEqual(again.meta.get("sources"), rec.meta.get("sources"))
+
+    def test_a_project_record_needs_sources(self):
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.format(sources=""))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: no-source", out["problems"][path])
+        self.r.write(path, PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+
+    def test_a_project_record_with_a_free_form_source_beside_a_typed_one_is_refused(self):
+        # Project recall serves typed sources alone, so a free-form entry that
+        # a shared record keeps would leave this record validated but never served.
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n  - https://example.com/postmortem\n"))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: unknown-source-type", out["problems"][path])
+
+    def test_validate_project_holds_every_record_to_sources(self):
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.r.run("validate", "--project")
+        self.assertEqual(rc, 1, out)
+        for errs in out["problems"].values():
+            self.assertIn("sources: no-source", errs)
+
+    def test_a_shared_records_okf_sources_validate_and_project_mode_refuses_them(self):
+        # OKF v0.2 lets any entry list free-form sources; a shared record keeps
+        # them, and only validate --project holds it to typed sources alone.
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace(
+            "---\n", "---\nsources:\n  - https://example.com/postmortem\n  - {type: url, ref: https://example.com/x}\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.r.run("validate", "--project")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: unknown-source-type", out["problems"][path])
+
+    def test_project_tags_and_source_types_never_refs(self):
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md",
+                     PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        rec = [r for r in dm.load_records(self.r.path) if r.id == "LES-2026-020"][0]
+        tags = rec.tags()
+        self.assertIn("project:acme/project", tags)
+        self.assertIn("source:pr", tags)
+        self.assertNotIn(dm.SHARED_TAG, tags)
+        self.assertFalse(any("acme/gitops#297" in t for t in tags), tags)
+
+    def _index_calls(self, *index_args):
+        calls = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def __getattr__(self, name):
+                def call(*args, **kwargs):
+                    calls.append((name, args, kwargs))
+                    return {}
+                return call
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            self.r.run("--hindsight-url", "http://127.0.0.1:9", "index", *index_args)
+        self.assertTrue(calls, "control: the shared records should be retained")
+        return repr(calls)
+
+    def test_index_never_retains_a_project_record(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        calls = self._index_calls()
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertIn("LES-2026-001", calls)
+        # --role context stamps every record context, but never a project one.
+        self.assertNotIn("LES-2026-020", self._index_calls("--role", "context"))
+
+    def test_index_deletes_an_earlier_shared_copy_of_a_project_record_whatever_its_status(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        other = {"id": f"okf:{repo_id}:LES-2026-099", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale, other]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        # The project record's proposed copy goes; another proposed document
+        # with no git record is kept, as before.
+        self.assertEqual(deleted, [stale["id"]])
+
+    def test_index_deletes_the_shared_copy_of_an_invalid_project_record(self):
+        # No sources: invalid as a project record, so never retained, but its
+        # id still deletes an earlier shared copy (as SyncRecordsToHindsight).
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(sources=""))
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted, retained = [], []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *a, **_k):
+                retained.append(repr(a))
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(deleted, [stale["id"]])
+        self.assertFalse([r for r in retained if "LES-2026-020" in r], retained)
+
+    def test_an_invalid_project_record_with_a_malformed_id_deletes_nothing(self):
+        self.r.write("knowledge/lessons/ADR-0001-checkout.md",
+                     PROJECT_LESSON.format(sources="").replace("id: LES-2026-020", "id: ADR-0001"))
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:ADR-0001", "tags": ["scope:shared"], "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        self.assertTrue([r for r in dm.load_records(self.r.path) if r.id == "ADR-0001"], "fixture: the record should load")
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(deleted, [])
+
+    def test_a_role_padded_with_python_whitespace_is_project(self):
+        # Go's IsProject trims as str.strip() does (pyStrip); both read this
+        # role as project (TestARoleTrimmedAsPythonTrimsItIsProject).
+        for role in ("\x1cproject", "project\x1f", " Project\t"):
+            with self.subTest(role=repr(role)):
+                rec = dm.Record(path="knowledge/lessons/x.md", meta={"role": role}, body="")
+                self.assertEqual(rec.role, dm.ROLE_PROJECT)
+
+    def test_the_role_key_is_read_in_any_case(self):
+        # Go's decoder matches the key in any case and the spelling that sorts
+        # last wins (TestTheRoleKeyIsReadInAnyCase holds Go to the same table).
+        cases = {
+            "Role: project\n": "project",
+            "ROLE: project\n": "project",
+            "rOlE: project\n": "project",
+            "role: managed\nRole: project\n": "managed",
+            "Role: project\nrole: managed\n": "managed",
+            "ROLE: project\nRole: managed\n": "managed",
+            "Role: managed\nROLE: project\n": "managed",
+            "ROLE: managed\nrOlE: project\n": "project",
+        }
+        for fm, want in cases.items():
+            with self.subTest(fm=fm):
+                rec = dm.parse_record("---\nid: LES-2026-271\ntype: lesson\nstatus: proposed\ntitle: x\n"
+                                      + fm + "---\n\nx\n", "knowledge/lessons/LES-2026-271.md")
+                self.assertEqual(rec.role, want)
+
+    def test_index_never_retains_a_capitalised_role_project_record(self):
+        # In the indexed repository and in an extra one, where a missing role
+        # defaults to context: a Role key counts as naming one.
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.replace("role: project", "Role: project").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        extra = self.r.path.parent / "extra-capital"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").replace("role: project", "Role: project").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertNotIn("LES-2026-021", calls)
+        self.assertIn("LES-2026-001", calls)
+
+    def test_index_never_retains_a_project_record_from_an_extra_repo(self):
+        extra = self.r.path.parent / "extra-project"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-021", calls)
+
+    def test_empty_sources_on_a_shared_record_is_no_sources(self):
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace("---\n", "---\nsources: []\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+
+
 class GuardTests(unittest.TestCase):
     def test_quantities(self):
         self.assertTrue(dm.compare("512Mi", ">=", "256Mi"))
@@ -220,6 +597,213 @@ class GuardTests(unittest.TestCase):
         doc = {"spec": {"containers": [{"name": "side", "x": 1}, {"name": "app", "x": 2}]}}
         self.assertEqual(dm.yaml_get(doc, "spec.containers[name=app].x"), 2)
         self.assertIsNone(dm.yaml_get(doc, "spec.containers[name=nope].x"))
+
+    def test_evaluate_guard_valueless_text_and_yaml_ops_match_okf_guard(self):
+        import okf_guard  # noqa: PLC0415
+
+        plain_deploy = DEPLOY.format(mem="256Mi")
+        host_net_deploy = plain_deploy.replace(
+            "    spec:\n      containers:",
+            "    spec:\n      hostNetwork: true\n      containers:",
+        )
+        cases = [
+            (
+                "text-present",
+                {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "present"},
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": "<text>", "ok": True}],
+            ),
+            (
+                "text-absent",
+                {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "absent"},
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": "<text>", "ok": False}],
+            ),
+            (
+                "yaml-absent-holds",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "absent",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": None, "ok": True}],
+            ),
+            (
+                "yaml-absent-violated",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "absent",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": host_net_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": True, "ok": False}],
+            ),
+            (
+                "yaml-present-holds",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "present",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": host_net_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": True, "ok": True}],
+            ),
+            (
+                "yaml-present-violated",
+                {
+                    "file": "clusters/*/payments/checkout.yaml",
+                    "path": "spec.template.spec.hostNetwork",
+                    "op": "present",
+                },
+                {"clusters/prod-eu/payments/checkout.yaml": plain_deploy},
+                [{"file": "clusters/prod-eu/payments/checkout.yaml", "actual": None, "ok": False}],
+            ),
+        ]
+        for label, expect, files, want in cases:
+            with self.subTest(case=label):
+                got_dm = dm.evaluate_guard(expect, files)
+                got_okf = okf_guard.evaluate_guard(expect, files)
+                self.assertEqual(got_dm, want)
+                self.assertEqual(got_dm, got_okf)
+
+    def test_guard_passes_on_head_accepts_valueless_ops(self):
+        repo = Repo()
+        self.addCleanup(repo.close)
+        self.assertTrue(
+            dm._guard_passes_on_head(
+                repo.path,
+                {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "$text", "op": "present"}},
+                [],
+            )
+        )
+        self.assertTrue(
+            dm._guard_passes_on_head(
+                repo.path,
+                {
+                    "expect": {
+                        "file": "clusters/*/payments/checkout.yaml",
+                        "path": "spec.template.spec.hostNetwork",
+                        "op": "absent",
+                    }
+                },
+                [],
+            )
+        )
+        self.assertFalse(
+            dm._guard_passes_on_head(
+                repo.path,
+                {
+                    "expect": {
+                        "file": "clusters/*/payments/checkout.yaml",
+                        "path": "spec.template.spec.hostNetwork",
+                        "op": "present",
+                    }
+                },
+                [],
+            )
+        )
+        self.assertFalse(
+            dm._guard_passes_on_head(
+                repo.path,
+                {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": "=="}},
+                [],
+            )
+        )
+
+    def test_valueless_value_requiring_ops_fail_closed_and_falsy_values_hold(self):
+        plain_deploy = DEPLOY.format(mem="256Mi")
+        files = {"clusters/prod-eu/payments/checkout.yaml": plain_deploy}
+
+        # Direct compare() fails closed when expected is None for value-requiring ops.
+        for op in ("!=", "==", "regex", ">=", ">", "<=", "<"):
+            with self.subTest(direct_op=op):
+                self.assertFalse(dm.compare("None", op, None))
+                self.assertFalse(dm.compare(3, op, None))
+
+        # evaluate_guard fails closed on omitted or None value for value-requiring ops (both $text and YAML).
+        for op in ("!=", "==", "regex"):
+            for path_expr in ("$text", "spec.replicas"):
+                for extra in ({}, {"value": None}):
+                    with self.subTest(op=op, path=path_expr, extra=extra):
+                        exp = {"file": "clusters/*/payments/checkout.yaml", "path": path_expr, "op": op, **extra}
+                        res = dm.evaluate_guard(exp, files)
+                        self.assertEqual(len(res), 1)
+                        self.assertFalse(res[0]["ok"])
+
+        def _rec(expect):
+            return dm.Record(
+                path="knowledge/decisions/DEC-2026-099.md",
+                meta={
+                    "type": "decision",
+                    "id": "DEC-2026-099",
+                    "title": "Guard validation test",
+                    "status": "active",
+                    "scope": {"paths": ["clusters/*/payments/checkout.yaml"]},
+                    "guard": {"rule": "test", "severity": "block", "expect": expect},
+                },
+                body="",
+            )
+
+        # validate_record rejects omitted or None value for value-requiring ops.
+        for op in ("!=", "==", "regex"):
+            for extra in ({}, {"value": None}):
+                with self.subTest(validate_op=op, extra=extra):
+                    errs = dm.validate_record(
+                        _rec({"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": op, **extra})
+                    )
+                    self.assertIn("guard.expect needs file, path, op, value", errs)
+
+        # validate_record omits 'value' from the missing-fields error for valueless ops.
+        missing_path_errs = dm.validate_record(
+            _rec({"file": "clusters/*/payments/checkout.yaml", "op": "absent"})
+        )
+        self.assertIn("guard.expect needs file, path, op", missing_path_errs)
+
+        # validate_record rejects non-string or blank file/path.
+        bad_file_errs = dm.validate_record(
+            _rec({"file": ["clusters/*/payments/checkout.yaml"], "path": "spec.replicas", "op": "absent"})
+        )
+        self.assertIn("guard.expect.file must be a non-empty string", bad_file_errs)
+        bad_path_errs = dm.validate_record(
+            _rec({"file": "clusters/*/payments/checkout.yaml", "path": "  ", "op": "absent"})
+        )
+        self.assertIn("guard.expect.path must be a non-empty string", bad_path_errs)
+
+        # Explicit falsy values (0, False, "") remain valid and pass evaluation.
+        falsy_manifest = (
+            "apiVersion: apps/v1\n"
+            "kind: Deployment\n"
+            "metadata:\n"
+            "  name: checkout\n"
+            "  namespace: payments\n"
+            "spec:\n"
+            "  replicas: 0\n"
+            "  paused: false\n"
+            "  note: \"\"\n"
+        )
+        repo = Repo()
+        self.addCleanup(repo.close)
+        repo.write("clusters/prod-eu/payments/falsy.yaml", falsy_manifest)
+        repo.commit("test: add falsy-value manifest")
+        for path_expr, val in (("spec.replicas", 0), ("spec.paused", False), ("spec.note", "")):
+            with self.subTest(falsy_path=path_expr, val=val):
+                exp = {"file": "clusters/*/payments/falsy.yaml", "path": path_expr, "op": "==", "value": val}
+                self.assertEqual(dm.validate_record(_rec(exp)), [])
+                self.assertTrue(dm.evaluate_guard(exp, {"clusters/prod-eu/payments/falsy.yaml": falsy_manifest})[0]["ok"])
+                self.assertTrue(dm._guard_passes_on_head(repo.path, {"expect": exp}, []))
+
+        # _guard_passes_on_head rejects omitted or None value on value-requiring ops (incl. != and regex).
+        for op in ("!=", "==", "regex"):
+            for extra in ({}, {"value": None}):
+                with self.subTest(head_op=op, extra=extra):
+                    self.assertFalse(
+                        dm._guard_passes_on_head(
+                            repo.path,
+                            {"expect": {"file": "clusters/*/payments/checkout.yaml", "path": "spec.replicas", "op": op, **extra}},
+                            [],
+                        )
+                    )
 
 
 class CheckTests(unittest.TestCase):
@@ -296,6 +880,67 @@ class CheckTests(unittest.TestCase):
         rc, out = self.r.run("check", "--base", "main")
         self.assertEqual([f["id"] for f in out["findings"]], ["DEC-2026-001"])
 
+    def test_valueless_text_and_yaml_guards_validate_and_check(self):
+        sh(self.r.path, "checkout", "-q", "main")
+        self.r.write(
+            "knowledge/decisions/DEC-2026-004-checkout-text-present.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-004\n"
+            "title: Keep checkout manifest present\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: checkout manifest text must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: \"$text\"\n"
+            "    op: present\n"
+            "---\n\nKeep the checkout manifest.\n",
+        )
+        self.r.write(
+            "knowledge/decisions/DEC-2026-005-no-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-005\n"
+            "title: Forbid hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "---\n\nNever enable hostNetwork on checkout.\n",
+        )
+        self.r.commit("knowledge: add valueless text and yaml guards")
+        rc, val = self.r.run("validate")
+        self.assertEqual(rc, 0, val)
+
+        sh(self.r.path, "checkout", "-q", "-b", "enable-host-net")
+        self.r.write(
+            "clusters/prod-eu/payments/checkout.yaml",
+            DEPLOY.format(mem="256Mi").replace(
+                "    spec:\n      containers:",
+                "    spec:\n      hostNetwork: true\n      containers:",
+            ),
+        )
+        self.r.commit("chore: enable hostNetwork on checkout")
+        rc, out = self.r.run("check", "--base", "main")
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["verdict"], "block")
+        by_id = {f["id"]: f for f in out["findings"]}
+        self.assertEqual(by_id["DEC-2026-004"]["verdict"], "consistent")
+        self.assertEqual(by_id["DEC-2026-005"]["verdict"], "violates")
+        self.assertEqual(by_id["DEC-2026-005"]["severity"], "block")
+
 
 class WhyAndOutcomeTests(unittest.TestCase):
     def setUp(self):
@@ -335,8 +980,13 @@ class WhyAndOutcomeTests(unittest.TestCase):
     def test_why_resolves_repo_slug_via_vcs_root(self):
         import shutil
         vcs_root = self.r.path.parent / "vcs_root"
+        vcs_root.mkdir(parents=True, exist_ok=True)
         checkout = vcs_root / "github__acme__gitops__main"
-        shutil.copytree(self.r.path, checkout)
+        clone_cmd = ["git", "clone", "-q", "--local"]
+        for key, value in GIT_FIXTURE_CONFIG:
+            clone_cmd.extend(["-c", f"{key}={value}"])
+        clone_cmd.extend([str(self.r.path), str(checkout)])
+        subprocess.run(clone_cmd, check=True, capture_output=True, text=True)
         old_env = os.environ.get("KUBE_AGENTS_VCS_ROOT")
         os.environ["KUBE_AGENTS_VCS_ROOT"] = str(vcs_root)
         try:
@@ -577,6 +1227,179 @@ class DreamTests(unittest.TestCase):
         self.r.commit("payments: quota moved to fleet/ (#90)")
         rc, out = self.r.run("dream")
         self.assertEqual(out["obsolete"][0]["id"], "DEC-2026-001")
+
+    def test_dream_handles_valueless_guards_and_conflicts(self):
+        self.r.write(
+            "knowledge/decisions/DEC-2026-004-checkout-text-present.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-004\n"
+            "title: Keep checkout manifest present\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: checkout manifest text must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: \"$text\"\n"
+            "    op: present\n"
+            "---\n\nKeep checkout manifest.\n",
+        )
+        self.r.write(
+            "knowledge/decisions/DEC-2026-005-no-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-005\n"
+            "title: Forbid hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-12\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "---\n\nNever enable hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add valueless active guards")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertIn("DEC-2026-004", out["verified"])
+        self.assertIn("DEC-2026-005", out["verified"])
+        self.assertEqual(out["conflicts"], [])
+        self.assertTrue(out["silent"], out)
+
+        # A second active record with op: absent and an explicit value: true has the same semantics.
+        self.r.write(
+            "knowledge/decisions/DEC-2026-006-no-host-network-explicit-val.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-006\n"
+            "title: Forbid hostNetwork with explicit boolean value\n"
+            "status: active\n"
+            "date: 2026-09-13\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be absent.\n"
+            "  severity: block\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: absent\n"
+            "    value: true\n"
+            "---\n\nNever enable hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add equivalent explicit-value absent guard")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["conflicts"], [])
+
+        # A contradicting valueless guard (op: present vs op: absent) is flagged cleanly without KeyError.
+        self.r.write(
+            "knowledge/decisions/DEC-2026-007-require-host-network.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-007\n"
+            "title: Require hostNetwork on checkout\n"
+            "status: active\n"
+            "date: 2026-09-14\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: hostNetwork must be present.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.template.spec.hostNetwork\n"
+            "    op: present\n"
+            "---\n\nRequire hostNetwork.\n",
+        )
+        self.r.commit("knowledge: add conflicting valueless present guard")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out["conflicts"]), 1)
+        by_id = {r["id"]: r["expect"] for r in out["conflicts"][0]["records"]}
+        self.assertEqual(by_id["DEC-2026-005"], "absent")
+        self.assertEqual(by_id["DEC-2026-006"], "absent")
+        self.assertEqual(by_id["DEC-2026-007"], "present")
+        self.assertEqual(dm._format_expect({"op": "present", "value": False}), "present")
+        self.assertEqual(dm._format_expect({"op": "==", "value": 0}), "== 0")
+        self.assertFalse(out["silent"])
+
+    def test_dream_skips_invalid_and_valueless_malformed_guards(self):
+        # 1. Invalid active record with unhashable list guard.expect.file
+        self.r.write(
+            "knowledge/decisions/DEC-2026-008-list-file.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-008\n"
+            "title: Malformed list file guard\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: malformed file list.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file:\n"
+            "      - \"clusters/*/payments/checkout.yaml\"\n"
+            "    path: spec.replicas\n"
+            "    op: absent\n"
+            "---\n\nMalformed list file.\n",
+        )
+        # 2. Invalid active record with op: == omitting value on same (file, path) as DEC-2026-001
+        self.r.write(
+            "knowledge/decisions/DEC-2026-009-missing-val-eq.md",
+            "---\n"
+            "type: decision\n"
+            "id: DEC-2026-009\n"
+            "title: Malformed eq guard without value\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/quota.yaml\"]\n"
+            "guard:\n"
+            "  rule: missing value on eq.\n"
+            "  severity: warn\n"
+            "  expect:\n"
+            "    file: \"clusters/*/payments/quota.yaml\"\n"
+            "    path: 'spec.hard.requests\\.memory'\n"
+            "    op: \"==\"\n"
+            "---\n\nMissing value.\n",
+        )
+        # 3. Lesson with malformed non-dict guard.expect
+        self.r.write(
+            "knowledge/lessons/LES-2026-010-non-dict-expect.md",
+            "---\n"
+            "type: lesson\n"
+            "id: LES-2026-010\n"
+            "title: Malformed non-dict expect\n"
+            "status: active\n"
+            "date: 2026-09-15\n"
+            "scope:\n"
+            "  paths: [\"clusters/*/payments/checkout.yaml\"]\n"
+            "guard:\n"
+            "  rule: malformed expect.\n"
+            "  severity: warn\n"
+            "  expect: not-a-mapping\n"
+            "evidence:\n"
+            "  pull_request: https://github.com/acme/gitops/pull/99\n"
+            "---\n\nMalformed expect.\n",
+        )
+        self.r.commit("knowledge: add malformed records")
+        rc, out = self.r.run("dream")
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(out["verified"]), ["DEC-2026-001", "LES-2026-001"])
+        self.assertEqual(out["conflicts"], [])
+        self.assertTrue(out["silent"], out)
 
 
 class FakeHindsight(BaseHTTPRequestHandler):
@@ -1125,6 +1948,50 @@ class IndexTests(unittest.TestCase):
         )
 
 
+class FakeClock:
+    """Stands in for decision_memory's ``time`` module; ``monotonic`` reads ``now``."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+
+class FakeVcsClient:
+    """Answers the vcs_client verbs bootstrap's walk sends, and records them.
+
+    With a ``clock``, each ``proposal-view`` moves it on by ``view_seconds``.
+    """
+
+    def __init__(self, proposals, clock=None, view_seconds=0):
+        self.proposals = proposals
+        self.clock = clock
+        self.view_seconds = view_seconds
+        self.calls = []
+
+    def forge(self, verb, payload, repository=None, **_):
+        self.calls.append((verb, payload))
+        if verb == "proposal-list":
+            return {"proposals": self.proposals, "truncated": False}
+        if verb == "issue-list":
+            return {"issues": []}
+        if verb == "proposal-view":
+            if self.clock is not None:
+                self.clock.now += self.view_seconds
+            return {"comments": [{"author": "reviewer", "body": "Rejected: over the ceiling."}], "diff": ""}
+        if verb == "identity":
+            return {"identity": {"canWrite": True}}
+        raise AssertionError(f"unexpected verb {verb}")
+
+    def viewed(self):
+        return [payload["number"] for verb, payload in self.calls if verb == "proposal-view"]
+
+
+def days_ago(days):
+    return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+
+
 class MultiForgeTests(unittest.TestCase):
     def setUp(self):
         self.r = Repo()
@@ -1246,6 +2113,46 @@ class MultiForgeTests(unittest.TestCase):
         self.assertIn("clusters/prod-eu/payments/namespace-quota.yaml", dec.scope["paths"])
         self.assertEqual(dec.guard["severity"], "warn")
         self.assertIn("!15", str(dec.evidence.get("breaking_pr", "")))
+
+    def test_bootstrap_views_no_closed_proposal_outside_since(self):
+        forge = FakeVcsClient([
+            {"number": 1, "title": "feat: raise the quota", "state": "closed", "created": days_ago(3 * 365), "body": ""},
+            {"number": 2, "title": "feat: raise the quota again", "state": "closed", "created": days_ago(30), "body": ""},
+            {"number": 3, "title": "feat: an undated proposal", "state": "closed", "body": ""},
+        ])
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge):
+            rc, out = self.r.run("bootstrap", "--github-repo", "acme/gitops", "--since", "2y", "--no-llm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.viewed(), [2, 3])
+        self.assertEqual(out["prs_scanned"], 2)
+        self.assertEqual(out["triage"]["routine"], 2)
+
+    def test_walk_lists_every_proposal_and_views_none_past_its_deadline(self):
+        forge = FakeVcsClient([
+            {"number": 2, "title": "feat: raise the quota", "state": "closed", "created": days_ago(30), "body": ""},
+        ])
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge):
+            prs, issues = dm._vcs_fetch_all(self.r.path, "acme/gitops", deadline=float("-inf"))
+        self.assertEqual(forge.viewed(), [])
+        self.assertEqual([p["number"] for p in prs], [2])
+        self.assertEqual(issues, [])
+
+    def test_bootstrap_stops_viewing_and_recording_at_one_deadline(self):
+        clock = FakeClock()
+        forge = FakeVcsClient(
+            [
+                {"number": 2, "title": "feat: raise the quota", "state": "closed", "created": days_ago(30), "body": ""},
+                {"number": 3, "title": "feat: raise the quota again", "state": "closed", "created": days_ago(20), "body": ""},
+            ],
+            clock=clock,
+            view_seconds=61,
+        )
+        with mock.patch.object(dm, "_load_vcs_client", return_value=forge), mock.patch.object(dm, "time", clock):
+            rc, out = self.r.run("bootstrap", "--github-repo", "acme/gitops", "--budget-minutes", "1", "--no-llm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(forge.viewed(), [2])
+        self.assertEqual(out["prs_scanned"], 2)
+        self.assertEqual(out["triage"], {"revert-lesson": 0, "decision": 0, "superseded": 0, "routine": 0})
 
 
 class FakeLLM(BaseHTTPRequestHandler):
@@ -1939,5 +2846,237 @@ class LiveHindsightTests(unittest.TestCase):
             r.close()
 
 
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The recall filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = dm._neutralize_untrusted_memory(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(dm._neutralize_untrusted_memory(text), text)
+
+    def test_the_list_for_a_tree_with_no_shared_module_is_the_shared_list(self):
+        # The script holds a copy of the shared list for a tree where the shared module cannot be
+        # imported. Both are read as source, so the test does not depend on which one is in use.
+        script = Path(dm.__file__).resolve()
+        shared = script.parents[3] / "scripts" / "untrusted_text.py"
+
+        def assigned(tree, name):
+            return [
+                ast.literal_eval(node.value)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name
+                and isinstance(node.value, ast.Tuple)
+            ]
+
+        copies = assigned(ast.parse(script.read_text(encoding="utf-8")), "_SHARED_PROMPT_DELIMITER_TOKENS")
+        sources = assigned(ast.parse(shared.read_text(encoding="utf-8")), "LLM_PROMPT_DELIMITER_TOKENS")
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies, sources)
+
+
+class CuratorOffRecallTests(unittest.TestCase):
+    """#9199: recall calls the curator over the bus only when the operator rendered it.
+
+    The bus grants the agent `curator recall` only with A2A_CURATOR=true, which is when the
+    operator sets A2A_CURATOR_ENABLED=true on the agent container. Without it the call is
+    refused, logged as a violation, and waited out (CURATOR_RECALL_SUBPROC_TIMEOUT_SECONDS)
+    before the HTTP recall that answers anyway.
+    """
+
+    PAYLOAD = json.dumps({"results": [{"text": "from the curator", "document_id": "okf:DEC-2026-001", "tags": []}]})
+
+    def _recall(self, env):
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(dm.shutil, "which", return_value="/usr/local/bin/curator"), \
+             mock.patch.object(dm.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=self.PAYLOAD)) as run, \
+             mock.patch.object(dm.Hindsight, "_req", return_value={"results": []}) as req:
+            hits = dm.Hindsight("http://hindsight:8888").recall("quota on payments")
+        return hits, run, req
+
+    def test_with_the_curator_off_recall_goes_straight_to_http(self):
+        for env in ({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": ""}, {"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "false"}):
+            with self.subTest(env=env):
+                hits, run, req = self._recall(env)
+                run.assert_not_called()
+                req.assert_called_once()
+                self.assertEqual(req.call_args.args[:2], ("POST", "/memories/recall"))
+                self.assertEqual(hits, [])
+
+    def test_with_the_curator_on_recall_asks_the_curator_first(self):
+        hits, run, req = self._recall({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "true"})
+        self.assertEqual(run.call_args.args[0][:2], ["/usr/local/bin/curator", "recall"])
+        req.assert_not_called()
+        self.assertEqual(len(hits), 1)
+
+    def test_without_the_bus_recall_is_http_whatever_the_curator(self):
+        with mock.patch.dict(os.environ, {"A2A_CURATOR_ENABLED": "true"}, clear=False):
+            os.environ.pop("NATS_URL", None)
+            hits, run, req = self._recall({})
+        run.assert_not_called()
+        req.assert_called_once()
+
+    def test_the_signal_is_the_one_the_operator_sets(self):
+        # The operator writes the name and value (k8s-operator, a2aCuratorAgentEnv); a rename on
+        # either side would turn every curator-on install's recall to HTTP-only without a failure.
+        # This script can't import the scan gate's copy, so it pins its own.
+        go = (Path(__file__).resolve().parents[5] / "k8s-operator" / "internal" / "controller"
+              / "platformagent_a2a_curator.go").read_text(encoding="utf-8")
+        name = re.search(r'a2aCuratorAgentEnvVar\s*=\s*"([^"]+)"', go)
+        value = re.search(r'a2aCuratorAgentEnvValue\s*=\s*"([^"]+)"', go)
+        self.assertIsNotNone(name, "a2aCuratorAgentEnvVar moved or changed shape")
+        self.assertIsNotNone(value, "a2aCuratorAgentEnvValue moved or changed shape")
+        self.assertEqual((dm.CURATOR_DEPLOYED_ENV, dm.CURATOR_DEPLOYED_VALUE), (name.group(1), value.group(1)))
+
+    def test_check_semantic_makes_no_bus_call_with_the_curator_off(self):
+        """`check --semantic` reaches recall through semantic_related; with the curator off it
+        asks Hindsight over HTTP and nothing else."""
+        with mock.patch.dict(os.environ, {"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": ""}, clear=False), \
+             mock.patch.object(dm.shutil, "which", return_value="/usr/local/bin/curator"), \
+             mock.patch.object(dm.subprocess, "run") as run, \
+             mock.patch.object(dm.Hindsight, "_req", return_value={"results": []}) as req:
+            dm.semantic_related(dm.Hindsight("http://hindsight:8888"), "Changes to: clusters/a.yaml", exclude=[])
+        run.assert_not_called()
+        self.assertEqual(req.call_args.args[:2], ("POST", "/memories/recall"))
+
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
+    """tests/data/plan_records.json, which the curator runs too
+    (a2a/memory/plan_test.go): validate passes a file in a plan directory
+    exactly when the curator would index it."""
+
+    @staticmethod
+    def _rows():
+        path = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_records.json"
+        return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+    def _validate(self, text, project):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", *(["--project"] if project else [])])
+            return rc, json.loads(buf.getvalue())
+
+    def test_every_row(self):
+        rows = self._rows()
+        self.assertGreater(len(rows), 40)
+        for row in rows:
+            with self.subTest(row=row["name"]):
+                rc, out = self._validate(row["text"], row["project"])
+                self.assertEqual(out["records"], 1, out)
+                self.assertEqual(rc == 0, row["valid"], out)
+
+    def test_a_plan_outside_a_plan_directory_is_not_read_as_one(self):
+        # The shared loaders skip a plan, as the curator's do; only the plan
+        # directories are read for one.
+        with tempfile.TemporaryDirectory() as tmp:
+            decision_dir = Path(tmp) / "knowledge" / "decision"
+            decision_dir.mkdir(parents=True)
+            (decision_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm.load_records(Path(tmp)), [])
+            self.assertEqual(dm.load_plan_records(Path(tmp)), [])
+
+    def test_one_root_spelled_two_ways_reads_each_plan_once(self):
+        # ./knowledge, knowledge and knowledge// are one directory to the
+        # curator (filepath.Join cleans them), so validate reads each plan
+        # once and reports no duplicate id.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(
+                "paths: [./knowledge, knowledge, knowledge//]\n", encoding="utf-8")
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["knowledge/plan", "knowledge/plans"])
+            self.assertEqual([r.path for r in dm.load_plan_records(Path(tmp))], ["knowledge/plan/PLN-2026-014.md"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual((rc, out["records"]), (0, 1), out)
+
+    def test_a_plan_renders_its_intent_and_phases_for_the_index(self):
+        # The same text plan_test.go pins for RenderForIndex.
+        want = (
+            "PLN-2026-014 (plan, active, 2026-12-12): Roll the checkout-api liveness fix to prod\n"
+            "Intent: Stop checkout-api's warm-up crash loop in prod without a second outage.\n"
+            "Phase 1, staging (approved): pr-merged acme/gitops#310; quiet-for 7 days, cites acme/gitops#301\n"
+            "Phase 2, prod (not approved): pr-merged acme/gitops#311\n"
+            "\n"
+            "Why the phases are ordered this way, the rollback, and what done means."
+        )
+        rec = dm.parse_record(self._rows()[0]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(rec.render_for_index(), want)
+
+    def test_plan_record_dirs_match_the_shared_rows(self):
+        # tests/data/plan_record_dirs.json, which the curator's planRecordDirs
+        # runs too (plan_test.go), so validate checks the directories the
+        # curator indexes for every intent.yaml spelling.
+        table = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_record_dirs.json"
+        rows = json.loads(table.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(rows), 10)
+        for row in rows:
+            with self.subTest(row["name"]), tempfile.TemporaryDirectory() as tmp:
+                if row["intent"] is not None:
+                    (Path(tmp) / ".kube-agents").mkdir()
+                    (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(row["intent"], encoding="utf-8")
+                self.assertEqual(dm._plan_record_dirs(Path(tmp)), row["dirs"])
+
+    def test_a_huge_quiet_for_days_is_refused_not_a_crash(self):
+        # An unquoted integer past float's range reads as a Python int;
+        # validate reports it as out of range instead of raising.
+        text = self._rows()[0]["text"].replace("days: 7", "days: " + "9" * 400, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("whole number from 1 to 365", out)
+            # Rendering it for the index doesn't raise either.
+            self.assertIn("quiet-for 0 days", dm.parse_record(text, "x").render_for_index())
+
+    def test_an_intent_yaml_root_moves_the_plan_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text("paths: [docs/memory/decisions]\n", encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["docs/memory/plan", "docs/memory/plans"])

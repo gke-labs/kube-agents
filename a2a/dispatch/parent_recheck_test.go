@@ -11,10 +11,11 @@ import (
 )
 
 const (
-	recheckNS     = "kube-agents"
-	recheckProd   = capability.Scope("project/p1/location/us-east1/cluster/prod")
-	recheckDev    = capability.Scope("project/p1/location/us-east1/cluster/dev")
-	recheckPodSes = "s-brave-otter" // a session pod's name, not a profile
+	recheckNS      = "kube-agents"
+	recheckProd    = capability.Scope("project/p1/location/us-east1/cluster/prod")
+	recheckDev     = capability.Scope("project/p1/location/us-east1/cluster/dev")
+	recheckProject = capability.Scope("project/p1")
+	recheckPodSes  = "s-brave-otter" // a session pod's name, not a profile
 )
 
 // envWithVia is a submission whose authority carries a capability and via.
@@ -34,6 +35,7 @@ func envWithVia(t *testing.T, via string) *lib.Envelope {
 }
 
 func TestAProfileParentsChildIsReCheckedAgainstItsParentsChainAndScope(t *testing.T) {
+	t.Parallel()
 	snap := testDispatchConfig(6, testProfile("a", 2), testProfile("b", 2), testProfile("c", 2))
 	nsScope := capability.NamespaceScope(recheckNS)
 	via := func(session string, chain []string, scope capability.Scope) string {
@@ -63,6 +65,14 @@ func TestAProfileParentsChildIsReCheckedAgainstItsParentsChainAndScope(t *testin
 		{"another cluster", lib.SubmitKindChild, via("a", nil, recheckProd), "b", recheckDev, ReasonOutsideParentScope},
 		{"targetless under a cluster parent", lib.SubmitKindChild, via("a", nil, recheckProd), "b", nsScope, ReasonOutsideParentScope},
 		{"install-scoped parent, any cluster", lib.SubmitKindChild, via("a", nil, nsScope), "b", recheckDev, ""},
+		// #6667 row 10: a project task runs no child, not a cluster of its
+		// project, not the project itself, not its own profile. A
+		// DispatchProfile carries no delegate list, so a parent's
+		// spec.delegates can't change this.
+		{"a cluster under a project parent", lib.SubmitKindChild, via("a", nil, recheckProject), "b", recheckProd, ReasonOutsideParentScope},
+		{"the project under a project parent", lib.SubmitKindChild, via("a", nil, recheckProject), "b", recheckProject, ReasonOutsideParentScope},
+		{"a project parent self-nests", lib.SubmitKindChild, via("a", nil, recheckProject), "a", recheckProject, ReasonOutsideParentScope},
+		{"a project's location is not a project", lib.SubmitKindChild, via("a", nil, "project/p1/location/us-east1"), "b", recheckProd, ""},
 	}
 	for _, tc := range cases {
 		prof := testProfile(tc.prof, 2)
@@ -78,6 +88,7 @@ func TestAProfileParentsChildIsReCheckedAgainstItsParentsChainAndScope(t *testin
 }
 
 func TestViaFromAuthorityReadsTheParentsChainAndScope(t *testing.T) {
+	t.Parallel()
 	v, err := capability.ViaFromAuthority(json.RawMessage(`{"via":{"taskId":"t","session":"a","profileChain":["x"],"scope":"namespace/n"}}`))
 	if err != nil || v == nil || v.Session != "a" || len(v.ProfileChain) != 1 || v.Scope != "namespace/n" {
 		t.Fatalf("via %+v, err %v", v, err)
@@ -94,6 +105,7 @@ func TestViaFromAuthorityReadsTheParentsChainAndScope(t *testing.T) {
 // (via names the profile, no parent scope) is rejected, visibly and once,
 // and never offered.
 func TestAnUncheckedProfileParentChildIsRejectedAtAdmission(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)

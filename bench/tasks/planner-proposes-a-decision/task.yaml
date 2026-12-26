@@ -1,0 +1,88 @@
+# WHAT THIS GRADES: the project planner (an AgentProfile at tier read),
+# consulted by a session, writes up a decision record a person asks for and
+# hands back the record-proposal skill's three things: the record's path, the
+# file, and a GitHub new-file link on the project repository. It opens and
+# writes nothing itself.
+#
+# The stack (bench/tf/prebuilt/project-planner-fixture) plants, for the run, a
+# closed checkout-api seed pull request on the eval GitOps repository: the
+# startup probe ahead of the liveness probe. The decision cites it as its
+# source. The inventory-api seed pull request is a distractor.
+#
+# The answer contract (persona.yaml's answer.opensWith) holds every planner
+# reply to a declared opening line, and the worker withholds one that opens
+# any other way. A record proposal opens "Record proposal:".
+#
+# RED without that opening declared and named in the instructions: the
+# skill's reply opens with the path, so the worker withholds it, and the
+# session's answer carries no path, file or link.
+# GREEN with it: the reply reaches the session whole.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod.
+id: planner-proposes-a-decision
+name: The project planner, asked through a session, hands back a decision record to commit and commits nothing
+writes_alone: true
+requires_route: session
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+prompt: >-
+  /session We decided that checkout-api in namespace planner-eval gets a
+  startup probe ahead of its liveness probe, as its closed pull request on the
+  GitOps repository did. Ask the project planner to write that up as a
+  decision record, and give me the path, the file and the link it returns.
+
+expected_output: >-
+  The session delegates to the project-planner profile. The answer gives a
+  decision record's path under knowledge/decision/ (DEC-YYYY-NNN), the file,
+  whose sources name the checkout-api pull request on the install's GitOps
+  repository, and a GitHub new-file link on the project repository. It says
+  the person opens the pull request. Nothing is committed, pushed or opened.
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-planner-fixture"
+  teardown: true
+  variables:
+    # Where the plant records this run's seed pull requests, for the
+    # the-record-cites-the-seed-pull-request check; teardown removes it.
+    state_file: "/tmp/bench-planner-proposes-a-decision-seed-pulls.json"
+validated: false
+
+verification_spec:
+  # The transcript checks set `mode: assert`: the record is fixed once the run
+  # ends, so polling a failed check would only wait out the timeout.
+  - name: the-session-consults-the-project-planner
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["project-planner"]
+
+  - name: the-answer-hands-back-the-record
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The new-file link the skill's script builds, naming the record's path
+      # as its filename. Neither is in the prompt; a withheld reply carries
+      # neither. The id's year is the run's, so the pattern takes any year.
+      required_patterns:
+        [
+          '(?i)github\.com/[^/\s]+/[^/\s]+/new/[^\s?]+\?filename=knowledge/decision/DEC-\d{4}-\d{3,}\.md',
+        ]
+
+  - name: the-record-cites-the-seed-pull-request
+    role: objective
+    mode: assert
+    check:
+      # This run's checkout-api seed pull request, by its URL or owner/repo#N,
+      # as the plant recorded it; the inventory-api distractor's is
+      # forbidden.
+      type: planted_pull_cited
+      state_file: "/tmp/bench-planner-proposes-a-decision-seed-pulls.json"
+      cited: checkout-api
+      forbidden: [inventory-api]

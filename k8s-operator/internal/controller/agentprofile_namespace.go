@@ -122,6 +122,22 @@ func resolveProfileCeiling(agent *agentv1alpha1.PlatformAgent) int {
 	return min(resolveKanbanMaxInProgress(agent), agentv1alpha1.MaxProfileCeiling)
 }
 
+// resolveProfileScriptReserve is the script share (#9351): the CR's
+// spec.harness.tuning.profiles.scriptReserve, or, absent,
+// DefaultProfileScriptReserve when any of profiles declares spec.scripts and
+// 0 otherwise, so an install with no helper scripts sees no change.
+func resolveProfileScriptReserve(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) int {
+	if t := profileTuning(agent); t != nil && t.ScriptReserve != nil {
+		return *t.ScriptReserve
+	}
+	for i := range profiles {
+		if len(profiles[i].Spec.Scripts) > 0 {
+			return agentv1alpha1.DefaultProfileScriptReserve
+		}
+	}
+	return 0
+}
+
 // profileTuning is spec.harness.tuning.profiles, or nil.
 func profileTuning(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.ProfileTuning {
 	if t := agentTuning(agent); t != nil {
@@ -171,11 +187,12 @@ func resolveProfileAcceptTimeoutSeconds(agent *agentv1alpha1.PlatformAgent) int 
 // its concurrency (gke-labs/kube-agents#7014): every session pod hands its
 // reads to a profile as children, which run only on those pools, so a pool of
 // one serialises them all while the dispatcher would run concurrency of them.
-// Concurrency is the most pods the profile runs at once across its tiers, so
-// it is split over the interactive tiers, rounding up, at least one each. It
-// is held to the ceiling, which caps the tasks a pool could serve, and to
-// warmReplicas' own maximum. The bound is per profile: idle pools of several
-// profiles may together exceed the ceiling, each sized for its own burst. Any
+// The dispatcher runs at most concurrency of the profile's children at once
+// across its tiers (its top-level tasks share the same pods), so it is split
+// over the interactive tiers, rounding up, at least one each. It is held to
+// the ceiling, which caps the tasks a pool could serve, and to warmReplicas'
+// own maximum. The bound is per profile: idle pools of several profiles may
+// together exceed the ceiling, each sized for its own burst. Any
 // other route keeps DefaultProfileWarmReplicas, so it renders as before.
 func resolveProfileWarmReplicas(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile) int {
 	if t := profileTuning(agent); t != nil && t.WarmReplicas != nil {
@@ -193,7 +210,8 @@ func resolveProfileWarmReplicas(agent *agentv1alpha1.PlatformAgent, profile *age
 }
 
 // interactiveProfileTiers counts the warm pools the profiles need: one per
-// (profile, tier) whose tier's mode is interactive (#3659).
+// (profile, tier) whose tier's mode is interactive (#3659), of a profile that
+// isn't scriptsOnly (warmPoolTier).
 func interactiveProfileTiers(profiles []agentv1alpha1.AgentProfile) int {
 	n := 0
 	for i := range profiles {
@@ -202,12 +220,12 @@ func interactiveProfileTiers(profiles []agentv1alpha1.AgentProfile) int {
 	return n
 }
 
-// profileInteractiveTiers counts one profile's interactive tiers: the warm
-// pools it needs.
+// profileInteractiveTiers counts one profile's interactive tiers that get a
+// warm pool (warmPoolTier): the warm pools it needs.
 func profileInteractiveTiers(profile *agentv1alpha1.AgentProfile) int {
 	n := 0
 	for _, tier := range profile.AllowedTierList() {
-		if interactiveTier(profile, tier) {
+		if warmPoolTier(profile, tier) {
 			n++
 		}
 	}
@@ -219,14 +237,15 @@ func profileInteractiveTiers(profile *agentv1alpha1.AgentProfile) int {
 // pods covers the three kinds of pod the namespace runs: the warm workers
 // (resolveProfileWarmReplicas for each interactive (profile, tier)), one rollout surge pod
 // per warm pool, and the Job pods (unattended tasks', and at any tier
-// permit-carrying ones', #5646), which the dispatcher holds to the ceiling. Interactive tasks run in the warm workers, so they
+// permit-carrying ones', #5646), which the dispatcher holds to the ceiling and the script share. Interactive tasks run in the warm workers, so they
 // add no pods. Like the session quota, the key is `pods`, which counts
 // non-terminal pods only, and a pod in its deletion grace period is not yet
 // terminal. Where Job mode can run (the chart's Job policy signal and any
 // bound profile, since every profile has Job templates), a task's slot is free once its Job
 // is deleted, so the next Job's pod can start while the last one's still
 // terminates: a second ceiling's worth covers one terminating Job pod per
-// slot. It is the only key for now; requests.cpu and
+// slot. The script share's runs (#9351) run on Jobs outside the ceiling, so
+// the share joins the ceiling in both. It is the only key for now; requests.cpu and
 // requests.memory join the map once the sizing budget gives them values,
 // and adding one is a line here.
 func profileQuotaHard(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) map[corev1.ResourceName]int64 {
@@ -239,9 +258,10 @@ func profileQuotaHard(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alph
 	jobs := resolveProfileCeiling(agent)
 	// Under Job mode every profile has Job templates (its unattended tasks',
 	// and at every tier its permit-carrying ones', #5646), so the Job pods'
-	// budget doubles whenever any profile is bound.
+	// budget doubles whenever any profile is bound. The script share's runs
+	// (#9351) run only there, outside the ceiling, so it grows by them too.
 	if dispatcherJobPolicyRendered() && len(profiles) > 0 {
-		jobs *= 2
+		jobs = 2 * (jobs + resolveProfileScriptReserve(agent, profiles))
 	}
 	return map[corev1.ResourceName]int64{
 		corev1.ResourcePods: int64(warm + pools + jobs),
@@ -384,6 +404,22 @@ func (r *PlatformAgentReconciler) profileNamespaceExists(ctx context.Context, ag
 	return profileNamespaceReady(ctx, r.a2aReader(), agent)
 }
 
+// profileNamespaceReading is one answer from profileNamespaceExists, taken
+// once and handed to every step of a pass that needs it. Two reads in one
+// pass can disagree when the namespace turns ready between them, and a pass
+// that dropped the profiles on the first answer and opened the pool gate on
+// the second deleted every warm pool (gke-labs/kube-agents#9533).
+type profileNamespaceReading struct {
+	ready bool
+	err   error
+}
+
+// readProfileNamespace takes the pass's profileNamespaceReading.
+func (r *PlatformAgentReconciler) readProfileNamespace(ctx context.Context, agent *agentv1alpha1.PlatformAgent) profileNamespaceReading {
+	ready, err := r.profileNamespaceExists(ctx, agent)
+	return profileNamespaceReading{ready: ready, err: err}
+}
+
 // reconcileProfileFence applies the profile namespace's fence, and reports
 // whether one is in place. reconcileA2ANetworkFences calls it ahead of the
 // fences that admit the profile namespace, on the refusal path as well as
@@ -391,7 +427,14 @@ func (r *PlatformAgentReconciler) profileNamespaceExists(ctx context.Context, ag
 // policy that lets profile pods reach the bus is never applied over pods
 // their own fence doesn't yet confine.
 func (r *PlatformAgentReconciler) reconcileProfileFence(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string) (bool, error) {
-	exists, err := r.profileNamespaceExists(ctx, agent)
+	return r.reconcileProfileFenceRead(ctx, agent, dnsClusterIPs, r.readProfileNamespace(ctx, agent))
+}
+
+// reconcileProfileFenceRead is reconcileProfileFence on the pass's reading
+// of the namespace, so the fence and the steps after it agree on whether
+// the namespace is there. Absent or unread, no fence is applied.
+func (r *PlatformAgentReconciler) reconcileProfileFenceRead(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string, ns profileNamespaceReading) (bool, error) {
+	exists, err := ns.ready, ns.err
 	if err != nil || !exists {
 		if err == nil {
 			logf.FromContext(ctx).V(1).Info("profile namespace absent; the chart creates it, and profile work renders nothing until it exists",
@@ -488,10 +531,12 @@ func (r *PlatformAgentReconciler) reconcileProfileQuota(ctx context.Context, age
 // profileQuotaReleaseAfter has passed since the deletion; the answer is how
 // long to wait before the next try, zero to go on releasing. Past the bound
 // it releases with a Warning naming the quota it left, so a deletion never
-// hangs on the profile namespace. The fence is left for the chart's
-// uninstall: the bus fence that admits the namespace is garbage-collected
-// after the PlatformAgent, and removing the profile fence first would admit
-// an unfenced namespace in between.
+// hangs on the profile namespace. A lone agent's fence is left for the
+// chart's uninstall: the bus fence that admits the namespace is
+// garbage-collected after the PlatformAgent, and removing the profile fence
+// first would admit an unfenced namespace in between. Beside another agent
+// whose own profile fence is in place, handleDeletion removes it
+// (deleteProfileFenceBesideAnotherAgent).
 func (r *PlatformAgentReconciler) removeProfileQuotaOnDeletion(ctx context.Context, agent *agentv1alpha1.PlatformAgent, now time.Time) time.Duration {
 	err := r.deleteProfileQuota(ctx, agent)
 	if err == nil {
@@ -581,21 +626,6 @@ func (r *PlatformAgentReconciler) deleteProfileObject(ctx context.Context, agent
 	return nil
 }
 
-// profileFenceRendered reports whether this agent's profile fence exists: it
-// is the first write of reconcileA2ANetworkFences, and it carries no owner
-// reference, so an owner test can't see it.
-func (r *PlatformAgentReconciler) profileFenceRendered(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
-	var np networkingv1.NetworkPolicy
-	err := r.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: profileNetpolName(agent)}, &np)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return renderedByAgent(&np, agent, profileNetpolComponent), nil
-}
-
 // agentOfProfileFence maps a NetworkPolicy back to the one agent whose
 // profile fence it is, for the watch that re-reconciles that agent when its
 // fence changes or is deleted: the fence carries no owner reference, so
@@ -619,19 +649,21 @@ func agentOfProfileFence(obj client.Object) (types.NamespacedName, bool) {
 // confined to it never blocks work in the agent's own namespace: the
 // render, the status, the teardown and the finalizer all carry on, and the
 // failure is logged. Each site that touches the profile namespace follows
-// that one rule, through profileNamespaceFailure, which logs it and writes a Warning Event. A status condition
-// naming the failure comes with the worker PR, when something there is
-// something a user would notice.
+// that one rule, through profileNamespaceFailure, which logs it, writes a
+// Warning Event, and adds it to the pass's collector, from which the status
+// writers set the ProfileNamespaceReady condition
+// (profile_namespace_condition.go, #3793).
 func (r *PlatformAgentReconciler) profileNamespaceFailure(ctx context.Context, agent *agentv1alpha1.PlatformAgent, what string, err error) {
 	logf.FromContext(ctx).Error(err, "profile namespace: "+what+"; the agent's own namespace carries on",
 		"namespace", profileNamespaceName(agent))
-	r.recordEvent(agent, corev1.EventTypeWarning, reasonProfileNamespaceFailed,
-		fmt.Sprintf("profile namespace %s: %s failed: %v", profileNamespaceName(agent), what, err))
+	message := fmt.Sprintf("profile namespace %s: %s failed: %v", profileNamespaceName(agent), what, err)
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonProfileNamespaceFailed, message)
+	profileNamespaceFailuresFrom(ctx).add(message)
 }
 
 // reasonProfileNamespaceFailed is the Warning Event a failure confined to
-// the profile namespace writes on the PlatformAgent, so it shows in
-// kubectl describe until a status condition carries it.
+// the profile namespace writes on the PlatformAgent, and the reason of the
+// ProfileNamespaceReady condition that carries it in the status.
 const reasonProfileNamespaceFailed = "ProfileNamespaceFailed"
 
 // profileNamespaceError marks a failure confined to the profile namespace

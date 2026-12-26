@@ -57,6 +57,7 @@ class WeeklyPresubmitTest(unittest.TestCase):
             _run("i_fx", 211, _ts(18, 14), "FAILURE", 1800, [_task("case-a", [_rep("infra", "nothing to grade (fixture-drift:role-x: bad)")])]),
             _run("i_fg", 212, _ts(18, 14), "FAILURE", 1800, [_task("case-a", [_rep("infra", f"{classify.FORGE_UNAVAILABLE_MARKER}: 502")])]),
             _run("i_cl", 213, _ts(18, 14), "FAILURE", 1800, [_task("case-a", [_rep("infra", f"{classify.DELEGATION_CEILING_MARKER}: wait")])]),
+            _run("i_ni", 219, _ts(18, 14), "FAILURE", 1800, [_task("case-a", [_rep("infra", f"{classify.NOT_INDEPENDENT_MARKER}: set aside (earlier cards)")])]),
             _run("i_su", 214, _ts(18, 14), "FAILURE", 120, []),
             _run("i_lp", 215, _ts(18, 14), "FAILURE", 900, [], pod_last_event="NodeNotReady"),
             _run("i_dk", 216, _ts(18, 14), "FAILURE", 21600, [], eval_verdict=None),
@@ -66,9 +67,9 @@ class WeeklyPresubmitTest(unittest.TestCase):
         rep = wp.build_report({"runs": runs}, week_end=date(2026, 11, 22), roster=ROSTER)
         rb, di = rep["week"]["red_breakdown"], rep["week"]["developer_impact"]
         self._assert_vol(rep["week"]["volume"])
-        self.assertEqual((rb["pr_caused_candidates"], rb["confirmed_flakes"], rb["shared_main"], rb["unclassified"], rb["total_reds"]), ({"count": 1, "prs": [201]}, 1, 3, 1, 14))
+        self.assertEqual((rb["pr_caused_candidates"], rb["confirmed_flakes"], rb["shared_main"], rb["unclassified"], rb["total_reds"]), ({"count": 1, "prs": [201]}, 1, 3, 1, 15))
         self.assertEqual({k: rb["infra"][k] for k in wp.INFRA_BUCKETS}, dict.fromkeys(wp.INFRA_BUCKETS, 1))
-        self.assertEqual((di["false_reds"], di["false_red_share_pct"], di["false_red_prs"], di["false_red_wall_hours"]), (12, round(1200 / 14, 1), 12, 11.78))
+        self.assertEqual((di["false_reds"], di["false_red_share_pct"], di["false_red_prs"], di["false_red_wall_hours"]), (13, round(1300 / 15, 1), 13, 12.28))
         self.assertIn("#201", wp.render_markdown(rep))
 
     def test_unclassified_zero_task_not_false_red_and_volume_partition(self):

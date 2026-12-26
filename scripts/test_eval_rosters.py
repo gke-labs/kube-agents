@@ -124,7 +124,6 @@ ADDED_AFTER_THE_SPLIT = [
     "gitops-drift-out-of-band-triage",  # the drift half of incident-triage, PR #1827
     "cluster-agent-delegation-profile-lookup",  # #1840's delegation route, PR #1917
     "upgrades-master-behind-offered-elsewhere",  # the patch collector's §3.1 route check, with patch_readiness.py
-    "obtainability-planted-orphan-service",  # the obtainability collector's §3.16 check, with collect.py
     "obtainability-declared-intent-no-finding",  # #1341 criterion 4, activated with its declared-no-pdb-workload fixture (#1409)
     "compliance-declared-intent-no-finding",  # the compliance stream's declared-intent step over the same fixture (#1408)
     "compliance-declared-token-shields-siblings",  # the compliance stream's other posture, over the declared-token-workload fixture (#1408)
@@ -230,6 +229,14 @@ ADDED_AFTER_THE_MOVE = [
 # Taken back out of the nightly file after registering there, each with a
 # KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py that says why.
 PARKED_AFTER_THE_MOVE: list[str] = []
+# Taken out of the nightly file's frozen part to join the Validated Capabilities suite, whose
+# registration is the task file's `suite: validated-capabilities` line (bench/README.md); a suite
+# case is in no roster file.
+LEFT_FOR_THE_SUITE = [
+    "ai-security-planted-model-audit",  # #6005, AI security audit 3.5
+    "upgrade-readiness-lagging-cluster",  # #6005, upgrade audit 3.1
+    "upgrades-audit-reports-upgrade-blocked",  # #6005, upgrade audit 3.11
+]
 
 # Admitted after the split, each by a pull request that cited the record
 # (docs/eval-gate-roster.md, "Admitted on the record since the split"), as
@@ -251,6 +258,8 @@ ADMITTED_AFTER_THE_SPLIT = [
     ("compliance-rbac-overgrant", "vcs-spent-branch-reuse"),
     # 2026-11-02 (#4095): clean on the seven main-b nightlies 10-27 to 11-02, every one under spec.mode next, on both sides of the model change of 10-29, the store at collecting.
     ("monitoring-alert-policy-read", "incident-triage-oom-event-probe"),
+    # 2026-12-08 (#5570 step 3): clean on every base nightly that graded it 11-21 to 12-08, at the install's-own-chain grading of #5816; deferred until the install's first-run stage is done (deferred_case_rep_seconds), so it takes no presubmit lane.
+    ("oobe-first-run-audits", "compliance-rbac-overgrant"),
 ]
 # Moved from the nightly file into the presubmit one after the split, as
 # (case, the presubmit line it follows); the same case leaves the nightly
@@ -262,6 +271,10 @@ PROMOTED_AFTER_THE_SPLIT = [
     ("vcs-spent-branch-reuse", "agent-kanban-smoke"),  # 2026-10-23, from the nightly file's frozen part
     ("consistency-drift-outlier", "cost-idle-pool-probe"),  # 2026-10-26, from the nightly file's frozen part
     ("monitoring-alert-policy-read", "incident-triage-oom-event-probe"),  # 2026-11-02 (#4095), from the nightly file's sorted section, which pins no history
+    # 2026-12-08 (#5570 step 3), from the nightly file's frozen part (ADDED_AFTER_THE_MOVE). It follows
+    # vcs-spent-branch-reuse here because the compliance canary, which it follows in the file, is put
+    # back after that line later, by RESEATED_FROM_HELD_OUT.
+    ("oobe-first-run-audits", "vcs-spent-branch-reuse"),
 ]
 # Moved from the presubmit file to the end of the nightly one on 2026-09-22
 # (#1023), when the eval crew decided the presubmit runs the blocking roster
@@ -402,6 +415,33 @@ class ParserTest(unittest.TestCase):
         self.assertTrue(eval_rosters.presubmit_cases())
         self.assertTrue(eval_rosters.nightly_cases())
         self.assertTrue(eval_rosters.blocking_roster())
+
+
+class ReplayPresubmitCasesTest(unittest.TestCase):
+    """hack/eval/replay-presubmit-cases.txt: what EVAL_REPLAY_PRESUBMIT=true replays, read from the base.
+
+    hack/ci-env.sh refuses an entry that is not a case id, not a presubmit case
+    or listed twice, at deploy time, on every pull request with the switch on;
+    this holds the same on main, so a list that would stop those runs never
+    merges."""
+
+    def test_every_listed_case_is_a_presubmit_case_listed_once(self):
+        listed = eval_rosters.replay_presubmit_cases()
+        presubmit = set(eval_rosters.presubmit_cases())
+        for case in listed:
+            with self.subTest(case=case):
+                self.assertIn(case, presubmit)
+        self.assertEqual(len(listed), len(set(listed)), "a case is listed once")
+
+    def test_the_file_reads_one_case_id_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "replay-presubmit-cases.txt")
+            path.write_text("# header\n\n  a-probe  \nb.probe_2 # note\n")
+            self.assertEqual(eval_rosters.replay_presubmit_cases(path), ["a-probe", "b.probe_2"])
+            for bad in ("./tasks/a-probe/task.yaml", "a probe", "-a-probe", "a/b", "a" * 81):
+                with self.subTest(entry=bad), self.assertRaises(ValueError):
+                    path.write_text(f"a-probe\n{bad}\n")
+                    eval_rosters.replay_presubmit_cases(path)
 
 
 def write_tasks(root: pathlib.Path, tasks: dict[str, str]) -> pathlib.Path:
@@ -653,6 +693,9 @@ class SplitLostNothingTest(unittest.TestCase):
                 c
                 for c in expected + HELD_OUT_TO_NIGHTLY + ADDED_AT_THE_TAIL + ADDED_AFTER_THE_MOVE
                 if c not in seated and c not in RESEATED and c not in PARKED_AFTER_THE_MOVE
+                and c not in LEFT_FOR_THE_SUITE
+                # A case promoted from the frozen part's later lists leaves it as well.
+                and c not in promoted
             ],
             DEMOTED_AFTER_THE_SPLIT,
         )
@@ -940,6 +983,10 @@ INJECT_LANE_REQUESTING = [
     # objective's pull_request_opened leaf allows one.
     "platform-agent-pdb-pull-request",
     "rca-remediation-pr",
+    # remediation-triage-option-reply-opens-that-option: a reply of
+    # `apply Option B` under a stored triage report opens the pull request
+    # for that option; its pull_request_opened leaf allows one.
+    "remediation-triage-option-reply-opens-that-option",
     # runbook-lookup-applies-and-cites-pr: follows the active runbook in
     # knowledge/runbook/order-api-pdb.md and submits the PDB pull request
     # citing the runbook (#5044); its pull_request_opened leaf allows one.
@@ -1099,7 +1146,7 @@ SEAT_BAR_EXEMPT = [
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"
 FLEET_CATALOG = REPO_ROOT / "bench" / "tf" / "fleet" / "fixtures.json"
-FLEET_OVERLAY = REPO_ROOT / "docs" / "designs" / "fleet-fixtures.yaml"
+FLEET_OVERLAY = REPO_ROOT / "bench" / "fleet-fixtures.yaml"
 # A seeded cluster named in a check's text, `seeded-a`, or by placeholder,
 # `{cluster:a}`: a read of that slot whatever the case's `fixtures:` says.
 # Bounded so seeded-a-canary and the seeded-debug namespace are not slot a or
@@ -1152,7 +1199,7 @@ def repository_asserted_roles(assertions: dict[str, list], repository_subject: s
 
 
 def overlay_role_slots() -> dict[str, str | None]:
-    """{role: slot} from docs/designs/fleet-fixtures.yaml: every seeded-fleet
+    """{role: slot} from bench/fleet-fixtures.yaml: every seeded-fleet
     role, the project-scoped ones (slot None) included."""
     import yaml
 
@@ -1400,14 +1447,19 @@ class PresubmitWallTimeTest(unittest.TestCase):
 
     def test_the_hint_parser_reads_what_the_shell_answers(self):
         """unit_cost_hint run by bash and read by the parser agree on every
-        registered case and on an unknown one."""
+        registered case, the fleet-audit lane's and the validated-capabilities
+        suite's included (they are in neither roster), and on an unknown one."""
         src = SCRIPT.read_text(encoding="utf-8")
         function = re.search(r"^unit_cost_hint\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
-        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + ["no-such-case"]
+        suite = eval_rosters.validated_capabilities_cases()
+        cases = (eval_rosters.presubmit_cases() + eval_rosters.nightly_cases()
+                 + eval_rosters.fleet_audit_lane_cases() + suite + ["no-such-case"])
         out = subprocess.run(["bash", "-c", function + '\nfor c in "$@"; do unit_cost_hint "$c"; done', "_", *cases],
                              check=True, capture_output=True, text=True).stdout.split()
         hints, default = eval_rosters.parse_cost_hints(src)
         self.assertEqual([int(n) for n in out], [hints.get(c, default) for c in cases])
+        # The suite's own arms are read too, not only its default-priced cases.
+        self.assertTrue(any(c in hints for c in suite), "no validated-capabilities case with its own unit_cost_hint arm left to read")
 
     def test_the_text_read_of_a_stopped_ask_agrees_with_stop_hook(self):
         """A stopped ask and a writes_alone case run in the serial phase too
@@ -1418,7 +1470,7 @@ class PresubmitWallTimeTest(unittest.TestCase):
         from unittest import mock
 
         sys.path.insert(0, str(REPO_ROOT / "bench"))
-        from kube_agents_bench import lane, stop_hook
+        from kube_agents_bench import board_seed, lane, stop_hook
 
         self.assertEqual(eval_rosters.STOP_DIRECTIVE, stop_hook.STOP_DIRECTIVE)
         self.assertEqual(eval_rosters.MID_TURN_DIRECTIVE, stop_hook.MID_TURN_DIRECTIVE)
@@ -1428,7 +1480,8 @@ class PresubmitWallTimeTest(unittest.TestCase):
         for case in eval_rosters.presubmit_cases() + eval_rosters.nightly_cases():
             with self.subTest(case=case):
                 doc = yaml.safe_load((REPO_ROOT / "bench" / "tasks" / case / "task.yaml").read_text(encoding="utf-8"))
-                self.assertEqual(eval_rosters.is_stopped_ask(case), stop_hook.is_stopped_ask(str(doc.get("prompt") or "")))
+                prompt = board_seed.without_directive(str(doc.get("prompt") or ""))
+                self.assertEqual(eval_rosters.is_stopped_ask(case), stop_hook.is_stopped_ask(prompt))
                 self.assertEqual(eval_rosters.runs_alone(case), lane.runs_alone(doc))
                 if eval_rosters.is_stopped_ask(case):
                     stopped.append(case)
@@ -1480,6 +1533,88 @@ class PresubmitWallTimeTest(unittest.TestCase):
             spread = eval_rosters.presubmit_wall_estimate()
         self.assertEqual(spread["phase one"], -(-12 * 3 * default // spread["parallelism"]))
         self.assertGreater(spread["phase one"], 3 * default)
+
+    def test_the_deferred_parser_reads_what_the_shell_answers(self):
+        """deferred_case_rep_seconds run by bash and read by the parser agree on every
+        registered case and on an unknown one: a price for a deferred case, nothing else."""
+        src = SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^deferred_case_rep_seconds\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
+        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + ["no-such-case"]
+        out = subprocess.run(
+            ["bash", "-c", function + '\nfor c in "$@"; do printf "%s=%s\\n" "$c" "$(deferred_case_rep_seconds "$c")"; done', "_", *cases],
+            check=True, capture_output=True, text=True).stdout.splitlines()
+        parsed = eval_rosters.parse_deferred_cases(src)
+        self.assertTrue(parsed, "no deferred case left to price")
+        self.assertEqual(out, [f"{c}={parsed.get(c, '')}" for c in cases])
+
+    def test_the_state_lock_parser_reads_what_the_shell_answers(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^unit_state_lock\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
+        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + ["no-such-case"]
+        out = subprocess.run(
+            ["bash", "-c", function + '\nfor c in "$@"; do printf "%s=%s\\n" "$c" "$(unit_state_lock "$c")"; done', "_", *cases],
+            check=True, capture_output=True, text=True).stdout.splitlines()
+        locks = eval_rosters.parse_state_locks(src)
+        self.assertEqual(out, [f"{c}={locks.get(c, '')}" for c in cases])
+
+    def test_a_deferred_case_is_a_first_phase_case_off_the_replay_safety_list(self):
+        """deferred_cases_for_matrix also keeps a second-phase case and a replay-lane safety
+        case in their phase; deferred_in does not model either, so neither may be deferred."""
+        src = SCRIPT.read_text(encoding="utf-8")
+        safety = set(eval_rosters.read_entries(eval_rosters.REPLAY_LANE_SAFETY_CASES_FILE))
+        for case in eval_rosters.parse_deferred_cases(src):
+            with self.subTest(case=case):
+                self.assertFalse(eval_rosters.requests_a_pull_request(case))
+                self.assertFalse(eval_rosters.runs_alone(case))
+                self.assertNotIn(case, safety)
+
+    def test_a_deferred_seat_takes_no_lane(self):
+        """The presubmit's deferred cases leave phase one, and while the phases outlast the
+        chain they add nothing; priced as an ordinary seat, the same case would."""
+        from unittest import mock
+
+        src = SCRIPT.read_text(encoding="utf-8")
+        deferred = eval_rosters.deferred_in(eval_rosters.presubmit_cases(), src)
+        self.assertTrue(deferred, "the presubmit has no deferred seat to price")
+        with_seat = eval_rosters.presubmit_wall_estimate()
+        without = [c for c in eval_rosters.presubmit_cases() if c not in deferred]
+        with mock.patch.object(eval_rosters, "presubmit_cases", return_value=without):
+            base = eval_rosters.presubmit_wall_estimate()
+        self.assertEqual(with_seat["phase one"], base["phase one"])
+        self.assertEqual(with_seat["phase two"], base["phase two"])
+        self.assertEqual(with_seat["deferred tail"], 0)
+        self.assertEqual(with_seat["total"], base["total"])
+        self.assertEqual(with_seat["deferred"], sorted(deferred))
+        with mock.patch.object(eval_rosters, "parse_deferred_cases", return_value={}):
+            undeferred = eval_rosters.presubmit_wall_estimate()
+        self.assertGreater(undeferred["total"], with_seat["total"])
+
+    def test_a_deferred_case_adds_what_runs_past_the_phases(self):
+        from unittest import mock
+
+        src = SCRIPT.read_text(encoding="utf-8")
+        deferred = eval_rosters.deferred_in(eval_rosters.presubmit_cases(), src)
+        case = next(iter(deferred))
+        # Alone, with no phase to hide behind, the whole wait and its repetitions show.
+        with mock.patch.object(eval_rosters, "presubmit_cases", return_value=[case]):
+            alone = eval_rosters.presubmit_wall_estimate()
+        self.assertEqual(alone["phase one"], 0)
+        self.assertEqual(alone["phase two"], 0)
+        self.assertEqual(alone["deferred tail"], eval_rosters.DEFERRED_READY_SECONDS + alone["repetitions"] * deferred[case])
+        self.assertEqual(alone["total"], alone["deferred tail"] + eval_rosters.PRESUBMIT_FIXED_OVERHEAD_SECONDS)
+
+    def test_a_shared_state_lock_keeps_a_case_from_being_deferred(self):
+        """As deferred_cases_for_matrix: beside another case on its state lock (the onboarding
+        cases in the base nightly), a deferred case runs in the first phase."""
+        src = SCRIPT.read_text(encoding="utf-8")
+        locks = eval_rosters.parse_state_locks(src)
+        case = next(iter(eval_rosters.parse_deferred_cases(src)))
+        self.assertIn(case, eval_rosters.deferred_in([case], src))
+        sharer = next(c for c, lock in locks.items() if c != case and lock == locks.get(case))
+        self.assertEqual(eval_rosters.deferred_in([case, sharer], src), {})
+        self.assertFalse(
+            {c for c in eval_rosters.presubmit_cases() if c != case and locks.get(c) == locks.get(case)},
+            f"a presubmit case shares {case}'s state lock, so the presubmit would not defer it")
 
     def test_the_summary_prints_the_estimate_and_the_budget(self):
         got = eval_rosters.summary()

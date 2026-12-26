@@ -181,7 +181,7 @@ func TestNoTurnCredentialPathLeavesTheTurnAsItWas(t *testing.T) {
 	}
 	env := []string{"A=1", EnvCredentialProxySessionToken + "=" + path}
 	a := &adapter{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), HarnessEnv: env}}
-	a.beginTurnCredential(credentialOrigin(t, turnTokenA))()
+	a.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))()
 	if !slices.Equal(a.cfg.HarnessEnv, env) {
 		t.Errorf("harness env = %q, want it untouched", a.cfg.HarnessEnv)
 	}
@@ -189,7 +189,7 @@ func TestNoTurnCredentialPathLeavesTheTurnAsItWas(t *testing.T) {
 		t.Errorf("the file at the path = %q %v, want it untouched", b, err)
 	}
 	b := &adapter{cfg: Config{Logger: a.cfg.Logger}}
-	b.beginTurnCredential(credentialOrigin(t, turnTokenA))()
+	b.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))()
 	if b.cfg.HarnessEnv != nil {
 		t.Errorf("a nil harness env became %q, want it nil", b.cfg.HarnessEnv)
 	}
@@ -211,7 +211,7 @@ func TestAnUnusableTurnCredentialRunsTheTurnWithoutOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &adapter{cfg: Config{Logger: log, TurnCredentialFile: path, HarnessEnv: []string{EnvCredentialProxySessionToken + "=" + path}}}
-	end := a.beginTurnCredential(bad)
+	end := a.beginTurnCredential(context.Background(), bad)
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Errorf("a refused part left a file at the path: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestAnUnusableTurnCredentialRunsTheTurnWithoutOne(t *testing.T) {
 	// The path's directory is gone: nothing can be written.
 	missing := filepath.Join(t.TempDir(), "gone", "token")
 	w := &adapter{cfg: Config{Logger: log, TurnCredentialFile: missing}}
-	w.beginTurnCredential(credentialOrigin(t, turnTokenA))()
+	w.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))()
 	if slices.ContainsFunc(w.cfg.HarnessEnv, func(kv string) bool { return strings.HasPrefix(kv, EnvCredentialProxySessionToken+"=") }) {
 		t.Errorf("an unwritten credential's turn names the path: %q", w.cfg.HarnessEnv)
 	}
@@ -262,13 +262,12 @@ func TestAWarmPodRemovesAStaleTurnCredentialAtStart(t *testing.T) {
 	if err := os.WriteFile(path, []byte("stale.stale.stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addr := freeLoopbackAddr(t)
-	cfg := warmConfig(url, "chat-warm-k1", credStub(t, dir, path), addr)
+	cfg := warmConfig(t, url, "chat-warm-k1", credStub(t, dir, path))
 	cfg.TurnCredentialFile = path
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := runAdapter(ctx, cfg)
-	waitWarmReady(t, addr)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Errorf("a warm pod kept a stale credential while waiting: %v", err)
 	}
@@ -299,12 +298,48 @@ func TestASessionTurnNeverCarriesTheProfileTaskTokenVariable(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	path := filepath.Join(t.TempDir(), "token")
 	a := &adapter{cfg: Config{Logger: log, TurnCredentialFile: path, HarnessEnv: []string{EnvCredentialProxyTaskToken + "=/stray"}}}
-	end := a.beginTurnCredential(credentialOrigin(t, turnTokenA))
+	end := a.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))
 	defer end()
 	if slices.ContainsFunc(a.cfg.HarnessEnv, func(kv string) bool { return strings.HasPrefix(kv, EnvCredentialProxyTaskToken+"=") }) {
 		t.Errorf("a credentialed session turn names the profile task variable: %q", a.cfg.HarnessEnv)
 	}
 	if !slices.Contains(a.cfg.HarnessEnv, EnvCredentialProxySessionToken+"="+path) {
 		t.Errorf("a credentialed session turn doesn't name its credential: %q", a.cfg.HarnessEnv)
+	}
+}
+
+// A pod that starts with a task removes a turn credential file that an
+// earlier process of the pod left, before it fetches the task. The line of a
+// remove that fails is on that task's logger: it carries the task id, and no
+// correlationId yet, which the envelope gives after the fetch.
+func TestTheLineOfAFailedTurnCredentialRemoveAtAPodsStartCarriesTheTask(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const session, taskID = "chat-otter-rm5t", "task-rm-1"
+	submit(t, c, session, taskID, "a question")
+	// A folder with an entry is no file that the adapter can remove.
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.MkdirAll(filepath.Join(path, "kept"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf syncBuffer
+	cfg := adapterConfig(url, taskID, session, recordingStub(t, t.TempDir(), ""))
+	cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+	cfg.TurnCredentialFile = path
+	waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+
+	const failed = "could not remove the turn credential file"
+	var lines []map[string]any
+	for _, line := range jsonLogLines(logBuf.String()) {
+		if keys := lineKeys(t, line); keys["msg"] == failed {
+			lines = append(lines, keys)
+		}
+	}
+	if len(lines) == 0 {
+		t.Fatalf("no line %q:\n%s", failed, logBuf.String())
+	}
+	// The first line is the one of the pod's start.
+	if lines[0][lib.LogKeyTask] != taskID || lines[0][lib.LogKeyCorrelationID] != nil {
+		t.Errorf("the line of the pod's start = %v, want %s %s and no %s", lines[0], lib.LogKeyTask, taskID, lib.LogKeyCorrelationID)
 	}
 }

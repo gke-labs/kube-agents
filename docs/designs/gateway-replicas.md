@@ -52,8 +52,9 @@ below. Minting needs nothing either way: a task's capability is created once und
 
 On acquiring the lease, a replica starts all of the gateway's work: what `Run` starts today (the
 relay subscription, the chat adapters, the console and board routes, the HTTP doors, the reap and
-sweep loops) and what `realMain` starts before it (the chat.notify notifiers, the Slack home
-channel's learning, answer feedback). All of it moves behind the lease.
+sweep loops), what `realMain` starts before it (the chat.notify notifiers, the Slack home
+channel's learning, answer feedback), and, when `A2A_AUDIT_EXPORT=true`, the `TASKS` audit stdout
+exporter (`a2a/auditexport`). All of it moves behind the lease.
 
 On losing the lease, or on SIGTERM, it stops in this order:
 
@@ -68,6 +69,10 @@ On losing the lease, or on SIGTERM, it stops in this order:
    unrendered, in stream order. This needs the relay's deferred-ack mode, where an event is acked
    only after it renders, which the relay ack-after-render change (#4183) put on `main`.
 4. **The loops:** reap and sweep stop.
+5. **The opt-in audit exporter (when `A2A_AUDIT_EXPORT=true`):** stops taking new deliveries on
+   context cancellation, drains and Naks any locally buffered pull messages, and waits to exit
+   before the lease is released and the bus connection closes, so the next leader resumes
+   immediately from the durable's `DoubleAck` floor.
 
 Then it releases the lease, if a fresh read still names it as the holder. A gateway whose term
 followed a crash and is ending inside the relay's AckWait leaves the lease to expire instead: the
@@ -154,6 +159,15 @@ paused before writing. The counter and the record are separate keys, and nothing
 atomic. A write that slips through that gap lands on a record the new leader hasn't written
 yet. The new leader's own next write to that record is conditional on its revision, so it
 re-reads the record and carries on from what the deposed leader left.
+
+Within one term, too, a record read from the bucket is written only over the revision it was read
+at (#8831). A write from an older copy is refused (`ErrRecordChanged`), not written over the newer
+record. The bucket is replicated, and any replica answers a direct get, so a read can return a
+record from before the gateway's own last write. So the registry's reads wait briefly for the revision
+this process last wrote for the key, and fail if it doesn't arrive. After a restart or a failover that memory is
+empty, and a read may see an older copy for a moment; the revision check keeps a write from it
+from landing. The relay can't render a refused batch again, since its posts are out, so it keeps
+the newer record and logs the refusal.
 
 The task index widens that gap a little. A task-index write is fenced by its session record's term,
 but the index is a third key, so the write isn't conditional on the record's revision: a deposed
@@ -311,7 +325,10 @@ ingress gap above.
   Lease, so a pin to one stays at one replica. The same check covers an install upgrading across
   the election in one roll: its old gateway holds no
   Lease, so that roll is one replica and `Recreate`, and two follow once the elected gateway has
-  taken it. A surge pod needs room under the agent
+  taken it. Going back from two replicas to one on `Recreate` takes two writes. The replica count
+  goes first, under the rolling update. `Recreate` and the new template follow once the
+  Deployment controller has observed the count. The controller never rolls out one write that sets
+  `Recreate` and changes the count while a rolling update has two ReplicaSets active (#9399). A surge pod needs room under the agent
   namespace's quota; where there's none, the rollout waits, which is the reason `Recreate` was
   chosen. The operator renders `maxSurge: 0`, `maxUnavailable: 1` instead when the CR asks for one
   replica. The ReplicaSet may stop the active pod before the standby, which costs a second, graceful
@@ -343,7 +360,8 @@ AlwaysAllow` as the callout's has, so a node drain takes one replica at a time a
 1. **Fenced session-record writes.** `Registry.Put` becomes a write conditional on the revision it
    checked, refusing a write from a term older than the term counter's or the stored record's.
    The task index and session deletes take the same check. The seventeen callers don't change,
-   and within one term the last write still wins, as it does with one active replica today. The
+   and within one term the last write still wins, as it does with one active replica today
+   (since #8831, a copy written over a newer revision is refused instead; see "Fencing"). The
    registry gains the call that starts a term, which the election makes. Until the election
    exists, every write carries term 0, and term 0 fences nothing.
 2. **Leader election in the gateway.** Acquire (identity: the pod name), start a term on every

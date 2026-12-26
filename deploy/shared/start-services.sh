@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entrypoint for the credential-proxy container.
 #
-# Five peer services live here, not one service with helpers. They share a
+# Several peer services live here, not one service with helpers. They share a
 # container because they all need credentials, and credentials are deliberately
 # kept out of the agent sandbox — not because any of them belongs to another:
 #
@@ -12,6 +12,10 @@
 #                         and reports the ones a person made outside git
 #   audit_report_store.py the broker-only audit-report store listener, in the
 #                         api-proxy role only (start_audit_report_store)
+#   findings_listener.py  the broker-only door to the findings routes and
+#                         the events read of Session KV, in the api-proxy
+#                         role only, and only with its switch set
+#                         (start_findings_listener)
 #
 # CREDENTIAL_PROXY_ROLE selects which of them start, because they no longer all
 # run in the same pod. It is the same variable and the same four values
@@ -87,10 +91,20 @@ DRIFT_RETRY_MIN_SECONDS="${DRIFT_RETRY_MIN_SECONDS:-10}"
 DRIFT_RETRY_MAX_SECONDS="${DRIFT_RETRY_MAX_SECONDS:-120}"
 DRIFT_HEALTHY_RUN_SECONDS="${DRIFT_HEALTHY_RUN_SECONDS:-120}"
 
-# Consecutive short exits before the detector's failure is stated as a
+# Consecutive failed starts (short exits, or a no-pull exit of any length; see
+# DRIFT_EXIT_NO_PULL) before the detector's failure is stated as a
 # consequence rather than logged as an exit. Three, as for the watcher: one is
 # ordinary during startup, and by the third the cause is not transient.
 DRIFT_SHORT_EXIT_ALERT_COUNT="${DRIFT_SHORT_EXIT_ALERT_COUNT:-3}"
+
+# The detector's status for "no pull succeeded within --first-pull-deadline"
+# (exitNoPull in k8s-operator/cmd/drift-detector/main.go, #1936). That exit
+# comes after minutes of running, so the run-time rule above would read it as
+# healthy and the ALERT could never fire for a subscription that does not exist
+# or a missing roles/pubsub.subscriber grant. It counts as a failed start
+# however long the run was. Fixed, not read from the environment: it has to
+# match the binary.
+readonly DRIFT_EXIT_NO_PULL=69
 
 # The audit-report store listener's restart policy (start_audit_report_store),
 # retried in place like the watcher. Fixed, not read from the environment:
@@ -102,6 +116,23 @@ readonly AUDIT_REPORT_STORE_HEALTHY_RUN_SECONDS=60
 # (audit_report_store.LISTEN_PORT, auditReportStorePort in the operator) so
 # that a port another process in the pod already holds is a loud ALERT naming it.
 readonly AUDIT_REPORT_STORE_SCRIPT=/opt/defaults/scripts/audit_report_store.py
+
+# The findings listener's restart policy (start_findings_listener), fixed for
+# the same reason as the audit-report store's.
+readonly FINDINGS_LISTENER_RETRY_MIN_SECONDS=5
+readonly FINDINGS_LISTENER_RETRY_MAX_SECONDS=300
+readonly FINDINGS_LISTENER_HEALTHY_RUN_SECONDS=60
+# The listener, run as a script, which binds port 8701
+# (findings_listener.LISTEN_PORT), and
+# its start: findings_key.py derives the findings key and the events key from
+# SESSION_KV_API_KEY and runs the listener in its own place, in an environment
+# that has those two keys and does not have SESSION_KV_API_KEY.
+readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py
+readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py
+# What findings_key.py exits with when SESSION_KV_API_KEY is empty
+# (findings_key.EXIT_NO_KEY): there is no findings key, and no later start
+# would have one, so the supervisor stops.
+readonly FINDINGS_KEY_EXIT_NO_KEY=78
 
 # The session-credential revocation process's restart policy
 # (start_session_revocations), fixed for the same reason. Short at the
@@ -564,11 +595,12 @@ WATCHER_FAILEDSCHEDULING_MIN_SPAN="${WATCHER_FAILEDSCHEDULING_MIN_SPAN:-${WATCHE
 normalize_duration WATCHER_FAILEDSCHEDULING_MIN_SPAN "${WATCHER_FAILEDSCHEDULING_MIN_SPAN_DEFAULT}"
 
 # How long a TriggeredScaleUp on a pod holds its FailedScheduling events,
-# measured from the autoscaler's event to the FailedScheduling's own last
-# sighting. A ceiling on the hold, not a delay on
-# the alert: 15m is cluster-autoscaler's default node-provision timeout, and
-# a pod still pending past it is reported on the count whatever the autoscaler
-# last said. Raise it on a cluster whose node pools take longer to provision.
+# measured from the pod's first TriggeredScaleUp to the FailedScheduling's own
+# last sighting, so the autoscaler's retries do not extend it. A ceiling on the
+# hold, not a delay on the alert: 15m is cluster-autoscaler's default
+# node-provision timeout, and a pod still pending past it is reported at any
+# count and span whatever the autoscaler last said. Raise it on a cluster whose node
+# pools take longer to provision.
 readonly WATCHER_SCALEUP_HOLD_DEFAULT=15m
 WATCHER_SCALEUP_HOLD="${WATCHER_SCALEUP_HOLD:-${WATCHER_SCALEUP_HOLD_DEFAULT}}"
 normalize_duration WATCHER_SCALEUP_HOLD "${WATCHER_SCALEUP_HOLD_DEFAULT}" positive
@@ -652,6 +684,7 @@ envoy_pid=""
 watcher_pid=""
 drift_pid=""
 store_pid=""
+findings_pid=""
 revocations_pid=""
 
 # Shut down every supervised process and the subshell supervising it, given the
@@ -760,6 +793,7 @@ terminate() {
   [[ -z "${watcher_pid}" ]] || supervisors+=("${watcher_pid}")
   [[ -z "${drift_pid}" ]] || supervisors+=("${drift_pid}")
   [[ -z "${store_pid}" ]] || supervisors+=("${store_pid}")
+  [[ -z "${findings_pid}" ]] || supervisors+=("${findings_pid}")
   [[ -z "${revocations_pid}" ]] || supervisors+=("${revocations_pid}")
   # One shared drain budget, not one each: the three run concurrently and the pod's
   # grace period does not grow with the number of processes in the container.
@@ -1000,6 +1034,26 @@ start_event_watcher() {
     alert_exclude_arg=(--alert-exclude-file="${WATCHER_ALERT_EXCLUDE_FILE}")
   fi
 
+  # Opt-in scope ConfigMap discovery: inert until all three files are named
+  # in the container's environment. Management project and cluster location
+  # travel beside them when set.
+  scope_args=()
+  if [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" && -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" && -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    scope_args+=(
+      --scope-file="${KUBEAGENTS_SCOPE_FILE}"
+      --resolved-scope-file="${KUBEAGENTS_RESOLVED_SCOPE_FILE}"
+      --scope-clusters-file="${KUBEAGENTS_SCOPE_CLUSTERS_FILE}"
+    )
+  elif [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" || -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" || -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    echo "start-services: partial scope ConfigMap env (need KUBEAGENTS_SCOPE_FILE, KUBEAGENTS_RESOLVED_SCOPE_FILE, and KUBEAGENTS_SCOPE_CLUSTERS_FILE); leaving scope discovery off" >&2
+  fi
+  if [[ -n "${KUBEAGENTS_MANAGEMENT_PROJECT:-}" ]]; then
+    scope_args+=(--management-project="${KUBEAGENTS_MANAGEMENT_PROJECT}")
+    if [[ -n "${EVENT_WATCHER_CLUSTER_LOCATION:-}" && -n "${EVENT_WATCHER_CLUSTER_NAME:-}" ]]; then
+      scope_args+=(--cluster-location="${EVENT_WATCHER_CLUSTER_LOCATION}")
+    fi
+  fi
+
   (
     # Leave the loop on SIGTERM instead of going round it again. bash runs a trap
     # between commands, so this one is deferred until the foreground watcher below
@@ -1033,6 +1087,7 @@ start_event_watcher() {
         --settle="${WATCHER_SETTLE}" \
         --quiet-after="${WATCHER_QUIET_AFTER}" \
         --autopilot-scale-to-zero-hold="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD}" \
+        ${scope_args[@]+"${scope_args[@]}"} \
         "${alert_exclude_arg[@]}" || true
       ran=$(( SECONDS - started ))
 
@@ -1127,8 +1182,7 @@ drift_detector_log_dropped() {
 # listening and answers wrongly is a real incompatibility, and the detector's
 # refusal to start, and eventually the ALERT, are the right report of it.
 #
-# Bash's /dev/tcp rather than curl, so that the wait does not depend on a
-# package this image installs for other reasons.
+# Bash's /dev/tcp rather than curl: the image has no curl.
 #
 # Returning after the deadline rather than giving up on the detector: a wait
 # that outlived its usefulness should not be the reason drift goes undetected,
@@ -1260,17 +1314,18 @@ start_drift_detector() {
       # as run time. Counting it would let a long wait followed by an immediate
       # failure clear `consecutive` and suppress the ALERT.
       started=$SECONDS
-      /usr/local/bin/drift-detector "${detector_args[@]}" || true
+      status=0
+      /usr/local/bin/drift-detector "${detector_args[@]}" || status=$?
       ran=$(( SECONDS - started ))
 
-      if [[ "${ran}" -ge "${DRIFT_HEALTHY_RUN_SECONDS}" ]]; then
+      if [[ "${ran}" -ge "${DRIFT_HEALTHY_RUN_SECONDS}" && "${status}" -ne "${DRIFT_EXIT_NO_PULL}" ]]; then
         delay="${DRIFT_RETRY_MIN_SECONDS}"
         consecutive=0
       else
         consecutive=$(( consecutive + 1 ))
       fi
 
-      echo "start-services: drift-detector exited after ${ran}s (consecutive short exits: ${consecutive}); retrying in ${delay}s" >&2
+      echo "start-services: drift-detector exited with status ${status} after ${ran}s (consecutive failed starts: ${consecutive}); retrying in ${delay}s" >&2
       if [[ "${consecutive}" -ge "${DRIFT_SHORT_EXIT_ALERT_COUNT}" ]]; then
         # The same reasoning as the watcher's ALERT above: the container stays
         # Ready either way, so a detector that can never start is otherwise
@@ -1330,6 +1385,51 @@ start_audit_report_store() {
   store_pid=$!
 }
 
+# The findings listener (agents/platform/scripts/findings_listener.py), in the
+# api-proxy role only, for the reasons of the audit-report store above: the
+# broker's door to the findings routes and the events read (GET /v1/events) of
+# Session KV, which runs in the agent container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
+# The operator does not set it and reserves the name. Supervised and
+# restarted in place like the store, and not on the credential path.
+#
+# It is the one process of this script that does not get the whole
+# environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
+# with the findings key, which opens the findings routes of Session KV and no
+# other route, and the events key, which opens GET /v1/events and no other
+# route. With SESSION_KV_API_KEY empty there is neither key: one ALERT, and no
+# listener.
+start_findings_listener() {
+  [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0
+
+  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ] || [ -z "${FINDINGS_LISTENER_ALLOWED_POD_PREFIX:-}" ]; then
+    echo "start-services: ALERT FINDINGS_LISTENER_ALLOWED_SUBJECT or FINDINGS_LISTENER_ALLOWED_POD_PREFIX is empty, so the findings listener refuses every request with 403." >&2
+  fi
+
+  (
+    # The watcher supervisor's trap, for the same reason: see drain_supervised.
+    trap 'exit 0' TERM
+    delay="${FINDINGS_LISTENER_RETRY_MIN_SECONDS}"
+    while true; do
+      started=$SECONDS
+      status=0
+      "${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?
+      if [[ "${status}" -eq "${FINDINGS_KEY_EXIT_NO_KEY}" ]]; then
+        echo "start-services: ALERT SESSION_KV_API_KEY is empty, so there is no findings key and the findings listener is not started" >&2
+        exit 0
+      fi
+      ran=$((SECONDS - started))
+      if [[ "${ran}" -ge "${FINDINGS_LISTENER_HEALTHY_RUN_SECONDS}" ]]; then
+        delay="${FINDINGS_LISTENER_RETRY_MIN_SECONDS}"
+      fi
+      echo "start-services: findings listener exited after ${ran}s; retrying in ${delay}s" >&2
+      sleep "${delay}"
+      delay=$((delay * 2))
+      [[ "${delay}" -le "${FINDINGS_LISTENER_RETRY_MAX_SECONDS}" ]] || delay="${FINDINGS_LISTENER_RETRY_MAX_SECONDS}"
+    done
+  ) &
+  findings_pid=$!
+}
+
 # The session-credential revocation process (`a2a session-revocations`,
 # a2a/sessionrevoke), in the broker role only: it subscribes to session turn
 # ends on the bus and answers credential_proxy.py's SessionTurnGate on a 0600
@@ -1385,6 +1485,7 @@ if [[ "${CREDENTIAL_PROXY_ROLE}" != "broker" && "${CREDENTIAL_PROXY_ROLE}" != "e
 fi
 if [[ "${CREDENTIAL_PROXY_ROLE}" == "api-proxy" ]]; then
   start_audit_report_store
+  start_findings_listener
 fi
 if [[ "${CREDENTIAL_PROXY_ROLE}" == "broker" ]]; then
   start_session_revocations

@@ -5,6 +5,8 @@ Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_apply_python
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pathlib
 import shutil
 import tempfile
@@ -47,6 +49,14 @@ REQUIRED_PACKAGES = [
     'pyasn1==0.6.4',
 ]
 '''
+DOCKERFILE = pathlib.Path(__file__).resolve().parents[1] / "Dockerfile"
+UV_INSTALL = "uv pip install"
+OVERRIDE_OPTION = "--override /tmp/python-security-overrides.txt"
+UNFILTERED_CALL = "unfiltered /tmp/python-security-overrides.txt"
+# hermes-cleaned raises the lines; agent-base installs the image's own packages,
+# then asks uv for the settings of that install (`--show-settings`).
+INSTALLS_THAT_READ_THE_FILE = 3
+
 RAISED = {"aiohttp": "3.14.4", "pillow": "13.0.0", "mcp": "2.2.0", "httpx2": "2.12.0", "pyasn1": "0.6.5"}
 
 
@@ -89,10 +99,10 @@ class PlanTest(unittest.TestCase):
     def test_no_line_plans_nothing(self):
         self.assertEqual([], overrides.plan({}, {"aiohttp": "3.14.3"}))
 
-    def test_a_package_hermes_does_not_ship_is_refused(self):
-        with self.assertRaises(SystemExit) as raised:
-            overrides.plan({"kubernetes": "40.0.0"}, {"aiohttp": "3.14.3"})
-        self.assertIn("does not hold", str(raised.exception))
+    def test_a_package_hermes_does_not_ship_is_not_installed_by_name(self):
+        lines = {"aiohttp": "3.14.4", "propcache": "0.5.0"}
+        self.assertEqual(["aiohttp==3.14.4"], overrides.plan(lines, {"aiohttp": "3.14.3"}))
+        self.assertEqual([], overrides.plan({"kubernetes": "40.0.0"}, {"aiohttp": "3.14.3"}))
 
     def test_a_line_hermes_reached_or_passed_says_drop_the_line(self):
         for shipped in ("3.14.4", "3.14.5", "3.14.4.post1", "1!1.0"):
@@ -109,6 +119,57 @@ class PlanTest(unittest.TestCase):
         for shipped in ("3.14.4rc1", "3.14.4.dev2", "3.14.4a1"):
             with self.subTest(shipped=shipped):
                 self.assertEqual(["aiohttp==3.14.4"], overrides.plan({"aiohttp": "3.14.4"}, {"aiohttp": shipped}))
+
+
+class UnfilteredTest(unittest.TestCase):
+    def test_each_line_gets_one_option_and_no_other_package_does(self):
+        self.assertEqual(
+            ["--exclude-newer-package", "aiohttp=false", "--exclude-newer-package", "mcp-types=false"],
+            overrides.unfiltered({"aiohttp": "3.14.4", "mcp-types": "2.2.0"}),
+        )
+
+    def test_no_line_gives_no_option(self):
+        self.assertEqual([], overrides.unfiltered({}))
+
+    def test_the_subcommand_prints_the_options_on_one_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "overrides.txt"
+            path.write_text("# a comment\naiohttp==3.14.4\nmcp-types==2.2.0\n", encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = overrides.main(["apply_python_overrides.py", "unfiltered", str(path)])
+        self.assertEqual(0, status)
+        self.assertEqual(
+            "--exclude-newer-package aiohttp=false --exclude-newer-package mcp-types=false\n", output.getvalue()
+        )
+
+    def test_plan_says_which_of_the_two_empty_plans_it_has(self):
+        for lines, message in (
+            ("# a comment\n", "the override file has no line"),
+            ("opentelemetry-exporter-otlp-common==0.66b3\n", "no line of the override file names a package"),
+        ):
+            with self.subTest(lines=lines), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "overrides.txt"
+                path.write_text(lines, encoding="utf-8")
+                freeze = pathlib.Path(directory) / "freeze.txt"
+                freeze.write_text("aiohttp==3.14.4\n", encoding="utf-8")
+                output, errors = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    status = overrides.main(["apply_python_overrides.py", "plan", str(path), str(freeze)])
+                self.assertEqual(0, status)
+                self.assertEqual("", output.getvalue())
+                self.assertIn(message, errors.getvalue())
+                self.assertEqual(1, errors.getvalue().count("\n"))
+
+    def test_every_install_that_reads_the_file_passes_the_options(self):
+        installs = [
+            command
+            for command in DOCKERFILE.read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+            if UV_INSTALL in command and OVERRIDE_OPTION in command
+        ]
+        self.assertEqual(INSTALLS_THAT_READ_THE_FILE, sum(command.count(UV_INSTALL) for command in installs))
+        for command in installs:
+            self.assertEqual(command.count(UV_INSTALL), command.count(UNFILTERED_CALL), command[:200])
 
 
 class ClosedTest(unittest.TestCase):
@@ -131,6 +192,23 @@ class ClosedTest(unittest.TestCase):
         ):
             with self.subTest(after=after), self.assertRaises(SystemExit):
                 overrides.closed({"aiohttp": "3.14.4"}, self.BEFORE, after)
+
+    def test_a_dependency_a_raised_package_adds_passes_with_a_line(self):
+        after = {"aiohttp": "3.14.4", "yarl": "1.22.0", "idna": "3.11", "propcache": "0.5.0"}
+        overrides.closed({"aiohttp": "3.14.4", "propcache": "0.5.0"}, self.BEFORE, after)
+
+    def test_an_added_dependency_at_another_version_is_refused(self):
+        after = {"aiohttp": "3.14.4", "yarl": "1.22.0", "idna": "3.11", "propcache": "0.5.1"}
+        with self.assertRaises(SystemExit) as raised:
+            overrides.closed({"aiohttp": "3.14.4", "propcache": "0.5.0"}, self.BEFORE, after)
+        self.assertIn("not at its override: propcache==0.5.0 (installed: 0.5.1)", str(raised.exception))
+
+    def test_a_line_for_a_package_nothing_brought_is_refused(self):
+        after = {"aiohttp": "3.14.4", "yarl": "1.22.0", "idna": "3.11"}
+        for lines in ({"aiohttp": "3.14.4", "kubernetes": "40.0.0"}, {"aiohttp": "3.14.4", "aiohtpp": "3.14.4"}):
+            with self.subTest(lines=lines), self.assertRaises(SystemExit) as raised:
+                overrides.closed(lines, self.BEFORE, after)
+            self.assertIn("does not hold, and no raised package brought it", str(raised.exception))
 
     def test_a_line_that_did_not_take_is_refused(self):
         with self.assertRaises(SystemExit) as raised:
@@ -297,6 +375,64 @@ class GatesTest(unittest.TestCase):
         self.assertIn("changed shape", str(raised.exception))
 
 
+class ExcludedTest(unittest.TestCase):
+    MISSING = "The package `hermes-agent` requires `pillow-heif>=1.4.0,<2`, but it's not installed\n"
+    EXCLUDED = frozenset({"pillow-heif"})
+
+    def test_names_comments_and_blanks(self):
+        text = "# why\n\npillow-heif\n  # indented comment\nmcp\n"
+        self.assertEqual({"pillow-heif", "mcp"}, overrides.parse_excluded(text))
+
+    def test_a_line_that_is_not_a_name_as_freeze_prints_it_is_refused(self):
+        for line in (
+            "pillow-heif==1.5.0",
+            "pillow-heif>=1",
+            "pillow_heif",
+            "Pillow-Heif",
+            " pillow-heif",
+            "pillow-heif  # why",
+            "pillow-heif[extra]",
+            "pillow-heif\npillow-heif",
+        ):
+            with self.subTest(line=line), self.assertRaises(SystemExit):
+                overrides.parse_excluded(line + "\n")
+
+    def test_the_missing_requirement_of_an_excluded_package_is_expected(self):
+        self.assertEqual([], overrides.unexpected_conflicts(self.MISSING, {}, self.EXCLUDED))
+        self.assertEqual([], overrides.excluded_problems(self.MISSING, {"pillow": "13.0.0"}, self.EXCLUDED))
+
+    def test_without_the_line_the_missing_requirement_is_reported(self):
+        self.assertEqual([self.MISSING.strip()], overrides.unexpected_conflicts(self.MISSING, {}))
+        self.assertEqual([self.MISSING.strip()], overrides.unexpected_conflicts(self.MISSING, {}, frozenset({"mcp"})))
+
+    def test_another_package_that_misses_an_excluded_package_is_reported(self):
+        check = "The package `some-plugin` requires `pillow-heif`, but it's not installed\n"
+        self.assertEqual([check.strip()], overrides.unexpected_conflicts(check, {}, self.EXCLUDED))
+
+    def test_a_version_conflict_on_an_excluded_package_is_reported(self):
+        check = "The package `hermes-agent` requires `pillow-heif>=1.4.0,<2`, but `2.0.0` is installed\n"
+        self.assertEqual([check.strip()], overrides.unexpected_conflicts(check, {}, self.EXCLUDED))
+
+    def test_an_excluded_package_that_is_installed_is_reported(self):
+        self.assertEqual(
+            ["left out of the image and installed again: pillow-heif==1.8.1"],
+            overrides.excluded_problems("All installed packages are compatible\n", {"pillow-heif": "1.8.1"}, self.EXCLUDED),
+        )
+
+    def test_a_line_hermes_no_longer_requires_is_reported(self):
+        for check in (
+            "All installed packages are compatible\n",
+            "The package `some-plugin` requires `pillow-heif`, but it's not installed\n",
+        ):
+            with self.subTest(check=check):
+                problems = overrides.excluded_problems(check, {}, self.EXCLUDED)
+                self.assertEqual(1, len(problems))
+                self.assertIn("drop the line", problems[0])
+
+    def test_no_line_asks_nothing(self):
+        self.assertEqual([], overrides.excluded_problems(self.MISSING, {"pillow-heif": "1.5.0"}, frozenset()))
+
+
 class ImportsTest(unittest.TestCase):
     def test_the_modules_come_from_the_installed_metadata(self):
         self.assertIn("packaging", overrides.import_names({"packaging": "0"}))
@@ -325,9 +461,19 @@ class AtLeastTest(unittest.TestCase):
             with self.subTest(have=have):
                 self.assertEqual(1, self.run_main(have, "11.21.3"))
 
-    def test_a_version_that_cannot_be_read_fails(self):
-        with self.assertRaises(SystemExit):
-            self.run_main("unknown", "11.21.3")
+    def test_a_version_that_cannot_be_read_has_an_exit_code_of_its_own(self):
+        for have, want in (
+            ("unknown", "11.21.3"),
+            ("", "26.15.0"),
+            ("27.0.0-alpha.0.2.0", "26.15.0"),
+            ("26.15.0", "not-a-version"),
+        ):
+            with self.subTest(have=have, want=want):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    code = self.run_main(have, want)
+                self.assertEqual(overrides.EXIT_UNREADABLE, code)
+                self.assertNotIn(code, (0, 1))
+                self.assertIn("cannot read a version", stderr.getvalue())
 
 
 if __name__ == "__main__":

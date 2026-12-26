@@ -235,11 +235,14 @@ KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
 )
 
 # kubectl's global options that consume the following argument. This is
-# enumerated exhaustively (via `kubectl options` on v1.36.3) rather than
+# enumerated exhaustively (via `kubectl options` on v1.38.0) rather than
 # enumerating unknowns: the next release adds a new flag, and under an allowlist
 # that would cause a silent bypass nobody sees. Under this denylist of
 # value-taking flags, an unknown flag that takes a value becomes unreadable --
-# someone reports it, and we update this set.
+# someone reports it, and we update this set. The image builds report it first:
+# deploy/sandbox/check_kubectl_global_flags.py runs `kubectl options` on the
+# installed binary and fails the build for a global flag that is in none of
+# this set, _KUBECTL_BOOLEAN_FLAGS and _IMPERSONATION_FLAGS, or in the wrong one.
 #
 # Membership here means "we know this flag's arity", not "this flag is
 # permitted". Several of these are refused outright by _KUBECTL_IDENTITY_FLAGS
@@ -255,7 +258,7 @@ _KUBECTL_FLAGS_WITH_VALUE = frozenset(
         "--cache-dir", "--certificate-authority", "--client-certificate",
         "--client-key", "--tls-server-name", "--username", "--password",
         "--kuberc", "--profile", "--profile-output", "--log-flush-frequency",
-        "-v", "--v", "--vmodule",
+        "-v", "--v", "--vmodule", "--proxy-url",
     }
 )
 
@@ -325,6 +328,10 @@ _GCLOUD_IDENTITY_FLAGS = frozenset(
 #    and --tls-server-name are here for the same reason -- they are how a
 #    redirected --server is made to look legitimate to TLS.
 #
+#    --proxy-url (a global flag since kubectl 1.37) is here for the same
+#    reason as --server: kubectl sends each API request, with its credential,
+#    through the proxy the flag names.
+#
 # --kuberc is a member so that removing the dedicated check below still leaves
 # it refused. See _kubectl_has_kuberc.
 #
@@ -343,7 +350,7 @@ _KUBECTL_IDENTITY_FLAGS = frozenset(
         "--token", "--user", "--username", "--password",
         "--client-certificate", "--client-key",
         "--certificate-authority", "--tls-server-name",
-        "--insecure-skip-tls-verify",
+        "--insecure-skip-tls-verify", "--proxy-url",
         "--kuberc",
     }
 )
@@ -426,9 +433,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # spec.scope.metricsScopes entry to the projects that scope monitors, one
         # call per scope (docs/designs/multi-project-scope.md §10 step 3). The
         # verb exists only on the beta and alpha tracks (GA gcloud rejects
-        # `monitoring metrics-scopes` outright as of 586.0.0, which the image's
-        # unpinned google-cloud-cli resolved to when this was written; a GA
-        # promotion is a later entry here, not a change to this one, because
+        # `monitoring metrics-scopes` outright as of 586.0.0, the release the
+        # credential proxy image carried when this was written; a GA promotion
+        # is a later entry here, not a change to this one, because
         # the reconcile spells the call with `beta`), so it is spelled with the track word
         # like the `beta compute advice` entries above, and for the same reason:
         # the allowlist matches the words as typed, so this admits the beta
@@ -460,6 +467,22 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("beta", "monitoring", "policies", "list"),
         ("monitoring", "policies", "describe"),
         ("monitoring", "policies", "list"),
+        # Per-family CPU quota limits for the machine families `compute
+        # regions describe` does not list (N4, C4, N4D, C4D and the other
+        # newer ones report no `<FAMILY>_CPUS` metric there): the Service
+        # Usage consumer quota read of `compute.googleapis.com/cpus_per_vm_family`,
+        # one limit per region and `vm_family`. Limits only, no usage. Service
+        # Usage rather than Cloud Quotas (`beta quotas info describe`, the same
+        # limits): this read runs on serviceusage.quotas.get, which
+        # roles/compute.viewer and roles/serviceusage.serviceUsageConsumer in
+        # the default role list already carry, on an API every project has on;
+        # Cloud Quotas needs cloudquotas.quotas.get, which no default role
+        # carries, and cloudquotas.googleapis.com enabled in the calling
+        # project. gcloud has the verb on the alpha track only. The writes one
+        # word away (`alpha services quota update` and `delete`, which set a
+        # consumer override, and `quotas preferences create`) stay refused, and
+        # the tests hold that door.
+        ("alpha", "services", "quota", "list"),
         # Budget reads for the cost skills. list only: budgets are written
         # by humans, and `billing accounts list` is deliberately absent --
         # the skills take the account id from configuration, not discovery.
@@ -522,6 +545,25 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # tests assert it.
         ("compute", "instance-groups", "managed", "describe"),
         ("compute", "instance-groups", "managed", "list"),
+        # The networking SOP's 2.9 (firewall-orphaned-cluster-rule) blind
+        # spot: a managed instance group scaled to zero whose template carries
+        # a dead cluster's node tag. The collector's excerpt names
+        # `instance-templates list --filter=properties.tags.items=<tag>` as
+        # the read that checks it before the rule is deleted. A template's
+        # `properties.metadata` (`startup-script`, `ssh-keys`, a GKE node
+        # pool's `kube-env`) is handled like `instances list`'s: the read is on
+        # instance_metadata.METADATA_READS, so the broker runs it with its own
+        # JSON projection (name, creation time, machine type, tags and the
+        # metadata keys), replaces every metadata value in the answer, and
+        # refuses `--sort-by`, `--flatten` and any `--filter` but a test of the
+        # template's network tags. roles/compute.viewer already grants
+        # compute.instanceTemplates.list to the install's identity. `list`
+        # only: no SOP names a single-template `describe`, which stays refused
+        # with `create` and `delete`, and the tests assert it.
+        ("compute", "instance-templates", "list"),
+        # Per-instance status (`instanceStatus`, `currentAction`) for the TPU
+        # `vm-repair-stuck` and `slice-mig-stuck-updating` skills (#6971).
+        ("compute", "instance-groups", "managed", "list-instances"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
         # The daily `gcp-networking-fabric-audit` cron executes
@@ -547,12 +589,12 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "project-info", "describe"),
         ("compute", "routers", "describe"),
         ("compute", "routers", "get-nat-mapping-info"),
-        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps,
-        # which neither `routers list` nor `get-nat-mapping-info` -- the two
-        # reads the networking SOP's 2.2 (cloud-nat-exhaustion) spells today --
-        # returns, so a NAT-IP exhaustion read has no other source. A pure
-        # read; `routers create`/`update`/`delete`/`add-interface` stay refused,
-        # and the tests assert it.
+        # `routers get-status` carries result.natStatus[].autoAllocatedNatIps
+        # and numVmEndpointsWithNatMappings, which neither `routers list` nor
+        # `get-nat-mapping-info`, the other two reads of the networking SOP's
+        # 2.2 (cloud-nat-exhaustion), returns, so a NAT-IP exhaustion read has
+        # no other source. A pure read; `routers create`/`update`/`delete`/
+        # `add-interface` stay refused, and the tests assert it.
         ("compute", "routers", "get-status"),
         ("compute", "routers", "list"),
         ("compute", "security-policies", "list"),
@@ -573,6 +615,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "machine-types", "list"),
         ("compute", "regions", "describe"),
         ("compute", "regions", "list"),
+        # Specific reservation slot count (`count` vs `inUseCount`) for the
+        # `tpu-reservation-stockout` skill (#6971).
+        ("compute", "reservations", "describe"),
         ("compute", "reservations", "list"),
         ("compute", "snapshots", "describe"),
         ("compute", "snapshots", "list"),
@@ -711,6 +756,9 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
         # `recommender recommendations list` and `recommender insights list` selectors.
         "--recommender", "--insight-type",
+        # `alpha services quota list` requires both: the service whose quotas
+        # are read and the consumer (`projects/<id>`) they belong to.
+        "--service", "--consumer",
     }
 )
 
@@ -757,6 +805,23 @@ RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
         "google.container.DiagnosisInsight",
     }
 )
+
+# `alpha services quota list` is held to the read the capacity skills and the stockout SOP give:
+# the compute service's quotas, for one project. `--consumer` also takes `folders/<id>` and
+# `organizations/<id>`, scopes above a project, and `--service` any API, so the verb without
+# these constraints would read further than any shipped caller asks. `--consumer` is a scope
+# selector, so it is refused on every other command too, as `--billing-account` is.
+_QUOTA_LIST_VERB = ("alpha", "services", "quota", "list")
+_QUOTA_SERVICE_FLAG = "--service"
+_QUOTA_CONSUMER_FLAG = "--consumer"
+QUOTA_LIST_ALLOWED_SERVICES: frozenset[str] = frozenset({"compute.googleapis.com"})
+# A project consumer: `projects/` and one project id, in the characters a project id takes
+# (plain, domain-scoped `example.com:p`, or numeric), or the `<project>` placeholder the
+# proxy's quota hint gives when it has no id to fill in (gcloud refuses it as an id). A
+# folder, an organization, a longer path, a dot segment or an escaped character is refused.
+QUOTA_PROJECT_CONSUMER_RE = re.compile(r"projects/(?:<project>|[a-z0-9](?:[a-z0-9.:-]*[a-z0-9])?)\Z")
+_QUOTA_SERVICE_RULE = "gcp.quota-service-required"
+_QUOTA_CONSUMER_RULE = "gcp.quota-consumer-project"
 
 # `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
 # command, so the flag `billing budgets list` requires was also read on every other allowlisted
@@ -948,6 +1013,10 @@ KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(
         "/apis/metrics.k8s.io/v1beta1/pods",
         "/apis/networking.k8s.io/v1/ingresses",
         "/apis/networking.k8s.io/v1/networkpolicies",
+        # Istio's ServiceEntries, for fleet-audit §2.19: `v1` from Istio 1.22,
+        # `v1beta1` before it. No other Istio kind is admitted.
+        "/apis/networking.istio.io/v1/serviceentries",
+        "/apis/networking.istio.io/v1beta1/serviceentries",
         "/apis/policy/v1/poddisruptionbudgets",
         "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
         "/apis/rbac.authorization.k8s.io/v1/clusterroles",
@@ -956,6 +1025,13 @@ KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(
         "/apis/storage.k8s.io/v1/storageclasses",
     }
 )
+# Config Connector's kinds, for fleet-audit §2.12 (kcc_health.py): the
+# collector finds them through discovery, a few hundred kinds across one API
+# group per Google Cloud service, so they are admitted by group rather than
+# listed. Every collection in a group ending in one of these suffixes may be
+# paged; a plain `kubectl get <kind> -A -o json` already reads the same
+# objects, so the raw path reads nothing a get does not.
+KUBECTL_RAW_GROUP_SUFFIXES: tuple[str, ...] = (".cnrm.cloud.google.com",)
 # Read-only endpoints that are not collections and that shipped skills name
 # verbatim: gke-upgrades reads the API server's own metrics through
 # `kubectl get --raw /metrics`. Admitted as exact paths, with no query, so the
@@ -972,7 +1048,7 @@ _RAW_SEGMENT = r"[a-z0-9][a-z0-9-]*"
 _RAW_GROUP = r"[a-z0-9][a-z0-9.-]*"
 _RAW_VERSION = r"v[0-9]+(?:(?:alpha|beta)[0-9]+)?"
 _RAW_PATH_RE = re.compile(
-    rf"^(?P<prefix>/api/v1|/apis/{_RAW_GROUP}/{_RAW_VERSION})"
+    rf"^(?P<prefix>/api/v1|/apis/(?P<group>{_RAW_GROUP})/{_RAW_VERSION})"
     rf"(?:/namespaces/{_RAW_SEGMENT})?/(?P<resource>{_RAW_SEGMENT})$"
 )
 # What a selector or a continue token is made of once percent-decoded: label
@@ -1005,7 +1081,9 @@ _RAW_QUERY_SEPARATOR = "?"
 _RAW_SHAPE = (
     "kubectl get --raw reads one API collection: a relative /api/v1/<resource> or "
     "/apis/<group>/<version>/<resource> path, optionally under /namespaces/<name>, on a "
-    "kind the fleet collectors page through, with only the list query keys "
+    "kind the fleet collectors page through or in a Config Connector group "
+    "(" + ", ".join(f"*{suffix}" for suffix in KUBECTL_RAW_GROUP_SUFFIXES) + "), "
+    "with only the list query keys "
     + ", ".join(sorted(KUBECTL_RAW_QUERY_KEYS))
     + "; or exactly "
     + ", ".join(sorted(KUBECTL_RAW_ENDPOINTS))
@@ -1510,9 +1588,10 @@ def _kubectl_has_kuberc(argv: list[str]) -> str | None:
     function sees nothing wrong with. Nothing in argv can express that, so it
     cannot be closed here. It is closed twice over in credential_proxy.py: the
     subprocess `HOME` is the sidecar-only state dir rather than the shared PVC,
-    so the agent cannot write the default path, and `KUBECTL_KUBERC=false` is
+    so the agent cannot write the default path, and `KUBERC=off` is
     set in `CommandExecutor.environment` so the feature is off regardless of
-    what appears there. The second of those exists because the first is
+    what appears there (kubectl 1.38 no longer reads `KUBECTL_KUBERC=false`,
+    which is set beside it for an older binary). The second of those exists because the first is
     deployment geometry, and geometry changes without anyone thinking to
     re-check this file.
     """
@@ -1699,7 +1778,10 @@ def _kubectl_raw_path_problem(value: str | None) -> str | None:
     if match is None:
         return f"{decoded!r} is not a relative collection path"
     collection = f"{match.group('prefix')}/{match.group('resource')}"
-    if collection not in KUBECTL_RAW_COLLECTIONS:
+    group = match.group("group")
+    if collection not in KUBECTL_RAW_COLLECTIONS and not (
+        group is not None and group.endswith(KUBECTL_RAW_GROUP_SUFFIXES)
+    ):
         return f"{collection} is not a collection a raw read may page"
     seen: set[str] = set()
     for key, item in _query_pairs(query):
@@ -2399,6 +2481,31 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
                 offending_flag=_INSIGHT_TYPE_FLAG,
             )
 
+        if tuple(words[: len(_QUOTA_LIST_VERB)]) == _QUOTA_LIST_VERB:
+            if _gcloud_single_flag_value(argv, _QUOTA_SERVICE_FLAG) not in QUOTA_LIST_ALLOWED_SERVICES:
+                allowed = ", ".join(sorted(QUOTA_LIST_ALLOWED_SERVICES))
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_SERVICE_RULE,
+                    message=(
+                        "alpha services quota list is restricted to the capacity reads: pass one "
+                        f"{_QUOTA_SERVICE_FLAG} value from {{{allowed}}}."
+                    ),
+                    offending_flag=_QUOTA_SERVICE_FLAG,
+                )
+            consumer = _gcloud_single_flag_value(argv, _QUOTA_CONSUMER_FLAG)
+            if consumer is None or not QUOTA_PROJECT_CONSUMER_RE.match(consumer):
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_CONSUMER_RULE,
+                    message=(
+                        "alpha services quota list reads one project's quotas: pass one "
+                        f"{_QUOTA_CONSUMER_FLAG}=projects/<project-id>. A folder or organization "
+                        "consumer is a scope above a project and stays closed to the sandbox."
+                    ),
+                    offending_flag=_QUOTA_CONSUMER_FLAG,
+                )
+
         if not _gcloud_is_read_only(words):
             nearest = _nearest_gcloud_read(words)
             return Decision(
@@ -2411,6 +2518,16 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
 
         # Only on a command the lines above found to be an allowed read, so a write keeps its own
         # refusal.
+        if (
+            _gcloud_names_flag(argv, _QUOTA_CONSUMER_FLAG)
+            and tuple(words[: len(_QUOTA_LIST_VERB)]) != _QUOTA_LIST_VERB
+        ):
+            return Decision(
+                allowed=False,
+                rule_id=_QUOTA_CONSUMER_RULE,
+                message=f"{_QUOTA_CONSUMER_FLAG} selects a quota consumer and is allowed on `gcloud alpha services quota list` only.",
+                offending_flag=_QUOTA_CONSUMER_FLAG,
+            )
         if (
             _gcloud_names_flag(argv, _BILLING_ACCOUNT_FLAG)
             and tuple(words[: len(_BILLING_ACCOUNT_VERB)]) != _BILLING_ACCOUNT_VERB

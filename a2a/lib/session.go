@@ -1,7 +1,5 @@
 package lib
 
-import "strings"
-
 // Session consumer naming — the contract between a session worker and the
 // grants the auth callout mints for it.
 //
@@ -54,8 +52,9 @@ const (
 	// EnvProfileExecutor marks a pod the dispatcher spawned for an
 	// AgentProfile (the A2A profile resource, not a Hermes profile
 	// directory). Literal "true" is on. Such a pod has no A2A_SESSION: it
-	// publishes as its profile and names its consumers for its pod, which is
-	// what the callout's profile narrowing grants. The worker refuses an
+	// publishes as its profile and names its consumers for its pod and its
+	// task (TaskConsumerStem), which is what the callout's profile narrowing
+	// grants on a task connection. The worker refuses an
 	// empty A2A_SESSION under a bus token unless this says otherwise, so a
 	// session pod whose spawner dropped its session name still fails at
 	// startup rather than publishing as its profile.
@@ -77,7 +76,8 @@ const (
 	// persona.CoreAgent): its driver, its argv and env, and a profile
 	// worker's persona adapter. Unset is core-agent; claude-code, removed
 	// from the image, and a value the worker doesn't know refuse to start.
-	// Antigravity also needs EnvHarnessUnisolated and A2A_HARNESS_PATH
+	// Antigravity is experimental and internal only, off unless its gates
+	// are set: it also needs EnvHarnessUnisolated and A2A_HARNESS_PATH
 	// (cmd/worker-adapter's selectHarness).
 	EnvHarness = "A2A_HARNESS"
 	// EnvProfileHarness is EnvHarness's older name, read only by a profile
@@ -85,8 +85,8 @@ const (
 	// adapter alone.
 	EnvProfileHarness = "PROFILE_HARNESS"
 	// EnvHarnessUnisolated must be HarnessUnisolatedAllow for a worker to
-	// select persona.Antigravity, which runs without the isolation #6710
-	// gave core-agent. core-agent needs no waiver.
+	// select persona.Antigravity, which runs without the isolation checks
+	// core-agent runs behind. core-agent needs no waiver.
 	// Nothing in the operator or chart sets it to allow; the operator
 	// renders it empty beside A2A_HARNESS on a profile that names
 	// spec.harness.type.
@@ -132,6 +132,16 @@ const (
 	// on, and the worker needs both (the tool's switch not "off") before it
 	// offers the tool.
 	EnvProfileDelegates = "A2A_PROFILE_DELEGATES"
+	// EnvProfileScriptsOnly is "true" on a profile worker whose AgentProfile
+	// sets spec.scriptsOnly, and empty on every other profile worker: the
+	// operator renders it on every worker pod, after every entry built from
+	// the profile's own fields, so neither an image's ENV nor the profile
+	// sets it.
+	// Only the literal "true" is on. With EnvProfileDelegates, it is the
+	// worker's own gate on a script run's delegate socket
+	// (ScriptDelegateRequest): a profile whose pods may run model turns never
+	// opens one.
+	EnvProfileScriptsOnly = "A2A_PROFILE_SCRIPTS_ONLY"
 	// EnvSessionReuse is "true" on a session pod that serves every turn of
 	// its conversation rather than one task: after the task named by
 	// TASK_ID it takes each new task from its own `…in` subjects. The
@@ -208,30 +218,14 @@ func SessionConsumerName(session, role string) string {
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
 
-// The older Claude Code session home's names: its persona file and skills
-// directory. Nothing builds that home now (cmd/session-persona writes the
-// core-agent tree); these go with the dormant Claude Code code (#7795).
-const (
-	SessionHomePersonaFile = "CLAUDE.md"
-	SessionHomeSkillsDir   = "skills"
-)
-
-// SessionHomeCovers reports whether a path relative to the session pod's
-// Claude Code home is part of what the image shipped there, and so what its
-// build-time content manifest covers: the persona file and everything under
-// the skills directory. The harness's own state beside them is not.
-func SessionHomeCovers(rel string) bool {
-	return rel == SessionHomePersonaFile || rel == SessionHomeSkillsDir ||
-		strings.HasPrefix(rel, SessionHomeSkillsDir+"/")
-}
-
 // ProfilePersonaDir is where a profile pod mounts its persona, read-only
 // (#3662). The operator's profilepod.PersonaMountPath is the same path.
 const ProfilePersonaDir = "/persona"
 
-// EnvProfileConfigRoot is where a profile worker makes each task's harness
-// config directory: its own emptyDir, apart from the working directory.
-// ProfileConfigRoot is the path the operator mounts it at.
+// EnvProfileConfigRoot and ProfileConfigRoot name the emptyDir the operator
+// still mounts on a profile worker for a per-task harness config directory.
+// The worker writes none now (core-agent reads its sealed persona), so it
+// reads neither; they go when the operator stops mounting it (#7795).
 const (
 	EnvProfileConfigRoot = "A2A_PROFILE_CONFIG_ROOT"
 	ProfileConfigRoot    = "/var/run/kube-agents/harness-config"
@@ -242,3 +236,10 @@ const (
 // the next on a warm pod. The operator renders it from the pod's writable
 // mounts; the worker empties only what it names.
 const EnvProfileResetPaths = "A2A_PROFILE_RESET_PATHS"
+
+// EnvProfileMCPServersOff lists, comma-separated, the broker MCP servers
+// that are off for this profile. The operator renders it; the profile worker
+// takes the tools entries of a persona server with such a broker out of the
+// persona before it renders it, so the turn's envelope has no entry for the
+// server and no bridge starts for it.
+const EnvProfileMCPServersOff = "A2A_PROFILE_MCP_SERVERS_OFF"

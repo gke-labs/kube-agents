@@ -731,8 +731,8 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 	// The harness, and the isolation waiver rendered empty on every session
 	// pod: pod env overrides the image's ENV, so a worker image can't set
 	// the waiver. The harness is added only when the install names one;
-	// unset is the worker's default, core-agent. core-agent needs no waiver
-	// since #6710; it stays empty so an image can't waive Antigravity's.
+	// unset is the worker's default, core-agent. core-agent needs no waiver;
+	// it stays empty so an image can't waive Antigravity's.
 	{
 		c := &pod.Spec.Containers[0]
 		// Checked again here for a Config built without FromEnv.
@@ -798,6 +798,15 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				tier = defaultKubectlCostTier
 			}
 			c.Env = append(c.Env, corev1.EnvVar{Name: envKubectlCostTier, Value: tier})
+			// The container's own memory limit, for the admission to charge
+			// against (#8100). Under gVisor the guard can't read it from the
+			// cgroup (its v1 limit is the sandbox's whole memory), and without
+			// it the admission held every read to a fail-closed figure below
+			// the pod's real limit. The Downward API gives the figure the pod
+			// actually runs with, an override or an Autopilot rewrite included.
+			c.Env = append(c.Env, corev1.EnvVar{Name: envSandboxMemoryLimitBytes, ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: c.Name, Resource: string(corev1.ResourceLimitsMemory)},
+			}})
 		}
 		if s.cfg.KubeProxyCAConfigMap != "" {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "KUBE_PROXY_CA_FILE", Value: kubeProxyCAMountPath + "/" + kubeProxyCAFile})
@@ -929,19 +938,30 @@ func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string,
 	return sessionPodUID(p)
 }
 
+// errSessionPodNotYet marks a session pod that may yet run: Pending, or not
+// given its UID. A pod asking for its turn's credential can be ahead of the
+// kubelet's status write.
+var errSessionPodNotYet = errors.New("the session pod is not running yet")
+
+// errSessionPodGone marks a pod that will never be a running session pod:
+// not one, being deleted, or finished.
+var errSessionPodGone = errors.New("the pod is not a live session pod")
+
 // sessionPodUID is SessionPodUID's judgement on a pod already read: the UID
 // of a session pod (the role label spawn.go stamps) that is running and not
 // being deleted, else an error.
 func sessionPodUID(p *corev1.Pod) (string, error) {
 	switch {
 	case p.Labels[labelRole] != sessionRole:
-		return "", fmt.Errorf("pod %s is not a session pod", p.Name)
+		return "", fmt.Errorf("pod %s is not a session pod: %w", p.Name, errSessionPodGone)
 	case p.DeletionTimestamp != nil:
-		return "", fmt.Errorf("pod %s is being deleted", p.Name)
+		return "", fmt.Errorf("pod %s is being deleted: %w", p.Name, errSessionPodGone)
+	case p.Status.Phase == corev1.PodPending || p.Status.Phase == "":
+		return "", fmt.Errorf("pod %s is not running yet (%q): %w", p.Name, p.Status.Phase, errSessionPodNotYet)
 	case p.Status.Phase != corev1.PodRunning:
-		return "", fmt.Errorf("pod %s is not running (%s)", p.Name, p.Status.Phase)
+		return "", fmt.Errorf("pod %s is not running (%s): %w", p.Name, p.Status.Phase, errSessionPodGone)
 	case p.UID == "":
-		return "", fmt.Errorf("pod %s has no UID", p.Name)
+		return "", fmt.Errorf("pod %s has no UID: %w", p.Name, errSessionPodNotYet)
 	}
 	return string(p.UID), nil
 }
@@ -1190,7 +1210,9 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		// A waiter is answered by capKeepOrGiveUp either way: kept, or
 		// out of the line with its own give-up post.
 		if own, _ := g.capDecision(rec.Key, false); own != nil {
-			g.capKeepOrGiveUp(own, &after)
+			if g.capKeepOrGiveUp(own, &after) {
+				markConsoleTurnParked(ctx)
+			}
 			return true
 		}
 		notices = append(notices, capNotice{rec.Key, "⚠️ not started: other conversations were starting session workers and this one waited too long — try again in a moment"})
@@ -1211,7 +1233,9 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 		// is misbehaving; say so instead of dropping the turn silently.
 		g.log.Error("session cap: live count failed", "conversation", rec.Key, "err", err)
 		if own != nil {
-			g.capKeepOrGiveUp(own, &after)
+			if g.capKeepOrGiveUp(own, &after) {
+				markConsoleTurnParked(ctx)
+			}
 			return true
 		}
 		notices = append(notices, capNotice{rec.Key, "⚠️ not started: can't count the running session workers right now — try again in a moment"})
@@ -1258,9 +1282,17 @@ func (g *Gateway) refuseAtSessionCap(ctx context.Context, rec *SessionRecord, re
 	switch {
 	case own != nil:
 		// Kept, or out of the line with its own give-up post.
-		g.capKeepOrGiveUp(own, &after)
+		if g.capKeepOrGiveUp(own, &after) {
+			markConsoleTurnParked(ctx)
+		}
 		return true
 	case parkable && g.capPark(rec.Key, parked, &after):
+		markConsoleTurnParked(ctx)
+		// An option click that waits in the line goes on as a turn once a
+		// slot frees, so the adapter hears it now. Each refusal of this
+		// check leaves the word to the turn's end, which says that the
+		// click does not go on (handleInbound).
+		optionClickVerdictFrom(ctx).settle(true)
 		return true
 	}
 	g.log.Warn("session cap: delegation refused", "conversation", rec.Key, "live", live, "cap", g.cfg.MaxSessions)
@@ -1400,17 +1432,17 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 		// there is no primer for it to have missed.
 		rec.warmClaim = ""
 		if primer != "" {
-			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod)
+			g.log.Warn("a claimed warm pod has no primer, and this turn built one", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
 		}
 		rec.PodName = pod
 		rec.PodReuse = true
 		rec.PodClaimedAt = time.Now()
-		g.log.Info("handed the conversation a warm session pod", "session", rec.Key, "pod", pod, "task", taskID)
+		g.log.Info("handed the conversation a warm session pod", "session", rec.Key, "pod", pod, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)))
 		return
 	}
 	podName, err := g.spawner.Spawn(ctx, rec, taskID, primer, originSeq)
 	if err != nil {
-		g.log.Error("session pod spawn failed", "session", rec.Key, "err", err)
+		g.log.Error("session pod spawn failed", "session", rec.Key, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", err)
 		// The task is already on the stream and no pod will ever run it.
 		// Left alone it is invisible to Sweep (which watches pods) and
 		// non-terminal for the whole retention window while the
@@ -1425,7 +1457,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 			// here means the bus dropped between the two publishes. The
 			// task stays non-terminal until the user's stop detaches it
 			// and retirement completes the cancel.
-			g.log.Error("spawn-failure supervisor terminal failed; task left non-terminal", "task", taskID, "err", perr)
+			g.log.Error("spawn-failure supervisor terminal failed; task left non-terminal", lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "err", perr)
 			g.post(rec.Key, "⚠️ the session worker could not be started and the task could not be closed — `stop` it, then try again")
 		}
 		return
@@ -1433,7 +1465,7 @@ func (g *Gateway) ensureSessionPod(ctx context.Context, rec *SessionRecord, task
 	rec.PodName = podName
 	rec.PodReuse = g.cfg.reusePod(rec)
 	rec.PodClaimedAt = time.Time{}
-	g.log.Info("spawned session pod", "session", rec.Key, "pod", podName, "task", taskID, "reuse", rec.PodReuse)
+	g.log.Info("spawned session pod", "session", rec.Key, "pod", podName, lib.LogKeyTask, taskID, correlationAttr(rec.correlationFor(taskID)), "reuse", rec.PodReuse)
 }
 
 // sweepLoop is the gateway's half of the orphaned-task answer: it is the
@@ -1634,7 +1666,7 @@ func (g *Gateway) sweepTask(ctx context.Context, o orphanPod, rec *SessionRecord
 		// Anything else is the stream not answering — and a terminal we
 		// cannot rule out is a reason to wait a cycle, not to author what
 		// could be the second final (assertion 10).
-		g.log.Error("sweep: replay failed; retrying next cycle", "task", t.ID, "err", err)
+		g.log.Error("sweep: replay failed; retrying next cycle", lib.LogKeyTask, t.ID, correlationAttr(t.CorrelationID), "err", err)
 		return false
 	}
 	state := lib.StateFailed
@@ -1644,10 +1676,10 @@ func (g *Gateway) sweepTask(ctx context.Context, o orphanPod, rec *SessionRecord
 		note = "the requester's stop, completed by the supervisor: the worker exited without publishing its terminal"
 	}
 	if err := g.publishSupervisorTerminal(ctx, o.Addressee, t.ID, t.ContextID, t.CorrelationID, state, note); err != nil {
-		g.log.Error("sweep: supervisor terminal publish failed", "task", t.ID, "err", err)
+		g.log.Error("sweep: supervisor terminal publish failed", lib.LogKeyTask, t.ID, correlationAttr(t.CorrelationID), "err", err)
 		return false
 	}
-	g.log.Warn("sweep: closed orphaned task", "task", t.ID, "state", state, "pod", o.PodName)
+	g.log.Warn("sweep: closed orphaned task", lib.LogKeyTask, t.ID, correlationAttr(t.CorrelationID), "state", state, "pod", o.PodName)
 	return true
 }
 
@@ -1691,13 +1723,13 @@ func (g *Gateway) closeDetachedBeforeDelete(ctx context.Context, rec *SessionRec
 		// Same rule as Sweep: a replay failure means an existing final
 		// could not be ruled out, and guessing would author the duplicate
 		// the guard above exists to prevent. Keep the pod.
-		g.log.Error("pre-delete replay failed; keeping the pod", "task", active.TaskID, "err", err)
+		g.log.Error("pre-delete replay failed; keeping the pod", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	err = g.publishSupervisorTerminal(ctx, addressee, active.TaskID, rec.ContextID, active.CorrelationID,
 		lib.StateCanceled, "the requester's stop, completed by the supervisor at pod retirement")
 	if err != nil {
-		g.log.Error("supervisor terminal before delete failed", "task", active.TaskID, "err", err)
+		g.log.Error("supervisor terminal before delete failed", lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "err", err)
 		return false
 	}
 	return true
@@ -1757,7 +1789,7 @@ func (g *Gateway) publishSupervisorTerminal(ctx context.Context, addressee, task
 	if err != nil {
 		return err
 	}
-	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env)
+	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env, lib.WithResend())
 }
 
 // delegateToolFor is the session's delegate tool setting for the task a pod

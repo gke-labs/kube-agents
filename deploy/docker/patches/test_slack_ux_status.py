@@ -3,11 +3,9 @@
 Run: python3 -m pytest deploy/docker/patches/test_slack_ux_status.py
 
 The fixture carries upstream's ``_set_thread_status`` and the DM-title lines of
-``_build_message_event`` verbatim (v2026.9.14). The tests apply the patch, exec
-the patched and the unpatched fixture, and drive both with a stub client: with
-the flag off the patched adapter must make exactly upstream's calls, which is
-the flag-off identity for this surface; with it on, the runtime module takes
-over. The plan is driven through the runtime module with a stub adapter.
+``_build_message_event`` verbatim (v2026.9.14), for the verifier's read of the
+adapter members the runtime module calls. The plan is driven through the
+runtime module with a stub adapter.
 """
 
 import asyncio
@@ -27,7 +25,6 @@ SCRIPTS = HERE.parents[2] / "agents" / "platform" / "scripts"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 
-import apply_slack_ux_status as applier
 import kanban_progress_lines
 import slack_status
 import slack_ux_status as runtime
@@ -202,25 +199,13 @@ class _Root:
 
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp())
-        adapter = self.dir / applier.RELATIVE
+        adapter = self.dir / verifier.ADAPTER
         adapter.parent.mkdir(parents=True)
         adapter.write_text(UPSTREAM)
         gateway = self.dir / "gateway"
         gateway.mkdir()
         shutil.copy(HERE / "slack_ux_status.py", gateway / "slack_ux_status.py")
         (gateway / "__init__.py").write_text("")
-
-    def load(self, name):
-        """Exec the (possibly patched) fixture adapter with ``gateway`` importable."""
-        sys.path.insert(0, str(self.dir))
-        try:
-            sys.modules.pop("gateway", None)
-            sys.modules.pop("gateway.slack_ux_status", None)
-            namespace = {"__name__": name}
-            exec(compile((self.dir / applier.RELATIVE).read_text(), name, "exec"), namespace)  # noqa: S102
-            return namespace
-        finally:
-            sys.path.remove(str(self.dir))
 
     def cleanup(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -236,60 +221,15 @@ def _flag(value):
     return env
 
 
-class ApplierTest(unittest.TestCase):
+class VerifierTest(unittest.TestCase):
     def setUp(self):
         self.root = _Root()
         self.addCleanup(self.root.cleanup)
 
-    def test_applies_once(self):
-        applier.apply(self.root.dir)
-        text = (self.root.dir / applier.RELATIVE).read_text()
-        self.assertEqual(text.count(applier.BUILD_MARKER), 1)
-        self.assertIn("_kage_slack_status.note_ask(", text)
-        with self.assertRaises(SystemExit):
-            applier.apply(self.root.dir)
-
-    def test_drifted_docstring_fails_loudly(self):
-        path = self.root.dir / applier.RELATIVE
-        drifted = UPSTREAM.replace("failures are debug-logged", "failures are logged")
-        path.write_text(drifted)
-        with self.assertRaises(SystemExit) as caught:
-            applier.apply(self.root.dir)
-        self.assertIn("_set_thread_status docstring", str(caught.exception))
-        self.assertEqual(path.read_text(), drifted)
-
-    def test_drifted_title_block_fails_loudly(self):
-        path = self.root.dir / applier.RELATIVE
-        path.write_text(UPSTREAM.replace("original_text or text, team_id", "text, team_id"))
-        with self.assertRaises(SystemExit) as caught:
-            applier.apply(self.root.dir)
-        self.assertIn("DM thread title", str(caught.exception))
-
-    def test_verifier_passes_on_patched_tree(self):
-        applier.apply(self.root.dir)
+    def test_verifier_passes_on_the_adapter_fixture(self):
         env = _flag(None)
         self.addCleanup(env.stop)
         verifier.main(self.root.dir)
-
-    def test_verifier_refuses_a_guard_name_upstream_renamed(self):
-        renames = (
-            ("def _session_title_method(", "def _session_rename_method("),
-            ("def _sdk_supports_agent_sessions(", "def _sdk_has_agent_sessions("),
-            ("team_id, ts, thread_ts", "team_id, message_ts, thread_ts"),
-            # Renamed, but still assigned under a branch that may not run.
-            ("self, *, text, original_text,", "self, *, body, original_text,"),
-        )
-        env = _flag(None)
-        self.addCleanup(env.stop)
-        path = self.root.dir / applier.RELATIVE
-        for old, new in renames:
-            with self.subTest(old):
-                path.write_text(UPSTREAM)
-                applier.apply(self.root.dir)
-                path.write_text(path.read_text().replace(old, new))
-                with self.assertRaises(SystemExit) as caught:
-                    verifier.main(self.root.dir)
-                self.assertIn("no longer binds", str(caught.exception))
 
     def test_verifier_refuses_an_adapter_member_in_another_shape(self):
         reshapes = (
@@ -301,11 +241,10 @@ class ApplierTest(unittest.TestCase):
         )
         env = _flag(None)
         self.addCleanup(env.stop)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         for old, new in reshapes:
             with self.subTest(new):
                 path.write_text(UPSTREAM)
-                applier.apply(self.root.dir)
                 patched = path.read_text()
                 self.assertEqual(patched.count(old), 1)
                 path.write_text(patched.replace(old, new))
@@ -314,8 +253,7 @@ class ApplierTest(unittest.TestCase):
                 self.assertIn(new.split("(")[0].split()[-1], str(caught.exception))
 
     def test_verifier_reads_the_adapter_class_only(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         path.write_text(path.read_text() + (
             "\n\nclass OtherAdapter:\n"
             "    async def _set_thread_status(self, thread_ts, chat_id):\n"
@@ -324,67 +262,6 @@ class ApplierTest(unittest.TestCase):
         env = _flag(None)
         self.addCleanup(env.stop)
         verifier.main(self.root.dir)
-
-    def test_verifier_refuses_unpatched_tree(self):
-        with self.assertRaises(SystemExit):
-            verifier.main(self.root.dir)
-
-
-class FlagOffIdentityTest(unittest.TestCase):
-    """With KAGE_SLACK_UX off the patched adapter makes exactly upstream's calls."""
-
-    STATUSES = (PHRASE, PHRASE, "still working… (31s)", "")
-
-    def _calls(self, namespace):
-        client = _Client()
-        adapter = namespace["SlackAdapter"](client)
-        for status in self.STATUSES:
-            _run(adapter._set_thread_status(CHANNEL, TEAM, THREAD, status, "failed"))
-        text_type = namespace["MessageType"].TEXT
-        for is_dm in (True, False):
-            _run(adapter._build_message_event(
-                text="why is payments slow?", original_text="", channel_id=CHANNEL,
-                team_id=TEAM, ts=THREAD, thread_ts=THREAD, is_dm=is_dm, msg_type=text_type,
-            ))
-        return client.calls, adapter.titled
-
-    def test_identical_to_upstream(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        upstream = root.load("upstream_fixture")
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture")
-        module = sys.modules["gateway.slack_ux_status"]
-        for value in FLAG_OFF_VALUES:
-            with self.subTest(flag=value):
-                env = _flag(value)
-                try:
-                    self.assertEqual(self._calls(patched), self._calls(upstream))
-                    self.assertFalse(module._asks)
-                finally:
-                    env.stop()
-
-    def test_upstream_sends_the_phrase_slack_refuses(self):
-        # The #576 bug the flag fixes: free text to an enum-only method.
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        calls, _titled = self._calls(root.load("upstream_fixture"))
-        self.assertFalse(all(value in slack_status.SESSION_STATUSES for _name, value in calls))
-
-    def test_flag_on_hands_over(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture_on")
-        env = _flag("1")
-        self.addCleanup(env.stop)
-        calls, titled = self._calls(patched)
-        # The ask arrives after this turn's statuses, so no rename yet.
-        self.assertEqual(calls, [("setStatus", "processing"), ("setStatus", "closed")])
-        self.assertEqual(titled, [(CHANNEL, THREAD, "why is payments slow?")])
-        # The channel ask was kept for the title the next processing sets.
-        module = sys.modules["gateway.slack_ux_status"]
-        self.assertEqual(module._asks[(CHANNEL, THREAD)], "why is payments slow?")
 
 
 class _Adapter:

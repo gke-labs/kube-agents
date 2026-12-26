@@ -287,7 +287,7 @@ func (f *ResolvedForge) providerProblem() error {
 	if gitProviders[GitProviderGitHub].ValidateHost(host) != nil {
 		return nil
 	}
-	return fmt.Errorf("the forge at host %q names no provider; name it: github for a GitHub Enterprise Server, gitlab for a GitLab instance, bitbucket-datacenter for a Bitbucket Data Center instance", f.Host)
+	return fmt.Errorf("the forge at host %q names no provider; name it: github for a GitHub Enterprise Server, gitlab for a GitLab instance, bitbucket-datacenter for a Bitbucket Data Center instance, azure-devops for an Azure DevOps Server instance", f.Host)
 }
 
 // usable reports whether a forge can be served: its own fields are valid, and
@@ -527,6 +527,9 @@ func (f *ResolvedForge) identityProblem(provider *GitProvider) error {
 		return fmt.Errorf("identity %q is not one login: letters, digits and . _ @ + - { }, with no space, at most %d characters", f.Identity, MaxForgeIdentityLength)
 	}
 	if provider.IdentityPattern != nil && !provider.IdentityPattern.MatchString(f.Identity) {
+		if provider.Name == GitProviderAzureDevOps {
+			return fmt.Errorf("identity %q is not an Azure DevOps account ID or unique name; use a bare GUID (without braces) or email, with letters, digits and . _ @ + -", f.Identity)
+		}
 		return fmt.Errorf("identity %q is not an account UUID; a %s forge compares authors by the UUID of the account, such as {0f3b2c1d-aaaa-bbbb-cccc-0123456789ab}", f.Identity, provider.Name)
 	}
 	return nil
@@ -757,7 +760,7 @@ func (ri *ResolvedIntegration) ScopeRefused(provider string) bool {
 	// can stand in for a refused declaration of the same repository.
 	accepted := map[string]bool{}
 	for _, r := range ri.Repositories {
-		if !rejected[r] && r.Role != RepositoryRoleContext {
+		if !rejected[r] && slices.Contains(writeRoles, r.Role) {
 			if ref, err := r.Resolve(); err == nil {
 				accepted[strings.ToLower(ref.URL())] = true
 			}
@@ -767,7 +770,7 @@ func (ri *ResolvedIntegration) ScopeRefused(provider string) bool {
 	// so it counts against every provider: it may be this one's GitOps
 	// repository under a mistyped forge name.
 	return slices.ContainsFunc(ri.Repositories, func(r *ResolvedRepository) bool {
-		return rejected[r] && r.Role != RepositoryRoleContext && (r.Forge == nil || r.Forge.Provider == provider) &&
+		return rejected[r] && slices.Contains(writeRoles, r.Role) && (r.Forge == nil || r.Forge.Provider == provider) &&
 			!r.restatesAccepted(accepted)
 	})
 }
@@ -993,9 +996,9 @@ func (ri *ResolvedIntegration) checkRepositories(shadowedBy map[*ResolvedForge]*
 				reject(r, ri.repositoryPath(r, gitRepoRoleField), r.Role,
 					fmt.Errorf("at most one repository may have role %s", RepositoryRoleGitOps))
 			}
-		} else if r.Role != RepositoryRoleManaged && r.Role != RepositoryRoleContext {
-			reject(r, ri.repositoryPath(r, gitRepoRoleField), r.Role, fmt.Errorf("unsupported role %q; must be one of %s, %s, %s",
-				r.Role, RepositoryRoleGitOps, RepositoryRoleManaged, RepositoryRoleContext))
+		} else if r.Role != RepositoryRoleManaged && r.Role != RepositoryRoleContext && r.Role != RepositoryRoleProject {
+			reject(r, ri.repositoryPath(r, gitRepoRoleField), r.Role, fmt.Errorf("unsupported role %q; must be one of %s, %s, %s, %s",
+				r.Role, RepositoryRoleGitOps, RepositoryRoleManaged, RepositoryRoleContext, RepositoryRoleProject))
 		}
 		if r.Forge == nil {
 			reject(r, ri.repositoryPath(r, gitRepoForgeField), r.ForgeName,
@@ -1045,8 +1048,8 @@ func (ri *ResolvedIntegration) checkRepositories(shadowedBy map[*ResolvedForge]*
 				fmt.Errorf("invalid %s repository %q: %w", provider.Name, r.Repository, err))
 			continue
 		}
-		// One repository in two roles would be seeded into managed_repos and
-		// context_repos both, and the minter would render it one scope or the
+		// One repository in two roles would be seeded into two of managed_repos,
+		// context_repos and project_repos, and the minter would render it one scope or the
 		// other depending on which list it read first.
 		key := strings.ToLower(ref.URL())
 		if first, dup := seen[key]; dup {

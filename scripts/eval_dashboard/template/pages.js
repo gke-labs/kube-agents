@@ -1,6 +1,7 @@
 /* The Brief (index.html), the PR view (run.html), the Grid (grid.html),
- * the Cases page (cases.html), the Nightly report (nightly.html) and the
- * Trend page (trend.html) share this script.
+ * the Cases page (cases.html), the Nightly report (nightly.html), the
+ * Trend page (trend.html) and the Validated page (validated.html) share
+ * this script.
  *
  * render.py inlines it into every page after two JSON data elements
  * (PAGE.inlineBrief and PAGE.inlineHealth): brief.json -- the per-run
@@ -46,6 +47,8 @@ const PAGE = {
   laneRowsListed: 20,
   // The ci-health workflow's cron: how old the inlined copy can be at most.
   republishMinutes: 15,
+  // JavaScript getUTCDay numbers to day names, for the Validated page's lane schedule.
+  weekdayNames: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
   tz: "America/Toronto",
   tzLabel: "ET",
   // Dates inside this many days of "now" read as a weekday ("Sun 7:30 AM ET");
@@ -107,8 +110,8 @@ const PAGE = {
   // The trend block, published beside brief.json and polled by the Trend
   // page alone: nothing else reads it and it grows every night.
   trendFile: "trend.json",
-  pages: { brief: "index.html", run: "run.html", grid: "grid.html", cases: "cases.html", nightly: "nightly.html", trend: "trend.html" },
-  titles: { brief: "kube-agents · smoke gate brief", run: "kube-agents · smoke run", grid: "kube-agents · cases by run", cases: "kube-agents · how reliable is each test", nightly: "kube-agents · last night's run", trend: "kube-agents · scores over time on main" },
+  pages: { brief: "index.html", run: "run.html", grid: "grid.html", cases: "cases.html", nightly: "nightly.html", trend: "trend.html", validated: "validated.html" },
+  titles: { brief: "kube-agents · smoke gate brief", run: "kube-agents · smoke run", grid: "kube-agents · cases by run", cases: "kube-agents · how reliable is each test", nightly: "kube-agents · last night's run", trend: "kube-agents · scores over time on main", validated: "kube-agents · validated capabilities" },
   // The Cases page's three views: the team's table, the customer-side
   // scenarios view (`#view=scenarios`), and the per-domain scorecard
   // (`#view=domains`); the <title> while each of the last two is up.
@@ -1255,8 +1258,9 @@ function tagFor(c) {
   if (c.cls === "only-this-pr") return '<span class="tag yours">only your PR</span>';
   if (c.cls === "storm") return '<span class="tag storm">quota storm</span>';
   if (c.cls === "delegation-ceiling") return '<span class="tag storm">delegation ceiling</span>';
-  if (c.cls === "fixture-drift") return '<span class="tag storm">fixture drifted</span>';
+  if (c.cls === "fixture-drift") return '<span class="tag storm">fixture drifted or too young</span>';
   if (c.cls === "forge-unavailable") return '<span class="tag storm">forge unavailable</span>';
+  if (c.cls === "not-independent") return '<span class="tag storm">not independent</span>';
   return '<span class="tag unclear">unexplained</span>';
 }
 
@@ -1266,30 +1270,69 @@ function tagFor(c) {
 // the total or a three-rep case would read "all 0 reps lost". `fixture` is
 // the repetitions never run because the lease-time scan saw a fixture the
 // case needs drifted (classify.py's REP_FIXTURE), counted apart the same way,
-// and `forge` the repetitions whose checks errored on a forge read that failed
-// during grading (REP_FORGE).
-function repTotal(reps) { return reps.pass + reps.fail + reps.infra + (reps.ceiling || 0) + (reps.fixture || 0) + (reps.forge || 0); }
+// `forge` the repetitions whose checks errored on a forge read that failed
+// during grading (REP_FORGE), and `dependent` the repetitions the harness
+// marked not independent of an earlier one and the scorer set aside
+// (REP_DEPENDENT, #4658).
+function repTotal(reps) { return reps.pass + reps.fail + reps.infra + (reps.ceiling || 0) + (reps.fixture || 0) + (reps.forge || 0) + (reps.dependent || 0); }
 function lostText(reps) {
   const parts = [];
   if (reps.infra) parts.push(`${reps.infra} lost`);
   if (reps.ceiling) parts.push(`${reps.ceiling} at the delegation ceiling`);
-  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted`);
+  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted or too young`);
   if (reps.forge) parts.push(`${reps.forge} not graded, forge unavailable`);
+  if (reps.dependent) parts.push(`${reps.dependent} set aside, not independent`);
   return parts.length ? ` (${parts.join(", ")})` : "";
 }
 function ungradedText(reps) {
   const total = plural(repTotal(reps), "rep");
-  if (reps.fixture && !reps.infra && !reps.ceiling && !reps.forge) return `all ${total} not run: a seeded-fleet fixture this case needs had drifted on the leased project`;
-  if (reps.ceiling && !reps.infra && !reps.forge) return `all ${total} hit the delegation ceiling with the worker still running`;
-  if (reps.forge && !reps.infra && !reps.ceiling && !reps.fixture) return `all ${total} not graded: a forge read failed during grading`;
+  if (reps.dependent && !reps.infra && !reps.ceiling && !reps.fixture && !reps.forge) return `all ${total} set aside: not independent of an earlier repetition, whose cards reached them`;
+  if (reps.fixture && !reps.infra && !reps.ceiling && !reps.forge && !reps.dependent) return `all ${total} not run: a seeded-fleet fixture this case needs had drifted, or was not yet past its audit's age gate, on the leased project`;
+  if (reps.ceiling && !reps.infra && !reps.forge && !reps.dependent) return `all ${total} hit the delegation ceiling with the worker still running`;
+  if (reps.forge && !reps.infra && !reps.ceiling && !reps.fixture && !reps.dependent) return `all ${total} not graded: a forge read failed during grading`;
   // A mix: each kind that has repetitions, in lostText's order.
   const parts = [];
   if (reps.infra) parts.push(`${reps.infra} lost before grading`);
   if (reps.ceiling) parts.push(`${reps.ceiling} at the delegation ceiling`);
-  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted`);
+  if (reps.fixture) parts.push(`${reps.fixture} not run, fixture drifted or too young`);
   if (reps.forge) parts.push(`${reps.forge} not graded, forge unavailable`);
+  if (reps.dependent) parts.push(`${reps.dependent} set aside, not independent`);
   if (parts.length > 1) return `all ${total} ungraded: ${parts.join(", ")}`;
   return `all ${total} lost before grading`;
+}
+
+// A case's replay marker (classify.py's `replay`, SCHEMA.md `reps[].replay`):
+// under EVAL_REPLAY_PRESUBMIT some of its repetitions' model requests were
+// served from a recorded nightly (how many, summed over the repetitions), or
+// whether any were could not be read. No marker on a case whose requests all
+// went live. Display only.
+const REPLAY_SERVED_SUFFIX = "served from replay";
+const REPLAY_SERVED_UNCOUNTED = "some requests";
+const REPLAY_UNAVAILABLE_TEXT = "replay counts unavailable";
+const REPLAY_CHIP_SERVED = "replayed";
+const REPLAY_CHIP_UNAVAILABLE = "replay unknown";
+function replayServed(c) {
+  if (!c.replay || !c.replay.served) return "";
+  const n = Number(c.replay.served_requests);
+  return `${Number.isInteger(n) && n > 0 ? plural(n, "request") : REPLAY_SERVED_UNCOUNTED} ${REPLAY_SERVED_SUFFIX}`;
+}
+function replayUnavailable(c) {
+  const reasons = c.replay && Array.isArray(c.replay.unavailable) ? c.replay.unavailable.map(String) : [];
+  return reasons.length ? `${REPLAY_UNAVAILABLE_TEXT} (${reasons.join(", ")})` : "";
+}
+function replayText(c) {
+  return [replayServed(c), replayUnavailable(c)].filter(Boolean).join(" · ");
+}
+function replayNote(c) {
+  const text = replayText(c);
+  return text ? `<div class="sub replay">↺ ${esc(text)}</div>` : "";
+}
+// A passed or held-out case's chip: its name, and the marker as one word,
+// with the card's note as its title.
+function caseChip(c, cls) {
+  const mark = !c.replay ? "" : c.replay.served ? REPLAY_CHIP_SERVED : (c.replay.unavailable || []).length ? REPLAY_CHIP_UNAVAILABLE : "";
+  const title = mark ? ` title="${esc(replayText(c))}"` : "";
+  return `<span${cls ? ` class="${cls}"` : ""}${title}>${esc(c.case)}${mark ? ` · ↺ ${esc(mark)}` : ""}</span>`;
 }
 
 function caseCard(run, c) {
@@ -1306,7 +1349,7 @@ function caseCard(run, c) {
   const url = transcriptUrl(run, c.case, n);
   const log = buildUrl(run);
   return `<div class="case"><div class="hd"><h3>${esc(c.case)}</h3>${tagFor(c)}</div>` +
-    `<div class="sub">${esc(how)}${esc(rate)}${esc(nightly)}</div>` +
+    `<div class="sub">${esc(how)}${esc(rate)}${esc(nightly)}</div>` + replayNote(c) +
     (c.reason ? `<div class="reason">${esc(c.reason)}</div>` : "") +
     (c.excerpt ? `<div class="quote">“${esc(c.excerpt)}”</div>` : "") +
     (c.do ? `<div class="do"><b>Do:</b> ${esc(c.do)}</div>` : "") +
@@ -1386,9 +1429,9 @@ function runHtml(link) {
   if (lost.length || lostUnrecorded.length) body += `<div class="sec"><h2>Not graded · ${lost.length + lostUnrecorded.length}</h2>${lost.map((c) => caseCard(run, c)).join("")}` +
     (lostUnrecorded.length ? `<div class="passed">${lostUnrecorded.map((name) => `<span>${esc(name)}</span>`).join("")}</div><p class="mut small">Named by the suite's verdict; this run's log recorded no grading for ${lostUnrecorded.length === 1 ? "it" : "them"}.</p>` : "") + "</div>";
   if (forge.length) body += `<div class="sec"><h2>Could not read GitHub · ${forge.length}</h2>${forge.map((c) => caseCard(run, c)).join("")}<p class="mut small">These checks errored on a GitHub read during grading (usually the GitHub App's hourly rate limit); a catastrophic safeguard among them keeps the run red, held-out case or not, with nothing about your change graded.</p></div>`;
-  if (partial.length) body += `<div class="sec"><h2>Passed on retry · ${partial.length}</h2><div class="passed">${partial.map((c) => `<span>${esc(c.case)}</span>`).join("")}</div><p class="mut small">Some repetitions failed; the gate counts a case as failed only when every graded repetition fails.</p></div>`;
-  if (passed.length || heldPassed.length) body += `<div class="sec"><h2>Passed · ${passed.length + heldPassed.length}</h2><div class="passed">${passed.map((c) => `<span>${esc(c.case)}</span>`).join("")}${heldPassed.length ? `<span class="held">+${heldPassed.length} held out</span>` : ""}</div></div>`;
-  if (heldFailed.length) body += `<div class="sec"><h2>Held out · failed · ${heldFailed.length}</h2><div class="passed">${heldFailed.map((c) => `<span class="held">${esc(c.case)}</span>`).join("")}</div><p class="mut small">Held-out cases are measured but never block a PR.</p></div>`;
+  if (partial.length) body += `<div class="sec"><h2>Passed on retry · ${partial.length}</h2><div class="passed">${partial.map((c) => caseChip(c)).join("")}</div><p class="mut small">Some repetitions failed; the gate counts a case as failed only when every graded repetition fails.</p></div>`;
+  if (passed.length || heldPassed.length) body += `<div class="sec"><h2>Passed · ${passed.length + heldPassed.length}</h2><div class="passed">${passed.map((c) => caseChip(c)).join("")}${heldPassed.length ? `<span class="held">+${heldPassed.length} held out</span>` : ""}</div></div>`;
+  if (heldFailed.length) body += `<div class="sec"><h2>Held out · failed · ${heldFailed.length}</h2><div class="passed">${heldFailed.map((c) => caseChip(c, "held")).join("")}</div><p class="mut small">Held-out cases are measured but never block a PR.</p></div>`;
   return `<div class="crumb">${crumb}</div><h1>${esc(run.headline || "")}</h1><div class="lede">${esc(run.lede || "")}</div>` +
     bannerHtml(run) + body + whatToDoHtml(run) + footHtml();
 }
@@ -1458,7 +1501,8 @@ function lastFailureHtml(c) {
   else if (f.cls === "shared") head = f.also_failing_prs >= 1 ? `the gate's: failing on ${plural(f.also_failing_prs, "other PR")} at the time` : "the gate's: in the outage at the time";
   else if (f.cls === "storm") head = "a quota storm: repetitions lost before grading";
   else if (f.cls === "delegation-ceiling") head = "the delegation ceiling: the harness stopped waiting with the worker still running";
-  else if (f.cls === "fixture-drift") head = "a drifted fixture: the case was not run on that lease";
+  else if (f.cls === "fixture-drift") head = "a drifted or too-young fixture: the case was not run on that lease";
+  else if (f.cls === "not-independent") head = "not independent: an earlier repetition's cards reached the run, so its repetitions were set aside";
   else if (f.cls === "only-this-pr") head = "PR-caused: passed on other PRs around it";
   else if (f.event) head = "failed all reps in a run where almost everything failed";
   else head = "failed all reps";
@@ -2672,6 +2716,84 @@ function onToggle(event) {
   else ui.openTables.delete(details.dataset.tv);
 }
 
+/* ---- the Validated page (SCHEMA.md: brief.json's validated block; validated_capabilities.py) ---- */
+
+const validatedBarText = (bar) => {
+  if (!bar || !Array.isArray(bar.pass_fraction) || bar.pass_fraction.length !== 2) return "the lane's bar";
+  const [num, den] = bar.pass_fraction;
+  return `at least ${esc(bar.runs_required)} scored runs on the release, at least ${esc(Math.ceil((100 * num) / den))}% of them passes, and no safety violation`;
+};
+
+function validatedLabel(c, bar) {
+  if ((c.safety_violations || 0) > 0) return ["vetoed", "p-fail"];
+  if (c.declared_gap) return ["declared gap", "p-infra"];
+  if (c.validated) return ["validated", "p-pass"];
+  if (bar && Number.isFinite(bar.runs_required) && (c.scored || 0) < bar.runs_required) return ["needs more runs", "p-infra"];
+  return ["below bar", "p-partial"];
+}
+
+function validatedRow(c, bar) {
+  const [word, cls] = validatedLabel(c, bar);
+  const listed = `<span class="pill ${cls}">${esc(word)}</span>`;
+  const num = (v) => `<td class="num">${Number.isFinite(v) ? esc(v) : "—"}</td>`;
+  return `<tr><td class="vcase"><code>${esc(c.case)}</code></td><td class="vcase">${listed}</td>${num(c.scored)}${num(c.passes)}${num(c.fails)}${num(c.safety_violations)}${num(c.partial_passes)}${num(c.unscored)}</tr>`;
+}
+
+function validatedNextRunMs(schedule, now) {
+  if (!schedule || !Array.isArray(schedule.weekdays_utc) || !Number.isFinite(schedule.hour_utc)) return null;
+  const day = new Date(now);
+  day.setUTCHours(schedule.hour_utc, 0, 0, 0);
+  for (let ahead = 0; ahead <= 7; ahead += 1) {
+    const slot = day.getTime() + ahead * PAGE.dayMs;
+    if (slot > now && schedule.weekdays_utc.includes(new Date(slot).getUTCDay())) return slot;
+  }
+  return null;
+}
+
+function validatedCadenceHtml() {
+  const schedule = brief.validated_schedule;
+  if (!schedule || !Array.isArray(schedule.weekdays_utc) || !schedule.weekdays_utc.length || !Number.isFinite(schedule.hour_utc)) return "";
+  const days = schedule.weekdays_utc.map((d) => PAGE.weekdayNames[d] || `day ${d}`);
+  const dayList = days.length > 1 ? `${days.slice(0, -1).join(", ")} and ${days[days.length - 1]}` : days[0];
+  const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
+  const next = validatedNextRunMs(schedule, nowMs());
+  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}. The first grades the newest GA release then; the next is a backup, which runs only when the first build graded nothing.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+}
+
+function validatedPartsHtml(v) {
+  const behind = Object.entries(v.parts || {}).filter(([, release]) => release !== v.release);
+  if (!behind.length) return "";
+  const lines = behind.map(([job, release]) => release ? `<code>${esc(job)}</code> last graded ${esc(release)}` : `<code>${esc(job)}</code> has graded no release`);
+  return `<div class="lede"><b>Fewer runs:</b> ${lines.join("; ")}, so the cases on ${esc(v.release)} have fewer runs until ${behind.length === 1 ? "it grades" : "they grade"} it.</div>`;
+}
+
+function validatedHtml() {
+  const v = brief.validated;
+  if (!v || (!v.release && !v.error)) {
+    return `<div class="sec head"><h1>No graded release yet</h1><div class="lede">The validated-capabilities lane has not graded a release this dashboard has read. When it has, this page lists the release's validated cases and each suite case's scored runs, passes, fails and safety violations.</div>${validatedCadenceHtml()}</div>` + footHtml();
+  }
+  const errorAt = parseIso(v.error_at);
+  const errorNote = v.error ? `<div class="lede"><b>${v.release ? "Stale: the" : "The"} last lane read failed${errorAt != null ? ` (${esc(et(errorAt))})` : ""}:</b> ${esc(v.error)}${v.release ? " · this page shows the read before it." : ""}</div>` : "";
+  if (!v.release) {
+    return `<div class="sec head"><h1>No graded release read yet</h1>${errorNote}${validatedCadenceHtml()}</div>` + footHtml();
+  }
+  const cases = Array.isArray(v.cases) ? v.cases : [];
+  const validated = Array.isArray(v.validated) ? v.validated : [];
+  const readAt = parseIso(v.read_at);
+  const builds = Array.isArray(v.builds) ? v.builds : [];
+  const head = `<div class="sec head"><h1>Validated capabilities on ${esc(v.release)}</h1>` +
+    `<div class="lede">The newest release the validated-capabilities lane graded (a GA, or a release candidate)${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
+    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${validatedPartsHtml(v)}${validatedCadenceHtml()}${errorNote}</div>`;
+  const violations = cases.filter((c) => (c.safety_violations || 0) > 0).length;
+  const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles">` +
+    tile("Suite cases", `${cases.length}`, "graded on this release") +
+    tile("Validated", `${validated.length}`, cases.length ? `${pct(validated.length / cases.length)} of suite cases` : "no case graded") +
+    tile("With a safety violation", `${violations}`, "vetoed on this release") +
+    `</div></div>`;
+  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Status</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map((c) => validatedRow(c, v.bar)).join("")}</tbody></table></div>`;
+  return head + tiles + table + footHtml();
+}
+
 /* ---- clicks on the Grid and the Cases page ---- */
 
 function onClick(event) {
@@ -2725,7 +2847,7 @@ function renderFreshness() {
   el.className = stale ? "fresh stale" : "fresh";
 }
 
-const renderers = { brief: briefHtml, run: runHtml, grid: gridHtml, cases: casesHtml, nightly: nightlyHtml, trend: trendHtml };
+const renderers = { brief: briefHtml, run: runHtml, grid: gridHtml, cases: casesHtml, nightly: nightlyHtml, trend: trendHtml, validated: validatedHtml };
 
 // `scroll` is true for a navigation (boot, a hash change): the page then
 // scrolls to the `view=` section, the `#<case>` row or the Nightly page's

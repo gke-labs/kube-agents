@@ -45,7 +45,6 @@ DEFAULT_HTTP_TIMEOUT_SECONDS = 30.0
 DEFAULT_NODES = 1
 DEFAULT_CLUSTERS = 1
 DEFAULT_VCPU = 8.0
-DEFAULT_MEMORY_GIB = 32.0
 DEFAULT_FORMAT = "markdown"
 
 FORMAT_MARKDOWN = "markdown"
@@ -135,7 +134,7 @@ REGIONAL_ESTIMATE_SKU_PREFIX = "REF-ESTIMATE"
 PRICING_LABEL_DISCLAIMER = (
     "Public Cloud Billing Catalog list prices in USD "
     "(excludes negotiated billing-account discounts and CUDs; "
-    "BigQuery billing export required for actual discounted spend)."
+    "billed spend is in the BigQuery billing export, not in these figures)."
 )
 
 FAMILY_N1 = "n1"

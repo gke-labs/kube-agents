@@ -248,7 +248,7 @@ func a2aProfileSupervisorReaders(agent *agentv1alpha1.PlatformAgent) []a2aSuperv
 			rendered: a2aBridgeImage(resolveAgentImage(agent.Spec.Deployment, defaultPlatformAgentImage()))},
 	}
 	if a2aMCPDoorEnabled() {
-		readers = append(readers, a2aSupervisorReader{name: a2aMCPName(agent), image: a2aConsoleImage(), rendered: a2aConsoleImage(), optional: true})
+		readers = append(readers, a2aSupervisorReader{name: a2aMCPName(agent), image: a2aToolsImage(), rendered: a2aToolsImage(), optional: true})
 	}
 	return readers
 }
@@ -363,7 +363,11 @@ func (r *PlatformAgentReconciler) a2aProfileSupervisorFormAndHold(ctx context.Co
 	}
 	// Readers ready: the third filter renders. The switch waits for the
 	// Job that applies it.
-	job := a2aProvisionJobForm(agent, true)
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		return true, "", "", err
+	}
+	job := a2aProvisionJobForm(agent, true, capAge)
 	existing := &batchv1.Job{}
 	if err := r.a2aReader().Get(ctx, client.ObjectKeyFromObject(job), existing); err != nil {
 		if apierrors.IsNotFound(err) {

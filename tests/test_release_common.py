@@ -134,6 +134,29 @@ source "{_COMMON_SH}"
         finally:
             temp_dir.cleanup()
 
+    def test_release_is_newest_ga(self):
+        """The highest X.Y.Z tag is the newest release; a lower one, one with
+        no tag of its own and an empty version are not. Highest is by version,
+        not by text: 0.10.0 is newer than 0.9.0."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        self.addCleanup(temp_dir.cleanup)
+        for tag in ("0.1.0", "0.2.0", "0.1.5", "0.9.0", "0.10.0"):
+            git("tag", "-a", tag, "-m", f"Release {tag}")
+        untagged_dir, untagged_repo, _ = create_mock_git_repo()
+        self.addCleanup(untagged_dir.cleanup)
+        cases = (
+            (repo_dir, "0.10.0", True),
+            (repo_dir, "0.9.0", False),
+            (repo_dir, "0.2.0", False),
+            (repo_dir, "0.1.5", False),
+            (repo_dir, "0.11.0", False),
+            (untagged_repo, "", False),
+        )
+        for cwd, version, newest in cases:
+            with self.subTest(version=version):
+                proc = self._run_common_func(f'release_is_newest_ga "{version}"', cwd=cwd)
+                self.assertEqual(proc.returncode == 0, newest, proc.stderr)
+
     # ─── get_base_ga_tag_for_commit ───────────────────────────────────────────
     # The base a version bump, the scheduled-release range and the release notes
     # start from, found by ancestry rather than by number. The graph: main
@@ -2280,6 +2303,79 @@ class RegistryImageProbeTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_ghcr_probes_bound_every_curl_call_with_connect_and_max_time(self):
+        """Every GHCR curl call (token fetch and manifest HEAD) must pass
+        explicit --connect-timeout and --max-time so a stalled TCP connection
+        cannot hang a release job indefinitely."""
+        for call in (
+            f'registry_image_exists "{self._IMAGE}"',
+            f'ghcr_image_status "{self._IMAGE}"',
+        ):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = self._bin(tmp)
+                _, log_path = create_mock_ghcr_curl_binary(bin_dir)
+                proc = self._run(call, bin_dir)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = pathlib.Path(log_path).read_text().splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                for line in lines:
+                    self.assertIn("--connect-timeout 10", line)
+                    self.assertIn("--max-time 30", line)
+
+    def test_ghcr_probes_honor_timeout_env_overrides(self):
+        """Callers (e.g. target_image_statuses in installer_common.sh) can
+        override REGISTRY_PROBE_*_SECONDS through the environment before
+        sourcing common.sh."""
+        env = {
+            "REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS": "7",
+            "REGISTRY_PROBE_MAX_TIME_SECONDS": "19",
+        }
+        for call in (
+            f'registry_image_exists "{self._IMAGE}"',
+            f'ghcr_image_status "{self._IMAGE}"',
+        ):
+            with self.subTest(call=call), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = self._bin(tmp)
+                _, log_path = create_mock_ghcr_curl_binary(bin_dir)
+                proc = self._run(call, bin_dir, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                lines = pathlib.Path(log_path).read_text().splitlines()
+                self.assertEqual(len(lines), 2, lines)
+                for line in lines:
+                    self.assertIn("--connect-timeout 7", line)
+                    self.assertIn("--max-time 19", line)
+                    self.assertNotIn("--connect-timeout 10", line)
+                    self.assertNotIn("--max-time 30", line)
+
+    def test_ghcr_image_status_exits_zero_with_error_on_token_curl_failure(self):
+        """ghcr_image_status promises to always exit 0 and print one word; a
+        failing or timed-out token curl under set -euo pipefail must print
+        `error` rather than aborting the caller."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = self._bin(tmp)
+            create_mock_ghcr_curl_binary(bin_dir, token_exit=28)
+            proc = self._run(f'ghcr_image_status "{self._IMAGE}"', bin_dir)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "error")
+
+    def test_ghcr_image_status_handles_digest_and_referenceless_images(self):
+        """ghcr_image_status shares image_repository_and_reference with
+        ar_image_status so digest and reference-less probes split identically."""
+        for image, reference in (
+            (f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent@{self._DIGEST}", self._DIGEST),
+            (f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent", "latest"),
+        ):
+            with self.subTest(image=image), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = self._bin(tmp)
+                _, log_path = create_mock_ghcr_curl_binary(bin_dir)
+                proc = self._run(f'ghcr_image_status "{image}"', bin_dir)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "present")
+                self.assertIn(
+                    f"https://ghcr.io/v2/{self._REPOSITORY_PATH}/manifests/{reference}",
+                    self._manifest_probe(pathlib.Path(log_path)),
+                )
+
 
 
 class ArtifactRegistryImageProbeTest(unittest.TestCase):
@@ -2397,7 +2493,29 @@ class ArtifactRegistryImageProbeTest(unittest.TestCase):
             ):
                 self.assertIn(media_type, calls[0])
             self.assertNotIn(MOCK_AR_ACCESS_TOKEN, calls[0])
+            self.assertIn("--connect-timeout 10", calls[0])
+            self.assertIn("--max-time 30", calls[0])
             self.assertEqual(stdin_log_path.read_text().strip(), f"Authorization: Bearer {MOCK_AR_ACCESS_TOKEN}")
+
+    def test_ar_probe_honors_timeout_env_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, log_path, _ = self._bin(tmp)
+            proc = self._run(
+                f'ar_image_status "{self._IMAGE}"',
+                bin_dir,
+                env={
+                    "REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS": "7",
+                    "REGISTRY_PROBE_MAX_TIME_SECONDS": "19",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "present")
+            calls = log_path.read_text().splitlines()
+            self.assertEqual(len(calls), 1, calls)
+            self.assertIn("--connect-timeout 7", calls[0])
+            self.assertIn("--max-time 19", calls[0])
+            self.assertNotIn("--connect-timeout 10", calls[0])
+            self.assertNotIn("--max-time 30", calls[0])
 
     def test_a_digest_and_a_reference_less_image_are_split_as_the_registry_does(self):
         for image, reference in (
@@ -2616,7 +2734,7 @@ class RequiredReleaseImagesAtCandidateTest(unittest.TestCase):
         proc = self._run("find_latest_built_commit", cwd=repo_dir, bin_dir=bin_dir, env=self._REGISTRY)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), older)
-        self.assertIn(f"Images not ready yet in GHCR for commit {newer[:7]}", proc.stderr)
+        self.assertIn(f"Images not ready yet in {MOCK_DEFAULT_REGISTRY_PREFIX} for commit {newer[:7]}", proc.stderr)
 
     def test_the_fallback_is_this_checkouts_list_and_says_why(self):
         """Every way the candidate's list cannot be read falls back to this

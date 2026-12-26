@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The scenario driver for two cases: run one scheduled fleet audit for real.
-# bench/tasks/fleet-audit-chat-report-is-the-report reads what the chat relay
-# stored for the run's report, which is what the channel got;
-# bench/tasks/fleet-audit-scheduled-run-files-the-finding reads the report the
-# run stored on the install.
+# The scenario driver for the cases that run one scheduled fleet audit for
+# real. bench/tasks/fleet-audit-chat-report-is-the-report reads what the chat
+# relay stored for the run's report, which is what the channel got;
+# bench/tasks/fleet-audit-scheduled-run-files-the-finding (compliance-audit)
+# and the other bench/tasks/fleet-audit-scheduled-*-run-files-the-finding
+# cases (one audit job each, its `audit_job`) read the report the run stored
+# on the install.
 #
 # The run must be a full one that speaks: a silent run sends the channel
 # nothing to grade, and a run closed from a stored document reports what an
@@ -61,6 +63,11 @@
 #
 # The teardown pauses the job again where that is still owed, removes the
 # state file, and restores or deletes the renamed files as above.
+#
+# `ai_model_defects: true` first plants prebuilt/ai-model-defects' workload on
+# the host cluster, in `ai_model_defects_namespace`, for a case whose audit
+# has no seeded-fleet defect to find; destroy deletes that namespace after
+# the teardown above.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -85,7 +92,24 @@ locals {
   pod_wait = 5
 }
 
+# One case turns this on (`ai_model_defects`): the plant goes in before the
+# fire, and Terraform destroys it after the resource below, so that
+# resource's teardown runs first and the namespace goes last, as in
+# prebuilt/ai-security-canary-run-now.
+module "ai_model_defects" {
+  source                = "../ai-model-defects"
+  count                 = var.ai_model_defects ? 1 : 0
+  host_cluster_name     = var.host_cluster_name
+  host_cluster_location = var.host_cluster_location
+  project_id            = var.project_id
+  prow_build_id         = var.prow_build_id
+  prow_pull_number      = var.prow_pull_number
+  defect_namespace      = var.ai_model_defects_namespace
+}
+
 resource "null_resource" "audit_chat_report" {
+  depends_on = [module.ai_model_defects]
+
   triggers = {
     host_cluster      = var.host_cluster_name
     host_location     = var.host_cluster_location

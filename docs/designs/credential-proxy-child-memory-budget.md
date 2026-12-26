@@ -412,7 +412,9 @@ hold, which the second check would need to know first.
 
 ## 4. Testing
 
-Unit, in `agents/platform/scripts/test_credential_proxy.py`: the budget is derived from the
+Unit, in `agents/platform/scripts/test_credential_proxy_executor.py` (the exec and vcs routes' 503
+answers in `test_credential_proxy_exec_route.py`, the vcs route's hang-up drop in
+`test_credential_proxy.py`): the budget is derived from the
 variable, from the cgroup file, and disabled when neither is readable or the file says `max`; a
 request waits when the sum would exceed the budget and is admitted when a reservation is
 released; the wait is in arrival order inside a class, except that a slot-less reservation that fits passes slot takers

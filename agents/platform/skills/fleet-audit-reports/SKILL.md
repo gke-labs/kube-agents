@@ -31,7 +31,7 @@ An envelope carries `audit_id`, `repo`, `started_at`, `finished_at`, `status`, `
 `partial`, `coverage_gaps`, `declared`, `unaccounted`, `unpublished_candidates`,
 `wholly_unpublished_checks`, `uncorroborated_findings`, `prs_opened`, `prs_still_open`, `prs_closed`, `silent_ok`,
 `ledger_held_open`, `scheduled`, `scheduled_coverage_gaps`, `scheduled_published_ids`, `scheduled_reported_under_gap`, `delta_known`, `new_ids`, `resolved_ids`, `current_ids`, `id_scheme`, `ledger_body`,
-`document`, and sometimes `ledger_document`, `reported_under_gap`, `silent_floor`, `inspect_s`, `publish_s` and `collect_s`.
+`document`, and sometimes `ledger_document`, `reported_under_gap`, `silent_floor`, `inspect_s`, `publish_s`, `collect_s` and `report`.
 The `scheduled_*` keys record the last scheduled run, not this run: an on-demand run copies them
 forward.
 
@@ -77,7 +77,8 @@ forward.
 
 Whether a run is in flight comes from the lease `fleet-audit`'s `start` takes, not from a file in
 this directory. `streams` and `runs` report it as `liveness`: `never` (no run stored), `completed`,
-`running`, `died` (started over two hours ago and never finished), or `error`. A stream-level
+`failed` (the newest run stored a failure, not a report: say it failed, and that its findings are
+unknown), `running`, `died` (started over two hours ago and never finished), or `error`. A stream-level
 problem (a sibling repository's unreadable store, a bad lease note) comes back under `error` with
 exit 2 even when the listing is complete; report it, do not drop it.
 
@@ -210,13 +211,14 @@ last run" and "is anything stuck" come back in one call. Coverage questions read
   `latest_missing`. When the close landed but the run failed before storing itself, the newest ring
   entry is an `OPENED` or `UPDATED` run whose issue is now closed, and a human can close one by
   hand: either way it is not the open ledger. Check the issue's state, or say
-  the findings are as of that run.
+  the findings are as of that run. A helper script that fails stores a failure instead
+  (`outcome: "failed"`), which is a run but not a report.
   **No stored run means unknown, not clean** — say the store has no record, and read the ledger
   issue if the install has a forge.
 
 ## Red lines
 
-- **Never report an absent, unreadable, `never` or `died` stream as a clean fleet.** "I could not
+- **Never report an absent, unreadable, `never`, `died` or `failed` stream as a clean fleet.** "I could not
   look" and "nothing is wrong" are different answers; pass `error`, `liveness` and any
   `stream_error` through to the user.
 - **Never read `document` or `ledger_body` whole** to answer a question a subcommand answers.

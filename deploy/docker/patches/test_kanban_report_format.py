@@ -299,6 +299,27 @@ class StanzaTest(unittest.TestCase):
             flat,
         )
 
+    def test_a_question_counts_healthy_things_and_names_the_rest(self):
+        """#6155: an answer named every finished Job pod on its cluster and went past the 600-character
+        ceiling. Healthy things are counted; nothing unhealthy and nothing the card asked to list is."""
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn("A pod a finished Job left in `Succeeded` is healthy, unless the card asks about that pod or Job.", flat)
+        self.assertIn("past two healthy things of one kind, give the count and where they are", flat)
+        self.assertIn("That count never covers what is unhealthy or what the card asked you to list: name every one of those.", flat)
+
+    def test_a_question_about_pods_not_running_counts_finished_job_pods(self):
+        """A card that asks which pods are not Running reads, word for word, as asking about a pod
+        a finished Job left in `Succeeded`, which is not Running either. It is not: past two, those
+        are counted, and one is named only when the card asks about that pod or its Job or asks for
+        a list. A failed Job's pods are unhealthy and stay named (the count never covers them)."""
+        flat = " ".join(REPORT_FORMAT_STANZA.split())
+        self.assertIn(
+            "A card that asks which pods are not Running or not healthy does not ask about the pods a "
+            "finished Job left in `Succeeded`: past two, count them and say where, and name one only when the "
+            "card asks about that pod or its Job or asks you to list them.",
+            flat,
+        )
+
     def test_the_stanza_itself_is_clean(self):
         """Self-consistency: the instructions must not violate their own rules."""
         self.assertEqual(serious_defects(REPORT_FORMAT_STANZA), ())

@@ -3,7 +3,7 @@
 #
 # Creates, inspects and removes a local KWOK cluster (binary runtime, so no
 # container engine) that the lane seeds with k8s-operator/cmd/kwok-seed and
-# measures with baseline.sh. Every CLI call here passes --kubeconfig; nothing
+# measures with baseline.sh and saturation.sh. Every CLI call here passes --kubeconfig; nothing
 # reads or writes ~/.kube/config. The context kwokctl writes is kwok-NAME.
 #
 # Usage:
@@ -194,7 +194,7 @@ down() {
   else
     log "no kwok cluster named $name"
   fi
-  # The kubeconfig, and what baseline.sh keyed on the cluster's name beside
+  # The kubeconfig, and what baseline.sh and saturation.sh keyed on the cluster's name beside
   # it: the proxy's tokens, its TLS pair and the caller kubeconfig. The files
   # are NAME.<what>, and NAME_PATTERN admits no dot, so `down scale` cannot
   # reach a sibling cluster's `scale-2.*` files.

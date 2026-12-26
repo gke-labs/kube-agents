@@ -443,13 +443,6 @@ func TestAProfileWorkerKeepsTheDelegateSocketOnlyWhenItsProfileDelegates(t *test
 			if (got.DelegateSocket != "") != tc.want {
 				t.Fatalf("delegate socket = %q, want one: %v", got.DelegateSocket, tc.want)
 			}
-			d := workeradapter.ProfileDelegate("/self", got.DelegateSocket)
-			if (d.Command != "") != tc.want {
-				t.Fatalf("persona delegate server = %+v, want one: %v", d, tc.want)
-			}
-			if tc.want && (d.Tool != workeradapter.DelegateToolName || d.Env[workeradapter.EnvDelegateSocket] != got.DelegateSocket) {
-				t.Fatalf("persona delegate server = %+v", d)
-			}
 			if !reflect.DeepEqual(got.HarnessCommand, profileHarnessCommand()) || got.HarnessCommandNoDelegate != nil {
 				t.Errorf("profile mode argv = %q / %q", got.HarnessCommand, got.HarnessCommandNoDelegate)
 			}
@@ -468,6 +461,28 @@ func TestResetPathsTakeOnlyAbsoluteDirectories(t *testing.T) {
 	}
 	if got := resetPaths(""); len(got) != 0 {
 		t.Errorf("resetPaths(\"\") = %q, want none", got)
+	}
+}
+
+// The servers that are off come from the operator as one comma-separated
+// entry; an empty entry names no server.
+func TestTheServersOffAreTheNamesOfTheOperatorsEntry(t *testing.T) {
+	got := mcpServersOff("datadog, ,other,")
+	want := []string{"datadog", "other"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mcpServersOff = %q, want %q", got, want)
+	}
+	if got := mcpServersOff(""); len(got) != 0 {
+		t.Errorf("mcpServersOff(\"\") = %q, want none", got)
+	}
+	// run builds the profile worker's configuration in place, so no test
+	// calls it; its source must give the worker the operator's entry.
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "MCPServersOff: mcpServersOff(os.Getenv(lib.EnvProfileMCPServersOff)),") {
+		t.Error("run does not give the profile worker lib.EnvProfileMCPServersOff")
 	}
 }
 
@@ -617,9 +632,11 @@ func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
 }
 
 // A session pod with a turn credential places its active-skill file beside
-// TurnCredentialFile (on the task-token tmpfs outside /scratch, so the model's
-// Write tool cannot spoof it). Without TurnCredentialFile no file is configured,
-// and profileModeConfig clears it so profile workers bind beside TaskTokenFile.
+// TurnCredentialFile (on the task-token tmpfs off /scratch; tool children share
+// the pod UID and inherit CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is
+// possible and harmless because attribution is metrics-only). Without
+// TurnCredentialFile no file is configured, and profileModeConfig clears it so
+// profile workers bind beside TaskTokenFile.
 func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 	if got := sessionActiveSkillFile(""); got != "" {
 		t.Fatalf("empty TurnCredentialFile gave %q, want empty", got)
@@ -635,5 +652,37 @@ func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 	})
 	if cfg.ActiveSkillFile != "" {
 		t.Fatalf("profileModeConfig left ActiveSkillFile = %q, want empty", cfg.ActiveSkillFile)
+	}
+}
+
+func TestRemoteToolsEnabledOnlyOnCoreAgentSessionPods(t *testing.T) {
+	keepActiveHarness(t)
+	quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{"core-agent session", map[string]string{lib.EnvHarness: string(persona.CoreAgent)}, true},
+		{"profile executor", map[string]string{lib.EnvHarness: string(persona.CoreAgent), lib.EnvProfileExecutor: "true"}, false},
+		{"profile worker", map[string]string{lib.EnvHarness: string(persona.CoreAgent), lib.EnvProfileWorker: "true"}, false},
+		{"agy session", map[string]string{lib.EnvHarness: string(persona.Antigravity), lib.EnvHarnessUnisolated: lib.HarnessUnisolatedAllow, "A2A_HARNESS_PATH": "/bin/agy"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TASK_ID", "task-rt")
+			t.Setenv("PROFILE", "chat")
+			t.Setenv("NATS_URL", "nats://127.0.0.1:1")
+			for _, k := range []string{lib.EnvHarness, lib.EnvProfileWorker, lib.EnvProfileExecutor, lib.EnvHarnessUnisolated, "A2A_HARNESS_PATH"} {
+				t.Setenv(k, tc.env[k])
+			}
+			cfg, ok := configFromEnv(quiet)
+			if !ok || cfg.RemoteToolsEnabled != tc.want {
+				t.Fatalf("ok=%v RemoteToolsEnabled=%v, want %v", ok, cfg.RemoteToolsEnabled, tc.want)
+			}
+		})
+	}
+	pm := profileModeConfig(workeradapter.Config{RemoteToolsEnabled: true, RemoteToolsSocket: "/tmp/x.sock"})
+	if pm.RemoteToolsEnabled || pm.RemoteToolsSocket != "" {
+		t.Fatalf("profileModeConfig kept remote tools: enabled=%v sock=%q", pm.RemoteToolsEnabled, pm.RemoteToolsSocket)
 	}
 }

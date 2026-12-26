@@ -99,7 +99,10 @@ FORGES = (FORGE_GITHUB, FORGE_GITLAB)
 #: CI-minted grading token (the ledger App's, which the agent cannot spend),
 #: a 429 or a 403 that says it is rate limited. The scoring ladder grades a
 #: repetition whose every errored check carries it, with no check failed and
-#: no catastrophic safeguard errored, as infrastructure.
+#: no catastrophic safeguard errored, as infrastructure. The ladder also leads
+#: with it when the forge refused the case's own pull-request open on the App
+#: installation's rate limit after its branch was pushed (#7379,
+#: ``scoring.classify_rep``): the shared installation's weather, not the run's.
 FORGE_UNAVAILABLE_MARKER = "KUBE_AGENTS_FORGE_UNAVAILABLE"
 #: What a rung-2 reason starts with when that repetition would have been
 #: graded infrastructure under FORGE_UNAVAILABLE_MARKER but for an errored

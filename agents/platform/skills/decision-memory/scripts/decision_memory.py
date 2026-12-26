@@ -32,12 +32,14 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -123,6 +125,10 @@ EXTERNAL_DOC_STATUS_MAP = {
 }
 SEVERITIES = ("block", "warn", "info")
 VALID_OPS = ("==", "!=", ">=", ">", "<=", "<", "absent", "present", "regex")
+VALUELESS_OPS = ("absent", "present")
+TEXT_GUARD_PATH = "$text"
+EXPECT_BASE_FIELDS = ("file", "path", "op")
+EXPECT_VALUE_FIELDS = ("file", "path", "op", "value")
 SKIP_FILENAMES = frozenset({"index.md", "log.md", "readme.md", "template.md", "state_of_being.md"})
 SKIP_EXTERNAL_DOC_FILENAMES = SKIP_FILENAMES | frozenset({"0000-template.md"})
 RECORD_STRATEGY = "record"
@@ -139,6 +145,7 @@ MAX_CONTEXT_LENGTH = 200
 MAX_SEMANTIC_TEXT_SNIPPET = 160
 MAX_COMMIT_BODY_SNIPPET = 600
 MAX_SLUG_LENGTH = 60
+ISO_DATE_LENGTH = 10  # "YYYY-MM-DD", the prefix of a forge timestamp that --since compares
 COMMIT_SHORT_SHA_LENGTH = 12
 DEFAULT_VCS_ROOT = "/opt/data/scratch/vcs"
 DEFAULT_SCRIPTS_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
@@ -150,6 +157,12 @@ DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
 DEFAULT_LOCAL_HINDSIGHT_URL = "http://localhost:8888"
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 CURATOR_RECALL_SUBPROC_TIMEOUT_SECONDS = 10
+# The operator sets this on the agent container, to this value, only when it renders the
+# curator (k8s-operator a2aCuratorAgentEnvVar/a2aCuratorAgentEnvValue), the same condition under
+# which the agent's bus identity holds the curator subjects. Without it the bus refuses `curator
+# recall`, so recall goes straight to Hindsight over HTTP instead of waiting out a refused call.
+CURATOR_DEPLOYED_ENV = "A2A_CURATOR_ENABLED"
+CURATOR_DEPLOYED_VALUE = "true"
 ROLE_MANAGED = "managed"
 ROLE_CONTEXT = "context"
 OUTCOME_BACKFILL = "backfill"
@@ -207,7 +220,7 @@ except ImportError:
         (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
         (r"\[INST\]", "[INST_TEXT]"),
         (r"\[/INST\]", "[/INST_TEXT]"),
-        (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+        (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
     )
 
 UNTRUSTED_MEMORY_TOKENS = (
@@ -251,6 +264,49 @@ BANK_CONFIG = {
         "superseded ones and say so when only a superseded record matches."
     ),
 }
+
+
+# A record's sources: the items its claim rests on. A typed entry names a type
+# from the closed set and a ref that type's grammar parses; it is the only form
+# a project record's sources are read in. Any other entry OKF v0.2 allows (a
+# string, or a mapping without a closed-set type) is free-form: kept, never
+# checked, never tagged, and refused on a project record. Mirrors a2a/memory/types.go (SourceRefusal,
+# SourcesRefusal); testdata/record_sources.json holds both to the same cases.
+SOURCE_TYPES = ("pr", "issue", "incident")
+SOURCE_REFUSAL_NONE = "no-source"
+SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
+SOURCE_REFUSAL_BAD_REF = "unparseable-ref"
+_SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
+_SOURCE_INCIDENT_REF = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)
+ROLE_PROJECT = "project"
+
+
+def _role_key(meta: Dict[str, Any]) -> Optional[str]:
+    """The frontmatter key the record's role is read from, or None. The Go
+    curator matches the key in any case (``Role: project`` is a role), and of
+    several spellings the one that sorts last wins, so the lowercase ``role``
+    whenever it is there. This picks the same key."""
+    keys = [k for k in meta if isinstance(k, str) and k.lower() == "role"]
+    return max(keys) if keys else None
+
+
+def _meta_role(meta: Dict[str, Any]) -> str:
+    """A record's role from its frontmatter, trimmed and lowercased."""
+    key = _role_key(meta)
+    return str(meta.get(key) or "").strip().lower() if key else ""
+
+
+def _default_role(meta: Dict[str, Any], role: str) -> None:
+    """Give a record ``role`` when its frontmatter names none, in any case."""
+    if _role_key(meta) is None:
+        meta["role"] = role
+
+
+# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
+_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
 
 
 # --------------------------------------------------------------------------
@@ -303,7 +359,7 @@ class Record:
 
     @property
     def role(self) -> str:
-        return str(self.meta.get("role") or "").strip().lower()
+        return _meta_role(self.meta)
 
     @property
     def is_untrusted(self) -> bool:
@@ -336,7 +392,16 @@ class Record:
         return f"{DOC_PREFIX}{repo_id}:{key}" if repo_id else f"{DOC_PREFIX}{key}"
 
     def tags(self) -> List[str]:
-        tags = [SHARED_TAG, f"kind:{self.type}", f"status:{self.status}"]
+        # A project record is tagged with its repo instead of the shared
+        # scope; each source adds its type, never its ref (Record.Tags in Go).
+        scope_tag = SHARED_TAG
+        if self.role == ROLE_PROJECT:
+            scope_tag = "project:" + str(self.meta.get("repo") or "").strip()
+        tags = [scope_tag, f"kind:{self.type}", f"status:{self.status}"]
+        raw_sources = self.meta.get("sources")
+        if isinstance(raw_sources, list):
+            # Only a passing typed entry is tagged; free-form ones never are.
+            tags += [f"source:{_source_type(src)}" for src in raw_sources if not source_refusal(src)]
         if self.id:
             tags.append(f"id:{self.id}")
         s = self.scope
@@ -382,6 +447,8 @@ class Record:
             lines.append("Supersedes: " + ", ".join(str(x) for x in sup))
         if self.meta.get("superseded_by"):
             lines.append(f"Superseded by: {self.meta['superseded_by']}")
+        if self.type == RECORD_TYPE_PLAN:
+            lines.extend(_plan_index_lines(self.meta))
         lines.append("")
         lines.append(self.body.strip())
         return "\n".join(lines)
@@ -688,17 +755,235 @@ def parse_record(text: str, path: str) -> Record:
     meta = yaml.safe_load(m.group(1)) or {}
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: frontmatter is not a mapping")
+    if str(meta.get("type", "")) == RECORD_TYPE_PLAN:
+        # The curator reads an unquoted date or time as the text written
+        # (sigs.k8s.io/yaml keeps it a string), so a plan's title, intent and
+        # phase names stay text here too, spelled as written.
+        meta = yaml.load(m.group(1), Loader=_TextTimestampLoader) or {}
     _normalize_declares_into_meta(meta)
     return Record(path=path, meta=meta, body=m.group(2))
+
+
+class _TextTimestampLoader(yaml.SafeLoader):
+    """SafeLoader that reads a timestamp as the string written."""
+
+
+_TextTimestampLoader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
 
 
 def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
 
 
-def validate_record(rec: Record) -> List[str]:
+def _plan_index_lines(meta: Dict[str, Any]) -> List[str]:
+    """A plan's intent and phases as the index renders them (planIndexLines
+    in plan.go): a recalled plan carries its goal, what is approved and each
+    gate. A value of the wrong shape is left out."""
+    lines: List[str] = []
+    intent = _go_trim(meta.get("intent"))
+    if intent:
+        lines.append(f"Intent: {intent}")
+    phases = meta.get("phases")
+    for i, phase in enumerate(phases if isinstance(phases, list) else []):
+        if not isinstance(phase, dict):
+            continue
+        state = "approved" if phase.get("approved") is True else "not approved"
+        gates: List[str] = []
+        items = phase.get("gate")
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind = _go_trim(item.get("kind"))
+            if kind == PLAN_GATE_QUIET_FOR:
+                days = item.get("days")
+                days = days if isinstance(days, (int, float)) and not isinstance(days, bool) else 0
+                try:
+                    as_float = float(days)
+                except OverflowError:  # an int past float's range; never a valid plan
+                    as_float = 0.0
+                shown = str(int(as_float)) if as_float.is_integer() else repr(as_float)
+                gates.append(f"{kind} {shown} days, cites {_go_trim(item.get('cites'))}")
+            else:
+                gates.append(f"{kind} {_go_trim(item.get('ref'))}")
+        lines.append(f"Phase {i + 1}, {_go_trim(phase.get('name'))} ({state}): {'; '.join(gates)}")
+    return lines
+
+
+def _go_trim(value: Any) -> str:
+    """A string field as Go reads and trims it, else "" (a non-string never decodes)."""
+    return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
+
+
+def _source_type(src: Any) -> str:
+    """An entry's type as Go reads it: a string ``type`` key, trimmed, else ""."""
+    return _go_trim(src.get("type")) if isinstance(src, dict) else ""
+
+
+def source_refusal(src: Any) -> str:
+    """Why one source can't be checked as a typed entry, or "" when it parses."""
+    stype = _source_type(src)
+    ref = _go_trim(src.get("ref")) if isinstance(src, dict) else ""
+    if stype in ("pr", "issue"):
+        return "" if _SOURCE_FORGE_REF.fullmatch(ref) else SOURCE_REFUSAL_BAD_REF
+    if stype == "incident":
+        return "" if _SOURCE_INCIDENT_REF.fullmatch(ref) else SOURCE_REFUSAL_BAD_REF
+    return SOURCE_REFUSAL_UNKNOWN_TYPE
+
+
+def sources_refusal(sources: Any) -> str:
+    """Why a project record's sources can't stand, or "". A project record
+    lists typed entries alone, at least one, and each must parse: the first
+    free-form entry (a string, or a mapping without a closed-set type) is
+    unknown-source-type, and the first typed entry that fails is its own
+    refusal. A sources value that isn't a list counts as none, so it is
+    no-source. A shared record's sources are never refused."""
+    if not isinstance(sources, list) or not sources:
+        return SOURCE_REFUSAL_NONE
+    for src in sources:
+        why = source_refusal(src)
+        if why:
+            return why
+    return ""
+
+
+# --------------------------------------------------------------------------
+# Plans (a2a/memory/plan.go). A plan is a project-repository record at
+# knowledge/plan/PLN-YYYY-NNN.md; tests/data/plan_records.json holds this
+# validator and the curator's to the same rows.
+# --------------------------------------------------------------------------
+
+RECORD_TYPE_PLAN = "plan"
+PLAN_STATUSES = (STATUS_PROPOSED, STATUS_ACTIVE, "done", "abandoned")
+PLAN_GATE_PR_MERGED = "pr-merged"
+PLAN_GATE_ISSUE_CLOSED = "issue-closed"
+PLAN_GATE_RECORD_ACTIVE = "record-active"
+PLAN_GATE_QUIET_FOR = "quiet-for"
+PLAN_GATE_KINDS = (PLAN_GATE_PR_MERGED, PLAN_GATE_ISSUE_CLOSED, PLAN_GATE_RECORD_ACTIVE, PLAN_GATE_QUIET_FOR)
+PLAN_MAX_PHASES = 6
+PLAN_MAX_GATE_ITEMS = 8
+PLAN_MAX_QUIET_DAYS = 365
+_PLAN_ID_RE = re.compile(r"PLN-[0-9]{4}-[0-9]{3,6}")
+_RECORD_ID_RE = re.compile(r"(DEC|LES)-[0-9]{4}-[0-9]{3,}")
+_PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
+_PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
+
+
+def _plan_whole_number_in(value: Any, lo: int, hi: int) -> bool:
+    """A number with no fraction in [lo, hi]; a bool is not a number here,
+    as the curator's JSON decode never reads one as one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # The range first: float() of an int past about 1.8e308 raises.
+    return lo <= value <= hi and float(value).is_integer()
+
+
+def _plan_gate_refusals(at: str, item: Any) -> List[str]:
+    if not isinstance(item, dict):
+        return [f"{at} must be a mapping"]
+    errs = [f"{at}.{key} is not a gate item key" for key in item if key not in _PLAN_GATE_KEYS]
+    kind = _go_trim(item.get("kind"))
+    reads = {
+        PLAN_GATE_PR_MERGED: ("ref",),
+        PLAN_GATE_ISSUE_CLOSED: ("ref",),
+        PLAN_GATE_RECORD_ACTIVE: ("ref",),
+        PLAN_GATE_QUIET_FOR: ("days", "cites"),
+    }.get(kind)
+    if reads is None:
+        errs.append(f"{at}.kind must be one of {', '.join(PLAN_GATE_KINDS)}")
+        return sorted(errs)
+    for key in _PLAN_GATE_KEYS:
+        if key in item and key != "kind" and key not in reads:
+            errs.append(f"{at}.{key} is not read by {kind}")
+    if kind in (PLAN_GATE_PR_MERGED, PLAN_GATE_ISSUE_CLOSED):
+        if not _SOURCE_FORGE_REF.fullmatch(_go_trim(item.get("ref"))):
+            errs.append(f"{at}.ref must be owner/repo#N")
+    elif kind == PLAN_GATE_RECORD_ACTIVE:
+        if not _RECORD_ID_RE.fullmatch(_go_trim(item.get("ref"))):
+            errs.append(f"{at}.ref must be a DEC- or LES- record id")
+    else:
+        if not _plan_whole_number_in(item.get("days"), 1, PLAN_MAX_QUIET_DAYS):
+            errs.append(f"{at}.days must be a whole number from 1 to {PLAN_MAX_QUIET_DAYS}")
+        if not _SOURCE_FORGE_REF.fullmatch(_go_trim(item.get("cites"))):
+            errs.append(f"{at}.cites must be owner/repo#N")
+    return sorted(errs)
+
+
+def validate_plan(rec: Record, project: bool) -> List[str]:
+    """A plan's frontmatter problems (validatePlan in plan.go). ``project`` is
+    whether the plan is read as a project record; a plan is valid nowhere
+    else."""
+    errs: List[str] = []
+    meta = rec.meta
+    if not _PLAN_ID_RE.fullmatch(rec.id):
+        errs.append("id must look like PLN-2026-001")
+    # As the curator reads it: absent, null or empty is active, and a value
+    # that isn't text is no status a plan takes (Go decodes false as "false").
+    raw_status = meta.get("status")
+    status = STATUS_ACTIVE if raw_status in (None, "") else (raw_status if isinstance(raw_status, str) else "")
+    if status not in PLAN_STATUSES:
+        errs.append(f"a plan's status must be one of {PLAN_STATUSES}")
+    # The curator decodes title as text, so a number or a bool counts as one.
+    title = meta.get("title")
+    if not (_go_trim(title) if isinstance(title, str) else isinstance(title, (int, float, bool))):
+        errs.append("title is required")
+    if not _go_trim(meta.get("intent")):
+        errs.append("intent is required text")
+    if not project:
+        errs.append("a plan belongs in a project repository")
+    else:
+        why = sources_refusal(meta.get("sources"))
+        if why:
+            errs.append(f"sources: {why}")
+    phases = meta.get("phases")
+    if not isinstance(phases, list) or not phases or len(phases) > PLAN_MAX_PHASES:
+        errs.append(f"phases must be a list of 1 to {PLAN_MAX_PHASES} phases")
+        return errs
+    names = set()
+    approved: List[bool] = []
+    for i, phase in enumerate(phases):
+        at = f"phases[{i}]"
+        if not isinstance(phase, dict):
+            errs.append(f"{at} must be a mapping")
+            continue
+        errs.extend(sorted(f"{at}.{key} is not a phase key" for key in phase if key not in _PLAN_PHASE_KEYS))
+        name = _go_trim(phase.get("name"))
+        if not name:
+            errs.append(f"{at}.name is required text")
+        elif name in names:
+            errs.append(f"{at}.name {name!r} repeats an earlier phase")
+        names.add(name)
+        ok = phase.get("approved")
+        if not isinstance(ok, bool):
+            errs.append(f"{at}.approved must be true or false")
+        approved.append(ok is True)
+        gate = phase.get("gate")
+        if not isinstance(gate, list) or not gate or len(gate) > PLAN_MAX_GATE_ITEMS:
+            errs.append(f"{at}.gate must be a list of 1 to {PLAN_MAX_GATE_ITEMS} items")
+            continue
+        for j, item in enumerate(gate):
+            errs.extend(_plan_gate_refusals(f"{at}.gate[{j}]", item))
+    for i in range(1, len(approved)):
+        if approved[i] and not approved[i - 1]:
+            errs.append(f"phases[{i}] is approved after an unapproved phase")
+            break
+    if status in (STATUS_ACTIVE, "done") and approved and not approved[0]:
+        errs.append("an active or done plan needs its first phase approved")
+    return errs
+
+
+def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
+    """A record's frontmatter problems. Only a project record's sources are
+    checked: one that declares ``role: project``, or every record under
+    ``require_sources`` (validate --project). A shared record's sources are
+    kept as written and never checked. A plan is valid only as a project
+    record, so it is read as one under ``require_sources`` alone."""
     if rec.meta.get("_parse_error"):
         return [str(rec.meta["_parse_error"])]
+    if rec.type == RECORD_TYPE_PLAN:
+        return validate_plan(rec, require_sources or _meta_role(rec.meta) == ROLE_PROJECT)
     errs = []
     if rec.type not in RECORD_TYPES:
         errs.append(f"type must be one of {RECORD_TYPES}")
@@ -725,15 +1010,21 @@ def validate_record(rec: Record) -> List[str]:
         if exp is not None and not isinstance(exp, dict):
             errs.append("guard.expect must be a mapping")
         elif exp:
-            req_keys = ("file", "path", "op") if exp.get("op") in ("absent", "present") else ("file", "path", "op", "value")
-            if not all(k in exp for k in req_keys):
-                errs.append("guard.expect needs file, path, op, value")
+            op = exp.get("op")
+            req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+            missing_value = op not in VALUELESS_OPS and exp.get("value") is None
+            if not all(k in exp for k in req_fields) or missing_value:
+                errs.append(f"guard.expect needs {', '.join(req_fields)}")
             else:
-                if exp.get("op") not in VALID_OPS:
+                if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+                    errs.append("guard.expect.file must be a non-empty string")
+                if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+                    errs.append("guard.expect.path must be a non-empty string")
+                if op not in VALID_OPS:
                     errs.append(f"guard.expect.op must be one of {VALID_OPS}")
-                if exp.get("path") != "$text":
+                if isinstance(exp.get("path"), str) and exp["path"].strip() and exp["path"] != TEXT_GUARD_PATH:
                     try:
-                        _path_tokens(str(exp["path"]))
+                        _path_tokens(exp["path"])
                     except ValueError as exc:
                         errs.append(f"guard.expect.path is invalid: {exc}")
     raw_ev = rec.meta.get("evidence")
@@ -746,6 +1037,12 @@ def validate_record(rec: Record) -> List[str]:
         errs.append("an active lesson needs evidence.pull_request — it is learned from a merged fix")
     if rec.status == "superseded" and not rec.meta.get("superseded_by"):
         errs.append("a superseded record must name superseded_by")
+    # Only a project record's sources are checked, as in Go: a shared record's
+    # free-form or failing entries are kept and never tagged.
+    if require_sources or _meta_role(rec.meta) == ROLE_PROJECT:
+        why = sources_refusal(rec.meta.get("sources"))
+        if why:
+            errs.append(f"sources: {why}")
     return errs
 
 
@@ -804,6 +1101,72 @@ def load_records(repo: Path) -> List[Record]:
                 out.append(rec)
             except (ValueError, yaml.YAMLError) as exc:
                 out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+    return out
+
+
+def _plan_record_dirs(repo: Path) -> List[str]:
+    """<root>/plan and <root>/plans for each knowledge root, as the curator's
+    LoadPlanRecords finds them: the roots intent.yaml names (knowledge when it
+    names none or its decode fails, as on a list or mapping entry in paths), each with a trailing decision or lesson leaf dropped."""
+    roots: List[str] = []
+    intent_file = repo / ".kube-agents" / "intent.yaml"
+    if intent_file.is_file():
+        try:
+            loaded = yaml.safe_load(intent_file.read_text(encoding="utf-8", errors="replace"))
+        except yaml.YAMLError:
+            loaded = None
+        paths = loaded.get("paths") if isinstance(loaded, dict) else None
+        # The curator decodes paths into []string, so a list or mapping entry fails the file,
+        # which reads as knowledge.
+        if isinstance(paths, list) and not any(isinstance(raw_p, (list, dict)) for raw_p in paths):
+            for raw_p in paths:
+                # In intentRoots' order: trim, then the ".." guard and the
+                # leaf strip on that raw string; only the joined directory
+                # is cleaned below, as filepath.Join cleans it.
+                clean = str(raw_p or "").strip().strip("/")
+                if clean and clean != "." and ".." not in clean and clean not in roots:
+                    roots.append(clean)
+    dirs: List[str] = []
+    for root in roots or ["knowledge"]:
+        base = root
+        for leaf in ("/decision", "/decisions", "/lesson", "/lessons"):
+            if base.endswith(leaf):
+                base = base[: -len(leaf)]
+                break
+        for leaf in ("plan", "plans"):
+            # One root spelled two ways (./knowledge, knowledge) is read once.
+            cand = posixpath.normpath(f"{base}/{leaf}")
+            # Left out with a dot-led segment, as the curator leaves it out
+            # (the verified snapshot keeps .repos and .staging there).
+            if cand not in dirs and not any(seg.startswith(".") for seg in cand.split("/")):
+                dirs.append(cand)
+    return dirs
+
+
+def load_plan_records(repo: Path) -> List[Record]:
+    """The plan files of a repository (LoadPlanRecords). A file that doesn't
+    parse is kept with its parse error, and one whose type isn't plan is kept
+    as it is; cmd_validate refuses both."""
+    out = []
+    seen = set()
+    for d in _plan_record_dirs(repo):
+        base = repo / d
+        if not base.is_dir():
+            continue
+        for p in sorted(base.glob("*.md")):
+            if p.name.lower() in SKIP_FILENAMES:
+                continue
+            rel = str(p.relative_to(repo))
+            if rel in seen:
+                continue
+            seen.add(rel)
+            try:
+                out.append(parse_record(p.read_text(encoding="utf-8", errors="replace"), rel))
+            except (ValueError, yaml.YAMLError) as exc:
+                out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+    # By path, as the curator sorts them, so the first of two files with one
+    # id is the same file in both.
+    out.sort(key=lambda r: r.path)
     return out
 
 
@@ -1095,7 +1458,7 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
                 if not validate_record(r) and r.id not in seen_ids:
                     seen_ids.add(r.id)
                     r_meta = dict(r.meta)
-                    r_meta.setdefault("role", ROLE_CONTEXT)
+                    _default_role(r_meta, ROLE_CONTEXT)
                     out.append(Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
         for d in EXTERNAL_DOC_DIRS:
             base = rdir / d
@@ -1110,7 +1473,7 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
                 except OSError:
                     continue
                 if idx > 0:
-                    rec.meta.setdefault("role", ROLE_CONTEXT)
+                    _default_role(rec.meta, ROLE_CONTEXT)
                 if rec.id in seen_ids:
                     continue
                 seen_ids.add(rec.id)
@@ -1211,7 +1574,7 @@ def compare(actual: Any, op: str, expected: Any) -> bool:
         return actual is None
     if op == "present":
         return actual is not None
-    if actual is None:
+    if actual is None or expected is None:
         return False
     if op == "regex":
         return bool(re.search(str(expected), str(actual), re.M | re.S))
@@ -1276,14 +1639,16 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
                    scope_resources: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Evaluate a guard over {path: content}. One result per matching document."""
     results = []
-    op = expect["op"]
+    op = str(expect["op"])
     path_expr = str(expect["path"])
+    file_glob = str(expect["file"])
+    expected = expect.get("value")
     for fpath, content in sorted(files.items()):
-        if not _match_glob(str(expect["file"]), fpath):
+        if not _match_glob(file_glob, fpath):
             continue
-        if path_expr == "$text":
+        if path_expr == TEXT_GUARD_PATH:
             results.append({"file": fpath, "actual": "<text>",
-                            "ok": compare(content, op, expect["value"])})
+                            "ok": compare(content, op, expected)})
             continue
         try:
             docs = [d for d in yaml.safe_load_all(content) if d is not None]
@@ -1306,12 +1671,28 @@ def evaluate_guard(expect: Dict[str, Any], files: Dict[str, str],
                 docs = applicable
         for doc in docs:
             actual = yaml_get(doc, path_expr)
-            if actual is None and op not in ("absent", "present"):
+            if actual is None and op not in VALUELESS_OPS:
                 results.append({"file": fpath, "actual": None, "ok": False})
                 continue
             results.append({"file": fpath, "actual": actual,
-                            "ok": compare(actual, op, expect["value"])})
+                            "ok": compare(actual, op, expected)})
     return results
+
+
+def _expect_signature(exp: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    op = str(exp["op"])
+    if op in VALUELESS_OPS:
+        return (op, None)
+    val = exp.get("value")
+    return (op, None if val is None else str(val))
+
+
+def _format_expect(exp: Dict[str, Any]) -> str:
+    op = str(exp["op"])
+    val = exp.get("value")
+    if op in VALUELESS_OPS or val is None:
+        return op
+    return f"{op} {val}"
 
 
 # --------------------------------------------------------------------------
@@ -1858,7 +2239,7 @@ class Hindsight:
     def recall(self, query: str, tag_groups: Optional[List[Dict[str, Any]]] = None,
                budget: str = "mid", max_tokens: int = DEFAULT_RECALL_MAX_TOKENS,
                records_by_id: Optional[Dict[str, Record]] = None) -> List[Dict[str, Any]]:
-        if os.environ.get("NATS_URL"):
+        if os.environ.get("NATS_URL") and curator_deployed():
             curator_bin = shutil.which("curator") or (
                 DEFAULT_CURATOR_BIN if os.path.exists(DEFAULT_CURATOR_BIN) else None
             )
@@ -1895,6 +2276,11 @@ class Hindsight:
         resp = self._req("POST", "/memories/recall", body)
         raw_hits = list((resp or {}).get("results") or [])
         return [_frame_recall_hit(r, records_by_id) for r in raw_hits]
+
+
+def curator_deployed() -> bool:
+    """Whether the operator rendered the curator, so the bus grants this agent `curator recall`."""
+    return os.environ.get(CURATOR_DEPLOYED_ENV, "").strip() == CURATOR_DEPLOYED_VALUE
 
 
 def _id_from_tags(tags: Iterable[str]) -> Optional[str]:
@@ -2004,9 +2390,13 @@ def _resolve_repo_dir(repo_arg: str) -> Path:
 def cmd_validate(a) -> Dict[str, Any]:
     repo = _resolve_repo_dir(a.repo)
     problems, ids = {}, {}
-    records = load_records(repo)
+    plans = load_plan_records(repo)
+    plan_paths = {rec.path for rec in plans}
+    records = load_records(repo) + plans
     for rec in records:
-        errs = validate_record(rec)
+        errs = validate_record(rec, require_sources=bool(getattr(a, "project", False)))
+        if rec.path in plan_paths and not rec.meta.get("_parse_error") and rec.type != RECORD_TYPE_PLAN:
+            errs.append("only a plan belongs in a plan directory")
         if rec.id in ids:
             errs.append(f"duplicate id, also in {ids[rec.id]}")
         ids[rec.id] = rec.path
@@ -2052,11 +2442,24 @@ def cmd_index(a) -> Dict[str, Any]:
                 r_meta["status"] = "proposed"
             records.append(Record(path=r.path, meta=r_meta, body=r.body))
     else:
-        records = [r for r in load_records(repo) if not validate_record(r)]
+        # An invalid project record with a well-formed record id is kept, never
+        # retained: its id is what deletes an earlier shared copy (as
+        # SyncRecordsToHindsight). Only a well-formed id, so an invalid file
+        # can't name an arbitrary document.
+        records = [r for r in load_records(repo)
+                   if not validate_record(r)
+                   or (r.role == ROLE_PROJECT and re.fullmatch(r"(DEC|LES)-\d{4}-\d{3,}", r.id))]
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:
-            rec.meta["role"] = ROLE_CONTEXT
+            if rec.role != ROLE_PROJECT:  # never downgraded, as in NormalizeRepoRecords
+                rec.meta["role"] = ROLE_CONTEXT
+    # A project record, from any repo, never enters the shared bank (the
+    # curator's RetainRecord skips it the same way).
+    # Their document IDs are kept, so an earlier shared copy is deleted below
+    # whatever its status, as SyncRecordListToHindsight does.
+    project_doc_ids = {r.document_id(repo_id) for r in records if r.role == ROLE_PROJECT}
+    records = [r for r in records if r.role != ROLE_PROJECT]
     wanted = {r.document_id(repo_id): r for r in records}
     existing = {d["id"]: d for d in hs.documents() if str(d.get("id", "")).startswith(f"{DOC_PREFIX}{repo_id}:")}
     upserted, unchanged, deleted = [], [], []
@@ -2089,7 +2492,7 @@ def cmd_index(a) -> Dict[str, Any]:
                     and not (tags & {"status:proposed", "status:rejected", "status:retired"})
                 )
             )
-            if not is_git_governed:
+            if not is_git_governed and doc_id not in project_doc_ids:
                 continue
             hs.delete_document(doc_id)
             deleted.append(doc_id)
@@ -2133,7 +2536,7 @@ def _load_single_repo_external_docs(
             except OSError:
                 continue
             if default_role:
-                rec.meta.setdefault("role", default_role)
+                _default_role(rec.meta, default_role)
             if rec.id and rec.id not in seen:
                 seen.add(rec.id)
                 out.append(rec)
@@ -2177,7 +2580,7 @@ def _build_recall_records_index(
         for r in load_records(rdir):
             if not r.meta.get("_parse_error") and r.id and r.title:
                 r_meta = dict(r.meta)
-                r_meta.setdefault("role", ROLE_CONTEXT)
+                _default_role(r_meta, ROLE_CONTEXT)
                 rec_repo = _canonical_repo_id(r_meta.get("repo")) or extra_id
                 _register(rec_repo, Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
         for r in _load_single_repo_external_docs(rdir, prefix=prefix, default_role=ROLE_CONTEXT):
@@ -2376,7 +2779,8 @@ def cmd_why(a) -> Dict[str, Any]:
 def _next_id(repo: Path, kind: str, year: int) -> str:
     prefix = "LES" if kind == "lesson" else "DEC"
     n = 0
-    for rec in load_records(repo):
+    # External docs hold ids too: a new draft never takes one.
+    for rec in load_records(repo) + load_external_doc_records(repo):
         m = re.fullmatch(rf"{prefix}-{year}-(\d+)", rec.id)
         if m:
             n = max(n, int(m.group(1)))
@@ -2453,16 +2857,24 @@ def _guard_passes_on_head(repo: Path, guard: Dict[str, Any], resources: List[str
     exp = (guard or {}).get("expect")
     if not isinstance(exp, dict):
         return False
-    if not all(k in exp for k in ("file", "path", "op", "value")):
+    op = exp.get("op")
+    req_fields = EXPECT_BASE_FIELDS if op in VALUELESS_OPS else EXPECT_VALUE_FIELDS
+    if not all(k in exp for k in req_fields):
         return False
-    if exp.get("op") not in VALID_OPS:
+    if op not in VALUELESS_OPS and exp.get("value") is None:
         return False
-    if exp.get("path") != "$text":
+    if not isinstance(exp.get("file"), str) or not exp["file"].strip():
+        return False
+    if not isinstance(exp.get("path"), str) or not exp["path"].strip():
+        return False
+    if op not in VALID_OPS:
+        return False
+    if exp["path"] != TEXT_GUARD_PATH:
         try:
-            _path_tokens(str(exp["path"]))
+            _path_tokens(exp["path"])
         except ValueError:
             return False
-    matched_files = worktree_files(repo, [str(exp["file"])])
+    matched_files = worktree_files(repo, [exp["file"]])
     if not matched_files:
         return False
     results = evaluate_guard(exp, matched_files, resources)
@@ -2534,6 +2946,14 @@ def _llm_synthesize_record(
         return _extract_json_object(str(content))
     except Exception:
         return None
+
+
+def _project_record_ids(repo: Path) -> set:
+    """The ids of the records in repo that declare ``role: project``. Such a
+    file sits in a repository every profile reads, so it is refused at index;
+    its id is still held, so no outcome draft takes it."""
+    records = load_records(repo) + load_external_doc_records(repo)
+    return {r.id for r in records if r.role == ROLE_PROJECT and r.id}
 
 
 def cmd_from_outcome(a) -> Dict[str, Any]:
@@ -2648,6 +3068,11 @@ def cmd_from_outcome(a) -> Dict[str, Any]:
     rel = f"{_record_dir_for(repo, record_type)}/{rid}-{slug(title)}.md"
     text = render_record(meta, body)
     errs = validate_record(parse_record(text, rel))
+    # Project records are read-only to outcomes, of every kind, as in the
+    # curator's ProcessOutcome: a draft under a project record's id would be
+    # a shared record that takes its place.
+    if rid in _project_record_ids(repo):
+        errs.append(f"record {rid} is a project record; outcomes can't change it")
     if a.write and not errs:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
@@ -2729,11 +3154,13 @@ def cmd_dream(a) -> Dict[str, Any]:
     # what decides which one is "the fact" — precedence has to be written down.
     guarded: Dict[Tuple[str, str], List[Record]] = {}
     for rec in records:
+        if rec.status != STATUS_ACTIVE or validate_record(rec):
+            continue
         exp = rec.guard.get("expect")
-        if rec.status == "active" and isinstance(exp, dict) and exp.get("file") and exp.get("path"):
-            guarded.setdefault((exp["file"], exp["path"]), []).append(rec)
+        if isinstance(exp, dict) and exp.get("file") and exp.get("path") and exp.get("op"):
+            guarded.setdefault((str(exp["file"]), str(exp["path"])), []).append(rec)
     for (fglob, fpath), recs in sorted(guarded.items()):
-        exps = {(r.guard["expect"]["op"], str(r.guard["expect"]["value"])) for r in recs}
+        exps = {_expect_signature(r.guard["expect"]) for r in recs}
         if len(recs) > 1 and len(exps) > 1:
             linked = any(
                 o.id in (r.meta.get("supersedes") if isinstance(r.meta.get("supersedes"), list) else [])
@@ -2745,7 +3172,7 @@ def cmd_dream(a) -> Dict[str, Any]:
                 report["conflicts"].append({
                     "file": fglob, "path": fpath,
                     "records": [{"id": r.id, "date": str(r.meta.get("date", "")),
-                                 "expect": f"{r.guard['expect']['op']} {r.guard['expect']['value']}"}
+                                 "expect": _format_expect(r.guard["expect"])}
                                 for r in recs],
                     "proposal": f"newest is {newest.id}; propose it supersede the others, or narrow their scopes"})
     groups: Dict[str, List[Record]] = {}
@@ -2754,7 +3181,7 @@ def cmd_dream(a) -> Dict[str, Any]:
             continue
         keys = [f"check:{c}" for c in rec.scope["checks"]]
         exp = rec.guard.get("expect")
-        if exp:
+        if isinstance(exp, dict) and isinstance(exp.get("path"), str) and exp["path"].strip():
             keys.append(f"field:{exp['path']}")
         for k in keys:
             groups.setdefault(k, []).append(rec)
@@ -3031,8 +3458,27 @@ def _load_vcs_client() -> Any:
     return vcs_client
 
 
-def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client."""
+def _vcs_fetch_all(
+    repo: Path,
+    repo_spec: str,
+    cutoff_date: Optional[str] = None,
+    deadline: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch proposals and issues across GitHub, GitLab, and Bitbucket via vcs_client.
+
+    Each closed, unmerged proposal costs a ``proposal-view`` and an ``identity``
+    call per new comment author, so the views, not the listing, spend the forge
+    quota. They stop at the two bounds ``cmd_bootstrap`` applies after the walk:
+    ``cutoff_date`` (``--since``) and ``deadline`` (``--budget-minutes``, a
+    ``time.monotonic`` value). No record reads a skipped view: a proposal outside
+    the window is dropped before the records are built, and past the deadline the
+    record loop stops at its first proposal. For the same forge answers, a run
+    that ends inside the budget therefore writes the same records with or without
+    the skips; a run the budget cuts short spends less of it on the walk, so its
+    record loop can reach more proposals. The listing stays unbounded (at most 20
+    pages), because a proposal merged inside the window can sit behind older ones
+    in the forge's order.
+    """
     vc = _load_vcs_client()
     prs: List[Dict[str, Any]] = []
     seen_nums = set()
@@ -3086,7 +3532,12 @@ def _vcs_fetch_all(repo: Path, repo_spec: str) -> Tuple[List[Dict[str, Any]], Li
         pr = _normalize_proposal(raw_pr, by_pr, by_sha)
         is_closed_unmerged = not pr.get("merged_at") and pr.get("state") == "closed"
         is_eval_noise = bool(re_eval_noise.search(f"{pr.get('title', '')} {pr.get('body', '')}"))
-        if is_closed_unmerged and (int(pr["number"]) in referenced_rejected or not is_eval_noise):
+        if (
+            is_closed_unmerged
+            and (int(pr["number"]) in referenced_rejected or not is_eval_noise)
+            and _in_since_window(pr, cutoff_date)
+            and (deadline is None or time.monotonic() <= deadline)
+        ):
             try:
                 view = vc.forge(
                     "proposal-view",
@@ -3144,6 +3595,12 @@ def _parse_since_cutoff(since_spec: Optional[str]) -> Optional[str]:
     return None
 
 
+def _in_since_window(pr: Dict[str, Any], cutoff_date: Optional[str]) -> bool:
+    """Whether ``bootstrap --since`` keeps ``pr``: dated by its merge, else its creation; an undated one stays."""
+    when = pr.get("merged_at") or pr.get("created_at")
+    return not cutoff_date or not when or str(when)[:ISO_DATE_LENGTH] >= cutoff_date
+
+
 def _infer_quota_ceiling(repo: Path, target_file: str, comments_and_body: str) -> Tuple[str, str]:
     """Infer ResourceQuota ceiling field and value from the target YAML or reviewer comments."""
     if target_file and (repo / target_file).is_file():
@@ -3164,9 +3621,9 @@ def _infer_quota_ceiling(repo: Path, target_file: str, comments_and_body: str) -
 
 def cmd_bootstrap(a) -> Dict[str, Any]:
     """First Two Hours Bootstrap: harvest historical PRs/MRs, reverts, rejected proposals, and issues."""
-    import time
-    t_start = time.monotonic()
     budget_sec = float(getattr(a, "budget_minutes", 120) or 120) * 60.0
+    # One deadline for the walk's views and the record loop, so the two stop together.
+    deadline = time.monotonic() + budget_sec
     cutoff_date = _parse_since_cutoff(getattr(a, "since", None))
 
     repo = _resolve_repo_dir(a.repo)
@@ -3176,15 +3633,9 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
         prs = [_normalize_proposal(p, by_pr, by_sha) for p in json.loads(Path(a.prs_json).read_text(encoding="utf-8"))]
         issues = [_normalize_issue(i) for i in json.loads(Path(a.issues_json).read_text(encoding="utf-8"))]
     else:
-        prs, issues = _vcs_fetch_all(repo, gh_repo)
+        prs, issues = _vcs_fetch_all(repo, gh_repo, cutoff_date=cutoff_date, deadline=deadline)
 
-    prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE]
-    if cutoff_date:
-        prs = [
-            p for p in prs
-            if not (p.get("merged_at") or p.get("created_at"))
-            or str(p.get("merged_at") or p.get("created_at"))[:10] >= cutoff_date
-        ]
+    prs = [p for p in prs if p.get("title") != WITHDRAWN_EVAL_PROBE_TITLE and _in_since_window(p, cutoff_date)]
     pr_by_num = {int(p["number"]): p for p in prs}
     issue_by_num = {int(i["number"]): i for i in issues}
 
@@ -3239,7 +3690,7 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
 
     # Sort PRs chronologically by number
     for pr in sorted(prs, key=lambda x: int(x["number"])):
-        if (time.monotonic() - t_start) > budget_sec:
+        if time.monotonic() > deadline:
             break
         num = int(pr["number"])
         title = pr.get("title") or ""
@@ -3752,6 +4203,9 @@ def cmd_runbook(a) -> Dict[str, Any]:
         )
     except ValueError as exc:
         return {"error": str(exc), "exit_code": runbook_lookup.EXIT_INVALID_ARGS}
+    if not getattr(a, "all_repositories", False):
+        # Over a long list the quiet repositories are counted, not listed.
+        result = runbook_lookup.summarize_searched_repos(result)
     result["markdown"] = runbook_lookup.render_markdown(result)
     return result
 
@@ -3767,7 +4221,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--llm-model", default=None, help="Model name for OKF synthesis (default: model-default)")
     ap.add_argument("--no-llm", action="store_true", help="Disable LLM synthesis and use deterministic extraction")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("validate")
+    p_validate = sub.add_parser("validate")
+    p_validate.add_argument("--project", action="store_true",
+                            help="hold every record to the project repository's rule: it must cite its sources")
     p = sub.add_parser("index")
     p.add_argument("--force", action="store_true")
     p.add_argument("--role", default=None, help="Repository role (managed or context)")
@@ -3806,6 +4262,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--limit", type=int, default=DEFAULT_RUNBOOK_LIMIT)
     p.add_argument("--as-of", default=None, help="Optional UTC date override (YYYY-MM-DD)")
     p.add_argument("--markdown", action="store_true", help="print only the markdown summary")
+    p.add_argument("--all-repositories", action="store_true",
+                   help="print a searched_repos row for every repository, however many were searched")
     p = sub.add_parser("from-outcome")
     p.add_argument("outcome", help="outcome JSON file")
     p.add_argument("--write", action="store_true")

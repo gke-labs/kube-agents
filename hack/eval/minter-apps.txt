@@ -1,0 +1,36 @@
+# The token-minter GitHub Apps the eval agent writes with, one per line:
+# row k is minter App k, counting from 1, which is how the Apps are named
+# (the first is kube-agents-evals-token-minter, the second
+# kube-agents-evals-token-minter-2). Each is a copy of the first with the
+# same grants (docs/ci-pool-projects.md 5.2: contents, issues and
+# pull_requests write, metadata read), installed on the infrastructure
+# organisation with `selected` repositories: its share of the pool's
+# repositories, ten projects per App in number order (MINTER_APP_SHARD_SIZE
+# in hack/ci-deploy.sh, the ledger-reader Apps' rule): row 1 holds
+# kube-agents-evals (number 1) through kube-agents-evals-10, row 2 holds
+# -11 through -20, and so on, so a project with a row in both files has the
+# same number of reader App and minter App. The first App's installation
+# also keeps the repositories of projects moved to a later row until no
+# checkout older than their row can deploy them. hack/ci-deploy.sh deploys
+# the leased project's minter as
+# its row's App, hack/ci_sweep_agent_pulls.py signs as it,
+# scripts/verify_ci_pool_project.py probes it, and
+# scripts/provision_ci_pool_project.sh names it for a new project.
+#
+# The third column is the version of the project's github-token-minter-key
+# that holds this App's private key. The key is in each project's KMS, not
+# on the build cluster, so Prow mounts nothing for a row.
+#
+# Append only, and only once each of the row's ten projects holds the App's
+# private key at the row's version: a deploy of one that does not cannot sign.
+# One row serves the whole pool. With more, a project past the last row is
+# deployed, swept and probed as minter App 1 with a warning. Inserting or
+# reordering a line moves every project to another App, and every deploy of
+# a moved project would fail.
+#
+# <App id> <installation id> <KMS key version holding its private key>
+4675512 155534965 1
+6110676 190321951 2
+6110699 190322417 2
+6110718 190322806 2
+6110735 190323370 2

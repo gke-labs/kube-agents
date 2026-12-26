@@ -13,10 +13,14 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nuid"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+const (
+	liveGatewayUser        = "gateway"
+	liveGatewayInboxPrefix = "_INBOX.gateway"
 )
 
 // TestLiveWorkerPodOnInstall drives the whole worker side on a real mode:next
@@ -123,10 +127,10 @@ func TestLiveWorkerPodOnInstall(t *testing.T) {
 		taskID := "task-live-" + liveSuffix(8)
 		const sentinel = "DELIVERABLE-INCOMING"
 		const deliverable = "the pre-steer answer"
-		script := fmt.Sprintf(`echo '{"type":"system","subtype":"init","session_id":"live-late-steer"}'
+		script := fmt.Sprintf(`echo '{"type":"init","session":"live-late-steer","model":"m"}'
 read first || exit 1
-printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n'
-printf '{"type":"result","subtype":"success","result":"%s"}\n'
+printf '{"type":"text","text":"%s"}\n'
+printf '{"type":"result","text":"%s"}\n'
 sleep 90
 `, sentinel, deliverable)
 
@@ -232,7 +236,7 @@ sleep 90
 	t.Run("TheHarnessSeesNoBusEnvAndTheTokenFileIsNotAFence", func(t *testing.T) {
 		session := "chat-live-" + liveSuffix(6)
 		taskID := "task-live-" + liveSuffix(8)
-		script := `echo '{"type":"system","subtype":"init","session_id":"live-env"}'
+		script := `echo '{"type":"init","session":"live-env","model":"m"}'
 read first || exit 1
 SAW_PASSWORD=absent
 if [ -n "${NATS_PASSWORD:-}" ]; then SAW_PASSWORD=PRESENT; fi
@@ -242,7 +246,7 @@ SAW_MARKER=absent
 if [ -n "${A2A_LIVE_ENV_MARKER:-}" ]; then SAW_MARKER="$A2A_LIVE_ENV_MARKER"; fi
 SAW_TOKEN=unreadable
 if [ -r ` + lib.BusTokenPath + ` ]; then SAW_TOKEN=readable; fi
-printf '{"type":"result","subtype":"success","result":"password=%s url=%s marker=%s token=%s"}\n' "$SAW_PASSWORD" "$SAW_URL" "$SAW_MARKER" "$SAW_TOKEN"
+printf '{"type":"result","text":"password=%s url=%s marker=%s token=%s"}\n' "$SAW_PASSWORD" "$SAW_URL" "$SAW_MARKER" "$SAW_TOKEN"
 `
 
 		liveSubmit(t, ctx, c, session, taskID, "report your environment")
@@ -520,37 +524,11 @@ func liveWaitProgress(t *testing.T, ctx context.Context, c *lib.Client, kubeCont
 // non-final status messages).
 func liveReplayEvents(t *testing.T, ctx context.Context, url, gwPass, session, taskID string) []*lib.Envelope {
 	t.Helper()
-	nc, err := nats.Connect(url,
-		nats.UserInfo("gateway", gwPass),
-		nats.CustomInboxPrefix("_INBOX.gateway"))
-	if err != nil {
-		t.Fatalf("replay connect: %v", err)
-	}
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatalf("replay jetstream: %v", err)
-	}
-	cons, err := js.OrderedConsumer(ctx, lib.TasksStream, jetstream.OrderedConsumerConfig{
-		FilterSubjects: []string{lib.TaskEventsSubject(session, taskID)},
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		t.Fatalf("replay consumer: %v", err)
-	}
-	batch, err := cons.FetchNoWait(1000)
-	if err != nil {
-		t.Fatalf("replay fetch: %v", err)
-	}
-	var events []*lib.Envelope
-	for msg := range batch.Messages() {
-		env, err := lib.ParseEnvelope(msg.Data())
-		if err != nil {
-			t.Fatalf("replay parse: %v", err)
-		}
-		events = append(events, env)
-	}
-	return events
+	rctx, cancel := context.WithTimeout(ctx, replayTimeout)
+	defer cancel()
+	return replayEventsWith(t, rctx, url, session, taskID,
+		nats.UserInfo(liveGatewayUser, gwPass),
+		nats.CustomInboxPrefix(liveGatewayInboxPrefix))
 }
 
 func liveArtifactText(task *lib.Task, name string) string {

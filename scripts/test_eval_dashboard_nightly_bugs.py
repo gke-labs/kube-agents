@@ -297,6 +297,14 @@ class StreakTest(Harness):
         row = nights["case-red"][0]
         self.assertEqual((row["passed"], row["graded"], row["infra"]), (0, 1, 2))
 
+    def test_not_independent_reps_count_as_infra_on_a_graded_night(self):
+        """A repetition the scorer set aside as not independent (#4658) is ungraded, and the night's infra count carries it."""
+        dependent = "KUBE_AGENTS_NOT_INDEPENDENT: the repetition was not independent of an earlier one, so it is set aside rather than graded (awaited card t_1 was filed before this run started)"
+        mixed = {"name": "case-red", "result": "fail", "reps": [rep(1, "fail", FAIL_REASON), rep(2, "infra", dependent), rep(3, "pass", None)]}
+        nights = nightly_bugs.graded_nights(data(night(15, [mixed])))
+        row = nights["case-red"][0]
+        self.assertEqual((row["passed"], row["graded"], row["infra"]), (1, 2, 1))
+
     def test_run_level_event_night_is_skipped(self):
         # Every graded case failed on the 17th: a run-level event, which says
         # nothing about case-red.

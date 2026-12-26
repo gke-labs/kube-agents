@@ -29,11 +29,19 @@ import (
 //     ports, as the agent gateway's policy takes them: the documented place
 //     for a private endpoint (a Private Service Connect address, say) that an
 //     install's pods reach in place of a public one;
+//   - on an install whose memory provider is Hindsight-backed, hindsight-api's
+//     pods on its port: the gateway recalls and retains per-user memory for the
+//     session route there (#6538), the same edge the curator's policy has
+//     (hindsightEgressRule), and the one hindsight-api's ingress already admits;
 //   - TCP 443 outside the private, link-local and shared ranges, for the chat
 //     platforms the gateway dials directly (Slack, Discord) and the A2A door's
 //     token check. A NetworkPolicy cannot name a host, so the platforms are an
 //     address range, the same one the agent gateway's policy uses
-//     (publicHTTPSEgressRule).
+//     (publicHTTPSEgressRule);
+//   - the OpenTelemetry collector, on OTLP/HTTP, for the gateway's task spans:
+//     the namespace of the collector resolveOTLPEndpoint settled on
+//     (otlpSpanEgressRule), and nothing when export is off or the collector
+//     is outside the cluster.
 //
 // Egress only. The ingress fences stay as they are, and a policy with Egress
 // alone in its PolicyTypes leaves ingress to them.
@@ -82,16 +90,48 @@ func publicHTTPSEgressRule() networkingv1.NetworkPolicyEgressRule {
 	}
 }
 
-// buildA2AGatewayEgressPolicy renders the gateway's egress policy for the API
-// server targets and cluster DNS addresses the reconcile resolved; with none,
-// the defaults the other policies fall back to.
+// hindsightEgressRule is TCP 8888 to hindsight-api's pods in the agent's
+// namespace: the curator's edge (buildA2ACuratorEgressPolicy) and, on a
+// Hindsight install, the gateway's. One copy, so the two cannot drift apart.
+func hindsightEgressRule(agent *agentv1alpha1.PlatformAgent) networkingv1.NetworkPolicyEgressRule {
+	return networkingv1.NetworkPolicyEgressRule{
+		Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aCuratorHindsightPort)},
+		To: []networkingv1.NetworkPolicyPeer{
+			namespacedPodPeer(agent.Namespace, map[string]string{
+				"app.kubernetes.io/name":      "hindsight",
+				"app.kubernetes.io/component": "api",
+			}),
+		},
+	}
+}
+
+// buildA2AGatewayEgressPolicy is buildA2AGatewayEgressPolicyWithCollector with
+// no collector: the policy without the span rule.
 func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, dnsIPs []string) *networkingv1.NetworkPolicy {
+	return buildA2AGatewayEgressPolicyWithCollector(agent, apiCIDRs, dnsIPs, "")
+}
+
+// buildA2AGatewayEgressPolicyWithCollector renders the gateway's egress policy
+// for the API server targets and cluster DNS addresses the reconcile resolved
+// (with none, the defaults the other policies fall back to), and the span
+// rule to collectorNamespace when it is not empty.
+func buildA2AGatewayEgressPolicyWithCollector(agent *agentv1alpha1.PlatformAgent, apiCIDRs, dnsIPs []string, collectorNamespace string) *networkingv1.NetworkPolicy {
 	if len(dnsIPs) == 0 {
 		dnsIPs = []string{defaultDNSClusterIP}
 	}
 	apiPeers := formatCIDRPeers(apiCIDRs, true)
 	if len(apiPeers) == 0 {
 		apiPeers = formatCIDRPeers([]string{defaultAPIServerClusterIP}, true)
+	}
+	// Hindsight only where the gateway is given its URL
+	// (buildA2AGatewayDeployment): an install without it keeps the policy
+	// as it was.
+	var memoryRules []networkingv1.NetworkPolicyEgressRule
+	if memoryProviderIsHindsightBacked(resolveMemoryProvider(agent)) {
+		memoryRules = append(memoryRules, hindsightEgressRule(agent))
+	}
+	if rule := otlpSpanEgressRule(collectorNamespace); rule != nil {
+		memoryRules = append(memoryRules, *rule)
 	}
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
@@ -132,7 +172,7 @@ func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, d
 					To: apiPeers,
 				},
 				publicHTTPSEgressRule(),
-			}, proxyEgressRules(logr.Discard(), agent)...),
+			}, append(memoryRules, proxyEgressRules(logr.Discard(), agent)...)...),
 		},
 	}
 }
@@ -140,7 +180,7 @@ func buildA2AGatewayEgressPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs, d
 // a2aGatewayEgressPolicy is the gateway's egress policy with this reconcile's
 // addresses resolved.
 func (r *PlatformAgentReconciler) a2aGatewayEgressPolicy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dnsIPs []string) *networkingv1.NetworkPolicy {
-	return buildA2AGatewayEgressPolicy(agent, r.apiServerEgressTargets(ctx, agent, true), dnsIPs)
+	return buildA2AGatewayEgressPolicyWithCollector(agent, r.apiServerEgressTargets(ctx, agent, true), dnsIPs, r.resolveA2ASpanCollector(ctx, agent).namespace)
 }
 
 // applyA2AGatewayEgress applies the gateway's egress policy, owned by agent.

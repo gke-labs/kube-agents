@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -193,6 +195,28 @@ func newGuardRig(t *testing.T, want, raw, live string) *guardRig {
 		}
 		for len(g.rec.Events) > 0 {
 			<-g.rec.Events
+		}
+		// The bus the live operator started: a running server per replica,
+		// each reporting live's version from its /varz, so the guard's read
+		// of the servers sees what a real bus would.
+		liveV, _ := a2aBusImageVersion(live)
+		sts := &appsv1.StatefulSet{}
+		if err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < int(busServers(sts)); i++ {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: sts.Name + "-" + strconv.Itoa(i), Labels: map[string]string{"app": a2aNATSName(agent)},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}}}
+			if err := g.cl.Create(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+			pod.Status.Phase = corev1.PodRunning
+			if err := g.cl.Status().Update(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.busVarz = func(_ context.Context, _ *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+			return a2aBusVarz{Name: pod.Name, Version: liveV.String()}, nil
 		}
 	}
 	if err := g.cl.Get(context.Background(), client.ObjectKeyFromObject(agent), agent); err != nil {
@@ -421,6 +445,9 @@ func TestTheCurrentPinsDigestSaysItsVersion(t *testing.T) {
 	if v, ok := a2aBusImageVersion("nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"); !ok || v.String() != "2.10.29" {
 		t.Errorf("2.10.29's digest reads as %v, %v", v, ok)
 	}
+	if v, ok := a2aBusImageVersion("nats@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"); !ok || v.String() != "2.14.10" {
+		t.Errorf("2.14.10's digest reads as %v, %v", v, ok)
+	}
 }
 
 // An unknown digest alone is refused once there is a record, and the message
@@ -431,6 +458,9 @@ func TestAnUnversionedImageMessageSaysHowToFixIt(t *testing.T) {
 	msg := a2aBusImageHeldMessage(want, d, guardRecord(t, "2.11.17"), nil)
 	if !strings.Contains(msg, "mirror.example/nats:2.11.17-alpine@sha256:") {
 		t.Errorf("message %q, want the tagged form of the same reference as the fix", msg)
+	}
+	if strings.Contains(msg, "rollingUpdate.partition") {
+		t.Errorf("message %q names the never-pulled fix-up, which is only for an older image", msg)
 	}
 }
 

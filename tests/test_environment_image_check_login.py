@@ -9,7 +9,8 @@ unset both steps are skipped and the job is what it was. This file holds the
 wiring. That the login is what the check then uses, on a runner with docker,
 is `registry_image_exists` asking Artifact Registry over its API first, held
 in tests/test_release_common.py. `release-publish.yml` reads candidate images
-too and is not on the list: it does not log in.
+too and is not on the list: it logs in on its own, for
+`CANDIDATE_REGISTRY_PREFIX`, as the identity that publishes.
 
 A reusable workflow adds one more thing to hold: a called job cannot have a
 permission its caller did not grant, and a caller that falls short fails the

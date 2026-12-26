@@ -203,7 +203,7 @@ func TestAPendingUserScheduleRunIsPublishedAgainAtItsTierWithItsClaims(t *testin
 	}
 	ctx := context.Background()
 	rec := userScheduleRecord(t, tr)
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +291,12 @@ func TestAUserSchedulesRunsChildCarriesTheCreatorAndTheSchedule(t *testing.T) {
 	}
 	if strings.Contains(string(childEnv.Authority), `"interactive"`) {
 		t.Fatalf("the child's block names interactive: %s", childEnv.Authority)
+	}
+	// The block's requester stays the trigger's, so the dispatcher reads the
+	// child as below an unattended run (unattendedChainChild) and mints it no
+	// repository-read credential, as below a built-in schedule's run.
+	if backend, err := capability.RequesterBackendFromAuthority(childEnv.Authority); err != nil || backend != capability.TriggerRequesterBackend {
+		t.Fatalf("the child's block requester backend = %q, %v; want %q", backend, err, capability.TriggerRequesterBackend)
 	}
 }
 
@@ -405,7 +411,7 @@ func TestAPendingUserScheduleRunIsRefusedWhenTheTierChanged(t *testing.T) {
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
 	ctx := context.Background()
 	rec := userScheduleRecord(t, tr)
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	rec.TriggerRuns[0].Tier = string(capability.TierDeveloperTeam)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
@@ -451,7 +457,7 @@ func TestAPendingUserScheduleRunIsNotRepublishedAsABuiltInRun(t *testing.T) {
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
 	ctx := context.Background()
 	rec := userScheduleRecord(t, tr)
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}

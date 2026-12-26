@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import unittest.mock
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -868,12 +869,16 @@ class NudgeHarness(unittest.TestCase):
         self.addCleanup(env.stop)
         for name in fq.PACING_ENV.values():
             os.environ.pop(name, None)
+        for name in (nudge.SCRIPT_MODE_ENV, nudge.DRY_RUN_ENV):
+            os.environ.pop(name, None)
 
-    def run_at(self, now, ranked, added=None, fail=None, surfaced_error=None, failing_marks=(), backlog_url=None):
+    def run_at(
+        self, now, ranked, added=None, fail=None, surfaced_error=None, failing_marks=(), backlog_url=None, store=None
+    ):
         """Drive `main` at `now` against a stubbed queue, recording every request."""
         self.out.seek(0)
         self.out.truncate()
-        self.calls, self.marks = [], []
+        self.calls, self.marks, self.broker_reads = [], [], []
 
         def fake_request(endpoint, path, body=None, method=""):
             self.calls.append(path)
@@ -899,8 +904,14 @@ class NudgeHarness(unittest.TestCase):
                 return {}
             raise AssertionError(f"unexpected request {path}")
 
-        with unittest.mock.patch.object(nudge, "_request", side_effect=fake_request):
-            return nudge.main([], clock=lambda: now)
+        def fake_broker_read(endpoint, route, query=None):
+            # A script run's reads: the broker's routes, the same answers.
+            self.broker_reads.append((endpoint, route, dict(query or {})))
+            return fake_request(endpoint, route + ("?" + urllib.parse.urlencode(query) if query else ""))
+
+        with unittest.mock.patch.object(nudge, "_request", side_effect=fake_request), \
+                unittest.mock.patch.object(nudge.broker, "findings_read", side_effect=fake_broker_read):
+            return nudge.main([], clock=lambda: now, store=store)
 
     def state(self) -> dict:
         path = self.home / nudge.STATE_FILE
@@ -1183,6 +1194,192 @@ class MainTests(NudgeHarness):
         self.assertEqual(code, 0)
         self.assertIn("no readinessProbe on api", self.out.getvalue())
         self.assertIn("could not expire lapsed snoozes", self.err.getvalue())
+
+
+class MemoryStore:
+    """A state store held in memory, recording each save."""
+
+    def __init__(self, state=None):
+        self.state = dict(state or {})
+        self.saves = []
+
+    def load(self) -> dict:
+        return json.loads(json.dumps(self.state))
+
+    def save(self, state: dict) -> bool:
+        self.state = json.loads(json.dumps(state))
+        self.saves.append(self.state)
+        return True
+
+
+class ScriptModeTests(NudgeHarness):
+    """Run as a profile's script task (#5622) rather than the Hermes job."""
+
+    BROKER = "http://broker.invalid:8080"
+
+    def script(self, dry=None):
+        env = {nudge.SCRIPT_MODE_ENV: "/var/run/task/token", nudge.broker.BROKER_URL_ENV: self.BROKER}
+        if dry is not None:
+            env[nudge.DRY_RUN_ENV] = dry
+        patcher = unittest.mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_hermes_job_is_not_script_mode(self):
+        self.assertFalse(nudge.script_mode({}))
+        self.assertFalse(nudge.script_mode({nudge.SCRIPT_MODE_ENV: " "}))
+        self.assertFalse(nudge.dry_run({nudge.DRY_RUN_ENV: "true"}))
+        self.assertTrue(nudge.script_mode({nudge.SCRIPT_MODE_ENV: "/t"}))
+        for value, want in (
+            ("true", True), ("1", True), (" YES ", True), ("on", True), ("ture", True), ("y", True),
+            ("false", False), ("", False), ("0", False), (" No ", False), ("off", False),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(nudge.dry_run({nudge.SCRIPT_MODE_ENV: "/t", nudge.DRY_RUN_ENV: value}), want)
+
+    def test_a_quiet_script_run_prints_the_silent_marker(self):
+        self.script(dry="true")
+        code = self.run_at(at(6, 11), [finding()])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.out.getvalue(), nudge.SILENT_MARKER + "\n")
+
+    def test_a_script_run_reads_through_the_broker_and_never_the_session_kv_server(self):
+        self.script(dry="true")
+        code = self.run_at(at(6, 12), [finding(id="c0")], backlog_url="https://github.com/acme/ops/issues/9")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.broker_reads,
+            [
+                (self.BROKER, "/v1/findings/ranked", {}),
+                (self.BROKER, "/v1/findings/additions", {"day": "2026-10-06"}),
+                (self.BROKER, "/v1/findings/publication/backlog", {}),
+            ],
+        )
+        # Every request the stub saw came through the broker read.
+        self.assertEqual(len(self.calls), len(self.broker_reads))
+
+    def test_the_hermes_job_reads_the_session_kv_server_as_before(self):
+        self.run_at(at(6, 12), [finding(id="c0")])
+        self.assertEqual(self.broker_reads, [])
+        self.assertIn("/v1/findings/additions?day=2026-10-06", self.calls)
+
+    def test_a_script_run_that_is_not_a_dry_run_fails_before_it_reads(self):
+        # The broker has no write route to the queue (#6669), and the snooze
+        # expiry and the surfaced marks are writes.
+        self.script()
+        store = MemoryStore()
+        code = self.run_at(at(6, 12), [finding(id="c0")], store=store)
+        self.assertEqual(code, 1)
+        self.assertEqual((self.calls, self.broker_reads, self.marks, store.saves), ([], [], [], []))
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertIn("no write route to the findings queue", self.err.getvalue())
+        self.assertFalse(nudge_card.card_path(self.home).exists())
+
+    def test_a_script_run_without_the_broker_address_fails(self):
+        self.script(dry="true")
+        os.environ[nudge.broker.BROKER_URL_ENV] = " "
+        code = self.run_at(at(6, 12), [finding(id="c0")])
+        self.assertEqual(code, 1)
+        self.assertEqual((self.calls, self.broker_reads), ([], []))
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertIn(f"{nudge.broker.BROKER_URL_ENV} is unset", self.err.getvalue())
+
+    def test_a_broken_credential_or_connection_is_a_read_failure_not_a_crash(self):
+        self.script(dry="true")
+        for fault in (
+            nudge.broker.TokenUnavailable("the task credential file is unreadable"),
+            nudge.broker.BrokerDisconnected("the connection closed"),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                self.err.seek(0)
+                self.err.truncate()
+                self.assertEqual(self.run_at(at(6, 3), [], fail=fault, store=MemoryStore()), 1)
+                self.assertIn("could not read the queue", self.err.getvalue())
+                self.assertNotIn("Traceback", self.err.getvalue())
+
+    def test_a_broker_refusal_says_its_status_and_rule_and_not_its_text(self):
+        self.script(dry="true")
+        refused = nudge.broker.FindingsReadRefused(403, {"rule": "findings-read-allowlist", "error": "secret-ish detail"})
+        code = self.run_at(at(6, 3), [], fail=refused, store=MemoryStore())
+        self.assertEqual(code, 1)
+        err = self.err.getvalue()
+        self.assertIn("HTTP 403 (rule findings-read-allowlist)", err)
+        self.assertNotIn("secret-ish detail", err)
+
+    def test_a_dry_run_reads_and_paces_but_changes_nothing(self):
+        self.script(dry="true")
+        store = MemoryStore()
+        code = self.run_at(at(6, 12), [finding(id="c0"), shown(at(5, 12), id="old", check_slug="x")], store=store)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.out.getvalue(), nudge.SILENT_MARKER + "\n")
+        self.assertNotIn("/v1/findings/expire-snoozes", self.calls)
+        self.assertIn("/v1/findings/ranked", self.calls)
+        self.assertEqual(self.marks, [])
+        self.assertEqual(store.saves, [])
+        self.assertFalse(nudge_card.card_path(self.home).exists())
+        err = self.err.getvalue()
+        self.assertIn("dry run: would add 1, remind 1", err)
+        self.assertNotIn("readinessProbe", err)
+
+    def test_a_dry_run_records_no_failure(self):
+        self.script(dry="1")
+        store = MemoryStore()
+        self.assertEqual(self.run_at(at(6, 3), [], fail=urllib.error.URLError("refused"), store=store), 1)
+        self.assertEqual(store.saves, [])
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_dry_run_outside_script_mode_is_ignored(self):
+        os.environ[nudge.DRY_RUN_ENV] = "true"
+        self.addCleanup(os.environ.pop, nudge.DRY_RUN_ENV, None)
+        self.run_at(at(6, 12), [finding(id="c0")])
+        self.assertEqual([m[0] for m in self.marks], ["c0"])
+        self.assertIn("no readinessProbe on api", self.out.getvalue())
+
+    def test_the_file_store_is_the_hermes_default(self):
+        self.run_at(at(6, 12), [finding(id="c0")])
+        store = nudge.FileStateStore(self.home)
+        self.assertEqual(store.load()[nudge.DAILY_KEY], "2026-10-06")
+
+
+class ReportEnvelopeTests(unittest.TestCase):
+    def test_news_carries_text_and_the_chat_card(self):
+        row = finding()
+        bundle = nudge.build_nudge(plan_for([row]), 1, False, rows=[row])
+        report = nudge.report_envelope(bundle)
+        self.assertEqual(report["schema"], "kube-agents.report/v1")
+        self.assertEqual(report["text"], bundle.text)
+        self.assertFalse(report["silent"])
+        self.assertEqual(report["card"], nudge_card.chat_from_card(bundle.card)[0])
+        json.dumps(report)
+
+    def test_nothing_to_say_is_silent_with_no_card(self):
+        report = nudge.report_envelope(nudge.NudgeBundle("", None))
+        self.assertEqual(report, {"schema": "kube-agents.report/v1", "text": "", "silent": True})
+
+    def test_a_card_over_the_gateway_cap_is_left_out(self):
+        row = finding()
+        bundle = nudge.build_nudge(plan_for([row]), 1, False, rows=[row])
+        with unittest.mock.patch.object(nudge, "REPORT_CARD_MAX", 10):
+            report = nudge.report_envelope(bundle)
+        self.assertNotIn("card", report)
+        self.assertEqual(report["text"], bundle.text)
+
+    def test_the_card_is_measured_as_it_is_sent(self):
+        row = finding(title="naïve café " * 3)
+        bundle = nudge.build_nudge(plan_for([row]), 1, False, rows=[row])
+        chat = nudge_card.chat_from_card(bundle.card)[0]
+        sent = nudge.report_json(chat)
+        self.assertEqual(json.loads(sent), chat)
+        with unittest.mock.patch.object(nudge, "REPORT_CARD_MAX", len(sent)):
+            self.assertIn("card", nudge.report_envelope(bundle))
+        with unittest.mock.patch.object(nudge, "REPORT_CARD_MAX", len(sent) - 1):
+            self.assertNotIn("card", nudge.report_envelope(bundle))
+
+    def test_the_cap_matches_the_gateway(self):
+        go = Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "report_store.go"
+        if not go.exists():
+            self.skipTest("gateway source not in this tree")
+        self.assertRegex(go.read_text(), r"reportStoreCardMax\s*=\s*32\s*<<\s*10")
 
 
 class FirstReportTests(NudgeHarness):

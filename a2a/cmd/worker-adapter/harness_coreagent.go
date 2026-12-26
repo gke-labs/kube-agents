@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
@@ -75,7 +76,7 @@ func (coreAgentBuilder) command(spec harnessSpec) []string {
 // credential, endpoint or Vertex setting. startHarnessGateway then points
 // GOOGLE_GEMINI_BASE_URL at the loopback gateway proxy, and the harness
 // sends only a placeholder key.
-func (coreAgentBuilder) env(env []string, _ func(string) bool) []string {
+func (coreAgentBuilder) env(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
 		if i := strings.Index(kv, "="); i > 0 && coreAgentWithheld(kv[:i]) {
@@ -114,4 +115,13 @@ func coreAgentMaxTurns(getenv func(string) string) (int, error) {
 		return 0, fmt.Errorf("A2A_MAX_TURNS=%q is not a positive whole number", v)
 	}
 	return n, nil
+}
+
+// harnessPersonaDir is the rendered persona a profile pod's harness reads,
+// or "" for a harness that reads none this adapter knows of.
+func harnessPersonaDir(h persona.Harness) string {
+	if h == persona.CoreAgent {
+		return coreAgentProfilePersonaDir
+	}
+	return ""
 }

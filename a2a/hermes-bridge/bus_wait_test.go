@@ -11,6 +11,8 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 )
 
 // The bridge waits for the bus instead of exiting (#5962). The operator now
@@ -53,9 +55,7 @@ func newAsync(ctx context.Context, cfg Config) <-chan error {
 }
 
 func TestNewWaitsForTheRuntimeStateBucket(t *testing.T) {
-	port := int(testPort.Add(1))
-	bareServer(t, port)
-	url := fmt.Sprintf("nats://127.0.0.1:%d", port)
+	url := bareServer(t, anyPort).ClientURL()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -89,7 +89,8 @@ func TestNewWaitsForTheRuntimeStateBucket(t *testing.T) {
 }
 
 func TestNewWaitsForTheBusToServe(t *testing.T) {
-	port := int(testPort.Add(1))
+	// Below the ephemeral range (bustest.FreePorts), so nothing else is handed it during the wait.
+	port := bustest.FreePorts(t, 1)[0]
 	url := fmt.Sprintf("nats://127.0.0.1:%d", port)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -125,7 +126,8 @@ func TestNewWaitsForTheBusToServe(t *testing.T) {
 }
 
 func TestNewStopsWaitingWhenItsContextEnds(t *testing.T) {
-	url := fmt.Sprintf("nats://127.0.0.1:%d", int(testPort.Add(1)))
+	// Held for the whole test: dials are refused and no other socket can take it (freeLoopbackAddr).
+	url := "nats://" + freeLoopbackAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := newAsync(ctx, busWaitConfig(url))
 	time.Sleep(300 * time.Millisecond)
@@ -158,9 +160,8 @@ func TestAConfigErrorIsNotWaitedOn(t *testing.T) {
 // the words the troubleshooting guide keys on, and still waited on: the
 // password or grant may be fixed without restarting the pod.
 func TestARefusedBridgeIsSaidAtErrorAndWaited(t *testing.T) {
-	port := int(testPort.Add(1))
 	s, err := natsserver.NewServer(&natsserver.Options{
-		Host: "127.0.0.1", Port: port, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
 		Username: "bridge", Password: "right",
 	})
 	if err != nil {
@@ -173,12 +174,21 @@ func TestARefusedBridgeIsSaidAtErrorAndWaited(t *testing.T) {
 	t.Cleanup(s.Shutdown)
 
 	var logs lockedBuffer
-	cfg := busWaitConfig(fmt.Sprintf("nats://127.0.0.1:%d", port))
+	cfg := busWaitConfig(s.ClientURL())
 	cfg.NATSOptions = []nats.Option{nats.UserInfo("bridge", "wrong")}
 	cfg.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := New(ctx, cfg); err == nil {
+	done := newAsync(ctx, cfg)
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Count(logs.String(), "the bus refused this bridge") < 2 {
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err == nil {
 		t.Fatal("New succeeded with the wrong password")
 	}
 	out := logs.String()
@@ -187,6 +197,9 @@ func TestARefusedBridgeIsSaidAtErrorAndWaited(t *testing.T) {
 	}
 	if strings.Count(out, "the bus refused this bridge") < 2 {
 		t.Fatalf("a refused bridge stopped waiting after one attempt:\n%s", out)
+	}
+	if !strings.Contains(out, "attempt=1 retryIn=100ms") {
+		t.Fatalf("initial retryIn was not clamped to BusWaitMax (100ms):\n%s", out)
 	}
 }
 

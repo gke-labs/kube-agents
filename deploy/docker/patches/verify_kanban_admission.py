@@ -15,8 +15,9 @@ module says, twice over:
    the same drive through the real ``dispatch_once``, ``create_task``,
    ``claim_task`` and ``block_task`` on a real board.
 
-The drive, in both: a tick under a critical budget sample spawns nothing and
-an elevated one spawns one, whatever ``/proc/meminfo`` says; unreadable
+The drive, in both: a tick under a critical budget sample spawns nothing,
+whatever ``/proc/meminfo`` says, and the hysteresis band then holds an
+elevated sample at no worker and an ok one near the threshold at one; unreadable
 counters fail closed, or fall back to upstream when ``fail_closed`` is off;
 a worker over its RSS cap (a real ``sleep`` child) is stopped and its card
 blocked with kind ``capacity`` and the figures in the reason; a ready card
@@ -67,6 +68,10 @@ SMALL_BUDGET_MIB = 2048  # the stock request today, where elevated leaves under 
 SMALL_USAGE_MIB = 1900  # 148 MiB free: elevated, no room for a worker
 USAGE_ELEVATED_MIB = 3500  # 596 MiB free: under 15% of the budget, one worker reserve of headroom
 USAGE_CRITICAL_MIB = 3950  # 146 MiB free: under 5% of the budget
+# 796 MiB free: ok on its own, but less than the hysteresis band past 15% of the
+# budget (614 MiB), and past one reserve by more than it, so after a tick that
+# admitted no worker it admits one.
+USAGE_NEAR_OK_MIB = 3300
 WORKER_CAP_MIB = 100
 WORKER_OVER_CAP_MIB = 150
 WORKER_UNDER_CAP_MIB = 10
@@ -87,6 +92,10 @@ WAIT_SECONDS = 10
 POLL_INTERVAL_SECONDS = 0.1
 PS_TIMEOUT_SECONDS = 5
 PS_STATE_COMMAND = ("ps", "-o", "stat=", "-p")
+# How long to wait for the worker stand-in's exec to show its task mark in its
+# command line, and how often to look.
+EXEC_WAIT_SECONDS = 5
+EXEC_POLL_SECONDS = 0.01
 ZOMBIE_STATE = "Z"
 PROFILE = "platform"
 
@@ -849,6 +858,21 @@ def _wait_dead(pid: int) -> bool:
     return not _alive(pid)
 
 
+def _wait_for_exec(KA, pid: int, mark: str) -> bool:
+    """Wait until ``pid``'s command line carries ``mark``, read as the tick's identity check reads it.
+
+    Popen returns once the exec has closed its close-on-exec pipe, which can be
+    before the kernel sets the new image's arguments, so the command line can
+    still read empty.
+    """
+    deadline = time.monotonic() + EXEC_WAIT_SECONDS
+    while mark not in (KA._cmdline(KA.PROC_ROOT, pid) or ""):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(EXEC_POLL_SECONDS)
+    return True
+
+
 def _sample(used_mib: int) -> dict:
     budget_kib = BUDGET_MIB * KIB_PER_MIB
     used_kib = used_mib * KIB_PER_MIB
@@ -893,7 +917,10 @@ class Harness:
         self._real_rss = self.KA.process_tree_rss_kib
 
     def board(self):
+        """A fresh board, and a gateway that has read no sample yet: the hysteresis
+        state is per process, so each section starts from no last decision."""
         self._boards += 1
+        self.KA._last_decision = None
         return self._connect(self.tmp / f"kanban{self._boards}.db")
 
     def _connect(self, path):
@@ -1018,13 +1045,29 @@ def drive(h: Harness) -> None:
           and record.get("source") == admission.SOURCE_CGROUP_V1, repr(record))
     check("A3. fresh cards stay ready under pressure (deferred, not refused)",
           h.status(conn, first) == "ready" and h.status(conn, second) == "ready")
+    # A4 and A4b hold because A1 admitted no worker, and A5 clears the band; the
+    # ticks of one section share the last decision, so they run in this order.
+    # The first card waits past a short bound from here on: a held tick refuses
+    # no card, so it is still ready for A4b to spawn.
+    h.configure(memory_budget_mib=BUDGET_MIB, queue_bound_seconds=QUEUE_BOUND_SECONDS)
+    h.backdate(conn, first, OLD_AGE_SECONDS)
     h.use_sample(_sample(USAGE_ELEVATED_MIB))
     asked, res = h.tick(conn)
-    check("A4. an elevated budget sample spawns at most one",
-          len(asked) == 1 and res.memory_pressure == "elevated", h.why(conn, res, first, second))
+    record = getattr(res, KA.RESULT_ATTR, {})
+    check("A4. after it, an elevated sample inside the hysteresis band spawns nothing and refuses nothing",
+          asked == [] and res.memory_pressure == "elevated" and record.get("held") is True
+          and record.get("spawn_cap") == 0 and record.get("limited") is True
+          and h.status(conn, first) == "ready" and res.auto_blocked == [],
+          h.why(conn, res, first, second))
+    h.use_sample(_sample(USAGE_NEAR_OK_MIB))
+    asked, res = h.tick(conn)
+    record = getattr(res, KA.RESULT_ATTR, {})
+    check("A4b. an ok sample less than the band past the elevated threshold spawns at most one",
+          len(asked) == 1 and res.memory_pressure == "elevated" and record.get("held") is True,
+          h.why(conn, res, first, second))
     h.use_sample(_sample(USAGE_OK_MIB))
     asked, res = h.tick(conn)
-    check("A5. an ok budget sample spawns the rest",
+    check("A5. an ok budget sample past the band spawns the rest",
           len(asked) == 1 and res.memory_pressure is None, h.why(conn, res, first, second))
     # The headroom cap: elevated with less than one worker reserve free spawns nothing,
     # whatever upstream's "at most one" would allow, and the tick counts as limited.
@@ -1091,28 +1134,33 @@ def drive(h: Harness) -> None:
     light = h.new_card(conn, "Small question")
     # The worker stand-in carries the task mark in its command line, as
     # upstream's spawn does, so the identity check reads it as the run's worker.
-    sleeper = subprocess.Popen([
-        sys.executable, "-c", f"import time; time.sleep({SLEEP_SECONDS})",
-        f"{admission.WORKER_CMDLINE_TASK_MARK}{heavy}",
-    ])
+    mark = f"{admission.WORKER_CMDLINE_TASK_MARK}{heavy}"
+    sleeper = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({SLEEP_SECONDS})", mark])
     try:
-        h.claim(conn, heavy, sleeper.pid)
-        h.claim(conn, light, os.getpid())
-        h.use_rss({sleeper.pid: WORKER_OVER_CAP_MIB})
-        asked, res = h.tick(conn)
-        payload = h.last_block(conn, heavy)
-        expected = KA.capacity_reason(
-            f"the worker used {WORKER_OVER_CAP_MIB} MiB against the {WORKER_CAP_MIB} MiB cap"
-        )
-        check("D1. the oversized worker's card is blocked with kind capacity",
-              h.status(conn, heavy) == "blocked" and payload.get("kind") == "capacity",
-              f"status {h.status(conn, heavy)}, payload {payload!r}")
-        check("D2. the reason carries the figures and the options", payload.get("reason") == expected,
-              repr(payload.get("reason")))
-        check("D3. the id joins result.auto_blocked", heavy in res.auto_blocked, repr(res.auto_blocked))
-        check("D4. the worker process is gone", _wait_dead(sleeper.pid))
-        check("D5. a worker under the cap keeps running", h.status(conn, light) == "running",
-              h.status(conn, light))
+        # Without /proc the identity check is bypassed above, so nothing to wait for.
+        exec_seen = True
+        if Path(admission.PROC_ROOT).is_dir():
+            exec_seen = _wait_for_exec(KA, sleeper.pid, mark)
+            check("D0. the worker stand-in's command line carries its task mark", exec_seen,
+                  f"never showed {mark!r} within {EXEC_WAIT_SECONDS}s")
+        if exec_seen:
+            h.claim(conn, heavy, sleeper.pid)
+            h.claim(conn, light, os.getpid())
+            h.use_rss({sleeper.pid: WORKER_OVER_CAP_MIB})
+            asked, res = h.tick(conn)
+            payload = h.last_block(conn, heavy)
+            expected = KA.capacity_reason(
+                f"the worker used {WORKER_OVER_CAP_MIB} MiB against the {WORKER_CAP_MIB} MiB cap"
+            )
+            check("D1. the oversized worker's card is blocked with kind capacity",
+                  h.status(conn, heavy) == "blocked" and payload.get("kind") == "capacity",
+                  f"status {h.status(conn, heavy)}, payload {payload!r}")
+            check("D2. the reason carries the figures and the options", payload.get("reason") == expected,
+                  repr(payload.get("reason")))
+            check("D3. the id joins result.auto_blocked", heavy in res.auto_blocked, repr(res.auto_blocked))
+            check("D4. the worker process is gone", _wait_dead(sleeper.pid))
+            check("D5. a worker under the cap keeps running", h.status(conn, light) == "running",
+                  h.status(conn, light))
     finally:
         try:
             sleeper.kill()

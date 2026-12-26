@@ -14,15 +14,16 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // The session's one tool: ask the gateway to mint a child task. The harness
 // speaks MCP to this process over stdio; this process speaks one JSON object
 // to the adapter over a unix socket in the pod's scratch volume. The adapter
 // is the party that validates, publishes the `delegate` artifact and ends the
-// turn (spec-chatops-gateway.md, "Sessions by default"); this server only
-// carries the call and reports the adapter's answer.
+// turn (spec-chatops-gateway.md, "Sessions by default"); this server
+// carries the call and reports the adapter's answer, after reading a call's
+// text_file into its text and refusing a bad one before anything is forwarded
+// (delegatetaskfile.go).
 const (
 	DelegateToolName = "delegate"
 	// DelegateMCPCommand is the subcommand that serves the tool
@@ -33,20 +34,13 @@ const (
 	DefaultDelegateSocket = "/scratch/a2a-delegate.sock"
 	// EnvDelegateTargets carries the turn's delegateTargets part, as JSON, to
 	// the MCP server, which names them in the addressee description. The
-	// adapter writes it into the server's env per turn (withDelegateTargets).
+	// adapter writes it into the server's env per turn (turnDelegateServer).
 	EnvDelegateTargets = "A2A_DELEGATE_TARGETS"
 	// EnvScopeClusters carries the turn's scopeClusters part, as JSON, to
 	// the MCP server beside EnvDelegateTargets: one page of the clusters a
 	// cluster child may take, which the tool's description names. The
-	// adapter writes it per turn with the targets (withDelegateTargets).
-	EnvScopeClusters = "A2A_SCOPE_CLUSTERS"
-	// MCPConfigFlag, MCPServersKey and MCPEnvKey spell the harness's
-	// --mcp-config argument: the flag, its server map, and a server's env.
-	// cmd/worker-adapter writes the argument and withDelegateSocket edits it
-	// per turn, so both read these.
-	MCPConfigFlag      = "--mcp-config"
-	MCPServersKey      = "mcpServers"
-	MCPEnvKey          = "env"
+	// adapter writes it per turn with the targets (turnDelegateServer).
+	EnvScopeClusters   = "A2A_SCOPE_CLUSTERS"
 	mcpProtocolVersion = "2025-06-18"
 	// delegateExchangeTimeout bounds the whole socket round trip: dial,
 	// write the request, and read the reply. It is not the adapter's own
@@ -102,7 +96,10 @@ const (
 	delegateToolBatchDescription = " To hand several independent tasks out at once, send tasks instead of addressee and text: at most %d entries, each with its own addressee, text and parameters. They run side by side, and their results arrive together as your next turn."
 	tasksDescription             = "Several tasks to hand out at once, instead of addressee and text: 2 to %d entries, each shaped like a single call. Use it when the work splits into independent pieces (one per cluster, say)."
 	textDescription              = "The task, as you would state it to that agent."
-	parametersDescription        = "The task parameters the agent profile declares, by name, as its entry in the addressee list gives them. A profile that works on any cluster takes project, location and cluster; one pinned to a cluster needs none. Leave out for platform. The gateway refuses a name the profile does not declare, or a required one left out, and its refusal names the ones the profile takes."
+	// textFileDescription offers the file form a collector names in its
+	// output (delegatetaskfile.go). Only the task directory is read.
+	textFileDescription   = "Instead of text, when a command you ran wrote a task's text to a file and told you to send it this way: that file's path, exactly as the command printed it. The file's whole content is sent as the task's text."
+	parametersDescription = "The task parameters the agent profile declares, by name, as its entry in the addressee list gives them. A profile that works on any cluster takes project, location and cluster; one pinned to a cluster needs none. Leave out for platform. The gateway refuses a name the profile does not declare, or a required one left out, and its refusal names the ones the profile takes."
 )
 
 // batchMinItems is the smallest batch the tool offers: one task is the single
@@ -121,11 +118,14 @@ func delegateToolSchema(targets *lib.DelegateTargets, scope *lib.ScopeClusters) 
 		return map[string]any{
 			"addressee": map[string]any{"type": "string", "description": addresseeDescription(targets)},
 			"text":      map[string]any{"type": "string", "description": textDescription},
+			"text_file": map[string]any{"type": "string", "description": textFileDescription},
 			"parameters": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
 				"description": parametersDescription},
 		}
 	}
-	required := []string{"addressee", "text"}
+	// text or text_file, never both: the call is refused before it is
+	// forwarded otherwise, so neither is required here.
+	required := []string{"addressee"}
 	props := entry()
 	description := delegateToolDescription
 	if width := delegateWidth(targets); width > 1 {
@@ -419,13 +419,23 @@ func toolText(text string, isError bool) map[string]any {
 
 func callDelegate(params json.RawMessage, socketPath string, log *slog.Logger) map[string]any {
 	var p struct {
-		Name      string              `json:"name"`
-		Arguments lib.DelegateRequest `json:"arguments"`
+		Name      string       `json:"name"`
+		Arguments delegateCall `json:"arguments"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil || p.Name != DelegateToolName {
 		return toolText("unknown tool", true)
 	}
-	reply, err := forwardDelegate(socketPath, p.Arguments)
+	// A text_file is read here, before anything leaves this process; a
+	// refusal forwards nothing (delegatetaskfile.go).
+	req, read, err := expandDelegateCall(p.Arguments, delegateTaskDir())
+	if err != nil {
+		log.Warn("mcp: delegate call refused before forwarding", "err", err)
+		return toolText(err.Error(), true)
+	}
+	for _, f := range read {
+		log.Info("mcp: delegate task text read from its file", "file", f.Name, "bytes", f.Bytes)
+	}
+	reply, err := forwardDelegate(socketPath, req)
 	if err != nil {
 		log.Warn("mcp: delegate forward failed", "err", err)
 		return toolText("the delegation channel is unavailable: "+err.Error(), true)
@@ -448,19 +458,4 @@ func forwardDelegate(socketPath string, req lib.DelegateRequest) (delegateReply,
 		return delegateReply{}, fmt.Errorf("reading the adapter's reply: %w", err)
 	}
 	return reply, nil
-}
-
-// ProfileDelegate is the delegate tool's MCP server for a profile worker's
-// persona render (persona.Target.Delegate): this binary, at self, serving
-// DelegateMCPCommand against socket. Either empty is no tool.
-func ProfileDelegate(self, socket string) persona.Delegate {
-	if self == "" || socket == "" {
-		return persona.Delegate{}
-	}
-	return persona.Delegate{
-		Command: self,
-		Args:    []string{DelegateMCPCommand},
-		Env:     map[string]string{EnvDelegateSocket: socket},
-		Tool:    DelegateToolName,
-	}
 }

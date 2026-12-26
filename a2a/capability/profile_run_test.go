@@ -7,12 +7,34 @@ import (
 	"testing"
 )
 
-// The scope a profile grant is minted with, and a target inside and outside it.
+// The scope a profile grant is minted with, and a target inside and outside
+// it. The grant is a location's, so it contains a cluster target: under a
+// project's own grant profile.run admits that project alone (projectGrant).
 const (
-	profileGrantScope = Scope("project/P")
+	profileGrantScope = Scope("project/P/location/L")
 	targetInScope     = Scope("project/P/location/L/cluster/C")
 	targetOutOfScope  = Scope("project/Q/location/L/cluster/C")
 	installScope      = Scope("namespace/kubeagents-system")
+	// targetNamespace is a namespace of the cluster target, the scope of a
+	// bound task (#3009, docs/designs/profile-namespace-bound.md row 2).
+	targetNamespace = targetInScope + "/namespace/N"
+	// exactNamespaceGrantRule is the part of the refusal that names the rule
+	// for a target with a namespace.
+	exactNamespaceGrantRule = "under a grant with exactly that scope alone"
+)
+
+// projectGrant is a read grant for profile tse whose scope is a project's
+// (#6667, docs/designs/profile-reads-with-no-cluster.md row 3).
+var projectGrant = Entry{Tier: TierRead, Scope: "project/P", Delegate: podA, Profile: "tse"}
+
+// clusterGrant and namespaceGrant are read grants for profile tse on the
+// cluster target and on one namespace of it (#3009).
+var (
+	clusterGrant   = Entry{Tier: TierRead, Scope: targetInScope, Delegate: podA, Profile: "tse"}
+	namespaceGrant = Entry{Tier: TierRead, Scope: targetNamespace, Delegate: podA, Profile: "tse"}
+	// claimedClusterGrant is clusterGrant with the run claims of a person's
+	// turn, so an ask with no run claims under it is the downgrade.
+	claimedClusterGrant = Entry{Tier: TierRead, Scope: targetInScope, Delegate: podA, Profile: "tse", Requester: ptr(testRequester), Interactive: true}
 )
 
 func profileGrant(tier Tier, profile string) Entry {
@@ -30,7 +52,38 @@ func TestPermitsProfile(t *testing.T) {
 		refuse  string // "" = allowed
 	}{
 		{"the grant's own profile, tier and an in-scope target", read, "tse", TierRead, targetInScope, ""},
-		{"an unattended grant runs its profile", profileGrant(TierUnattended, "triage"), "triage", TierUnattended, "project/P", ""},
+		// #6667 row 3: under a project's grant, the project's own scope alone.
+		{"a project grant runs its project's own scope", projectGrant, "tse", TierRead, "project/P", ""},
+		{"a project grant admits no cluster of that project", projectGrant, "tse", TierRead, "project/P/location/L/cluster/C", "admits that project's scope alone"},
+		{"a project grant admits no other project", projectGrant, "tse", TierRead, "project/Q", "outside the capability's scope"},
+		// #3009: a target that names a namespace, under a grant with exactly
+		// that scope alone. A grant that contains it is not enough.
+		{"a namespace grant runs its own namespace", namespaceGrant, "tse", TierRead, targetNamespace, ""},
+		{"a cluster grant admits no namespace of that cluster", clusterGrant, "tse", TierRead, targetNamespace, exactNamespaceGrantRule},
+		{"a location grant admits no namespace of its clusters", read, "tse", TierRead, targetNamespace, exactNamespaceGrantRule},
+		{"a namespace grant admits nothing below its namespace", namespaceGrant, "tse", TierRead, targetNamespace + "/pod/x", exactNamespaceGrantRule},
+		{"a namespace grant admits no other namespace", namespaceGrant, "tse", TierRead, targetInScope + "/namespace/M", "outside the capability's scope"},
+		{"a namespace grant admits no cluster", namespaceGrant, "tse", TierRead, targetInScope, "outside the capability's scope"},
+		{"a project grant admits no namespace (the project rule answers first)", projectGrant, "tse", TierRead, "project/P/location/L/cluster/C/namespace/N", "admits that project's scope alone"},
+		// The rule runs before the downgrade permit: each row here asks with
+		// no run claims, and this grant binds some. The second row is the
+		// control: that ask is the downgrade, which the grant permits for its
+		// own cluster.
+		{"a cluster grant that binds run claims admits no namespace on an ask with no claims", claimedClusterGrant, "tse", TierRead, targetNamespace, exactNamespaceGrantRule},
+		{"a cluster grant that binds run claims runs its own cluster on an ask with no claims", claimedClusterGrant, "tse", TierRead, targetInScope, ""},
+		// What the rule covers: the kind word `namespace` alone, the word of
+		// the design's scope. A pair with another kind word is not a
+		// namespace segment, and a cluster grant admits it as before.
+		{"the kind `ns` is no namespace segment: a cluster grant admits it as before", clusterGrant, "tse", TierRead, targetInScope + "/ns/N", ""},
+		{"the kind `Namespace` is no namespace segment: a cluster grant admits it as before", clusterGrant, "tse", TierRead, targetInScope + "/Namespace/N", ""},
+		{"the kind `namespaces` is no namespace segment: a cluster grant admits it as before", clusterGrant, "tse", TierRead, targetInScope + "/namespaces/N", ""},
+		// A scope that is not well-formed is refused before the rule reads it.
+		{"a namespace segment with no name", clusterGrant, "tse", TierRead, targetInScope + "/namespace", "not a well-formed scope"},
+		{"a namespace segment with an empty name", clusterGrant, "tse", TierRead, targetInScope + "/namespace/", "not a well-formed scope"},
+		// Pass-through: targets with no namespace below another resource are as before.
+		{"a cluster grant runs its own cluster", clusterGrant, "tse", TierRead, targetInScope, ""},
+		{"the install's own namespace scope under its own grant", Entry{Tier: TierRead, Scope: installScope, Delegate: podA, Profile: "tse"}, "tse", TierRead, installScope, ""},
+		{"an unattended grant runs its profile", profileGrant(TierUnattended, "triage"), "triage", TierUnattended, targetInScope, ""},
 		{"a target outside the grant's scope", read, "tse", TierRead, targetOutOfScope, "outside the capability's scope"},
 		{"an empty target", read, "tse", TierRead, "", "not a well-formed scope"},
 		{"a tier above the grant's", read, "tse", TierUnattended, targetInScope, "not the grant's tier"},
@@ -226,5 +279,48 @@ func TestAnAllowedProfileRunSaysItCheckedTheRunClaims(t *testing.T) {
 	refused := ask(Request{Ref: root, Verb: VerbProfileRun, Resource: targetInScope, Profile: "cluster-agent", Tier: TierRead})
 	if refused.Allowed || refused.RunClaimsChecked {
 		t.Fatalf("a refused profile.run = %+v, want neither", refused)
+	}
+}
+
+// IsProject is project/<id> and nothing below or beside it (#6667).
+func TestAProjectScopeIsExactlyAProject(t *testing.T) {
+	for s, want := range map[Scope]bool{
+		"project/P":                      true,
+		"project/P/location/L":           false,
+		"project/P/location/L/cluster/C": false,
+		"namespace/kubeagents-system":    false,
+		"project/":                       false,
+		"project":                        false,
+		"":                               false,
+	} {
+		if got := s.IsProject(); got != want {
+			t.Errorf("Scope(%q).IsProject() = %v, want %v", s, got, want)
+		}
+	}
+}
+
+// HasNamespace is a namespace pair after the first pair of a scope (#3009).
+// The install's own scope and a name that is the word "namespace" are not one.
+func TestAScopeNamesANamespaceBelowAnotherResource(t *testing.T) {
+	for s, want := range map[Scope]bool{
+		"project/P/location/L/cluster/C/namespace/N":       true,
+		"project/P/location/L/cluster/C/namespace/N/pod/x": true,
+		"project/P/cluster/C/namespace/N":                  true,
+		"project/P/location/L/cluster/C":                   false,
+		"project/P/location/L/cluster/C/namespace":         false,
+		"project/P/location/L/cluster/namespace":           false,
+		"project/namespace/location/L":                     false,
+		"project/P/location/namespace/cluster/C":           false,
+		"project/P/cluster/C/ns/N":                         false,
+		"project/P/location/L/cluster/C/ns/N":              false,
+		"project/P/location/L/cluster/C/Namespace/N":       false,
+		"project/P/location/L/cluster/C/namespaces/N":      false,
+		"namespace/kubeagents-system":                      false,
+		"namespace/-":                                      false,
+		"":                                                 false,
+	} {
+		if got := s.HasNamespace(); got != want {
+			t.Errorf("Scope(%q).HasNamespace() = %v, want %v", s, got, want)
+		}
 	}
 }

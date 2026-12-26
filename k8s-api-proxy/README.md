@@ -1,9 +1,10 @@
 # k8s-api-proxy
 
-The Kubernetes API proxy for the agent sandbox and A2A session pods (`<agent>-kube-proxy` deployment). Each caller's
+The Kubernetes API proxy for the shell sandbox, A2A session pods and `AgentProfile` workers (`<agent>-kube-proxy` deployment), and for sandbox runtimes outside kube-agents. Each caller's
 `kubectl` talks to it over cluster-routed URLs (`/clusters/<cluster-id>/...` by default, without `--upstream-url`), and the proxy
 authenticates the caller (a `CallerAuthenticator`; the binary defaults to `pkg/tokenreview`), applies a per-request policy
-(`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`), removes the
+(`pkg/k8sapiproxy/policy.go`), redacts Secret values (`pkg/k8sapiproxy/secrets.go`) and Config Connector node metadata values
+(`pkg/k8sapiproxy/nodemetadata.go`), removes the
 caller's credentials (including a bearer token in `Sec-WebSocket-Protocol`), impersonation,
 `Audit-ID` and `Connection`-named headers (`pkg/k8sapiproxy/headers.go`), forwards the request to
 the cluster's API server through `pkg/upstream` with credentials the sandbox never holds, and emits
@@ -11,6 +12,105 @@ structured audit records (`pkg/k8sapiproxy/audit.go`), Prometheus metrics
 (`pkg/k8sapiproxy/metrics.go`), and OpenTelemetry spans (`pkg/k8sapiproxy/telemetry.go`).
 `cmd/k8s-api-proxy` builds the standalone server binary from `pkg/proxyserver`, which holds its
 flags, environment variables and lifecycle.
+
+## What the proxy holds each caller to
+
+This section states what the code does for each kind of runtime that sends `kubectl` through the
+proxy. A "No" is a gap. The rest of this README, [`kube-proxy/README.md`](../kube-proxy/README.md)
+and the [examples](examples/) hold the mechanics, and
+[`docs/designs/kube-proxy.md`](../docs/designs/kube-proxy.md) the reasons. What an install's agent
+may do is the site's to state: the cells that link to its
+[security reference](../docs/site/src/content/docs/reference/security-and-iam.md#each-a2a-session-pod-is-its-own-bus-identity)
+are stated there.
+
+| Runtime                                   | Binary          | The deployment the rows describe                                                                               |
+| ----------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------- |
+| Profile worker pods                       | `kube-proxy`    | `<agent>-kube-proxy` as the operator renders it in an install with `AgentProfile` identities                   |
+| Shell sandbox and session pods            | `kube-proxy`    | The same Deployment: the `<agent>-shell` pod, and the A2A session pods while their cluster view is on          |
+| Agent Substrate actors, AX tasks included | `k8s-api-proxy` | [`examples/agent-substrate/proxy.yaml`](examples/agent-substrate/proxy.yaml), with the flags that file carries |
+
+The proxy has no code for one sandbox runtime. A pod of any runtime that presents a projected
+ServiceAccount token is a TokenReview caller on the second row's terms, once its ServiceAccount is
+in `--allowed-callers` and the proxy can `get` pods in its namespace. The third row holds for the
+example's flags only: another `--jwt-*` set changes who is admitted and what the identity is.
+
+### Authentication and identity
+
+|                            | Profile worker pod                                                                                                                       | Shell sandbox or session pod                                                                   | Agent Substrate actor                                                                                                                                                                                                          |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Credential                 | The pod's projected ServiceAccount token, for the profile audience                                                                       | The pod's projected ServiceAccount token, for the proxy's own audience or the session audience | A JWT the egress gateway puts in place of the actor's placeholder; the actor holds none                                                                                                                                        |
+| How it is checked          | A TokenReview on the host cluster (`token-review`)                                                                                       | The same                                                                                       | Signature against the issuer's key set, then `iss`, `aud` and `exp` (`jwt`)                                                                                                                                                    |
+| Who is admitted            | The usernames that are keys of the profile identity map                                                                                  | The usernames in `--allowed-callers` (the shell's ServiceAccount) and in the session callers   | Every token the issuer signs for the audience whose `sub` starts with `actor/` and whose atespace is in `--jwt-allowed-partitions`                                                                                             |
+| Held to where it came from | By IP address: the request's TCP peer must be an address of the pod the token was issued to, so anything that shares that address passes | The same                                                                                       | No. The token is admitted from any connection that reaches the proxy, and its certificate binding claim (`cnf`) is not read ([the example](examples/agent-substrate/README.md#certificate-binding-and-authority-for-one-task)) |
+| Username                   | `system:serviceaccount:<namespace>:<name>`                                                                                               | The same                                                                                       | The token's `sub`, `actor/<atespace>/<name>`                                                                                                                                                                                   |
+| UID                        | The TokenReview's `user.uid`                                                                                                             | The same                                                                                       | `actorUID` under the token's `actor.ate.dev` claim, which can be a deleted actor's for a time ([the example](examples/agent-substrate/README.md#revocation-and-a-recreated-actor))                                             |
+| Partition                  | None                                                                                                                                     | None                                                                                           | The actor's atespace, `atespace` under the same claim; a token without it is refused                                                                                                                                           |
+| Also verified              | The pod's name and UID, and the groups, from the TokenReview                                                                             | The same                                                                                       | Nothing: no groups claim is configured                                                                                                                                                                                         |
+
+`jwt` refuses a Kubernetes ServiceAccount token, and a token `token-review` accepted and then
+refused on the pod check goes to no other authenticator. The audit record carries the username, the
+UID, the partition and the mode that admitted the caller.
+
+### Scope
+
+|                            | Profile worker pod                                                                                                                         | Shell sandbox or session pod                       | Agent Substrate actor                                                                                                                                                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Policy mode                | `read-only-dry-run`: reads, discovery, and `create`, `update` and `patch` that carry `dryRun=All`                                          | The same                                           | The same; it is the binary's default and the example sets no `--mode`                                                                                                                                                                                                                          |
+| Target cluster             | Only the cluster its task credential names, addressed as `/clusters/<id>`                                                                  | Every cluster the proxy serves ([site][site-gaps]) | The one API server `--upstream-url` names                                                                                                                                                                                                                                                      |
+| Excluded and held clusters | Refused, before the task gate                                                                                                              | Refused                                            | Not available: `--scope-file` and `--hold-file` are refused with `--upstream-url`                                                                                                                                                                                                              |
+| Namespace                  | No rule at the proxy: the namespace rule in `kube-proxy/taskgate/namespacerule.go` has no caller                                           | No rule at the proxy                               | No rule at the proxy; the example's upstream RBAC is `view` in one namespace                                                                                                                                                                                                                   |
+| Task gate                  | Yes ([the gate](../kube-proxy/README.md#the-task-credential-gate))                                                                         | No ([site][site-gaps])                             | No. `k8s-api-proxy` has no gate, and in `kube-proxy` the gate passes a caller admitted in another mode, `jwt` here, whose username is not a key of the identity map                                                                                                                            |
+| Log read rule              | Yes: a pod log read is refused in the profile namespace and the platform namespace                                                         | No                                                 | No. It runs inside the gate and reads the profile namespace from a ServiceAccount username, which an actor does not have                                                                                                                                                                       |
+| The caller's own limits    | For each pod and for all worker pods together, counted by each replica on its own ([worker limits](../kube-proxy/README.md#worker-limits)) | None ([site][site-gaps])                           | For each actor, counted under its `sub` by each replica on its own, by the example's two per-caller flags; no limit for an atespace, or for actors together beyond the shared cap, and none on their streams ([limits for one actor](examples/agent-substrate/README.md#limits-for-one-actor)) |
+| Shared cap                 | 24 requests in flight for each replica, across every caller; streams take no slot                                                          | The same cap                                       | The same default, in its own Deployment                                                                                                                                                                                                                                                        |
+| Response cache             | Shared with every caller                                                                                                                   | Shared with every caller                           | Kept within one atespace (`--partition-by-caller=partition`)                                                                                                                                                                                                                                   |
+
+On all three, `exec`, `attach`, `portforward` and `proxy` are refused, which only `read-write` can
+opt out of. A delete is refused even as a dry run. In every mode the `token`, `binding`,
+`ephemeralcontainers` and `approval` subresources and the token review and access review APIs are
+refused too.
+
+The upstream credential is chosen by the target cluster and never by the caller, so the partition
+gives atespaces no different authority
+([What an admitted actor can do](examples/agent-substrate/README.md#what-an-admitted-actor-can-do)).
+
+Redaction reads nothing of the caller, so it is the same for every caller: the policy paragraph
+under [Reference](#reference) says what is redacted, what is stripped and what is not covered.
+
+### Network boundary
+
+A NetworkPolicy on the proxy's pods names who may connect, and the credential check is the
+boundary where no network plugin enforces it
+([Who reaches the proxy](examples/egress-gateway/README.md#who-reaches-the-proxy)). For profile
+workers it admits the profile namespace as a whole, once the gate is rendered and that namespace is
+fenced. For the shell sandbox and the session pods it admits their pods by label. For actors the
+example's policy admits the egress gateway's pods on port 8443, and the proxy does not verify that
+the peer is the gateway.
+
+### Not guaranteed today
+
+The tables' "No" cells are gaps. These are the ones no cell states.
+
+- No re-check of a stream, for any caller. A credential is checked when a request starts, so a
+  watch or a log follow outlives the token and the task credential it was opened with. A
+  TokenReview's answer and the pod's addresses are reused for ten seconds. The one thing that
+  closes streams is a reload of the identity map that removes a worker
+  ([when the credential is checked](../kube-proxy/README.md#when-the-credential-is-checked)).
+- No gate for a ServiceAccount that another audience admits and the identity map does not name
+  ([who is admitted as a worker](../kube-proxy/README.md#who-is-admitted-as-a-worker)).
+- The log read rule covers the `log` subresource of pods in two namespaces and no other read
+  ([configuration](../kube-proxy/README.md#configuration)).
+- For an actor, `aud` does not say who may call: whoever writes the egress rule chooses the
+  audience. `--jwt-allowed-partitions` is what narrows.
+- No revocation of an actor's token. It is admitted until a minute past its `exp`. A key the
+  issuer removed keeps verifying for up to an hour, the life of a fetched key set, and for up to
+  six hours more while the issuer cannot be reached.
+- No run against a Substrate or AX installation
+  ([the example](examples/agent-substrate/README.md#a-run-against-substrate)).
+
+[site-gaps]: ../docs/site/src/content/docs/reference/security-and-iam.md#each-a2a-session-pod-is-its-own-bus-identity
+
+## Reference
 
 `tokenreview.NewAuthenticator` (`pkg/tokenreview`) is the binary's default `CallerAuthenticator` (`--auth-mode=token-review`): it accepts a bearer token
 that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each TokenReview's answer for ten seconds by default (the allowlist check runs on every request). The audiences should
@@ -28,10 +128,17 @@ no other authenticator admits a ServiceAccount token.
 `jwtauth.NewAuthenticator` (`pkg/jwtauth`, `--auth-mode=jwt` in the binary) is for a platform that
 mints a signed token per sandbox, such as an agent runtime that injects one at its egress gateway. It accepts a bearer
 JWT that names its key (`kid`), verifies against the issuer's JSON Web Key Set fetched over HTTPS
-(RS\*, PS\* or ES\*; never a symmetric algorithm), and carries the configured issuer, one of the
+(an asymmetric algorithm, `RS256` or `ES256` by default; never a symmetric one), and carries the configured issuer, one of the
 configured audiences, and an expiry it has not passed by more than a minute of clock skew. A
 bearer token over 16 KiB is refused before it is parsed, and one whose unverified `iss` is not the
-configured issuer is refused before any key set lookup, so another issuer's tokens cause no fetch. The
+configured issuer is refused before any key set lookup, so another issuer's tokens cause no fetch.
+`RS256` and `ES256` are accepted by default; `Config.SignatureAlgorithms`
+(`--jwt-signature-algorithms` in the binary) names the accepted set instead, from RS\*, PS\* and
+ES\*, so it can narrow the default to one algorithm or name others. A symmetric algorithm (HS\*)
+and `none` cannot be enabled: naming one stops the binary at startup, as do a name not spelled
+exactly (`rs256`), a duplicate and an empty entry (`RS256,`). An empty value is the default set,
+and on the command line it replaces a set environment variable, as for the other `--jwt-*`
+flags. The
 username, UID, groups and partition come from configurable claims (`UsernameClaim`, `UIDClaim`,
 `GroupsClaim`, `PartitionClaim`; the username and UID are `sub` by default). Each is a claim path:
 dots separate the keys of nested JSON objects, and `\.` is a dot inside a key, so
@@ -165,7 +272,7 @@ to judge, and is still a plain error by choice, so a chain can admit the caller 
 
 `upstream.Transport` (`upstream.New`, distinct from `upstream.StaticTransport` below) sends `in-cluster`, and the proxy's `--host-cluster-id` `gke_` cluster, to the API server through the pod's service account. Any other
 `gke_` cluster is reached with the proxy's Google credentials (Workload Identity Federation or
-Application Default Credentials): it describes the cluster through the Container API and picks its
+Application Default Credentials): it describes the cluster through the Container API (sending `Config.UserAgent` when set, validated with `k8sapiproxy.ValidateUserAgentSuffix`) and picks its
 endpoint by rules 1, 2 and 4 of
 [`private-endpoint-selection.md`](../docs/designs/private-endpoint-selection.md) (the private
 endpoint of rule 3 is not chosen yet). A resolved endpoint is reused for ten minutes and a failed
@@ -186,7 +293,7 @@ ends, so a watch or an `exec` session is recorded when it closes. The event hold
 authenticator names them), the
 cluster, the API server's classification of the request, the outcome (`forwarded`,
 `unauthenticated`, `auth_unavailable` when the TokenReview or a key set fetch fails, `refused` with its reason,
-`upstream_error`, `canceled` when the caller gives up, `throttled` when the in-flight cap or a caller's own limit
+`upstream_error` (with the reason `upstream_fail_fast` when the handler answered without a connection attempt), `canceled` when the caller gives up, `throttled` when the in-flight cap or a caller's own limit
 answered 429 (only the caller's limit sets a reason), or `aborted` when a response fails mid-copy otherwise or an upgrade's 101 cannot be
 written), the status, the duration, and the response cache's result when the cache handled the request (a `hit` or `coalesced` request never reached the cluster). An upgraded session that breaks off after its 101 is recorded as
 `forwarded`, because the reverse proxy reports nothing about the stream itself. The handler
@@ -198,25 +305,29 @@ writes each event as one `slog` record, and the reverse proxy's own errors go to
 
 The policy has three modes. `read-only` permits `get`, `list` and `watch` and the discovery
 paths. `read-only-dry-run`, the default and the mode kube-agents runs, also permits `create`,
-`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. Every mode refuses
+`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. A `get`, `list` or
+`watch` request must use `GET` or `HEAD` in every mode. Every mode refuses
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
-since even a dry-run patch can reveal a value. Redaction covers what the Secrets API returns, not
+since even a dry-run patch can reveal a value. For the same reason, `update` and `patch` on
+the Config Connector kinds that hold VM metadata are refused too. Redaction covers what the Secrets API returns, not
 what a workload prints: in `read-write`, a pod that echoes a Secret exposes it through its log.
 To redact, the handler asks the API server for a Secret's metadata only (or the `Table` kubectl
 requests), then rebuilds the Secret the caller asked for with each value replaced by base64 of
-`REDACTED`, and drops any annotation holding a copy of the Secret. Keys come from `managedFields`,
+`REDACTED`, and drops any annotation holding a copy of the Secret. The rest of the metadata, labels
+included, is returned. Keys come from `managedFields`,
 so a Secret whose managers recorded none comes back without `data`; its `type` is not in its
 metadata and is absent unless the caller asked for a `Table`. The handler never receives a value, so
 it cannot tell an empty one from a set one: `kubectl describe secret` prints every key as 8 bytes,
 the placeholder's size, and an empty key looks the same as a populated one. A response the handler
-cannot redact becomes a 502, or on a watch ends the stream with an `ERROR` event.
+cannot redact, or a buffered one over 16 MiB, becomes a 502; on a watch, that or an event over
+4 MiB ends the stream with an `ERROR` event.
 
 `pkg/k8sapiproxy/cache.go` provides an optional HTTP response cache (`CacheConfig`, `CacheStore`,
 `CacheStatsProvider`, and the default `MemoryCacheStore`). By default, `cmd/k8s-api-proxy` enables a
 64 MiB in-memory cache (`--cache-max-bytes` / `KUBE_PROXY_CACHE_MAX_BYTES`; `0` disables the cache)
-with a 2 MiB per-entry limit (`--cache-max-entry-bytes` / `KUBE_PROXY_CACHE_MAX_ENTRY_BYTES`), a `0s`
+with a 4 MiB per-entry limit (`--cache-max-entry-bytes` / `KUBE_PROXY_CACHE_MAX_ENTRY_BYTES`), a `0s`
 default TTL for resource `get` and `list` responses (`DefaultResourceCacheTTL`, configured via
 `--cache-resource-ttl` / `KUBE_PROXY_CACHE_RESOURCE_TTL`), and a `30s` default TTL for discovery
 responses (`DefaultDiscoveryCacheTTL`, configured via `--cache-discovery-ttl` /
@@ -227,7 +338,7 @@ in-flight resource `GET` and `LIST` requests without post-flight storage across 
 (`sessionAffinity`); invalidation is per replica, so a shared `CacheStore` alone keeps stale entries.
 Health and metrics discovery paths (`/healthz`, `/livez`, `/readyz`, `/metrics`), watches,
 subresources, and dry-run writes are never cached. Concurrent cache misses coalesce into one
-upstream request, `Secret` payloads are redacted before cache storage, non-dry-run mutations and
+upstream request, `Secret` payloads and Config Connector node metadata are redacted before cache storage, non-dry-run mutations and
 `401`/`403` responses invalidate the affected resource scope, and responses carry RFC 9211
 `Cache-Status` and `Age` headers while honoring RFC 9111 `Cache-Control` directives. Cache lookups,
 evictions, byte size, and entry count are exported on the metrics listener as
@@ -240,6 +351,73 @@ over it is answered `429 Too Many Requests` with `Retry-After: 1`, which client-
 `kubectl`, waits out and retries up to ten times. A watch and the `log`, `exec`, `attach`,
 `portforward` and `proxy` subresources stay open for as long as the caller follows them, and take
 no slot.
+
+A cluster that cannot be reached can fill those slots, each request waiting for a connection
+attempt of its own to fail. The handler can answer for such a cluster instead. This is off by
+default: `--connect-failure-ttl` (`Config.ConnectFailureTTL`) turns it on with the length of the
+window, and `5s` is a reasonable one.
+
+| Flag                    | Environment variable             | Meaning                                                                                                                                                                                                                                                                                         |
+| ----------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--connect-failure-ttl` | `KUBE_PROXY_CONNECT_FAILURE_TTL` | The window, a duration with its unit (`5s`, not `5`). `0`, the default, is off, and so is a zero `Config.ConnectFailureTTL`. A negative value stops the binary at startup; the library reads a negative `Config` field as off. A variable that does not parse logs a warning and leaves it off. |
+
+Turned on, it works like this. When the upstream fails to connect to a cluster twice, the second
+attempt begun after the first was seen to fail, within a minute of it, and with no sign from
+that cluster between the two, the handler answers the cluster's requests with the same `502`
+and without calling the upstream. A sign is a response of any status or a newly established
+connection. A failure to connect is a name that does not resolve, a dial that is refused or
+times out, a TLS handshake that fails or times out, or an outbound proxy that refuses the
+tunnel. Nothing else counts: not a response, nor a connection that broke after it was
+established, a failed endpoint resolution, a missing upstream credential, or a request whose
+caller left. Attempts that fail together count once, a failure of an attempt that began before
+the cluster's last sign is ignored, and so is the failed dial of an upgrade (`exec`, `attach`,
+`port-forward`), which dials a connection of its own each time and so says nothing about the
+pooled connections reads use. No response is replayed, so a `401` or `403` is never answered
+from it.
+
+The window lasts the configured time. Then one request, the probe, is forwarded, and every other
+request for the cluster, an upgrade included, is still answered at once until a probe gives a
+sign or ends; a probe that has given none for a whole window is joined by a second. A sign from
+the cluster, to a probe or to a request forwarded earlier, ends the window; a probe that fails
+to connect starts the next one; a probe that ends any other way hands the probe to the next
+request. No other failure seen while a window is open lengthens it, the late failure of a
+probe that a second one replaced included, and a probe is admitted at most one window after the
+one before. So a cluster that came back is refused for less than two windows plus the time a
+probe takes to connect. An answer given this way is audited as
+`upstream_error` with `rejection_reason` `upstream_fail_fast` and counted in
+`kubeagents_kube_proxy_upstream_fail_fast_total`; an attempt that failed is an `upstream_error`
+with no reason.
+
+What turning it on trades, and where it does not help:
+
+- A short failure of something that is not the cluster, such as an egress proxy or a resolver,
+  fails connections to every cluster behind it. Each of those clusters is then refused for up to
+  a window after the proxy or resolver recovers, where without this the next request succeeds.
+- It engages only when attempts fail. A caller that gives up before the 30-second dial timeout
+  leaves nothing counted, so a cluster that drops packets, met by callers with short deadlines,
+  never opens a window. The response cache is such a caller: a `get` or `list` it fetches has a
+  60-second deadline that starts before the dial, so behind an outbound proxy that leaves
+  `CONNECT` unanswered, where an error would count, the fetch ends on its deadline and is not
+  counted. A cluster like that, met only by cached reads, never opens a window.
+- The count is kept per cluster and caller partition in each replica, so every replica needs two
+  failed attempts of its own. Up to 4096 cluster and partition pairs are tracked per replica,
+  each for up to about two minutes after it last failed (the count lasts a minute, and stale
+  ones are dropped at most once a minute, on a request); a pair past that is never answered
+  for.
+- The requests already connecting when the window opens each wait out their own attempt, and a
+  cluster that accepts connections and then answers slowly is not covered.
+- The connect timeouts are unchanged: `pkg/upstream` dials with the 30-second timeout of
+  client-go and `net/http` and their 10-second TLS handshake timeout, a connection
+  `StaticConfig.CAFile` (`--upstream-ca-file`) verifies is dialled by `certreload` with the same
+  two values, and no transport has a response-header timeout, because a large list can take tens
+  of seconds to its first byte. Behind an outbound proxy (`HTTPS_PROXY`) the dial timeout covers
+  only the TCP connection to the proxy: the wait for the proxy's answer to `CONNECT` is bounded
+  by `net/http`'s own one minute, so a request to a dead cluster can hold a slot that long.
+
+A custom `UpstreamTransport` takes part by returning an `*UpstreamConnectError`, which
+`RoundTripUpstream` does for one built on `net/http`. Off, `RoundTripUpstream` is a plain round
+trip and the handler keeps no state and forwards as if none of this existed; the counter
+`kubeagents_kube_proxy_upstream_fail_fast_total` is still exported, at `0`.
 
 Gauges on the metrics listener show how full the proxy is.
 `kubeagents_kube_proxy_in_flight_slots_in_use` is the shared slots held right now and
@@ -293,8 +471,12 @@ request answered from the response cache, or joined to another caller's fetch, c
 other, as it does for the shared cap.
 
 A caller's own limits are counted under `CallerLimits.Key`, which is the username unless the func
-sets it; the partition is not part of it. With the default, pods that share a ServiceAccount share
-its limits, and an embedder that wants a count per pod puts the pod in the key. Under
+sets it. With the default, pods that share a ServiceAccount share
+its limits, and an embedder that wants a count per pod puts the pod in the key. The username is
+whatever the authenticator named: the ServiceAccount's username in `token-review`, a token's `sub` or `--jwt-username-claim` in `jwt` mode, the
+certificate's name in `mtls`, the username header in `requestheader`. The caller's address, UID
+and partition play no part, so callers that all arrive from one gateway address are each counted
+on their own, and a group per partition is an embedder's to set. Under
 `--auth-mode=none` every caller is `unauthenticated`, so the flags' limits are then one more
 shared cap. Each replica counts for itself. Set an in-flight limit well under `--max-in-flight`,
 and know what a low one costs: against an API server without aggregated discovery a cold `kubectl`
@@ -376,13 +558,42 @@ func main() {
 ```
 
 `Options.Authorize` and `Options.ExtraCallerHeaders` become the `Config` fields of the same names,
+`Options.UserAgentSuffix` becomes `Config.UserAgentSuffix` (and is also sent on the server's own
+Container API discovery, WIF/IAM token exchange, and host-cluster API requests),
 and `Options.Version` is what `--version` and the startup log report after the name
-`k8s-api-proxy`.
+`k8s-api-proxy`. `Config.UserAgentSuffix` appends a space-separated suffix (without duplicating it when already
+present at whitespace boundaries) to each forwarded request's outbound `User-Agent` after header
+sanitization (or sets `User-Agent` when the caller sent none or named it in `Connection`),
+preserving the caller's leading product token and leaving `AuditEvent.UserAgent` unchanged; a value
+over 128 bytes, with leading/trailing spaces, or with non-printable or non-ASCII bytes
+(`ValidateUserAgentSuffix`) is a startup error. This `User-Agent` stamping is for metrics-only
+attribution and is not an authorization signal (a caller can supply its own suffix segment, which
+deduplication preserves).
 
 `Options.CallerLimits` is `Config.CallerLimits` for an embedder that limits some callers and not
 others. The two per-caller flags stay the limits of a caller it does not answer for: a
 `MaxInFlight` or `MaxLongRunning` it returns as zero takes the flag's value, and a negative one is
 no limit for that caller whatever the flag says. Its key and group fields are used as returned.
+
+`Options.Streams` is `Config.Streams`: a `k8sapiproxy.Streams` the embedder creates with
+`NewStreams` and keeps. The handler registers every long-running request it forwards in it, by
+caller: a `watch`, any pod log read, and the `exec`, `attach`, `port-forward` and `proxy`
+subresources. A caller is authenticated once, when its request arrives, so a stream opened before
+the caller lost access otherwise runs until it ends by itself. `Streams.Close(match)` ends every
+tracked stream whose caller `match` reports true. A watch or log follow stops at the upstream, and
+an upgraded connection is closed. The audit event records the stream as `canceled`, with
+`k8sapiproxy.ErrStreamClosed` as its error. A `Close` also reaches a request that was already
+authenticated but not yet tracked when it ran: that request is refused with a 401 before it reaches
+the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
+then closes keeps no stream, however its request raced the revocation. A tracked stream that a
+`Close` ends before the upstream has answered gets the same 401, audited as `canceled`. `match`
+runs under the `Streams` lock and must not call back into it. A `match` that panics fails the `Close` and each pending request it is then called for, and no other request: the lock is released, and streams the `Close` had already matched are still ended. Requests that aren't long-running are never tracked.
+Nil tracks nothing, which is what the stock binary does.
+
+`Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
+endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`:
+one reusing a metric name the server exports, or an unchecked one whose `Describe` sends nothing,
+since a clash it hid would fail every scrape, the server's own metrics included.
 
 `Options.AudienceCallers` maps a TokenReview audience to the caller usernames admitted for it, and
 adds those entries to the audiences the flags and the environment configure. A caller admitted this
@@ -410,7 +621,8 @@ on `pods` in the caller's namespace. The audiences themselves are fixed at start
 Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
 that a caller is admitted for one audience is checked on every request instead of at startup: a
 caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
-reloadable set admits is refused for a reloadable audience. An empty set admits no one.
+reloadable set admits is refused for a reloadable audience. An empty set admits no one. So does one
+set bound to two reloadable audiences: each audience's check finds the caller in the other's set.
 
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
@@ -428,7 +640,9 @@ starts nothing.
 
 Each kube-agents GitHub Release attaches the binary for Linux and macOS on amd64 and arm64
 (`k8s-api-proxy_<X.Y.Z>_<os>_<arch>.tar.gz`), for running the proxy outside a cluster; verify an
-archive against the release's signed `checksums.txt`. `k8s-api-proxy --version` prints the release an
+archive against the release's signed `checksums.txt`. Its `licenses/` directory holds the licenses of the
+third-party Go modules compiled into the binary; archives from releases before the directory was
+added have none. `k8s-api-proxy --version` prints the release an
 archive was built for; an image prints the commit it was built from, and a local build
 prints `dev`. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
 it carry none.
@@ -437,12 +651,10 @@ Two container images hold the proxy, and they are not the same binary:
 
 - `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
   describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
-  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
-  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
-  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
-  asset on the release. A release without it has no image of this name, which covers releases cut
-  before the image joined the release and later patches on those lines. Until a release ships it,
-  pin a commit SHA tag.
+  [examples](examples/) do. A kube-agents release that ships it tags it `X.Y.Z`, signed with
+  Cosign, and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that asset on the
+  release; `latest` is the newest release. A release without it has no image of this name, which
+  covers releases cut before the image joined the release and later patches on those lines.
 - `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
   [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
   credential gate linked in, and is not meant for use outside an install.
@@ -513,19 +725,20 @@ A flag of an authenticator that is not listed (`--jwt-*` without `jwt`; `--allow
 session variables without `token-review`) stops the proxy at startup instead of being ignored.
 Values are trimmed, and a whitespace-only value is unset.
 
-| Flag                        | Environment variable                 | Meaning                                                                                                            |
-| --------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `--jwt-issuer`              | `KUBE_PROXY_JWT_ISSUER`              | The `iss` a token must carry. Required.                                                                            |
-| `--jwt-jwks-url`            | `KUBE_PROXY_JWT_JWKS_URL`            | The key set's `https://` URL. Optional when the issuer is an `https://` URL (discovery).                           |
-| `--jwt-audiences`           | `KUBE_PROXY_JWT_AUDIENCES`           | Comma-separated `aud` values accepted. At least one is required.                                                   |
-| `--jwt-username-claim`      | `KUBE_PROXY_JWT_USERNAME_CLAIM`      | Claim path of the username; `sub` when empty.                                                                      |
-| `--jwt-uid-claim`           | `KUBE_PROXY_JWT_UID_CLAIM`           | Claim path of the UID; `sub` when empty.                                                                           |
-| `--jwt-groups-claim`        | `KUBE_PROXY_JWT_GROUPS_CLAIM`        | Claim path of the groups, a string or a list of strings.                                                           |
-| `--jwt-partition-claim`     | `KUBE_PROXY_JWT_PARTITION_CLAIM`     | Claim path of the caller's partition; a token without it is refused.                                               |
-| `--jwt-required-sub-prefix` | `KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX` | Prefix the token's `sub` must start with.                                                                          |
-| `--jwt-allowed-partitions`  | `KUBE_PROXY_JWT_ALLOWED_PARTITIONS`  | Comma-separated partitions admitted; needs `--jwt-partition-claim`. Only separators is an error.                   |
-| `--jwt-ca-file`             | `KUBE_PROXY_JWT_CA_FILE`             | PEM bundle of the roots the issuer's server is verified against (`Config.CAFile`).                                 |
-| `--partition-by-caller`     | `KUBE_PROXY_PARTITION_BY_CALLER`     | `none` (default), `partition` or `username`: what `Config.CallerPartition` separates by. Passed empty is an error. |
+| Flag                         | Environment variable                  | Meaning                                                                                                                                                      |
+| ---------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--jwt-issuer`               | `KUBE_PROXY_JWT_ISSUER`               | The `iss` a token must carry. Required.                                                                                                                      |
+| `--jwt-jwks-url`             | `KUBE_PROXY_JWT_JWKS_URL`             | The key set's `https://` URL. Optional when the issuer is an `https://` URL (discovery).                                                                     |
+| `--jwt-audiences`            | `KUBE_PROXY_JWT_AUDIENCES`            | Comma-separated `aud` values accepted. At least one is required.                                                                                             |
+| `--jwt-username-claim`       | `KUBE_PROXY_JWT_USERNAME_CLAIM`       | Claim path of the username; `sub` when empty.                                                                                                                |
+| `--jwt-uid-claim`            | `KUBE_PROXY_JWT_UID_CLAIM`            | Claim path of the UID; `sub` when empty.                                                                                                                     |
+| `--jwt-groups-claim`         | `KUBE_PROXY_JWT_GROUPS_CLAIM`         | Claim path of the groups, a string or a list of strings.                                                                                                     |
+| `--jwt-partition-claim`      | `KUBE_PROXY_JWT_PARTITION_CLAIM`      | Claim path of the caller's partition; a token without it is refused.                                                                                         |
+| `--jwt-required-sub-prefix`  | `KUBE_PROXY_JWT_REQUIRED_SUB_PREFIX`  | Prefix the token's `sub` must start with.                                                                                                                    |
+| `--jwt-allowed-partitions`   | `KUBE_PROXY_JWT_ALLOWED_PARTITIONS`   | Comma-separated partitions admitted; needs `--jwt-partition-claim`. Only separators is an error.                                                             |
+| `--jwt-ca-file`              | `KUBE_PROXY_JWT_CA_FILE`              | PEM bundle of the roots the issuer's server is verified against (`Config.CAFile`).                                                                           |
+| `--jwt-signature-algorithms` | `KUBE_PROXY_JWT_SIGNATURE_ALGORITHMS` | Comma-separated RS\*, PS\* or ES\* names, exact case; `RS256`, `ES256` when empty. HS\*, `none`, an unknown name, a duplicate or an empty entry is an error. |
+| `--partition-by-caller`      | `KUBE_PROXY_PARTITION_BY_CALLER`      | `none` (default), `partition` or `username`: what `Config.CallerPartition` separates by. Passed empty is an error.                                           |
 
 A list of `token-review` and `jwt` tries them in order and admits the caller the first one accepts;
 with `mtls` or `requestheader` also listed, that holds for a request whose connection presented no
@@ -703,7 +916,7 @@ The proxy stops at startup, naming the flag, when:
 - `--partition-by-caller` is `partition` or `username` in a combination the paragraph above
   refuses.
 
-[`examples/`](examples/) holds two reference deployments for a sandbox runtime outside
+[`examples/`](examples/) holds three reference deployments for a sandbox runtime outside
 kube-agents. In [`examples/egress-gateway/`](examples/egress-gateway/), one Deployment serves every
 tenant: the runtime's egress gateway injects a signed token per sandbox, the proxy verifies it with
 `--auth-mode=jwt` and separates tenants in its cache with `--partition-by-caller=partition`, and
@@ -712,10 +925,17 @@ the gateway rule share, and the NetworkPolicy that admits the gateway's pods; it
 `requestheader` flags for a gateway that authenticates with its own certificate instead. In
 [`examples/local-bridge/`](examples/local-bridge/), one process per sandbox listens on loopback
 with `--auth-mode=none` and forwards to a local `--upstream-url`.
-`pkg/proxyserver/examples_test.go` builds the binary's handler from the container `args` in the
-manifests, from the fenced flag blocks in the two example READMEs and from the two command
-blocks above, so an unknown flag or a refused combination there fails the module's tests; flags
-named in prose are not checked.
+[`examples/agent-substrate/`](examples/agent-substrate/) is the egress gateway deployment for one
+runtime, Agent Substrate (and AX on it): the `--jwt-*` flags that match its actor token, the
+egress rule that injects it and the two per-caller limits, counted per actor. `pkg/proxyserver/agent_substrate_test.go` and `agent_substrate_limits_test.go` beside it check it:
+they send the handler built from that manifest's `args` the tokens Substrate documents, hold one
+actor at its in-flight limit while others are served, and hold the README's list of caller and
+limit arguments, the AX Gateway's atespace and the manifest's RBAC, ServiceAccount, ports, probes,
+selectors and issuer trust bundle to what the example states.
+`pkg/proxyserver/examples_test.go` builds the binary's handler from the container `args` in every
+manifest under `examples/`, from the fenced flag blocks in `examples/egress-gateway/README.md` and
+`examples/local-bridge/README.md` and from the two command blocks above, so an unknown flag or a
+refused combination there fails the module's tests; flags named in prose are not checked.
 
 It is a self-contained Go module. Run its checks from this directory:
 
@@ -725,18 +945,19 @@ go vet ./...
 go test -race ./...
 ```
 
-`k8sapiproxy-test.yml` runs those and gosec, built from `k8s-operator/go.mod`'s pin (this module
+`k8sapiproxy-test.yml` runs those and gosec, built from `hack/gosec/go.mod`'s pin (this module
 declares none); `make gosec` at the repository root runs the same scan over this module.
 
-Every kube-agents release `X.Y.Z` tags this module `k8s-api-proxy/vX.Y.Z` at the release commit,
+A kube-agents release `X.Y.Z` below `1.0.0` tags this module `k8s-api-proxy/vX.Y.Z` at the release commit,
 so a program can embed the handler with its own authenticator, upstream transport and audit sink:
 
 ```bash
-go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
+go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @v0.Y.Z
 ```
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
-`AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList` and `pkg/mtlsauth` may change in any release. The version moves with every
-kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
-module until the module's own versioning is decided.
+`AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `UpstreamConnectError`, `RoundTripUpstream`, `WithConnectFailures`, `AuditSink`, `CacheStore`,
+`AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `jwtauth.ParseSignatureAlgorithm`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. A kube-agents release below
+`1.0.0` tags the module with that release's version, whether or not this module changed; a release
+at `1.0.0` or later tags no module until the module's own versioning is decided, so `@latest` then
+resolves to the highest `v0` tag.

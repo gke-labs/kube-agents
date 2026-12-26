@@ -59,9 +59,16 @@
 {{- /*
   openai_compatible: any server speaking the OpenAI chat-completions API. Nothing
   about it has a default: the model is whatever the server serves, and the address
-  is the user's. The CA bundle, when named, is mounted below and trusted for this
-  endpoint only (ssl_verify on its model entries), never process-wide, so the
-  public roots every other upstream needs stay as they are.
+  is the user's. The CA bundle, when named, is mounted below and set as
+  ssl_verify on its model entries, which the chat route reads and which replaces
+  the public roots for this endpoint only.
+  With openaiCompatible.trustCAProcessWide (off by default) it is also appended
+  to the gateway's combined trust file (outbound-ca-trust, SSL_CERT_FILE) beside
+  the public roots. That is for LiteLLM's Gemini-native routes (generateContent,
+  which core-agent calls): their adapter forwards no ssl_verify, so they verify
+  against the process-wide file alone (#8637), and core-agent can't reach a
+  private-CA server with it off. Turned on, the bundle is trusted for every
+  upstream the gateway calls, not only this endpoint.
 */}}
 {{- $openaiCompatible := .Values.litellm.openaiCompatible | default dict }}
 {{- $openaiCompatibleCA := $openaiCompatible.caBundleSecretRef | default dict }}
@@ -75,6 +82,9 @@
 {{- /* Resolved here so a URL the egress rule cannot be derived from fails with the rest. */}}
 {{- with include "kube-agents.openaiCompatibleEgress" . }}
 {{- $openaiCompatibleEgress = fromJson . }}
+{{- end }}
+{{- if and $openaiCompatible.trustCAProcessWide (empty $openaiCompatibleCA.name) }}
+{{- fail "litellm.openaiCompatible.trustCAProcessWide is true but caBundleSecretRef.name is empty: there is no CA bundle to trust. Name the Secret, or leave trustCAProcessWide false." }}
 {{- end }}
 {{- if and $openaiCompatibleCA.name (empty $openaiCompatibleCA.key) }}
 {{- fail (printf "litellm.openaiCompatible.caBundleSecretRef.name is %q but caBundleSecretRef.key is empty: name the Secret key that holds the PEM bundle (ca.crt by convention)." $openaiCompatibleCA.name) }}
@@ -93,8 +103,24 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /*
+  The gateway's combined trust file: the image's public roots, then the proxy's
+  bundle (platformAgent.proxy.caBundleRef) and the openai_compatible server's
+  (above, only with trustCAProcessWide), whichever are set. Empty when neither
+  is, and nothing about it renders.
+*/}}
+{{- $openaiCompatibleCAFile := "" }}
+{{- if and (eq $provider "openai_compatible") $openaiCompatibleCA.name $openaiCompatible.trustCAProcessWide }}
+{{- $openaiCompatibleCAFile = printf "%s/%s" $openaiCompatibleCADir $openaiCompatibleCA.key }}
+{{- end }}
+{{- $outboundCARef := include "kube-agents.outboundCABundle" . }}
+{{- $combinedTrust := or $outboundCARef $openaiCompatibleCAFile }}
 {{- $redaction := .Values.litellm.redaction | default dict }}
-{{- $redactionEnabled := $redaction.enabled | default false }}
+{{- /*
+  On unless the operator sets it false (#8467). hasKey, not `default`:
+  `default` treats an explicit false as empty and would turn it back on.
+*/}}
+{{- $redactionEnabled := ternary $redaction.enabled true (hasKey $redaction "enabled") }}
 {{- /*
   The redaction rule file and the two Python modules that consume it, rendered
   only when the feature is on, so with it off the ConfigMap and the checksum
@@ -106,6 +132,7 @@
 {{- $redactionConfig := "" }}
 {{- $redactorSource := "" }}
 {{- $redactionCallbackSource := "" }}
+{{- $traceRedactionConfig := "" }}
 {{- if $redactionEnabled }}
 {{- $ip := $redaction.ip | default dict }}
 {{- /*
@@ -116,7 +143,17 @@
 {{- if and (hasKey $ip "action") (not (kindIs "string" $ip.action)) }}
 {{- fail (printf "litellm.redaction.ip.action must be a string, got %v; YAML reads a bare off/yes/no as a boolean, so quote it: action: \"off\"" $ip.action) }}
 {{- end }}
-{{- $ipAction := $ip.action | default "pseudonym" }}
+{{- /*
+  Unset follows how redaction got switched on (#8467). With enabled left at
+  the chart default it means "off": the request hook and the agent pod's rule
+  file redact credential patterns only, and the trace log keeps
+  pseudonymising IPs through $traceRedactionConfig below, as it did before
+  the default changed. With enabled set true explicitly it means "pseudonym",
+  what an install that opted in got before the default changed. An explicit
+  ip.action always wins.
+*/}}
+{{- $ipDefaultOff := and (not (hasKey $ip "action")) (not (hasKey $redaction "enabled")) }}
+{{- $ipAction := $ip.action | default (ternary "off" "pseudonym" $ipDefaultOff) }}
 {{- if not (has $ipAction (list "mask" "pseudonym" "off")) }}
 {{- fail (printf "litellm.redaction.ip.action %q is not one of mask, pseudonym, off" $ipAction) }}
 {{- end }}
@@ -145,6 +182,9 @@
 {{- end }}
 {{- end }}
 {{- $redactionConfig = toYaml (dict "ip" (dict "action" $ipAction "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
+{{- if $ipDefaultOff }}
+{{- $traceRedactionConfig = toYaml (dict "ip" (dict "action" "pseudonym" "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
+{{- end }}
 {{- $redactorSource = .Files.Get "files/redactor.py" }}
 {{- $redactionCallbackSource = .Files.Get "files/litellm_redaction_callback.py" }}
 {{- if or (empty $redactorSource) (empty $redactionCallbackSource) }}
@@ -158,7 +198,7 @@
   path relative to the config directory, which is why its two files are
   mounted beside config.yaml below.
 */}}
-{{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") .Values.litellm.otel }}
+{{- $callbackList := ternary (list "otel" "prometheus") (list "prometheus") (.Values.litellm.otel | default false) }}
 {{- /*
   The thinking-replay hook runs on every install: it acts only on a request
   bound for a Gemini model, and leaves every other model's request as sent.
@@ -180,6 +220,18 @@
 {{- fail "the chart's files/litellm_cache_control_strip_callback.py is missing" }}
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_cache_control_strip_callback.proxy_handler_instance" }}
+{{- /*
+  The call log runs on every install too: a started line per attempt and a
+  finished line per call, with LiteLLM's call ID (a UUID), timings, status and
+  finish reason; never a body, a header or a model name. A model call the
+  worker logged (its gatewayCallId) can be traced here.
+  Its header and tests/test_litellm_call_log.py say what a line may hold.
+*/}}
+{{- $callLogSource := .Files.Get "files/litellm_call_log_callback.py" }}
+{{- if empty $callLogSource }}
+{{- fail "the chart's files/litellm_call_log_callback.py is missing" }}
+{{- end }}
+{{- $callbackList = append $callbackList "litellm_call_log_callback.proxy_handler_instance" }}
 {{- /*
   The caller-auth hook, which general_settings.custom_auth names (the config
   helper in _helpers.tpl). Not a callback: LiteLLM awaits it on every
@@ -264,6 +316,9 @@
 {{- $traceLogEnabled := default false .Values.litellm.traceLogEnabled }}
 {{- $traceLogPath := .Values.litellm.traceLogPath | default "/tmp/litellm_traces.jsonl" }}
 {{- $traceLogSource := "" }}
+{{- if not $traceLogEnabled }}
+{{- $traceRedactionConfig = "" }}
+{{- end }}
 {{- if $traceLogEnabled }}
 {{- /*
   Normalise, then compare: a path that clean rewrites (a `.` or `..`
@@ -309,9 +364,13 @@
   edit to config.yaml does. With redaction or trace logging off their extras
   are empty strings, as are the OAuth2 and session-affinity hooks' sources
   while those hooks are not shipped. The slot count reaches the pod as an env
-  var, which rolls it by itself.
+  var, which rolls it by itself. Each file is one line, its ConfigMap key and
+  its sha256, so no byte can pass from one file to the next without moving
+  the checksum; the replay proxy rebuilds this from the mounted files and
+  trusts them only when it matches (hack/replay-proxy/litellm_key.py,
+  chart_checksum).
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "config.yaml %s\nlitellm_thinking_replay_callback.py %s\nlitellm_cache_control_strip_callback.py %s\nlitellm_call_log_callback.py %s\nlitellm_caller_auth.py %s\nredaction.yaml %s\ntrace-redaction.yaml %s\nredactor.py %s\nlitellm_redaction_callback.py %s\nlitellm_oauth2_callback.py %s\nllm_trace_logger.py %s\nlitellm_session_affinity_callback.py %s\n" (sha256sum $config) (sha256sum $thinkingReplaySource) (sha256sum $cacheControlStripSource) (sha256sum $callLogSource) (sha256sum $callerAuthSource) (sha256sum $redactionConfig) (sha256sum $traceRedactionConfig) (sha256sum $redactorSource) (sha256sum $redactionCallbackSource) (sha256sum $oauthHookSource) (sha256sum $traceLogSource) (sha256sum $sessionAffinitySource) }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -337,11 +396,17 @@ data:
     {{- $thinkingReplaySource | nindent 4 }}
   litellm_cache_control_strip_callback.py: |
     {{- $cacheControlStripSource | nindent 4 }}
+  litellm_call_log_callback.py: |
+    {{- $callLogSource | nindent 4 }}
   litellm_caller_auth.py: |
     {{- $callerAuthSource | nindent 4 }}
   {{- if $redactionEnabled }}
   redaction.yaml: |
     {{- $redactionConfig | nindent 4 }}
+  {{- if $traceRedactionConfig }}
+  trace-redaction.yaml: |
+    {{- $traceRedactionConfig | nindent 4 }}
+  {{- end }}
   redactor.py: |
     {{- $redactorSource | nindent 4 }}
   litellm_redaction_callback.py: |
@@ -435,6 +500,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replicaCount "selectorLabels" "app: litellm")) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.litellm) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- /* Point at "default" when not on vertex_ai: omitting the field lets
              Helm's three-way merge drop serviceAccountName on a switch away from
              vertex_ai while Kubernetes back-fills it from the deprecated
@@ -468,21 +536,25 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      {{- if include "kube-agents.outboundCABundle" . }}
+      {{- if $combinedTrust }}
       initContainers:
-        # Writes the image's own CA bundle followed by the proxy's into one
-        # file, on a volume the gateway mounts read-only. Naming the proxy's
-        # bundle alone in SSL_CERT_FILE would replace the public roots, and
-        # the root filesystem is read-only. A missing bundle (the Secret is
-        # optional) leaves the public roots alone in the file and says so in
-        # this container's log; model calls through the proxy then fail on its
-        # certificate.
+        # Writes the image's own CA bundle followed by the proxy's and the
+        # openai_compatible server's (only with trustCAProcessWide), whichever
+        # are set, into one file, on a volume the gateway mounts read-only.
+        # Naming a private bundle alone in SSL_CERT_FILE would replace the
+        # public roots, and the root filesystem is read-only. A missing proxy bundle (that Secret is optional) leaves
+        # it out of the file and says so in this container's log; model calls
+        # through the proxy then fail on its certificate.
         - name: outbound-ca-trust
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           command:
             - sh
             - -c
+            {{- if not $openaiCompatibleCAFile }}
+            {{- /* The proxy's bundle alone: the operator's script and arguments
+                   (outboundCAInitScript), which tests/test_chart_outbound_ca_bundle.py
+                   holds the same, and the render this had before #8637. */}}
             - |
               set -eu
               cat "$1" > "$3"
@@ -496,6 +568,32 @@ spec:
             - /etc/ssl/certs/ca-certificates.crt
             - /etc/kube-agents/outbound-ca/ca.crt
             - /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            {{- else }}
+            {{- /* With the openai_compatible server's bundle: the file to write,
+                   the image's bundle, then each private bundle in turn, the
+                   proxy's when it is set and the server's. */}}
+            - |
+              set -eu
+              out=$1
+              shift
+              cat "$1" > "$out"
+              shift
+              for bundle in "$@"; do
+                if [ -s "$bundle" ]; then
+                  echo >> "$out"
+                  cat "$bundle" >> "$out"
+                else
+                  echo "outbound-ca-trust: $bundle is missing or empty; left out of the trust file" >&2
+                fi
+              done
+            - outbound-ca-trust
+            - /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
+            - /etc/ssl/certs/ca-certificates.crt
+            {{- if $outboundCARef }}
+            - /etc/kube-agents/outbound-ca/ca.crt
+            {{- end }}
+            - {{ $openaiCompatibleCAFile | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -510,15 +608,22 @@ spec:
               cpu: 10m
               memory: 32Mi
           volumeMounts:
+            {{- if $outboundCARef }}
             - name: outbound-ca
               mountPath: /etc/kube-agents/outbound-ca
               readOnly: true
+            {{- end }}
+            {{- if $openaiCompatibleCAFile }}
+            - name: openai-compatible-ca
+              mountPath: {{ $openaiCompatibleCADir }}
+              readOnly: true
+            {{- end }}
             - name: outbound-ca-trust
               mountPath: /etc/kube-agents/outbound-ca-trust
       {{- end }}
       containers:
         - name: litellm-container
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           args: ["--config", "/app/config.yaml", "--port", "8080"]
           securityContext:
@@ -551,13 +656,16 @@ spec:
             {{- with include "kube-agents.litellmProxyEnv" . }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- if include "kube-agents.outboundCABundle" . }}
-            # The proxy's CA bundle (platformAgent.proxy.caBundleRef), beside
-            # the public roots: the one file the outbound-ca-trust init
-            # container writes. Both names, measured in this image: httpx,
-            # aiohttp and the completion calls read SSL_CERT_FILE, which the
-            # image itself sets to its own bundle; requests, which google-auth
-            # uses, reads REQUESTS_CA_BUNDLE only.
+            {{- if $combinedTrust }}
+            # The proxy's CA bundle (platformAgent.proxy.caBundleRef) and the
+            # openai_compatible server's (only with trustCAProcessWide), beside
+            # the public roots: the one file the outbound-ca-trust init container
+            # writes. Both names, measured in this image: httpx, aiohttp and the
+            # completion calls read SSL_CERT_FILE, which the image itself sets
+            # to its own bundle;
+            # requests, which google-auth uses, reads REQUESTS_CA_BUNDLE only.
+            # LiteLLM's generateContent routes reach the server through this
+            # file, not ssl_verify (#8637), so only with trustCAProcessWide.
             - name: SSL_CERT_FILE
               value: /etc/kube-agents/outbound-ca-trust/ca-bundle.pem
             - name: REQUESTS_CA_BUNDLE
@@ -657,6 +765,12 @@ spec:
             - name: KUBE_AGENTS_REDACTION_CONFIG
               value: /app/redaction.yaml
             {{- end }}
+            {{- if $traceRedactionConfig }}
+            # The trace log's own rule file: the request hook's rules with IP
+            # literals still pseudonymised, while ip.action is unset.
+            - name: KUBE_AGENTS_TRACE_REDACTION_CONFIG
+              value: /app/trace-redaction.yaml
+            {{- end }}
             {{- if or $redactionEnabled $traceLogEnabled }}
             # Salts the [rule:<hex>] pseudonyms. Optional: without it the
             # redactor warns and uses a per-pod salt, so tokens still redact
@@ -730,6 +844,9 @@ spec:
               mountPath: /app/litellm_cache_control_strip_callback.py
               subPath: litellm_cache_control_strip_callback.py
             - name: config-volume
+              mountPath: /app/litellm_call_log_callback.py
+              subPath: litellm_call_log_callback.py
+            - name: config-volume
               mountPath: /app/litellm_caller_auth.py
               subPath: litellm_caller_auth.py
             - name: caller-keys
@@ -758,6 +875,11 @@ spec:
             - name: config-volume
               mountPath: /app/litellm_redaction_callback.py
               subPath: litellm_redaction_callback.py
+            {{- if $traceRedactionConfig }}
+            - name: config-volume
+              mountPath: /app/trace-redaction.yaml
+              subPath: trace-redaction.yaml
+            {{- end }}
             {{- else if $traceLogEnabled }}
             - name: config-volume
               mountPath: /app/redactor.py
@@ -777,7 +899,7 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
-            {{- if include "kube-agents.outboundCABundle" . }}
+            {{- if $combinedTrust }}
             - name: outbound-ca-trust
               mountPath: /etc/kube-agents/outbound-ca-trust
               readOnly: true
@@ -825,6 +947,8 @@ spec:
             items:
               - key: {{ $outboundCA.key | quote }}
                 path: ca.crt
+        {{- end }}
+        {{- if $combinedTrust }}
         - name: outbound-ca-trust
           emptyDir:
             sizeLimit: 8Mi
@@ -875,26 +999,40 @@ spec:
   ephemeral storage from the volume.
 */}}
 {{- $replayShadowDataSize := "2Gi" }}
+{{- /* Where the proxy reads the litellm-config ConfigMap (REPLAY_LITELLM_CONFIG_DIR). */}}
+{{- $replayShadowLitellmConfigDir := "/etc/replay-proxy/litellm-config" }}
 {{- $replayShadowDataMaxBytes := 1610612736 }}
 {{- /*
   The mode (values.yaml, replayShadow.mode). Record and replay keep saved
   answers in the same volume (cacheDir). Record's are emptied as the collector
   copies them out, and the proxy counts them against REPLAY_DATA_MAX_BYTES with
   the logs and store, so the budget stays as it is. Replay's are the seeded
-  cache, which the replay lane holds to 1 GiB of disk outside the budget
-  (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh, fetch_cache.py), so the logs
-  and store get 768 MiB there, far more than the lane writes, and all three
-  stay 256 MiB under the volume. Replay serves answers, so it renders only
+  cache, which the replay lane holds outside the budget to 1 GiB of disk for
+  what it serves and 512 MiB for the stored messages a miss is diagnosed from
+  (REPLAY_LANE_CACHE_MAX_BYTES and REPLAY_LANE_MESSAGE_MAX_BYTES in
+  hack/ci-env.sh, fetch_cache.py), so the logs and store get 256 MiB there,
+  still far more than a lane writes of them, with the collector emptying each
+  file as it uploads. The fullest point is the collector's start, after the
+  lane's live arm and the seed: its first pass on the 2026-12-06 to 12-08
+  lanes uploaded about 12 MB from the two pods together, and each lane's whole
+  run wrote under 50 MB. All three stay 256 MiB under the volume. The budget
+  stops only the store and log writes, never serving, so an upload that stalls
+  costs the lane's report lines first. Replay serves answers, so it renders only
   with allowServe as well; the schema refuses either alone, and this refuses
   it again.
 */}}
 {{- $replayShadowMode := $replayShadow.mode | default "shadow" }}
+{{- /* The replay key's kill switch (values.yaml, replayShadow.litellmKey). */}}
+{{- $replayShadowLitellmKey := $replayShadow.litellmKey | default "answer" }}
+{{- if not (has $replayShadowLitellmKey (list "answer" "full")) }}
+{{- fail (printf "litellm.replayShadow.litellmKey %q is not one of answer, full" $replayShadowLitellmKey) }}
+{{- end }}
 {{- $replayShadowAllowServe := default false $replayShadow.allowServe }}
 {{- if or (and (eq $replayShadowMode "replay") (not $replayShadowAllowServe)) (and $replayShadowAllowServe (ne $replayShadowMode "replay")) }}
 {{- fail "litellm.replayShadow: mode replay and allowServe true go together; set both or neither" }}
 {{- end }}
 {{- if eq $replayShadowMode "replay" }}
-{{- $replayShadowDataMaxBytes = 805306368 }}
+{{- $replayShadowDataMaxBytes = 268435456 }}
 {{- end }}
 {{- /*
   The proxy closes a log segment this long after its first line, and a pod
@@ -964,6 +1102,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replayShadow.replicaCount "selectorLabels" (include "kube-agents.replayShadowSelectorLabels" .))) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" $replayShadow) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: "default"
       # The proxy calls no Kubernetes API.
       automountServiceAccountToken: false
@@ -1009,13 +1150,20 @@ spec:
               value: {{ $replayShadowSegmentSeconds | quote }}
             - name: REPLAY_DATA_MAX_BYTES
               value: {{ $replayShadowDataMaxBytes | quote }}
-            # What the LiteLLM pods are running, part of every fingerprint:
-            # the same checksum their checksum/config annotation carries, and
-            # their image. A change to either rolls the proxy with them.
+            # What the LiteLLM pods are running: the same checksum their
+            # checksum/config annotation carries, and their image. Every log
+            # line carries both, and a change to either rolls the proxy with
+            # them. The key holds only what of them can change an answer: the
+            # proxy reads that from the ConfigMap mounted below, and keeps the
+            # image's tag without its digest (hack/replay-proxy/litellm_key.py).
             - name: REPLAY_LITELLM_CONFIG_CHECKSUM
               value: {{ $checksumInput | sha256sum | quote }}
             - name: REPLAY_LITELLM_IMAGE
-              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+              value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
+            - name: REPLAY_LITELLM_CONFIG_DIR
+              value: {{ $replayShadowLitellmConfigDir | quote }}
+            - name: REPLAY_LITELLM_KEY
+              value: {{ $replayShadowLitellmKey | quote }}
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT
@@ -1034,6 +1182,10 @@ spec:
             # Replay mode refuses to start without it (hack/replay-proxy/README.md, "Modes").
             - name: REPLAY_ALLOW_SERVE
               value: "yes"
+            {{- with $replayShadow.serveCases }}
+            - name: REPLAY_SERVE_CASES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
           ports:
             - containerPort: 8080
@@ -1065,10 +1217,17 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            # Read once at start, for the key; never logged.
+            - name: litellm-config
+              mountPath: {{ $replayShadowLitellmConfigDir }}
+              readOnly: true
       volumes:
         - name: data
           emptyDir:
             sizeLimit: {{ $replayShadowDataSize }}
+        - name: litellm-config
+          configMap:
+            name: litellm-config
 ---
 # The proxy's one destination beside DNS. The operator's litellm-policy
 # selects the proxy too (app: litellm) and adds its own egress, so this cannot

@@ -181,18 +181,6 @@ func TestLoadRefuses(t *testing.T) {
 		{"metadata not a map", func(t *testing.T, d string) {
 			replaceIn(t, d, "skills/triage/SKILL.md", "description:", "metadata: x\ndescription:")
 		}, "skills/triage/SKILL.md: metadata: must be a map"},
-		{"absolute import", func(t *testing.T, d string) {
-			replaceIn(t, d, InstructionsFile, "and report", "and report. See @/var/run/secrets/token")
-		}, "instructions.md: line 3: the import \"@/var/run/secrets/token\" could read a file outside the persona"},
-		{"home import", func(t *testing.T, d string) {
-			replaceIn(t, d, InstructionsFile, "# Example", "@~/.claude/settings.json\n# Example")
-		}, "instructions.md: line 1: the import \"@~/.claude/settings.json\""},
-		{"climbing import in a skill", func(t *testing.T, d string) {
-			replaceIn(t, d, "skills/notes/SKILL.md", "Keep it short.", "Keep it short. @./../../../etc/hosts")
-		}, "skills/notes/SKILL.md: line 7: the import \"@./../../../etc/hosts\""},
-		{"climbing import in an upper-case .MD", func(t *testing.T, d string) {
-			_ = os.WriteFile(filepath.Join(d, "skills/notes/EXTRA.MD"), []byte("see @../../../x\n"), 0o644)
-		}, "skills/notes/EXTRA.MD: line 1: the import \"@../../../x\""},
 		{"unknown top-level key in mcp.yaml", func(t *testing.T, d string) {
 			replaceIn(t, d, MCPFile, "servers:", "mcpServers: {}\nservers:")
 		}, "unknown field \"mcpServers\""},
@@ -301,36 +289,34 @@ func TestLocalPath(t *testing.T) {
 	}
 }
 
-// Fences are no shelter: the harness's idea of a fence is not ours to mirror.
-// An import that stays inside the persona passes.
-func TestLoadImportsInsideThePersona(t *testing.T) {
-	dir := copyExample(t)
-	replaceIn(t, dir, InstructionsFile, "# Example", "```\n@/etc/hosts\n```\n\n# Example")
-	var invalid *InvalidError
-	if _, err := Load(dir); !errors.As(err, &invalid) || !strings.Contains(err.Error(), `"@/etc/hosts"`) {
-		t.Fatalf("an import in a fence: want it refused, got %v", err)
-	}
-	dir = copyExample(t)
-	replaceIn(t, dir, InstructionsFile, "# Example", "See @skills/notes/SKILL.md and mail a@b.example.\n\n# Example")
-	if _, err := Load(dir); err != nil {
-		t.Fatalf("an import inside the persona: %v", err)
-	}
-	// Each of these is refused without resolving it the harness's way: a
-	// climb after a descent, an @ after a no-break space, a backslash-escaped
-	// space, a non-ASCII character.
+// An "@" in a persona's markdown is text: no harness expands it (the
+// core-agent harness passes the instructions to the model as they are,
+// pinned by its TestAPersonasAtLinesReachTheModelVerbatim), so the loader
+// refuses none, wherever it points (#8198). The Claude Code import rule this
+// replaces refused each of these.
+func TestAnAtInAPersonasMarkdownIsText(t *testing.T) {
 	for _, line := range []string{
-		// Inside the config directory, beside CLAUDE.md, but not the persona's.
+		"```\n@/etc/hosts\n```",
+		"See @skills/notes/SKILL.md and mail a@b.example.",
 		"Read @settings.json and @.credentials.json",
 		"@instructions.md",
+		"@include skills/notes/SKILL.md",
 		"@skills/../../outside",
 		"see\u00a0@/etc/hosts",
 		`@a\ b/x`,
 		"@skills/caf\u00e9.md",
+		"@~/.claude/settings.json",
+		"Page @oncall if the rollout stalls.",
 	} {
-		dir = copyExample(t)
+		dir := copyExample(t)
 		replaceIn(t, dir, InstructionsFile, "# Example", line+"\n\n# Example")
-		if _, err := Load(dir); !errors.As(err, &invalid) {
-			t.Errorf("%q: want it refused, got %v", line, err)
+		if _, err := Load(dir); err != nil {
+			t.Errorf("%q in instructions.md: %v", line, err)
+		}
+		dir = copyExample(t)
+		replaceIn(t, dir, "skills/notes/SKILL.md", "Keep it short.", "Keep it short. "+line)
+		if _, err := Load(dir); err != nil {
+			t.Errorf("%q in a skill: %v", line, err)
 		}
 	}
 }
