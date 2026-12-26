@@ -44,6 +44,7 @@ func RenderPersonaTo(in, out string, h persona.Harness, relay persona.Relay, req
 	// The same line the profile worker logs for a persona it loads itself,
 	// so a rendered persona's source says verified or unverified too.
 	logPersonaIntegrity(log, in, p)
+	logPersonaIgnoredOptional(log, in, p)
 	adapter, err := render.For(h)
 	if err != nil {
 		return err

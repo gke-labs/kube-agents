@@ -60,6 +60,8 @@ make dev-rebuild-agent ARGS="platform"
     [`scripts/dev/teardown_dev_01_gcp_artifact_registry.sh`](../scripts/dev/teardown_dev_01_gcp_artifact_registry.sh).
   - Builds and pushes the updated container image via Google Cloud Build (or locally with `--local`).
   - Automatically updates any running Custom Resources and rolling-restarts Kubernetes Deployments in GKE with the new image.
+  - The images it builds, the shell sandbox pin and how to clear it are in
+    [`scripts/dev/README.md`](../scripts/dev/README.md).
 
 ### Building on a private worker pool
 
@@ -96,12 +98,12 @@ The operator is a standard Kubebuilder project; `make help` lists every target. 
 writes to `config/crd/bases/`, `config/rbac/` and `config/webhook/`, then regenerates the CRD
 field reference pages under `docs/site/src/content/docs/operator/` from the API types (it needs
 `python3` and exits with an error without it), and `make test` downloads the envtest binaries to
-`bin/` on first run. `make test` also runs the event watcher's fleet soak, ten fake clusters watched
+`bin/` on first run. In `internal/controller` the tests keep up to four pooled envtest API servers warm plus one lazily started shared API server (up to five long-lived API servers total), so a run that is interrupted can leave `etcd` and `kube-apiserver` processes behind; `ENVTEST_POOL_OFF=1` disables both the pool and the shared server so each test starts and stops its own. `make test` also runs the event watcher's fleet soak, ten fake clusters watched
 from one process ([its README](cmd/k8s-event-watcher/README.md) has the numbers); `go test -short ./...`
 skips it.
 
 `make test` does not run gosec; `make gosec` at the repository root does, over every Go module in
-the tree, from this module's pin.
+the tree, from `hack/gosec/go.mod`'s pin.
 
 `make build`, `make run` and `make test` all run `manifests`, `generate`, `fmt` and `vet` first, so
 generated code and manifests stay in sync automatically. `make install`, `make uninstall` and
@@ -329,6 +331,8 @@ export GITHUB_REPO=your-github-repo
 export GITHUB_MINTER_KSA_NAME=kubeagents-github-minter
 export GITHUB_MINTER_GSA_NAME=kubeagents-github-minter-gsa
 export PLATFORM_AGENT_GSA_NAME=kubeagents-platform-gsa
+# The minter image of a release; the target refuses a floating tag.
+export GITHUB_MINTER_IMAGE=ghcr.io/gke-labs/kube-agents/github-token-minter:<release tag>
 
 # 2. Deploy GitHub:
 make deploy-github

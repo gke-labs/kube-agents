@@ -26,10 +26,10 @@ script.
 - Checks if Binary Authorization is enabled.
 - Checks for Private Cluster configuration.
 
-**Command** (run from this skill's directory, the base directory the harness gives when it loads the skill):
+**Command** (the script's path where the skill is installed, so it runs from any working directory):
 
 ```bash
-bash scripts/audit_cluster.sh <cluster-name> <region> <project-id>
+bash /var/lib/agent-persona/skills/gke-workload-security/scripts/audit_cluster.sh <cluster-name> <region> <project-id>
 ```
 
 ### 2. Configure Workload Identity
@@ -69,7 +69,7 @@ Each step is a change you propose.
 4. **Example Pod:** propose a test Pod in `workload-identity-test-ns` with
    `serviceAccountName: <ksa-name>` and the node selector
    `iam.gke.io/gke-metadata-server-enabled: "true"`. A complete example is in
-   `assets/workload-identity-pod.yaml`.
+   `assets/workload-identity-pod.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-security`).
 
 ### 3. Implement Network Policies
 
@@ -110,7 +110,7 @@ that order stated.
 Isolate namespaces by denying all ingress and egress traffic by default.
 
 Propose this manifest, with `<target-namespace>` set to the namespace to
-isolate. [assets/default-deny-netpol.yaml](assets/default-deny-netpol.yaml)
+isolate. `assets/default-deny-netpol.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-security`)
 holds the same policy without the `metadata.namespace` line.
 
 ```yaml

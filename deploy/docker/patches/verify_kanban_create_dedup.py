@@ -104,6 +104,48 @@ check(
 )
 check("completed card allows new row (count 3)", cards() == 3, f"cards={cards()}")
 
+print("creator scoping and parents bypass:")
+parent_a = create(assignee="platform", title="Parent A", session_id="sess-fanout")
+parent_b = create(assignee="platform", title="Parent B", session_id="sess-fanout")
+K.claim_task(conn, parent_a["task_id"])
+K.claim_task(conn, parent_b["task_id"])
+os.environ["HERMES_KANBAN_TASK"] = parent_a["task_id"]
+try:
+    child_a1 = create(
+        assignee="platform",
+        title="Parent A",
+        session_id="sess-fanout",
+        parents=[parent_a["task_id"]],
+    )
+    check(
+        "follow-up with parents=[self] and same title bypasses dedup",
+        child_a1.get("ok") and not child_a1.get("deduplicated") and child_a1.get("task_id") != parent_a["task_id"],
+        str(child_a1),
+    )
+finally:
+    os.environ.pop("HERMES_KANBAN_TASK", None)
+os.environ["HERMES_KANBAN_TASK"] = parent_a["task_id"]
+try:
+    p1_child = create(assignee="cluster-a", title="Check node health", session_id="sess-fanout")
+    p1_repeat = create(assignee="cluster-a", title="Check node health", session_id="sess-fanout")
+    check(
+        "same creator looping returns its existing child",
+        p1_repeat.get("deduplicated") is True and p1_repeat.get("task_id") == p1_child["task_id"],
+        str(p1_repeat),
+    )
+finally:
+    os.environ.pop("HERMES_KANBAN_TASK", None)
+os.environ["HERMES_KANBAN_TASK"] = parent_b["task_id"]
+try:
+    p2_child = create(assignee="cluster-a", title="Check node health", session_id="sess-fanout")
+    check(
+        "different creator in same session gets its own child card",
+        p2_child.get("ok") and not p2_child.get("deduplicated") and p2_child.get("task_id") != p1_child["task_id"],
+        str(p2_child),
+    )
+finally:
+    os.environ.pop("HERMES_KANBAN_TASK", None)
+
 conn.close()
 if FAILURES:
     sys.exit(f"verify_kanban_create_dedup: {len(FAILURES)} failure(s): {FAILURES}")

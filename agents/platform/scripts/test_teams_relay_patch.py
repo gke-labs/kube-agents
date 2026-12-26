@@ -348,6 +348,16 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_trusted_service_url("https://smba.trafficmanager.net/teams#"))
         self.assertFalse(is_trusted_service_url("https://smba.trafficmanager.net/teams?x=1"))
         self.assertFalse(is_trusted_service_url("https://smba.trafficmanager.net/teams#frag"))
+        # An IP literal is not a name under botframework.com.
+        for url in (
+            "https://[::1%25.botframework.com]/",
+            "https://[fe80::1%25x.botframework.com]:8443/teams/",
+            "https://[v1.botframework.com]/",
+            "https://[::1]/",
+            "https://amer%25.botframework.com/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_trusted_service_url(url))
 
     def test_markdown_to_adaptive_card(self):
         text = (

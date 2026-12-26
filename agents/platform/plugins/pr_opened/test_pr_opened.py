@@ -115,8 +115,8 @@ class _Broker:
     Each token :meth:`mint` hands out is accepted once, for the url it was minted for.
     """
 
-    def __init__(self, title=TITLE, fail=None, refuse=None, state=None):
-        self.title, self.fail, self.refuse, self.state = title, fail, refuse, state
+    def __init__(self, title=TITLE, fail=None, refuse=None, state=None, draft=None):
+        self.title, self.fail, self.refuse, self.state, self.draft = title, fail, refuse, state, draft
         self.live = {}
         self.asked = []
         self.timeouts = []
@@ -146,6 +146,8 @@ class _Broker:
             answer = {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
             if test.state is not None:
                 answer["state"] = test.state
+            if test.draft is not None:
+                answer["draft"] = test.draft
             return answer
 
         forge.call = call
@@ -283,6 +285,22 @@ class PrOpenedTest(unittest.TestCase):
                 with self.subTest(target=target):
                     plugin.write_post_merge_record({"url": URL, "number": 99}, target, ("audit", ""), TASK)
 
+    def test_post_merge_target_forwards_optional_budget(self):
+        with_budget = dict(TARGET, budget="checkout-pdb")
+        self.assertEqual(plugin.post_merge_target(with_budget), with_budget)
+        self.assertEqual(plugin.post_merge_target(dict(TARGET, budget="  checkout-pdb  "))["budget"], "checkout-pdb")
+        for omitted in (TARGET, dict(TARGET, budget=""), dict(TARGET, budget="   "), dict(TARGET, budget=None),
+                        dict(TARGET, budget=42), dict(TARGET, budget=["checkout-pdb"])):
+            with self.subTest(omitted=omitted):
+                found = plugin.post_merge_target(omitted)
+                self.assertEqual(found, TARGET)
+                self.assertNotIn("budget", found)
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
+            broker = _Broker()
+            self.run_hook(broker.line(target=with_budget), _Kanban(), task="", broker=broker)
+        [(path, payload)] = [entry for entry in self.ledger if entry[0] == "/v1/post-merge/records"]
+        self.assertEqual(payload["budget"], "checkout-pdb")
+
     def test_a_scheduled_run_records_with_no_thread(self):
         with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
             broker = _Broker()
@@ -350,6 +368,22 @@ class PrOpenedTest(unittest.TestCase):
                 self.assertEqual(
                     kanban.events,
                     [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)],
+                )
+
+    def test_a_claimed_draft_is_carried_onto_the_pr_opened_event(self):
+        kanban, broker = _Kanban(), _Broker(state="open", draft=True)
+        self.run_hook(broker.line(), kanban, broker=broker)
+        self.assertEqual(
+            kanban.events,
+            [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": "open", "draft": True}, 7)],
+        )
+        for not_true in (False, "true", 1):
+            with self.subTest(draft=not_true):
+                kanban, broker = _Kanban(), _Broker(state="open", draft=not_true)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": "open"}, 7)],
                 )
 
     def test_records_past_the_cap_lose_their_token_unclaimed(self):
@@ -608,6 +642,7 @@ class PrOpenedTest(unittest.TestCase):
         ("gitea", "https://gitea.example.com/acme/infra/pulls/7", "acme/infra"),
         ("bitbucket", "https://bitbucket.org/acme/infra/pull-requests/7", "acme/infra"),
         ("bitbucket-datacenter", "https://bitbucket.example.com/projects/K/repos/s/pull-requests/7", "K/s"),
+        ("azure-devops", "https://dev.azure.com/acme/proj/_git/infra/pullrequest/7", "acme/proj/infra"),
     )
 
     def test_every_forges_url_shape_is_claimed_counted_and_recorded(self):

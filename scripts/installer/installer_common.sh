@@ -86,6 +86,14 @@ readonly KUBECTL_PROBE_REQUEST_TIMEOUT="10s"
 # Secret, because the minter reads its CA when it starts.
 readonly GITHUB_MINTER_DEPLOYMENT="github-token-minter"
 readonly GITHUB_APP_CREDENTIALS_SECRET="github-app-credentials"
+# The run's own kubeconfig (isolate_kubeconfig): a mode-0700 directory under
+# TMPDIR named with this prefix, holding one file.
+readonly RUN_KUBECONFIG_DIR_PREFIX="kube-agents-kubeconfig"
+readonly RUN_KUBECONFIG_FILE="config"
+
+# Where the re-run commands find the printers when the caller has no copy that
+# outlives the run, relative to the root of a checkout.
+readonly CHAT_CHECKLIST_CHECKOUT_PRINTERS_DIR="scripts/installer"
 
 # ─── Scope cap ─────────────────────────────────────
 # The bounds the PlatformAgent puts on spec.scope.maxProjects (SCOPE_MAX_PROJECTS),
@@ -354,12 +362,22 @@ readonly PLATFORM_AGENT_A2A_GATEWAY_CONTAINER="gateway"
 readonly PLATFORM_AGENT_MODE_IGNORED_NOTICE="still sets PLATFORM_AGENT_MODE, which is no longer read: every install runs the A2A stack (the NATS bus and the A2A gateway in front of the agent). You may remove the key."
 # Whether note_ignored_platform_agent_mode_key has spoken this run.
 PLATFORM_AGENT_MODE_IGNORED_NOTED="false"
+# The spec.mode an operator before 0.32.0 reads an absent field as, and the
+# merge patch that stores it (pin_unset_platform_agent_mode).
+readonly PLATFORM_AGENT_MODE_TODAY="today"
+readonly PLATFORM_AGENT_MODE_TODAY_PATCH="{\"spec\":{\"mode\":\"${PLATFORM_AGENT_MODE_TODAY}\"}}"
+# One "<namespace> <name> <spec.mode>" line per PlatformAgent; kubectl prints
+# an absent field as nothing.
+readonly PLATFORM_AGENT_MODE_LIST_JSONPATH='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.mode}{"\n"}{end}'
+# Whether pin_unset_platform_agent_mode has finished this run. upgrade.sh runs
+# it before its apply gate, and apply_crd_upgrades then does not read again.
+PLATFORM_AGENT_MODE_PINNED="false"
 # The Slack app setup page's allowlist section, which says how to find a
 # member ID; refuse_slack_gateway_settings points at it.
-readonly SLACK_ALLOWLIST_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
+readonly SLACK_ALLOWLIST_DOC="https://kubeagents.dev/install/slack-app/#allowed-users"
 # The same page's home channel section, which gateway_home_channel_unset_remedy
 # points at.
-readonly SLACK_HOME_CHANNEL_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#home-channel"
+readonly SLACK_HOME_CHANNEL_DOC="https://kubeagents.dev/install/slack-app/#home-channel"
 # A Slack home channel the A2A gateway arms its notify route on: a public
 # (C...) or private (G...) channel id, the prefix letter then two or more of
 # A-Z0-9. This mirrors the gateway's slackIsHomeChannelID, which is
@@ -522,8 +540,12 @@ readonly SCOPE_PROBE_DENIED=1
 readonly SCOPE_PROBE_UNDECIDED=2
 # kubectl's answers for a cluster that serves no PlatformAgent type at all, and
 # helm's for a release that does not exist: on a first adoption both mean there
-# is nothing live to protect, not that the read failed.
-readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="the server doesn't have a resource type|could not find the requested resource"
+# is nothing live to protect, not that the read failed. kubectl's are anchored
+# to the start of its own failure line: when client-go's discovery meets
+# another API group that answers 404, it logs "couldn't get resource list for
+# <group>: the server could not find the requested resource" to the same
+# stderr, whatever became of the read.
+readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="^(error: the server doesn't have a resource type|Error from server \\(NotFound\\): .*the server could not find the requested resource)"
 readonly HELM_RELEASE_NOT_FOUND_PATTERN="release: not found"
 # gcloud's answer for a cluster that does not exist. Any other describe failure
 # (auth expiry, a 403, a network blip) is a cluster that could not be read.
@@ -547,6 +569,53 @@ readonly SCOPE_VERDICT_REFUSE="refuse"
 # which applies nothing).
 readonly SCOPE_CHECK_MODE_REFUSE="refuse"
 readonly SCOPE_CHECK_MODE_WARN="warn"
+
+# The target image check (check_target_images_exist): before an upgrade's first
+# write, it asks the registry for each image this project builds, at the tag
+# and under the prefix the run is about to render.
+# The inventory of images an install pulls, and the origin of the ones that
+# follow the registry prefix and the release tag.
+readonly IMAGE_CHECK_INVENTORY="images.json"
+readonly IMAGE_CHECK_ORIGIN="first-party"
+# The release library, whose registry_image_status is the probe: it answers
+# present, absent or error for GHCR and Artifact Registry with curl alone.
+readonly IMAGE_CHECK_PROBE_LIBRARY="scripts/release/common.sh"
+readonly IMAGE_CHECK_PRESENT="present"
+readonly IMAGE_CHECK_ABSENT="absent"
+# Its two modes, as the scope check has: refuse (an apply) or warn (--plan).
+readonly IMAGE_CHECK_MODE_REFUSE="refuse"
+readonly IMAGE_CHECK_MODE_WARN="warn"
+# Where the install names the images it pulls: the workloads and pods of its
+# namespace, and the kube-agents resources that carry an image reference.
+readonly IMAGE_CHECK_WORKLOAD_KINDS="deployments,statefulsets,daemonsets,cronjobs,jobs,pods"
+readonly IMAGE_CHECK_CUSTOM_KINDS="platformagents.kubeagents.x-k8s.io agentprofiles.kubeagents.x-k8s.io agentplugins.kubeagents.x-k8s.io"
+readonly IMAGE_CHECK_KUBECTL_TIMEOUT="30s"
+# upgrade.sh's flag that turns the check off, named in the refusal.
+readonly IMAGE_CHECK_SKIP_FLAG="--skip-image-check"
+# What surrounds an image name in a reference, which is one whole quoted
+# value in kubectl's JSON. Before the name: a registry host, an optional port
+# and any repository path. After it: a tag, a digest, or both. A URL (a
+# scheme), a file path (a leading slash), a path list or a message (a slash
+# or a space after the colon) does not fit, though it carries the name.
+readonly IMAGE_CHECK_REFERENCE_START='"[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?(/[A-Za-z0-9._-]+)*/'
+readonly IMAGE_CHECK_DIGEST='@[A-Za-z0-9]+:[a-f0-9]+'
+readonly IMAGE_CHECK_REFERENCE_END="(:[A-Za-z0-9_][A-Za-z0-9_.-]*(${IMAGE_CHECK_DIGEST})?|${IMAGE_CHECK_DIGEST})\""
+# The indent of a reference in the lists the check prints.
+readonly IMAGE_CHECK_LIST_INDENT="    "
+# Bounds on each registry request, in seconds, so a registry that does not
+# answer costs the run seconds and then reads as "could not ask".
+readonly IMAGE_CHECK_CONNECT_TIMEOUT="${IMAGE_CHECK_CONNECT_TIMEOUT:-10}"
+readonly IMAGE_CHECK_REQUEST_TIMEOUT="${IMAGE_CHECK_REQUEST_TIMEOUT:-30}"
+# The image of one named container of a Deployment (running_deployment_image),
+# and the operator Deployment's container it is read for beside the agent's
+# (PLATFORM_AGENT_CONTAINER, above).
+readonly RUNNING_IMAGE_JSONPATH_FORMAT='{.spec.template.spec.containers[?(@.name=="%s")].image}'
+readonly KUBE_AGENTS_OPERATOR_CONTAINER="manager"
+# The upgrade mode that moves the operator image and leaves the agent's.
+readonly IMAGE_CHECK_OPERATOR_MODE="operator"
+# Says the registry asked is the one the running install pulls from, which an
+# operator or harness upgrade keeps whatever REGISTRY_PREFIX holds.
+readonly IMAGE_CHECK_REGISTRY_SERVED="served"
 
 # Suffix appended when deriving Google Chat Pub/Sub subscription name from a custom topic (#1397).
 readonly CHAT_SUBSCRIPTION_SUFFIX="-sub"
@@ -1591,10 +1660,18 @@ CHAT_SETUP_CHECKLIST_PRINTED="false"
 # The commands that print the chat setup checklist for each chat platform that
 # is on, one per line, for a reader to paste later. They name the run's
 # install.env, which need not be the checkout's; the front door has made
-# INSTALL_ENV_FILE absolute.
+# INSTALL_ENV_FILE absolute. They name the printers beside this file, unless
+# the caller's copy of it is removed when it exits (upgrade.sh on a temporary
+# engine): that caller sets CHAT_CHECKLIST_TEMP_ENGINE_RELEASE to the release it
+# applied, and the commands run from a checkout at that release instead.
 print_chat_checklist_commands() {
   local printers
-  printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -n "${CHAT_CHECKLIST_TEMP_ENGINE_RELEASE:-}" ]; then
+    printers="$CHAT_CHECKLIST_CHECKOUT_PRINTERS_DIR"
+    echo "    From a kube-agents checkout at ${CHAT_CHECKLIST_TEMP_ENGINE_RELEASE} (this run's copy was temporary):"
+  else
+    printers="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
   if is_truthy "${GOOGLE_CHAT_ENABLED:-}"; then
     printf '    KUBE_AGENTS_INSTALL_ENV=%q bash %q\n' "${INSTALL_ENV_FILE:-}" "${printers}/print_instructions_gchat.sh"
   fi
@@ -3850,6 +3927,57 @@ _scope_check_failed() {
   return 1
 }
 
+# Stores spec.mode "today" on each PlatformAgent that has no spec.mode, before
+# apply_crd_upgrades applies the chart's CRDs. An operator before 0.32.0 reads
+# an absent spec.mode as "today"; the CRD from 0.32.0 on defaults it to "next",
+# and the API server applies a default on every read of a stored object. The
+# new CRD would therefore move that operator onto the A2A stack at its own
+# image tag before this run replaces it, and keep it there if a step after the
+# CRDs fails. The operator from 0.32.0 on moves a stored "today" to "next" on
+# its first pass (k8s-operator mode_migration.go), so a run that completes ends
+# as before. Every namespace, because the CRD is cluster-wide. A stored value is
+# left alone, and under a CRD that defaults the field none reads as empty. No
+# PlatformAgent type served is a first install: nothing to store. A read or a
+# patch that fails returns 1, and apply_crd_upgrades then applies no CRD. Once
+# per run: upgrade.sh calls it before its apply gate, because a failure here
+# has applied none of the new release, and the call in apply_crd_upgrades then
+# returns at once. It answers the chart CRD's default on spec.mode, and goes
+# when that default goes (CrdApplyPinsAnUnsetModeTest checks the pair).
+pin_unset_platform_agent_mode() {
+  local ctx err_file agent_modes namespace name mode
+  [ "$PLATFORM_AGENT_MODE_PINNED" != "true" ] || return 0
+  ctx="$(gke_context_name)"
+  err_file="$(trap - ERR; mktemp)" || return 1
+  # `trap - ERR` for the bash 3.2 reason write_tfvars_from_state gives: a type
+  # that is not served is an answer, not an abort.
+  if ! agent_modes="$(trap - ERR; kubectl --context "$ctx" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
+    get "$PLATFORM_AGENT_CRD_NAME" --all-namespaces -o "jsonpath=${PLATFORM_AGENT_MODE_LIST_JSONPATH}" 2>"$err_file")"; then
+    if grep -qiE "$KUBECTL_NO_RESOURCE_TYPE_PATTERN" "$err_file"; then
+      rm -f "$err_file"
+      PLATFORM_AGENT_MODE_PINNED="true"
+      return 0
+    fi
+    print_error "Could not read spec.mode from the cluster's PlatformAgents, so no CRD was applied: $(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')"
+    print_info "Fix the read (kubectl --context ${ctx} get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces) and re-run the same command."
+    rm -f "$err_file"
+    return 1
+  fi
+  rm -f "$err_file"
+  while read -r namespace name mode; do
+    if [ -z "$name" ] || [ -n "$mode" ]; then
+      continue
+    fi
+    if ! kubectl --context "$ctx" patch "$PLATFORM_AGENT_CRD_NAME" "$name" -n "$namespace" \
+      --type=merge -p "$PLATFORM_AGENT_MODE_TODAY_PATCH" >/dev/null </dev/null; then
+      print_error "Could not set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}, so no CRD was applied: the new CRD would default the absent field to next, which the operator running now would act on."
+      print_info "Set it, then re-run the same command: kubectl --context ${ctx} patch ${PLATFORM_AGENT_CRD_NAME} ${name} -n ${namespace} --type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'"
+      return 1
+    fi
+    print_info "Set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}: it had none, which the operator running now reads as ${PLATFORM_AGENT_MODE_TODAY} and the new CRD would default to next. The operator this run installs moves it to next."
+  done <<<"$agent_modes"
+  PLATFORM_AGENT_MODE_PINNED="true"
+}
+
 # Helm never touches the crds/ directory on upgrade -- that is Helm's own
 # documented behaviour, and the Terraform helm provider inherits it -- so CRD
 # schema changes are applied here first, by every front door that re-applies
@@ -3863,6 +3991,7 @@ _scope_check_failed() {
 # install's own context by name, never the current one. $1 is the checkout.
 apply_crd_upgrades() {
   local repo_dir="${1:?repository directory}"
+  pin_unset_platform_agent_mode || return 1
   print_info "Applying CRD updates from charts/kube-agents/crds..."
   kubectl --context "$(gke_context_name)" apply --server-side --force-conflicts \
     -f "${repo_dir}/charts/kube-agents/crds/" >/dev/null
@@ -4746,12 +4875,8 @@ report_cluster_sizing_guidance() {
 # reordering away from pinning the composition's image_tag to a sidecar's
 # version — on a scheduled apply, silently.
 running_image_tag() {
-  local namespace="${1:-$DEFAULT_NAMESPACE}" image=""
-  command -v kubectl >/dev/null 2>&1 || return 0
-  if ! image="$(trap - ERR; kubectl get deployment "${PLATFORM_AGENT_DEPLOYMENT}" -n "${namespace}" \
-    -o jsonpath='{.spec.template.spec.containers[?(@.name=="platform-agent")].image}' 2>/dev/null)"; then
-    return 0
-  fi
+  local image=""
+  image="$(running_deployment_image "${1:-$DEFAULT_NAMESPACE}" "${PLATFORM_AGENT_DEPLOYMENT}" "${PLATFORM_AGENT_CONTAINER}")"
   [ -n "${image}" ] || return 0
   # Everything after the last colon, unless that colon belongs to a registry
   # port (no slash may follow it).
@@ -4759,6 +4884,250 @@ running_image_tag() {
     */*) return 0 ;;
     *) printf '%s\n' "${image##*:}" ;;
   esac
+}
+
+# The image of container $3 on Deployment $2 in namespace $1; empty when it
+# cannot be read.
+running_deployment_image() {
+  local namespace="$1" deployment="$2" container="$3" image="" jsonpath=""
+  command -v kubectl >/dev/null 2>&1 || return 0
+  # The format is the constant's: the container name is its one argument.
+  # shellcheck disable=SC2059
+  jsonpath="$(printf "${RUNNING_IMAGE_JSONPATH_FORMAT}" "${container}")"
+  if ! image="$(trap - ERR; kubectl get deployment "${deployment}" -n "${namespace}" \
+    -o jsonpath="${jsonpath}" 2>/dev/null)"; then
+    return 0
+  fi
+  printf '%s\n' "${image}"
+}
+
+# The registry prefix an install is currently serving for the images upgrade
+# mode $2 moves: the image without its last path segment, read off the operator
+# Deployment in operator mode and off the agent Deployment otherwise. The chart
+# takes the two repositories as separate values, so they can differ. Empty when
+# it cannot be read.
+running_image_registry() {
+  local namespace="${1:-$DEFAULT_NAMESPACE}" image=""
+  if [ "${2:-}" = "$IMAGE_CHECK_OPERATOR_MODE" ]; then
+    image="$(running_deployment_image "$namespace" "${KUBE_AGENTS_OPERATOR_DEPLOYMENT}" "${KUBE_AGENTS_OPERATOR_CONTAINER}")"
+  else
+    image="$(running_deployment_image "$namespace" "${PLATFORM_AGENT_DEPLOYMENT}" "${PLATFORM_AGENT_CONTAINER}")"
+  fi
+  case "${image}" in
+    */*) printf '%s\n' "${image%/*}" ;;
+  esac
+}
+
+# The names of the images that follow the registry prefix and the release tag,
+# one per line, from the inventory of the tree at $1. Every one: the installer
+# takes no per-image override, so each renders as <prefix>/<name>:<tag>.
+target_image_names() {
+  local inventory="${1}/${IMAGE_CHECK_INVENTORY}"
+  [ -f "$inventory" ] || return 0
+  (trap - ERR; python3 - "$inventory" "$IMAGE_CHECK_ORIGIN" <<'PY' 2>/dev/null || true
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    images = json.load(handle).get("images", [])
+for image in images:
+    if image.get("origin") == sys.argv[2]:
+        print(image["name"])
+PY
+  )
+}
+
+# Asks the registry for each image: prints "<name> <status>" per line, the
+# status being the release library's (present, absent, error). Run in a shell
+# of its own, because that library declares its own constants and options, and
+# in parallel, because each question is one or two HTTP requests. Both bounds
+# are passed into the library's timeout env vars (so checkouts whose common.sh
+# passes --connect-timeout / --max-time use these bounds instead of overriding
+# them via curl's last-wins rule) and prepended by a curl wrapper (for older
+# release checkouts whose common.sh sets no timeout). Prints nothing when the
+# tree at $1 has no probe library.
+# Arguments: $1 = tree, $2 = registry prefix, $3 = tag, $4... = image names
+target_image_statuses() {
+  local library="${1}/${IMAGE_CHECK_PROBE_LIBRARY}"
+  [ -f "$library" ] || return 0
+  (trap - ERR; bash -c '
+    library="$1"; connect_timeout="$2"; request_timeout="$3"; prefix="$4"; tag="$5"; shift 5
+    REGISTRY_PROBE_CONNECT_TIMEOUT_SECONDS="$connect_timeout"
+    REGISTRY_PROBE_MAX_TIME_SECONDS="$request_timeout"
+    # shellcheck disable=SC1090
+    source "$library" >/dev/null 2>&1 || exit 0
+    declare -F registry_image_status >/dev/null || exit 0
+    set +e
+    curl() { command curl --connect-timeout "$connect_timeout" --max-time "$request_timeout" "$@"; }
+    for name in "$@"; do
+      (printf "%s %s\n" "$name" "$(registry_image_status "${prefix}/${name}:${tag}" 2>/dev/null)") &
+    done
+    wait
+  ' _ "$library" "$IMAGE_CHECK_CONNECT_TIMEOUT" "$IMAGE_CHECK_REQUEST_TIMEOUT" "${@:2}" 2>/dev/null || true)
+}
+
+# Everything the install's namespace says about the images it pulls, as text:
+# the workloads and pods, then each kube-agents kind the cluster serves. Fails
+# when the workloads cannot be listed; a kind that is not served is skipped.
+live_image_references() {
+  local namespace="$1" kind
+  command -v kubectl >/dev/null 2>&1 || return 1
+  (trap - ERR; kubectl get "$IMAGE_CHECK_WORKLOAD_KINDS" -n "$namespace" -o json \
+    --request-timeout="$IMAGE_CHECK_KUBECTL_TIMEOUT" 2>/dev/null) || return 1
+  for kind in $IMAGE_CHECK_CUSTOM_KINDS; do
+    (trap - ERR; kubectl get "$kind" -n "$namespace" -o json \
+      --request-timeout="$IMAGE_CHECK_KUBECTL_TIMEOUT" 2>/dev/null) || true
+  done
+}
+
+# Set by check_target_images_exist when it found something to say, for the
+# line a plan ends on (print_target_image_check_summary).
+TARGET_IMAGE_CHECK_SUMMARY=""
+
+# Checks, before an upgrade writes anything, that the registry holds the images
+# the run is about to render: each name of target_image_names at
+# <prefix>/<name>:<tag>.
+#
+# Only a definite answer stops a run. An image the registry says it does not
+# have, and that this install names today, refuses the upgrade (or, in warn
+# mode, is reported): the new pods could not pull it. An image the registry
+# does not have and the install does not name is a warning, since an install
+# pulls only the images of the features it turns on, and a registry filled by
+# hand may hold only those. When an image is missing and the install's
+# workloads cannot be read, the run cannot tell the two apart and refuses. A
+# registry that cannot be asked (another registry than GHCR or Artifact
+# Registry, no login, no network, no probe library in the tree) is a warning:
+# a check that cannot see must not stop a good upgrade.
+# Every name is asked for in every upgrade mode, though operator and harness
+# move only some images: which ones follow which tag is the operator's rule,
+# and a copy of it here could pass an image the run does move.
+# Arguments: $1 = target tree, $2 = registry prefix, $3 = tag,
+#            $4 = the install's namespace, $5 = mode (refuse, the default, or warn),
+#            $6 = "served" when $2 was read off the running install
+check_target_images_exist() {
+  local repo_dir="$1" prefix="${2%/}" tag="$3" namespace="$4" mode="${5:-$IMAGE_CHECK_MODE_REFUSE}"
+  local other_registry_advice="set REGISTRY_PREFIX to the registry that holds them"
+  if [ "${6:-}" = "$IMAGE_CHECK_REGISTRY_SERVED" ]; then
+    other_registry_advice="to move the install to a registry that holds them, upgrade with --upgrade-mode=full and REGISTRY_PREFIX set to it"
+  fi
+  local names="" statuses="" references="" name status
+  local absent="" absent_used="" absent_unused="" no_reply="" no_reply_used="" asked="false" references_read="true"
+  TARGET_IMAGE_CHECK_SUMMARY=""
+
+  names="$(target_image_names "$repo_dir")"
+  if [ -z "$names" ] || [ -z "$prefix" ] || [ -z "$tag" ]; then
+    return 0
+  fi
+  print_info "Asking ${prefix} for the images at ${tag}..."
+  # Unquoted on purpose: one argument per name.
+  # shellcheck disable=SC2086
+  statuses="$(target_image_statuses "$repo_dir" "$prefix" "$tag" $names)"
+
+  for name in $names; do
+    status="$(awk -v n="$name" '$1 == n { print $2; exit }' <<<"$statuses")"
+    case "$status" in
+      "$IMAGE_CHECK_PRESENT") asked="true" ;;
+      "$IMAGE_CHECK_ABSENT")
+        asked="true"
+        absent="${absent} ${name}"
+        ;;
+      *) no_reply="${no_reply} ${name}" ;;
+    esac
+  done
+
+  if [ "$asked" = "false" ]; then
+    print_warning "Could not ask ${prefix} whether it holds the images at ${tag}; the upgrade goes on without that check."
+    print_info "The check reads GHCR, and Artifact Registry with your gcloud login. Make sure ${prefix} holds every image at ${tag} before an apply."
+    return 0
+  fi
+  if [ -z "${absent}${no_reply}" ]; then
+    print_success "${prefix} holds every image at ${tag}."
+    return 0
+  fi
+
+  # Read only now: a registry that holds every image needs no second question.
+  if ! references="$(live_image_references "$namespace")"; then
+    references_read="false"
+  fi
+
+  # An image the registry would not answer for is named only when the install
+  # uses it, or when that cannot be told.
+  for name in $no_reply; do
+    if [ "$references_read" = "false" ] || target_image_is_referenced "$name" "$references"; then
+      no_reply_used="${no_reply_used} ${name}"
+    fi
+  done
+  if [ -n "$no_reply_used" ] && [ "$references_read" = "false" ]; then
+    print_warning "${prefix} did not answer for these images at ${tag}, and the workloads in namespace ${namespace} could not be read to tell which of them this install uses. The upgrade goes on; make sure the registry holds the ones it uses:"
+    target_image_lines "$prefix" "$tag" "$no_reply_used"
+  elif [ -n "$no_reply_used" ]; then
+    print_warning "${prefix} did not answer for these images at ${tag}, which this install uses. The upgrade goes on; make sure the registry holds them:"
+    target_image_lines "$prefix" "$tag" "$no_reply_used"
+  fi
+  if [ -z "$absent" ]; then
+    [ -n "$no_reply_used" ] || print_success "${prefix} holds every image this install uses at ${tag}."
+    return 0
+  fi
+
+  if [ "$references_read" = "false" ]; then
+    TARGET_IMAGE_CHECK_SUMMARY="${prefix} does not hold these images at ${tag}, and the workloads in namespace ${namespace} could not be read to tell which of them this install uses:${absent}"
+  else
+    for name in $absent; do
+      if target_image_is_referenced "$name" "$references"; then
+        absent_used="${absent_used} ${name}"
+      else
+        absent_unused="${absent_unused} ${name}"
+      fi
+    done
+    if [ -n "$absent_unused" ]; then
+      print_warning "${prefix} does not hold these images at ${tag}, which this install does not use today:"
+      target_image_lines "$prefix" "$tag" "$absent_unused"
+      print_info "A feature that uses one of them cannot start until the registry holds it."
+    fi
+    if [ -z "$absent_used" ]; then
+      [ -n "$no_reply_used" ] || print_success "${prefix} holds every image this install uses at ${tag}."
+      return 0
+    fi
+    absent="$absent_used"
+    TARGET_IMAGE_CHECK_SUMMARY="${prefix} does not hold these images at ${tag}, which this install uses:${absent}"
+  fi
+
+  if [ "$mode" = "$IMAGE_CHECK_MODE_WARN" ]; then
+    print_warning "${TARGET_IMAGE_CHECK_SUMMARY%:*}:"
+    target_image_lines "$prefix" "$tag" "$absent"
+    print_info "An upgrade to ${tag} from ${prefix} will stop before it changes anything. Build or copy the images there first, or set REGISTRY_PREFIX to the registry that holds them."
+    return 0
+  fi
+  print_error "Refusing to upgrade: ${TARGET_IMAGE_CHECK_SUMMARY%:*}:"
+  target_image_lines "$prefix" "$tag" "$absent"
+  print_info "Nothing was changed. Build or copy the images to ${prefix} at ${tag} (make mirror-images copies a release), or ${other_registry_advice}. To upgrade without this check, pass ${IMAGE_CHECK_SKIP_FLAG}."
+  return 1
+}
+
+# Whether the install's references ($2, live_image_references) name the image
+# $1: a quoted value that is an image reference and nothing else, with the
+# name as its last path segment, so a2a-worker is not read into
+# a2a-worker-next, nor proxy into kube-proxy, and a URL, a file path or a
+# message that carries the name is not a reference.
+target_image_is_referenced() {
+  grep -Eq "${IMAGE_CHECK_REFERENCE_START}${1}${IMAGE_CHECK_REFERENCE_END}" <<<"$2"
+}
+
+# One full image reference per line, for a reader to copy.
+# Arguments: $1 = registry prefix, $2 = tag, $3 = image names, space-separated
+target_image_lines() {
+  local name
+  for name in $3; do
+    echo "${IMAGE_CHECK_LIST_INDENT}${1}/${name}:${2}"
+  done
+}
+
+# A plan's last word on the image check, so the log of a plan that reads as
+# one clean change ends on the images its apply would stop for.
+print_target_image_check_summary() {
+  [ -n "$TARGET_IMAGE_CHECK_SUMMARY" ] || return 0
+  echo ""
+  print_warning "$TARGET_IMAGE_CHECK_SUMMARY"
+  print_info "An apply of this plan will stop before it changes anything, until the registry holds them or the workloads can be read."
 }
 
 # Returns the status of a Helm release (e.g., 'deployed', 'pending-upgrade', etc.),
@@ -5027,6 +5396,53 @@ ensure_clean_helm_release() {
 # writes for this install's cluster. Every kubectl read in this file that
 # could touch another cluster checks the current context against it first.
 gke_context_name() { printf 'gke_%s_%s_%s' "$PROJECT_ID" "$REGION" "$CLUSTER_NAME"; }
+
+# Pin every later kubectl and helm call in this run, and in every process it
+# starts, to this install's cluster. Call it right after each
+# `gcloud container clusters get-credentials`. It copies that one context, as
+# the current one, into a private file (mode 0600, in a mode-0700 mktemp
+# directory) and exports KUBECONFIG to it. Without it, a run follows the
+# kubeconfig's current context, which another shell or session may switch to
+# another cluster mid-run: the run then reads that cluster, and its writes
+# (Secret patches, restarts, `helm upgrade`, `helm uninstall`, `helm rollback`)
+# land there. The copy carries whatever credential the context does (GKE's
+# entry calls gke-gcloud-auth-plugin and holds none). The user's own
+# kubeconfig is only read. Returns non-zero, leaving KUBECONFIG as it was,
+# when the context is not there to copy. remove_run_kubeconfig deletes the
+# copy; install.sh, upgrade.sh and uninstall.sh call it on exit.
+# Set only by isolate_kubeconfig in this process, never from the environment,
+# so cleanup removes nothing this run did not make.
+KUBE_AGENTS_RUN_KUBECONFIG_DIR=""
+isolate_kubeconfig() {
+  local ctx file created=""
+  ctx="$(gke_context_name)"
+  command -v kubectl >/dev/null 2>&1 || return 1
+  kubectl config get-contexts "$ctx" >/dev/null 2>&1 || return 1
+  if [ -z "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] || [ ! -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
+    KUBE_AGENTS_RUN_KUBECONFIG_DIR="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/${RUN_KUBECONFIG_DIR_PREFIX}.XXXXXX")" || return 1
+    created=true
+  fi
+  file="${KUBE_AGENTS_RUN_KUBECONFIG_DIR}/${RUN_KUBECONFIG_FILE}"
+  # An empty copy would point every later call at no cluster at all.
+  if ! (umask 077; kubectl config view --raw --minify --flatten --context "$ctx" >"${file}.tmp" 2>/dev/null) \
+    || [ ! -s "${file}.tmp" ]; then
+    rm -f -- "${file}.tmp"
+    if [ -n "$created" ]; then
+      rmdir -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" 2>/dev/null || true
+      KUBE_AGENTS_RUN_KUBECONFIG_DIR=""
+    fi
+    return 1
+  fi
+  mv -f -- "${file}.tmp" "$file"
+  export KUBECONFIG="$file"
+}
+
+remove_run_kubeconfig() {
+  if [ -n "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ] && [ -d "$KUBE_AGENTS_RUN_KUBECONFIG_DIR" ]; then
+    rm -rf -- "$KUBE_AGENTS_RUN_KUBECONFIG_DIR"
+  fi
+  return 0
+}
 
 # Whether this install's cluster is running the Hindsight memory store.
 #
@@ -5606,6 +6022,7 @@ write_tfvars_from_state() {
     # shellcheck disable=SC2086
     gcloud container clusters get-credentials "${CLUSTER_NAME}" --location "${REGION}" \
       --project "${PROJECT_ID}" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+    isolate_kubeconfig || true
   fi
 
   # install.env does not always carry the credentials: PERSIST_SECRETS_ON_DISK=false
@@ -5937,15 +6354,24 @@ write_tfvars_from_state() {
   # is refused rather than read as off, which would forward requests
   # unredacted while the file says otherwise. While it is off the other three
   # keys are inert, as they are in the chart, and are neither read nor checked.
+  # Empty is unset, the chart's default (on), and is rendered as no enabled
+  # key at all: the chart reads an explicit true as an opt-in that keeps IP
+  # pseudonymisation when no IP action is set, and the default as IP off.
   local redaction_enabled="${LITELLM_REDACTION_ENABLED:-$DEFAULT_LITELLM_REDACTION_ENABLED}"
-  if ! is_bool_spelling "$redaction_enabled"; then
+  if [ -n "$redaction_enabled" ] && ! is_bool_spelling "$redaction_enabled"; then
     print_error "LITELLM_REDACTION_ENABLED='${redaction_enabled}' is neither true nor false. Fix it in install.env."
     return 1
   fi
+  local redaction_on="false"
+  if [ -z "$redaction_enabled" ] || is_truthy "$redaction_enabled"; then
+    redaction_on="true"
+  fi
   local redaction_ip_action="" redaction_rules="[]"
-  if is_truthy "$redaction_enabled"; then
+  if [ "$redaction_on" = "true" ]; then
     redaction_ip_action="${LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-    if ! is_valid_redaction_ip_action "$redaction_ip_action"; then
+    # Empty is unset, the chart's default: "off" at the gateway while enabled
+    # is unset, "pseudonym" while it is true.
+    if [ -n "$redaction_ip_action" ] && ! is_valid_redaction_ip_action "$redaction_ip_action"; then
       print_error "LITELLM_REDACTION_IP_ACTION='${redaction_ip_action}' is not one of mask, pseudonym, off. Fix it in install.env."
       return 1
     fi
@@ -6121,12 +6547,17 @@ write_tfvars_from_state() {
     echo "# (PLATFORM_AGENT_SIZING_PROFILE in install.env, default auto)."
     echo "platform_agent_sizing_profile = $(hcl_str "$platform_agent_sizing_profile")"
     echo ""
-    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env). The composition"
-    echo "# renders nothing into the chart while enabled is false."
-    if is_truthy "$redaction_enabled"; then
+    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env), on by default."
+    echo "# An unset ip_action leaves IP literals alone at the gateway, unless"
+    echo "# enabled is set true, which keeps pseudonymising them."
+    if [ "$redaction_on" = "true" ]; then
       echo "litellm_redaction = {"
-      echo "  enabled     = true"
-      echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      if [ -n "$redaction_enabled" ]; then
+        echo "  enabled     = true"
+      fi
+      if [ -n "$redaction_ip_action" ]; then
+        echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      fi
       echo "  allow_cidrs = $(hcl_csv_list "${LITELLM_REDACTION_IP_ALLOW_CIDRS:-}")"
       echo "  rules       = ${redaction_rules}"
       echo "}"

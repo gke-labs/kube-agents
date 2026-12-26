@@ -61,8 +61,8 @@ RUN_BUDGET = timedelta(minutes=4)
 CHECK_DEADLINE = timedelta(minutes=60)
 
 OPEN_COLUMNS = ("url", "repo", "number", "kind", "project", "location", "cluster", "namespace", "object",
-                "merged_at", "merge_checked_at", "merge_commit", "applied_at", "sync_state", "health_result",
-                "health_detail", "health_at", "health_checked_at")
+                "budget", "merged_at", "merge_checked_at", "merge_commit", "applied_at", "sync_state",
+                "health_result", "health_detail", "health_at", "health_checked_at")
 #: What ``watch_health`` writes to ``health_detail`` when it fails a record it cannot judge
 #: (``post_merge_check.WorkloadGone``), and the one such reason that is a judgement: the
 #: workload's own reading was still not settled ``HEALTH_SETTLE_LIMIT`` past the window.

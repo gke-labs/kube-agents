@@ -38,6 +38,18 @@ KUBE_AGENTS_INSTALLER_COMMON_MARKER="scripts/installer/installer_common.sh"
 # shallow (one an earlier install left) keeps; a complete clone is fetched
 # without it so it does not become shallow.
 KUBE_AGENTS_FETCH_DEPTH_OPT="--depth=1"
+# The file an unpacked release bundle carries to say which release it is.
+# package_release_bundle.sh writes it into every bundle it produces, with
+# `version=` and `tag=` both set to the release tag.
+readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
+readonly RELEASE_BUNDLE_VERSION_KEY_RE='^version='
+readonly RELEASE_BUNDLE_TAG_KEY_RE='^tag='
+readonly BAKED_RELEASE_VERSION_LINE_RE='^BAKED_RELEASE_VERSION='
+# Root scripts stamped by package_release_bundle.sh, ordered with install.sh
+# last so `curl -o install.sh …/<new>/install.sh` inside an older unpacked
+# bundle reads the untouched siblings' stamp instead of the downloaded file's.
+KUBE_AGENTS_STAMPED_SCRIPTS=("upgrade.sh" "uninstall.sh" "install.sh")
+readonly KUBE_AGENTS_STAMPED_SCRIPTS
 # The github-token-minter release whose CLI imports the App key
 # (import_github_pem): the repository the CLI is cloned from, its tag, and the
 # directory the manual recipe names. A git tag, not an image, so it is not in
@@ -75,7 +87,10 @@ readonly NP_ENFORCEMENT_ABSENT_ACCEPTED="absent-accepted"
 readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
 readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
 readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
-readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
+readonly ALERT_DAILY_LIMIT_DOCS_URL="https://kubeagents.dev/concepts/chatops/#daily-alert-ceiling"
+# Where the closing summary sends an operator whose Helm values open the web
+# console to an ingress gateway. The installer does not read those values.
+readonly WEB_CONSOLE_GATEWAY_DOCS_URL="https://kubeagents.dev/deploy/web-console/#open-it-to-an-ingress-gateway"
 # What the closing summary reads from the first PlatformAgent of the
 # namespace, with | between the fields: its name,
 # spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
@@ -865,7 +880,7 @@ Flags for AI Agents & Automation:
                                 namespace, so changing it is for CI and second installs
   --sizing-profile=PROFILE      PlatformAgent spec.deployment.sizingProfile preset:
                                 auto | small | medium | fleet (default: auto, which
-                                promotes at 10 and 25 clusters when namespace quota
+                                promotes as the fleet grows when namespace quota
                                 allows)
   --model-provider=PROVIDER     Model provider: gemini | vertex_ai | anthropic | openai |
                                 openai_compatible (a server speaking the OpenAI chat
@@ -880,12 +895,14 @@ Flags for AI Agents & Automation:
                                 (default: DEFAULT_MODEL_MAX_TOKENS, currently 0:
                                 no max_tokens is rendered)
   --litellm-redaction[=BOOL]    Redact every request body the gateway forwards to the
-                                provider: credentials, IP literals and the rules in
-                                LITELLM_REDACTION_RULES (install.env only)
-                                (default: DEFAULT_LITELLM_REDACTION_ENABLED, currently false)
+                                provider: credentials, IP literals if an IP action is
+                                set, and the rules in LITELLM_REDACTION_RULES
+                                (install.env only)
+                                (default: unset, the chart's default, which is on)
   --litellm-redaction-ip-action=ACTION
                                 What redaction does with IP literals: pseudonym | mask | off
-                                (default: DEFAULT_LITELLM_REDACTION_IP_ACTION, currently pseudonym)
+                                (default: unset, which leaves them alone, or pseudonym
+                                when redaction is set true explicitly)
   --litellm-redaction-ip-allow-cidrs=LIST
                                 Comma- or space-separated networks, in CIDR form, whose
                                 addresses the model still sees
@@ -1024,6 +1041,9 @@ Flags for AI Agents & Automation:
   --enable-web-console[=true|false]
                                 Deploy the in-cluster web console, a browser chat
                                 page for the agent reached by kubectl port-forward.
+                                To also reach it through your ingress gateway, set
+                                the Helm value webConsole.gateway in
+                                TF_VAR_extra_helm_values in install.env.
                                 Requires NetworkPolicy enforcement on the cluster
                                 (cannot be combined with --accept-no-network-policy)
                                 (default: DEFAULT_ENABLE_WEB_CONSOLE, currently false)
@@ -1063,7 +1083,7 @@ Flags for AI Agents & Automation:
                                 proxy)
   --third-party-registry-prefix=PATH
                                 Registry path holding the mirrored third-party images
-                                (LiteLLM, fluent-bit, the NATS bus, the GitHub token minter,
+                                (LiteLLM, fluent-bit, the NATS bus,
                                 Hindsight).
                                 Unset, they stay on their upstream registries --
                                 --registry-prefix deliberately does not cover them.
@@ -1569,14 +1589,17 @@ EOF
 # numbers live in exactly one place. This installer is also downloaded and run
 # on its own, before any checkout exists, so the source is guarded: in that
 # case source_provisioning_helpers re-sources this file out of the clone at
-# step 2, which is what the Go floor at step 12 relies on.
+# step 2, main enforces the gcloud and terraform floors immediately after, and
+# import_github_pem enforces the Go floor at step 12.
 _script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || echo "")"
 _min_versions="${_script_dir}/scripts/installer/min_versions.sh"
+MIN_VERSIONS_LOADED="false"
 if [ -r "$_min_versions" ]; then
   # CI runs shellcheck without -x, so the source= hint alone still raises
   # SC1091 for a file it was not handed as input.
   # shellcheck source=scripts/installer/min_versions.sh disable=SC1091
   source "$_min_versions"
+  MIN_VERSIONS_LOADED="true"
 else
   # Reached when install.sh runs without the repository beside it, which is
   # the documented `curl … | bash` path. Every require_min_* the script calls
@@ -1584,11 +1607,11 @@ else
   # skipped check but an undefined command, and `set -u`/`|| return 1` turns
   # that 127 into a failure of whatever was being attempted.
   #
-  # These stubs hold only until the clone arrives. The gcloud and terraform
-  # floors run at step 1 and so are genuinely unenforceable on this path --
-  # there is no checkout yet to state a number. The Go floor is not: it runs
-  # at step 12, and source_provisioning_helpers has replaced this stub with
-  # the clone's copy by then.
+  # These stubs hold only until the clone arrives at step 2. Once
+  # source_provisioning_helpers sources the clone's min_versions.sh, main
+  # enforces the gcloud and terraform floors immediately afterwards (because
+  # MIN_VERSIONS_LOADED is still false), and step 12 enforces the Go floor on
+  # the real check as well.
   require_min_gcloud_version() { return 0; }
   require_min_terraform_version() { return 0; }
   require_min_go_version() { return 0; }
@@ -1665,12 +1688,14 @@ require_creatable_cluster_mode() {
 # webConsole.gateway, it is reached only by port-forward: its Service is
 # ClusterIP behind a deny-all NetworkPolicy, and it answers only on localhost.
 # The console pod is not sandboxed, so port-forward reaches it even when the
-# agent runs under gVisor.
+# agent runs under gVisor. The installer does not read webConsole.gateway, so
+# the last line is worded to hold whether or not it is set.
 print_web_console_access() {
   local namespace=$1
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
   echo -e "    ${C_YELLOW}Workstation Access Command:${C_RESET} kubectl port-forward svc/${WEB_CONSOLE_SERVICE} -n ${namespace} ${WEB_CONSOLE_PORT}:${WEB_CONSOLE_PORT}"
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
+  echo -e "    If the Helm values set webConsole.gateway, it also answers through your ingress gateway on the hosts in webConsole.gateway.hosts: ${C_UNDERLINE}${WEB_CONSOLE_GATEWAY_DOCS_URL}${C_RESET}"
 }
 
 # The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
@@ -1788,13 +1813,56 @@ script_checkout_dir() {
   fi
 }
 
-# The release a tree's own install.sh is stamped with, read the way
-# upgrade.sh's release_version_of_source_tree reads it (quotes and whitespace
-# stripped), so the two front doors agree on which trees carry a version.
-# Empty for the plain repository content.
-baked_version_of_tree() {
+# What release a source tree says it is, or "" when it says nothing.
+#
+# Two statements are consulted, because the bundle marker is not the only shape
+# a stale tree arrives in. A bundle this repository packaged carries the marker.
+# A copy of one with the marker removed, a tree from a release predating the
+# marker, or a release-line Git checkout still carries the version
+# package_release_bundle.sh stamps into every root script, so the tree's own
+# root scripts answer where the marker cannot.
+#
+# The order among those scripts matters, and install.sh is deliberately last.
+# The way an operator runs a newer installer against an older unpacked tree is
+# `curl -o install.sh …/<new>/install.sh` inside it — which overwrites the one
+# file being consulted, so it would report the new version and the tree would
+# pass as matching while carrying the old release's Terraform, charts and CRDs.
+# The packager stamps upgrade.sh and uninstall.sh with the same version, and
+# neither is in the way of that download, so they answer for the tree rather
+# than for the script that happens to be running.
+#
+# What this still cannot see: a tree that was never stamped at all -- GitHub's
+# auto-generated "Source code" archive of a tag is the plain repository content,
+# where BAKED_RELEASE_VERSION is empty. Such a directory is indistinguishable
+# from any other unversioned directory, and verify_local_source_ref accepts it
+# on the running script's baked version, which is what
+# tests/test_install_script.py's
+# test_verify_local_source_ref_accepts_baked_release_in_non_git_dir pins.
+release_version_of_source_tree() {
   local repo_dir="${1:-.}"
-  grep -m1 -E '^BAKED_RELEASE_VERSION=' "${repo_dir}/${KUBE_AGENTS_CLONE_MARKER}" 2>/dev/null | cut -d'=' -f2- | tr -d '"'"'"'[:space:]' || echo ""
+  local marker="${repo_dir}/${KUBE_AGENTS_RELEASE_BUNDLE_MARKER}"
+  local declared=""
+
+  if [ -f "$marker" ]; then
+    declared="$(grep -E "$RELEASE_BUNDLE_VERSION_KEY_RE" "$marker" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    if [ -z "$declared" ]; then
+      declared="$(grep -E "$RELEASE_BUNDLE_TAG_KEY_RE" "$marker" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    fi
+  fi
+  if [ -z "$declared" ]; then
+    local stamped_script
+    for stamped_script in "${KUBE_AGENTS_STAMPED_SCRIPTS[@]}"; do
+      [ -f "${repo_dir}/${stamped_script}" ] || continue
+      declared="$(grep -m1 -E "$BAKED_RELEASE_VERSION_LINE_RE" "${repo_dir}/${stamped_script}" 2>/dev/null | cut -d'=' -f2- | tr -d '"'"'"'[:space:]' || echo "")"
+      # An empty stamp is the plain repository content, not an answer; keep
+      # asking, so a tree carrying one unstamped script and one stamped one
+      # still reports the release it came from.
+      if [ -n "$declared" ]; then
+        break
+      fi
+    done
+  fi
+  echo "$declared"
 }
 
 # What stands between such a tree and being recognised, for the refusals that
@@ -1803,8 +1871,8 @@ baked_version_of_tree() {
 # `--depth 1` clone of the line, which `git fetch --tags` alone does not mend);
 # else a running install.sh that is not the tree's own (piped, or run from
 # elsewhere); else a HEAD that does not descend from the release, which no
-# fetch mends. Printed only for a tree whose own install.sh carries the
-# version; the caller checks that.
+# fetch mends. Printed only for a tree whose own scripts carry the version;
+# the caller checks that.
 release_line_recognition_hint() {
   local repo_dir="${1:-.}" head_commit tag_commit remedies="" script_dir="" descends="false" line="${BAKED_RELEASE_VERSION%.*}"
   head_commit="$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || echo "")"
@@ -1848,7 +1916,7 @@ checkout_is_past_baked_release() {
   [ -n "${BAKED_RELEASE_VERSION:-}" ] || return 1
   own_dir="$(script_checkout_dir)"
   [ -n "$own_dir" ] && [ "$own_dir" = "$(cd "$repo_dir" 2>/dev/null && pwd -P)" ] || return 1
-  [ "$(baked_version_of_tree "$repo_dir")" = "$BAKED_RELEASE_VERSION" ] || return 1
+  [ "$(release_version_of_source_tree "$repo_dir")" = "$BAKED_RELEASE_VERSION" ] || return 1
   tag_commit="$(git -C "$repo_dir" rev-parse --verify --quiet "refs/tags/${BAKED_RELEASE_VERSION}^{commit}" 2>/dev/null)" || return 1
   head_commit="$(git -C "$repo_dir" rev-parse --verify --quiet HEAD 2>/dev/null)" || return 1
   [ "$tag_commit" != "$head_commit" ] || return 1
@@ -3154,16 +3222,31 @@ bootstrap_install_env_file() {
       true \
       "every later install.sh run -- and upgrade.sh takes no such flag, regenerating tfvars from the file and from whatever the calling shell still exports, so the file is the only remedy that does not depend on which shell runs the upgrade" \
       true
-    # Gateway redaction: a flag turns it on for this run, and the next
-    # upgrade.sh or --menu apply regenerates from the file.
+    # Gateway redaction: a flag sets it for this run, and the next upgrade.sh
+    # or --menu apply regenerates from the file. On by default (#8467), so an
+    # empty recorded value reads as on, as the generator reads it. =true over
+    # an unrecorded or empty value is undone only in the IP action: an
+    # explicit true pseudonymises IP literals when no action is set, and the
+    # default leaves them alone, so it warns only when no action is set.
+    local redaction_flag_warn=""
+    if [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && ! is_truthy "$PARAM_LITELLM_REDACTION_ENABLED"; then
+      redaction_flag_warn="$PARAM_LITELLM_REDACTION_ENABLED"
+    elif [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && install_env_records_key "$destination" LITELLM_REDACTION_ENABLED \
+      && [ -n "$(recorded_install_env_value "$destination" LITELLM_REDACTION_ENABLED)" ]; then
+      redaction_flag_warn="$PARAM_LITELLM_REDACTION_ENABLED"
+    elif [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && [ -z "${PARAM_LITELLM_REDACTION_IP_ACTION:-}" ] \
+      && [ -z "$(recorded_install_env_value "$destination" LITELLM_REDACTION_IP_ACTION)" ]; then
+      redaction_flag_warn="$PARAM_LITELLM_REDACTION_ENABLED"
+    fi
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_ENABLED --litellm-redaction \
-      "${PARAM_LITELLM_REDACTION_ENABLED:-}" \
-      "A later run without it renders gateway redaction from what the file records, so the next upgrade.sh or --menu apply turns off redaction this run turned on." \
+      "$redaction_flag_warn" \
+      "A later run without it renders gateway redaction from what the file records, on when it records none but then leaving IP literals alone unless the file sets LITELLM_REDACTION_IP_ACTION, so the next upgrade.sh or --menu apply can undo what this run set." \
       true \
-      "every later install.sh run"
+      "every later install.sh run" \
+      true
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_IP_ACTION --litellm-redaction-ip-action \
       "${PARAM_LITELLM_REDACTION_IP_ACTION:-}" \
-      "A later run without it takes the IP action the file records, or pseudonym when it records none." \
+      "A later run without it takes the IP action the file records; when it records none, IP literals are left alone, or pseudonymised if the file records LITELLM_REDACTION_ENABLED=true." \
       false \
       "every later install.sh run"
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_IP_ALLOW_CIDRS --litellm-redaction-ip-allow-cidrs \
@@ -3410,14 +3493,18 @@ bootstrap_install_env_file() {
 matches_release_bundle_ref() {
   local repo_dir="$1"
   local expected_ref="$2"
-  local bundle_file="${repo_dir}/.release-bundle"
+  local bundle_file="${repo_dir}/${KUBE_AGENTS_RELEASE_BUNDLE_MARKER}"
 
   if [ -f "$bundle_file" ]; then
     local bundle_version bundle_tag
-    bundle_version="$(grep -E "^version=" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
-    bundle_tag="$(grep -E "^tag=" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
-    if [ -n "$bundle_version" ] && { [ "$bundle_version" = "$expected_ref" ] || [ "$bundle_tag" = "$expected_ref" ]; }; then
-      echo "$bundle_version"
+    bundle_version="$(grep -E "$RELEASE_BUNDLE_VERSION_KEY_RE" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    bundle_tag="$(grep -E "$RELEASE_BUNDLE_TAG_KEY_RE" "$bundle_file" 2>/dev/null | cut -d'=' -f2- | tr -d '[:space:]' || echo "")"
+    # Either field answers the question. This repository's packager writes both,
+    # but deploy/release-versioning.md documents a match on "version or tag",
+    # and requiring version= first turned a marker carrying only tag= into a
+    # refusal of the very release it names.
+    if [ -n "$expected_ref" ] && { [ "$bundle_version" = "$expected_ref" ] || [ "$bundle_tag" = "$expected_ref" ]; }; then
+      echo "${bundle_version:-$bundle_tag}"
       return 0
     fi
   fi
@@ -3451,6 +3538,24 @@ verify_local_source_ref() {
         print_success "Verified install sources match official release bundle ${bundle_version}."
         return 0
       fi
+      # BAKED_RELEASE_VERSION belongs to the script that is RUNNING, not to the
+      # directory it was handed: a piped release one-liner carries its own
+      # version wherever it is run. So when the directory says which release it
+      # is and disagrees, that is the answer -- without this, standing in an
+      # unpacked older bundle and piping a newer install.sh applied the old
+      # tree's Terraform and charts at the new tag and called it verified.
+      local tree_release=""
+      tree_release="$(release_version_of_source_tree "$repo_dir")"
+      if [ -n "$tree_release" ] && [ "$tree_release" != "$expected_ref" ]; then
+        if [ "$lenient" = "true" ]; then
+          print_warning "Source/image version mismatch: '${repo_dir}' is release '${tree_release}', not '${expected_ref}'."
+          SOURCE_REF_VERIFIED="${repo_dir}@${expected_ref}"
+          return 0
+        fi
+        print_error "Refusing to provision from '${repo_dir}': it is release '${tree_release}', not '${expected_ref}'."
+        print_info "Pass --allow-unverified-source to provision anyway."
+        return 1
+      fi
       SOURCE_REF_VERIFIED="${repo_dir}@${expected_ref}"
       print_success "Verified install sources match baked official release ${BAKED_RELEASE_VERSION}."
       return 0
@@ -3473,12 +3578,12 @@ verify_local_source_ref() {
       return 0
     fi
     print_error "The requested image/source ref '$expected_ref' is not present in the current checkout. Check out that exact revision first."
-    # Only when the checkout's own install.sh carries the version, the line
-    # checkout_is_past_baked_release draws: the baked version belongs to the
-    # running script, and a release's piped installer standing in some other
-    # checkout that lacks the tag is not a line checkout to be told to fetch.
+    # Only when the tree's own scripts carry the version (the line
+    # checkout_is_past_baked_release draws): a piped release install.sh
+    # standing in some other checkout that lacks the tag is not a line checkout
+    # to be told to fetch.
     if [ -n "${BAKED_RELEASE_VERSION:-}" ] && [ "${BAKED_RELEASE_VERSION}" = "${expected_ref}" ] &&
-      [ "$(baked_version_of_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
+      [ "$(release_version_of_source_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
       release_line_recognition_hint "$repo_dir"
     fi
     print_info "Pass --allow-unverified-source to provision anyway."
@@ -3495,7 +3600,7 @@ verify_local_source_ref() {
       # by name (--image-tag with the baked version), one the predicate could not
       # walk (a shallow clone), or an unrelated commit. Same gate as above.
       if [ -n "${BAKED_RELEASE_VERSION:-}" ] && [ "${BAKED_RELEASE_VERSION}" = "${expected_ref}" ] &&
-        [ "$(baked_version_of_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
+        [ "$(release_version_of_source_tree "$repo_dir")" = "${BAKED_RELEASE_VERSION}" ]; then
         release_line_recognition_hint "$repo_dir"
       fi
       print_info "Pass --allow-unverified-source to provision anyway."
@@ -3660,16 +3765,17 @@ source_provisioning_helpers() {
   SCRIPT_DIR="${repo_dir}/scripts/installer"
   # shellcheck source=/dev/null
   source "$helper_script"
+  # The run's private kubeconfig (isolate_kubeconfig) goes when the run does.
+  trap remove_run_kubeconfig EXIT
   # gke_dns_endpoint_flag, for the credentials fetch before the health checks.
   # shellcheck source=/dev/null
   source "${SCRIPT_DIR}/gke_dns_endpoint.sh"
   # The version floors. On the `curl … | bash` path the guard near the top of
   # this file had no file to read them from and armed no-op stubs instead; the
-  # clone has the file, so the real checks replace those stubs here. This is
-  # what makes the Go floor at import_github_pem an actual check on that path
-  # rather than an unconditional `return 0` — it runs at step 12, long after
-  # this step 2. (The gcloud and terraform floors are already past by now:
-  # they run at step 1, before any checkout exists to read a number from.)
+  # clone has the file, so the real checks replace those stubs here. main then
+  # enforces the gcloud and terraform floors immediately afterwards (because
+  # MIN_VERSIONS_LOADED is still false), and import_github_pem enforces the Go
+  # floor at step 12.
   # shellcheck source=/dev/null
   source "${SCRIPT_DIR}/min_versions.sh"
   print_success "Loaded installer defaults from scripts/installer/installer_common.sh"
@@ -4449,6 +4555,10 @@ print_generate_only_handoff() {
   echo -e "  # never the current one. Neither Helm nor lifecycle.sh upgrades them, and a field the served"
   echo -e "  # schema lacks is otherwise pruned from the PlatformAgent for good."
   echo -e "  gcloud container clusters get-credentials ${cluster_name} --location ${region} --project ${project_id}"
+  echo -e "  # From a release before 0.32.0, first set spec.mode to today on each PlatformAgent that the next line"
+  echo -e "  # lists with MODE <none>, as the installer does: the new CRD defaults it to next, which the running operator acts on."
+  echo -e "  kubectl --context $(gke_context_name) get ${PLATFORM_AGENT_CRD_NAME} --all-namespaces -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,MODE:.spec.mode"
+  echo -e "  kubectl --context $(gke_context_name) patch ${PLATFORM_AGENT_CRD_NAME} <name> -n <namespace> --type=merge -p '${PLATFORM_AGENT_MODE_TODAY_PATCH}'"
   echo -e "  kubectl --context $(gke_context_name) apply --server-side --force-conflicts -f ${repo_dir}/charts/kube-agents/crds/"
   if [ -n "$(scope_selector_apis)" ]; then
     echo -e "  # The plan $(scope_selector_apis_reason) by reading APIs the apply below is what"
@@ -5237,7 +5347,8 @@ validate_model_max_tokens() {
 # installer_common.sh sourced.
 validate_litellm_redaction_ip_action() {
   local value="${PARAM_LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-  if ! is_valid_redaction_ip_action "$value"; then
+  # Empty is unset, the chart's default: IP literals left alone (#8467).
+  if [ -n "$value" ] && ! is_valid_redaction_ip_action "$value"; then
     print_error "--litellm-redaction-ip-action must be one of pseudonym, mask, off, got '${value}'."
     return 1
   fi
@@ -7085,6 +7196,8 @@ run_menu_system() {
   fi
   # shellcheck disable=SC1090
   source "$helper_script"
+  # The run's private kubeconfig (isolate_kubeconfig) goes when the run does.
+  trap remove_run_kubeconfig EXIT
 
   # install.env is already loaded at startup; re-apply it here so the panel
   # always opens on the operator's own input, whatever the sourced helpers
@@ -7360,7 +7473,7 @@ run_menu_system() {
           install_env_before="$(umask 077; mktemp "${TMPDIR:-/tmp}/kube-agents-install-env.XXXXXX")"
           # Armed before the write, so a failed write leaves no copy either.
           # shellcheck disable=SC2064 # expand now: the local is gone at exit.
-          trap "rm -f $(printf '%q' "$install_env_before")" EXIT
+          trap "rm -f $(printf '%q' "$install_env_before"); remove_run_kubeconfig" EXIT
           cat "$INSTALL_ENV_FILE" >"$install_env_before"
         fi
 
@@ -7445,7 +7558,7 @@ run_menu_system() {
             # removes a half-written .tmp), before the copy is let go.
             (umask 077; cat "$install_env_before" >"${INSTALL_ENV_FILE}.tmp")
             mv -f "${INSTALL_ENV_FILE}.tmp" "$INSTALL_ENV_FILE"
-            trap - EXIT
+            trap remove_run_kubeconfig EXIT
             rm -f "$install_env_before"
             print_info "${INSTALL_ENV_FILE} is put back as it was before this Save & Apply."
           fi
@@ -7454,7 +7567,7 @@ run_menu_system() {
         fi
         if [ -n "$install_env_before" ]; then
           rm -f "$install_env_before"
-          trap - EXIT
+          trap remove_run_kubeconfig EXIT
         fi
         # A provider or minter switch is where a new fixed-name GSA is first
         # planned on an existing install, so the 409 check runs here too.
@@ -7469,6 +7582,7 @@ run_menu_system() {
         # shellcheck disable=SC2086
         gcloud container clusters get-credentials "$cluster_name" --location "$REGION" \
           --project "$PROJECT_ID" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+        isolate_kubeconfig || true
         refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1
         # A live GitHub minter this render would destroy (#3075), or a GitOps
         # repository it would drop beside a minter this install did not make.
@@ -7751,14 +7865,21 @@ main() {
       auto_install_tool "$tool"
     fi
   done
-  require_min_gcloud_version || exit 1
-  require_min_terraform_version || exit 1
+  if [ "$MIN_VERSIONS_LOADED" = "true" ]; then
+    require_min_gcloud_version || exit 1
+    require_min_terraform_version || exit 1
+  fi
 
   # 3. Provisioning Sources & Shared Defaults
   print_step "2. Setting up Workspace Repository"
   local repo_dir=""
   acquire_source_repo repo_dir "$image_tag"
   source_provisioning_helpers "$repo_dir"
+  if [ "$MIN_VERSIONS_LOADED" != "true" ]; then
+    require_min_gcloud_version || exit 1
+    require_min_terraform_version || exit 1
+    MIN_VERSIONS_LOADED="true"
+  fi
   resolve_shared_defaults
   # An install.env that still assigns PLATFORM_AGENT_MODE is told once that
   # the key is not read; bootstrap_install_env unset the value already.
@@ -8408,16 +8529,23 @@ main() {
   # before the rest of the interview rather than after it. A misspelt toggle is
   # refused rather than read as off. While redaction is off the recorded IP
   # action and rules are inert, as in the generator; an IP action typed on this
-  # run is checked either way.
+  # run is checked either way. Empty is unset, the chart's default (on), and
+  # stays empty: the chart reads an explicit true as an opt-in that keeps IP
+  # pseudonymisation when no IP action is set, so the default must not be
+  # recorded or passed as true (#8467).
   local redaction_enabled="${PARAM_LITELLM_REDACTION_ENABLED:-$DEFAULT_LITELLM_REDACTION_ENABLED}"
-  if ! is_bool_spelling "$redaction_enabled"; then
+  if [ -n "$redaction_enabled" ] && ! is_bool_spelling "$redaction_enabled"; then
     print_error "LITELLM_REDACTION_ENABLED='${redaction_enabled}' is neither true nor false. Fix it in install.env."
     exit 1
   fi
-  if is_truthy "$redaction_enabled" || [ "${PARAM_LITELLM_REDACTION_IP_ACTION_PASSED:-false}" = "true" ]; then
+  local redaction_on="false"
+  if [ -z "$redaction_enabled" ] || is_truthy "$redaction_enabled"; then
+    redaction_on="true"
+  fi
+  if [ "$redaction_on" = "true" ] || [ "${PARAM_LITELLM_REDACTION_IP_ACTION_PASSED:-false}" = "true" ]; then
     validate_litellm_redaction_ip_action || exit 1
   fi
-  if is_truthy "$redaction_enabled" && [ -n "${LITELLM_REDACTION_RULES:-}" ]; then
+  if [ "$redaction_on" = "true" ] && [ -n "${LITELLM_REDACTION_RULES:-}" ]; then
     hcl_redaction_rules "$LITELLM_REDACTION_RULES" >/dev/null || exit 1
   fi
   # The scoped service account pool, checked here for the same reason as the
@@ -9338,6 +9466,7 @@ main() {
     # shellcheck disable=SC2086
     gcloud container clusters get-credentials "$cluster_name" --location "$region" \
       --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null 2>&1 || true
+    isolate_kubeconfig || true
     refuse_apply_over_undeclared_scope "${NAMESPACE:-$DEFAULT_NAMESPACE}" || exit 1
   fi
   # A live GitHub minter this render would destroy (#3075): an install.env
@@ -9494,7 +9623,7 @@ main() {
   # the cluster already built.
   if [ "$registry_prefix" != "$DEFAULT_REGISTRY_PREFIX" ] || [ -n "$third_party_registry_prefix" ]; then
     echo -e "  • ${C_CYAN}Container Registry:${C_RESET} ${registry_prefix}"
-    echo -e "  • ${C_CYAN}Third-Party Images:${C_RESET} ${third_party_registry_prefix:-upstream registries (quay.io, ghcr.io, docker.io, us-docker.pkg.dev)}"
+    echo -e "  • ${C_CYAN}Third-Party Images:${C_RESET} ${third_party_registry_prefix:-upstream registries (quay.io, ghcr.io, docker.io)}"
   fi
   if gitops_forge_uses_token "${PARAM_GITOPS_FORGE:-github}" && [ -n "$github_repo" ]; then
     echo -e "  • ${C_CYAN}GitOps Infrastructure Repo:${C_RESET} $(GITOPS_FORGE="$PARAM_GITOPS_FORGE" GITOPS_HOST="$PARAM_GITOPS_HOST" GITOPS_REPO="$github_repo" gitops_repo_url) ($(gitops_forge_label "$PARAM_GITOPS_FORGE"); token in Secret ${PARAM_GITLAB_TOKEN_SECRET})"
@@ -9799,6 +9928,8 @@ main() {
   # shellcheck disable=SC2086
   gcloud container clusters get-credentials "$cluster_name" --location "$region" \
     --project "$project_id" $GKE_DNS_ENDPOINT_FLAG >/dev/null
+  # On failure the check below names the context kubectl would have used.
+  isolate_kubeconfig || true
   local expected_ctx
   expected_ctx="$(gke_context_name)"
   local current_ctx

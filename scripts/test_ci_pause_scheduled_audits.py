@@ -942,24 +942,27 @@ class ChainWatchTest(unittest.TestCase):
             return log.read_text().splitlines() if log.exists() else []
 
     def test_the_watch_runs_passes_and_a_stop_ends_its_nap_at_once(self):
-        # A 4s nap against a 2.5s bound: a stop that lands mid-pass legitimately
+        # A 6s nap against a 3.5s bound: a stop that lands mid-pass legitimately
         # waits one of the stop's own 1s polls, so the bound has to clear that,
         # and the nap has to be longer than the bound for "waited out the nap"
-        # to be told apart. Timed in Python, not with bash's whole-second
-        # SECONDS, which rounds a 1.1s stop up to 2 (#5910).
+        # to be told apart. Timed with bash's sub-second EPOCHREALTIME rather
+        # than whole-second SECONDS (#5910) or spawning python3 inside the timed
+        # window (#9563).
         py = shlex.quote(sys.executable)
-        now = f"{py} -c 'import time; print(time.time())'"
-        calls = self.run_watch(4, 'echo "$1 $2" >> "$LOG"', [
-            "sleep 9",
-            f"start=$({now})",
+        calls = self.run_watch(6, 'echo "$1 $2" >> "$LOG"', [
+            'n=0; until [ -s "$LOG" ] && [ "$(wc -l < "$LOG")" -ge 2 ] || [ "$n" -ge 100 ]; do sleep 0.2; n=$((n + 1)); done',
+            '[ "$(wc -l < "$LOG")" -ge 2 ]',
+            "sleep 0.5",
+            'start="${EPOCHREALTIME}"',
             "stop_chain_audits_watch",
+            'end="${EPOCHREALTIME}"',
             # The nap ended at once, not at its next wake-up.
-            f"{py} -c 'import sys; sys.exit(float(sys.argv[2]) - float(sys.argv[1]) > 2.5)' \"$start\" \"$({now})\""
+            f"{py} -c 'import sys; sys.exit(float(sys.argv[2]) - float(sys.argv[1]) > 3.5)' \"$start\" \"$end\""
             ' || { echo "stop waited out the nap" >&2; exit 9; }',
             '[ ! -e "{tmp}/watch.running" ] && [ ! -e "{tmp}/watch.pid" ]',
             'n=$(wc -l < "$LOG")',
             # Longer than the interval: a watch that survived the stop would pass again.
-            "sleep 5",
+            "sleep 7",
             '[ "$(wc -l < "$LOG")" -eq "$n" ]',
         ])
         self.assertGreaterEqual(len(calls), 2)

@@ -197,7 +197,7 @@ The changes that close them, ordered by what the user gains first, tracked from 
 2. The agent container's memory request sized from the scale data (the sizing epic, #3753), with a restart alert on by default: the assistant stops disappearing under load.
 3. The roster answers the fleet facts it already holds in the turn (cluster names, versions, the last sweep's health, the deployed version, the model behind `model-default`), with the reconcile's prune making the roster trustworthy or the answer labelled with its age: fleet questions in seconds.
 4. "try again" bound to the last card: resume or re-file once, with the card's own result, never a second interpretation.
-5. Zonal skew and anomaly discovery built as designed in `docs/designs/fleet-anomaly-detection-checks.md`, and routed by name.
+5. Zonal skew and anomaly discovery built as designed in [`docs/designs/fleet-anomaly-detection-checks.md`](designs/fleet-anomaly-detection-checks.md), and routed by name.
 6. Scheduled reports reach the Google Chat channel on a Workload Identity install, and a delivery failure surfaces in chat within the hour.
 7. The first report posts to the home channel when it is ready, without waiting for the user's first message.
 8. A sign of life within 10 s of every request on every backend, before the model turn.

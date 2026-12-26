@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import replay_proxy
+import schema
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REDACTOR = str(REPO_ROOT / "agents/chat/defaults/plugins/common/redactor.py")
@@ -461,6 +462,48 @@ class ObserveFailureTest(ProxyTestCase):
 
     def test_non_streamed_body_that_is_not_json(self):
         self.check(b"<html>upstream error page</html>", stream=False)
+
+
+class StreamStorableTest(ProxyTestCase):
+    """A stream counts as finished only when it names a finish_reason and carries no error event."""
+
+    def unstorable(self, body, stream):
+        FakeLiteLLM.custom_body = body
+        status, _, payload = self.request("POST", "/v1/chat/completions", chat("t_11111111", stream=stream))
+        self.assertEqual((status, payload), (200, body), "the client gets every byte")
+        return self.lines(1)[0]["unstorable"]
+
+    def test_a_partial_answer_then_an_error_event_is_unstorable(self):
+        body = (sse(json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Half an"}}]}))
+                + sse(json.dumps({"error": {"message": "upstream went away", "code": 500}})) + b"data: [DONE]\n\n")
+        self.assertIn("stream_error", self.unstorable(body, stream=True))
+
+    def test_an_error_event_after_a_finish_reason_is_unstorable(self):
+        body = (sse(json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
+                                             "delta": {"role": "assistant", "content": "Done."}}]}))
+                + sse(json.dumps({"error": {"message": "late"}})) + b"data: [DONE]\n\n")
+        self.assertIn("stream_error", self.unstorable(body, stream=True))
+
+    def test_a_null_error_field_is_not_an_error_event(self):
+        body = sse(json.dumps({"error": None, "choices": [{"index": 0, "finish_reason": "stop",
+                                                          "delta": {"role": "assistant", "content": "Done."}}]}))
+        self.assertEqual(self.unstorable(body + b"data: [DONE]\n\n", stream=True), [])
+
+    def test_a_stream_without_a_finish_reason_is_unstorable(self):
+        body = sse(json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Done."}}]}))
+        self.assertIn("stream_without_finish_reason", self.unstorable(body + b"data: [DONE]\n\n", stream=True))
+
+    def test_a_finished_stream_is_storable(self):
+        body = sse(json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
+                                            "delta": {"role": "assistant", "content": "Done."}}]}))
+        self.assertEqual(self.unstorable(body + b"data: [DONE]\n\n", stream=True), [])
+
+    def test_a_response_not_streamed_may_name_no_finish_reason(self):
+        body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}}]}).encode()
+        # The fake sends only extra_headers with a custom body that is not streamed.
+        FakeLiteLLM.extra_headers = {"x-litellm-model-group": "model-default", "x-litellm-attempted-fallbacks": "0"}
+        self.addCleanup(setattr, FakeLiteLLM, "extra_headers", {})
+        self.assertEqual(self.unstorable(body, stream=False), [])
 
 
 class MergeDeltaTest(unittest.TestCase):
@@ -1184,6 +1227,21 @@ class ShutdownTest(unittest.TestCase):
             proxy.log({"event": "late"})  # after close: stdout only, no new segment
             release.set()
         self.assertFalse([n for n in os.listdir(os.path.join(self.tmp, "l2")) if n.endswith(".open")])
+
+class DiffSnippetsTest(unittest.TestCase):
+    """A miss's snippets and signature; with no saved message there is no signature to group by."""
+
+    def test_a_saved_message_gives_both_snippets_and_a_signature(self):
+        block = replay_proxy.diff_snippets("status READY 3/3 pods", "status READY 2/3 pods")
+        self.assertEqual(block[schema.MISS_SIGNATURE], "status READY #/# pods -> status READY #/# pods")
+        self.assertEqual(block[schema.MISS_SAVED_SNIPPET], "status READY 3/3 pods")
+
+    def test_no_saved_message_gives_no_signature(self):
+        block = replay_proxy.diff_snippets(None, "status READY 2/3 pods")
+        self.assertIsNone(block[schema.MISS_SIGNATURE], "not the current message's opening against nothing")
+        self.assertIsNone(block[schema.MISS_SAVED_SNIPPET])
+        self.assertEqual(block[schema.MISS_CURRENT_SNIPPET], "status READY 2/3 pods")
+
 
 if __name__ == "__main__":
     unittest.main()

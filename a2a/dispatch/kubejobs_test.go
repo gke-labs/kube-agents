@@ -83,6 +83,7 @@ func newKubeJobsWithParam(t *testing.T, kube kubernetes.Interface, cfg *lib.Disp
 // labels and the shape the admission policy requires; a second Launch finds
 // it rather than failing.
 func TestTheKubeJobIsTheTemplateAsRendered(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	kube := fake.NewClientset()
 	k := newKubeJobsWithParam(t, kube, &cfg)
@@ -126,6 +127,7 @@ func TestTheKubeJobIsTheTemplateAsRendered(t *testing.T) {
 
 // A profile the config has no template for is refused, not launched bare.
 func TestAKubeJobNeedsATemplate(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	cfg.Profiles[0].JobTemplateRef = nil
 	kube := fake.NewClientset()
@@ -144,6 +146,7 @@ func TestAKubeJobNeedsATemplate(t *testing.T) {
 // restart) reports that Job's creation, so the dispatcher's start window
 // counts from when the Job's own deadline does.
 func TestAKubeJobIsFoundAgainWithItsCreation(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	created := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 	existing, err := buildJob(cfg, &cfg.Profiles[0], kubeJobsTemplateRaw(t), "unattended", lib.SubmitKindTop, "task-1")
@@ -162,6 +165,7 @@ func TestAKubeJobIsFoundAgainWithItsCreation(t *testing.T) {
 }
 
 func TestKubeJobsFindsTheJobsPod(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	kube := fake.NewClientset()
 	k := newKubeJobsWithParam(t, kube, &cfg)
@@ -220,6 +224,7 @@ func TestKubeJobsFindsTheJobsPod(t *testing.T) {
 
 // A failed pod of the Job's is failed, even before the Job says so.
 func TestAFailedKubeJobPodIsFailed(t *testing.T) {
+	t.Parallel()
 	cfg := kubeJobsConfig(t)
 	kube := fake.NewClientset()
 	k := newKubeJobsWithParam(t, kube, &cfg)
@@ -246,6 +251,7 @@ func TestAFailedKubeJobPodIsFailed(t *testing.T) {
 // automount), and the Job carries the operator's labels, the dispatcher's
 // marker among them, by which the operator's teardown finds it.
 func TestTheRenderedJobConfigBuildsAJob(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-dispatch-config-jobs.json")
 	if err != nil {
 		t.Fatal(err)
@@ -285,6 +291,7 @@ var updateDispatcherJob = flag.Bool("update-dispatcher-job", false, "rewrite the
 var dispatcherJobFixture = filepath.Join("..", "..", "k8s-operator", "internal", "controller", "testdata", "a2a-dispatcher-job.json")
 
 func TestTheBuiltJobMatchesTheAdmissionFixture(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile("testdata/rendered-dispatch-config-jobs.json")
 	if err != nil {
 		t.Fatal(err)
@@ -323,6 +330,7 @@ func TestTheBuiltJobMatchesTheAdmissionFixture(t *testing.T) {
 // Job's condition or by its Succeeded pod, rather than waited on for the
 // whole start limit.
 func TestAFinishedKubeJobIsFailed(t *testing.T) {
+	t.Parallel()
 	for name, finish := range map[string]func(t *testing.T, kube *fake.Clientset, job *batchv1.Job){
 		"complete": func(t *testing.T, kube *fake.Clientset, job *batchv1.Job) {
 			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
@@ -362,6 +370,7 @@ func TestAFinishedKubeJobIsFailed(t *testing.T) {
 // The dispatcher Job policy's refusal is ErrJobRefusedByPolicy; another
 // Forbidden (RBAC, say) is not.
 func TestAPolicyRefusalIsTold(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		msg  string
 		want bool
@@ -412,6 +421,7 @@ func renderedFixtureJob(t *testing.T, cfg lib.DispatchConfig) (*batchv1.Job, err
 // Job is built. The param read is always the profile's own, and a profile
 // with no reference has no template.
 func TestTheJobTemplateIsReadOnlyWhenItIsTheConfigsRendering(t *testing.T) {
+	t.Parallel()
 	ref := &lib.DispatchJobTemplateRef{Hash: "aaaa"}
 	param := func(hash string) []byte {
 		return []byte(`{"metadata":{"annotations":{"` + lib.DispatchJobTemplateHashAnnotation + `":"` + hash + `"}},"spec":{"template":{"spec":{"containers":[{"name":"w"}]}}}}`)
@@ -466,6 +476,7 @@ func TestTheJobTemplateIsReadOnlyWhenItIsTheConfigsRendering(t *testing.T) {
 // and a 404 from the API server reads as NotFound, which jobTemplate turns
 // into a held launch.
 func TestGetJobTemplateReadsTheParamsPath(t *testing.T) {
+	t.Parallel()
 	var asked string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked = r.URL.Path

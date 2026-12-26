@@ -55,7 +55,7 @@ __INLINE_HEALTH__
     -webkit-font-smoothing:antialiased; }
   .wrap { max-width:760px; margin:0 auto; padding:0 24px 80px; }
   /* The two table pages need the width; the prose pages read better narrow. */
-  body[data-page="grid"] .wrap, body[data-page="cases"] .wrap, body[data-page="nightly"] .wrap, body[data-page="trend"] .wrap { max-width:1120px; }
+  body[data-page="grid"] .wrap, body[data-page="cases"] .wrap, body[data-page="nightly"] .wrap, body[data-page="trend"] .wrap, body[data-page="validated"] .wrap { max-width:1120px; }
   a { color:var(--accent-link,var(--accent)); text-decoration:none; font-weight:600; }
   a:hover { text-decoration:underline; }
   b, strong { font-weight:650; }
@@ -332,6 +332,7 @@ __INLINE_HEALTH__
   table.rel td { padding:9px 12px; border-bottom:1px solid var(--line); vertical-align:middle; }
   table.rel tr:last-child td { border-bottom:0; }
   table.rel td.num { font-variant-numeric:tabular-nums; font-weight:600; color:var(--text-secondary); }
+  table.rel td.vcase { white-space:nowrap; }
   table.rel .tnote { font-size:12px; color:var(--text-muted); margin-top:1px; }
   .pill { display:inline-flex; align-items:center; border-radius:6px; padding:3px 9px; font-size:11px; font-weight:750; letter-spacing:.03em; }
   .p-pass { background:var(--good-bg); color:var(--good-text); }
@@ -405,7 +406,7 @@ __INLINE_HEALTH__
 <div class="top"><div class="top-in">
   <span class="brand"><img class="logo" src="__LOGO__" alt="" width="22" height="22">kube-agents <span class="tag">evals</span></span>
   <nav class="nav">
-    <a href="index.html" __NAV_BRIEF__>Brief</a><a href="grid.html" __NAV_GRID__>Grid</a><a href="cases.html" __NAV_CASES__>Cases</a><a href="nightly.html" __NAV_NIGHTLY__>Nightly</a><a href="trend.html" __NAV_TREND__>Trend</a>__NAV_RUN__
+    <a href="index.html" __NAV_BRIEF__>Brief</a><a href="grid.html" __NAV_GRID__>Grid</a><a href="cases.html" __NAV_CASES__>Cases</a><a href="nightly.html" __NAV_NIGHTLY__>Nightly</a><a href="trend.html" __NAV_TREND__>Trend</a><a href="validated.html" __NAV_VALIDATED__>Validated</a>__NAV_RUN__
   </nav>
   <span class="meta"><span id="headmeta">__META__</span> · <span id="freshness" class="fresh">__FRESHNESS__</span></span>
 </div></div>

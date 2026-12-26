@@ -112,6 +112,9 @@ type tierVerdict struct {
 	// unknown are listed names with no usable tier; conflict are
 	// unattended-mode tiers refused beside the one the profile serves.
 	unknown, conflict []string
+	// listedUnattended are the listed tiers of the unattended mode, in
+	// allowedTiers order, those in conflict too.
+	listedUnattended []string
 	// modes is each renderable or draining tier's mode.
 	modes map[string]string
 	// draining are tiers that left the profile and still drain, each until
@@ -143,6 +146,7 @@ func decideTiers(p *agentv1alpha1.AgentProfile, cat tierCatalog, rendered []stri
 			unattended = append(unattended, tier)
 		}
 	}
+	v.listedUnattended = unattended
 	if len(unattended) > 1 {
 		var incumbent []string
 		for _, tier := range unattended {
@@ -222,6 +226,12 @@ var allowedTierNameRE = regexp.MustCompile(`^[a-z0-9]{1,10}$`)
 // never written to the API server.
 const renderedTierModesAnnotation = "kubeagents.x-k8s.io/internal-rendered-tier-modes"
 
+// listedUnattendedTiersAnnotation carries a narrowed copy's listed tiers of
+// the unattended mode, those in conflict too, which allowedTiers of the copy
+// no longer has. Set only on the in-memory copies narrowedCopy makes, never
+// written to the API server.
+const listedUnattendedTiersAnnotation = "kubeagents.x-k8s.io/internal-listed-unattended-tiers"
+
 // renderableAgentProfiles narrows each profile to its renderable tiers and
 // leaves out a profile with none. It returns each profile's verdict, keyed
 // by name, for its conditions.
@@ -280,6 +290,7 @@ func narrowedCopy(p *agentv1alpha1.AgentProfile, v tierVerdict) *agentv1alpha1.A
 	}
 	cp.Annotations[renderedTierModesAnnotation] = strings.Join(pairs, ",")
 	cp.Annotations[drainingTiersAnnotation] = strings.Join(ends, ",")
+	cp.Annotations[listedUnattendedTiersAnnotation] = strings.Join(v.listedUnattended, ",")
 	var ending []string
 	for _, tier := range drains {
 		if v.ending[tier] {

@@ -461,7 +461,7 @@ func TestValidateDelegateForHoldsABatchToTheWidth(t *testing.T) {
 		"an entry over the text cap":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: strings.Repeat("x", lib.DelegateTextCap+1)}}}, width: 4, want: "task 2: text is too long"},
 		"an entry with no addressee":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Text: "y"}}}, width: 4, want: "task 2: addressee is required"},
 		"platform parameters inside":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "platform", Text: "y", Parameters: map[string]string{"cluster": "dev"}}}}, width: 4, want: "task 2: platform takes no parameters"},
-		"a batch over the lib ceiling":     {req: batch(lib.DelegateBatchMax + 1), width: 4, want: "at most 4"},
+		"a batch no reader takes":          {req: batch(lib.DelegateBatchReadMax + 1), width: 4, want: "at most 4"},
 		"an entry naming a script":         {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: "y", Script: "stall-scan"}}}, width: 4, want: "task 2: " + refuseDelegateScript},
 		"a script entry with no text":      {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{{Addressee: "cluster", Script: "stall-scan"}}}, width: 4, want: "task 1: " + refuseDelegateScript},
 		"a script beside the tasks":        {req: lib.DelegateRequest{Script: "stall-scan", Tasks: []lib.DelegateTask{entry}}, width: 4, want: "not both"},
@@ -537,5 +537,18 @@ sleep 60
 	}
 	if r := artifactText(task, lib.ArtifactResult); !strings.HasPrefix(r, "delegated 2 tasks") {
 		t.Fatalf("result = %q", r)
+	}
+}
+
+// TestTheHandOffLineNamesTheTrimmedAddressee: the hand-off text names each
+// addressee as the gateway dispatches it, trimmed, so the gateway's exact
+// match that holds the bare line back (#8908) holds for a padded one too.
+func TestTheHandOffLineNamesTheTrimmedAddressee(t *testing.T) {
+	if got := delegatedTo(lib.DelegateRequest{Addressee: " platform ", Text: "x"}); got != "delegated to platform" {
+		t.Errorf("single: %q", got)
+	}
+	batch := lib.DelegateRequest{Tasks: []lib.DelegateTask{{Addressee: " cluster ", Text: "a"}, {Addressee: "cluster", Text: "b"}, {Addressee: "tse ", Text: "c"}}}
+	if got := delegatedTo(batch); got != "delegated 3 tasks to cluster, tse" {
+		t.Errorf("batch: %q", got)
 	}
 }

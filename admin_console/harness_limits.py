@@ -44,6 +44,13 @@ SCHEMA_VERSION = 1
 BASE_FACTOR = "base"
 # The mode the Phase 1 plan measures; selected when the commit has it.
 DEFAULT_MODE = "next"
+# The door a record's prompts took (bench/scale/README.md). A record with no
+# transport was written before the field, when every run took the agent API.
+LEGACY_TRANSPORT = "api"
+INJECT_TRANSPORT = "inject"
+# A run on any door but the agent API's is its own choice on the mode axis,
+# "mode|transport", so a build measured on both doors never fits them together.
+TRANSPORT_SEPARATOR = "|"
 COMMIT_LABEL_LENGTH = 12
 # "YYYY-MM-DD", the date part of a record's ISO 8601 start time.
 DATE_LENGTH = 10
@@ -201,7 +208,6 @@ NO_FIT_LABEL = "no fit"
 PREDICTED_LABEL = "predicted, not measured"
 INTERPOLATED_LABEL = "within the measured range"
 MEASURED_LABEL = "measured at the base point"
-BASE_VALUE_LABEL = "base value"
 NO_VALUE = "—"
 NO_LIMIT_TEXT = "no limit"
 # Inputs from this value up read as whole numbers.
@@ -249,7 +255,7 @@ UNFIXABLE = MappingProxyType(
             "with a 25 s session-create timeout. No setting changes it."
         ),
         FAILED_PROMPTS: (
-            "The agent API gave no answer, an empty answer, a transport failure, or an "
+            "The agent gave no answer, an empty answer, a transport failure, or an "
             "answer with no model call behind it. The errors column of the raw records "
             "names the cause."
         ),
@@ -362,7 +368,7 @@ METRICS = MappingProxyType(
         TOKENS_INPUT: MetricSpec("Input tokens, every caller (whole prompt)"),
         TOKENS_OUTPUT: MetricSpec("Output tokens, every caller"),
         TOKENS_CACHED: MetricSpec("Cached tokens, every caller"),
-        RUN_TOKENS_INPUT: MetricSpec("Input tokens, the run's prompts (non-cached part)"),
+        RUN_TOKENS_INPUT: MetricSpec("Input tokens, the run's prompts (api: non-cached part; inject: with cached reads)"),
         RUN_TOKENS_OUTPUT: MetricSpec("Output tokens, the run's prompts"),
         RUN_TOKENS_CACHED: MetricSpec("Cached tokens, the run's prompts"),
         CHURN_ACHIEVED: MetricSpec("Pods created per minute, achieved"),
@@ -570,6 +576,7 @@ class Record:
     provider_429s: int = 0
     excluded_from: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    transport: str = LEGACY_TRANSPORT
     _readings: dict[tuple[str, str | None], float] = field(
         init=False, repr=False, compare=False
     )
@@ -895,6 +902,11 @@ def _record(item: Any, where: str) -> Record:
     image = item.get("image", "")
     if not isinstance(image, str):
         raise HarnessDataError(f"{where}: image is not a string")
+    # Checked before the default: a falsy non-string (false, 0, []) is malformed, not a legacy record.
+    transport = item.get("transport")
+    if transport is not None and not isinstance(transport, str):
+        raise HarnessDataError(f"{where}: transport is not a string")
+    transport = transport or LEGACY_TRANSPORT
     return Record(
         key=_text(item, "key", where),
         commit=_text(item, "commit", where),
@@ -916,6 +928,7 @@ def _record(item: Any, where: str) -> Record:
         provider_429s=int(_number(item.get("provider_429s", 0), f"{where}: provider_429s")),
         excluded_from=_texts(item, "excluded_from", where),
         errors=_texts(item, "errors", where),
+        transport=transport,
     )
 
 
@@ -980,12 +993,24 @@ def commit_label(records: Iterable[Record], commit: str) -> str:
     return LABEL_SEPARATOR.join(part for part in parts if part)
 
 
+def mode_choice(record: Record) -> str:
+    """The record's place on the mode axis: its mode, then its door unless that is the agent API's."""
+    if record.transport == LEGACY_TRANSPORT:
+        return record.mode
+    return f"{record.mode}{TRANSPORT_SEPARATOR}{record.transport}"
+
+
 def modes(records: Iterable[Record], commit: str) -> list[str]:
-    return sorted({record.mode for record in records if record.commit == commit})
+    """Every mode the commit measured, one choice per door it took."""
+    return sorted({mode_choice(record) for record in records if record.commit == commit})
 
 
 def default_mode_index(available: Sequence[str]) -> int:
-    return available.index(DEFAULT_MODE) if DEFAULT_MODE in available else 0
+    """The default mode on the default (inject) door, else on the agent API's, else the first."""
+    for preferred in (f"{DEFAULT_MODE}{TRANSPORT_SEPARATOR}{INJECT_TRANSPORT}", DEFAULT_MODE):
+        if preferred in available:
+            return available.index(preferred)
+    return 0
 
 
 def default_commit_index(records: Sequence[Record], available: Sequence[str]) -> int:
@@ -1001,8 +1026,9 @@ def default_commit_index(records: Sequence[Record], available: Sequence[str]) ->
 
 
 def select(records: Iterable[Record], commit: str, mode: str) -> tuple[Record, ...]:
+    """The commit's runs at one choice of ``modes``: one mode on one door, never both doors."""
     return tuple(
-        record for record in records if record.commit == commit and record.mode == mode
+        record for record in records if record.commit == commit and mode_choice(record) == mode
     )
 
 
@@ -2520,87 +2546,8 @@ def percent(share: float | None) -> str:
     return f"{share:.0%}"
 
 
-def resource_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
-    rows = []
-    for check in checks:
-        room = headroom(check)
-        room_text = NO_VALUE
-        if room is not None:
-            room_text = f"{format_value(check.metric, room)} ({room / check.lines[0].value:.0%})"
-        rows.append(
-            {
-                "Container": check.container or NO_VALUE,
-                "Resource": metric_spec(check.metric).label,
-                "Predicted peak": format_value(
-                    check.metric, check.prediction.value if check.prediction else None
-                ),
-                "Limit": format_value(
-                    check.metric, check.lines[0].value if check.lines else None
-                ),
-                "Headroom": room_text,
-                "Status": STATUS_LABELS[check.status],
-                "Reached at": percent(check.reached),
-                "Basis": basis(check.prediction),
-            }
-        )
-    return rows
-
-
-def threshold_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
-    return [
-        {
-            "Check": check.name,
-            "Container": check.container or NO_VALUE,
-            "Predicted": format_value(
-                check.metric, check.prediction.value if check.prediction else None
-            ),
-            "Threshold": "; ".join(line.label for line in check.lines),
-            "Status": STATUS_LABELS[check.status],
-            "Reached at": percent(check.reached),
-            "Basis": basis(check.prediction),
-        }
-        for check in checks
-    ]
-
-
 def _optional_number(value: float | None) -> str:
     return NO_VALUE if value is None else _axis_text(value)
-
-
-def recommendation_rows(items: Iterable[Recommendation]) -> list[dict[str, str]]:
-    rows = []
-    for item in items:
-        flags = dict.fromkeys(
-            flag
-            for prediction in (item.memory, item.cpu)
-            if prediction is not None
-            for flag in basis_flags(prediction)
-        )
-        rows.append(
-            {
-                "Container": item.container,
-                "Field": item.field,
-                "Predicted memory peak": format_value(
-                    MEMORY_PEAK, item.memory.value if item.memory else None
-                ),
-                "Memory limit": memory_quantity(item.memory_bytes)
-                if item.memory_bytes
-                else NO_VALUE,
-                "Predicted CPU peak": format_value(
-                    CPU_PEAK, item.cpu.value if item.cpu else None
-                ),
-                "CPU limit": cpu_quantity(item.cpu_cores) if item.cpu_cores else NO_VALUE,
-                "Basis": "; ".join(flags) or NO_VALUE,
-            }
-        )
-    return rows
-
-
-def _request_text(memory_bytes: float, cpu_cores: float) -> tuple[str, str]:
-    return (
-        memory_quantity(memory_bytes) if memory_bytes > 0 else NO_VALUE,
-        cpu_quantity(cpu_cores) if cpu_cores > 0 else NO_VALUE,
-    )
 
 
 def unfixable_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
@@ -2616,10 +2563,6 @@ def unfixable_rows(checks: Iterable[Check]) -> list[dict[str, str]]:
         for check in checks
         if check.metric in UNFIXABLE
     ]
-
-
-def _pairs(values: Mapping[str, float]) -> str:
-    return ", ".join(f"{name}={value:g}" for name, value in values.items())
 
 
 # --- charts -----------------------------------------------------------------

@@ -8,6 +8,9 @@
 
 set -euo pipefail
 
+readonly USAGE_LINE="Usage: ./tests/e2e/scripts/teardown_ci_iam.sh --gcp_project <GCP_PROJECT_ID> --git_project <GITHUB_OWNER/REPO>"
+readonly EXAMPLE_LINE="Example: ./tests/e2e/scripts/teardown_ci_iam.sh --gcp_project kube-agents-autopush --git_project gke-labs/kube-agents"
+
 # Check Prerequisites
 if ! command -v gcloud &>/dev/null; then
   echo "[ERROR] gcloud CLI is required but not installed." >&2
@@ -37,7 +40,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "[ERROR] Unknown argument: $1" >&2
-      echo "Usage: ./tests/e2e/teardown_ci_iam.sh --gcp_project <GCP_PROJECT_ID> --git_project <GITHUB_OWNER/REPO>" >&2
+      echo "${USAGE_LINE}" >&2
       exit 1
       ;;
   esac
@@ -45,8 +48,8 @@ done
 
 if [ -z "$PROJECT_ID" ] || [ -z "$GITHUB_REPO" ]; then
   echo "[ERROR] Both mandatory flags --gcp_project and --git_project are required." >&2
-  echo "Usage: ./tests/e2e/teardown_ci_iam.sh --gcp_project <GCP_PROJECT_ID> --git_project <GITHUB_OWNER/REPO>" >&2
-  echo "Example: ./tests/e2e/teardown_ci_iam.sh --gcp_project kube-agents-autopush --git_project gke-labs/kube-agents" >&2
+  echo "${USAGE_LINE}" >&2
+  echo "${EXAMPLE_LINE}" >&2
   exit 1
 fi
 

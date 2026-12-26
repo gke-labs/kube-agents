@@ -88,12 +88,12 @@ import vcs_client
 
 LOGGER = logging.getLogger(__name__)
 
-#: How many proposals, comments or commits one read asks for. The verbs cap a
+#: How many proposals or commits one paged read asks for. The verbs cap a
 #: page at 100 and report `truncated` rather than silently cutting the list.
-#: For the conversation that is the ceiling — see `list_comments`, which
-#: refuses a truncated one. For the two listings the sweep has to read to the
-#: end, the proposals and a proposal's commits, a truncated page is followed by
-#: the next: see `BrokerProvider._pages`.
+#: For the two listings the sweep has to read to the end, the proposals and a
+#: proposal's commits, a truncated page is followed by the next: see
+#: `BrokerProvider._pages`. Conversation reads use `MAX_CONVERSATION_SIZE`
+#: instead — see `list_comments`.
 PAGE_SIZE = 100
 
 #: How many pages `_pages` will walk before it stops and says so. Ten pages of
@@ -106,6 +106,17 @@ MAX_PAGES = 10
 
 #: The most items one listing reads, in the words the operator warning uses.
 LISTING_CEILING = PAGE_SIZE * MAX_PAGES
+
+#: How many comments one `proposal-view` conversation read asks for. Matches
+#: `providers.validate.MAX_CONVERSATION_SIZE` on the broker side, which pages
+#: the forge's comment endpoints up to this ceiling and sets
+#: `commentsTruncated` if any endpoint fills it — see `list_comments`, which
+#: refuses a truncated conversation rather than reading a partial thread.
+#: Declared here rather than imported from `providers.validate` because this
+#: module is staged into `/opt/vcs/libexec/platform/` in the sandbox image
+#: without the broker's `providers` package; `test_forge.py` pins the two
+#: values equal.
+MAX_CONVERSATION_SIZE = 1000
 
 #: The branch prefix the agent's own pull requests carry. Only one place writes
 #: it in code — `audit_report.group_branch_for` — and `submit-suggestion`'s
@@ -173,11 +184,12 @@ SANDBOX_FORGE = "/opt/vcs/libexec/platform/forge.py"
 #: larger constant.
 FORWARD_TIMEOUT_S = 90
 
-#: A conversation that does not fit one page. Its own code because it is not a
-#: fault anywhere -- the forge answered, the credential worked, the pull request
-#: is fine -- and an operator reading `REPO_UNREACHABLE` would go looking in the
-#: wrong three places. What it means is that this thread has outgrown what one
-#: verb call can read, and the sweep is holding rather than guessing.
+#: A conversation that exceeds `MAX_CONVERSATION_SIZE`. Its own code because
+#: it is not a fault anywhere -- the forge answered, the credential worked, the
+#: pull request is fine -- and an operator reading `REPO_UNREACHABLE` would go
+#: looking in the wrong three places. What it means is that this thread has
+#: outgrown what one verb call can read, and the sweep is holding rather than
+#: guessing.
 REASON_CONVERSATION_TRUNCATED = "CONVERSATION_TRUNCATED"
 
 #: The verb did not come back: ssh could not connect, the hop timed out, or the
@@ -200,6 +212,14 @@ REASON_SANDBOX_UNREACHABLE = "SANDBOX_UNREACHABLE"
 #: `SANDBOX_UNREACHABLE` is deliberately not here. It is the transport, not the
 #: forge, and the timeout it usually means has already spent the budget once.
 TRANSIENT_CODES = frozenset({"FORGE_UNAVAILABLE", "FORGE_CALL_FAILED"})
+# The verbs `call_install` sends: those the broker answers for the whole
+# install from what it keeps, with no repository named. The sandbox copy of
+# this file answers them under its own subcommand (`INSTALL_CALL_COMMAND`).
+INSTALL_VERBS = frozenset({"proposal-listing"})
+INSTALL_CALL_COMMAND = "call-install"
+# What an install-wide call is called where a repository's name would stand in
+# an error.
+INSTALL_CALL_LABEL = "the install"
 
 #: How much of a refusal's detail reaches the operator warning. The warnings go
 #: into a Chat card, and a forge that answers a rejected write with a page of
@@ -503,9 +523,10 @@ def call(
 ) -> dict:
     """One version-control verb against one repository, wherever this is running.
 
-    Every forge call in this module and its consumers goes through here, so
-    there is one place that knows how the broker is reached and one exception
-    type — `ForgeError`, with the broker's own reason code — above it.
+    Every forge call on one repository in this module and its consumers goes
+    through here; `call_install` is the same for a verb that names none. So
+    the two share one place that knows how the broker is reached and one
+    exception type — `ForgeError`, with the broker's own reason code.
 
     **The hop.** `vcs_client` reaches the broker over `CREDENTIAL_PROXY_URL`,
     and the agent pod does not have one. That is deliberate and permanent: the
@@ -579,6 +600,23 @@ def call(
                 "%s on %s failed with %s; retrying once", verb, repo, error.reason
             )
     raise AssertionError("unreachable")  # pragma: no cover -- the loop returns or raises
+
+
+def call_install(verb: str, payload: dict, *, timeout_s: Optional[float] = None) -> dict:
+    """One verb the broker answers for the whole install, with no repository named (`INSTALL_VERBS`).
+
+    The same hop as `call`: across to the sandbox when there is one, and the
+    broker directly otherwise. The broker answers these from what it keeps and
+    calls no forge, so there is nothing transient to retry. `timeout_s` is the
+    ceiling on the sandbox hop; `None` is `FORWARD_TIMEOUT_S`.
+    """
+    if verb not in INSTALL_VERBS:
+        raise ValueError(f"{verb} is not a verb the broker answers for the whole install")
+    with _as_forge_error(INSTALL_CALL_LABEL):
+        if sandbox_exec.sandbox_enabled():
+            ceiling = FORWARD_TIMEOUT_S if timeout_s is None else timeout_s
+            return _run_sandbox_forge([INSTALL_CALL_COMMAND, verb], verb, INSTALL_CALL_LABEL, payload, ceiling)
+        return vcs_client.call(verb, dict(payload))
 
 
 def _run_sandbox_forge(
@@ -835,6 +873,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     call_parser.add_argument("--repository", required=True)
     mem_parser = sub.add_parser("open-memory-pr")
     mem_parser.add_argument("--repository", required=True)
+    install_parser = sub.add_parser(INSTALL_CALL_COMMAND)
+    install_parser.add_argument("verb", choices=sorted(INSTALL_VERBS), help="the install-wide verb to send")
     args = parser.parse_args(argv)
 
     try:
@@ -855,6 +895,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 title=str(payload.get("title") or ""),
                 body=str(payload.get("body") or ""),
             )
+        elif args.command == INSTALL_CALL_COMMAND:
+            answer = vcs_client.call(args.verb, payload)
         else:
             answer = vcs_client.forge(args.verb, payload, repository=args.repository)
     except vcs_client.VcsError as refusal:
@@ -1178,15 +1220,15 @@ class BrokerProvider:
         """
         answer = self._verb(
             "proposal-view",
-            {"number": pr.number, "comments": True, "limit": PAGE_SIZE},
+            {"number": pr.number, "comments": True, "limit": MAX_CONVERSATION_SIZE},
             repo,
             retry_transient=True,
         )
         if answer.get("commentsTruncated"):
             raise ForgeError(
                 REASON_CONVERSATION_TRUNCATED,
-                f"{repo}#{pr.number} has more comments than one page of "
-                f"{PAGE_SIZE} and cannot be read completely",
+                f"{repo}#{pr.number} has more comments than the "
+                f"{MAX_CONVERSATION_SIZE}-comment ceiling and cannot be read completely",
             )
         out: list[Comment] = []
         for node in answer.get("comments") or []:

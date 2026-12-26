@@ -96,7 +96,7 @@ unknown).
 
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import upgrade_shape_tables as tables
 
@@ -136,7 +136,6 @@ LIST_SEPARATOR = ", "
 # by the kinds below. Pods are a read of their own: the pod list is the one most likely to
 # exceed the credential proxy's output cap, and a cut read must cost only the rules that
 # need pods, never the five smaller kinds.
-PDB_READ_KINDS = ("pdb", "deploy", "statefulset")
 NAMESPACED_READ_KINDS = ("daemonset", "cronjob", "pvc", "networkpolicy", "namespace")
 POD_READ_KIND = "pods"
 NODE_READ_KIND = "node"
@@ -248,7 +247,6 @@ KIND_PERSISTENT_VOLUME_CLAIM = "PersistentVolumeClaim"
 KIND_STORAGE_CLASS = "StorageClass"
 KIND_NETWORK_POLICY = "NetworkPolicy"
 KIND_NAMESPACE = "Namespace"
-KIND_POD_DISRUPTION_BUDGET = "PodDisruptionBudget"
 # Where a workload's pod template sits, per kind that carries one. Bare Pods and Jobs are
 # not templates; a CronJob's sits under its jobTemplate.
 TEMPLATE_PATHS = {

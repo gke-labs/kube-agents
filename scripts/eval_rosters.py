@@ -12,9 +12,12 @@ The files under hack/eval/ hold what the eval gate runs and what blocks (#1546, 
   ``BOOTSTRAP_ADMITTED``;
 - the validated-capabilities suite has no file: ``EVAL_TIER=validated-capabilities`` runs every
   task file under ``bench/tasks/`` carrying the bare line ``suite: validated-capabilities``,
-  in sections by its ``suite_part: N`` line, one periodic each;
+  in sections by its ``suite_part: N`` line, which ``EVAL_VALIDATED_CAPABILITIES_PART`` can select;
 - ``hack/eval/replay-lane-cases.txt`` -- the registered cases ``EVAL_REPLAY_LANE=true``
   replays beyond the presubmit's, which it always replays, gating nothing;
+- ``hack/eval/replay-presubmit-cases.txt`` -- one case id per line, the presubmit
+  cases ``EVAL_REPLAY_PRESUBMIT=true`` replays; ``hack/ci-env.sh`` reads it from the
+  pull request's base commit, and every entry is a presubmit case;
 - ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` adds
   to the nightly's main-c shard (#7832): the scheduled-audit canaries, which
   need the install only that shard has, so they are in no other file.
@@ -58,8 +61,8 @@ GITLAB_CASES_FILE = EVAL_DIR / "gitlab-cases.txt"
 GHES_CASES_FILE = EVAL_DIR / "ghes-cases.txt"
 # The validated-capabilities suite has no roster file: a case is on its lane when its
 # task file carries the bare line `suite: validated-capabilities`, and in section N
-# (one ci-kube-agents-validated-capabilities periodic each) when it carries
-# `suite_part: N`; no line is part 1. The two patterns are the
+# (selectable with EVAL_VALIDATED_CAPABILITIES_PART; the lane's jobs all run every
+# section) when it carries `suite_part: N`; no line is part 1. The two patterns are the
 # whole grammar, the twins of VALIDATED_CAPABILITIES_SUITE_LINE_RE and
 # VALIDATED_CAPABILITIES_PART_LINE_RE in hack/ci-eval-pr.sh; the validator refuses a
 # task file whose YAML says the suite or the part in any other spelling, so
@@ -70,6 +73,12 @@ VALIDATED_CAPABILITIES_SUITE = "validated-capabilities"
 # cases, run live and then replayed, which leave its main matrix.
 REPLAY_LANE_CASES_FILE = EVAL_DIR / "replay-lane-cases.txt"
 REPLAY_LANE_SAFETY_CASES_FILE = EVAL_DIR / "replay-lane-safety-cases.txt"
+# The presubmit cases a pull request's eval replays under EVAL_REPLAY_PRESUBMIT=true
+# (hack/replay-proxy/README.md, "Replay in presubmits"): one case id per line, in
+# the shape the replay proxy takes in REPLAY_SERVE_CASES. hack/ci-env.sh reads it
+# from PULL_BASE_SHA, so a pull request cannot add itself.
+REPLAY_PRESUBMIT_CASES_FILE = EVAL_DIR / "replay-presubmit-cases.txt"
+REPLAY_PRESUBMIT_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 # The fleet-audit lane's cases (#7832): what EVAL_FLEET_AUDIT_LANE=true adds to
 # the nightly's main-c shard, the scheduled-audit canaries. A case here is in
 # no other roster file; the script refuses one that is.
@@ -203,6 +212,19 @@ def ghes_cases(path: pathlib.Path = GHES_CASES_FILE) -> list[str]:
 
 def fleet_audit_lane_cases(path: pathlib.Path = FLEET_AUDIT_LANE_CASES_FILE) -> list[str]:
     return case_names(path.read_text(encoding="utf-8"))
+
+
+def replay_presubmit_cases(path: pathlib.Path = REPLAY_PRESUBMIT_CASES_FILE) -> list[str]:
+    """Case ids of the presubmit replay list, in file order.
+
+    Raises ValueError on an entry that is not a case id, as hack/ci-env.sh's
+    resolve_replay_presubmit_cases refuses it.
+    """
+    names = entries(path.read_text(encoding="utf-8"))
+    for name in names:
+        if not REPLAY_PRESUBMIT_CASE_ID_RE.match(name):
+            raise ValueError(f"{name!r} is not a case id")
+    return names
 
 
 def suite_part(text: str) -> int:

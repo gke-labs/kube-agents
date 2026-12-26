@@ -18,11 +18,16 @@
 #   local-port  the local side (default: the door's port)
 #
 # Environment:
-#   NAMESPACE     the install's namespace (default kubeagents-system)
-#   CR_NAME       the PlatformAgent's name (default platform-agent)
-#   KUBE_CONTEXT  a kubectl context to pin (default: the current one)
-#   DOOR_SERVICE  the door's Service (default <CR_NAME>-a2a-inject); set it for
-#                 the A2A door, whose Service has another name
+#   NAMESPACE              the install's namespace (default kubeagents-system)
+#   CR_NAME                the PlatformAgent's name (default platform-agent)
+#   KUBE_CONTEXT           a kubectl context to pin (default: the current one)
+#   DOOR_SERVICE           the door's Service (default <CR_NAME>-a2a-inject);
+#                          set it for the A2A door, whose Service has another
+#                          name
+#   HOLDER_POLL_SECONDS    seconds between Lease reads while a forward runs
+#                          (default 5; positive decimal such as 0.05)
+#   RESPAWN_DELAY_SECONDS  seconds between a dropped forward and the next
+#                          (default 2; positive decimal such as 0.05)
 #
 # Ctrl-C stops it.
 set -euo pipefail
@@ -34,11 +39,17 @@ readonly LEASE_SUFFIX="-a2a-gateway"
 readonly DOOR_SERVICE_SUFFIX="-a2a-inject"
 # A pause between a dropped port-forward and the next, about the election's
 # retry period: a released lease is taken within it.
-readonly RESPAWN_DELAY_SECONDS=2
+readonly DEFAULT_RESPAWN_DELAY_SECONDS=2
 # How often the Lease is read while a port-forward runs. A handover where the
 # old leader's pod survives (its container restarts as a standby) leaves the
 # port-forward up, so only a read notices.
-readonly HOLDER_POLL_SECONDS=5
+readonly DEFAULT_HOLDER_POLL_SECONDS=5
+# Positive ASCII decimal number (integer or fractional with digits on both
+# sides of the point, at least one non-zero digit). Both GNU and BSD sleep
+# accept this form, explicit digit lists avoid locale-collated ranges under
+# UTF-8 locales, and anchoring rejects flags, suffixes, and whitespace.
+readonly POSITIVE_DECIMAL_PATTERN='^[0123456789]+(\.[0123456789]+)?$'
+readonly NONZERO_DIGIT_PATTERN='[123456789]'
 # A Service's selector as a label selector, with a trailing comma to trim.
 # shellcheck disable=SC2016 # a go-template, not a shell expansion
 readonly SELECTOR_TEMPLATE='{{range $k, $v := .spec.selector}}{{$k}}={{$v}},{{end}}'
@@ -49,6 +60,19 @@ readonly DOOR_PORT="${1:-${DEFAULT_DOOR_PORT}}"
 readonly LOCAL_PORT="${2:-${DOOR_PORT}}"
 readonly LEASE="${CR_NAME}${LEASE_SUFFIX}"
 readonly DOOR_SERVICE="${DOOR_SERVICE:-${CR_NAME}${DOOR_SERVICE_SUFFIX}}"
+readonly RESPAWN_DELAY_SECONDS="${RESPAWN_DELAY_SECONDS:-${DEFAULT_RESPAWN_DELAY_SECONDS}}"
+readonly HOLDER_POLL_SECONDS="${HOLDER_POLL_SECONDS:-${DEFAULT_HOLDER_POLL_SECONDS}}"
+
+require_positive_decimal() {
+  local name="$1" value="$2"
+  if [[ ! "${value}" =~ ${POSITIVE_DECIMAL_PATTERN} ]] || [[ ! "${value}" =~ ${NONZERO_DIGIT_PATTERN} ]]; then
+    echo "${name} must be a positive number of seconds, got: ${value}" >&2
+    exit 1
+  fi
+}
+
+require_positive_decimal "HOLDER_POLL_SECONDS" "${HOLDER_POLL_SECONDS}"
+require_positive_decimal "RESPAWN_DELAY_SECONDS" "${RESPAWN_DELAY_SECONDS}"
 
 k() {
   if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -114,7 +138,61 @@ target_for() {
 }
 
 pf_pid=""
-trap '[ -z "${pf_pid}" ] || kill "${pf_pid}" 2>/dev/null; exit 0' INT TERM
+sleep_pid=""
+stopping=""
+defer_exit=""
+
+stop_children() {
+  # Send SIGTERM without calling wait: in bash 5.3, calling wait on a pid from
+  # inside a trap that interrupted an outer wait can block until another child
+  # (pf_pid) exits, even after the target pid is already gone.
+  if [ -n "${sleep_pid}" ]; then
+    kill "${sleep_pid}" 2>/dev/null || true
+    sleep_pid=""
+  fi
+  if [ -n "${pf_pid}" ]; then
+    kill "${pf_pid}" 2>/dev/null || true
+    pf_pid=""
+  fi
+}
+
+stop_and_exit() {
+  local code="${1:-0}"
+  trap '' INT TERM
+  stop_children
+  exit "${code}"
+}
+
+# shellcheck disable=SC2329 # invoked by the INT and TERM trap
+cleanup() {
+  stopping=1
+  # When a signal lands between launching a background child and storing its
+  # pid, return without installing SIG_IGN (which a not-yet-forked child would
+  # inherit across exec) so the caller stores $! and stops both children.
+  if [ -z "${defer_exit}" ]; then
+    stop_and_exit 0
+  fi
+}
+
+interruptible_sleep() {
+  # Backgrounded and waited on, not run in the foreground: bash defers a trap
+  # until a foreground command returns, which held INT/TERM for the whole pause.
+  defer_exit=1
+  sleep "$1" &
+  sleep_pid=$!
+  defer_exit=""
+  if [ -n "${stopping}" ]; then
+    stop_and_exit 0
+  fi
+  local rc=0
+  wait "${sleep_pid}" 2>/dev/null || rc=$?
+  sleep_pid=""
+  if [ "${rc}" -ne 0 ]; then
+    stop_and_exit "${rc}"
+  fi
+}
+
+trap cleanup INT TERM
 while true; do
   holder="$(read_holder)" || holder=""
   target="$(target_for "${holder}")"
@@ -126,10 +204,15 @@ while true; do
     pf+=(--context "${KUBE_CONTEXT}")
   fi
   pf+=(-n "${NAMESPACE}" port-forward "${target}" "${LOCAL_PORT}:${DOOR_PORT}")
+  defer_exit=1
   "${pf[@]}" &
   pf_pid=$!
+  defer_exit=""
+  if [ -n "${stopping}" ]; then
+    stop_and_exit 0
+  fi
   while kill -0 "${pf_pid}" 2>/dev/null; do
-    sleep "${HOLDER_POLL_SECONDS}"
+    interruptible_sleep "${HOLDER_POLL_SECONDS}"
     # A read that fails moves nothing: keep the forward that's up.
     now_holder="$(read_holder)" || continue
     # The Lease read alone shows a move. The Service check runs again only
@@ -152,5 +235,5 @@ while true; do
   done
   wait "${pf_pid}" 2>/dev/null || true
   pf_pid=""
-  sleep "${RESPAWN_DELAY_SECONDS}"
+  interruptible_sleep "${RESPAWN_DELAY_SECONDS}"
 done

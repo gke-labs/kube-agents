@@ -112,6 +112,7 @@ func authorizeWithTask(svc *Service, saToken, task string) (decision, error) {
 // Each mismatch between the credential and the connection presenting it is a
 // refusal, and the reason names the claim.
 func TestATaskCredentialMustBeThisConnections(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	other, _ := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{pub}, 0)
@@ -152,6 +153,7 @@ func TestATaskCredentialMustBeThisConnections(t *testing.T) {
 // skew but past now the callout does, since the JWT it minted would already
 // be expired.
 func TestAnExpiredTaskCredentialIsRefused(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	for name, tc := range map[string]struct{ clock, exp time.Duration }{
 		"past the skew":                {5 * time.Minute, time.Minute},
@@ -179,6 +181,7 @@ func TestAnExpiredTaskCredentialIsRefused(t *testing.T) {
 // ignored; so is one at a callout that trusts no key, and one for an entry
 // with no tier.
 func TestATaskCredentialIsRefusedWhereItCannotBeHonoured(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{pub}, 0)
 	if _, err := authorizeWithTask(svc, tokenPodA, taskToken(t, kp, nil)); err == nil || !strings.Contains(err.Error(), "not a profile worker") {
@@ -200,6 +203,7 @@ func TestATaskCredentialIsRefusedWhereItCannotBeHonoured(t *testing.T) {
 }
 
 func TestNewServiceRefusesTaskSigningKeysItCannotUse(t *testing.T) {
+	t.Parallel()
 	_, a := taskSigningKey(t)
 	_, b := taskSigningKey(t)
 	_, c := taskSigningKey(t)
@@ -231,6 +235,7 @@ func TestNewServiceRefusesTaskSigningKeysItCannotUse(t *testing.T) {
 // three consumer filters are exact on it, and nothing of the pod connection's
 // (hand-off, lease, topics) comes with it.
 func TestAValidTaskCredentialGrantsThatTaskOnly(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	_, oldPub := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{oldPub, pub}, 0)
@@ -284,6 +289,7 @@ func TestAValidTaskCredentialGrantsThatTaskOnly(t *testing.T) {
 // events and input are the task connection's (#3889). Both halves of its grant
 // set are still non-empty.
 func TestAPodConnectionHoldsNoTaskSubjectAndNoConsumerOnTasks(t *testing.T) {
+	t.Parallel()
 	_, pub := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{pub}, 0)
 	for name, tc := range map[string]struct{ token, profile, pod string }{
@@ -330,6 +336,7 @@ func TestAPodConnectionHoldsNoTaskSubjectAndNoConsumerOnTasks(t *testing.T) {
 // grant: the pod connection holds none, the task connection holds its own
 // task's, and neither reaches a sibling task.
 func TestThePodAndTheTaskConnectionShareNoTaskPlaneGrant(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{pub}, 0)
 	pod, err := svc.authorize(context.Background(), &jwt.AuthorizationRequestClaims{ConnectOptions: jwt.ConnectOptions{Token: tokenAuditorPod1}})
@@ -358,6 +365,7 @@ func TestThePodAndTheTaskConnectionShareNoTaskPlaneGrant(t *testing.T) {
 // The minted JWT expires no later than the credential, and no later than
 // GrantTTL.
 func TestTheMintedJWTExpiresWithItsTaskCredential(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	userKP, _ := nkeys.CreateUser()
 	userPub, _ := userKP.PublicKey()
@@ -418,6 +426,7 @@ func (h *harness) connectForTask(t *testing.T, user, saToken, task string, extra
 }
 
 func TestATaskConnectionReachesItsTaskAndNoOther(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
 	nc, violations, err := h.connectForTask(t, stemOne, tokenAuditorPod1, taskToken(t, kp, nil))
@@ -459,6 +468,7 @@ func TestATaskConnectionReachesItsTaskAndNoOther(t *testing.T) {
 }
 
 func TestABadTaskCredentialIsRefusedAtConnect(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	untrusted, _ := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
@@ -488,6 +498,7 @@ func TestABadTaskCredentialIsRefusedAtConnect(t *testing.T) {
 // The server closes a task connection when its credential expires: the minted
 // JWT carries the credential's expiry.
 func TestATaskConnectionClosesWhenItsCredentialExpires(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
 	closed := make(chan struct{})
@@ -511,6 +522,7 @@ func TestATaskConnectionClosesWhenItsCredentialExpires(t *testing.T) {
 // The task connection beside it reaches its own task and is refused the
 // sibling task.
 func TestOnARealServerThePodConnectionReachesNoTaskSubject(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
 	pod, podViolations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
@@ -545,6 +557,7 @@ func TestOnARealServerThePodConnectionReachesNoTaskSubject(t *testing.T) {
 // consumers task A's connection made, and on a consumer under the pod's own
 // name, which the pod connection can no longer make.
 func TestATaskConnectionCannotReachAnotherTasksConsumers(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
 	provisionTasksStream(t, h)
@@ -590,6 +603,7 @@ func TestATaskConnectionCannotReachAnotherTasksConsumers(t *testing.T) {
 // GrantTTL: a task runs to its profile's deadline. The connection JWT is still
 // capped by GrantTTL.
 func TestATaskCredentialMayOutliveGrantTTLButTheConnectionMayNot(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	userKP, _ := nkeys.CreateUser()
 	userPub, _ := userKP.PublicKey()
@@ -635,6 +649,7 @@ func newTaskTestServiceWithLifetime(t *testing.T, pub string, lifetime time.Dura
 // When GrantTTL ends a task connection, the worker reconnects with the same
 // credential, still inside its expiry, and gets the same task's grants.
 func TestATaskConnectionReconnectsWithTheSameCredentialAfterGrantTTL(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub), withGrantTTL(2*time.Second))
 	cred := taskToken(t, kp, func(c *taskcred.Claims) { c.Expires = time.Now().Add(10 * time.Minute) })
@@ -659,6 +674,7 @@ func TestATaskConnectionReconnectsWithTheSameCredentialAfterGrantTTL(t *testing.
 }
 
 func TestParseTaskCredentialMaxLifetime(t *testing.T) {
+	t.Parallel()
 	for raw, want := range map[string]time.Duration{
 		"": 0, "6h0m0s": 6 * time.Hour, "1m0s": time.Minute, "90m": 90 * time.Minute,
 		// Trimmed: whitespace alone is unset, and padding doesn't make a
@@ -684,6 +700,7 @@ func TestParseTaskCredentialMaxLifetime(t *testing.T) {
 // setting, while the same pod's tokenless connection still connects. The
 // default is never applied in its place.
 func TestAnUnusableLifetimeSettingRefusesTaskCredentialsOnly(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	for _, raw := range []string{"six hours", "0s", "168h1s"} {
 		t.Run(raw, func(t *testing.T) {
@@ -730,6 +747,7 @@ func mustIssuerSeed(t *testing.T) string {
 // server accepts all three consumers with their exact filters, and the
 // connection can INFO and pull from them under its grants.
 func TestTheLongestStemWorksOnARealServer(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	longPod := "auditor-read-" + strings.Repeat("p", 63-len("auditor-read-"))
 	longTask := "task-" + strings.Repeat("t", 63-len("task-"))
@@ -806,6 +824,7 @@ func TestTheLongestStemWorksOnARealServer(t *testing.T) {
 // with the pod's token read from a file as the pod reads it, is the one the
 // callout grants: it reaches its own task's events and consumers.
 func TestTheLibTaskConnectionReachesItsTask(t *testing.T) {
+	t.Parallel()
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
 	tokenFile := filepath.Join(t.TempDir(), "token")
@@ -834,6 +853,7 @@ func TestTheLibTaskConnectionReachesItsTask(t *testing.T) {
 // lib names the task connection's stem without importing taskcred; the
 // callout grants by taskcred's.
 func TestLibAndTaskcredAgreeOnTheTaskStem(t *testing.T) {
+	t.Parallel()
 	if lib.TaskConsumerStem(auditorPod1, taskOne) != taskcred.ConsumerStem(auditorPod1, taskOne) {
 		t.Fatalf("lib.TaskConsumerStem %q != taskcred.ConsumerStem %q",
 			lib.TaskConsumerStem(auditorPod1, taskOne), taskcred.ConsumerStem(auditorPod1, taskOne))

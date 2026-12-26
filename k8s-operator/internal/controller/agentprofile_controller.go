@@ -100,7 +100,6 @@ const (
 const (
 	reasonAgentProfileRendered   = "Rendered"
 	reasonAgentProfileNoAgent    = "NoPlatformAgent"
-	reasonAgentProfileManyAgents = "MultiplePlatformAgents"
 	reasonAgentProfileRefused    = "ServiceAccountRefused"
 	reasonAgentProfileInvalid    = "InvalidProfile"
 	reasonAgentProfileSANotFound = "ServiceAccountNotFound"
@@ -266,6 +265,14 @@ func (r *AgentProfileReconciler) reconcile(ctx context.Context, req ctrl.Request
 	resolution := resolveAgentProfileIdentities(agent, bound)[profile.Name]
 	if len(verdict.renderable) == 0 {
 		resolution = agentProfileResolution{refused: errors.New(verdict.message()), reason: verdict.reason()}
+		// A profile with spec.targetShape that lists only tiers of the
+		// unattended mode in conflict is not among the renderable profiles,
+		// and gets the refusal of resolveOneAgentProfile here.
+		if tier := boundProfileUnattendedTier(narrowedCopy(&profile, verdict)); tier != "" {
+			resolution = boundProfileTierRefusal(tier)
+		} else if tier := helperProfileModeTier(narrowedCopy(&profile, verdict)); tier != "" {
+			resolution = helperProfileTierRefusal(tier)
+		}
 	}
 	profilesNS := profileNamespaceOf(&profile)
 	if resolution.refused == nil {
@@ -393,20 +400,19 @@ func (r *AgentProfileReconciler) busResult(busErr error) (ctrl.Result, error) {
 	return ctrl.Result{RequeueAfter: agentProfileResync}, nil
 }
 
-// boundAgent finds the profile's PlatformAgent: the only one in its namespace.
+// boundAgent finds the profile's PlatformAgent: the cluster's active one, when
+// it is in this namespace (activeAgent). A newer agent, in this namespace or
+// another, is parked and never binds a profile, so its existence changes
+// nothing here.
 func (r *AgentProfileReconciler) boundAgent(ctx context.Context, namespace string) (*agentv1alpha1.PlatformAgent, string, string, error) {
-	var agents agentv1alpha1.PlatformAgentList
-	if err := r.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
+	active, err := activeAgent(ctx, r, namespace)
+	if err != nil {
 		return nil, "", "", err
 	}
-	switch len(agents.Items) {
-	case 0:
-		return nil, reasonAgentProfileNoAgent, "no PlatformAgent in namespace " + namespace + "; an AgentProfile binds to the one in its namespace", nil
-	case 1:
-		return &agents.Items[0], "", "", nil
-	default:
-		return nil, reasonAgentProfileManyAgents, fmt.Sprintf("%d PlatformAgents in namespace %s; an AgentProfile binds to the one in its namespace and cannot choose", len(agents.Items), namespace), nil
+	if active == nil {
+		return nil, reasonAgentProfileNoAgent, "no active PlatformAgent in namespace " + namespace + ": there is none, or the one there is parked behind the cluster's active agent; an AgentProfile binds to the active one in its namespace", nil
 	}
+	return active, "", "", nil
 }
 
 // renderNothing is the path with no bound PlatformAgent: remove what this
@@ -478,7 +484,8 @@ func (r *AgentProfileReconciler) cards() cardPublisher {
 }
 
 // publishCard makes the directory entry the card the profile renders, writing
-// only when the entry is missing, a tombstone, or a different card.
+// only when the entry is missing, a tombstone, or a different card, a card
+// with a key this operator doesn't render included (directoryEntry.current).
 func (r *AgentProfileReconciler) publishCard(ctx context.Context, agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.AgentProfile) (string, string, error) {
 	if !isDNS1123LabelToken(p.Name) {
 		return reasonAgentProfileIdentityMissing, "the profile's name is not a subject token, so it has no directory entry", nil
@@ -908,10 +915,17 @@ func (r *AgentProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return profileServiceAccountRequests(ctx, mgr.GetClient(), obj)
 			}),
 		).
+		// Any PlatformAgent's create or delete can move the cluster's active
+		// agent to another namespace (activeAgent), so it re-queues the
+		// profiles of every namespace holding one.
 		Watches(
 			&agentv1alpha1.PlatformAgent{},
 			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-				return enqueueProfilesIn(ctx, obj.GetNamespace())
+				var reqs []reconcile.Request
+				for _, ns := range platformAgentNamespaces(ctx, mgr.GetClient(), obj.GetNamespace()) {
+					reqs = append(reqs, enqueueProfilesIn(ctx, ns)...)
+				}
+				return reqs
 			}),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).

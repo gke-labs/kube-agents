@@ -63,7 +63,7 @@ echo "Input Target:    ${CHECKSUMS_FILE}"
 echo "Output Bundle:   ${BUNDLE_FILE}"
 echo "======================================================================"
 
-if ! cosign sign-blob --yes --bundle "${BUNDLE_FILE}" "${CHECKSUMS_FILE}"; then
+if ! cosign_with_retry sign-blob --yes --bundle "${BUNDLE_FILE}" "${CHECKSUMS_FILE}"; then
   echo "❌ ERROR: Failed to sign ${CHECKSUMS_FILE} with cosign sign-blob!" >&2
   exit 1
 fi
@@ -89,7 +89,7 @@ if [ ! -f "${VEX_FILE}" ]; then
   exit 0
 fi
 
-if ! cosign sign-blob --yes --bundle "${VEX_BUNDLE_FILE}" "${VEX_FILE}"; then
+if ! cosign_with_retry sign-blob --yes --bundle "${VEX_BUNDLE_FILE}" "${VEX_FILE}"; then
   echo "❌ ERROR: Failed to sign ${VEX_FILE} with cosign sign-blob!" >&2
   exit 1
 fi

@@ -4,8 +4,9 @@
 Run by ``deploy/docker/Dockerfile`` against ``/opt/hermes``. One anchored
 edit in ``tools/kanban_tools.py`` plus an import trailer: right before
 ``kb.create_task`` inserts a row, ``kanban_create`` checks whether an active
-card with the same ``(session_id, LOWER(assignee), title)`` already exists and
-returns it instead of creating a duplicate.
+card with the same ``(session_id, creator_task_id, LOWER(assignee), title)``
+already exists and returns it instead of creating a duplicate (skipping when
+``parents`` or ``idempotency_key`` is set).
 
 Usage::
 
@@ -25,9 +26,9 @@ RELATIVE = "tools/kanban_tools.py"
 
 ANCHOR = "        new_tid = kb.create_task(\n"
 GATE = (
-    "        # kube-agents patch: deduplicate identical active cards within a session.\n"
+    "        # kube-agents patch: deduplicate identical active cards per creator within a session.\n"
     "        # See tools/kanban_create_dedup.py.\n"
-    "        _dedup_resp = _kanban_dedup_active_card(conn, session_id, assignee, args.get(\"title\"))\n"
+    "        _dedup_resp = _kanban_dedup_active_card(conn, session_id, assignee, args.get(\"title\"), creator_task_id=self_tid, parents=parents, idempotency_key=args.get(\"idempotency_key\"))\n"
     "        if _dedup_resp:\n"
     "            return _dedup_resp\n"
     + ANCHOR

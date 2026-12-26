@@ -140,8 +140,12 @@ API_DISABLED_MARKERS = (
 # A disabled-API refusal names the consumer project -- by number in gcloud's
 # usual phrasing, by id in some. With a quota project set, that consumer is the
 # quota project rather than `--project`, so the marker alone cannot say whose
-# API is off. fleet_waste.refusal_owner draws the same line.
+# API is off. fleet_waste.refusal_owner draws the same line, and the credential
+# broker's upgrade-readiness versions route copies these three
+# (credential_proxy.upgrade_readiness_watch_api_disabled), held equal by its test.
 REFUSED_PROJECT_NUMBER_RE = re.compile(r"\bprojects?[ /](\d+)\b")
+# How a refusal names a project by id: the project's escaped id fills {project}.
+REFUSED_PROJECT_ID_PATTERN = r"\b(?i:projects?)[ /]['\"\[]?{project}(?![\w-])"
 PROJECT_DESCRIBE_CMD = (GCLOUD, "projects", "describe")
 PROJECT_NUMBER_FORMAT = "--format=value(projectNumber)"
 # A stalled API call is reported as a failed read for its project or location rather
@@ -645,7 +649,7 @@ def refusal_names_project(project: str, stderr: str) -> tuple[bool, str]:
     """
     numbers = set(REFUSED_PROJECT_NUMBER_RE.findall(stderr))
     if not numbers:
-        if re.search(rf"\b(?i:projects?)[ /]['\"\[]?{re.escape(project)}(?![\w-])", stderr):
+        if re.search(REFUSED_PROJECT_ID_PATTERN.format(project=re.escape(project)), stderr):
             return True, ""
         return False, f"the refusal does not name {project!r}"
     rc, stdout, err = run_cmd([*PROJECT_DESCRIBE_CMD, project, PROJECT_NUMBER_FORMAT])

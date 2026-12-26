@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -54,6 +55,15 @@ const (
 	// a2aGatewaySurgePods is the extra pod a rolling update of two or more
 	// replicas starts before it stops an old one (maxSurge 1).
 	a2aGatewaySurgePods = int64(1)
+	// a2aGatewayScaleSettleRecheck is how soon a pass comes back while a
+	// switch to Recreate waits for the Deployment controller to observe the
+	// replica change written before it (a2aGatewayRecreateStepFor). The
+	// Deployment watch usually wakes the pass first.
+	a2aGatewayScaleSettleRecheck = 10 * time.Second
+	// a2aGatewayScaleSettleWarnAfter is how long that wait runs before it is
+	// logged at the default level: past it, the Deployment controller isn't
+	// observing the gateway Deployment.
+	a2aGatewayScaleSettleWarnAfter = 2 * time.Minute
 )
 
 // a2aGatewayReplicas is the replica count the CR asks for under next:
@@ -280,4 +290,72 @@ func buildA2AGatewayPDB(agent *agentv1alpha1.PlatformAgent) *policyv1.PodDisrupt
 			UnhealthyPodEvictionPolicy: ptr.To(policyv1.AlwaysAllow),
 		},
 	}
+}
+
+// a2aGatewayRecreateStep is what a pass writes to the gateway Deployment
+// when its render may switch the live object to Recreate.
+type a2aGatewayRecreateStep int
+
+const (
+	// a2aGatewayApplyAll applies the render in one write.
+	a2aGatewayApplyAll a2aGatewayRecreateStep = iota
+	// a2aGatewayScaleFirst writes only the render's replica count, leaving
+	// the live strategy and template, and applies the rest on a later pass.
+	a2aGatewayScaleFirst
+	// a2aGatewayWaitForScale writes nothing: the replica change is written
+	// and the Deployment controller hasn't observed it yet.
+	a2aGatewayWaitForScale
+)
+
+// a2aGatewayRecreateStepFor decides how the render reaches the live gateway
+// Deployment (#9399). The Deployment controller treats a replica change as a
+// scaling event, and its scaling path scales proportionally only under
+// RollingUpdate: a write that sets Recreate and changes the replica count
+// while a rolling update has two ReplicaSets active is never rolled out, and
+// every later sync sees the same scaling event. So a switch to Recreate that
+// also changes the replica count changes the count first, under the live
+// strategy, and switches once the controller has observed it, with the count
+// then unchanged. A switch with the count unchanged, and any write to a
+// Deployment already on Recreate, roll in one write.
+func a2aGatewayRecreateStepFor(live *appsv1.Deployment, exists bool, dep *appsv1.Deployment) a2aGatewayRecreateStep {
+	if !exists || dep.Spec.Strategy.Type != appsv1.RecreateDeploymentStrategyType || live.Spec.Strategy.Type == appsv1.RecreateDeploymentStrategyType {
+		return a2aGatewayApplyAll
+	}
+	if ptr.Deref(live.Spec.Replicas, 1) != ptr.Deref(dep.Spec.Replicas, 1) {
+		return a2aGatewayScaleFirst
+	}
+	if live.Status.ObservedGeneration < live.Generation {
+		return a2aGatewayWaitForScale
+	}
+	return a2aGatewayApplyAll
+}
+
+// a2aGatewayScaleHold is one wait on the Deployment controller: the
+// generation waited on, and when the wait began.
+type a2aGatewayScaleHold struct {
+	generation int64
+	since      time.Time
+	logged     bool
+}
+
+// noteA2AGatewayScaleHold records a pass that holds the switch to Recreate
+// for the Deployment controller, and logs it at the default level once the
+// wait on one generation passes a2aGatewayScaleSettleWarnAfter.
+func (r *PlatformAgentReconciler) noteA2AGatewayScaleHold(ctx context.Context, agent *agentv1alpha1.PlatformAgent, live *appsv1.Deployment, now time.Time) {
+	key := client.ObjectKeyFromObject(agent)
+	held := a2aGatewayScaleHold{generation: live.Generation, since: now}
+	if v, ok := r.gatewayScaleHeld.Load(key); ok {
+		if prev := v.(a2aGatewayScaleHold); prev.generation == live.Generation {
+			held = prev
+		}
+	}
+	log := logf.FromContext(ctx).WithValues("deployment", live.Name, "generation", live.Generation,
+		"observedGeneration", live.Status.ObservedGeneration, "waiting", now.Sub(held.since).Round(time.Second))
+	if !held.logged && now.Sub(held.since) >= a2aGatewayScaleSettleWarnAfter {
+		log.Info("the Deployment controller hasn't observed the A2A gateway Deployment's replica change; its switch to Recreate is held until it does")
+		held.logged = true
+	} else {
+		log.V(1).Info("holding the A2A gateway Deployment's switch to Recreate until the Deployment controller observes its replica change")
+	}
+	r.gatewayScaleHeld.Store(key, held)
 }

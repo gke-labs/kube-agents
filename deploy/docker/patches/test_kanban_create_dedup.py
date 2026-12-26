@@ -19,6 +19,8 @@ def _handle_create(args: dict) -> str:
     with _board(args.get("board")) as (kb, conn):
         session_id = args.get("session_id")
         assignee = args.get("assignee")
+        self_tid = args.get("self_tid")
+        parents = args.get("parents") or ()
         new_tid = kb.create_task(
             conn, title=str(args["title"]).strip(), assignee=assignee, session_id=session_id
         )
@@ -38,6 +40,13 @@ class KanbanCreateDedupTest(unittest.TestCase):
             "status TEXT, "
             "created_at REAL)"
         )
+        self.conn.execute(
+            "CREATE TABLE task_events ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "task_id TEXT NOT NULL, "
+            "kind TEXT NOT NULL, "
+            "payload TEXT)"
+        )
 
     def tearDown(self) -> None:
         self.conn.close()
@@ -50,11 +59,17 @@ class KanbanCreateDedupTest(unittest.TestCase):
         title: str,
         status: str,
         created_at: float = 100.0,
+        creator_task_id: str | None = None,
     ) -> None:
         self.conn.execute(
             "INSERT INTO tasks (id, session_id, assignee, title, status, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (tid, session_id, assignee, title, status, created_at),
+        )
+        payload = {"creator_task_id": creator_task_id} if creator_task_id is not None else {}
+        self.conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'created', ?)",
+            (tid, json.dumps(payload)),
         )
 
     def test_returns_existing_for_active_statuses(self) -> None:
@@ -144,6 +159,117 @@ class KanbanCreateDedupTest(unittest.TestCase):
         self.assertEqual(data["task_id"], "t_redacted")
         self.assertTrue(data["deduplicated"])
 
+    def test_different_creators_in_same_session_do_not_merge(self) -> None:
+        self._insert(
+            "t_p1_child",
+            "sess-1",
+            "cluster-a",
+            "Check node health",
+            "running",
+            creator_task_id="t_p1",
+        )
+        # Same creator repeating in a loop returns its existing child card.
+        same_creator = dedup.duplicate_active_card_response(
+            self.conn,
+            "sess-1",
+            "cluster-a",
+            "Check node health",
+            creator_task_id="t_p1",
+        )
+        self.assertIsNotNone(same_creator)
+        self.assertEqual(json.loads(same_creator)["task_id"], "t_p1_child")
+        # A different creator card in the same chat session must get its own card
+        # so _kanban_record_worker_child runs and children_settled is enforced.
+        self.assertIsNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "cluster-a",
+                "Check node health",
+                creator_task_id="t_p2",
+            )
+        )
+        # A direct chat-session create (no worker card) must not collide either.
+        self.assertIsNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "cluster-a",
+                "Check node health",
+                creator_task_id=None,
+            )
+        )
+
+    def test_worker_create_does_not_match_direct_session_card(self) -> None:
+        self._insert(
+            "t_direct",
+            "sess-1",
+            "cluster-a",
+            "Check node health",
+            "running",
+            creator_task_id=None,
+        )
+        self.assertIsNotNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "cluster-a",
+                "Check node health",
+                creator_task_id=None,
+            )
+        )
+        self.assertIsNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "cluster-a",
+                "Check node health",
+                creator_task_id="t_p1",
+            )
+        )
+
+    def test_parents_followup_skips_dedup(self) -> None:
+        self._insert(
+            "t_self",
+            "sess-1",
+            "platform",
+            "Continue rollout",
+            "running",
+            creator_task_id="t_self",
+        )
+        self.assertIsNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "platform",
+                "Continue rollout",
+                creator_task_id="t_self",
+                parents=["t_self"],
+            )
+        )
+
+    def test_idempotency_key_skips_dedup(self) -> None:
+        self._insert("t_active", "sess-1", "cluster-a", "Check node health", "running")
+        self.assertIsNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "cluster-a",
+                "Check node health",
+                idempotency_key="req-123",
+            )
+        )
+        # Blank idempotency_key still deduplicates.
+        self.assertIsNotNone(
+            dedup.duplicate_active_card_response(
+                self.conn,
+                "sess-1",
+                "cluster-a",
+                "Check node health",
+                idempotency_key="   ",
+            )
+        )
+
 
 class TestTheApplier(unittest.TestCase):
     def test_applies_cleanly_compiles_and_refuses_second_run(self) -> None:
@@ -156,7 +282,10 @@ class TestTheApplier(unittest.TestCase):
             applier.apply(root)
             patched = target.read_text(encoding="utf-8")
             ast.parse(patched)
-            self.assertIn('_kanban_dedup_active_card(conn, session_id, assignee, args.get("title"))', patched)
+            self.assertIn(
+                '_kanban_dedup_active_card(conn, session_id, assignee, args.get("title"), creator_task_id=self_tid, parents=parents, idempotency_key=args.get("idempotency_key"))',
+                patched,
+            )
             self.assertIn("from tools.kanban_create_dedup import", patched)
 
             with self.assertRaises(SystemExit):

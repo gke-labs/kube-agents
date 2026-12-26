@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -135,7 +136,8 @@ type a2aAgentCard struct {
 	// order, and nothing else of an entry (no path, no timeout).
 	Scripts []string `json:"scripts,omitempty"`
 	// Concurrency is lib.AgentCard.Concurrency, from spec.concurrency: the
-	// most of the profile's tasks that run at once.
+	// most of the profile's tasks of one kind (top-level or delegated) that
+	// run at once.
 	Concurrency int32 `json:"concurrency,omitempty"`
 }
 
@@ -211,11 +213,17 @@ type directoryEntry struct {
 	present bool
 	kind    string
 	card    a2aAgentCard
+	// unrendered is a card carrying a key this operator doesn't render: one a
+	// newer operator wrote before a rollback (#9485).
+	unrendered bool
 }
 
 // current reports whether the entry is exactly the card the profile renders.
+// A card with a key this operator doesn't render is not, even when every key
+// it does render matches: republishing it clears a field the gateway would
+// otherwise go on reading after a rollback.
 func (d directoryEntry) current(want a2aAgentCard) bool {
-	return d.present && d.kind == a2aKindAgentCard && reflect.DeepEqual(d.card, want)
+	return d.present && d.kind == a2aKindAgentCard && !d.unrendered && reflect.DeepEqual(d.card, want)
 }
 
 // cardPublisher is the operator's view of the directory, behind an interface so
@@ -361,8 +369,18 @@ func parseDirectoryEntry(data []byte) (directoryEntry, error) {
 		if err := json.Unmarshal(env.Payload, &entry.card); err != nil {
 			return directoryEntry{present: true}, nil
 		}
+		entry.unrendered = hasUnrenderedKey(env.Payload)
 	}
 	return entry, nil
+}
+
+// hasUnrenderedKey reports whether payload, a card that decodes, carries a key
+// a2aAgentCard has no field for, at any depth.
+func hasUnrenderedKey(payload []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.DisallowUnknownFields()
+	var strict a2aAgentCard
+	return dec.Decode(&strict) != nil
 }
 
 // Publish writes through JetStream with the envelope id as the dedup key, as

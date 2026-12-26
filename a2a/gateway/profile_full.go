@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // The at-limit notice (#8830): a task addressed to an AgentProfile that is
@@ -66,7 +68,7 @@ func (g *Gateway) queueProfileFullCheck(rec *SessionRecord, taskID string) {
 		return
 	}
 	key, profile, limit, child := rec.Key, ref.Addressee, card.Concurrency, ref.Role == taskRoleChild
-	go g.noticeProfileFull(key, taskID, profile, child, limit)
+	go g.noticeProfileFull(key, taskID, ref.CorrelationID, profile, child, limit)
 }
 
 // profileFullCandidate is taskID's ref when the at-limit notice may go on
@@ -108,7 +110,7 @@ func profileFullCandidate(rec *SessionRecord, taskID string) (TaskRef, bool) {
 // it as it replaces the placeholder. The mark on the record (ProfileFullAt)
 // is what keeps the waiting notice off the line (noticeChildWaiting): one
 // notice per task. A count that fails, or runs out of reads, shows nothing.
-func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, limit int) {
+func (g *Gateway) noticeProfileFull(key, taskID, correlationID, profile string, child bool, limit int) {
 	if g.profileFullDone != nil {
 		defer g.profileFullDone(taskID)
 	}
@@ -120,12 +122,16 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, lim
 	n, err := g.profileOutstanding(ctx, profile, taskID, child, limit)
 	if err != nil {
 		g.log.Info("at-limit count gave no answer; no notice for this task",
-			"conversation", key, "taskId", taskID, "profile", profile, "err", err)
+			"conversation", key, lib.LogKeyTask, taskID, correlationAttr(correlationID), lib.LogKeyProfile, profile, "err", err)
 		return
 	}
 	if n < limit {
 		return
 	}
+	// The record writes and the edit get a deadline of their own: the
+	// count may have spent most of its own.
+	ctx, wcancel := context.WithTimeout(g.runCtx, busyCountTimeout)
+	defer wcancel()
 	l := g.lockSession(key)
 	l.Lock()
 	defer l.Unlock()
@@ -154,16 +160,29 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, lim
 	// no record of it would be overwritten by the waiting notice.
 	cur.ProfileFullAt = time.Now().UTC()
 	if err := g.reg.Put(ctx, fresh); err != nil {
-		g.log.Error("at-limit notice: record write failed", "conversation", key, "err", err)
+		g.log.Error("at-limit notice: record write failed", "conversation", key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 		return
 	}
 	if !g.editLine(key, cur.StatusMsgID, line, taskID) {
+		// The line still shows what it showed before, so the mark comes off:
+		// left on, it would keep the waiting notice off a line that never
+		// got this one.
+		// On a deadline of its own too: an edit that failed by timing out
+		// may have spent the one above.
+		cctx, ccancel := context.WithTimeout(g.runCtx, busyCountTimeout)
+		defer ccancel()
+		cur.ProfileFullAt = time.Time{}
+		if err := g.reg.Put(cctx, fresh); err != nil {
+			// A conflict here is a newer write, which keeps the mark: the
+			// line is left as it was before this fix, with no notice.
+			g.log.Warn("at-limit notice: record write failed after the edit failed", "conversation", key, lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
+		}
 		return
 	}
 	rs.lastLine = line
 	rs.busyShown = true
 	g.log.Info("at-limit notice shown on the status line",
-		"conversation", key, "taskId", taskID, "profile", profile, "limit", limit)
+		"conversation", key, lib.LogKeyTask, taskID, correlationAttr(correlationID), lib.LogKeyProfile, profile, "limit", limit)
 }
 
 // profileOutstanding counts profile's tasks of one kind (child, or

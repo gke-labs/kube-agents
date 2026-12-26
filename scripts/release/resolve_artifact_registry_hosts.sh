@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Writes to GITHUB_OUTPUT the Artifact Registry host of each registry variable
-# release-publish.yml signs in to: `candidate` for CANDIDATE_REGISTRY_PREFIX and
-# `additional` for ADDITIONAL_RELEASE_REGISTRY_PREFIX. A variable that is unset
-# or names another kind of registry writes nothing, and the workflow skips its
-# login. A variable that looks like Artifact Registry and whose host is not one
+# a workflow signs in to: `candidate` for CANDIDATE_REGISTRY_PREFIX and
+# `additional` for ADDITIONAL_RELEASE_REGISTRY_PREFIX (release-publish.yml), and
+# `third_party_scan` for THIRD_PARTY_SCAN_REGISTRY_PREFIX
+# (mirror-third-party-images.yml). A variable that is unset
+# or names another kind of registry writes nothing. release-publish.yml then
+# skips the login of that registry; mirror-third-party-images.yml fails, because
+# its destination must be Artifact Registry. A variable that looks like
+# Artifact Registry and whose host is not one
 # (is_artifact_registry_host in common.sh) fails the run: the login sends a
 # Google access token to the host written here.
 set -euo pipefail
@@ -35,3 +39,4 @@ resolve_artifact_registry_host() {
 
 resolve_artifact_registry_host candidate CANDIDATE_REGISTRY_PREFIX "${CANDIDATE_REGISTRY_PREFIX:-}"
 resolve_artifact_registry_host additional ADDITIONAL_RELEASE_REGISTRY_PREFIX "${ADDITIONAL_RELEASE_REGISTRY_PREFIX:-}"
+resolve_artifact_registry_host third_party_scan THIRD_PARTY_SCAN_REGISTRY_PREFIX "${THIRD_PARTY_SCAN_REGISTRY_PREFIX:-}"
