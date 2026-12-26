@@ -374,6 +374,9 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
 # then fails at start with "conflicting Schema URL" when OTEL_TRACES_EXPORTER
 # is set. Raise the floors above v1.47.0 only with an OpenTofu that uses the
 # semconv version of that otel/sdk.
+# github.com/ulikunitz/xz@v0.5.18 picks up LZMA2 chunk-header validation,
+# dictionary-cap enforcement, and bounded buffer allocation fixes (drop once
+# OPENTOFU_VERSION ships v0.5.18 or later; v1.13.13 still pins v0.5.16).
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tofu-builder
 COPY --chmod=0755 hack/go_fetch_retry.sh /usr/local/bin/go-fetch-retry
 ENV GOTOOLCHAIN=local
@@ -399,7 +402,7 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
         go-fetch-retry go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.7.1 go.opentelemetry.io/otel@v1.47.0 go.opentelemetry.io/otel/sdk@v1.47.0 go.opentelemetry.io/otel/sdk/log@v1.47.0 go.opentelemetry.io/otel/trace@v1.47.0; do \
+        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.7.1 go.opentelemetry.io/otel@v1.47.0 go.opentelemetry.io/otel/sdk@v1.47.0 go.opentelemetry.io/otel/sdk/log@v1.47.0 go.opentelemetry.io/otel/trace@v1.47.0 github.com/ulikunitz/xz@v0.5.18; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
             if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \

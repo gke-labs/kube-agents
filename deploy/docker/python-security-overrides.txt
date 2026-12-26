@@ -63,6 +63,7 @@ opentelemetry-semantic-conventions==0.66b3
 pillow==13.0.0
 pyasn1==0.6.5
 pyjwt==2.15.1
+starlette==1.11.2
 tornado==6.6.2
 typing-extensions==4.16.0
 urllib3==2.8.1
