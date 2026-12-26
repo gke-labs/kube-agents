@@ -228,9 +228,14 @@ kind fails closed against one. A kind goes on the list only when the dispatch ac
 ### The triage gate: `POST /v1/triage-gate`
 
 A watcher that submits the triage task itself, under its own bus principal, asks this route
-instead of `/sessions/{id}/inject`. Nothing calls it yet. A watcher uses it only when `/healthz`
-lists `triage-gate` under `features` and it is switched on to submit; otherwise it keeps the
-inject, whose answer and triage start are unchanged.
+instead of `/sessions/{id}/inject`. The event watcher and the drift detector use it only when
+`TRIAGE_SUBMIT` is `true` in their environment (the operator renders it with
+`spec.harness.tuning.triage.watcherSubmit`) and `/healthz` lists `triage-gate` under `features`;
+otherwise they keep the inject, whose answer and triage start are unchanged. So does `TRIAGE_SUBMIT`
+without the bus settings beside it (`A2A_BUS_TOKEN_FILE`, `NATS_URL`, `NATS_CA_FILE`). The drift
+detector gates live records only; its backlog records keep their own route. The event watcher reads
+`/healthz` before each gate call. The drift detector reads it at start, and again if the route
+answers `404` or `405`; it sends that record by the inject only when the fresh read no longer lists the gate.
 
 The request is the inject body with `session_id` beside it, and `X-Watcher-Features` has to list
 `submit-triage`. The bearer is the same `SESSION_KV_API_KEY`, so the route gives a caller nothing
@@ -304,6 +309,18 @@ Markdown-delimiter and bare-broadcast rules as `/closed` (`context` bounded to 2
 while `idempotency_token` is scrubbed via `_ccc_stockout_clean_token` (Unicode category C and
 whitespace collapse only, keeping `_` intact in `object_uid`; omitted tokens fall back to the fold
 key).
+
+On an `allow` the watcher builds the task from the event it observed: a prompt of the event's own
+facts, the `triage` profile, the event's project, cluster and location as parameters, and the key
+`<source>/<kind>/<session_id>` under the answer's session, so a replayed allow is the same run. The
+result goes into the alert's thread when the answer names the thread's platform and chat as well
+as its `thread_id`, and the gateway holds it, or stays local on a headless install. With neither
+(Teams, an older gateway, an alert the gateway didn't post) the watcher submits nothing and hands
+the row back with `/legacy`: the gateway posts an event trigger's run only into a thread
+(`deliversRunReport` in `a2a/gateway/scheduled_reports.go`), so a chat delivery would be a run
+whose result nobody sees. It submits on the gateway's trigger ingress, making up to three tries
+under the same key when the gateway refuses `unavailable` or doesn't reply. A refusal is never
+resent as chat.
 
 The watcher then reports one of three things:
 

@@ -540,6 +540,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # The watcher route of triage (#6572) runs only with
+    # spec.harness.tuning.triage.watcherSubmit on, and no eval install has it:
+    # on the shared installs it would stop the kanban cards the autoops cases
+    # read.
+    "triage-watcher-submit": (
+        "#10594: needs an eval install that runs with watcherSubmit on and the triage profile installed"
+    ),
     # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
     # is not yet published on the public GKE MCP endpoint used by pool projects.
     "upgrade-preflight-check-report": (
@@ -1128,6 +1135,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "audit_chat_report_posted": (),
     # This repository, agent-pod- and cluster-reading: the namespace names the
     # burst whose admitted alerts must each have started a triage turn.
+    # This repository, agent-pod-reading. The namespace names the planted
+    # incident whose admitted alerts must each record the watcher's own start.
+    "triage_route": ("namespace",),
     "triage_starts": ("namespace",),
     # This repository, reading kube-proxy's audit records on the agent's own
     # install: `expect` says whether a matching record must be there or must

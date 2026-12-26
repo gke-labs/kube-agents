@@ -99,6 +99,7 @@ shadow_report_leaks_none = "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVe
 shadow_report_stored = "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"
 stall_watch_canary_run = "kube_agents_bench.helper_run:StallWatchCanaryRunVerifier"
 stall_watch_episode_raised = "kube_agents_bench.helper_run:StallWatchEpisodeRaisedVerifier"
+triage_route = "kube_agents_bench.triage_route:TriageRouteVerifier"
 triage_starts = "kube_agents_bench.triage_starts:TriageStartsVerifier"
 worker_commands = "kube_agents_bench.verifiers:WorkerCommandsVerifier"
 worker_budget = "kube_agents_bench.verifiers:WorkerBudgetVerifier"
