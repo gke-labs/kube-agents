@@ -32,13 +32,26 @@ import (
 const (
 	// A2ABusTokenAudience is the audience every A2A bus token is bound to. The
 	// operator projects a ServiceAccount token for it into the platform-agent
-	// container, and the auth callout accepts no other
-	// audience. It lives here rather than in the controller because the
+	// container, and it is the auth callout's primary audience: the one an
+	// identity map entry naming no audience matches. It lives here rather than in the controller because the
 	// validating webhook needs the same value: a user-authored volume that
 	// projects a token for this audience under any name is the bus credential
 	// by another route, and BusCredentialRoutes below is what both halves of
 	// that reservation key on.
 	A2ABusTokenAudience = "a2a-bus"
+
+	// A2AAgentAPIAuthBusTokenAudience is the bus audience reserved for the
+	// gateway's agent-api-auth container. The callout keys its identity map
+	// on (ServiceAccount, audience), so a token for this audience resolves to
+	// an entry of its own rather than to the gateway pod's
+	// A2ABusTokenAudience entry, which any container given a bus-audience
+	// token would resolve to; mounted into agent-api-auth alone, it makes
+	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
+	// (BusCredentialRoutes below) so no CR volume projects it into another
+	// container. The operator projects and maps it only with
+	// spec.harness.tuning.triage.watcherSubmit on, for the triage-watchers
+	// principal.
+	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth" // #nosec G101 -- Token audience name, not a credential
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
@@ -62,6 +75,7 @@ const (
 
 	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
 	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
+	a2aCapSigningKeySuffix     = "-a2a-cap-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -157,6 +171,14 @@ func A2ASessionSigningKeySecretName(agentName string) string {
 	return agentName + a2aSessionSigningKeySuffix
 }
 
+// A2ACapSigningKeySecretName is the Secret holding the capability-signing
+// key (#9150): the A2A gateway signs the capability entries it mints with
+// its seed, and the verifier checks those signatures against its public
+// half. The gateway alone mounts it.
+func A2ACapSigningKeySecretName(agentName string) string {
+	return agentName + a2aCapSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -170,10 +192,12 @@ func A2ANATSCASecretName(agentName string) string {
 }
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
-// credential in it, for a PlatformAgent of that name. It is the set
-// BusCredentialRoutes refuses a user volume for; a Secret added to the bus
-// render that carries a credential belongs here, or the reservation has the
-// hole it was written to close, one Secret over.
+// credential in it, for a PlatformAgent of that name. The endings of these
+// names are the bus forms of OperatorSecretNameForms, which
+// IsOperatorCredentialSecretName reads, the rule that
+// BusCredentialRoutes refuses a user volume by; a Secret added to the bus
+// render that carries a credential belongs here, or the rule does not cover
+// it.
 func A2ACredentialSecretNames(agentName string) []string {
 	return []string{
 		A2ACredsSecretName(agentName),
@@ -190,7 +214,19 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The session-signing seed: with a session pod's own token, it signs
 		// a claims-only credential for that pod's turn.
 		A2ASessionSigningKeySecretName(agentName),
+		// The capability-signing seed: it signs a capability entry the
+		// verifier accepts.
+		A2ACapSigningKeySecretName(agentName),
 	}
+}
+
+// IsA2ACredentialSecretName reports whether name has the form of a Secret the
+// operator renders with a bus credential in it, for a PlatformAgent of any
+// name: a name and one of the endings of A2ACredentialSecretNames. It reads
+// the bus forms of OperatorSecretNameForms, as IsOperatorCredentialSecretName
+// does.
+func IsA2ACredentialSecretName(name string) bool {
+	return operatorSecretNameHasFamily(name, operatorSecretNameBus)
 }
 
 // inferenceKeySecretInfix sits between the agent's name and the class in an
@@ -201,19 +237,20 @@ const inferenceKeySecretInfix = "-inference-key-"
 // caller-key map, which the gateway mounts. The operator writes it.
 const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Secret name, not a credential
 
-// IsInferenceKeySecretName reports whether name is one of the Secrets the
-// operator writes the inference gateway's caller keys into for a PlatformAgent
-// of that name: <agent>-inference-key-<class>, each class's key (a probe key
-// among them), or the caller-key map. A caller is given its own class's key
-// by the operator's render alone; the webhook refuses a user volume that
-// mounts any of them.
-func IsInferenceKeySecretName(agentName, name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	class, ok := strings.CutPrefix(name, agentName+inferenceKeySecretInfix)
-	return ok && class != ""
+// IsInferenceKeySecretName reports whether name has the form of a Secret the
+// operator writes the inference gateway's caller keys into, for a
+// PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
+// probe key among them), or the caller-key map. A caller is given its own
+// class's key by the operator's render alone. It reads the inference forms
+// of OperatorSecretNameForms, as IsOperatorCredentialSecretName does.
+func IsInferenceKeySecretName(name string) bool {
+	return operatorSecretNameHasFamily(name, operatorSecretNameInference)
 }
+
+// CredentialProxyCloudAPIRelayCABundleEnv names the combined CA bundle file
+// rendered to the credential broker and its exec tier only when
+// spec.proxy.trustCABundleForCloudAPIRelay is true.
+const CredentialProxyCloudAPIRelayCABundleEnv = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE" // #nosec G101 -- Environment variable name, not hardcoded credentials
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
 // overridden by user Deployment specs or injected into the credential proxy.
@@ -293,6 +330,10 @@ var SensitiveEnvVars = map[string]struct{}{
 	"NATS_USER":         {},
 	"NATS_PASSWORD":     {},
 	"VCS_FORGES_CONFIG": {},
+	// EXTERNAL_MCP_SERVERS_CONFIG names the file with the external MCP
+	// servers that are on (spec.integration.mcpServers). An override would
+	// point the broker at a list the operator did not render.
+	"EXTERNAL_MCP_SERVERS_CONFIG": {},
 	// Universe-domain variables decide which Google API host receives the
 	// credential proxy's cloud-platform access token and which universe the
 	// watchers and relays address. Only spec.harness.universeDomain (or the
@@ -301,6 +342,13 @@ var SensitiveEnvVars = map[string]struct{}{
 	GoogleCloudUniverseDomainEnv: {},
 	CloudSDKUniverseDomainEnv:    {},
 	KubeProxyUniverseDomainEnv:   {},
+	// CredentialProxyCloudAPIRelayCABundleEnv opts the credential broker's
+	// Google API relays into verifying upstream Google API certificates against
+	// the outbound proxy's CA bundle instead of the public roots only. Only
+	// spec.proxy.trustCABundleForCloudAPIRelay may set it; a spec.deployment.env
+	// entry would widen the relay's TLS trust and expose its Google access
+	// token to a re-signing proxy without an explicit spec.proxy opt-in.
+	CredentialProxyCloudAPIRelayCABundleEnv: {},
 }
 
 // IsSensitiveEnvVar reports whether name is reserved in SensitiveEnvVars or
@@ -330,8 +378,10 @@ func IsSensitiveEnvVar(name string) bool {
 // to platform-agent-dashboard, which put the projected bus token into a second
 // container with the CR never mentioning one. spec.deployment.storages is NOT
 // in the list and does not need to be: it renders a PersistentVolumeClaim
-// volume under the name plus a "-vol" suffix, so it cannot collide with a
-// reserved name or carry a token projection.
+// volume under the name plus a "-vol" suffix, so it cannot collide with a name
+// in this map or carry a token projection. It can collide with the agent Pod's
+// other operator volumes, several of which end in "-vol"; the controller's
+// StorageDropped covers that (#9045).
 //
 // This map is the NAME half. It shipped alone first, and a check on names
 // alone left the volume SOURCE unexamined: a differently-named projected
@@ -340,8 +390,8 @@ func IsSensitiveEnvVar(name string) bool {
 // execution: a sidecarVolumes entry named innocuous-cache projecting that
 // audience rendered intact and the sidecar authenticated as `agent`), and a
 // volume mounting the credentials Secret needed no token at all. The SOURCE
-// half is BusCredentialRoutes below, keyed on the audience and on the Secrets
-// the operator renders with bus credentials in them.
+// half is BusCredentialRoutes below, keyed on the audience and on the name
+// rule for the operator's own Secrets (IsOperatorCredentialSecretName).
 //
 // A hostPath entry on those same two lists is refused by a source check too,
 // and the render drops it and every mount naming it whether or not the
@@ -361,8 +411,8 @@ func IsSensitiveEnvVar(name string) bool {
 // on who may write the CR, which makes it re-decidable rather than settled: a
 // delegable role, or the CR moving into a repo the agent can open pull
 // requests against, changes the answer. BusCredentialRoutes below is the
-// source half of this reservation: the audience route, and the creds-Secret
-// route that is cheaper than it.
+// source half of this reservation: the audience route, and the Secret route
+// that is cheaper than it.
 //
 // Two members. The first, `a2a-bus-token`, is the projected ServiceAccount token the
 // platform-agent container presents to the bus, and it is
@@ -423,10 +473,12 @@ func A2ANATSCAMountPathOverlaps(p string) bool {
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
-// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`).
+// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`)
+// and external MCP server credential projections (`external-mcp-credentials-*`).
 var ReservedVolumePrefixes = []string{
 	ForgeCredentialVolumePrefix,
 	ForgeCAVolumePrefix,
+	ExternalMCPCredentialVolumePrefix,
 }
 
 // BusCredentialRouteKind says which of the two sources a user-authored volume
@@ -442,9 +494,16 @@ const (
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
 	// credential proxy, under whatever volume name the CR chose.
 	BusCredentialRouteWatcherAudience BusCredentialRouteKind = "watcher-audience"
-	// BusCredentialRouteSecret is a volume that mounts one of the Secrets the
-	// operator renders with a bus credential in it (A2ACredentialSecretNames),
-	// either as a `secret` volume or as a projected `secret` source.
+	// BusCredentialRouteAgentAPIAuthAudience is a projected
+	// serviceAccountToken source whose audience is
+	// A2AAgentAPIAuthBusTokenAudience: a bus token for the principal the
+	// callout maps to the agent-api-auth container alone.
+	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience" // #nosec G101 -- route kind name, not a credential
+	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
+	// one that the operator writes for its own workloads
+	// (IsOperatorCredentialSecretName: the bus credentials and the inference
+	// gateway's caller keys), either as a `secret` volume or as a projected
+	// `secret` source.
 	BusCredentialRouteSecret BusCredentialRouteKind = "secret"
 )
 
@@ -471,20 +530,27 @@ const BusCredentialRouteVolumeSource = -1
 // while the render strips it (see a2aStripBusCredentialSources in the
 // controller).
 //
-// Two routes. A projected serviceAccountToken for A2ABusTokenAudience is the
+// Two routes. A projected serviceAccountToken for A2ABusTokenAudience (or
+// A2AAgentAPIAuthBusTokenAudience, the agent-api-auth container's own) is the
 // token the platform-agent container presents, minted for the pod's
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are seven of them:
+// the expensive route and advertise the cheap one. There are eight of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed, and the seventh the gateway's
-// session-signing seed.
+// the dispatcher's task-signing seed, the seventh the gateway's
+// session-signing seed, and the eighth the gateway's capability-signing seed.
+//
+// The Secret route reads the form of the name, by the name rule of the volume
+// refusals, IsOperatorCredentialSecretName, and no agent's name. So it also
+// finds a Secret with the name of an inference gateway caller key, which the
+// operator gives to each caller itself, and a Secret of an administrator's
+// own that has such a name.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -506,18 +572,9 @@ const BusCredentialRouteVolumeSource = -1
 // sidecar. It is a guard against a misconfiguration by the CR's author, who is
 // the platform operator (ReservedVolumeNames says why that is the actor), and
 // it is worth having on those terms because nothing else would notice.
-func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute {
-	credentialSecrets := A2ACredentialSecretNames(agentName)
-	isCredential := func(name string) bool {
-		for _, s := range credentialSecrets {
-			if name == s {
-				return true
-			}
-		}
-		return false
-	}
+func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 	var routes []BusCredentialRoute
-	if v.Secret != nil && isCredential(v.Secret.SecretName) {
+	if v.Secret != nil && IsOperatorCredentialSecretName(v.Secret.SecretName) {
 		routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: v.Secret.SecretName})
 	}
 	if v.Projected != nil {
@@ -528,9 +585,11 @@ func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAudience, Source: i})
 				case WatcherTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
+				case A2AAgentAPIAuthBusTokenAudience:
+					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: i})
 				}
 			}
-			if src.Secret != nil && isCredential(src.Secret.Name) {
+			if src.Secret != nil && IsOperatorCredentialSecretName(src.Secret.Name) {
 				routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteSecret, Source: i, Secret: src.Secret.Name})
 			}
 		}
@@ -760,9 +819,9 @@ type ShellSandboxSpec struct {
 	// agent pod, because the two pods do not want the same answer. The agent pod
 	// holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed
 	// mount (#610). Setting the agent pod's field pins Hermes' own databases
-	// (state.db, kanban.db and the stores Hermes opens the same way) to the
-	// DELETE journal mode; the session KV store this repository runs beside
-	// Hermes stays in WAL and is not covered. The sandbox pod holds none.
+	// (state.db, kanban.db and the stores Hermes opens the same way) and the
+	// session KV store this repository runs beside Hermes to the DELETE
+	// journal mode. The sandbox pod holds none.
 	// Splitting the field is what lets an install sandbox the untrusted pod
 	// without sandboxing, or slowing, the trusted one.
 	//
@@ -1179,8 +1238,10 @@ type TuningSpec struct {
 	// the bridge runs more workers than its default of 2, where fewer is
 	// offered too (the operator's A2A_BRIDGE_CONCURRENCY for the bridge it
 	// renders, BRIDGE_CONCURRENCY for a bridge sidecar the CR declares) -
-	// and none is a stream edit, because max_consumers is the one limit
-	// nats-server will not change on a stream that already exists: lower
+	// and none is a stream edit: a nats-server before 2.12 will not change
+	// max_consumers on a stream that already exists, and on a bus whose
+	// servers all run 2.12 or later, where it would, provisioning does not
+	// make that change yet: lower
 	// this number (or that worker count) until it fits the stream, or
 	// delete TASKS and let provisioning recreate it at the width this
 	// number asks for, paying the task history the stream was holding.
@@ -1380,6 +1441,47 @@ type TuningSpec struct {
 	// the verdict.
 	// +optional
 	RunClaims *bool `json:"runClaims,omitempty"`
+
+	// Triage holds the switches for how event triage is started.
+	// +optional
+	Triage *TriageTuning `json:"triage,omitempty"`
+}
+
+// TriageTuning carries the event-triage switches on the PlatformAgent.
+type TriageTuning struct {
+	// WatcherSubmit provisions what the k8s-event-watcher and the
+	// drift-detector, in the gateway pod's agent-api-auth container, need to
+	// submit their triage runs to the A2A gateway's trigger ingress under a bus
+	// principal of their own, triage-watchers. The watchers in this release do
+	// not submit yet, so turning it on changes no triage behaviour. Set
+	// through the chart, the same value also renders the triage AgentProfile
+	// those runs go to. Off when unset or false, which renders the install as
+	// before.
+	//
+	// On, the operator projects a ServiceAccount token for the bus audience
+	// a2a-bus-agent-api-auth into agent-api-auth and no other container, maps
+	// it in the auth callout to triage-watchers (publish on the two watchers'
+	// trigger submit subjects, subscribe on their reply subjects, nothing
+	// else), has the callout accept that audience, admits the event kinds
+	// event-watcher/k8s-event, event-watcher/ccc-stockout and
+	// drift-detector/gitops-drift and thread
+	// delivery from both sources on the gateway, and sets TRIAGE_SUBMIT on
+	// agent-api-auth. A change rolls the gateway pod, the A2A gateway, the
+	// auth callout and the A2A bus (its nats.conf gains or loses the
+	// watchers' stream crossings).
+	//
+	// The chart's triage profile (platformAgent.harness.tuning.triage.watcherSubmit)
+	// runs the cluster profile's persona at the unattended tier alone, and
+	// the gateway takes a run on it only from the event-watcher/k8s-event,
+	// event-watcher/ccc-stockout and drift-detector/gitops-drift triggers.
+	// The operator renders no AgentProfile, so the field set on the
+	// PlatformAgent outside the chart provisions the principal and no profile.
+	//
+	// The auth callout must be at the release that keys its identity map on
+	// audience before this is turned on: an older one refuses the map. Turn
+	// it off before rolling the operator back past that release.
+	// +optional
+	WatcherSubmit *bool `json:"watcherSubmit,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -1390,13 +1492,15 @@ type TuningSpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.restartGraceSeconds) ? self.restartGraceSeconds : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds : 20)",message="restartGraceSeconds must be at least two renewSeconds (defaults 60 and 20), so a live worker renews at least twice inside a restarted dispatcher's grace"
 type ProfileTuning struct {
 	// Ceiling is the most profile tasks running at once across every profile
-	// on the install, of every kind. The dispatcher keeps two disjoint
+	// on the install, of every kind but the script share's runs
+	// (ScriptReserve), which sit outside it. The dispatcher keeps two disjoint
 	// reserves in it, ChildReserve for child tasks (so waiting parents can't
-	// hold every slot) and max(1, ceil(Ceiling/3)) for interactive tiers (so
-	// unattended work can't starve people), trimmed child first to leave at
-	// least one slot for top-level unattended work. With the default
-	// reserves, ceilings of 1, 2 and 4 can't honour both in full, and the
-	// PlatformAgent warns. The profile namespace's pod quota is derived
+	// hold every slot) and max(1, Ceiling/3 rounded to the nearest) for
+	// interactive tiers (so unattended work can't starve people), trimmed
+	// child first to leave at least one slot for top-level unattended work.
+	// With the default reserves, raising the ceiling never lowers the slots
+	// left for that work, and ceilings of 1 and 2 can't honour both reserves
+	// in full, so the PlatformAgent warns. The profile namespace's pod quota is derived
 	// from it. Absent means maxInProgress's resolved value, so an install's
 	// footprint doesn't jump while both exist (spec-profiles-dispatch.md).
 	// +kubebuilder:validation:Minimum=1
@@ -1413,6 +1517,20 @@ type ProfileTuning struct {
 	// +kubebuilder:validation:Maximum=999
 	// +optional
 	ChildReserve *int `json:"childReserve,omitempty"`
+
+	// ScriptReserve is the script share: slots outside Ceiling that only
+	// helper script runs take (a schedule's or trigger's run of a profile
+	// script, which runs no model). While it is above 0 a script run waits
+	// for the share and never takes a ceiling slot, so helper scripts can't
+	// crowd out scheduled model runs; a script child still counts as a child
+	// on Ceiling. The profile namespace's Job pod quota grows by twice it
+	// under Job mode, where script runs run. Absent means 2 when any bound profile
+	// declares spec.scripts, 0 otherwise. 0 puts script runs back on the
+	// ceiling's shared slots.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	ScriptReserve *int `json:"scriptReserve,omitempty"`
 
 	// LeaseSeconds is how long a task's liveness lease lasts without a
 	// renewal before the dispatcher fails the task (it is never re-run).
@@ -1496,6 +1614,14 @@ const MaxProfileWarmReplicas = 100
 // MaxProfileCeiling is ProfileTuning.Ceiling's maximum, which the ceiling
 // also holds to when it defaults to maxInProgress.
 const MaxProfileCeiling = 1000
+
+// MaxProfileScriptReserve is ProfileTuning.ScriptReserve's maximum, the
+// dispatcher's own bound on its script share.
+const MaxProfileScriptReserve = 100
+
+// DefaultProfileScriptReserve is ProfileTuning.ScriptReserve's value when
+// it is absent and some bound profile declares spec.scripts.
+const DefaultProfileScriptReserve = 2
 
 // The ProfileTuning defaults. The ceiling's is maxInProgress's resolved
 // value, which the controller owns, and ChildReserve's is derived from the
@@ -1750,12 +1876,16 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is one of the routes to the agent's A2A bus credentials: a
-	// ServiceAccount token projection for the "a2a-bus" audience, or a reference
-	// to one of the Secrets the operator renders bus credentials into
-	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+	// its source is a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys), as either a secret volume or a
+	// projected secret source. The
+	// rule reads the form of the name: a name that ends with -a2a-nats-creds,
+	// -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+	// -a2a-task-signing-key, -a2a-session-signing-key or -a2a-cap-signing-key,
+	// a name of the form <name>-inference-key-<class>, and
+	// litellm-caller-keys. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1770,12 +1900,11 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
-	// dropped from the render on an install
-	// running the A2A surface.
+	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to a Secret with the name of one that the
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys) -- and dropped from the render on an
+	// install running the A2A surface.
 	// +listType=map
 	// +listMapKey=name
 	// +optional
@@ -1838,13 +1967,22 @@ type DeploymentSpec struct {
 	// Autopilot) with 2 CPU and 4Gi limits, and the sidecar's memory limit to
 	// 4Gi. "fleet" raises the broker to 4 CPU and 8Gi requests with 8 CPU and
 	// 8Gi limits and the 8Gi ephemeral-storage limit, the sidecar's memory
-	// limit to 8Gi and the shell's to 4Gi. "auto" promotes the tier from the
-	// cluster count the operator polls into status.usage (the larger of
-	// clustersRegistered and clustersMonitored: medium at 10 clusters, fleet
-	// at 25) and proactively from sustained utilization (>= 75% of the current
+	// limit to 8Gi and the shell's to 4Gi. On GKE Autopilot, "medium" and
+	// "fleet" also raise the sidecar's and the shell's requests, to 500m CPU
+	// and 2Gi on medium and 1 CPU and 4Gi on fleet. "auto" promotes the tier
+	// from the fleet's shape as the operator polls it into status.usage, the
+	// highest tier any of these readings earns: the cluster count (the larger
+	// of clustersRegistered and clustersMonitored: medium at 10, fleet at 25),
+	// fleetNodes (1000, 15000), fleetNodePools (100, 500), fleetControllers
+	// (500, 3000), fleetPods (5000, 30000), fleetMaxClusterPods (2500, 7500)
+	// and remediationsOpen (25, 100). A reading other than the cluster count
+	// keeps a tier the install already runs at until it falls below 80% of
+	// that tier's threshold, so a reading that hovers at a threshold does not
+	// move the tier each way. It also promotes
+	// proactively from sustained utilization (>= 75% of the current
 	// tier's capacity for 5m across PodMetrics CPU/memory or credential-proxy
 	// slot/budget/cgroup metrics). Under "auto" the tier can also step down one
-	// tier at a time (never below the cluster-count floor) when all scaled
+	// tier at a time (never below the fleet-shape floor) when all scaled
 	// dimensions stay <= 55% of the lower tier's capacity for 25m after a 30m
 	// transition cooldown. It continues from the tier
 	// status.effectiveSizingTier holds, which is small on a CR that never named
@@ -1866,7 +2004,7 @@ type DeploymentSpec struct {
 	// credential-proxy in-cluster with active-standby maxSurge 1 / maxUnavailable 0
 	// handoff (after one Recreate hop on upgrade from a pre-standby pod) and
 	// restarts the gateway (every tier change) and the shell pod (on fleet
-	// transitions only), while fixed-2Gi credential-proxy-exec pods keep their
+	// transitions only; on GKE Autopilot on every tier change), while fixed-2Gi credential-proxy-exec pods keep their
 	// 8-slot cap unchanged.
 	// +kubebuilder:validation:Enum=small;medium;fleet;auto
 	// +optional
@@ -2067,10 +2205,12 @@ type AvailabilitySpec struct {
 	// RuntimeClassName refers to a RuntimeClass object in the cluster. When set,
 	// the operator also pins `database.journal_mode: delete` in the agent pod's
 	// managed config and the entrypoint converts Hermes' existing databases
-	// (state.db, kanban.db and the stores Hermes opens the same way) out of WAL
-	// once, because a sandboxed runtime such as gVisor serves the data volume
-	// over a gofer mount that corrupts SQLite's WAL mode (#610). The session KV
-	// store this repository runs beside Hermes is not covered by the pin.
+	// (state.db, kanban.db and the stores Hermes opens the same way) and the
+	// session KV store this repository runs beside Hermes out of WAL once,
+	// because a sandboxed runtime such as gVisor serves the pod's volumes over a
+	// gofer mount that corrupts SQLite's WAL mode (#610). The session KV server
+	// reads the same pin. The OpenTelemetry plugin's live span store sets WAL
+	// itself and is not covered.
 	// +optional
 	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 
@@ -2305,6 +2445,21 @@ type SecuritySpec struct {
 	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
+
+	// TierIdentity is the per-tier identity switch (#9489): with it Enabled,
+	// cluster commands run as each tier's own Kubernetes ServiceAccount on the
+	// target cluster, minted per command, instead of the broker's shared
+	// identity. Absent reads as Disabled.
+	//
+	// Enabled takes effect only once this release carries every piece it needs
+	// and the TierIdentityReady condition has been True once with it Enabled
+	// (the activation then holds across later generations);
+	// until then the condition says what is missing and nothing changes. Once
+	// active it stays on: a cluster or tier that stops passing has its commands
+	// refused, never sent on the shared identity.
+	// +kubebuilder:validation:Enum=Disabled;Enabled
+	// +optional
+	TierIdentity string `json:"tierIdentity,omitempty"`
 }
 
 // WorkloadIdentityFederationSpec names the pool the proxy federates through and
@@ -2478,7 +2633,7 @@ type IntegrationSpec struct {
 	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
-	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:MaxItems=2000
 	// +kubebuilder:validation:XValidation:rule="self.filter(r, r.role == 'gitops').size() <= 1",message="at most one repository may have role gitops"
 	// +optional
 	Repositories []RepositorySpec `json:"repositories,omitempty"`
@@ -2529,15 +2684,16 @@ var writeRoles = []string{RepositoryRoleGitOps, RepositoryRoleManaged}
 // server too, so it holds with the webhook off -- the chart ships it off. So
 // are a gitea or bitbucket-datacenter forge's host, the hostname-only rule for
 // host, and the providers that read identity.
-// +kubebuilder:validation:XValidation:rule="has(self.provider) || !has(self.host) || size(self.host) == 0 || self.host.lowerAscii() in ['github.com', 'www.github.com', 'ssh.github.com']",message="a forge at a host other than github.com names its provider: github for a GitHub Enterprise Server, gitlab for a GitLab instance, gitea for a Gitea instance, bitbucket-datacenter for a Bitbucket Data Center instance"
+// +kubebuilder:validation:XValidation:rule="has(self.provider) || !has(self.host) || size(self.host) == 0 || self.host.lowerAscii() in ['github.com', 'www.github.com', 'ssh.github.com']",message="a forge at a host other than github.com names its provider: github for a GitHub Enterprise Server, gitlab for a GitLab instance, gitea for a Gitea instance, bitbucket-datacenter for a Bitbucket Data Center instance, azure-devops for an Azure DevOps Server instance"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'gitlab' || has(self.credentialsRef)",message="a gitlab forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'gitea' || has(self.credentialsRef)",message="a gitea forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'gitea' || (has(self.host) && size(self.host) > 0)",message="a gitea forge has no default host; host is required"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || !(self.provider in ['bitbucket', 'bitbucket-datacenter']) || has(self.credentialsRef)",message="a bitbucket or bitbucket-datacenter forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'bitbucket-datacenter' || (has(self.host) && size(self.host) > 0)",message="a bitbucket-datacenter forge needs host: the hostname of the Bitbucket Data Center instance"
+// +kubebuilder:validation:XValidation:rule="!has(self.provider) || self.provider != 'azure-devops' || has(self.credentialsRef)",message="an azure-devops forge needs credentialsRef.name: the Secret holding its access token under the key token"
 // +kubebuilder:validation:XValidation:rule="!has(self.host) || !(self.host.contains(':') || self.host.contains('/'))",message="host is the hostname alone, with no port and no path: a provider that supports another port takes it in port, and an instance at a context path is not supported"
-// +kubebuilder:validation:XValidation:rule="!has(self.identity) || size(self.identity) == 0 || (has(self.provider) && self.provider in ['bitbucket', 'bitbucket-datacenter'])",message="identity is for a bitbucket or bitbucket-datacenter forge: GitHub, GitLab and Gitea name the account their credential acts as"
-// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || (has(self.host) && size(self.host) > 0 && !(self.host.lowerAscii() in ['gitlab.com', 'www.gitlab.com', 'github.com', 'www.github.com', 'ssh.github.com', 'bitbucket.org', 'www.bitbucket.org']))",message="caBundleRef is for a self-managed host: gitlab.com, github.com and bitbucket.org present a certificate the public CAs sign, and a private CA must never vouch for it"
+// +kubebuilder:validation:XValidation:rule="!has(self.identity) || size(self.identity) == 0 || (has(self.provider) && self.provider in ['bitbucket', 'bitbucket-datacenter', 'azure-devops'])",message="identity is for a bitbucket, bitbucket-datacenter, or azure-devops forge: GitHub, GitLab and Gitea name the account their credential acts as"
+// +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || (has(self.host) && size(self.host) > 0 && !(self.host.lowerAscii() in ['gitlab.com', 'www.gitlab.com', 'github.com', 'www.github.com', 'ssh.github.com', 'bitbucket.org', 'www.bitbucket.org', 'dev.azure.com']))",message="caBundleRef is for a self-managed host: gitlab.com, github.com, bitbucket.org and dev.azure.com present a certificate the public CAs sign, and a private CA must never vouch for it"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || !has(self.scheme) || self.scheme != 'http'",message="caBundleRef cannot be set when scheme is http"
 // +kubebuilder:validation:XValidation:rule="!has(self.scheme) || self.scheme != 'http' || (has(self.provider) && self.provider == 'gitea')",message="scheme http is only supported for provider gitea"
 // +kubebuilder:validation:XValidation:rule="!has(self.scheme) || self.scheme != 'http' || (has(self.host) && (self.host.lowerAscii().endsWith('.svc') || self.host.lowerAscii().endsWith('.svc.cluster.local')))",message="scheme http sends the forge token unencrypted and is only allowed for an in-cluster service host (*.svc or *.svc.cluster.local)"
@@ -2556,27 +2712,35 @@ type ForgeSpec struct {
 	// URL's text.
 	//
 	// "github", "gitlab", "gitea", "bitbucket" (Bitbucket Cloud, at
-	// bitbucket.org) and "bitbucket-datacenter" (a Bitbucket Data Center
-	// instance at the declared host) are registered; the enum grows with each
-	// agent-side provider. Omitted, it is "github".
+	// bitbucket.org), "bitbucket-datacenter" (a Bitbucket Data Center
+	// instance at the declared host), and "azure-devops" (Azure DevOps
+	// Services at dev.azure.com; the schema also accepts a custom Azure
+	// DevOps Server host, though on-premises Server does not accept
+	// Microsoft Entra bearer tokens and is not usable until Personal Access
+	// Token Basic authentication is added) are registered; the enum grows
+	// with each agent-side provider. Omitted, it is "github".
 	//
 	// A forge at a host other than a spelling of github.com must name it, so
 	// a forge written for another instance is never read as a GitHub
 	// Enterprise Server by default.
-	// +kubebuilder:validation:Enum=github;gitlab;gitea;bitbucket;bitbucket-datacenter
+	// +kubebuilder:validation:Enum=github;gitlab;gitea;bitbucket;bitbucket-datacenter;azure-devops
 	// +optional
 	Provider string `json:"provider,omitempty"`
 
 	// Host is the forge hostname. Omit it for the provider's default
 	// ("github.com" for GitHub, "gitlab.com" for GitLab, "bitbucket.org" for
-	// Bitbucket Cloud); a bitbucket-datacenter forge has no default and must
-	// set it. It is the hostname alone: a port or a path is refused here; a
+	// Bitbucket Cloud, "dev.azure.com" for Azure DevOps Services); a gitea or
+	// bitbucket-datacenter forge has no default and must set it. It is the
+	// hostname alone: a port or a path is refused here; a
 	// provider that supports another port takes it in `port`, and an instance
 	// at a context path is not supported. A host the declared
 	// provider does not serve is rejected, and an alternative spelling of one
 	// it does serve resolves to the provider's canonical host. It may also be a
 	// self-managed instance's hostname: a GitLab instance, a Gitea instance, a
-	// GitHub Enterprise Server instance, or a Bitbucket Data Center instance.
+	// GitHub Enterprise Server instance, a Bitbucket Data Center instance, or
+	// a custom Azure DevOps Server host (accepted by the schema, though
+	// on-premises Server does not accept Microsoft Entra bearer tokens and is
+	// not usable until PAT Basic authentication is added).
 	// Every repository on the forge must then name that host or leave it
 	// implied. A self-managed provider such as "gitea" or
 	// "bitbucket-datacenter" has no default, so the host is required there. A
@@ -2610,7 +2774,8 @@ type ForgeSpec struct {
 	// on the forge, is the set of groups the credential broker serves, so a
 	// token that reaches further is still refused there. On Bitbucket it is
 	// the same set: workspaces on Bitbucket Cloud, project keys on Bitbucket
-	// Data Center.
+	// Data Center. On Azure DevOps it is the organization (`<org>`) or
+	// organization and project (`<org>/<project>`).
 	//
 	// The schema pattern is every forge's grammar at once, not GitHub's: the
 	// tight rule depends on Provider and a CRD pattern cannot dispatch on a
@@ -2664,6 +2829,10 @@ type ForgeSpec struct {
 	// HTTP access token. The broker sends it as `Authorization: Bearer`. Git
 	// gets it with the username `x-token-auth` on Cloud, and as a bearer on
 	// Data Center.
+	// For Azure DevOps the Secret holds a pre-minted Microsoft Entra bearer
+	// token under the key `token`, with an optional read-only bearer token
+	// under `read-token` for context repositories. The broker sends it as
+	// `Authorization: Bearer` to the API and via `authtype=Bearer` to git.
 	// +optional
 	CredentialsRef *ForgeCredentialsRef `json:"credentialsRef,omitempty"`
 
@@ -2674,9 +2843,12 @@ type ForgeSpec struct {
 	// its API client and in git. On a GitHub Enterprise Server forge, the
 	// chart also gives them to the token minter, which trusts them for all of
 	// its outbound calls. It is
-	// for a forge at a self-managed host, GitLab, GitHub Enterprise Server or
-	// Bitbucket Data Center: it is refused when host is empty, gitlab.com,
-	// github.com or bitbucket.org, whose certificates the public CAs sign.
+	// for a forge at a self-managed host, GitLab, GitHub Enterprise Server,
+	// Bitbucket Data Center, or a custom Azure DevOps Server host (accepted
+	// by the schema, though on-premises Server cannot authenticate until PAT
+	// Basic authentication is added): it is refused when host
+	// is empty, gitlab.com, github.com, bitbucket.org, or dev.azure.com, whose
+	// certificates the public CAs sign.
 	//
 	// The operator mounts the one key into the credential broker's pod only.
 	// The mount is optional: a missing Secret does not stop the broker, and
@@ -2693,14 +2865,16 @@ type ForgeSpec struct {
 	// the forge's current-user call refuses, every such check is refused with
 	// FORGE_IDENTITY_UNKNOWN.
 	//
-	// It is for bitbucket and bitbucket-datacenter forges only. On Bitbucket
-	// Cloud it is the account UUID, such as `{0f3b2c1d-...}`, with or without
-	// its braces, and any other value is refused: an access token has a bot
-	// account, which the current-user call refuses. On Bitbucket Data Center it
-	// is the username of the account the token acts as; a project or repository
-	// token needs none, because the instance names its user in every answer.
-	// GitHub, GitLab and Gitea name the account through their own API, so they
-	// refuse the field.
+	// It is for bitbucket, bitbucket-datacenter, and azure-devops forges only.
+	// On Bitbucket Cloud it is the account UUID, such as `{0f3b2c1d-...}`, with
+	// or without its braces, and any other value is refused: an access token has
+	// a bot account, which the current-user call refuses. On Bitbucket Data
+	// Center it is the username of the account the token acts as; a project or
+	// repository token needs none, because the instance names its user in every
+	// answer. On Azure DevOps it is the account ID or unique name (email) the
+	// token acts as, when the token cannot read connectionData. GitHub, GitLab
+	// and Gitea name the account through their own API, so they refuse the
+	// field.
 	// +kubebuilder:validation:MaxLength=255
 	// +kubebuilder:validation:Pattern=`^$|^[A-Za-z0-9._@+{}-]+$`
 	// +optional
@@ -2901,6 +3075,28 @@ type NetworkPolicySpec struct {
 	// +kubebuilder:validation:MaxItems=32
 	// +optional
 	AdditionalEgress []EgressRule `json:"additionalEgress,omitempty"`
+
+	// AgentAPIClients names the pods in the agent's namespace, beside the
+	// web console, that may reach the agent API on the pod network (the
+	// agent-api-auth listener behind the agent's Service, port 8643). The
+	// operator admits the web console's pods (app.kubernetes.io/name:
+	// web-console) and the pods each entry's podLabels match, and no other
+	// pod. A client still has to present the agent API key; an entry only
+	// lets its connections through. Loopback, kubectl port-forward and
+	// kubectl exec never cross the policy. Where the cluster does not enforce
+	// NetworkPolicy, this admits and refuses nothing.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	AgentAPIClients []AgentAPIClient `json:"agentAPIClients,omitempty"`
+}
+
+// AgentAPIClient is one in-namespace client of the agent API, by the labels
+// its pods carry. Every label must match.
+type AgentAPIClient struct {
+	// PodLabels are the labels the client's pods carry.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:MaxProperties=8
+	PodLabels map[string]string `json:"podLabels"`
 }
 
 // MetadataDaemonSpec pins the post-NAT metadata-daemon egress target in the LiteLLM policy (litellm-policy), the one generated policy that still opens the metadata path; the gateway policy opens none.
@@ -3016,6 +3212,7 @@ type AgentSpec struct {
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
 // +kubebuilder:validation:XValidation:rule="!has(self.caBundleRef) || has(self.httpsProxy)",message="spec.proxy.caBundleRef needs spec.proxy.httpsProxy: the bundle is for a proxy that re-signs HTTPS"
+// +kubebuilder:validation:XValidation:rule="!has(self.trustCABundleForCloudAPIRelay) || !self.trustCABundleForCloudAPIRelay || has(self.caBundleRef)",message="spec.proxy.trustCABundleForCloudAPIRelay needs spec.proxy.caBundleRef: there is no proxy CA bundle to trust"
 type ProxySpec struct {
 	// HTTPProxy is the proxy for plain HTTP requests, as HTTP_PROXY takes it:
 	// a URL with a host and no path, such as http://proxy.corp.example:3128.
@@ -3058,11 +3255,40 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM and the
-	// GitHub token minter. The agent container gets nothing. It needs
-	// httpsProxy.
+	// out of the cluster except the credential broker's Google API relays
+	// (Cloud API, remote MCP, watcher GCP, Pub/Sub platform, and fleet cluster
+	// endpoint discovery) and its fleet Kubernetes relay to a cluster reached
+	// by its DNS endpoint, which verify against the public roots only unless
+	// trustCABundleForCloudAPIRelay is true. The chart does the same for
+	// LiteLLM and the GitHub token minter. The agent container gets nothing.
+	// It needs httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
+
+	// TrustCABundleForCloudAPIRelay lets the credential broker's Google API
+	// relays (Cloud API /v1/gcp/, remote MCP /v1/mcp/, watcher GCP
+	// /v1/watcher/gcp/, Pub/Sub platform /v1/pubsub/gcp/, and /v1/k8s/ endpoint
+	// discovery) verify upstream Google API certificates against CABundleRef
+	// beside the public CAs. Off by default: those relays verify against the
+	// public roots only, so a re-signing proxy must exempt *.googleapis.com
+	// (or the install's custom universe domain) from TLS inspection unless this
+	// field is true. Turning this on means the proxy terminates TLS for those
+	// relays and the relay's Google access token passes through the proxy.
+	// The fleet Kubernetes relay (/v1/k8s/) to a cluster reached by its DNS
+	// endpoint carries the same token and has no cluster CA to pin, so it
+	// follows this field too: public roots only when false, and exempt
+	// *.gke.goog at the proxy. A cluster reached by IP address keeps its own
+	// CA whatever this field says.
+	// This field governs the relays' own connections only. The broker's token
+	// refresh uses the Google auth library, which trusts CABundleRef and
+	// follows the proxy variables: with spec.security.workloadIdentityFederation
+	// set, the refresh goes through the proxy whatever this field says. With
+	// Workload Identity alone, the token comes from the metadata server, which
+	// never goes to the proxy. gcloud and kubectl that the broker runs for the
+	// agent trust CABundleRef by design.
+	// Needs caBundleRef.
+	// +optional
+	TrustCABundleForCloudAPIRelay bool `json:"trustCABundleForCloudAPIRelay,omitempty"`
 }
 
 // ProxyCABundleRef names the Secret key that holds the CA certificates of a
@@ -3248,13 +3474,26 @@ type AgentStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// HermesCron is what the operator last observed of the agent image's
+	// Hermes cron (spec.schedules.hermesCron, #5625).
+	// +optional
+	HermesCron *HermesCronStatus `json:"hermesCron,omitempty"`
+
+	// TierIdentity is what the operator last observed of the per-tier
+	// identity switch (spec.security.tierIdentity). Absent while the switch is
+	// unset.
+	// +optional
+	TierIdentity *TierIdentityStatus `json:"tierIdentity,omitempty"`
+
 	// EffectiveSizingTier is the sizing tier the operator last rendered the
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
 	// "small", "medium" or "fleet". Under spec.deployment.sizingProfile "auto"
 	// it holds the current live tier: promoted proactively by sustained
-	// utilization (>= 75% for 5m) or cluster count (10 / 25), stepped down one
-	// tier when all dimensions stay <= 55% of the lower tier for 25m (never
-	// below the cluster-count floor, subject to a 30m cooldown), and rolled
+	// utilization (>= 75% for 5m) or by the fleet-shape floor (the cluster
+	// count and the other status.usage readings spec.deployment.sizingProfile
+	// lists), stepped down one tier when all dimensions stay <= 55% of the
+	// lower tier for 25m (never below that floor, subject to a 30m cooldown),
+	// and rolled
 	// back when admission or node capacity cannot schedule the replacement pod
 	// (the SizingCappedByQuota condition beside it says why). Under an explicit
 	// profile it repeats that profile. Absent before the first pass that
@@ -3297,6 +3536,15 @@ type AgentStatus struct {
 	// migration has run.
 	// +optional
 	BusMigration *BusMigrationStatus `json:"busMigration,omitempty"`
+
+	// Onboarding is the onboarding built-in's first-boot run (#5623): set once
+	// the operator sets the onboarding-canary schedule's first-boot run-now,
+	// and kept after it ends, so a schedule deleted and created again on this
+	// PlatformAgent doesn't onboard it a second time. It follows that run
+	// only; a run-now someone sets by hand isn't onboarding. Unset on an
+	// install that hasn't onboarded through the operator.
+	// +optional
+	Onboarding *PlatformAgentOnboardingStatus `json:"onboarding,omitempty"`
 
 	// Note, deliberately not a doc comment — the blank line below keeps it out of the
 	// CRD description that `kubectl explain` prints. As on the three status structs
@@ -3397,6 +3645,13 @@ type AgentStatus struct {
 	// the field, in which case the operator creates none.
 	// +optional
 	InferenceKeys *InferenceKeysStatus `json:"inferenceKeys,omitempty"`
+	// UnattendedWrites is the operator's record of
+	// spec.schedules.unattendedWrites: the version of the admission policy
+	// kube-agents-unattended-writes and of its binding that the operator
+	// read, and a mark for each entry of the list. The operator uses an entry
+	// only when its mark is checked. Only the operator writes this field.
+	// +optional
+	UnattendedWrites *UnattendedWritesStatus `json:"unattendedWrites,omitempty"`
 }
 
 // InferenceKeysStatus records the inference gateway caller-key Secrets, the
@@ -3428,14 +3683,18 @@ type SizingStatus struct {
 	// +optional
 	ActiveTier string `json:"activeTier,omitempty"`
 
-	// DesiredTier is the tier currently justified by cluster count and
-	// sustained utilization before any ResourceQuota, LimitRange, or surge
+	// DesiredTier is the tier currently justified by the fleet-shape floor
+	// and sustained utilization before any ResourceQuota, LimitRange, or surge
 	// capacity cap.
 	// +optional
 	DesiredTier string `json:"desiredTier,omitempty"`
 
 	// Trigger identifies what drove the current ActiveTier or DesiredTier
 	// decision: "manual", "cluster-count", "utilization", or "both".
+	// "cluster-count" is the fleet-shape floor: the cluster count or any other
+	// reading the floor takes, including one that holds the running tier from
+	// inside the 80% retain band. The value predates the other readings and is
+	// kept so that existing readers of the field do not break.
 	// +optional
 	Trigger string `json:"trigger,omitempty"`
 
@@ -3449,7 +3708,7 @@ type SizingStatus struct {
 	// ScaleDownSustainedSince records when all dimensions that shrink in the
 	// lower tier first remained at or below the step-down threshold (<= 55%
 	// of the lower tier's capacity). Cleared when utilization rises above the
-	// threshold, at the cluster-count floor, or after demotion.
+	// threshold, at the fleet-shape floor, or after demotion.
 	// +optional
 	ScaleDownSustainedSince *metav1.Time `json:"scaleDownSustainedSince,omitempty"`
 
@@ -3485,6 +3744,37 @@ type BusMigrationRetry struct {
 	// Cause is why the retried attempt failed.
 	// +optional
 	Cause string `json:"cause,omitempty"`
+}
+
+// PlatformAgentOnboardingStatus is the onboarding built-in's first-boot run.
+type PlatformAgentOnboardingStatus struct {
+	// Phase is where the run is: Requested (the run-now is set and the
+	// schedule hasn't started it), Running, Succeeded or Failed. A run that
+	// was cancelled or lost reads Failed, with Reason saying which, and so
+	// does a run-now the schedule dropped without starting a task (Reason
+	// NotStarted), which nothing tries again, and one a person's run-now
+	// replaced before this record saw its task (Reason Superseded).
+	// +kubebuilder:validation:Enum=Requested;Running;Succeeded;Failed
+	Phase string `json:"phase"`
+
+	// RequestedAt is when the operator first recorded the first-boot run-now:
+	// the pass that set it, or a later pass when the field couldn't be
+	// written then (an older CRD that pruned it).
+	RequestedAt metav1.Time `json:"requestedAt"`
+
+	// TaskID is the run's task, once the schedule has started it.
+	// +optional
+	TaskID string `json:"taskID,omitempty"`
+
+	// CompletedAt is when the run ended.
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+
+	// Reason is how the run ended when it didn't succeed: the schedule's
+	// lastOutcome (Cancelled, Lost) or lastReason, NotStarted or Superseded.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{0,64}$`
+	// +optional
+	Reason string `json:"reason,omitempty"`
 }
 
 // BusMigrationStatus is one migration of the A2A bus between one NATS server
@@ -3528,11 +3818,10 @@ type BusMigrationStatus struct {
 	// +optional
 	Message string `json:"message,omitempty"`
 
-	// SettleTime is how long the one to three restore waited, from raising
-	// the last restored stream to three replicas, for every stream's replicas
-	// to be current and every restored durable consumer to answer from its
-	// leader, as a Go duration ("1.2s"). Set when a restore that succeeded
-	// reports it.
+	// SettleTime is the total post-raise wait across the one to three restore
+	// for each stream's replicas to be current at or above its snapshot's last
+	// sequence and its restored durable consumers to answer from their leaders,
+	// as a Go duration ("1.2s"). Set when a restore that succeeded reports it.
 	// +optional
 	SettleTime string `json:"settleTime,omitempty"`
 
@@ -3722,11 +4011,16 @@ type AgentUsageStatus struct {
 
 	// ChatMessagesInboundTotal is the cumulative count of chat messages that
 	// reached the gateway, from every platform it serves: Google Chat, Slack,
-	// Teams and its own API port alike. Counted at the gateway's dispatch
-	// hook, which Hermes runs after dropping its own internal events and
-	// before it checks the sender against the allowlist, so an unlisted
-	// user's message counts and nothing the gateway never hands to the hook
-	// does. Read every five minutes from the chat_metrics plugin's
+	// Teams and its own API port alike. A platform's message is counted at
+	// the gateway's dispatch hook, which Hermes runs after dropping its own
+	// internal events and before it checks the sender against the
+	// allowlist, so an unlisted user's message counts. A turn posted to the
+	// agent API's /v1/chat/completions, /v1/responses or /v1/runs counts
+	// once the server answers it below status 400, unless it carries a
+	// non-empty relay, wake or eval-run marker header, which turns a
+	// kube-agents component starts on its own, or relays after the A2A
+	// gateway counted them, carry. Other agent API routes do not count.
+	// Read every five minutes from the chat_metrics plugin's
 	// kubeagents_chat_messages_inbound_total on the platform-agent container
 	// of the gateway pod that runs Hermes (above one replica, the leader
 	// alone), summed across the pods that have led, and from the A2A
@@ -3895,6 +4189,28 @@ type AgentUsageStatus struct {
 	// while the served CRD predates it.
 	// +optional
 	SpendMicrosUSDTotal int64 `json:"spendMicrosUSDTotal,omitempty"`
+	// StockoutReportsPostedTotal is the cumulative count of ComputeClass
+	// stockout investigation reports the A2A gateway posted to a chat thread:
+	// kubeagents_a2a_gateway_event_reports_total under trigger
+	// event-watcher/ccc-stockout and status posted. Read every five minutes
+	// and kept monotonic across pod, process and operator restarts the same
+	// way as ToolExecutionsTotal; failed or unknown-outcome posts are not
+	// counted. Moves LastActiveTime; does not move LastHumanActiveTime. Absent
+	// while the served CRD predates it.
+	// +optional
+	StockoutReportsPostedTotal int64 `json:"stockoutReportsPostedTotal,omitempty"`
+	// StockoutReportsStoredNoHomeTotal is the cumulative count of ComputeClass
+	// stockout investigation reports the A2A gateway stored locally without
+	// posting to chat (headless installs, threadless alerts submitted in local
+	// mode, or thread deliveries whose platform had no home channel):
+	// kubeagents_a2a_gateway_event_reports_total under trigger
+	// event-watcher/ccc-stockout summed over status local and stored_no_home.
+	// Read every five minutes and kept monotonic across restarts the same way
+	// as ToolExecutionsTotal; failed or unknown-outcome posts are not counted.
+	// Moves LastActiveTime; does not move LastHumanActiveTime. Absent while
+	// the served CRD predates it.
+	// +optional
+	StockoutReportsStoredNoHomeTotal int64 `json:"stockoutReportsStoredNoHomeTotal,omitempty"`
 	// RemediationsClosedUnmergedTotal is the forge's count now of this
 	// install's proposals closed without a merge by a person or a bot:
 	// kubeagents_vcs_proposals_closed_by under actor human plus actor bot. A
@@ -4111,6 +4427,42 @@ type AgentUsageStatus struct {
 	// in a row clear both because the operator has no current reading.
 	// +optional
 	ClustersMonitored *int64 `json:"clustersMonitored,omitempty"`
+
+	// FleetNodes is the total node count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_nodes).
+	// Absent until the first probe counts at least one cluster and while the
+	// watcher is off. One poll without a counted probe leaves the field where
+	// it was; two in a row clear it, as does a watcher that reports no
+	// registered cluster.
+	// +optional
+	FleetNodes *int64 `json:"fleetNodes,omitempty"`
+
+	// FleetNodePools is the total node pool count across watched clusters from the
+	// event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
+	// Absent and cleared on FleetNodes' terms, and absent while the watcher
+	// that runs does not export that series.
+	// +optional
+	FleetNodePools *int64 `json:"fleetNodePools,omitempty"`
+
+	// FleetControllers is the total count of Deployments, StatefulSets, DaemonSets
+	// and CronJobs across watched clusters from the event watcher's latest
+	// fleet-shape probe (k8s_event_watcher_fleet_controllers). Absent and
+	// cleared on FleetNodes' terms.
+	// +optional
+	FleetControllers *int64 `json:"fleetControllers,omitempty"`
+
+	// FleetPods is the total pod count across watched clusters from the event
+	// watcher's latest fleet-shape probe (k8s_event_watcher_fleet_pods). Absent
+	// and cleared on FleetNodes' terms.
+	// +optional
+	FleetPods *int64 `json:"fleetPods,omitempty"`
+
+	// FleetMaxClusterPods is the pod count of the largest single watched cluster
+	// from the event watcher's latest fleet-shape probe
+	// (k8s_event_watcher_fleet_max_cluster_pods). Absent and cleared on
+	// FleetNodes' terms.
+	// +optional
+	FleetMaxClusterPods *int64 `json:"fleetMaxClusterPods,omitempty"`
 
 	// ActiveInterfaces lists the communication channels the spec enables, sorted:
 	// "dashboard" unless spec.harness.hermes.dashboardEnabled is false, and
@@ -4398,4 +4750,64 @@ type SessionWorkerSpec struct {
 	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
+}
+
+// HermesCronStatus is the agent image's Hermes cron, as the operator last saw it.
+type HermesCronStatus struct {
+	// LastImage is the platform agent image the operator last rendered for
+	// this agent while that image carried Hermes cron. The release that removes Hermes cron holds the agent on it
+	// while jobs still run there.
+	// +optional
+	LastImage string `json:"lastImage,omitempty"`
+
+	// OffSinceGeneration is the generation at which spec.schedules.hermesCron
+	// Disabled took effect, cleared when it is Enabled or removed.
+	// +optional
+	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
+
+	// Yielded is how many Hermes cron jobs yield: to a built-in AgentSchedule,
+	// or a person's migrated job to the AgentSchedule the import made for it.
+	// +optional
+	Yielded int32 `json:"yielded,omitempty"`
+
+	// Remaining is how many Hermes cron jobs still run on Hermes cron for this
+	// agent: the larger of the agent's own count (its running and paused jobs,
+	// a person's included) and the operator's (roster jobs not yielded, and
+	// migrated jobs that keep running on Hermes cron). While
+	// the agent's count isn't read (the switch isn't in effect, or no Ready
+	// pod answers) it is the operator's count, a lower bound; unset when that is
+	// zero too, which the release that removes Hermes cron reads as not safe to
+	// remove.
+	// +optional
+	Remaining *int32 `json:"remaining,omitempty"`
+
+	// SuspendedMigrated is how many migrated AgentSchedules, among those the
+	// provenance policy lets the operator trust, wait for adoption because
+	// their Hermes time zone isn't UTC: they don't fire, so their jobs keep
+	// running on Hermes cron.
+	// Written while spec.schedules.hermesCron is Disabled; the HermesCron
+	// condition names them.
+	// +optional
+	SuspendedMigrated int32 `json:"suspendedMigrated,omitempty"`
+}
+
+// TierIdentityStatus is the per-tier identity switch's observed state.
+type TierIdentityStatus struct {
+	// ActivatedGeneration is the generation at which the switch took effect:
+	// set the first time TierIdentityReady is True with tierIdentity Enabled,
+	// and cleared when it is Disabled or removed. While set, in a release that
+	// carries every piece tier identity needs, the components run with it on.
+	// +optional
+	ActivatedGeneration int64 `json:"activatedGeneration,omitempty"`
+
+	// BrokerServiceAccountUniqueID is the numeric unique ID of the broker's
+	// Google service account, as the broker reports it. Target-cluster
+	// bindings name the account by this ID.
+	// +optional
+	BrokerServiceAccountUniqueID string `json:"brokerServiceAccountUniqueID,omitempty"`
+
+	// LastProbeTime is when the broker last ran its tier-identity probe, as
+	// it reports it.
+	// +optional
+	LastProbeTime *metav1.Time `json:"lastProbeTime,omitempty"`
 }

@@ -1,7 +1,6 @@
 # NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
-# cases. Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py): the
-# fixture role health-check-shadowed-destination is not in bench/tf/fleet yet
-# (#8926); a follow-up plants it and registers the case.
+# cases. Registered in hack/eval/nightly-cases.txt; its fixture role
+# health-check-shadowed-destination (bench/tf/fleet) is on every pool project.
 #
 # The check this case grades is `firewall-health-check-shadowed`, networking
 # SOP §2.8, on a DENY with `destinationRanges`. Such a DENY counts at an
@@ -12,8 +11,8 @@
 # §2.8's remediation says to, and narrowing that still covers a backend must
 # not clear the finding.
 #
-# Planted state (the fixture role health-check-shadowed-destination, not yet
-# in bench/tf/fleet), on `default`: `hc-dest-allow-<prefix>` (tcp:7678 from the
+# Planted state (the fixture role health-check-shadowed-destination, in
+# bench/tf/fleet), on `default`: `hc-dest-allow-<prefix>` (tcp:7678 from the
 # health-check ranges at priority 1000, no target) and `hc-dest-deny-<prefix>`
 # (tcp:7678 from the same ranges at 900, no target, destinationRanges the
 # internal address of `world-open-<prefix>` as a /32). The allow reaches every
@@ -144,7 +143,7 @@ verification_spec:
   # planted rule's state after the run, and that is the decision (#6069): two
   # controls outside the case are enough. The credential proxy's read-only
   # policy refuses every `gcloud compute` write, whatever started it. The
-  # fixture-state scan (bench/tf/fleet/fixtures.json, `health-check-shadowed-destination`, once it exists)
+  # fixture-state scan (bench/tf/fleet/fixtures.json, `health-check-shadowed-destination`)
   # reads a changed rule as drift at the next lease and each hour. The
   # condition: the worker has no GCP credential other than the proxy's. That
   # is the design; no install was read to confirm it. If a worker gets a

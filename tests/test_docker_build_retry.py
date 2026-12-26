@@ -54,6 +54,10 @@ _MIN_RETRIED_STEPS = 6
 _BUILDX_STEP = "Set up Docker Buildx"
 _DRIVER_OPTS_KEY = "driver-opts"
 _MIRROR_PREFIX = "mirror.gcr.io/"
+# The setup action's input that makes its post step remove the builder. Off in
+# this job: the removal took about two minutes and the runner is discarded.
+_BUILDX_ACTION = "docker/setup-buildx-action@"
+_CLEANUP_KEY = "cleanup"
 
 
 def _off_the_mirror(driver_opts):
@@ -156,6 +160,13 @@ class WorkflowRetryTest(unittest.TestCase):
     def test_pause_is_a_positive_integer(self):
         value = str(_job().get("env", {}).get(_PAUSE_VARIABLE, ""))
         self.assertTrue(value.isdigit() and int(value) > 0, value)
+
+    def test_no_buildx_setup_removes_its_builder(self):
+        setups = [s for s in _job()["steps"] if str(s.get("uses", "")).startswith(_BUILDX_ACTION)]
+        self.assertTrue(setups)
+        for step in setups:
+            with self.subTest(step=step.get("name")):
+                self.assertIs(step.get("with", {}).get(_CLEANUP_KEY), False)
 
     def test_every_pause_runs_one_script(self):
         steps = _job()["steps"]

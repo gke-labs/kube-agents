@@ -60,7 +60,8 @@ owner: stalhaali
 # The two checks that do discriminate are the read and the metric name: on
 # main the read is refused and nothing the agent can read names the metric.
 # The limit line is matched on any line (`(?m)^`), not the first: the chat
-# front door's reply always opens with its acknowledgement of the card.
+# front door's acknowledgement of the card leads the reply, or follows the
+# delivered result when the harness lifted it.
 verification_spec:
   - name: the-per-family-quota-read-ran
     role: objective

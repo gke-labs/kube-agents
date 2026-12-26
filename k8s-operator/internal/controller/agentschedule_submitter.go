@@ -183,17 +183,17 @@ func newNATSScheduleSubmitter(bus *natsCardPublisher, reader client.Reader) *nat
 	return &natsScheduleSubmitter{bus: bus, reader: reader, now: time.Now}
 }
 
-// agentFor is the one PlatformAgent in namespace, whose bus the schedule's
+// agentFor is the active PlatformAgent in namespace (activeAgent), whose bus the schedule's
 // runs go to.
 func (s *natsScheduleSubmitter) agentFor(ctx context.Context, namespace string) (*agentv1alpha1.PlatformAgent, error) {
-	var agents agentv1alpha1.PlatformAgentList
-	if err := s.reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
+	active, err := activeAgent(ctx, s.reader, namespace)
+	if err != nil {
 		return nil, fmt.Errorf("%w: listing PlatformAgents: %v", ErrScheduleGatewayUnavailable, err)
 	}
-	if len(agents.Items) != 1 {
-		return nil, fmt.Errorf("%w: %d PlatformAgents in namespace %s, want 1", ErrScheduleGatewayUnavailable, len(agents.Items), namespace)
+	if active == nil {
+		return nil, fmt.Errorf("%w: no PlatformAgent in namespace %s", ErrScheduleGatewayUnavailable, namespace)
 	}
-	return &agents.Items[0], nil
+	return active, nil
 }
 
 // request sends body on subject with a reply subject in the operator's reply
@@ -315,9 +315,10 @@ func triggerSubmitFor(sub ScheduleSubmission) triggerSubmitWire {
 		Delivery:       scheduleDeliveryFor(sched),
 	}
 	// A user schedule names its creator, whose tier the gateway runs it at.
-	// The reconciler will submit a user schedule only once it is admitted
-	// (it submits none yet: UserSchedulesDeferred), which needs a creator in
-	// the gateway's form (hasUserScheduleCreator).
+	// The reconciler will submit a user schedule with a creator only once it
+	// is admitted (it submits none yet: UserSchedulesDeferred), which needs a
+	// creator in the gateway's form (hasUserScheduleCreator). A migrated
+	// schedule is submitted under its own origin, with no creator.
 	if sub.Origin == agentv1alpha1.AgentScheduleOriginUser && hasUserScheduleCreator(sched) {
 		w.Creator = &triggerCreatorWire{
 			Backend: sched.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation],

@@ -23,6 +23,7 @@ from tests.testing.common import get_isolated_test_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _PROVISION_SCRIPT = _REPO_ROOT / "tests" / "e2e" / "scripts" / "provision_ci_iam.sh"
+_TEARDOWN_SCRIPT = _REPO_ROOT / "tests" / "e2e" / "scripts" / "teardown_ci_iam.sh"
 
 _FAKE_POOL_RESOURCE = "projects/123456789012/locations/global/workloadIdentityPools/github-actions-pool"
 
@@ -649,6 +650,34 @@ class ProvisionCiIamTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, msg=f"Expected failure for invalid --git_project={repo!r}")
                 self.assertIn("Invalid --git_project", proc.stderr)
                 self.assertEqual(calls, [], msg=f"Expected no gcloud calls for invalid --git_project={repo!r}")
+
+    def test_usage_messages_point_to_actual_script_paths(self):
+        for script_path, script_name in (
+            (_PROVISION_SCRIPT, "provision_ci_iam.sh"),
+            (_TEARDOWN_SCRIPT, "teardown_ci_iam.sh"),
+        ):
+            for extra_args in ([], ["--unknown-flag"]):
+                with self.subTest(script=script_name, extra_args=extra_args), tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = pathlib.Path(tmp)
+                    self._prepare_fake_gcloud(tmp_path)
+                    log_file = tmp_path / "gcloud_calls.jsonl"
+                    log_file.write_text("", encoding="utf-8")
+                    env = get_isolated_test_env(
+                        overrides={
+                            "FAKE_GCLOUD_LOG": str(log_file),
+                            "FAKE_GCLOUD_STATE": str(tmp_path / "gcloud_state.json"),
+                        },
+                        bin_dir=str(tmp_path),
+                    )
+                    proc = subprocess.run(
+                        ["bash", str(script_path), *extra_args],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"./tests/e2e/scripts/{script_name}", proc.stderr)
+                    self.assertNotIn(f"./tests/e2e/{script_name}", proc.stderr)
 
 
 if __name__ == "__main__":

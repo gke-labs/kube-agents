@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/authcallout"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -52,9 +53,10 @@ func triggerAdmission(t *testing.T) (*Dispatcher, *fakeVerifier, lib.DispatchCon
 // The trigger the submission claims is what the verifier is asked about,
 // and admission hands it on for the credential.
 func TestAdmissionAsksTheVerifierAboutTheSubmissionsTrigger(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := triggerAdmission(t)
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scheduleTriggerJSON, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -68,7 +70,7 @@ func TestAdmissionAsksTheVerifierAboutTheSubmissionsTrigger(t *testing.T) {
 	// No trigger in the block: the verifier is asked with none.
 	d2, v2, snap2, prof2, hk2 := triggerAdmission(t)
 	del2 := &envDelivery{env: submissionEnv(t, "tse", "task-1", "cap-a", clusterParams)}
-	adm2, ref2, err := d2.admit(context.Background(), del2, snap2, prof2, hk2, time.Now())
+	adm2, ref2, err := d2.admit(context.Background(), quietLog(), del2, snap2, prof2, hk2, time.Now())
 	if err != nil || ref2 != nil {
 		t.Fatalf("admit without a trigger: refusal %+v, err %v", ref2, err)
 	}
@@ -82,6 +84,7 @@ func TestAdmissionAsksTheVerifierAboutTheSubmissionsTrigger(t *testing.T) {
 
 // A malformed trigger is refused at admission, never read as none.
 func TestAMalformedTriggerIsRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
 	for name, trig := range map[string]string{
 		"not an object":  `"schedule/a"`,
 		"a bad name":     `{"name":"schedule/a.b","origin":"builtin"}`,
@@ -89,7 +92,7 @@ func TestAMalformedTriggerIsRefusedAtAdmission(t *testing.T) {
 	} {
 		d, v, snap, prof, hk := triggerAdmission(t)
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", trig, clusterParams)}
-		_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		_, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonVerifierRefused {
 			t.Errorf("%s: refusal %+v, err %v; want a verifier refusal", name, ref, err)
 		}
@@ -102,11 +105,12 @@ func TestAMalformedTriggerIsRefusedAtAdmission(t *testing.T) {
 // A retry under the same task id that claims another trigger is checked
 // again: a permit for one trigger is never stretched over another.
 func TestARetryClaimingAnotherTriggerIsCheckedAgain(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := triggerAdmission(t)
 	now := time.Now()
 	admit := func(env *lib.Envelope) {
 		t.Helper()
-		if _, ref, err := d.admit(context.Background(), &envDelivery{env: env}, snap, prof, hk, now); err != nil || ref != nil {
+		if _, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: env}, snap, prof, hk, now); err != nil || ref != nil {
 			t.Fatalf("admit: refusal %+v, err %v", ref, err)
 		}
 	}
@@ -125,6 +129,7 @@ func TestARetryClaimingAnotherTriggerIsCheckedAgain(t *testing.T) {
 // The credential-proxy token carries the admitted trigger; the bus
 // credential carries none.
 func TestTheProxyTokenCarriesTheAdmittedTrigger(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-1", answerAccept, time.Second)
@@ -161,6 +166,13 @@ func TestTheProxyTokenCarriesTheAdmittedTrigger(t *testing.T) {
 // half and the dispatcher's log.
 func triggeredRun(t *testing.T, tier, trigger string, params map[string]string) (lib.DispatchMessage, string, string) {
 	t.Helper()
+	return triggeredRunAs(t, tier, "", &fakeVerifier{}, trigger, params)
+}
+
+// triggeredRunAs is triggeredRun for a profile whose unattended-mode tier is
+// unattendedTier ("" for none beyond the built-in one), checked by v.
+func triggeredRunAs(t *testing.T, tier, unattendedTier string, v Verifier, trigger string, params map[string]string) (lib.DispatchMessage, string, string) {
+	t.Helper()
 	b := newBus(t, "tse-1")
 	tiers := []string{"read", "unattended"}
 	if tier != "read" && tier != "unattended" {
@@ -169,12 +181,15 @@ func triggeredRun(t *testing.T, tier, trigger string, params map[string]string) 
 	b.ensure("tse", 2, 0, tiers...)
 	w := b.worker("tse", tier, "tse-1", answerAccept, time.Second)
 	ti := oneProfile("tse", 2)
-	ti.update(func(c *lib.DispatchConfig) { c.Profiles[0] = testProfile("tse", 2, tiers...) })
+	ti.update(func(c *lib.DispatchConfig) {
+		c.Profiles[0] = testProfile("tse", 2, tiers...)
+		c.Profiles[0].UnattendedTier = unattendedTier
+	})
 	ti.pool.Set("tse", tier, "tse-1")
 	ti.pool.SetUID("tse", tier, "tse-1", "uid-tse-1")
 	kp, pub := signingKey(t)
 	logs := &syncBuffer{}
-	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
+	b.runKeyedWith(ti, kp, 0, v, func(d *Dispatcher) {
 		d.log = slog.New(slog.NewTextHandler(logs, nil))
 	})
 	env := submissionEnv(t, "tse", "task-1", "cap-ok", params)
@@ -208,6 +223,7 @@ func checkBusCredentialIsBare(t *testing.T, confirm lib.DispatchMessage, pub str
 // credential (#5619): a credential-proxy token with no target and the
 // admitted trigger. Only its jti is logged, never the token.
 func TestAnUnattendedTriggeredTaskWithNoClusterGetsAReportCredential(t *testing.T) {
+	t.Parallel()
 	confirm, pub, logs := triggeredRun(t, "unattended", scheduleTriggerJSON, nil)
 	if confirm.ProxyToken == "" {
 		t.Fatal("no proxy token on the confirm; want a report credential")
@@ -229,6 +245,7 @@ func TestAnUnattendedTriggeredTaskWithNoClusterGetsAReportCredential(t *testing.
 // An unattended task with no trigger, naming no cluster, gets no proxy
 // token: with no trigger there is no report credential.
 func TestAnUnattendedTaskWithNoTriggerOrClusterGetsNoProxyToken(t *testing.T) {
+	t.Parallel()
 	confirm, pub, _ := triggeredRun(t, "unattended", "", nil)
 	if confirm.ProxyToken != "" {
 		t.Errorf("an unattended task with no trigger and no cluster got a proxy token")
@@ -241,6 +258,7 @@ func TestAnUnattendedTaskWithNoTriggerOrClusterGetsNoProxyToken(t *testing.T) {
 // triggered case shouldn't happen; it is logged as dropped, and nothing is
 // minted for it.
 func TestAReadTaskWithNoClusterGetsNoProxyToken(t *testing.T) {
+	t.Parallel()
 	confirm, pub, _ := triggeredRun(t, "read", "", nil)
 	if confirm.ProxyToken != "" {
 		t.Errorf("a read task with no cluster got a proxy token")
@@ -257,11 +275,11 @@ func TestAReadTaskWithNoClusterGetsNoProxyToken(t *testing.T) {
 	}
 }
 
-// A task at a custom tier, even one in unattended mode, gets no report
-// credential: only the tier named unattended binds a trigger today (#6091),
-// so the mint keys on the name, and a trigger that reached a custom tier
-// anyway is dropped, not minted.
+// A task at a custom tier that is not in unattended mode for its profile
+// gets no report credential: the mint keys on the tier's mode, and a trigger
+// that reached an interactive-mode tier anyway is dropped, not minted.
 func TestACustomTierWithATriggerAndNoClusterGetsNoProxyToken(t *testing.T) {
+	t.Parallel()
 	confirm, pub, logs := triggeredRun(t, "nightly", scheduleTriggerJSON, nil)
 	if confirm.ProxyToken != "" {
 		t.Errorf("a task at a custom tier got a proxy token with no cluster")
@@ -272,9 +290,109 @@ func TestACustomTierWithATriggerAndNoClusterGetsNoProxyToken(t *testing.T) {
 	}
 }
 
+// nightlyUnattended is the tier table of a profile whose unattended-mode tier
+// is nightly: the mode the dispatcher minted with, for reading the
+// credential back.
+func nightlyUnattended(tier string) bool { return tier == "nightly" }
+
+// A task at the profile's own unattended-mode tier that a trigger started,
+// naming no cluster, gets a report credential as one at the built-in tier
+// does: the mint keys on the tier's mode (#6091). It reads back under that
+// mode, and not under taskcred's default, which knows the built-in tier
+// alone, so the dispatcher's mode is what admitted it.
+func TestACustomUnattendedModeTierWithATriggerAndNoClusterGetsAReportCredential(t *testing.T) {
+	confirm, pub, logs := triggeredRunAs(t, "nightly", "nightly", &fakeVerifier{}, scheduleTriggerJSON, nil)
+	if confirm.ProxyToken == "" {
+		t.Fatalf("no proxy token on the confirm; want a report credential:\n%s", logs)
+	}
+	proxyC, err := taskcred.VerifyWith(confirm.ProxyToken, []string{pub}, taskcred.AudienceCredentialProxy, time.Now(),
+		authcallout.DefaultTaskCredentialMaxLifetime, authcallout.TaskCredentialSkew, nightlyUnattended)
+	if err != nil {
+		t.Fatalf("the report credential does not verify under the profile's tier mode: %v", err)
+	}
+	want := taskcred.Trigger{Name: scheduleTrigger.Name, Origin: scheduleTrigger.Origin, Stream: scheduleTrigger.Stream}
+	if proxyC.Tier != "nightly" || proxyC.Target != nil || proxyC.Trigger == nil || *proxyC.Trigger != want || !proxyC.ReportOnly(nightlyUnattended) {
+		t.Errorf("proxy token: tier %q, target %+v, trigger %+v; want nightly, none, %+v, a report credential", proxyC.Tier, proxyC.Target, proxyC.Trigger, want)
+	}
+	if _, err := taskcred.Verify(confirm.ProxyToken, []string{pub}, taskcred.AudienceCredentialProxy, time.Now(),
+		authcallout.DefaultTaskCredentialMaxLifetime, authcallout.TaskCredentialSkew); err == nil {
+		t.Error("the custom-tier report credential verifies with no tier table: taskcred's default must know the built-in tier alone")
+	}
+	checkBusCredentialIsBare(t, confirm, pub)
+	if strings.Contains(logs, "trigger dropped") {
+		t.Errorf("a minted report credential was logged as dropped:\n%s", logs)
+	}
+}
+
+// grantVerifier answers with capability.PermitsProfileScript against a grant
+// for exactly what it is asked about, trigger included: the verifier's own
+// rules for a trigger's grant, not a fake's.
+type grantVerifier struct{}
+
+func (grantVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
+	g := capability.Entry{Tier: tier, Scope: target, Profile: profile, Trigger: trigger}
+	checked, err := capability.PermitsProfileScript(g, profile, tier, target, trigger, childScript, claims)
+	return capability.Response{Allowed: err == nil, RunClaimsChecked: checked}, err
+}
+
+// End to end on the Go side (#6091): a schedule's grant at a custom
+// unattended-mode tier carries the trigger, the verifier permits the run on
+// it, and the dispatcher mints the report credential. The broker's half is
+// test_credential_proxy_profile's CustomTierReportCredentialTest, on a
+// credential of the same shape.
+func TestAScheduleGrantAtACustomUnattendedModeTierEndsInAReportCredential(t *testing.T) {
+	t.Cleanup(func() { capability.LoadTiers(nil) })
+	if skipped := capability.LoadTiers([]capability.TierDefinition{{Name: "nightly", Mode: capability.TierModeUnattended}}); len(skipped) != 0 {
+		t.Fatalf("the tier definition was skipped: %v", skipped)
+	}
+	grant := capability.Entry{Tier: "nightly", Scope: "project/p", Delegate: "dispatcher", Profile: "tse", Trigger: &scheduleTrigger}
+	if err := grant.Validate(); err != nil {
+		t.Fatalf("a grant binding a trigger at a custom unattended-mode tier is refused: %v", err)
+	}
+	confirm, pub, logs := triggeredRunAs(t, "nightly", "nightly", grantVerifier{}, scheduleTriggerJSON, nil)
+	if confirm.ProxyToken == "" {
+		t.Fatalf("no report credential minted:\n%s", logs)
+	}
+	proxyC, err := taskcred.VerifyWith(confirm.ProxyToken, []string{pub}, taskcred.AudienceCredentialProxy, time.Now(),
+		authcallout.DefaultTaskCredentialMaxLifetime, authcallout.TaskCredentialSkew, nightlyUnattended)
+	if err != nil || !proxyC.ReportOnly(nightlyUnattended) || proxyC.Trigger == nil || proxyC.Trigger.Name != scheduleTrigger.Name {
+		t.Fatalf("proxy token %+v, err %v; want a report credential carrying the trigger", proxyC, err)
+	}
+}
+
+// Every Go verifier still refuses a trigger at an interactive-mode tier: the
+// grant (capability), and taskcred under the dispatcher's mode, where a
+// trigger with no target at a tier not in unattended mode is no report
+// credential.
+func TestATriggerAtAnInteractiveModeTierIsRefused(t *testing.T) {
+	t.Cleanup(func() { capability.LoadTiers(nil) })
+	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}})
+	for _, tier := range []capability.Tier{capability.TierRead, "oncall"} {
+		grant := capability.Entry{Tier: tier, Scope: "project/p", Delegate: "dispatcher", Profile: "tse", Trigger: &scheduleTrigger}
+		if err := grant.Validate(); err == nil {
+			t.Errorf("a trigger's grant at interactive-mode tier %q validated", tier)
+		}
+		kp, _ := signingKey(t)
+		c := taskcred.Claims{Task: "task-1", Profile: "tse", Tier: string(tier), Pod: "tse-1", PodUID: "uid-tse-1",
+			Audience: taskcred.AudienceCredentialProxy, Expires: time.Now().Add(time.Minute),
+			Trigger: &taskcred.Trigger{Name: scheduleTrigger.Name, Origin: scheduleTrigger.Origin}}
+		for name, mode := range map[string]taskcred.UnattendedMode{"the default": nil, "the profile's mode": nightlyUnattended} {
+			if _, err := taskcred.MintWith(kp, c, mode); err == nil {
+				t.Errorf("taskcred minted a report credential at interactive-mode tier %q under %s", tier, name)
+			}
+		}
+	}
+	// And the dispatcher mints nothing for one.
+	confirm, _, logs := triggeredRunAs(t, "oncall", "nightly", &fakeVerifier{}, scheduleTriggerJSON, nil)
+	if confirm.ProxyToken != "" || !strings.Contains(logs, "trigger dropped") {
+		t.Errorf("a trigger at an interactive-mode tier: proxy token %q; want none, logged as dropped:\n%s", confirm.ProxyToken, logs)
+	}
+}
+
 // An unattended task a trigger started that names a cluster is unchanged:
 // its proxy token carries the cluster as its target, and the trigger.
 func TestAnUnattendedTriggeredTaskWithAClusterKeepsItsTarget(t *testing.T) {
+	t.Parallel()
 	confirm, pub, _ := triggeredRun(t, "unattended", scheduleTriggerJSON, clusterParams)
 	if confirm.ProxyToken == "" {
 		t.Fatal("no proxy token on the confirm")
@@ -293,6 +411,7 @@ func TestAnUnattendedTriggeredTaskWithAClusterKeepsItsTarget(t *testing.T) {
 // only place a permit is minted. The confirmed-change permit is for a change
 // that a person confirmed, and a scheduled run has no person to confirm one.
 func TestATriggeredTaskWithNoChangeRequestCarriesNoPermitOnAJob(t *testing.T) {
+	t.Parallel()
 	for name, params := range map[string]map[string]string{"a cluster target": clusterParams, "no target": nil} {
 		t.Run(name, func(t *testing.T) {
 			b := newBus(t, "job-task-1")
@@ -332,6 +451,7 @@ func TestATriggeredTaskWithNoChangeRequestCarriesNoPermitOnAJob(t *testing.T) {
 // taskcred's ReportTier (and the Python verifier's REPORT_TIER) is
 // capability.TierUnattended, and the dispatcher's default unattended tier.
 func TestTheReportTierIsTheUnattendedTier(t *testing.T) {
+	t.Parallel()
 	for name, tier := range map[string]string{
 		"capability.TierUnattended": string(capability.TierUnattended),
 		"DefaultUnattendedTier":     DefaultUnattendedTier,
@@ -345,10 +465,11 @@ func TestTheReportTierIsTheUnattendedTier(t *testing.T) {
 // An authority block of null, what every producer but the gateway's ingress
 // sends, is refused for the missing capability, not as a malformed trigger.
 func TestANullAuthorityIsRefusedAsNoCapability(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := triggerAdmission(t)
 	env := submissionEnv(t, "tse", "task-1", "", clusterParams)
 	env.Authority = json.RawMessage(`null`)
-	_, ref, err := d.admit(context.Background(), &envDelivery{env: env}, snap, prof, hk, time.Now())
+	_, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: env}, snap, prof, hk, time.Now())
 	if err != nil || ref == nil || ref.reason != ReasonVerifierRefused || ref.detail != "the submission carries no capability" {
 		t.Fatalf("refusal %+v, err %v; want the no-capability refusal", ref, err)
 	}
@@ -360,11 +481,12 @@ func TestANullAuthorityIsRefusedAsNoCapability(t *testing.T) {
 // A script-run trigger (#5622) reaches the verifier and the task credential
 // whole, script included: the copy into the credential drops no field.
 func TestAdmissionCarriesTheTriggersScriptIntoTheCredential(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := scriptAdmission(t)
 	prof.Scripts = []lib.DispatchScript{{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60}}
 	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 	if err != nil || ref != nil {
 		t.Fatalf("admit: refusal %+v, err %v", ref, err)
 	}
@@ -386,6 +508,7 @@ func TestAdmissionCarriesTheTriggersScriptIntoTheCredential(t *testing.T) {
 // refusal is the list's, not the Job-mode one. A trigger with no script is
 // untouched by the list.
 func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
+	t.Parallel()
 	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
 	for name, scripts := range map[string][]lib.DispatchScript{
 		"no scripts":     nil,
@@ -395,7 +518,7 @@ func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
 		prof.Scripts = scripts
 		snap.Profiles = []lib.DispatchProfile{prof}
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-		adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed || !strings.Contains(ref.detail, "allowlists no script") {
 			t.Errorf("%s: refusal %+v, err %v; want %s for the allowlist", name, ref, err, ReasonScriptNotAllowed)
 		}
@@ -410,7 +533,7 @@ func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
 	d, _, snap, prof, hk := triggerAdmission(t)
 	prof.Scripts = []lib.DispatchScript{{Name: "stall-watch", Path: lib.ScriptRoot + "stall_watch.py", TimeoutSeconds: 60}}
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scheduleTriggerJSON, clusterParams)}
-	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref != nil {
+	if _, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref != nil {
 		t.Fatalf("a trigger without a script: refusal %+v, err %v", ref, err)
 	}
 }
@@ -420,11 +543,12 @@ func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
 // asked: the gateway refuses these from the card, and this holds one an
 // older gateway sent. A script run it allowlists is admitted as before.
 func TestAdmissionRefusesAScriptsOnlyProfileAnythingButAScript(t *testing.T) {
+	t.Parallel()
 	for name, trigger := range map[string]string{"no trigger": "null", "a prompt run": scheduleTriggerJSON} {
 		d, v, snap, prof, hk := scriptAdmission(t)
 		prof.ScriptsOnly = true
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", trigger, clusterParams)}
-		_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		_, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonScriptsOnly {
 			t.Errorf("%s: refusal %+v, err %v; want %s", name, ref, err, ReasonScriptsOnly)
 		}
@@ -438,7 +562,7 @@ func TestAdmissionRefusesAScriptsOnlyProfileAnythingButAScript(t *testing.T) {
 	prof.Scripts = []lib.DispatchScript{{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60}}
 	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
 	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-	if adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref != nil || adm.script == nil {
+	if adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now()); err != nil || ref != nil || adm.script == nil {
 		t.Fatalf("a listed script on a scriptsOnly profile: refusal %+v, err %v, script %+v", ref, err, adm.script)
 	}
 }
@@ -448,6 +572,7 @@ func TestAdmissionRefusesAScriptsOnlyProfileAnythingButAScript(t *testing.T) {
 // template, a listed script is refused before the verifier is asked, even
 // where a pool pod could take the task (as one serving unattended can).
 func TestAdmissionRefusesAScriptOutsideJobMode(t *testing.T) {
+	t.Parallel()
 	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
 	listed := []lib.DispatchScript{{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60}}
 	for name, edit := range map[string]func(d *Dispatcher, prof *lib.DispatchProfile, hk *holdKey){
@@ -468,7 +593,7 @@ func TestAdmissionRefusesAScriptOutsideJobMode(t *testing.T) {
 		edit(d, &prof, &hk)
 		snap.Profiles = []lib.DispatchProfile{prof}
 		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
-		adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		adm, ref, err := d.admit(context.Background(), quietLog(), del, snap, prof, hk, time.Now())
 		if err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed || !strings.Contains(ref.detail, "Job mode") {
 			t.Errorf("%s: refusal %+v, err %v; want %s for Job mode", name, ref, err, ReasonScriptNotAllowed)
 		}

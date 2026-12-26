@@ -281,7 +281,7 @@ func TestAParkThatRenderedTheTierStillReportsIt(t *testing.T) {
 	}
 }
 
-// earlyParks are the four refusals above the broker's reconcile, each as the
+// earlyParks are refusals above the broker's reconcile, each as the
 // spec edit that starts it and the edit that clears it.
 var earlyParks = []struct {
 	reason      string
@@ -291,6 +291,13 @@ var earlyParks = []struct {
 		reason: reasonReservedServiceAccount,
 		park: func(a *agentv1alpha1.PlatformAgent) {
 			a.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: operatorServiceAccountNames(a)[0]}
+		},
+		clear: func(a *agentv1alpha1.PlatformAgent) { a.Spec.Security = nil },
+	},
+	{
+		reason: reasonRestrictedServiceAccount,
+		park: func(a *agentv1alpha1.PlatformAgent) {
+			a.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: "cluster-admin"}
 		},
 		clear: func(a *agentv1alpha1.PlatformAgent) { a.Spec.Security = nil },
 	},

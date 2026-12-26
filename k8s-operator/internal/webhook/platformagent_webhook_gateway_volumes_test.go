@@ -192,3 +192,60 @@ func TestGatewayCredentialVolumeMountsRatchet(t *testing.T) {
 		})
 	}
 }
+
+// Storages (#9045): each renders a volume named <name>-vol into the agent Pod,
+// so a name that lands on an operator volume, or whose volume name is not a
+// valid one, is refused at its own field. Its claim takes the bare name, so a
+// name that is no valid claim name (a trailing '-', #9034) is refused too. A name that renders a volume the
+// agent Pod does not carry is admitted. No ratchet: an update that keeps a
+// stored one is refused too.
+func TestStorageNamesWhoseVolumeWouldBeRefused(t *testing.T) {
+	ctx := context.Background()
+	val := &PlatformAgentCustomValidator{}
+	withStorage := func(name string) *agentv1alpha1.PlatformAgent {
+		return gatewayVolumesTestAgent(&agentv1alpha1.DeploymentSpec{Storages: []agentv1alpha1.StorageSpec{
+			{Name: "cache", MountPath: "/s/cache"},
+			{Name: name, MountPath: "/s/x"},
+		}})
+	}
+	const at = "spec.deployment.storages[1].name"
+	for _, tc := range []struct {
+		name, storage, want string // want: "" admitted, else a substring of the refusal
+	}{
+		{"an operator volume's stem", "platform-agent-data", "a name the operator renders into the agent Pod"},
+		{"another operator volume's stem", "platform-agent-resolved-scope", "a name the operator renders into the agent Pod"},
+		{"60 characters", strings.Repeat("a", 60), "not a valid volume name"},
+		{"a dot", "my.cache", "not a valid volume name"},
+		{"upper case", "Cache", "not a valid volume name"},
+		{"a leading dash", "-cache", "not a valid volume name"},
+		{"an underscore", "my_cache", "not a valid volume name"},
+		{"empty", "", "not a valid volume name"},
+		{"a trailing dash", "cache-", "a claim name must end with a letter or digit"},
+		{"a digit and a trailing dash", "9-", "a claim name must end with a letter or digit"},
+		{"59 characters", strings.Repeat("a", 59), ""},
+		{"an operator volume of another pod", "platform-agent-hold", ""},
+		{"a plain name", "scratch", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := val.ValidateCreate(ctx, withStorage(tc.storage))
+			if tc.want == "" {
+				if err != nil {
+					t.Errorf("refused: %v", err)
+				}
+				return
+			}
+			assertFieldError(t, err, at)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("refusal does not say %q: %v", tc.want, err)
+			}
+		})
+	}
+
+	t.Run("an update keeping a stored one is refused", func(t *testing.T) {
+		stored := withStorage("platform-agent-data")
+		update := stored.DeepCopy()
+		update.Annotations = map[string]string{"touch": "1"}
+		_, err := val.ValidateUpdate(ctx, stored, update)
+		assertFieldError(t, err, at)
+	})
+}

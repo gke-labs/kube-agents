@@ -265,6 +265,34 @@ class PassThroughTest(SuspendPolicyCase):
         self.assertEqual(self.store.read_text(), before)
         self.assertEqual(len(self.run_policy()), 2)  # the next tick, lock free
 
+    def test_opt_in_job_turns_back_off_after_on_demand_run_even_when_nothing_is_suspended(self):
+        self.ship(
+            job("upgrade-preflight-check", enabled=False, opt_in=True),
+            job("compliance-audit"),
+        )
+        self.write(finished("upgrade-preflight-check"), finished("compliance-audit"))
+        # Setting suspends nothing (suspendAll=False, overrides={})
+        lines = self.run_policy(setting=json.dumps({"suspendAll": False, "overrides": {}}))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("upgrade-preflight-check", lines[0])
+        self.assertEqual(
+            {k: v["enabled"] for k, v in self.jobs().items()},
+            {"upgrade-preflight-check": False, "compliance-audit": True},
+        )
+
+    def test_opt_in_job_stays_enabled_when_explicitly_opted_in(self):
+        self.ship(
+            job("upgrade-preflight-check", enabled=False, opt_in=True),
+            job("compliance-audit"),
+        )
+        self.write(finished("upgrade-preflight-check"), finished("compliance-audit"))
+        setting = json.dumps({"suspendAll": False, "overrides": {"upgrade-preflight-check": False}})
+        self.assert_untouched(setting=setting)
+        self.assertEqual(
+            {k: v["enabled"] for k, v in self.jobs().items()},
+            {"upgrade-preflight-check": True, "compliance-audit": True},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

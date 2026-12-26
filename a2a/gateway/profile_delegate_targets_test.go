@@ -250,12 +250,12 @@ func TestAProfileParentsListAdvertisesRoundsOverOne(t *testing.T) {
 		t.Fatalf("the part at one round carries roundsMax: %s", part.Data)
 	}
 	g := &Gateway{cfg: &Config{DelegationRoundsMax: 3}}
-	if got := g.advertisedRounds(); got != 3 {
+	if got := g.advertisedRounds(TaskRef{}); got != 3 {
 		t.Fatalf("advertised rounds at 3 = %d, want 3", got)
 	}
 	for _, n := range []int{0, 1} {
 		g.cfg.DelegationRoundsMax = n
-		if got := g.advertisedRounds(); got != 0 {
+		if got := g.advertisedRounds(TaskRef{}); got != 0 {
 			t.Fatalf("advertised rounds at %d = %d, want none", n, got)
 		}
 	}
@@ -281,6 +281,9 @@ func TestAProfileSubmissionWithoutAListIsAsBefore(t *testing.T) {
 		}
 		if _, ok, _ := lib.ScopeClustersOf(parts); ok {
 			t.Fatalf("%s carries a scopeClusters part", what)
+		}
+		if _, ok, _ := lib.ScopeClusterSetOf(parts); ok {
+			t.Fatalf("%s carries a scopeClusterSet part", what)
 		}
 		route, err := r.g.profileRouteFor("prod-east", params, tier, kind, routeAuthors{})
 		if err != nil {
@@ -438,7 +441,7 @@ func TestAScheduledRunWithNoClusterChildIsLogged(t *testing.T) {
 	}
 	const want = "may delegate to no other profile"
 	got := logs.String()
-	if !strings.Contains(got, want) || !strings.Contains(got, "taskId="+origin.TaskID) || !strings.Contains(got, "profile=fleet-audit") ||
+	if !strings.Contains(got, want) || !strings.Contains(got, " task="+origin.TaskID) || !strings.Contains(got, "profile=fleet-audit") ||
 		!strings.Contains(got, "belowSchedule=true") {
 		t.Fatalf("the gateway's log has no line saying %q for task %s:\n%s", want, origin.TaskID, got)
 	}
@@ -475,6 +478,9 @@ func TestAScheduledRunOfANonDelegatingProfileIsAsBefore(t *testing.T) {
 	}
 	if _, ok, _ := lib.ScopeClustersOf(parts); ok {
 		t.Fatal("a non-delegating profile's scheduled run carries a scopeClusters part")
+	}
+	if _, ok, _ := lib.ScopeClusterSetOf(parts); ok {
+		t.Fatal("a non-delegating profile's scheduled run carries a scopeClusterSet part")
 	}
 	s := goodScheduleSubmit()
 	route, err := tr.g.profileRouteFor(s.Profile, s.Parameters, capability.TierUnattended, lib.SubmitKindTop, routeAuthors{})

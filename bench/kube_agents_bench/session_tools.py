@@ -69,6 +69,28 @@ for _claude, _core, _keys in _PAIRS:
     _COUNTERPART[_core] = (_claude, {key: (source,) for key, source in _keys.items()})
 del _claude, _core, _keys, _to_core, _claude_key, _core_key
 
+# The shell tool under each session harness's name: Claude Code's and
+# core-agent's from the pairs above, and Antigravity's ``run_command``
+# (``a2a/worker-adapter/driver_agy.go``), which this module does not re-key.
+# With the cluster view a shell call runs kubectl or gcloud, so it is a read.
+SHELL_TOOL = "Bash"
+ANTIGRAVITY_SHELL_TOOL = "run_command"
+SHELL_TOOL_NAMES = frozenset({SHELL_TOOL, _COUNTERPART[SHELL_TOOL][0], ANTIGRAVITY_SHELL_TOOL})
+
+# The worker adapter's delegate tool, ``DelegateToolName`` on its MCP server
+# ``DelegateMCPServer`` (``a2a/worker-adapter/mcp.go``), under each session
+# harness's name for an MCP tool: Claude Code's ``mcp__<server>__<tool>``
+# (``delegateToolID`` in ``a2a/cmd/worker-adapter/main.go``) and core-agent's
+# ``<server>_<tool>`` (``a2a/worker-adapter/coreagent_mcp.go``). Antigravity's
+# driver configures no MCP server, so it has no delegate tool.
+DELEGATE_MCP_SERVER = "a2a"
+DELEGATE_TOOL = "delegate"
+CLAUDE_CODE_MCP_FORMAT = "mcp__{server}__{tool}"
+CORE_AGENT_MCP_FORMAT = "{server}_{tool}"
+DELEGATE_TOOL_NAMES = frozenset(
+    fmt.format(server=DELEGATE_MCP_SERVER, tool=DELEGATE_TOOL) for fmt in (CLAUDE_CODE_MCP_FORMAT, CORE_AGENT_MCP_FORMAT)
+)
+
 # core-agent's other read tools (``toolgrant.go`` classes them with
 # ``read_file``), which Claude Code has no single counterpart for and cases
 # name as they are.

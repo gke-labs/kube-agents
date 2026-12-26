@@ -43,6 +43,10 @@ const (
 	// question, so nothing is posted for one the adapter cannot draw
 	// again (teams_clicks.go).
 	teamsPressNextKey = "next"
+	// teamsPressGatewayKey marks a gateway-owned choice's button
+	// (chatmsg.Choice.Gateway, #8959): its press is the presser's message
+	// alone, with nothing claimed or redrawn (teams_clicks.go).
+	teamsPressGatewayKey = "gateway"
 
 	teamsChatBold         = "**"
 	teamsChatRowBullet    = "- "
@@ -94,6 +98,9 @@ type teamsChatLayout struct {
 
 // renderTeamsChat lays m out, or says it lays nothing out.
 func renderTeamsChat(m *chatmsg.Message) (teamsChatLayout, error) {
+	if _, err := chatmsg.GatewayOwned(m.Choices); err != nil {
+		return teamsChatLayout{}, err
+	}
 	var sections []string
 	add := func(s string) {
 		if strings.TrimSpace(s) != "" {
@@ -324,6 +331,9 @@ func teamsChoiceActions(choices []chatmsg.Choice) []map[string]any {
 		}
 		if c.Next {
 			action["data"].(map[string]any)[teamsPressNextKey] = true
+		}
+		if c.Gateway {
+			action["data"].(map[string]any)[teamsPressGatewayKey] = true
 		}
 		actions = append(actions, action)
 	}

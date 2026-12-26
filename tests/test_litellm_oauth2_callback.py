@@ -31,6 +31,8 @@ from unittest import mock
 
 import yaml
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CHART = _REPO_ROOT / "charts" / "kube-agents"
 _CHART_FILE = _CHART / "files" / "litellm_oauth2_callback.py"
@@ -142,7 +144,7 @@ class _TokenEndpoint:
             context.load_cert_chain(certfile=str(cert), keyfile=str(key))
             self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
             scheme = "https"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
         self.thread.start()
         self.url = f"{scheme}://127.0.0.1:{self.server.server_address[1]}/oauth/token"
 

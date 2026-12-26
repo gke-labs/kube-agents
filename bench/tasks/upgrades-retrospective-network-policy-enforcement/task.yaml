@@ -6,7 +6,7 @@
 # seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-cpu-cycle,
 # seeded-reservation, seeded-qos and seeded-scaled-zero,
 # the apiserver-egress-only policies in seeded-deprecation and seeded-long-name, and default-deny in
-# seeded-shapes and seeded-defaults).
+# seeded-shapes, seeded-defaults and seeded-requests).
 # A dataplane change that turns enforcement on makes every one of those policies
 # take effect at once, which is the break the catalogue entry describes, so the
 # object is the cluster itself and its line is `<cluster>/Cluster/<cluster>`; the

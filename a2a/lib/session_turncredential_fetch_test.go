@@ -9,6 +9,7 @@ import (
 const testCredentialToken = "aaa.bbb.ccc"
 
 func TestTheCredentialAskAndReplySubjectsNameThePod(t *testing.T) {
+	t.Parallel()
 	if got := SessionTurnCredentialAskSubject("sess-1"); got != "credential.session.turn.sess-1" {
 		t.Fatalf("ask subject %q", got)
 	}
@@ -28,6 +29,7 @@ func TestTheCredentialAskAndReplySubjectsNameThePod(t *testing.T) {
 }
 
 func TestTheSubjectsAreOutsideA2A(t *testing.T) {
+	t.Parallel()
 	// web and console subscribe to a2a.>: an answer there could reach them.
 	for _, s := range []string{SessionTurnCredentialAskWildcard, SessionTurnCredentialReplyWildcard,
 		SessionTurnCredentialAskSubject("p"), SessionTurnCredentialReplySubject("p", "i")} {
@@ -38,6 +40,7 @@ func TestTheSubjectsAreOutsideA2A(t *testing.T) {
 }
 
 func TestAReplySubjectIsTheAskersOwn(t *testing.T) {
+	t.Parallel()
 	if !ValidSessionTurnCredentialReplySubject("sess-1", "credential.session.turnreply.sess-1.r1") {
 		t.Fatal("the asker's own reply subject was refused")
 	}
@@ -60,6 +63,7 @@ func TestAReplySubjectIsTheAskersOwn(t *testing.T) {
 }
 
 func TestTheDuePartIsFoundAndDecodedStrictly(t *testing.T) {
+	t.Parallel()
 	due, err := SessionTurnCredentialDueOf([]Part{{Kind: "text", Text: "hi"}, SessionTurnCredentialDuePart()})
 	if err != nil || !due {
 		t.Fatalf("due = %v, %v", due, err)
@@ -81,6 +85,7 @@ func TestTheDuePartIsFoundAndDecodedStrictly(t *testing.T) {
 }
 
 func TestTheDuePartIsNotACredential(t *testing.T) {
+	t.Parallel()
 	// An older worker reads only its own key: the marker must never pass for a credential.
 	if _, found, _ := SessionTurnCredentialOf([]Part{SessionTurnCredentialDuePart()}); found {
 		t.Fatal("the due part read as a credential")
@@ -88,6 +93,7 @@ func TestTheDuePartIsNotACredential(t *testing.T) {
 }
 
 func TestAnAskRoundTripsAndRefusesAnOddTask(t *testing.T) {
+	t.Parallel()
 	data, err := MarshalSessionTurnCredentialAsk(SessionTurnCredentialAsk{Task: "task-1"})
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +114,7 @@ func TestAnAskRoundTripsAndRefusesAnOddTask(t *testing.T) {
 }
 
 func TestAnAnswerIsATokenOrARefusalNeverBoth(t *testing.T) {
+	t.Parallel()
 	for _, good := range []SessionTurnCredentialAnswer{{Token: testCredentialToken}, {Refused: "no pod"}, {Refused: "not running yet", Retry: true}} {
 		data, err := MarshalSessionTurnCredentialAnswer(good)
 		if err != nil {

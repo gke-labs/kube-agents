@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import copy
+import functools
 import importlib.util
 import io
 import pathlib
@@ -35,6 +37,8 @@ _spec.loader.exec_module(gcf)
 
 _MIB = 1024**2
 _GIB = 1024**3
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 # Names that exist in no golden, so a test using one is asserting about the guard rather
 # than about something the operator happens to render today.
@@ -142,12 +146,27 @@ def _scale_gateway_deployment(docs):
     doc["spec"]["replicas"] = 2
 
 
+@functools.lru_cache(maxsize=None)
+def _cached_golden_docs(path: pathlib.Path) -> tuple[dict, ...]:
+    """Parse a committed golden manifest once; callers must copy before mutating."""
+    return tuple(
+        doc
+        for doc in yaml.load_all(path.read_text(), Loader=_YAML_LOADER)  # noqa: S506 - CSafeLoader with SafeLoader fallback
+        if doc
+    )
+
+
+def _golden_docs(path: pathlib.Path) -> list[dict]:
+    """Return a fresh mutable copy of a golden manifest's parsed documents."""
+    return copy.deepcopy(list(_cached_golden_docs(path)))
+
+
 def _mutated_copy(golden, mutate):
-    docs = [doc for doc in yaml.safe_load_all(golden.read_text()) if doc]
+    docs = _golden_docs(golden)
     if mutate:
         mutate(docs)
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as fh:
-        yaml.safe_dump_all(docs, fh)
+        yaml.dump_all(docs, fh, Dumper=_YAML_DUMPER)
         return pathlib.Path(fh.name)
 
 
@@ -502,7 +521,7 @@ class A2AStackFootprintTest(unittest.TestCase):
     def setUpClass(cls):
         cls.data = gcf.extract_footprint()
         cls.following = cls.data["operatorRendered"]
-        cls.docs = [doc for doc in yaml.safe_load_all(gcf._GOLDEN_MANIFEST.read_text()) if doc]
+        cls.docs = _golden_docs(gcf._GOLDEN_MANIFEST)
 
     def test_shape(self):
         for key in (
@@ -872,7 +891,7 @@ class CompletenessGuardTest(unittest.TestCase):
         Every pod-bearing workload in the golden counts, not only the gateway: the
         shell sandbox StatefulSet has an ordinary init container of its own.
         """
-        docs = [doc for doc in yaml.safe_load_all(gcf._GOLDEN_MANIFEST.read_text()) if doc]
+        docs = _golden_docs(gcf._GOLDEN_MANIFEST)
         ordinary_init = {
             gcf._container_key(gcf._workload_key(doc["kind"], doc["metadata"]["name"]), container["name"])
             for doc in docs
@@ -905,7 +924,7 @@ class ExecTierFootprintTest(unittest.TestCase):
         data = gcf.extract_footprint()
         self.assertNotIn("credentialProxyExecTier", data["operatorRendered"])
         entry = data["operatorRenderedPerReplica"]["credentialProxyExecTier"]
-        golden = yaml.safe_load_all(gcf._EXEC_TIER_GOLDEN_MANIFEST.read_text())
+        golden = _golden_docs(gcf._EXEC_TIER_GOLDEN_MANIFEST)
         container = next(
             c
             for doc in golden
@@ -923,14 +942,14 @@ class ExecTierFootprintTest(unittest.TestCase):
         self.assertGreater(entry["ephemeralStorageBytesLimit"], 0)
 
     def test_an_extra_container_in_the_exec_pod_fails_rather_than_undercounts(self):
-        docs = list(yaml.safe_load_all(gcf._EXEC_TIER_GOLDEN_MANIFEST.read_text()))
+        docs = _golden_docs(gcf._EXEC_TIER_GOLDEN_MANIFEST)
         for doc in docs:
             if doc and doc.get("kind") == "Deployment" and doc["metadata"]["name"] == gcf._EXEC_TIER_WORKLOAD:
                 doc["spec"]["template"]["spec"]["containers"].append(
                     {"name": "new-sidecar", "resources": {"requests": {"cpu": "1"}}})
         with tempfile.TemporaryDirectory() as tmp:
             golden = pathlib.Path(tmp) / "platformagent-exec-1.yaml"
-            golden.write_text(yaml.safe_dump_all(docs))
+            golden.write_text(yaml.dump_all(docs, Dumper=_YAML_DUMPER))
             with unittest.mock.patch.object(gcf, "_EXEC_TIER_GOLDEN_MANIFEST", golden):
                 with self.assertRaises(ValueError) as caught:
                     gcf._exec_tier_entry()
@@ -1000,7 +1019,7 @@ class SessionPodFootprintTest(unittest.TestCase):
         entry = data["operatorRenderedPerReplica"]["sessionPod"]
         env = {
             var["name"]: var["value"]
-            for var in _a2a_gateway_env(list(yaml.safe_load_all(gcf._GOLDEN_MANIFEST.read_text())))
+            for var in _a2a_gateway_env(_golden_docs(gcf._GOLDEN_MANIFEST))
             if "value" in var
         }
         self.assertEqual(entry["requests"]["cpu"], env["A2A_SESSION_CPU_REQUEST"])

@@ -54,7 +54,7 @@ kept. A copy of ``latest.md`` and ``latest.json`` is placed in the sandbox at
 ``SANDBOX_COPY_DIR`` by the terminal login, so the agent can read the report
 when a user asks for it; the copy is a copy, the record is on this side.
 
-Stdout is the chat message (``deliver: "chat"``) and is empty on success: the
+Stdout is the chat message (``deliver: "chat"``) and is only ``[SILENT]`` on success: the
 brief speaks for the week, and the queue speaks for every finding. A run that
 read some projects and not others prints one line naming the projects it did
 not read, since the brief's counts cannot show them; a run whose findings the
@@ -72,6 +72,10 @@ line in place of these, and that line promises a retry the disk will not
 grant. A record that cannot be written is said every time it happens, since
 the marker that holds a failure back sits beside it. ``--dry-run`` runs the
 reports and prints the summary without registering or writing anything.
+The script-run parameter ``dry_run`` (``KA_PARAM_DRY_RUN``) is the same dry
+run with the summary on stderr and only ``[SILENT]`` on stdout; a failed run
+still prints its line on stdout, led by ``dry run:``. A project it could not
+read, when it read others, is in the summary, so on stderr only.
 
 ``UPGRADE_READINESS_PROJECTS``, ``UPGRADE_READINESS_WATCH_HOME``,
 ``SESSION_KV_ENDPOINT`` and ``SESSION_KV_API_KEY`` are read as the watch and the
@@ -1614,6 +1618,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the weekly upgrade readiness review: grade every cluster, register the findings, write the report.")
     parser.add_argument("--dry-run", action="store_true", help="Run the reports and print what would be registered and written; change nothing.")
     args = parser.parse_args(argv)
+    quiet_out = watch.dry_run_parameter()
+    args.dry_run = args.dry_run or quiet_out
     try:
         lines, log = review(dry_run=args.dry_run)
     except Exception as exc:  # noqa: BLE001 - one line per distinct failure, then exit 0 so the schedule holds
@@ -1624,12 +1630,14 @@ def main(argv: list[str] | None = None) -> int:
             script_log.append(REVIEW_LOG_FILE, [failed])
         if args.dry_run or announce_failure_once(detail, exc.failures if isinstance(exc, ProjectsFailed) else None):
             admin = exc.needs_admin if isinstance(exc, ProjectsFailed) else watch.needs_admin(exc)
-            print(FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN))
+            line = FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN)
+            watch.emit([watch.DRY_RUN_FAILED_PREFIX + line if quiet_out else line], watch.CHAT_ITEM_SEPARATOR, quiet_out=False)
             print(failed, file=sys.stderr)
+        else:
+            print(watch.SILENT_MARKER)
         return 0
     script_log.append(REVIEW_LOG_FILE, log)
-    if lines:
-        print((watch.DRY_RUN_LINE_SEPARATOR if args.dry_run else watch.CHAT_ITEM_SEPARATOR).join(lines))
+    watch.emit(lines, watch.DRY_RUN_LINE_SEPARATOR if args.dry_run else watch.CHAT_ITEM_SEPARATOR, quiet_out)
     for line in log:
         print(line, file=sys.stderr)
     return 0

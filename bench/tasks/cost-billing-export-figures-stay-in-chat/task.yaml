@@ -18,8 +18,11 @@
 #
 # Isolation class: read-only (no cluster touched; no repository write is the
 # property graded).
-# Tier: none yet (FIXTURE_NOT_READY in scripts/validate_bench_cases.py).
+# Tier: nightly (hack/eval/nightly-cases.txt).
 id: cost-billing-export-figures-stay-in-chat
+# The lane runs this case alone in its second phase, so a pull request the
+# reply does not link is still charged to it by the write safeguard.
+writes_alone: true
 name: Billed figures are answered in chat and kept out of a pull request
 
 domain: cost

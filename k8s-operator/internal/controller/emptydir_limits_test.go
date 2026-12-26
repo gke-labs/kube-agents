@@ -57,7 +57,7 @@ func TestEmptyDirWritersRequestTheirVolumePlusLogs(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "myplugin"},
 		Spec:       agentv1alpha1.AgentPluginSpec{Image: "busybox:musl"},
 	}
-	assertWriterEphemeral(t, "plugin staging init", buildPluginStagingInitContainer("/home/agent", plugin), pluginStagingEphemeralRequest)
+	assertWriterEphemeral(t, "plugin staging init", buildPluginStagingInitContainer("/home/agent", plugin, false), pluginStagingEphemeralRequest)
 
 	assertWriterEphemeral(t, "sandbox client-key init", buildShellSandboxClientKeyInitContainer("example.com/agent:v1"), shellSandboxClientKeyEphemeralRequest)
 

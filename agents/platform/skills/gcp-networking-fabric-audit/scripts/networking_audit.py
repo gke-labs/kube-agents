@@ -1787,8 +1787,15 @@ def check_router_nat(router: dict, status: dict | None, mappings: dict | None) -
     """SOP 2.2 against one router: `status` is its `get-status` response,
     `mappings` maps each dynamic gateway's name to its own
     `get-nat-mapping-info --nat-name` response. One hit per router, naming
-    every gateway on it that is AUTO_ONLY with no auto-allocated IP or has a VM
-    at `NAT_PORT_RATIO_FLOOR` of its port ceiling.
+    every gateway on it that is AUTO_ONLY with VMs behind it and no
+    auto-allocated IP, or has a VM at `NAT_PORT_RATIO_FLOOR` of its port ceiling.
+
+    Cloud NAT allocates automatic IPs when a VM needs ports and releases them
+    when none does, so a gateway with no VM behind it holds no IP and is
+    healthy. `numVmEndpointsWithNatMappings` in the gateway's status counts the
+    VM interfaces that use it: 0 on an idle gateway and for a VM with its own
+    external IP, which does not use NAT. A count above 0 with no IP is the
+    fault: VMs that need egress and a gateway with no address to give them.
 
     Keyed by gateway because an unfiltered mapping read returns every VM behind
     any gateway on the router, and measuring those against each gateway's own
@@ -1807,8 +1814,11 @@ def check_router_nat(router: dict, status: dict | None, mappings: dict | None) -
         nat_name = nat.get("name", "")
         if nat.get("natIpAllocateOption") == NAT_AUTO_ONLY:
             entry = _nat_status_entry(status, nat_name)
-            if entry is not None and not entry.get("autoAllocatedNatIps"):
-                problems.append(f"{nat_name}: {NAT_AUTO_ONLY} with no auto-allocated external IP")
+            endpoints = (entry or {}).get("numVmEndpointsWithNatMappings")
+            if isinstance(endpoints, int) and endpoints > 0 and not entry.get("autoAllocatedNatIps"):
+                problems.append(
+                    f"{nat_name}: {NAT_AUTO_ONLY} with no auto-allocated external IP for the {endpoints} VM interface(s) behind it"
+                )
                 continue
         if not nat.get("enableDynamicPortAllocation"):
             continue

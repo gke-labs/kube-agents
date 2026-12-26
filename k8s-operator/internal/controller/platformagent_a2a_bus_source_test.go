@@ -180,3 +180,24 @@ func TestUserAuthoredVolumesCannotCarryTheBusCredentialBySource(t *testing.T) {
 		t.Errorf("the CR has %d user volumes after the render, want 5; the strip edited the cached CR", n)
 	}
 }
+
+// TestTheAgentAPIAuthBusAudienceIsStrippedFromUserVolumes: the audience the
+// callout maps to agent-api-auth's own principal is reserved like the bus
+// audience, so a CR volume projecting it under any name is a bus credential
+// route the render strips, whichever source of the projection carries it.
+func TestTheAgentAPIAuthBusAudienceIsStrippedFromUserVolumes(t *testing.T) {
+	for _, vol := range []corev1.Volume{
+		{Name: "innocuous-cache", VolumeSource: busSourceTokenProjection("a2a-bus-agent-api-auth")},
+		{Name: "bundle", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "vault", Path: "vault"}},
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "a2a-bus-agent-api-auth", Path: "token"}},
+		}}}},
+	} {
+		if !a2aHasBusCredentialRoute(vol) {
+			t.Errorf("volume %q projects the agent-api-auth bus audience and is not a bus credential route", vol.Name)
+		}
+	}
+	if a2aHasBusCredentialRoute(corev1.Volume{Name: "vault", VolumeSource: busSourceTokenProjection("vault")}) {
+		t.Error("a volume projecting an unreserved audience is a bus credential route")
+	}
+}

@@ -171,6 +171,63 @@ class SmokeTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(gate.smoke_required([path]))
 
+    def test_agents_tests_testdata_and_test_support_helpers_skip_the_smoke(self):
+        """Files under agents/ excluded by .dockerignore and .gcloudignore never reach an image."""
+        skipped = (
+            "agents/test_top.py",
+            "agents/platform/scripts/test_foo.py",
+            "agents/platform/scripts/test_utils.py",
+            "agents/platform/skills/fleet-audit/scripts/test_audit_report.py",
+            "agents/platform/plugins/eval_run_tag/test_eval_run_tag_plugin.py",
+            "agents/chat/scripts/test_oobe.py",
+            "agents/chat/defaults/plugins/common/test_redactor.py",
+            "agents/project-planner/scripts/test_planner_state.py",
+            "agents/platform/scripts/conftest.py",
+            "agents/platform/skills/x/scripts/conftest.py",
+            "agents/platform/skills/x/tests/data.json",
+            "agents/chat/plugins/x/__tests__/x.test.ts",
+            "agents/platform/scripts/testdata/operator-tier-permissions.json",
+            "agents/platform/skills/fleet-audit/scripts/testdata/upgrade_retrospective/nodes.json",
+            "agents/chat/scripts/testdata/hermes_cron_yield_mark/cron_jobs_sync.py.fixture",
+            "agents/chat/scripts/foo.py.fixture",
+            "agents/platform/scripts/chat_cases.py",
+            "agents/platform/scripts/credential_proxy_test_support.py",
+            "agents/platform/scripts/no_live_google_auth.py",
+            "agents/platform/scripts/no_live_kubectl.py",
+        )
+        for path in skipped:
+            with self.subTest(skipped=path):
+                self.assertFalse(gate.smoke_required([path]))
+
+        required = (
+            "agents/platform/scripts/foo.py",
+            "agents/platform/scripts/foo_test.py",
+            "agents/platform/scripts/latest_foo.py",
+            "agents/platform/scripts/test_.py",
+            "agents/platform/scripts/test_foo.sh",
+            "agents/platform/scripts/test_foo.py.bak",
+            "agents/platform/scripts/test_dir/foo.py",
+            "agents/platform/scripts/tests_extra/foo.py",
+            "agents/platform/scripts/my_testdata/foo.json",
+            "agents/platform/scripts/testdata_extra/foo.json",
+            "agents/platform/scripts/conftest_helper.py",
+            "agents/platform/scripts/chat_cases_extra.py",
+            "agents/chat/scripts/chat_cases.py",
+            "agents/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json",
+            "agents/platform/SOUL.md",
+            "other/agents/platform/scripts/test_foo.py",
+        )
+        for path in required:
+            with self.subTest(required=path):
+                self.assertTrue(gate.smoke_required([path]))
+
+        self.assertTrue(
+            gate.smoke_required([
+                "agents/platform/scripts/test_foo.py",
+                "agents/platform/scripts/foo.py",
+            ])
+        )
+
     def test_a_k8s_api_proxy_change_runs_the_smoke(self):
         """Now that sandbox kubectl routes through kube-proxy, k8s-api-proxy changes run the smoke test."""
         for files in (
@@ -1077,6 +1134,41 @@ class SmokeTriggerWiringTest(unittest.TestCase):
         self.assertTrue(kwargs["allow_external_smoke"])
         self.assertEqual(kwargs["smoke_poster"].token, "smoke-tok")
         self.assertNotEqual(kwargs["smoke_poster"].token, sweep_mock.call_args.args[2].token)
+
+    def test_main_smoke_trigger_test_posts_with_the_smoke_token_only(self):
+        argv = ["--repo", REPO, gate.SMOKE_TRIGGER_TEST_COMMAND, "--number=7", "--actor=octocat"]
+        env = {"GITHUB_TOKEN": "gh-tok", gate.SMOKE_TRIGGER_TOKEN_ENV: " smoke-tok ", "ENQUEUE_TOKEN": "enq-tok"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(smoke_trigger, "post_test_comment", return_value=("#7: posted", True)) as post_mock,
+            mock.patch.object(gate, "sweep", side_effect=AssertionError("swept")),
+        ):
+            self.assertEqual(gate.main(argv), 0)
+        api, poster, number, actor = post_mock.call_args.args
+        self.assertEqual((api.token, poster.token, number, actor), ("gh-tok", "smoke-tok", "7", "octocat"))
+        self.assertFalse(post_mock.call_args.kwargs["dry_run"])
+
+    def test_main_smoke_trigger_test_dry_run_and_missing_token_pass_no_poster(self):
+        for dry_run, result, expected_rc in ((True, ("#7: would post", True), 0), (False, ("#7: refused", False), 1)):
+            with self.subTest(dry_run=dry_run):
+                argv = ["--repo", REPO, *(["--dry-run"] if dry_run else []), gate.SMOKE_TRIGGER_TEST_COMMAND]
+                argv += ["--number=7", "--actor=octocat"]
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_TOKEN": "gh-tok"}, clear=True),
+                    mock.patch.object(smoke_trigger, "post_test_comment", return_value=result) as post_mock,
+                ):
+                    self.assertEqual(gate.main(argv), expected_rc)
+                self.assertIsNone(post_mock.call_args.args[1])
+                self.assertEqual(post_mock.call_args.kwargs["dry_run"], dry_run)
+
+    def test_main_smoke_trigger_test_refusal_exits_one_end_to_end(self):
+        argv = ["--repo", REPO, gate.SMOKE_TRIGGER_TEST_COMMAND, "--number=-5", "--actor=octocat"]
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "gh-tok", gate.SMOKE_TRIGGER_TOKEN_ENV: "smoke-tok"}, clear=True),
+            mock.patch.object(gate, "log") as log_mock,
+        ):
+            self.assertEqual(gate.main(argv), 1)
+        self.assertIn("must be a positive integer", log_mock.call_args.args[0])
 
 
 if __name__ == "__main__":

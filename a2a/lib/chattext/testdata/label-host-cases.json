@@ -1,0 +1,176 @@
+[
+  {
+    "name": "honest",
+    "label": "https://good.example/x",
+    "dest": "https://good.example/z",
+    "misnames": false
+  },
+  {
+    "name": "other host",
+    "label": "https://good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "prose label",
+    "label": "the report",
+    "dest": "https://evil.example/y",
+    "misnames": false
+  },
+  {
+    "name": "case and port",
+    "label": "https://Good.Example:8443/x",
+    "dest": "https://good.example/z",
+    "misnames": false
+  },
+  {
+    "name": "user info",
+    "label": "https://good.example@evil.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "emphasis",
+    "label": "**https**://good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "zero-width space (Cf)",
+    "label": "https:/\u200b/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "soft hyphen (Cf)",
+    "label": "https:/\u00ad/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "tag character (Cf)",
+    "label": "https:/\udb40\udc41/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "combining grapheme joiner",
+    "label": "https:/\u034f/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "variation selector 16",
+    "label": "https:/\ufe0f/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "variation selector supplement",
+    "label": "https:/\udb40\udd00/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "Mongolian free variation selector",
+    "label": "https:/\u180b/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "Hangul filler inside the scheme",
+    "label": "https:/\u3164/good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "ignorable in an honest label",
+    "label": "https://good.\u034fexample/x",
+    "dest": "https://good.example/z",
+    "misnames": false
+  },
+  {
+    "name": "Hangul filler joining two hosts",
+    "label": "https://docs.google.com\u3164.evil.example",
+    "dest": "https://docs.google.com.evil.example/",
+    "misnames": true
+  },
+  {
+    "name": "halfwidth Hangul filler joining two hosts",
+    "label": "see https://good.example\uffa0evil.example/login",
+    "dest": "https://good.exampleevil.example/login",
+    "misnames": true
+  },
+  {
+    "name": "Hangul filler in prose",
+    "label": "\u3164report for good.example",
+    "dest": "https://evil.example/y",
+    "misnames": false
+  },
+  {
+    "name": "right-to-left override reversing a URL",
+    "label": "\u202emoc.elgoog.sccod//:sptth",
+    "dest": "https://evil.example/x",
+    "misnames": true
+  },
+  {
+    "name": "right-to-left isolate reversing a URL",
+    "label": "\u2067moc.elgoog//:sptth\u2069",
+    "dest": "https://evil.example/x",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark in prose",
+    "label": "\u200freport for good.example",
+    "dest": "https://evil.example/y",
+    "misnames": false
+  },
+  {
+    "name": "override split across a URL's marks",
+    "label": "ht\u202e//:spt\u202cgood.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "override in a label with no URL marks",
+    "label": "\u202etroper\u202c",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside a reversed URL",
+    "label": "\u200fmoc.elgoog//:sptth",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside the reversed scheme alone",
+    "label": "\u200fsptth elgoog",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside the scheme alone",
+    "label": "\u200ehttp good.example",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "bidi mark beside slashes alone",
+    "label": "\u200f//good.example/x",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "Arabic letter mark beside a reversed URL",
+    "label": "\u061cmoc.elgoog//:sptth",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "Arabic letter mark in prose",
+    "label": "\u061c\u062a\u0642\u0631\u064a\u0631 for good.example",
+    "dest": "https://evil.example/y",
+    "misnames": false
+  }
+]

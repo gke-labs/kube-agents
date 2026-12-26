@@ -70,6 +70,7 @@ NOT_STARTED_NOTICES = (
     "🚦 not started: every session worker stayed busy while this waited, so I took it out of the line — send it again later, "
     "or `stop` a conversation you started to free one",
     "🚦 not started: this conversation is already waiting for a session worker with 8 messages behind it — send this one once it starts",
+    "🚦 not started: a task is still running here; reply `apply Option B` once it has finished",
     "⚠️ not started: could not mint this task's capability",
     "⚠️ not started: could not close the previous task on the bus; try again in a moment",
     "⚠️ not started: a task is still running here; stop it or wait for it before asking an agent profile",
@@ -1361,7 +1362,7 @@ class UnitTest(unittest.TestCase):
         self.assertIn("g.post(rec.Key, ackSteerSession)", gateway)
         self.assertIn("g.post(rec.Key, ackSteerQueued)", gateway)
         self.assertIn('line := fmt.Sprintf("%s **%s**", icon, label)', relay)
-        self.assertIn('line := fmt.Sprintf("%s **%s**", icon, state)', relay)
+        self.assertIn('line := fmt.Sprintf("%s **%s**", terminalGlyph(state), state)', relay)
         self.assertEqual(relay.count('line += " — " + progress'), 2)
         for state, icon in harness.STATUS_ICONS.items():
             const = "lib.State" + "".join(part.capitalize() for part in state.split("-"))

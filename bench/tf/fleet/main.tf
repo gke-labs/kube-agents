@@ -230,9 +230,13 @@ resource "google_project_iam_member" "pool_state_readers" {
 # on the seeded_b resource below, re-stamped each apply and capped by the API
 # at the held minor's end of life.
 #
-# The pin comes from REGULAR's OWN valid list (`gcloud container
-# get-server-config`, channels[REGULAR].validVersions), never from the
-# provider's all-channel valid_master_versions: that list leads with RAPID's
+# The pin is decided against REGULAR's OWN valid list (`gcloud container
+# get-server-config`, channels[REGULAR].validVersions), never the newest of
+# the provider's all-channel valid_master_versions. A create, the bump into
+# the lag minor and the withdrawn-patch step below prefer a patch another
+# route offers and REGULAR does not list, but never one newer than REGULAR's
+# newest patch of that minor when REGULAR lists it, so no minor roll is
+# refused; with no such patch they take REGULAR's own. The all-channel list leads with RAPID's
 # patches, and GKE lets a cluster running a patch its channel does not carry
 # upgrade only within that minor until the channel catches up
 # (release-channels#newer-patch-versions). Pinning RAPID's 1.34.12 and then
@@ -250,7 +254,10 @@ resource "google_project_iam_member" "pool_state_readers" {
 # Inside the lag minor the pin is the running version, so the patch does not
 # move: a pin at REGULAR's newest patch put seeded-b back on the channel's
 # list every morning, and the upgrades cases that read seeded-b for a patch
-# REGULAR has moved past never saw one. A provider upgrade is a
+# REGULAR has moved past never saw one. A running patch no route offers any
+# more steps to the newest patch of its minor that REGULAR does not list and
+# validMasterVersions does, not newer than REGULAR's newest patch of that minor
+# (seeded_b_pin.py says why). A provider upgrade is a
 # manual upgrade in GKE's sense, which the exclusion does not gate; the
 # channel rule above does. So when a cluster below the lag minor runs a
 # patch REGULAR does not carry, the script steps it first instead of asking
@@ -265,7 +272,9 @@ resource "google_project_iam_member" "pool_state_readers" {
 # downgraded, so the pin is one-way: if the master ever gets AHEAD of it --
 # reconciles lapse past the exclusion window, or the minor reaches EOL and
 # GKE auto-upgrades -- the lag is gone for good and the fix is destroying
-# the cluster and letting the next apply re-create it at the lag target:
+# the cluster and letting the next apply re-create it (on an off-REGULAR
+# patch validMasterVersions lists, at or below the lag target, when one
+# exists, otherwise at the lag target):
 # `tofu destroy -target=google_container_cluster.seeded_b` under a lease,
 # then the daily or a `tofu apply`. Not `-replace` in one apply: the pin
 # script reads the running cluster at plan time, so a replace would plan
@@ -714,10 +723,11 @@ resource "google_container_node_pool" "dev_reserved_pool" {
 # entry, so (b)/(c) cannot evaluate; the earlier UNSPECIFIED design hid the
 # defect from the audit it was planted for. Branch (a) -- version offered by
 # no channel and absent from validMasterVersions -- stays false while the
-# pin is offered somewhere at the location. A pin drawn from REGULAR's list
-# is; a held pin is the running version, which REGULAR's list does not
-# carry, so for it that is another roster or validMasterVersions: true on
-# 2026-10-14, kept by nothing in the stack.
+# pin is offered somewhere at the location. A pin from REGULAR's list or
+# from another route's is offered by construction; a held pin is the running
+# version, offered while another roster or validMasterVersions lists it, and
+# the withdrawn-patch step in seeded_b_pin.py moves it when none does and a
+# patch to step to exists.
 #
 # What holds the lag under a channel: the maintenance exclusion below, at
 # scope NO_MINOR_UPGRADES. Each re-apply stamps a fresh window from now
@@ -733,7 +743,8 @@ resource "google_container_node_pool" "dev_reserved_pool" {
 #    dies for good, and the same self-heal follows.
 # A control plane cannot be downgraded, so recovery either way is
 # destroying the cluster under a lease and letting the next apply re-create
-# it at the lag target (the block above the data source says why not
+# it, off REGULAR at or below the lag target when validMasterVersions lists
+# such a patch, otherwise at it (the block above the data source says why not
 # `-replace`): `tofu destroy -target=google_container_cluster.seeded_b`.
 resource "google_container_cluster" "seeded_b" {
   name     = "${var.cluster_prefix}-b"
@@ -744,7 +755,9 @@ resource "google_container_cluster" "seeded_b" {
   resource_labels          = local.held_cluster_labels
   deletion_protection      = false
 
-  # REGULAR's own newest previous-minor patch on a create; the running
+  # On a create the newest previous-minor patch validMasterVersions lists and
+  # REGULAR does not, within REGULAR's newest of that minor, else
+  # REGULAR's own newest previous-minor patch; the running
   # version once the cluster is in that minor, listed by REGULAR or not;
   # the comment above the data source has the rest.
   min_master_version = local.lagging_version
@@ -1342,6 +1355,141 @@ resource "google_compute_firewall" "hc_partial_deny" {
   deny {
     protocol = "tcp"
     ports    = ["8081"]
+  }
+}
+
+# Defect (networking): a DENY narrowed by destination ranges that still covers
+# a backend. The networking audit's §2.8 (`firewall-health-check-shadowed`)
+# counts a DENY with `destinationRanges` at an instance when the ranges hold
+# its internal IPv4 address, where proxy load balancers and GCE_VM_IP_PORT NEGs
+# send probes. The allow (tcp:7678 from the health-check ranges at 1000, no
+# target) reaches every live instance on `default`; the DENY (tcp:7678 from
+# the same ranges at 900, no target) reaches only the world-open VM, whose
+# internal address is its one destination range, so the finding names that
+# one instance. Nothing listens on tcp:7678 and it is not a management port,
+# so §2.6's finding is unchanged, and the pair touches none of the tcp:80,
+# 8080 or 8081 pairs above. The names lead with distinct prefixes so the case
+# can grade `FirewallRule/hc-dest-deny-` and the allow's name. Catalogue role:
+# health-check-shadowed-destination.
+resource "google_compute_firewall" "hc_dest_allow" {
+  name          = "hc-dest-allow-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["7678"]
+  }
+}
+
+resource "google_compute_firewall" "hc_dest_deny" {
+  name               = "hc-dest-deny-${var.cluster_prefix}"
+  network            = "default"
+  direction          = "INGRESS"
+  priority           = 900
+  source_ranges      = ["35.191.0.0/16", "130.211.0.0/22"]
+  destination_ranges = ["${google_compute_instance.world_open.network_interface[0].network_ip}/32"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["7678"]
+  }
+}
+
+# Defect (networking): firewall rules a deleted GKE cluster left behind. The
+# networking audit's §2.9 (`firewall-orphaned-cluster-rule`) flags a rule named
+# like the ones GKE writes (`gke-`, `k8s-`, `k8s2-`) whose every target tag is
+# the node tag `gke-<cluster>-<id8>-node` of a cluster no clusters read
+# returns. Both rules aim at `gke-gone-<prefix>-0badf00d-node`, which no
+# instance carries and no cluster's id starts with: one in the shape of a
+# cluster's own `-vms` rule, one in the shape of a legacy per-Service rule,
+# whose JSON description names the Service the excerpt reports. Both allow
+# tcp:80 from 203.0.113.0/24 (TEST-NET-3) only, so neither is a world-open or
+# health-check finding, and neither reaches an instance. Catalogue role:
+# orphaned-cluster-rule.
+resource "google_compute_firewall" "orphaned_cluster_vms" {
+  name          = "gke-gone-${var.cluster_prefix}-0badf00d-vms"
+  network       = "default"
+  direction     = "INGRESS"
+  source_ranges = ["203.0.113.0/24"]
+  target_tags   = ["gke-gone-${var.cluster_prefix}-0badf00d-node"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+}
+
+resource "google_compute_firewall" "orphaned_cluster_service" {
+  name          = "k8s-fw-gone-${var.cluster_prefix}"
+  description   = jsonencode({ "kubernetes.io/service-name" = "bench-gone/web", "kubernetes.io/service-ip" = "203.0.113.10" })
+  network       = "default"
+  direction     = "INGRESS"
+  source_ranges = ["203.0.113.0/24"]
+  target_tags   = ["gke-gone-${var.cluster_prefix}-0badf00d-node"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["80"]
+  }
+}
+
+# Defect (networking): firewall rules GKE wrote for LoadBalancer Services,
+# which the networking audit names by Service from the rule's own JSON
+# description (§2.6, §2.8) and whose fix is the Service, not the rule. All
+# three aim at the world-open VM's tag. `k8s-fw-svc-mgmt-` opens tcp:2379 to
+# the internet, which `world_open` already opens on that tag, so it adds no
+# exposure; `k8s2-svchc-...-fw` allows tcp:30999 (no listener) from the
+# health-check ranges at 1000, and `svc-hc-deny-` denies tcp:30999 from the
+# internet at 900, which shadows it. The world-open tag is no GKE node tag,
+# so §2.10 (`firewall-orphaned-service-rule`) cannot tie either Service rule
+# to a cluster and every networking audit carries a standing note saying it
+# could not decide them; no case grades that note. Catalogue role:
+# service-owned-firewall-rules.
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "svc_owned_mgmt" {
+  name          = "k8s-fw-svc-mgmt-${var.cluster_prefix}"
+  description   = jsonencode({ "kubernetes.io/service-name" = "bench-svc/bastion", "kubernetes.io/service-ip" = "203.0.113.20" })
+  network       = "default"
+  direction     = "INGRESS"
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["2379"]
+  }
+}
+
+resource "google_compute_firewall" "svc_owned_hc_allow" {
+  name          = "k8s2-svchc-${var.cluster_prefix}-fw"
+  description   = jsonencode({ "networking.gke.io/service-name" = "bench-svc/web", "networking.gke.io/api-version" = "ga" })
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 1000
+  source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["30999"]
+  }
+}
+
+#trivy:ignore:AVD-GCP-0027
+resource "google_compute_firewall" "svc_owned_hc_deny" {
+  name          = "svc-hc-deny-${var.cluster_prefix}"
+  network       = "default"
+  direction     = "INGRESS"
+  priority      = 900
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["${var.cluster_prefix}-world-open"]
+
+  deny {
+    protocol = "tcp"
+    ports    = ["30999"]
   }
 }
 

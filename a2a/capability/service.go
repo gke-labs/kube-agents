@@ -317,7 +317,13 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 	switch {
 	case err == nil:
 	case errors.Is(err, ErrRefused):
-		if s.Log != nil {
+		if s.Log != nil && Reason(err) == RuleUnsignedAboveGate {
+			// Above the gate only a signing gateway writes, so an
+			// unsigned entry there is a writer that should not exist.
+			s.Log.Error("ALERT verifier_cap_unsigned_above_gate: an unsigned capability entry written after the signed-since gate; refused",
+				"caller", caller, "key", clip(req.Ref.Key), "revision", req.Ref.Revision,
+				"rule", Reason(err))
+		} else if s.Log != nil {
 			s.Log.Info("capability walk refused",
 				"caller", caller, "key", clip(req.Ref.Key), "revision", req.Ref.Revision,
 				"rule", Reason(err))
@@ -700,33 +706,13 @@ func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, s
 	if !c.nc.IsConnected() {
 		return Response{}, errUnreachable
 	}
-	reconnects := c.nc.Stats().Reconnects
 	askCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := c.nc.PublishRequest(c.subject, reply, body); err != nil {
 		return Response{}, errUnreachable
 	}
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		tick := time.NewTicker(askConnPoll)
-		defer tick.Stop()
-		for {
-			select {
-			case <-askCtx.Done():
-				return
-			case <-tick.C:
-				if !c.nc.IsConnected() || c.nc.Stats().Reconnects != reconnects {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	defer func() {
-		cancel()
-		<-watched
-	}()
+	stopWatch, _ := watchConnDrop(askCtx, c.nc, cancel)
+	defer stopWatch()
 	for {
 		// No responders arrives here as nats.ErrNoResponders, within a
 		// millisecond: the server answers a request on a subject nobody is

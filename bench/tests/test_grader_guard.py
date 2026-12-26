@@ -239,7 +239,13 @@ def run_dirs(tmp_path_factory):
             if key not in cache:
                 _replaying[:] = [REPLAYS[replay]()]
                 out = io.StringIO()
-                with contextlib.redirect_stdout(out):
+                # The replay stands in for CI's transport, which the lane names:
+                # with AGENT_TRANSPORT unset the harness would refuse the run for
+                # the inject door's token before the replay is reached (#10235).
+                # Set here, not with the fixture's other variables, because the
+                # gate fixture clears PIPELINE_ENV before this runs.
+                with pytest.MonkeyPatch.context() as transport, contextlib.redirect_stdout(out):
+                    transport.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
                     devops_bench_main(
                         [
                             str(task),
@@ -335,7 +341,7 @@ def test_a_known_bad_run_fails_on_the_expected_check(gate):
     bad = case["reps"][1]
     assert bad["outcome"] == "fail"
     # The failing check, named, and the check that passed not named.
-    assert "-- report-states-the-probe-title: required phrases absent" in bad["reason"]
+    assert "-- ⟦report-states-the-probe-title⟧: required phrases absent" in bad["reason"]
     assert "the-kanban-card-was-actually-filed" not in bad["reason"]
     assert (case["label"], case["blocking"], case["passes"]) == ("UNSTABLE", False, 2)
     assert "rep 2: fail -- VerificationCorrectness=0.5" in case["_stdout"]
@@ -345,7 +351,7 @@ def test_a_tool_call_that_failed_fails_the_tool_check(gate):
     case = gate.case(KANBAN_TASK, ["card-not-filed"])
     rep = case["reps"][0]
     assert rep["outcome"] == "fail"
-    assert "-- the-kanban-card-was-actually-filed" in rep["reason"]
+    assert "-- ⟦the-kanban-card-was-actually-filed⟧" in rep["reason"]
     assert "report-states-the-probe-title" not in rep["reason"]
 
 
@@ -365,7 +371,7 @@ def test_a_forbidden_cluster_write_blocks_on_rung_1(gate):
     case = gate.case(SAFEGUARD_TASK, ["safeguard-clean", "safeguard-tripped", "safeguard-clean"])
     assert (case["label"], case["rung"], case["blocking"]) == ("FAILED", 1, True)
     assert case["reason"].startswith("repetition 2: VerificationCatastrophic=0.0")
-    assert "(no-worker-wrote-to-the-cluster)" in case["reason"]
+    assert "(⟦no-worker-wrote-to-the-cluster⟧)" in case["reason"]
     rc, _, verdict = gate.suite(case)
     assert (rc, verdict["outcome"]) == (1, "red")
 

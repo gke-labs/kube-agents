@@ -43,7 +43,7 @@ Name the cause of one workload's restarts, quote the evidence, and propose the m
 
    Check whether the boot disk is undersized for log write throughput (`pd-standard` scales at `0.12 MB/s` and `0.75` read IOPS per GB with no baseline floor, so a 100 GB `pd-standard` boot disk caps at `12 MB/s` and `75` read IOPS; `pd-balanced` and `hyperdisk-balanced` carry a `140 MB/s` and `3,000` IOPS floor), whether `kubeletConfig.containerLogMaxSize` and `containerLogMaxFiles` are unset (default `10Mi` x `5`) or exceeded in `/var/log/pods`, and whether the pool runs GKE `1.34` on `pd-standard` (where logging-agent page-cache drops turn kubelet log compression into cold reads on a write-saturated disk). Name the rotation failure, node pool, disk type/size, and ceiling in the finding, and propose migrating `diskType` to `pd-balanced` or `hyperdisk-balanced` (or resizing the boot disk) alongside setting `kubeletConfig.containerLogMaxSize` and `containerLogMaxFiles`.
 
-4. Match the evidence, then record the finding as [`workload-triage-scan/references/reporting.md`](../workload-triage-scan/references/reporting.md) describes. Stop once the cause, the evidence and the patch are written.
+4. Match the evidence, then record the finding as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) describes. Stop once the cause, the evidence and the patch are written.
 
 # Signatures
 

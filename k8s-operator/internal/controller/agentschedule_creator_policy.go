@@ -53,10 +53,14 @@ const agentScheduleCreatorPolicyName = "kube-agents-agentschedule-creator"
 // on the kustomize path or Kubernetes 1.29, no user schedule is admitted.
 const AgentScheduleCreatorPolicyEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
 
-// agentScheduleCreatorPolicyValidations are the policy's three rules, as the
-// source file spells them (agentschedule_creator_policy_test.go holds the
-// two copies equal). A policy whose rules differ in any way is not in place: a
-// loosened rule could let anyone name a creator.
+// agentScheduleCreatorPolicyValidations are the policy's three rules
+// without a param, as the release before #9233's second step shipped them:
+// the operator still reads that shape as in place (creatorPolicyLoosened), so
+// a chart rolled back beside this operator admits as before. The shipped file
+// carries agentScheduleCreatorPolicyRunnerValidations instead
+// (agentschedule_creator_policy_test.go holds it and the operator equal). A
+// policy whose rules differ in any way is not in place: a loosened rule could
+// let anyone name a creator.
 var agentScheduleCreatorPolicyValidations = []string{
 	"variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||\n  (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 	"!variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))",
@@ -67,6 +71,86 @@ var agentScheduleCreatorPolicyValidations = []string{
 		"!('" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' in variables.newAnnotations) ||\n" +
 		"('" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' in variables.oldAnnotations &&\n" +
 		"  variables.newAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'] == variables.oldAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'])",
+}
+
+// agentScheduleCreatorPolicyRunnerIs is the condition every runner
+// alternative starts with: the writer is a username the namespace's
+// ScheduleRunners lists (#9233), which the operator writes from the
+// namespace's PlatformAgents and is its only writer: the A2A gateway, which
+// verifies the requester's credential before it writes (#4685). With no param
+// (a namespace with no PlatformAgent) params is null and every alternative is
+// false; the binding's parameterNotFoundAction Deny refuses such a
+// namespace's matched writes before the rules run.
+const agentScheduleCreatorPolicyRunnerIs = "params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames"
+
+// agentScheduleCreatorPolicyCreatorAlternative is rule 1's runner
+// alternative: a listed gateway may set the creator and its provenance on
+// CREATE, the schedule tool's confirmed create. Admission bounds who may
+// stamp a creator; which stamps count stays the reconciler's: a provenance
+// that isn't the live policy's uid reads NeedsAdoption (creatorWrittenUnder),
+// and a creator not in the gateway's form reads NeedsAdoption too
+// (hasUserScheduleCreator). A VAP can't name its own uid, so the policy
+// doesn't compare it. On UPDATE the gateway gets nothing here: rule 1 holds it
+// as it holds anyone.
+const agentScheduleCreatorPolicyCreatorAlternative = "(" + agentScheduleCreatorPolicyRunnerIs + " &&\n" +
+	"  request.operation == 'CREATE')"
+
+// agentScheduleCreatorPolicySpecAlternative is rule 2's runner alternative:
+// a listed gateway may change a creator's schedule's spec (the schedule
+// tool's confirmed update) while every creator key stays exactly as it was,
+// so it can never move a schedule to another person, claim one, or move its
+// provenance.
+const agentScheduleCreatorPolicySpecAlternative = "(" + agentScheduleCreatorPolicyRunnerIs + " &&\n" +
+	"  request.operation == 'UPDATE' &&\n" +
+	"  variables.creatorKeys.all(k, k in variables.newAnnotations && k in variables.oldAnnotations &&\n" +
+	"    variables.newAnnotations[k] == variables.oldAnnotations[k]))"
+
+// agentScheduleCreatorPolicyRunnerAlternative is rule 3's runner
+// alternative: a listed gateway (relaying a person's own run) may set a
+// creator's schedule's run-now, by an update that changes nothing else: no
+// spec field (spec.suspend aside, which anyone may change), no label, no
+// other annotation. Unchanged from #9233's first step, whose operator checks
+// for it.
+const agentScheduleCreatorPolicyRunnerAlternative = "(" + agentScheduleCreatorPolicyRunnerIs + " &&\n" +
+	"  request.operation == 'UPDATE' && !variables.specChanged &&\n" +
+	"  (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&\n" +
+	"  variables.newAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' ||\n" +
+	"    (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&\n" +
+	"  variables.oldAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' || k in variables.newAnnotations))"
+
+// agentScheduleCreatorPolicyRunnerValidations are the policy's rules with
+// ScheduleRunners as its param: each paramless rule or its runner
+// alternative.
+func agentScheduleCreatorPolicyRunnerValidations() []string {
+	return []string{
+		agentScheduleCreatorPolicyValidations[0] + " ||\n" + agentScheduleCreatorPolicyCreatorAlternative,
+		agentScheduleCreatorPolicyValidations[1] + " ||\n" + agentScheduleCreatorPolicySpecAlternative,
+		agentScheduleCreatorPolicyValidations[2] + " ||\n" + agentScheduleCreatorPolicyRunnerAlternative,
+	}
+}
+
+// creatorPolicyTakesRunners is whether policy takes ScheduleRunners as its
+// param: the shape whose run-now exemption the namespace's ScheduleRunners
+// object names.
+func creatorPolicyTakesRunners(policy *admissionregistrationv1.ValidatingAdmissionPolicy) bool {
+	return policy.Spec.ParamKind != nil
+}
+
+// creatorPolicyParamKindIsRunners is whether pk names ScheduleRunners at the
+// operator's group and version.
+func creatorPolicyParamKindIsRunners(pk *admissionregistrationv1.ParamKind) bool {
+	return pk != nil && pk.APIVersion == agentv1alpha1.GroupVersion.String() && pk.Kind == "ScheduleRunners"
+}
+
+// creatorPolicyParamRefIsRunners is whether ref asks for the schedule's own
+// namespace's ScheduleRunners by its one name, and denies when it's missing.
+// A namespace set would read another namespace's list for every schedule; a
+// selector, another name, or Allow (which makes a missing param switch the
+// whole binding off for that request, the creator rules included) is not the
+// shape shipped.
+func creatorPolicyParamRefIsRunners(ref *admissionregistrationv1.ParamRef) bool {
+	return ref != nil && ref.Name == agentv1alpha1.ScheduleRunnersName && ref.Namespace == "" && ref.Selector == nil &&
+		ref.ParameterNotFoundAction != nil && *ref.ParameterNotFoundAction == admissionregistrationv1.DenyAction
 }
 
 // agentScheduleCreatorPolicyVariables are the policy's variables, name and
@@ -123,6 +207,17 @@ func creatorPolicyInPlace(ctx context.Context, signalled bool, reader client.Rea
 	if why := creatorPolicyLoosened(&policy, &binding, operator, namespace); why != "" {
 		return "", "the AgentSchedule creator admission policy is not as shipped: " + why, nil
 	}
+	if creatorPolicyTakesRunners(&policy) {
+		// Its run-now exemption is whoever the namespace's ScheduleRunners
+		// lists, so that list is part of what the guarantee rests on.
+		why, err := scheduleRunnersInPlace(ctx, reader, namespace)
+		if err != nil || why != "" {
+			if why != "" {
+				why = "the AgentSchedule creator admission policy is not as shipped: " + why
+			}
+			return "", why, err
+		}
+	}
 	if policy.UID == "" {
 		return "", "the AgentSchedule creator admission policy has no uid", nil
 	}
@@ -146,8 +241,14 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		return "its variables differ"
 	case len(ps.Validations) != len(agentScheduleCreatorPolicyValidations):
 		return "its rules differ"
-	case ps.AuditAnnotations != nil || ps.ParamKind != nil:
-		return "it carries params or audit annotations it doesn't ship with"
+	case ps.AuditAnnotations != nil:
+		return "it carries audit annotations it doesn't ship with"
+	case ps.ParamKind != nil && !creatorPolicyParamKindIsRunners(ps.ParamKind):
+		return "it takes a param other than ScheduleRunners"
+	}
+	rules := agentScheduleCreatorPolicyValidations
+	if creatorPolicyTakesRunners(policy) {
+		rules = agentScheduleCreatorPolicyRunnerValidations()
 	}
 	for i, v := range ps.Variables {
 		if v.Name != agentScheduleCreatorPolicyVariables[i][0] || normalizeCEL(v.Expression) != normalizeCEL(agentScheduleCreatorPolicyVariables[i][1]) {
@@ -155,7 +256,7 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		}
 	}
 	for i, v := range ps.Validations {
-		if normalizeCEL(v.Expression) != normalizeCEL(agentScheduleCreatorPolicyValidations[i]) {
+		if normalizeCEL(v.Expression) != normalizeCEL(rules[i]) {
 			return fmt.Sprintf("its rule %d differs", i+1)
 		}
 	}
@@ -165,8 +266,10 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 		return fmt.Sprintf("its binding names policy %q", bs.PolicyName)
 	case !slices.Contains(bs.ValidationActions, admissionregistrationv1.Deny):
 		return "its binding does not deny"
-	case bs.ParamRef != nil:
-		return "its binding takes params"
+	case creatorPolicyTakesRunners(policy) && !creatorPolicyParamRefIsRunners(bs.ParamRef):
+		return "its binding doesn't ask for the schedule's namespace's " + agentv1alpha1.ScheduleRunnersName + " and deny without it"
+	case !creatorPolicyTakesRunners(policy) && bs.ParamRef != nil:
+		return "its binding takes params its policy doesn't"
 	case !matchResourcesSelectsEverything(bs.MatchResources, namespace):
 		return "its binding narrows the schedules it applies to"
 	}

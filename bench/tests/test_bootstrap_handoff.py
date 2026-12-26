@@ -498,12 +498,27 @@ def test_a_raw_file_without_a_coverage_table_fails(install) -> None:
     assert "Coverage" in result.reason
 
 
-def test_one_coverage_row_is_too_few_to_read_an_order(install) -> None:
-    one = dict(list(METADATA.items())[:1])
-    install(_composed(one))
+def test_one_coverage_row_is_in_order(install) -> None:
+    # A night where one cluster reports grades the other hand-off objectives, so this one passes too.
+    install(_composed({"t_ccbfda55": METADATA["t_ccbfda55"]}))
     result = _verify("raw_report_clusters_in_identity_order")
-    assert result.status == "error", result.reason
-    assert "lists 1 cluster(s) under Coverage" in result.reason
+    assert result.status == "pass", result.reason
+    assert "its 1 Coverage row(s) and 3 finding line(s)" in result.reason
+
+
+def test_one_coverage_row_still_judges_the_findings_block(install) -> None:
+    text = _composed({
+        "t_east": dict(METADATA["t_ccbfda55"], cluster="same", location="us-east1"),
+        "t_west": dict(METADATA["t_ccbfda55"], cluster="same", location="us-west1"),
+    })
+    lines = text.split("\n")
+    west = next(i for i, line in enumerate(lines) if line.startswith("| same | example-project | us-west1 |"))
+    del lines[west]
+    block = _finding_lines("\n".join(lines))
+    install(_swap_lines("\n".join(lines), block[0], block[-1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists" in result.reason
 
 
 def test_an_absent_raw_file_fails_the_order_check(install) -> None:
@@ -557,6 +572,44 @@ def test_a_literal_na_location_in_the_findings_block_is_not_read_as_empty(instal
     assert result.status == "fail", result.reason
     assert "the findings block lists" in result.reason
     assert "Coverage lists" not in result.reason
+
+
+def test_one_literal_na_finding_after_its_neighbour_fails_on_the_findings_block_alone(install) -> None:
+    # One finding per cluster, so the swapped block is n/a then europe-west1: in order only if
+    # "n/a" were read as empty, and no later row asks the consistent-reading check to catch it.
+    text = _composed({
+        "t_located": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1",
+                          findings=METADATA["t_ccbfda55"]["findings"][:1]),
+        "t_na": dict(METADATA["t_ccbfda55"], cluster="same", location="n/a",
+                     findings=METADATA["t_ccbfda55"]["findings"][:1]),
+    })
+    block = _finding_lines(text)
+    assert len(block) == 2
+    install(_swap_lines(text, block[0], block[1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists example-project/europe-west1/same after example-project/n/a/same" in result.reason
+    assert "Coverage lists" not in result.reason
+
+
+def test_the_project_orders_clusters_before_the_location(install) -> None:
+    # aa-project/us-west1 sorts before zz-project/asia-east1, though asia-east1 sorts first.
+    text = _composed({
+        "t_aa": dict(METADATA["t_ccbfda55"], project="aa-project", location="us-west1", cluster="zzz",
+                     findings=METADATA["t_ccbfda55"]["findings"][:1]),
+        "t_zz": dict(METADATA["t_ccbfda55"], project="zz-project", location="asia-east1", cluster="aaa",
+                     findings=METADATA["t_ccbfda55"]["findings"][:1]),
+    })
+    assert [r["project"] for r in onboarding.parse_raw_coverage(text)["rows"]] == ["aa-project", "zz-project"]
+    raw = install(text)
+    assert _verify("raw_report_clusters_in_identity_order").status == "pass"
+    first, last = _section_lines(text, "## Coverage", "| zzz | aa-project |", "| aaa | zz-project |")
+    block = _finding_lines(text)
+    raw.write_text(_swap_lines(_swap_lines(text, first, last), block[0], block[1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "Coverage lists aa-project/us-west1/zzz after zz-project/asia-east1/aaa" in result.reason
+    assert "the findings block lists aa-project/us-west1/zzz after zz-project/asia-east1/aaa" in result.reason
 
 
 def test_one_empty_location_cell_takes_one_reading_across_the_table(install) -> None:
