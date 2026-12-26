@@ -86,6 +86,24 @@ func run() int {
 		return 1
 	}
 
+	// The public keys an entry's signature is checked against (#9150). A
+	// list that does not parse is a start failure, not an empty list: an
+	// empty list refuses every signed entry, which would look like a
+	// gateway fault rather than this pod's.
+	keys, err := capability.ParseEntryKeys(os.Getenv(capability.EnvSigningPublicKeys))
+	if err != nil {
+		log.Error(capability.EnvSigningPublicKeys, "err", err)
+		return 1
+	}
+	// The gate's series, on a listener of their own (metrics.go). A port
+	// that doesn't parse is a start failure, as the key list is: a typo
+	// would otherwise leave the gauges silently off.
+	mport, err := metricsPort(os.Getenv)
+	if err != nil {
+		log.Error(envMetricsPort, "err", err)
+		return 1
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// The install's Tier resources, rendered by the operator (#3659).
@@ -116,6 +134,10 @@ func run() int {
 	// readiness honest across the gap -- see readyMux.
 	var serving atomic.Bool
 	guard := &driftGuard{}
+	gate := &capability.SignedSinceGate{}
+	if mport != 0 {
+		go serveMetrics(ctx, log, mport, gate)
+	}
 	srv := serveReady(log, nc, &serving, guard)
 
 	store, err := bindStore(ctx, log, js, busClosed)
@@ -153,7 +175,7 @@ func run() int {
 	go guard.watch(ctx, log, js, capBucketCheckInterval)
 
 	svc := &capability.Service{
-		Resolver: &capability.Resolver{Store: guardedStore{Store: store, guard: guard}},
+		Resolver: gatedResolver(ctx, log, os.Getenv, store, guard, keys, gate),
 		Log:      log,
 	}
 	// Handlers run under a context of their own, deliberately not the signal
@@ -176,7 +198,7 @@ func run() int {
 		return 1
 	}
 	log.Info("verifying", "subject", capability.VerifySubscribe, "queue", capability.VerifyQueue,
-		"bucket", capability.Bucket)
+		"bucket", capability.Bucket, "signing_keys", keys.Len())
 	serving.Store(true)
 
 	select {
@@ -208,6 +230,16 @@ func run() int {
 	_ = srv.Shutdown(shutdownCtx)
 	log.Info("stopped")
 	return 0
+}
+
+// gatedResolver is the resolver the verifier answers with: reads through the
+// drift guard, signatures checked against keys, and the signed-since gate
+// (#9150 step 2). The gate is read here, after the guard's first check, so
+// the bucket's created time it holds for is known; with no file, no gate.
+func gatedResolver(ctx context.Context, log *slog.Logger, getenv func(string) string, store capability.Store, guard *driftGuard, keys *capability.EntryKeys, gate *capability.SignedSinceGate) *capability.Resolver {
+	gate.BucketCreated = guard.createdAt
+	gate.StartGateFile(ctx, getenv, log)
+	return &capability.Resolver{Store: guardedStore{Store: store, guard: guard}, Keys: keys, Gate: gate}
 }
 
 // bindStore binds the capability bucket, retrying for as long as the process

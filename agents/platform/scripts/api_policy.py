@@ -2,7 +2,8 @@
 """Which Google Cloud REST reads the credential proxy relays for the sandbox.
 
 The broker's `/v1/gcp/<host>/<path>?<query>` route forwards a `GET` from the
-shell sandbox to a Google API on the broker's own credential, and a `POST` for
+shell sandbox (or, for the entries the broker lists, from a profile worker) to
+a Google API on the broker's own credential, and a `POST` for
 a read whose arguments travel in a JSON body. This module is
 the whole of what decides whether it may: an allowlist of (host, method, path
 shape) entries, each `POST` entry with the check its body must pass, in the style of `command_policy.GCLOUD_READ_COMMANDS`, reviewed
@@ -251,9 +252,10 @@ def project_gke_cluster_list(body: bytes) -> bytes | None:
     """The relayed form of a `clusters.list` answer, or None if it is not one.
 
     `missingZones` is kept so the answer still says when a list is partial.
-    stall_watch reads it as its "incomplete listing" signal, so it must stay. The
-    reconcile does not need it: it reads a list only as proof that a cluster exists,
-    never as proof of absence, so a partial list cannot delete anything.
+    stall_watch reads it as its "incomplete listing" signal, and the reconcile
+    records it as the listing's missing locations (#10388), so it must stay. A
+    partial list still can't delete anything: the reconcile reads a list only as
+    proof that a cluster exists, never as proof of absence.
     """
     try:
         answer = json.loads(body)

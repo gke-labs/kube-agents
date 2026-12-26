@@ -10,7 +10,7 @@
 # `--store-only`, the report on the canary's own stream and nowhere else.
 #
 # How the case makes the run. The stack prebuilt/ai-security-canary-run-now
-# plants the ai-security case's defective AI workload on the host cluster
+# plants prebuilt/ai-model-defects' defective AI workload on the host cluster
 # (prebuilt/ai-model-defects: a zero-replica vllm/vllm-openai:latest
 # Deployment carrying a fake HF_TOKEN literal), then fires the canary's
 # AgentSchedule once and waits it out (prebuilt/builtin-schedule-run-now). The
@@ -73,8 +73,8 @@ expected_output: |
 verification_spec:
   # The canary's report on its own stream, written by the fired run's task: a
   # shadow envelope holding both of the plant's findings. The ids carry the
-  # check slugs verbatim (ai-security-planted-model-audit explains why the
-  # object name is matched by prefix, not read here).
+  # check slugs verbatim (fleet-audit-scheduled-ai-security-run-files-the-finding
+  # explains how the ledger shortens this workload's id, not read here).
   - name: the-canary-stored-the-plants-findings
     role: objective
     # assert: the stack waited for the run to end before the turn began.

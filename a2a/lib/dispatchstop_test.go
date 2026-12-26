@@ -12,6 +12,7 @@ import (
 )
 
 func TestDispatchStopSubjectIsItsOwnRoot(t *testing.T) {
+	t.Parallel()
 	if got, want := DispatchStopSubject("cluster", "task-0001"), "a2a.stop.cluster.task-0001"; got != want {
 		t.Fatalf("subject = %q, want %q", got, want)
 	}
@@ -21,6 +22,7 @@ func TestDispatchStopSubjectIsItsOwnRoot(t *testing.T) {
 // on DISPATCH_STOPS under its task's subject, carries the task id and the
 // version and nothing else, and a second stop for the task replaces it.
 func TestPublishDispatchStopWritesTheRecordTheDispatcherReads(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -75,6 +77,7 @@ func TestPublishDispatchStopWritesTheRecordTheDispatcherReads(t *testing.T) {
 }
 
 func TestPublishDispatchStopRefusesATokenThatWouldSplitTheSubject(t *testing.T) {
+	t.Parallel()
 	c := &Client{}
 	for _, tc := range []struct{ profile, taskID string }{{"clu.ster", "task-1"}, {"cluster", "task.1"}, {"", "task-1"}, {"cluster", ""}} {
 		var pe *ProtocolError

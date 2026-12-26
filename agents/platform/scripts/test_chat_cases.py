@@ -49,7 +49,7 @@ class SharedCasesTest(unittest.TestCase):
         self.assertEqual(len(after["expected"][0]["chat"]["after"]), 5)
         self.assertGreater(len(after["input"]["after_rows"].splitlines()), 5)
         # G2: every incident reply is a fixed option reply, with no word of its button's text.
-        for name in ("incident-lettered-options", "incident-single-fix"):
+        for name in ("incident-lettered-options", "incident-single-fix", "incident-indented-block"):
             for choice in cases[name]["expected"][0]["chat"]["choices"]:
                 self.assertRegex(choice["reply"], r"\Aapply( Option [A-Z])?\Z", choice)
 

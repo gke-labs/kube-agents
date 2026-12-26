@@ -246,7 +246,7 @@ func BuildAuthority(ps *Pseudonymizer, resolve func(string) string, principal, b
 // so the gateway holds exactly one grant on the capability path — publish under
 // `$KV.cap.root.*` — and no read of any kind.
 func (g *Gateway) mintCapability(ctx context.Context, taskID, delegate string) (*capability.Ref, error) {
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:     g.cfg.AuthorityTier,
 		Scope:    g.cfg.AuthorityScope,
 		Delegate: delegate,
@@ -255,4 +255,15 @@ func (g *Gateway) mintCapability(ctx context.Context, taskID, delegate string) (
 		return nil, err
 	}
 	return &ref, nil
+}
+
+// capMinter is the minter for the gateway's capability entries: signed with
+// the capability signing seed when the operator mounts one
+// (Config.CapSigningSeedFile), unsigned otherwise.
+func (g *Gateway) capMinter() *capability.Minter {
+	m := capability.NewMinter(g.client.JetStream())
+	if g.cfg.CapSigningSeedFile != "" {
+		m.WithSigner(capability.SeedFileSigner(g.cfg.CapSigningSeedFile))
+	}
+	return m
 }

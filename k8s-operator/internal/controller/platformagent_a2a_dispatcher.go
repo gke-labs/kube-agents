@@ -408,9 +408,9 @@ func a2aDispatcherResources() corev1.ResourceRequirements {
 }
 
 func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deployment {
-	// The install's tier table (#6091), for the report-credential mint to key
-	// on a tier's mode rather than its name. Nothing reads it yet: the mount
-	// is inert until the dispatcher's mint reads A2A_TIERS_FILE.
+	// The install's tier table (#6091). Nothing in the dispatcher reads it:
+	// its report-credential mint takes a tier's mode from the dispatch config
+	// (unattendedFor), and the broker checks the mode again from its own mount.
 	tiersVolume, tiersMount, tiersEnv := a2aTiersVolumeAndMount(agent)
 	name := a2aDispatcherName(agent)
 	selector := a2aDispatcherPodSelector(agent)
@@ -678,16 +678,20 @@ func dispatcherGrantNamesErr(agent *agentv1alpha1.PlatformAgent, profiles []agen
 // a2aDispatchConfig is lib.DispatchConfig as this module renders it; the
 // dispatch-config test decodes the render into lib's type.
 type a2aDispatchConfig struct {
-	Version              string `json:"version"`
-	Namespace            string `json:"namespace"`
-	ProfileNamespace     string `json:"profileNamespace"`
-	Ceiling              int    `json:"ceiling"`
-	InteractiveReserve   int    `json:"interactiveReserve"`
-	ChildReserve         int    `json:"childReserve"`
-	LeaseSeconds         int    `json:"leaseSeconds"`
-	RenewSeconds         int    `json:"renewSeconds"`
-	RestartGraceSeconds  int    `json:"restartGraceSeconds"`
-	AcceptTimeoutSeconds int    `json:"acceptTimeoutSeconds"`
+	Version            string `json:"version"`
+	Namespace          string `json:"namespace"`
+	ProfileNamespace   string `json:"profileNamespace"`
+	Ceiling            int    `json:"ceiling"`
+	InteractiveReserve int    `json:"interactiveReserve"`
+	ChildReserve       int    `json:"childReserve"`
+	// ScriptReserve is lib.DispatchConfig's (#9351): the script share,
+	// resolveProfileScriptReserve. 0 is left out, as an older operator's
+	// config has it, which keeps script runs on the shared slots.
+	ScriptReserve        int `json:"scriptReserve,omitempty"`
+	LeaseSeconds         int `json:"leaseSeconds"`
+	RenewSeconds         int `json:"renewSeconds"`
+	RestartGraceSeconds  int `json:"restartGraceSeconds"`
+	AcceptTimeoutSeconds int `json:"acceptTimeoutSeconds"`
 	// SubmitRetentionSeconds is lib.DispatchConfig's: PROFILE_SUBMITS' max
 	// age, the longer of the constant the provision script creates it with
 	// and the live stream's as its Job reports it (dispatchSubmitRetentionSeconds).
@@ -762,6 +766,10 @@ type a2aDispatchScript struct {
 	Name           string `json:"name"`
 	Path           string `json:"path"`
 	TimeoutSeconds int    `json:"timeoutSeconds"`
+	// Bus is spec.scripts[].bus, rendered only on the helpers profile
+	// (helpersProfileName, lib.ScriptBusProfile): the auth callout grants the
+	// decision-memory curator's subjects to its pods alone (#9951).
+	Bus bool `json:"bus,omitempty"`
 }
 
 // a2aDrainingTier is lib.DrainingTier.
@@ -837,6 +845,7 @@ func desiredDispatchConfigDraining(agent *agentv1alpha1.PlatformAgent, profiles 
 // nothing new is dispatched for it.
 func desiredDispatchConfigWith(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, jobTemplates map[string]profileJobTemplates, draining []a2aDispatchProfile) (a2aDispatchConfig, error) {
 	cfg := dispatchConfigHeader(agent)
+	cfg.ScriptReserve = resolveProfileScriptReserve(agent, profiles)
 	resolved := resolveAgentProfileIdentities(agent, profiles)
 	for i := range profiles {
 		p := &profiles[i]
@@ -921,7 +930,8 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 	// install's limit may cap below spec.lifecycle's.
 	for _, sc := range p.Spec.Scripts {
 		dp.Scripts = append(dp.Scripts, a2aDispatchScript{Name: sc.Name, Path: sc.Path,
-			TimeoutSeconds: min(int(sc.TimeoutSeconds), dp.ActiveDeadlineSeconds)})
+			TimeoutSeconds: min(int(sc.TimeoutSeconds), dp.ActiveDeadlineSeconds),
+			Bus:            sc.Bus && p.Name == helpersProfileName})
 	}
 	drains, ending := drainingTiersOf(p), endingTiersOf(p)
 	for _, tier := range p.AllowedTierList() {
@@ -1460,6 +1470,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Cont
 		}
 	}
 	dispatcher := buildA2ADispatcherDeployment(agent)
+	withA2ASpanExportEnv(&dispatcher.Spec.Template.Spec, a2aDispatcherContainerName, a2aSpanExportEnv(agent, a2aDispatcherSpanServiceSuffix, r.resolveA2ASpanCollector(ctx, agent)))
 	// The seed is a file mount, so a repaired key wouldn't reach a running
 	// dispatcher. A hash of its public half on the pod template rolls the
 	// dispatcher when the key changes, as the callout rolls on its env.

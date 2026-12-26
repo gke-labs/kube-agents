@@ -12,6 +12,7 @@ import (
 // refused tier-withdrawn, with a terminal its requester sees, and never
 // offered; the profile's live tier still runs.
 func TestASubmissionQueuedAtADrainingTierIsRefusedTierWithdrawn(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 4, 0, "read", "oncall")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -45,6 +46,7 @@ func TestASubmissionQueuedAtADrainingTierIsRefusedTierWithdrawn(t *testing.T) {
 // The config refuses a draining tier that is also live, listed twice, not a
 // token, or without an end.
 func TestTheConfigRefusesABadDrainingTier(t *testing.T) {
+	t.Parallel()
 	base := testDispatchConfig(6, testProfile("tse", 1, "read"))
 	until := time.Now().Add(time.Hour)
 	for name, drains := range map[string][]lib.DrainingTier{

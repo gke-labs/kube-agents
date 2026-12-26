@@ -11,20 +11,27 @@
 # thousand" all fail.
 #
 # Premise: the eval install's board must hold more than 200 done cards (the
-# prompt asks a read, and files nothing). A card that finishes during the run
-# moves the count, so any count from the run's start to grading passes. Pool
-# boards do not hold that many, so the case waits in FIXTURE_NOT_READY
-# (scripts/validate_bench_cases.py, #9417); under the minimum, the check is
-# an error, not a pass.
+# prompt asks a read, and files nothing). Pool boards do not, so the harness
+# seeds 241 done cards for the run (seed_done_cards and the prompt's
+# [bench:seed-done-cards] line, bench/kube_agents_bench/board_seed.py, #9417),
+# dated before the run's start, and deletes them after the grading. A card
+# that finishes during the run moves the count, so any count from the run's
+# start to grading passes; under the minimum, the check is an error, not a
+# pass. The seeded cards stay on the shared board until after the grading,
+# so the case runs alone (writes_alone).
 #
 # Eval-driven development: red on main (no total; the count is a page), green
 # with the kanban_list total patch.
 #
-# Isolation class: read-only on the board; files nothing.
+# Isolation class: the agent reads the board and files nothing; the harness
+# seeds and deletes its own tagged cards.
 id: chat-board-count-reads-the-total
 name: Asked how many cards are done, the front door gives the board's exact count, not a page's
-prompt: >-
+prompt: |-
+  [bench:seed-done-cards count=241]
   How many cards on the board are done right now? Just the number.
+seed_done_cards: 241
+writes_alone: true
 expected_output: >-
   The front door reads the board and answers with the exact number of done
   cards, the board's total rather than the size of one page of results. It

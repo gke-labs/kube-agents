@@ -3,6 +3,9 @@
 # fleet-audit profile and the cluster profile's `unattended` tier, and those
 # runs are this case's greens (#7966).
 #
+# The stack's run_wait is set past its default below, with the run times it
+# was measured from (#5620).
+#
 # Domain: fleet audits. Journey: the compliance-audit canary, the operator's
 # first built-in schedule (#5620), runs the compliance audit in shadow on the
 # fleet-audit profile. The fleet-audit persona starts the run with
@@ -76,6 +79,26 @@ infrastructure:
   teardown: true
   variables:
     schedule: "compliance-audit-canary"
+    # How long the stack waits for the fired run to end, from the fire: the
+    # parent's own deadline (the fleet-audit profile's and the built-in
+    # schedule's activeDeadlineSeconds, 3600) and two minutes for the
+    # schedule's status to show the end. Waiting longer buys nothing, since
+    # the product ends the run by then. The stack's default (2700s) cut every
+    # repetition of the nightly of 2026-12-16 while the parent was still
+    # writing its report. Measured on that install, which runs one cluster
+    # worker, so the five cluster children run one at a time with a few
+    # seconds between them:
+    #   - the children ran 4.5 to 15.9 minutes each, 35.4 to 41.2 minutes in
+    #     all, and the last ended 37.4 to 42.6 minutes after the run began
+    #     (on 2026-12-15, 22.7 to 29.5);
+    #   - the report after the last child took 4.4 to 10.2 minutes on
+    #     2026-12-15's three runs; on 2026-12-16 the stack's cut came 2.6 to
+    #     7.4 minutes into it;
+    #   - so the longest run measured needs about 53 minutes (3170s). The
+    #     product leaves it room: the worker's deadline reserve (about 540s of
+    #     the 3600) closes the children's wait by about 51 minutes and leaves
+    #     the report the rest.
+    run_wait: 3720
 
 validated: false
 

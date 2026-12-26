@@ -18,6 +18,7 @@ import (
 //     because the request carries a person's login token;
 //   - it may not subscribe a2a.>, nor touch the JetStream API.
 func TestTheWebConsoleAsksAndReadsNothingElse(t *testing.T) {
+	t.Parallel()
 	h, others := connectEveryRenderedPrincipalWith(t, onTheNamedBinary())
 	var console *scheduledReportsPrincipal
 	for i := range others {

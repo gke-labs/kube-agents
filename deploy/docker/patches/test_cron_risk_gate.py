@@ -2210,6 +2210,8 @@ class CronRiskGateTest(unittest.TestCase):
             "kubectl get pods --client-certificate=/tmp/c --client-key=/tmp/k",
             "kubectl get pods --certificate-authority /tmp/ca",
             "kubectl get pods --tls-server-name x",
+            "kubectl get pods --proxy-url http://127.0.0.1:8080",
+            "kubectl get pods --proxy-url=http://127.0.0.1:8080",
             "kubectl get pods --insecure-skip-tls-verify",
             "kubectl get pods --username u --password p",
             "kubectl delete pod x --dry-run=client --profile-output=/opt/data/jobs.json",

@@ -143,6 +143,7 @@ NAMESPACED_WRITE_KINDS = frozenset({
     (CORE_API_GROUP, "events"),
     (CORE_API_GROUP, "persistentvolumeclaims"),
     (CORE_API_GROUP, "pods"),
+    (CORE_API_GROUP, "pods/eviction"),
     (CORE_API_GROUP, "podtemplates"),
     (CORE_API_GROUP, "resourcequotas"),
     (CORE_API_GROUP, SECRETS_RESOURCE),
@@ -167,11 +168,13 @@ NAMESPACED_WRITE_KINDS = frozenset({
 NAMESPACED_READ_KINDS = frozenset()
 # The verbs each kind carries in the Role document. The four writes unless
 # the kind says otherwise: the Recorder creates and patches Events, the
-# dry run creates PodTemplates. One row per exception; the rest are the
-# four writes, so a verb dropped from any kind is a red row here and not
+# dry run creates PodTemplates, the restart of a proxy replica still on an
+# older profile map creates an eviction. One row per exception; the rest are
+# the four writes, so a verb dropped from any kind is a red row here and not
 # only in the Go parity test.
 NAMESPACED_VERBS_BY_KIND = {
     (CORE_API_GROUP, "events"): frozenset({"create", "patch"}),
+    (CORE_API_GROUP, "pods/eviction"): frozenset({"create"}),
     (CORE_API_GROUP, "podtemplates"): frozenset({"create"}),
 }
 # The custom resources' verbs on the ClusterRole, each write verb with the
@@ -276,6 +279,18 @@ PROFILE_COMPONENT_LABEL = "app.kubernetes.io/component"
 PROFILE_COMPONENT = "profiles"
 READ_VERBS = frozenset({"get", "list", "watch"})
 WRITE_VERBS = frozenset({"create", "update", "patch", "delete"})
+# The status of a PlatformAgent holds the operator's record of
+# spec.schedules.unattendedWrites (status.unattendedWrites), and the operator
+# uses an entry by that record. These are the resource names and the verbs
+# with which an RBAC rule gives a write of that status.
+PLATFORM_AGENT_STATUS_NAMES = frozenset({"platformagents/status", "platformagents/*", "*/status", "*/*", "*"})
+STATUS_WRITE_VERBS = WRITE_VERBS | {"deletecollection", "*"}
+OPERATOR_CLUSTER_ROLE_SUFFIX = "operator-role"
+# The chart templates that hold a Role or a ClusterRole, and the renders that
+# between them render each one.
+ROLE_TEMPLATES = frozenset({"operator-rbac.yaml", "platform-agent-cr-cleanup.yaml", "web-console.yaml"})
+ROLE_RENDERS = ((), ("--set", "webConsole.enabled=true"))
+ROLE_KIND_LINE = re.compile(r"^kind: (?:Cluster)?Role$", re.M)
 PLATFORM_AGENT_KIND = "PlatformAgent"
 OPERATOR_DEPLOYMENT_SUFFIX = "controller-manager"
 # Tracked paths a user copies a PlatformAgent manifest from. Test fixtures and
@@ -565,6 +580,46 @@ class OperatorSecretsGrantTest(unittest.TestCase):
             "helm",
             [d for d in _render_helm() if d.get("kind") == CLUSTER_ROLE_KIND and d["metadata"]["name"].endswith("operator-role")],
         )
+
+    @unittest.skipUnless(shutil.which("helm"), "helm needed")
+    def test_only_the_operators_cluster_role_grants_a_write_of_the_platformagent_status(self):
+        # In the rendered chart no Role and no ClusterRole but the operator's
+        # grants a write of platformagents/status, and no ClusterRole takes
+        # its rules from other roles.
+        templates = {
+            path.name
+            for path in (CHART_PATH / "templates").glob("*.yaml")
+            if ROLE_KIND_LINE.search(path.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(
+            templates, set(ROLE_TEMPLATES),
+            "a chart template with a Role or a ClusterRole is new or gone: add a render of it to ROLE_RENDERS, then its name to ROLE_TEMPLATES",
+        )
+        rendered_roles = 0
+        for sets in ROLE_RENDERS:
+            with self.subTest(sets=sets):
+                roles = [d for d in _render_helm(*sets) if d.get("kind") in (ROLE_KIND, CLUSTER_ROLE_KIND)]
+                rendered_roles = max(rendered_roles, len(roles))
+                writers = sorted(
+                    (role["kind"], role["metadata"]["name"])
+                    for role in roles
+                    if any(
+                        {CR_API_GROUP, WILDCARD} & set(rule.get("apiGroups") or [])
+                        and PLATFORM_AGENT_STATUS_NAMES & set(rule.get("resources") or [])
+                        and STATUS_WRITE_VERBS & set(rule.get("verbs") or [])
+                        for rule in role.get("rules") or []
+                    )
+                )
+                self.assertEqual(len(writers), 1, f"the roles that grant a write of platformagents/status: {writers}")
+                kind, name = writers[0]
+                self.assertEqual(kind, CLUSTER_ROLE_KIND)
+                self.assertTrue(name.endswith(OPERATOR_CLUSTER_ROLE_SUFFIX), f"{name} is not the operator's ClusterRole")
+                self.assertFalse(
+                    [role["metadata"]["name"] for role in roles if role.get("aggregationRule")],
+                    "a ClusterRole takes its rules from other roles",
+                )
+        # The second render adds the web console's roles to the first one's.
+        self.assertGreater(rendered_roles, len([d for d in _render_helm() if d.get("kind") in (ROLE_KIND, CLUSTER_ROLE_KIND)]))
 
     def test_the_cluster_role_grants_no_write_verb_on_a_namespaced_kind(self):
         # The general form of the Secret invariant: every kind the operator

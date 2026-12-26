@@ -654,6 +654,7 @@ class HttpTransport:
         ca_file: str = "",
         ca_source: str = "",
         whoami_graphql: str = "",
+        graphql_url: str = "",
         allow_http: bool = False,
         quota_from_headers: Callable[[Mapping[str, Any]], QuotaReading | None] | None = None,
         resource_quota_from_headers: Callable[[Mapping[str, Any]], Any] | None = None,
@@ -674,6 +675,12 @@ class HttpTransport:
         ):
             raise ValueError("the identity query must go to the forge's own host over https")
         self._whoami_graphql = whoami_graphql
+        # The GraphQL endpoint `graphql` asks, held to the same rule.
+        if graphql_url and (
+            not graphql_url.startswith("https://") or graphql_url.split("://", 1)[1].split("/", 1)[0] != self._host
+        ):
+            raise ValueError("a GraphQL request must go to the forge's own host over https")
+        self._graphql_url = graphql_url
         self._ca_file = ca_file
         self._ca_source = ca_source
         self._headers = headers
@@ -968,6 +975,33 @@ class HttpTransport:
         answer = self.api("GET", path)
         value = answer.get(field) if isinstance(answer, dict) else None
         return str(value).strip() if value else ""
+
+    def graphql_path(self) -> str:
+        """The endpoint `graphql` asks, as the budget places the call; "" when the forge has none."""
+        return self._graphql_url or ""
+
+    def graphql(self, query: str, variables: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """The `data` of one GraphQL request to the forge's own endpoint.
+
+        An answer that carries `errors`, or no `data`, is a refusal: a forge
+        answers a request it will not run (one it scores too costly, for one)
+        with status 200 and the reason in `errors`.
+        """
+        if not self._graphql_url:
+            raise WorkspaceError(
+                "this forge declares no GraphQL endpoint", status=500, code="FORGE_CALL_FAILED"
+            )
+        answer = self._call("POST", self._graphql_url, body={"query": query, "variables": dict(variables or {})})
+        data = answer.get("data") if isinstance(answer, dict) else None
+        errors = answer.get("errors") if isinstance(answer, dict) else None
+        if errors or not isinstance(data, dict):
+            raise WorkspaceError(
+                "the forge refused a combined request"
+                + (f": {_http_detail(json.dumps(errors))}" if errors else ""),
+                status=502,
+                code="FORGE_CALL_FAILED",
+            )
+        return data
 
     def _graphql_viewer(self) -> str:
         """The login the GraphQL `viewer` names, or a refusal.

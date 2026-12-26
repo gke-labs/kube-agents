@@ -51,7 +51,7 @@ The scale work in [`agent-harness-bottlenecks.md`](agent-harness-bottlenecks.md)
 with one-off runs of the scale runner (`bench/kube_agents_bench/scale/`). Nothing measures them
 again after a change merges. The two existing recurring checks do not cover the install:
 
-- `scale-lane.yml` seeds one KWOK cluster nightly and measures two binaries, the event watcher
+- `scale-lane.yml` seeds KWOK clusters nightly and measures two binaries, the event watcher
   and the k8s-api-proxy. It runs no agent.
 - The eval nightlies grade agent behaviour on the small seeded fleet of the evaluation pool
   projects. That fleet has a few small clusters, and no fleet-scale load.
@@ -137,7 +137,11 @@ the nightly's images from `main`.
   writes no ledger issue. `KUBEAGENTS_AUDIT_AUTO_PROMOTE` is set to `false` as well. A reset install
   has no home channel, so no report reaches a chat; the verdict reads the run records and the
   report store instead. The scripted chat questions reach the agent through the eval harness, as
-  the eval nightlies' questions do.
+  the eval nightlies' questions do: through the gateway's inject door, which
+  `hack/sized_fleet.py install` arms on this install only (`A2A_INJECT_BACKEND=true` on the
+  operator, as on every eval install). `SCALE_AGENT_TRANSPORT=api` on the nightly sends them through the legacy agent API door
+  instead, for the one night that measures the change (#10235); the verdict's `transport` says
+  which door a night took.
 - **A reset before each run.** The install's state volumes are reset before the burst window, so
   the first-run flow starts as on a new install. The runner already does this reset (`reset_soak`).
 

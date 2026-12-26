@@ -216,7 +216,13 @@ func resolveAgentProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles 
 	// list someone has to remember to extend.
 	mapKeys := map[string]string{}
 	for _, id := range mappedIdentities(agent) {
-		mapKeys[id.serviceAccount] = id.user
+		// A ServiceAccount with an entry for an extra audience also holds
+		// one for the bus audience (triageWatchersIdentity beside
+		// agentIdentity), the key a profile would collide on, so the first
+		// entry's user is the one a refusal names.
+		if _, held := mapKeys[id.serviceAccount]; !held {
+			mapKeys[id.serviceAccount] = id.user
+		}
 	}
 	// Oldest first, so an incumbent keeps a contested ServiceAccount and a
 	// newcomer naming it is the one refused; name breaks ties, so the answer
@@ -271,6 +277,33 @@ func boundProfileTierRefusal(tier string) agentProfileResolution {
 	return agentProfileResolution{refused: fmt.Errorf("spec.targetShape is set, and allowedTiers lists %q, a tier of the unattended mode: a profile with spec.targetShape takes no unattended-mode tier", tier), reason: reasonAgentProfileInvalid}
 }
 
+// helperProfileModeTier is the first tier of the unattended mode other than
+// the built-in unattended that p, a narrowed copy, lists when p is a helper
+// profile (helpers or helpers-cluster) without spec.scriptsOnly, "" otherwise.
+// The CRD holds a helper profile listing the built-in name to scriptsOnly; it
+// reads the name only, so a Tier of the unattended mode under another name,
+// which the gateway also hands a scheduled run's children (#9769), is refused
+// here. The built-in name is left to the CRD and its ratchet, which keeps a
+// helper profile an earlier chart rendered without scriptsOnly serving until
+// the chart's next apply.
+func helperProfileModeTier(p *agentv1alpha1.AgentProfile) string {
+	if (p.Name != "helpers" && p.Name != "helpers-cluster") || p.Spec.ScriptsOnly {
+		return ""
+	}
+	for _, tier := range strings.Split(p.Annotations[listedUnattendedTiersAnnotation], ",") {
+		if tier != "" && tier != agentv1alpha1.AgentProfileTierUnattended {
+			return tier
+		}
+	}
+	return ""
+}
+
+// helperProfileTierRefusal refuses a helper profile without spec.scriptsOnly
+// that lists tier, a Tier of the unattended mode.
+func helperProfileTierRefusal(tier string) agentProfileResolution {
+	return agentProfileResolution{refused: fmt.Errorf("allowedTiers lists %q, a tier of the unattended mode, and spec.scriptsOnly is not set: a helper profile takes scheduled work only as scripts", tier), reason: reasonAgentProfileInvalid}
+}
+
 // resolveOneAgentProfile decides one profile's identities, recording each
 // ServiceAccount it claims in claimedBy, so a later profile naming one is
 // refused. A profile is refused whole: one tier it can't render leaves the
@@ -297,6 +330,8 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// (docs/designs/profile-namespace-bound.md, "The profile and the
 		// binding").
 		return boundProfileTierRefusal(boundProfileUnattendedTier(p))
+	case helperProfileModeTier(p) != "":
+		return helperProfileTierRefusal(helperProfileModeTier(p))
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
@@ -492,6 +527,38 @@ func ReservedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
 		}
 	}
 	return ""
+}
+
+// restrictedServiceAccountNames are ServiceAccount names the broker may not
+// run as: the names of the cluster's own highest-privilege identities.
+var restrictedServiceAccountNames = map[string]bool{
+	"cluster-admin": true,
+	"system:admin":  true,
+}
+
+// RestrictedServiceAccountName reports whether spec.security.serviceAccountName
+// may not be name. One rule for both: the webhook refuses such a name at
+// admission, and RestrictedServiceAccountOverride parks the reconcile before
+// any ServiceAccount is written, as ReservedServiceAccountOverride does. It is
+// a name check, not RBAC enforcement.
+func RestrictedServiceAccountName(name string) bool {
+	return restrictedServiceAccountNames[name]
+}
+
+// RestrictedServiceAccountMessage is the refusal for a restricted name, the
+// same text from the webhook and the controller.
+func RestrictedServiceAccountMessage(name string) string {
+	return fmt.Sprintf("binding to privileged service account %q is forbidden", name)
+}
+
+// RestrictedServiceAccountOverride returns why spec.security.serviceAccountName
+// names a ServiceAccount the broker may not run as (RestrictedServiceAccountName),
+// or "" when it does not.
+func RestrictedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
+	if agent.Spec.Security == nil || !RestrictedServiceAccountName(agent.Spec.Security.ServiceAccountName) {
+		return ""
+	}
+	return RestrictedServiceAccountMessage(agent.Spec.Security.ServiceAccountName)
 }
 
 // operatorServiceAccountNames are the ServiceAccounts the operator mints for its

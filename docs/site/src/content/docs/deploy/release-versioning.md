@@ -10,7 +10,7 @@ sidebar:
 Every release is cut from one commit: the installer scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`), the Helm chart and the container images of a release all come from it, and the release has passed an install and end-to-end run on a live GKE cluster before its tag is published. An emergency release can skip that live run, never the build checks: its images must already exist for the commit, and a version tag that already points elsewhere aborts it. The maintainers' procedure is [`scripts/release/README.md`](https://github.com/gke-labs/kube-agents/tree/main/scripts/release).
 
 Moving an install back to the previous GA release is its own page,
-[Rolling back a release](/kube-agents/deploy/rollback/): the two `upgrade.sh` commands run from the
+[Rolling back a release](/deploy/rollback/): the two `upgrade.sh` commands run from the
 older release's checkout, and what they leave as it is.
 
 ## What a version number means
@@ -41,7 +41,7 @@ labelled `duplicate`, `invalid` or `wontfix`, are left out.
 
 No workflow applies these labels, so today every pull request appears under "Other Changes". The
 titles follow Conventional Commits, and a `!` before the colon marks a breaking change. The Upgrade
-page lists [the breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases).
+page lists [the breaking changes in recent releases](/install/upgrade/#breaking-changes-in-recent-releases).
 
 Before it exists, the next release from `main` is whatever has merged since the most recent
 release cut from `main`:
@@ -52,7 +52,7 @@ cut from `main`, lists every pull request it will contain if it is cut from the 
 
 1. The container images built for the release's commit are retagged to `X.Y.Z` in GHCR without being rebuilt, and signed with keyless Cosign through GitHub Actions OIDC. The same images go to a public Artifact Registry repository, signed there too ([Pulling a release from Artifact Registry](#pulling-a-release-from-artifact-registry)).
 2. The Helm chart is packaged at version `X.Y.Z` (matching `appVersion`), pushed as an OCI package to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents:X.Y.Z`, and its OCI manifest signed with Cosign. The Artifact Registry repository gets the same chart, pushed and signed there as well.
-3. The tag sits on a stamped release commit: `BAKED_RELEASE_VERSION="X.Y.Z"` is written into the root scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`), the chart version (`charts/kube-agents/Chart.yaml`) and the Terraform default image tags (`terraform/examples/full-install/variables.tf`, `terraform.tfvars.example`). Both `install.sh` and `upgrade.sh` check that a Git checkout matches the tag's commit and that a tree outside Git carries a matching stamp or bundle marker; `upgrade.sh` also refuses a tree whose stamp names another release. [Provenance attribution](#provenance-attribution-and-release-bundle-marker) has the steps.
+3. The tag sits on a stamped release commit: `BAKED_RELEASE_VERSION="X.Y.Z"` is written into the root scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`), the chart version (`charts/kube-agents/Chart.yaml`) and the Terraform default image tags (`terraform/examples/full-install/variables.tf`, `terraform.tfvars.example`). Both `install.sh` and `upgrade.sh` check that a Git checkout matches the tag's commit and that a tree outside Git carries a matching stamp or bundle marker, refusing a tree whose marker or script stamp names another release. [Provenance attribution](#provenance-attribution-and-release-bundle-marker) has the steps.
 4. The offline bundle is staged from the tagged commit with `git archive`, carries the `.release-bundle` provenance marker, and is packaged as `.tar.gz` and `.zip`.
 5. Software Bills of Materials are generated with Syft, SPDX 2.3 JSON and CycloneDX 1.5 JSON for the bundle and SPDX 2.3 JSON for each container image, and published with `checksums.txt`, which carries SHA256 checksums for every release asset. When the maintainers have assessed a Critical vulnerability with no upstream fix in one of the release's images, an OpenVEX document with its own Cosign signature is published too. The release notes carry a **Known Issues & Security** section either way ([Using the OpenVEX document](#using-the-openvex-document)).
 6. The `k8s-api-proxy` Go module is tagged `k8s-api-proxy/vX.Y.Z` at the release commit, so `go get github.com/gke-labs/kube-agents/k8s-api-proxy@vX.Y.Z` builds the proxy library that release ships. The module is v0 and its API may change in any release; a release at `1.0.0` or later tags no module until its own versioning is decided. See the [module README](https://github.com/gke-labs/kube-agents/tree/main/k8s-api-proxy).
@@ -74,7 +74,7 @@ for the chart, `image_registry` for the Terraform composition. The repository ho
 versions only: run `install.sh` from a release checkout or bundle, and with the chart or the
 composition set the image tag to the release version. It does not carry the third-party images, so
 leave their prefix unset.
-[Point the install at it](/kube-agents/deploy/docker-images/#2-point-the-install-at-it) describes
+[Point the install at it](/deploy/docker-images/#2-point-the-install-at-it) describes
 the three settings; that page's first step, mirroring the images, does not apply here.
 
 ## Offline distribution bundles and SBOMs
@@ -94,7 +94,8 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 
 - `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of Critical vulnerabilities with no upstream fix in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
 - `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
-- `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
+- `validated-capabilities.json`: the [validated capabilities](/reference/validated-capabilities/) list most recently published before the release was cut, graded on an earlier release. A patch on an older release line, whose version is below the graded release's, carries none, and so do releases from before the list.
+- `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, the OpenVEX document and the validated capabilities list.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 
 Each archive of the two binaries has a `licenses/` directory beside the binary. `licenses/third_party/` has the license of each Go module compiled into that platform's binary, and the Go license under `licenses/third_party/go/`. Beside the license of a module are the other license and notice files that the module has there, such as `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. Archives from releases published before the directory was added do not have it.
@@ -121,7 +122,7 @@ When `install.sh` or `upgrade.sh` executes from an unversioned directory outside
 ✓ Verified install sources match official release bundle <VERSION>.
 ```
 
-(or `✓ Verified upgrade sources match official release bundle <VERSION>.` during upgrades). If the marker, or the version stamped into the tree's own root scripts, names a different release, `upgrade.sh` refuses; `install.sh` does not yet make that check.
+(or `✓ Verified upgrade sources match official release bundle <VERSION>.` during upgrades). If the marker, or the version stamped into the tree's own root scripts, names a different release, both scripts refuse (`install.sh` downgrades this to a warning under `--dry-run` or `--allow-unverified-source`).
 
 2. If `.release-bundle` is absent, both scripts accept a matching `BAKED_RELEASE_VERSION` stamped into the script and report matching the baked release. With no stamp, `install.sh` refuses unless `--allow-unverified-source` is passed and `upgrade.sh` refuses; under `--dry-run` both warn and continue.
 
@@ -190,7 +191,7 @@ The statements name each image as it is published, in every registry the release
 
 ### Terraform providers on a restricted network
 
-The bundle carries the Terraform modules and the kube-agents chart, which `terraform/examples/full-install` reads from local paths. Three things still come from the internet during `terraform init` and `terraform apply`: the providers, from `registry.terraform.io`; the cert-manager chart, from `https://charts.jetstack.io`; and the container images. Point the images at your registry as [Private / custom registry](/kube-agents/deploy/docker-images/#private--custom-registry) describes. For cert-manager, either allow that one host or set `enable_cert_manager = false` and install cert-manager from your mirror before the apply, since the operator's webhooks need it serving; the [full-install README](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install#installing-from-a-mirrored-registry) has the details.
+The bundle carries the Terraform modules and the kube-agents chart, which `terraform/examples/full-install` reads from local paths. Three things still come from the internet during `terraform init` and `terraform apply`: the providers, from `registry.terraform.io`; the cert-manager chart, from `https://charts.jetstack.io`; and the container images. Point the images at your registry as [Private / custom registry](/deploy/docker-images/#private--custom-registry) describes. For cert-manager, either allow that one host or set `enable_cert_manager = false` and install cert-manager from your mirror before the apply, since the operator's webhooks need it serving; the [full-install README](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install#installing-from-a-mirrored-registry) has the details.
 
 For the providers, build a mirror on a connected machine, from the same release's `terraform/examples/full-install`, with the same Terraform you will run the install with:
 
@@ -214,7 +215,7 @@ provider_installation {
 }
 ```
 
-To serve the mirror over HTTPS, use `network_mirror { url = "https://mirror.example.com/providers/" }` in place of `filesystem_mirror`. HashiCorp's [provider installation](https://developer.hashicorp.com/terraform/cli/config/config-file#provider-installation) reference has both forms. The Terraform version the configurations need is on [Prerequisites](/kube-agents/install/prerequisites/).
+To serve the mirror over HTTPS, use `network_mirror { url = "https://mirror.example.com/providers/" }` in place of `filesystem_mirror`. HashiCorp's [provider installation](https://developer.hashicorp.com/terraform/cli/config/config-file#provider-installation) reference has both forms. The Terraform version the configurations need is on [Prerequisites](/install/prerequisites/).
 
 ## Helm chart versioning
 

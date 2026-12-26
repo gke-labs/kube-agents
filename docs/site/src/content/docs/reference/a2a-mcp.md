@@ -15,13 +15,13 @@ Unless the operator runs with `A2A_MCP_DOOR=false`, it renders beside the consol
 - `<name>-a2a-mcp-netpol`: a deny-all ingress NetworkPolicy on that pod, so the only way in is `kubectl port-forward`;
 - `<name>-a2a-mcp-token`: a Secret holding the bearer token callers present, minted once by the operator.
 
-Set `operator.mcpServer.enabled: false` in the chart to turn it off. An `A2A_MCP_DOOR` entry in `operator.extraEnv`, as [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) describes, also works and wins: empty leaves it on, boolean spellings are parsed, and any other value keeps it off. Turning it off removes all of those objects, the token included. If a ServiceAccount or Secret of those names already exists and the `PlatformAgent` does not own it, the server is not rendered and the resource carries the `A2AMCPServer` condition ([status conditions](/kube-agents/operator/platformagent-crd/#status)).
+Set `operator.mcpServer.enabled: false` in the chart to turn it off. An `A2A_MCP_DOOR` entry in `operator.extraEnv`, as [Operator settings](/install/quickstart-gke/#operator-settings) describes, also works and wins: empty leaves it on, boolean spellings are parsed, and any other value keeps it off. Turning it off removes all of those objects, the token included. If a ServiceAccount or Secret of those names already exists and the `PlatformAgent` does not own it, the server is not rendered and the resource carries the `A2AMCPServer` condition ([status conditions](/operator/platformagent-crd/#status)).
 
-Its pod adds one to the namespace's session pod quota while enabled, and the chart's quota check counts it with the standing pods ([Prerequisites](/kube-agents/install/prerequisites/)).
+Its pod adds one to the namespace's session pod quota while enabled, and the chart's quota check counts it with the standing pods ([Prerequisites](/install/prerequisites/)).
 
 ## Connecting a client
 
-To connect Claude Code, Antigravity or another local MCP host through the workstation bridge, which reads the token and opens the port-forward itself, follow [Using kube-agents over MCP](/kube-agents/install/mcp/). A client that talks to the server directly connects as below.
+To connect Claude Code, Antigravity or another local MCP host through the workstation bridge, which reads the token and opens the port-forward itself, follow [Using kube-agents over MCP](/install/mcp/). A client that talks to the server directly connects as below.
 
 Forward the Service, and read the token into your client's configuration without printing it, for example into an environment variable the client reads:
 
@@ -49,7 +49,7 @@ A step's gateway notices also carry what the gateway has since written about the
 
 A plain `get` of such a task that is still waiting adds its line, quoted, on every call. A plain `get` of a task with nothing on its stream yet answers in plain text with the line quoted. Its header says **queued** for a ⏳ line and **not started** for a ⚠️ one. A streamed `get` of a task whose turn was sent streamed answers with a step, which carries the line once per edit. A streamed `get` of any other task with nothing on its stream answers as a plain `get` does. A working or done line repeats the steps and isn't shown.
 
-A delegated profile task's line is kept too, and a `get` of that task shows it the same way; the turn's steps don't, since the turn doesn't follow a profile child.
+A delegated profile task's line is kept too, and a `get` of that task shows it the same way. A turn's steps also show a waiting child's or grandchild's line once per edit, prefixed with the profile it runs on, and a later notice that names one of them. The line names the task that delegated it, which is how the turn finds it.
 
 A streamed `get` can re-read a finished turn that delegated, outside the stream that sent it. With no live watch of its chain, it settles at once. It returns the root's own answer and a note that the delegated tasks were not followed.
 
@@ -71,7 +71,7 @@ To rotate the token, write a new value into the Secret. The server reads the mou
 | `manage_session`    | Keeps the names of this server's conversations and sends the console's control turns: `list`, `new` and `delete` manage the names, and `session_on`, `session_off` and `help` send `/session`, `/session off` or `help` on a conversation and return the answer ([Conversations](#conversations)).                                                                                                                                                                  |
 | `poll_events`       | Reads the card reports the gateway posted to a conversation since a cursor, and the results of delegated chains whose answer a turn didn't return, waiting up to 60 s for a new one. `send_message` gathers a turn's card reports itself; this is for reports and answers that come later.                                                                                                                                                                          |
 
-A message sent through `send_message` reaches the A2A gateway through its console door. The Planning Agent answers it or files kanban cards as for any chat message ([Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway)). Everything `inspect_pr` returns that a pull request's authors wrote is shown as data: fenced, capped on line boundaries with a count of what was cut, and introduced by a line saying it is the authors' content.
+A message sent through `send_message` reaches the A2A gateway through its console door. The Planning Agent answers it or files kanban cards as for any chat message ([Conversations through the A2A gateway](/concepts/chatops/#conversations-through-the-a2a-gateway)). Everything `inspect_pr` returns that a pull request's authors wrote is shown as data: fenced, capped on line boundaries with a count of what was cut, and introduced by a line saying it is the authors' content.
 
 ### Sending a turn to an AgentProfile
 
@@ -101,7 +101,7 @@ Names are the server's own memory, and every caller shares them, since all calle
 - `list` shows the named conversations, most recently used first, with token, description and last use; up to 50 are listed and the rest counted.
 - `new` creates a name, with an optional description of at most 200 characters, and refuses a name already in use.
 - `delete` forgets a name, given as the name or as the conversation's token. The conversation's history stays on the bus, and a session pod for it idles out on its own; to end one now, stop its running task and send `session_off` first.
-- `session_on`, `session_off` and `help` send `/session`, `/session off` or `help` on the conversation, exactly as `send_message` would, and return the answer. The first two are the gateway's commands ([`/session`](/kube-agents/concepts/chatops/#session)); `help` is a message to the agent, so it waits for a running turn to end first.
+- `session_on`, `session_off` and `help` send `/session`, `/session off` or `help` on the conversation, exactly as `send_message` would, and return the answer. The first two are the gateway's commands ([`/session`](/concepts/chatops/#session)); `help` is a message to the agent, so it waits for a running turn to end first.
 
 The original client's `switch`, `debug_on`, `debug_off`, `transcript`, `clear_killed` and `status` are not offered; a call to one is answered with an error that says why, and `task_control` `get` reads a task's progress meanwhile.
 

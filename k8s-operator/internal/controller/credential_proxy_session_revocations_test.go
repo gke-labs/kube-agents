@@ -87,18 +87,18 @@ func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 	agent := identityTestAgent()
 	var found []a2aIdentity
 	for _, id := range a2aIdentities(agent) {
-		if id.user == a2aSessionRevocationsUser {
+		if id.user == a2aBrokerBusUser {
 			found = append(found, id)
 		}
 	}
 	if len(found) != 1 {
-		t.Fatalf("%d session-revocations principals rendered, want 1", len(found))
+		t.Fatalf("%d broker principals rendered, want 1", len(found))
 	}
 	id := found[0]
 	switch {
 	case !slices.Equal(id.subscribe, []string{a2aSessionTurnEndSubject, "credential.schedule.reply.>"}):
 		t.Errorf("subscribe %q, want only %q and the schedule answers", id.subscribe, a2aSessionTurnEndSubject)
-	case !slices.Equal(id.publish, []string{"credential.schedule.ask.*", "_INBOX.session-revocations.>"}):
+	case !slices.Equal(id.publish, []string{"credential.schedule.ask.*", "_INBOX.broker.>"}):
 		t.Errorf("publish %q, want only the schedule asks and its own inbox", id.publish)
 	case len(id.denyPublish) != 0:
 		t.Errorf("publish deny %q, want none: the allow is the whole surface", id.denyPublish)
@@ -124,7 +124,7 @@ func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range doc.Identities {
-		if e.User != a2aSessionRevocationsUser {
+		if e.User != a2aBrokerBusUser {
 			continue
 		}
 		if !slices.Equal(e.Grants.Subscribe, id.subscribe) || !slices.Equal(e.Grants.Publish, id.publish) ||
@@ -133,7 +133,7 @@ func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 		}
 		return
 	}
-	t.Fatal("the map carries no session-revocations entry")
+	t.Fatal("the map carries no broker entry")
 }
 
 // An override of the broker's ServiceAccount that names another principal's
@@ -143,7 +143,7 @@ func TestACollidingBrokerServiceAccountLeavesTheRevocationEntryOut(t *testing.T)
 	for _, sa := range []string{a2aVerifierName(agent), a2aSessionServiceAccountName(agent), webConsoleServiceAccountName(agent), "default"} {
 		agent.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: sa}
 		for _, id := range a2aIdentities(agent) {
-			if id.user == a2aSessionRevocationsUser {
+			if id.user == a2aBrokerBusUser {
 				t.Errorf("broker on %q: the revocation entry is rendered", sa)
 			}
 		}
@@ -199,7 +199,7 @@ func confPublish(block string) (allow, deny []string, unrestricted bool) {
 // callout suite runs against (profiles, dispatcher, bus migration). Narrowed
 // entries carry no grants here; what the callout derives for them is
 // measured on a live server in a2a/authcallout
-// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal).
+// (TestOnlyTheGatewayReachesTheBrokerPrincipal).
 //
 // sys is the one static user with no publish list, which the server reads as
 // unrestricted within its account, $SYS. Its publishes cannot reach the
@@ -295,7 +295,7 @@ func TestOnlyTheGatewayMayPublishSessionTurnEnds(t *testing.T) {
 	for name, ids := range maps {
 		sawRevocations := false
 		for _, e := range ids {
-			if e.User == a2aSessionRevocationsUser {
+			if e.User == a2aBrokerBusUser {
 				sawRevocations = true
 			}
 			if e.Narrowing == "" && len(e.Grants.Publish) == 0 {
@@ -315,7 +315,7 @@ func TestOnlyTheGatewayMayPublishSessionTurnEnds(t *testing.T) {
 		// The migration's freeze admits its own principals alone, so its
 		// fixture is the one map without the entry.
 		if !sawRevocations && !strings.Contains(name, "migration") {
-			t.Errorf("%s carries no session-revocations entry", name)
+			t.Errorf("%s carries no broker entry", name)
 		}
 	}
 }
@@ -348,13 +348,13 @@ func TestTheBrokerPresentsTheTokenTheRevocationPrincipalIsKeyedOn(t *testing.T) 
 	spec := dep.Spec.Template.Spec
 	var identity *a2aIdentity
 	for _, id := range a2aIdentities(agent) {
-		if id.user == a2aSessionRevocationsUser {
+		if id.user == a2aBrokerBusUser {
 			cp := id
 			identity = &cp
 		}
 	}
 	if identity == nil {
-		t.Fatal("no session-revocations principal")
+		t.Fatal("no broker principal")
 	}
 	if want := a2aServiceAccountName(agent.Namespace, spec.ServiceAccountName); identity.serviceAccount != want {
 		t.Errorf("the principal is keyed on %q; the broker pod presents %q", identity.serviceAccount, want)
@@ -390,6 +390,27 @@ func TestTheBrokerPresentsTheTokenTheRevocationPrincipalIsKeyedOn(t *testing.T) 
 	if v, _ := revocationEnv(c, a2aNATSCAFileEnv); v != a2aNATSCAFile() {
 		t.Errorf("NATS_CA_FILE = %q, want %q", v, a2aNATSCAFile())
 	}
+	// The inbox owner the revocation process reads (sessionrevoke.InboxOwner)
+	// is the identity's user, from the same constant (#9149).
+	if v, _ := revocationEnv(c, a2aBusUserEnv); v != identity.user || v != "broker" {
+		t.Errorf("%s = %q, want the identity's user %q, broker", a2aBusUserEnv, v, identity.user)
+	}
+	doc, err := renderA2AAuthMap(agent, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inMap := false
+	for _, e := range doc.Identities {
+		if e.ServiceAccount == identity.serviceAccount {
+			if v, _ := revocationEnv(c, a2aBusUserEnv); e.User != v {
+				t.Errorf("the map's entry on the broker's ServiceAccount is %q; the broker's %s is %q", e.User, a2aBusUserEnv, v)
+			}
+			inMap = true
+		}
+	}
+	if !inMap {
+		t.Error("the map carries no entry on the broker's ServiceAccount")
+	}
 	// The check socket is in the container's own runtime emptyDir, which no
 	// other container in the pod mounts.
 	if len(spec.Containers) != 1 {
@@ -418,7 +439,7 @@ func TestTheBrokerPresentsTheTokenTheRevocationPrincipalIsKeyedOn(t *testing.T) 
 				t.Errorf("the exec tier keeps mount %s", m.Name)
 			}
 		}
-		for _, name := range []string{credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aNATSCAFileEnv} {
+		for _, name := range []string{credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aNATSCAFileEnv, a2aBusUserEnv} {
 			if _, ok := revocationEnv(c, name); ok {
 				t.Errorf("the exec tier keeps %s", name)
 			}
@@ -436,7 +457,7 @@ func TestTheBrokerRunsNoRevocationProcessWithoutSessionCredentials(t *testing.T)
 			t.Error("a bus token is projected with no session-signing key")
 		}
 	}
-	for _, name := range []string{credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aNATSCAFileEnv} {
+	for _, name := range []string{credentialProxySessionRevocationsEnvVar, credentialProxyNATSURLEnvVar, a2aNATSCAFileEnv, a2aBusUserEnv} {
 		if _, ok := revocationEnv(spec.Containers[0], name); ok {
 			t.Errorf("%s is rendered with no session-signing key", name)
 		}

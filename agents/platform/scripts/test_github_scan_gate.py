@@ -22,9 +22,11 @@ buys it back. If a raising sweep could abort the loop, the consolidation would
 have traded a token saving for a single point of failure.
 """
 
+import contextlib
 import importlib
 import inspect
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -33,7 +35,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -281,6 +283,17 @@ class CardBucketTest(unittest.TestCase):
         self.assertTrue(card.idempotency_key.endswith(expected))
 
 
+class IssueCardBodyTest(unittest.TestCase):
+    """The card names one issue and its worker claims that one (#10030)."""
+
+    def test_the_body_claims_the_named_issue_and_never_polls(self):
+        body = gate._issue_card({"status": "FOUND", "repository": "o/r", "issue_number": 7, "title": "t"}).body
+        self.assertIn("resolver.py claim --repo o/r --issue 7", body)
+        self.assertIn("Don't run `poll`", body)
+        self.assertIn("NOT_FREE", body)
+        self.assertNotIn("Re-run the poll", body)
+
+
 class IssueCardTitleTest(unittest.TestCase):
     """The card title is human-facing, so it takes the resolver's plain title.
 
@@ -430,23 +443,881 @@ class RunResolverPollTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gate.run_resolver_poll()
 
-    def test_timeout_scales_linearly_with_managed_repositories(self):
+    def test_the_poll_walks_under_one_time_limit_whatever_the_number_of_repositories(self):
         payload = {"status": "NO_ISSUES"}
-        test_cases = [
-            ("single repo", ["org/r1"], 300),
-            ("multiple repos", ["org/r1", "org/r2", "org/r3"], 900),
-            ("empty repos defaults to 1", [], 300),
-        ]
-        for desc, repos, expected_timeout in test_cases:
+        for desc, repos in (("one", ["org/r1"]), ("three", ["org/r1", "org/r2", "org/r3"]), ("none", [])):
             with self.subTest(desc=desc):
                 with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
-                     mock.patch("gitops_workspace.get_managed_repos", return_value=repos), \
+                     mock.patch(
+                         "gitops_workspace.get_managed_repos", side_effect=AssertionError("the list is not read here")
+                     ), \
                      mock.patch.object(
                          subprocess, "run", return_value=_completed(json.dumps(payload), 0)
                      ) as mock_run:
                     gate.run_resolver_poll()
                     mock_run.assert_called_once()
-                    self.assertEqual(mock_run.call_args.kwargs.get("timeout"), expected_timeout)
+                    self.assertEqual(mock_run.call_args.kwargs.get("timeout"), gate.RESOLVER_TIMEOUT_S)
+                    self.assertEqual(
+                        mock_run.call_args.args[0][2:], ["poll", "--walk", "--run-seconds", "480"]
+                    )
+        self.assertEqual(gate.RESOLVER_TIMEOUT_S, 480 + 60 + 45)
+
+    def test_the_saved_repository_is_handed_to_the_poll(self):
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("gitlab.com/group/sub/project")
+        self.assertEqual(
+            mock_run.call_args.args[0][2:],
+            ["poll", "--walk", "--run-seconds", "480", "--after=gitlab.com/group/sub/project"],
+        )
+
+    def test_a_saved_name_that_looks_like_an_option_is_still_one_argument_to_the_resolver(self):
+        import argparse
+
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        for after in ("--walk", "-x/-y", "--run-seconds=1", "a b/c"):
+            with self.subTest(after=after):
+                with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+                     mock.patch.object(
+                         subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+                     ) as mock_run:
+                    gate.run_resolver_poll(after)
+                argv = mock_run.call_args.args[0][2:]
+                seen = []
+                with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+                     mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+                     mock.patch.object(resolver, "handle_poll", seen.append):
+                    resolver.main()
+                self.assertEqual(
+                    seen,
+                    [argparse.Namespace(subcommand="poll", walk=True, after=after, behind="", turn="", unfinished="", large="", run_seconds=480)],
+                )
+                # And the hop is still sized by the gate's limit, not by the saved name.
+                self.assertEqual(resolver._forward_timeout(seen[0]), 480 + resolver.POLL_FINISH_SECONDS)
+
+
+    def test_the_quotas_left_behind_are_handed_to_the_poll_as_one_argument_it_reads_back(self):
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        behind = {"--walk": ["--walk/a b", "-x/-y"], "acme": ["acme/r03", "beta/r06"]}
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("beta/r06", behind)
+        argv = mock_run.call_args.args[0][2:]
+        self.assertEqual(len(argv), 6)
+        seen = []
+        with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+             mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+             mock.patch.object(resolver, "handle_poll", seen.append):
+            resolver.main()
+        self.assertEqual(seen[0].after, "beta/r06")
+        self.assertEqual(resolver._saved_behind(seen[0].behind, {"--walk", "acme"}), behind)
+        self.assertEqual(seen[0].turn, "")
+
+    def test_the_repositories_left_unfinished_are_handed_to_the_poll_as_one_argument(self):
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        unfinished = ["--walk", "a b/c", "git.corp.example/x/y"]
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("beta/r06", None, "", unfinished)
+        argv = mock_run.call_args.args[0][2:]
+        self.assertEqual(argv[-1], "--unfinished=" + json.dumps(unfinished))
+        seen = []
+        with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+             mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+             mock.patch.object(resolver, "handle_poll", seen.append):
+            resolver.main()
+        self.assertEqual((seen[0].after, resolver._saved_unfinished(seen[0].unfinished)), ("beta/r06", unfinished))
+        # The two bounds are one number, and so are the two names of the field.
+        self.assertEqual(gate.STATE_UNFINISHED_MOST, resolver.POLL_UNFINISHED_MOST)
+        self.assertEqual(gate.WALK_UNFINISHED_FIELD, resolver.WALK_UNFINISHED_FIELD)
+        self.assertEqual(gate.RESOLVER_UNFINISHED_FLAG, resolver.WALK_UNFINISHED_FLAG)
+
+    def test_the_quota_whose_turn_it_is_is_handed_to_the_poll_as_one_argument(self):
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        behind = {"acme": ["acme/r03", "beta/r06"], "git.corp.example/b": ["git.corp.example/b/r1", "beta/r06"]}
+        for turn in ("git.corp.example/b", "--walk", "a b"):
+            with self.subTest(turn=turn):
+                with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+                     mock.patch.object(
+                         subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+                     ) as mock_run:
+                    gate.run_resolver_poll("beta/r06", behind, turn)
+                argv = mock_run.call_args.args[0][2:]
+                self.assertEqual(argv[-1], f"--turn={turn}")
+                seen = []
+                with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+                     mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+                     mock.patch.object(resolver, "handle_poll", seen.append):
+                    resolver.main()
+                self.assertEqual((seen[0].after, seen[0].turn), ("beta/r06", turn))
+        # With no quota left behind there is no turn to hand over.
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(
+                 subprocess, "run", return_value=_completed(json.dumps({"status": "NO_ISSUES"}), 0)
+             ) as mock_run:
+            gate.run_resolver_poll("beta/r06", None, "acme")
+        self.assertEqual(mock_run.call_args.args[0][2:], ["poll", "--walk", "--run-seconds", "480", "--after=beta/r06"])
+        self.assertEqual(resolver._forward_timeout(seen[0]), 480 + resolver.POLL_FINISH_SECONDS)
+
+    # -- a resolver in the sandbox one release older than this file -----------------
+
+    OLD_RESOLVER_REFUSAL = (
+        "usage: resolver.py [-h] {poll,claim,transition} ...\n"
+        "resolver.py: error: unrecognized arguments: --walk --run-seconds 480 --after=acme/r01\n"
+    )
+    # The gate's one line for it, true whichever argument was refused.
+    FELL_BACK = (
+        "github_scan_gate: the resolver in the sandbox refused an argument of the walking poll; "
+        "running its plain poll for this run\n"
+    )
+
+    def test_a_resolver_that_cannot_walk_is_asked_for_its_plain_poll(self):
+        answers = [
+            _completed("", 2, self.OLD_RESOLVER_REFUSAL),
+            _completed(json.dumps({"status": "FOUND", "issue_number": 7, "repository": "acme/r01"}), 0),
+        ]
+        err = io.StringIO()
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r01", "acme/r02", "acme/r03"]), \
+             mock.patch.object(subprocess, "run", side_effect=answers) as mock_run, \
+             contextlib.redirect_stderr(err):
+            payload = gate.run_resolver_poll("acme/r01")
+        self.assertEqual(payload["status"], "FOUND")
+        self.assertEqual([call.args[0][2:] for call in mock_run.call_args_list][1], ["poll"])
+        # The plain poll has no limit of its own: this job waits as it did before the walk.
+        self.assertEqual(mock_run.call_args_list[1].kwargs["timeout"], 3 * 300)
+        self.assertEqual(err.getvalue(), self.FELL_BACK)
+
+    def test_a_resolver_that_walks_and_refuses_a_newer_argument_is_asked_for_its_plain_poll(self):
+        """One that knows the walk and not `--large`: the same fall-back, and a line that is true of it."""
+        refusal = (
+            "usage: resolver.py [-h] {poll,claim,transition} ...\n"
+            'resolver.py: error: unrecognized arguments: --large={"acme/r02": 3}\n'
+        )
+        answers = [_completed("", 2, refusal), _completed(json.dumps({"status": "NO_ISSUES"}), 0)]
+        err = io.StringIO()
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r01", "acme/r02"]), \
+             mock.patch.object(subprocess, "run", side_effect=answers) as mock_run, \
+             contextlib.redirect_stderr(err):
+            payload = gate.run_resolver_poll("acme/r01", large={"acme/r02": 3})
+        self.assertEqual(payload, {"status": "NO_ISSUES"})
+        first, second = (call.args[0][2:] for call in mock_run.call_args_list)
+        self.assertEqual(first[-1], '--large={"acme/r02": 3}')
+        self.assertEqual(second, ["poll"])
+        # The line names no repository and none of the refused argument's value.
+        self.assertEqual(err.getvalue(), self.FELL_BACK)
+
+    def test_any_other_failure_of_the_walking_poll_is_not_retried(self):
+        for desc, answer in (
+            ("another usage error", _completed("", 2, "resolver.py: error: argument --run-seconds: invalid int value")),
+            ("exit 1", _completed("", 1, "unrecognized arguments in a traceback")),
+            ("an answer", _completed(json.dumps({"status": "NO_ISSUES"}), 2, "unrecognized arguments")),
+        ):
+            with self.subTest(desc=desc):
+                with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+                     mock.patch.object(subprocess, "run", return_value=answer) as mock_run, \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        gate.run_resolver_poll()
+                    except RuntimeError:
+                        pass
+                mock_run.assert_called_once()
+
+
+def _walk(after="", seen=0, stopped="", held_at="", finished=None, behind=None):
+    """The `walk` part of a poll's answer."""
+    return {
+        "after": after,
+        "behind": behind or {},
+        "finished": seen if finished is None else finished,
+        "seen": seen,
+        "of": 3,
+        "stopped": stopped,
+        "held_at": held_at,
+    }
+
+
+HELD_NOTICE_GITHUB = (
+    "⚠️ **The issue resolver is paused:** GitHub's request allowance is low, so new issues are "
+    "waiting. It resumes by itself when the allowance recovers."
+)
+
+
+class IssuePollWalkTest(unittest.TestCase):
+    """The gate's side of the walking poll: the saved position and the pause notice."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        env = mock.patch.dict("os.environ", {"HERMES_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.state_file = self.home / gate.ISSUE_POLL_STATE
+        self.now = 1_800_000_000.0
+
+    def sweep(self, payload, minutes=0, dry_run=False):
+        """One tick `minutes` after the first, answering `payload`; (result, the `after` handed over)."""
+        with mock.patch.object(gate, "run_resolver_poll", return_value=payload) as poll, \
+             mock.patch.object(gate.time, "time", return_value=self.now + 60 * minutes):
+            result = gate.sweep_issues(dry_run=dry_run)
+        return result, poll.call_args.args[0]
+
+    def saved(self):
+        return json.loads(self.state_file.read_text(encoding="utf-8"))
+
+    def held_every_run(self, payload, until, start=0):
+        """`payload` every ten minutes from `start` to `until`; the last tick's result."""
+        for minutes in range(start, until + 1, 10):
+            result, _ = self.sweep(payload, minutes=minutes)
+        return result
+
+    HELD = {"status": "NO_ISSUES", "walk": _walk(after="o/a", stopped="held", held_at="o/b")}
+    CLEAN = {"status": "NO_ISSUES", "walk": _walk(after="o/c", seen=3)}
+
+    # -- the position ---------------------------------------------------------
+
+    def test_a_first_run_starts_at_the_beginning_and_saves_where_it_stopped(self):
+        result, after = self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, stopped="time")})
+        self.assertEqual(after, "")
+        self.assertEqual((result.cards, result.warnings), ([], []))
+        self.assertEqual(self.saved(), {"after": "o/b"})
+
+    def test_the_next_run_continues_after_the_saved_repository(self):
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, stopped="time")})
+        _, after = self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=2)}, minutes=10)
+        self.assertEqual(after, "o/b")
+        self.assertEqual(self.saved(), {"after": "o/a"})
+
+    def test_a_found_issue_files_its_card_and_moves_the_position(self):
+        payload = {
+            "status": "FOUND",
+            "repository": "o/b",
+            "issue_number": 7,
+            "title_plain": "broken",
+            "walk": _walk(after="o/b", seen=2, stopped="held", held_at="o/c"),
+        }
+        result, _ = self.sweep(payload)
+        self.assertEqual(len(result.cards), 1)
+        self.assertEqual(result.warnings, [])
+        result.settle(True)
+        self.assertEqual(self.saved(), {"after": "o/b"})
+
+    def test_a_missing_or_unreadable_position_starts_at_the_beginning(self):
+        self.state_file.parent.mkdir(parents=True)
+        contents = (
+            "",
+            "{",
+            "null",
+            "[]",
+            '"o/a"',
+            "{}",
+            '{"after": 7}',
+            '{"after": ""}',
+            '{"after": ["o/a"]}',
+            '{"after": "o/a\\nb"}',
+            json.dumps({"after": "o/" + "a" * 600}),
+            "\x00\x01 not json",
+        )
+        for text in contents:
+            with self.subTest(text=text[:20]):
+                self.state_file.write_text(text, encoding="utf-8")
+                _, after = self.sweep({"status": "NO_ISSUES"})
+                self.assertEqual(after, "")
+        self.state_file.unlink()
+        self.state_file.mkdir()
+        _, after = self.sweep(self.CLEAN)
+        self.assertEqual(after, "")
+
+    def test_a_corrupt_position_is_replaced_by_the_next_run_s(self):
+        self.state_file.parent.mkdir(parents=True)
+        self.state_file.write_text("{not json", encoding="utf-8")
+        self.sweep(self.CLEAN)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_pause_recorded_with_a_broken_time_is_no_pause(self):
+        self.state_file.parent.mkdir(parents=True)
+        for since in ("yesterday", -5, 0, True, None, [1]):
+            with self.subTest(since=since):
+                self.state_file.write_text(
+                    json.dumps({"after": "o/a", "held_since": since, "held_posted": True}), encoding="utf-8"
+                )
+                result, after = self.sweep(self.HELD)
+                self.assertEqual((after, result.warnings), ("o/a", []))
+                self.assertEqual(
+                    self.saved(),
+                    {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False},
+                )
+
+    def test_a_pause_recorded_with_a_time_no_clock_gives_is_no_pause(self):
+        """A whole number too large for a float, an infinite one, and one past any date the gate could write."""
+        self.state_file.parent.mkdir(parents=True)
+        long_ago = self.now - 2 * gate.POLL_HELD_NOTICE_AFTER_S
+        for since in ("1" + "0" * 400, "Infinity", "1e309", "NaN", str(gate.STATE_TIME_MOST + 1)):
+            with self.subTest(since=since[:12]):
+                self.state_file.write_text(
+                    '{"after": "o/a", "held_since": %s, "held_posted": true}' % since, encoding="utf-8"
+                )
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+                result, after = self.sweep(self.HELD)
+                self.assertEqual((after, result.warnings), ("o/a", []))
+                self.assertEqual(
+                    self.saved(),
+                    {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False},
+                )
+        for last in ("1" + "0" * 400, "Infinity", str(gate.STATE_TIME_MOST + 1)):
+            with self.subTest(last=last[:12]):
+                self.state_file.write_text(
+                    '{"after": "o/a", "held_since": %r, "held_last": %s, "held_posted": false}' % (long_ago, last),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    gate._load_issue_poll_state(), {"after": "o/a", "held_since": long_ago, "held_posted": False}
+                )
+                # With no time of a last stopped run, the gap since the pause began starts the hour again.
+                result, _ = self.sweep(self.HELD)
+                self.assertEqual(result.warnings, [])
+                self.assertEqual(self.saved()["held_since"], self.now)
+
+    def test_a_clock_set_back_during_a_pause_starts_the_hour_again(self):
+        self.state_file.parent.mkdir(parents=True)
+        ahead = self.now + 3600
+        long_ago = self.now - 2 * gate.POLL_HELD_NOTICE_AFTER_S
+        for since, last in ((ahead, ahead), (long_ago, ahead)):
+            with self.subTest(since=since, last=last):
+                self.state_file.write_text(
+                    json.dumps({"after": "o/a", "held_since": since, "held_last": last, "held_posted": False}),
+                    encoding="utf-8",
+                )
+                # No notice at once, and the pause counts from this run.
+                result, _ = self.sweep(self.HELD)
+                self.assertEqual(result.warnings, [])
+                self.assertEqual(
+                    self.saved(),
+                    {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False},
+                )
+                # So the notice comes once the hour has passed, and not never.
+                result = self.held_every_run(self.HELD, start=10, until=70)
+                self.assertEqual(len(result.warnings), 1)
+
+    def test_an_answer_with_no_walk_leaves_the_position_and_a_pause_alone(self):
+        self.sweep(self.HELD)
+        before = self.saved()
+        for payload in (
+            {"status": "ERROR", "reason": "SANDBOX_UNREACHABLE"},
+            {"status": "NOT_CONFIGURED"},
+            {"status": "NO_ISSUES"},
+            {"status": "NO_ISSUES", "walk": "o/z"},
+            {"status": "NO_ISSUES", "walk": None},
+        ):
+            with self.subTest(payload=payload):
+                _, after = self.sweep(payload, minutes=10)
+                self.assertEqual(after, "o/a")
+                self.assertEqual(self.saved(), before)
+
+    def test_a_walk_that_names_no_usable_repository_keeps_the_saved_one(self):
+        self.sweep(self.CLEAN)
+        for after in ("", None, 7, "o/" + "a" * 600, "o/a\nb"):
+            with self.subTest(after=after):
+                self.sweep({"status": "NO_ISSUES", "walk": {**_walk(seen=1), "after": after}})
+                self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_poll_that_raises_leaves_the_position(self):
+        self.sweep(self.CLEAN)
+        with mock.patch.object(gate, "run_resolver_poll", side_effect=RuntimeError("no output")):
+            with self.assertRaises(RuntimeError):
+                gate.sweep_issues()
+        self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_position_that_cannot_be_written_does_not_fail_the_sweep(self):
+        self.state_file.parent.mkdir(parents=True)
+        self.state_file.mkdir()
+        result, _ = self.sweep(self.CLEAN)
+        self.assertEqual((result.cards, result.warnings), ([], []))
+
+    def test_a_dry_run_saves_nothing(self):
+        self.sweep(self.CLEAN, dry_run=True)
+        self.assertFalse(self.state_file.exists())
+
+    def test_an_unchanged_position_is_not_rewritten(self):
+        self.sweep(self.CLEAN)
+        with mock.patch.object(gate, "_save_issue_poll_state") as save:
+            self.sweep(self.CLEAN, minutes=10)
+        save.assert_not_called()
+
+    # -- a card that was not filed --------------------------------------------
+
+    FOUND = {
+        "status": "FOUND",
+        "repository": "o/b",
+        "issue_number": 7,
+        "title_plain": "t",
+        "walk": _walk(after="o/e", seen=5, stopped="time", behind={"p": ["p/a", "p/z"]}),
+    }
+
+    def tick(self, payload, card_id="t_1", minutes=0):
+        """One run of the whole gate with only the issue sweep; the place the poll was handed."""
+        with mock.patch.dict(gate.SWEEPS, {"issues": gate.sweep_issues}, clear=True), \
+             mock.patch.object(gate, "SWEEP_ORDER", ("issues",)), \
+             mock.patch.dict("os.environ", {gate.SWEEPS_ENV: ""}), \
+             mock.patch.object(gate, "run_resolver_poll", return_value=payload) as poll, \
+             mock.patch.object(gate, "file_card", return_value=card_id) as file_card, \
+             mock.patch.object(gate.time, "time", return_value=self.now + 60 * minutes), \
+             redirect_stdout(io.StringIO()):
+            gate.main([])
+        self.assertEqual(file_card.call_count, 1 if payload["status"] == "FOUND" else 0)
+        return poll.call_args.args
+
+    def test_the_position_is_saved_once_the_card_is_filed_and_not_before(self):
+        result, _ = self.sweep(self.FOUND)
+        self.assertEqual(len(result.cards), 1)
+        self.assertFalse(self.state_file.exists())
+        result.settle(True)
+        self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}})
+
+    def test_a_card_that_was_not_filed_leaves_the_next_run_where_this_one_started(self):
+        self.tick({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=1, stopped="time")})
+        self.assertEqual(self.tick(self.FOUND, card_id=None, minutes=10)[0], "o/a")
+        self.assertEqual(self.saved(), {"after": "o/a", "unfiled": 1})
+        place = self.tick(self.FOUND, card_id="t_1", minutes=20)
+        self.assertEqual(place, ("o/a", None, "", None, None))
+        self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}})
+
+    def test_a_card_that_is_never_filed_does_not_hold_the_position_for_good(self):
+        self.tick({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=1, stopped="time")})
+        handed = [self.tick(self.FOUND, card_id=None, minutes=10 * run)[0] for run in range(1, 6)]
+        self.assertEqual(handed, ["o/a"] * (gate.POLL_UNFILED_RUNS_MOST + 1) + ["o/e"])
+        self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}, "unfiled": 1})
+
+    def test_a_run_with_no_card_ends_the_count_of_cards_not_filed(self):
+        self.tick(self.FOUND, card_id=None)
+        self.assertEqual(self.saved(), {"unfiled": 1})
+        self.tick(self.CLEAN, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+
+    def test_a_card_that_was_not_filed_keeps_what_the_run_learned_about_a_pause(self):
+        self.held_every_run(self.HELD, until=20)
+        self.assertIn("held_since", self.saved())
+        self.tick(self.FOUND, card_id=None, minutes=30)
+        self.assertEqual(self.saved(), {"after": "o/a", "unfiled": 1})
+
+    def test_a_card_that_cannot_be_made_is_a_card_not_filed(self):
+        self.sweep(self.CLEAN)
+        with mock.patch.object(gate, "_issue_card", side_effect=KeyError("issue_number")):
+            with self.assertRaises(KeyError):
+                self.sweep(self.FOUND, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/c", "unfiled": 1})
+
+    def test_a_dry_run_that_finds_an_issue_saves_nothing(self):
+        result, _ = self.sweep(self.FOUND, dry_run=True)
+        result.settle(True)
+        result.settle(False)
+        self.assertFalse(self.state_file.exists())
+
+    def test_a_saved_count_that_is_not_one_the_gate_wrote_is_ignored(self):
+        for unfiled in (0, -1, True, "2", 1.0, gate.POLL_UNFILED_RUNS_MOST + 1, None):
+            with self.subTest(unfiled=unfiled):
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                self.state_file.write_text(json.dumps({"after": "o/a", "unfiled": unfiled}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+
+    # -- the pause notice -----------------------------------------------------
+
+    def test_a_held_run_is_quiet(self):
+        result, _ = self.sweep(self.HELD)
+        self.assertEqual((result.cards, result.warnings), ([], []))
+        self.assertEqual(
+            self.saved(), {"after": "o/a", "held_since": self.now, "held_last": self.now, "held_posted": False}
+        )
+
+    def test_no_notice_for_the_first_hour_then_exactly_one(self):
+        posted = {}
+        for minutes in range(0, 190, 10):
+            result, _ = self.sweep(self.HELD, minutes=minutes)
+            self.assertEqual(result.cards, [])
+            posted[minutes] = result.warnings
+        # Held from minute 0: nothing up to and including the hour, one notice
+        # at the first run past it, and nothing after for as long as it lasts.
+        self.assertEqual([minutes for minutes, lines in posted.items() if lines], [70])
+        self.assertEqual(posted[70], [HELD_NOTICE_GITHUB])
+        self.assertEqual(gate.POLL_HELD_NOTICE_AFTER_S, 3600)
+
+    def test_the_notice_names_the_forge_that_refused(self):
+        for held_at, forge_name in (
+            ("gitlab.com/group/project", "GitLab"),
+            ("owner/name", "GitHub"),
+            ("github.com/owner/name", "GitHub"),
+            ("", "GitHub"),
+        ):
+            with self.subTest(held_at=held_at):
+                self.state_file.unlink(missing_ok=True)
+                payload = {"status": "NO_ISSUES", "walk": _walk(stopped="held", held_at=held_at)}
+                result = self.held_every_run(payload, 70)
+                self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB.replace("GitHub", forge_name)])
+
+    def test_the_notice_is_one_plain_line_with_no_plumbing(self):
+        notice = gate.POLL_HELD_NOTICE.format(forge="GitHub")
+        self.assertEqual(notice, HELD_NOTICE_GITHUB)
+        self.assertNotIn("\n", notice)
+        for plumbing in ("FORGE_RATE_LIMITED", "retry_at", "priority", "broker", "poll", "resolver.py", "{", "`"):
+            with self.subTest(plumbing=plumbing):
+                self.assertNotIn(plumbing, notice)
+
+    def test_a_clean_run_ends_the_pause_and_the_next_one_waits_its_own_hour(self):
+        result = self.held_every_run(self.HELD, 70)
+        self.assertEqual(len(result.warnings), 1)
+        self.sweep(self.CLEAN, minutes=80)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+        # Held again from minute 90: quiet until more than an hour after that.
+        quiet = [self.sweep(self.HELD, minutes=minutes)[0].warnings for minutes in range(90, 160, 10)]
+        self.assertEqual(quiet, [[]] * len(quiet))
+        result, _ = self.sweep(self.HELD, minutes=160)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+
+    def test_a_pause_shorter_than_an_hour_posts_nothing_ever(self):
+        lines = []
+        for start in (0, 120, 240):
+            for minutes in range(start, start + 60, 10):
+                lines += self.sweep(self.HELD, minutes=minutes)[0].warnings
+            lines += self.sweep(self.CLEAN, minutes=start + 60)[0].warnings
+        self.assertEqual(lines, [])
+
+    def test_a_run_that_saw_a_repository_before_the_hold_ends_the_pause(self):
+        progressed = (
+            {"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=1, stopped="held", held_at="o/c")},
+            # Answered, though not in an unbroken run from the start.
+            {"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=2, finished=0, stopped="held", held_at="o/b")},
+            {"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, stopped="time")},
+        )
+        for payload in progressed:
+            with self.subTest(walk=payload["walk"]):
+                self.state_file.unlink(missing_ok=True)
+                self.sweep(self.HELD)
+                self.sweep(payload, minutes=50)
+                self.assertNotIn("held_since", self.saved())
+                result, _ = self.sweep(self.HELD, minutes=70)
+                self.assertEqual(result.warnings, [])
+
+    def test_an_older_resolver_s_plain_answer_posts_nothing_and_keeps_the_place(self):
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/b", seen=2, behind={"o": ["o/c", "o/b"]})})
+        saved = self.saved()
+        # What the fallback hands back: a plain poll's answer, with no walk in it.
+        result, _ = self.sweep({"status": "NO_ISSUES", "managed_repos": ["o/a"], "unreachable_repos": []}, minutes=10)
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(self.saved(), saved)
+
+    def test_the_quotas_left_behind_are_saved_and_handed_to_the_next_run(self):
+        behind = {"acme": ["acme/r03", "beta/r06"]}
+        walk = _walk(after="beta/r06", seen=7, stopped="held", held_at="acme/r03", behind=behind)
+        self.sweep({"status": "NO_ISSUES", "walk": walk})
+        self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "", None, None))
+        # A run that reports none left behind clears them.
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="beta/r06", seen=12)}, minutes=10)
+        self.assertEqual(self.saved(), {"after": "beta/r06"})
+
+    def test_the_quota_whose_turn_it_is_is_saved_and_handed_to_the_next_run(self):
+        behind = {"acme": ["acme/r03", "beta/r06"], "beta": ["beta/r01", "beta/r06"]}
+        walk = _walk(after="beta/r06", seen=2, stopped="time", held_at="acme/r03", behind=behind)
+        self.sweep({"status": "NO_ISSUES", "walk": {**walk, "turn": "beta"}})
+        self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind, "turn": "beta"})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "beta", None, None))
+        # A run that names no turn clears it; one that is no name is none.
+        for turn in (None, 7, "", "be\nta"):
+            with self.subTest(turn=turn):
+                self.sweep({"status": "NO_ISSUES", "walk": {**walk, "turn": "beta"}})
+                self.sweep({"status": "NO_ISSUES", "walk": walk if turn is None else {**walk, "turn": turn}}, minutes=10)
+                self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind})
+                self.state_file.write_text(json.dumps({"after": "o/a", "turn": turn}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+
+    def test_a_saved_place_no_run_could_have_written_is_no_place(self):
+        for behind in ("x", ["a"], {"o": "o/a"}, {"o": ["o/a"]}, {"o": ["o/a", 3]}, {"o": ["o/a", "o/b\n"]}, {"": ["o/a", "o/b"]}):
+            with self.subTest(behind=behind):
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                self.state_file.write_text(json.dumps({"after": "o/a", "behind": behind}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+        many = {f"q{index:02d}": ["o/a", "o/b"] for index in range(40)}
+        self.state_file.write_text(json.dumps({"behind": many}), encoding="utf-8")
+        self.assertEqual(len(gate._load_issue_poll_state()["behind"]), gate.STATE_BEHIND_MOST)
+
+    def test_one_quota_held_while_another_answers_is_no_pause(self):
+        """Two owners, one out of allowance for a day: the other's repositories answer every run."""
+        behind = {"acme": ["acme/r00", "beta/r06"]}
+        for minutes in range(0, 1440, 10):
+            walk = _walk(after="beta/r06", seen=7, stopped="held", held_at="acme/r00", behind=behind)
+            result, _ = self.sweep({"status": "NO_ISSUES", "walk": walk}, minutes=minutes)
+            self.assertEqual(result.warnings, [])
+
+    def test_a_run_the_rate_limit_answered_and_no_repository_did_is_a_pause_however_it_stopped(self):
+        held = {"status": "NO_ISSUES", "walk": _walk(after="o/a", stopped="time", held_at="o/b")}
+        result = self.held_every_run(held, 70)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+
+    def test_a_poll_that_holds_part_of_the_way_every_run_never_posts(self):
+        """A large list under a working budget: each run gets some way and is held."""
+        for minutes in range(0, 600, 10):
+            walk = _walk(after=f"o/r{minutes}", seen=40, stopped="held", held_at="o/next")
+            result, _ = self.sweep({"status": "NO_ISSUES", "walk": walk}, minutes=minutes)
+            self.assertEqual(result.warnings, [])
+
+    def test_a_fault_in_the_middle_of_a_pause_neither_ends_it_nor_resets_its_clock(self):
+        self.held_every_run(self.HELD, 20)
+        result, _ = self.sweep({"status": "ERROR", "reason": "SANDBOX_UNREACHABLE"}, minutes=30)
+        self.assertEqual(result.warnings, ["⚠️ **GitHub issue resolver is not running:** SANDBOX_UNREACHABLE"])
+        result = self.held_every_run(self.HELD, 60, start=40)
+        self.assertEqual(result.warnings, [])
+        result, _ = self.sweep(self.HELD, minutes=70)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+
+    def test_two_stopped_runs_far_apart_are_not_an_hour_of_stopped_runs(self):
+        """One stopped run, two hours in which the poll could not be asked, one more: no notice."""
+        self.sweep(self.HELD)
+        for minutes in range(10, 120, 10):
+            self.sweep({"status": "ERROR", "reason": "SANDBOX_UNREACHABLE"}, minutes=minutes)
+        result, _ = self.sweep(self.HELD, minutes=120)
+        self.assertEqual(result.warnings, [])
+        # The hour counts again from that run: stopped every run since, one notice past it.
+        posted = {m: self.sweep(self.HELD, minutes=m)[0].warnings for m in range(130, 220, 10)}
+        self.assertEqual([m for m, lines in posted.items() if lines], [190])
+        # Runs up to the gap apart are one stop; the constant is three ticks.
+        self.assertEqual(gate.POLL_HELD_RUN_GAP_S, 1800)
+
+    def test_stopped_runs_no_further_apart_than_the_gap_are_one_stop(self):
+        posted = {m: self.sweep(self.HELD, minutes=m)[0].warnings for m in range(0, 121, 30)}
+        self.assertEqual([m for m, lines in posted.items() if lines], [90])
+
+    def test_a_run_in_which_nothing_answered_and_nothing_was_held_neither_ends_the_pause_nor_posts_again(self):
+        """Every visit left unfinished: no repository answered, so the pause and its notice stand."""
+        unanswered = {"status": "NO_ISSUES", "walk": _walk(after="o/a", stopped="time")}
+        result = self.held_every_run(self.HELD, 70)
+        self.assertEqual(result.warnings, [HELD_NOTICE_GITHUB])
+        before = self.saved()
+        result, _ = self.sweep(unanswered, minutes=80)
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(self.saved(), before)
+        # Stopped every run for two more hours: nothing more.
+        lines = [self.sweep(self.HELD, minutes=m)[0].warnings for m in range(90, 220, 10)]
+        self.assertEqual(lines, [[]] * len(lines))
+        # Before any notice it does not start a pause either.
+        self.state_file.unlink()
+        self.sweep(unanswered)
+        self.assertEqual(self.saved(), {"after": "o/a"})
+
+    def test_the_repositories_left_unfinished_are_saved_and_handed_to_the_next_run(self):
+        walk = {**_walk(after="o/a", seen=4, stopped="time"), "unfinished": ["o/b", "git.corp.example/x/y"]}
+        self.sweep({"status": "NO_ISSUES", "walk": walk})
+        self.assertEqual(self.saved(), {"after": "o/a", "unfinished": ["o/b", "git.corp.example/x/y"]})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("o/a", None, "", ["o/b", "git.corp.example/x/y"], None))
+        # A run that reports none clears them; what is no list of names is none.
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/c", seen=3)}, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/c"})
+        for unfinished in ("o/b", {"o/b": 1}, [7], ["o/b\n"], [""], None):
+            with self.subTest(unfinished=unfinished):
+                self.state_file.write_text(json.dumps({"after": "o/a", "unfinished": unfinished}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+        self.state_file.write_text(json.dumps({"unfinished": [f"o/r{n}" for n in range(40)]}), encoding="utf-8")
+        self.assertEqual(len(gate._load_issue_poll_state()["unfinished"]), gate.STATE_UNFINISHED_MOST)
+
+    def test_the_repositories_listed_with_two_calls_are_saved_with_their_visits_and_handed_to_the_next_run(self):
+        large = {"git.corp.example/x/y": 0, "o/b": 4}
+        self.sweep({"status": "NO_ISSUES", "walk": {**_walk(after="o/a", seen=4), "large": large}})
+        self.assertEqual(self.saved(), {"after": "o/a", "large": large})
+        # The next run is handed each with its count, and what it reports is saved over them.
+        counted = {"git.corp.example/x/y": 1, "o/b": 5}
+        answer = {"status": "NO_ISSUES", "walk": {**_walk(after="o/c", seen=3), "large": counted}}
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(subprocess, "run", return_value=_completed(json.dumps(answer), 0)) as run:
+            gate.sweep_issues()
+        argv = run.call_args.args[0][2:]
+        self.assertEqual(argv[-2:], ["--after=o/a", f"--large={json.dumps(large)}"])
+        self.assertEqual(self.saved(), {"after": "o/c", "large": counted})
+        # The resolver reads the argument as the gate wrote it.
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        seen = []
+        with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+             mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+             mock.patch.object(resolver, "handle_poll", seen.append):
+            resolver.main()
+        self.assertEqual(resolver._saved_large(seen[0].large), large)
+        # The two bounds are one number, the most visits saved is the most reported, and the names are one.
+        self.assertEqual(gate.STATE_LARGE_MOST, resolver.POLL_LARGE_MOST)
+        self.assertEqual(gate.STATE_LARGE_VISITS_MOST, resolver.POLL_LARGE_TEST_EVERY - 1)
+        self.assertEqual(gate.WALK_LARGE_FIELD, resolver.WALK_LARGE_FIELD)
+        self.assertEqual(gate.RESOLVER_LARGE_FLAG, resolver.WALK_LARGE_FLAG)
+        # A run that reports none forgets them, and the next run is handed none.
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/d", seen=3)}, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/d"})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("o/d", None, "", None, None))
+
+    def test_a_saved_record_of_them_that_is_damaged_or_too_long_is_cut_to_what_it_can_be(self):
+        self.state_file.parent.mkdir(parents=True)
+        for large in ("o/b", [7], ["o/b\n"], [""], None, ["x" * 600], 7, True, {}, {"": 1}, {"o/b\n": 1}, {"x" * 600: 1}, [["o/b"]], [{"o/b": 1}]):
+            with self.subTest(large=large):
+                self.state_file.write_text(json.dumps({"after": "o/a", "large": large}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+        # A bare list of names, as the file's first shape was: each at no visits.
+        self.state_file.write_text(json.dumps({"large": ["o/b", 7, "o/a"]}), encoding="utf-8")
+        self.assertEqual(gate._load_issue_poll_state(), {"large": {"o/a": 0, "o/b": 0}})
+        # A count that is not one the poll reports is no visits, and the repository is still kept.
+        for visits in (-1, 6, 10**30, 1.5, 2.0, "3", None, True, False, [2], {"n": 2}):
+            with self.subTest(visits=visits):
+                self.state_file.write_text(json.dumps({"large": {"o/a": visits, "o/b": 5}}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"large": {"o/a": 0, "o/b": 5}})
+                self.sweep({"status": "NO_ISSUES", "walk": {**_walk(after="o/a", seen=4), "large": {"o/a": visits, "o/b": 5}}})
+                self.assertEqual(self.saved()["large"], {"o/a": 0, "o/b": 5})
+        # No more than the cap, the first by name, from a file and from a run's report.
+        names = [f"o/r{n:03d}" for n in range(200)]
+        kept = {name: 2 for name in names[: gate.STATE_LARGE_MOST]}
+        for record in ({name: 2 for name in reversed(names)}, names):
+            self.state_file.write_text(json.dumps({"large": record}), encoding="utf-8")
+            self.assertEqual(gate._load_issue_poll_state()["large"], kept if isinstance(record, dict) else dict.fromkeys(kept, 0))
+        self.sweep({"status": "NO_ISSUES", "walk": {**_walk(after="o/a", seen=4), "large": {**{name: 2 for name in names}, "o/x\n": 1}}})
+        self.assertEqual(self.saved()["large"], kept)
+        self.assertEqual(gate.STATE_LARGE_MOST, 64)
+        self.assertEqual(gate.STATE_LARGE_VISITS_MOST, 5)
+
+    def test_a_run_with_no_report_forgets_them_and_keeps_the_place(self):
+        """An older resolver's plain answer: the flag it refused is not handed to it again."""
+        walk = {**_walk(after="o/b", seen=2, behind={"o": ["o/c", "o/b"]}), "unfinished": ["o/d"], "large": {"o/a": 3}}
+        self.sweep({"status": "NO_ISSUES", "walk": walk})
+        place = {"after": "o/b", "behind": {"o": ["o/c", "o/b"]}, "unfinished": ["o/d"]}
+        self.assertEqual(self.saved(), {**place, "large": {"o/a": 3}})
+        self.sweep({"status": "NO_ISSUES", "managed_repos": ["o/a"], "unreachable_repos": []}, minutes=10)
+        self.assertEqual(self.saved(), place)
+
+    def test_a_card_that_was_not_filed_keeps_the_place_and_still_saves_them(self):
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=1)})
+        found = {
+            "status": "FOUND",
+            "repository": "o/b",
+            "issue_number": 7,
+            "title_plain": "broken",
+            "walk": {**_walk(after="o/c", seen=2), "large": {"o/b": 2}},
+        }
+        result, _ = self.sweep(found, minutes=10)
+        result.settle(False)
+        self.assertEqual(self.saved(), {"after": "o/a", "large": {"o/b": 2}, "unfiled": 1})
+
+    def test_a_repository_the_walk_passed_is_named_unreachable_to_the_room(self):
+        payload = {"status": "NO_ISSUES", "unreachable_repos": ["o/b"], "walk": _walk(after="o/c", seen=2)}
+        result, _ = self.sweep(payload)
+        self.assertEqual(result.warnings, ["⚠️ **GitHub issue resolver:** repository unreachable: `o/b`"])
+
+    def test_a_restart_in_the_middle_of_a_pause_does_not_post_twice(self):
+        self.held_every_run(self.HELD, 70)
+        # The state on disk is all a later tick has.
+        self.assertEqual(
+            self.saved(),
+            {"after": "o/a", "held_since": self.now, "held_last": self.now + 70 * 60, "held_posted": True},
+        )
+        result, _ = self.sweep(self.HELD, minutes=80)
+        self.assertEqual(result.warnings, [])
+
+    def test_the_notice_stands_beside_an_unreachable_repository_warning(self):
+        payload = {
+            "status": "NO_ISSUES",
+            "unreachable_repos": ["o/x"],
+            "walk": _walk(after="o/a", stopped="held", held_at="o/b"),
+        }
+        result = self.held_every_run(payload, 70)
+        self.assertEqual(
+            result.warnings,
+            [HELD_NOTICE_GITHUB, "⚠️ **GitHub issue resolver:** repository unreachable: `o/x`"],
+        )
+
+    # -- real errors keep today's message -------------------------------------
+
+    def test_real_errors_post_today_s_message_every_run(self):
+        cases = (
+            ({"status": "ERROR", "reason": "FORGE_UNAUTHENTICATED"}, "FORGE_UNAUTHENTICATED"),
+            ({"status": "ERROR", "reason": "FORGE_RATE_LIMITED", "error": "the forge refused"},
+             "FORGE_RATE_LIMITED (the forge refused)"),
+            ({"status": "ERROR", "reason": "REPO_UNREACHABLE", "walk": _walk(after="o/c", seen=3, stopped="time")},
+             "REPO_UNREACHABLE"),
+            ({"status": "ERROR", "reason": "BROKER_UNREACHABLE", "error": "down", "walk": _walk(after="o/c", seen=3)},
+             "BROKER_UNREACHABLE (down)"),
+        )
+        for payload, detail in cases:
+            with self.subTest(reason=payload["reason"]):
+                for minutes in (0, 10, 20):
+                    result, _ = self.sweep(payload, minutes=minutes)
+                    self.assertEqual(result.cards, [])
+                    self.assertEqual(result.warnings, [f"⚠️ **GitHub issue resolver is not running:** {detail}"])
+
+    def test_a_fault_from_a_run_that_reached_part_of_the_list_is_not_called_not_running(self):
+        same = "the forge did not answer in time; 2 of 3 repositories checked"
+        differing = "2 of 3 repositories checked, all refused"
+        lead = "⚠️ **GitHub issue resolver could not list issues this run:**"
+        unreachable = [
+            "⚠️ **GitHub issue resolver:** repository unreachable: `o/a`",
+            "⚠️ **GitHub issue resolver:** repository unreachable: `o/b`",
+        ]
+        for reason, words in (("FORGE_UNAVAILABLE", same), ("REPO_UNREACHABLE", differing)):
+            with self.subTest(reason=reason):
+                payload = {
+                    "status": "ERROR",
+                    "reason": reason,
+                    "error": words,
+                    "unreachable_repos": ["o/a", "o/b"],
+                    "walk": _walk(after="o/b", seen=2, stopped="time"),
+                }
+                result, _ = self.sweep(payload)
+                self.assertEqual(result.cards, [])
+                self.assertEqual(result.warnings, [f"{lead} {reason} ({words})"] + unreachable)
+        # A run that reached the whole list, a plain poll's answer, and a
+        # report with no usable counts keep the whole pass's line.
+        whole = "⚠️ **GitHub issue resolver is not running:** REPO_UNREACHABLE (down)"
+        for walk in (_walk(after="o/c", seen=3), None, {"seen": True, "of": 3}, {"seen": "2", "of": 3}, {"seen": 2}):
+            with self.subTest(walk=walk):
+                payload = {"status": "ERROR", "reason": "REPO_UNREACHABLE", "error": "down"}
+                if walk is not None:
+                    payload["walk"] = walk
+                result, _ = self.sweep(payload)
+                self.assertEqual(result.warnings, [whole])
+        # The field's two names are one.
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        self.assertEqual(
+            (gate.WALK_SEEN_FIELD, gate.WALK_OF_FIELD), (resolver.WALK_SEEN_FIELD, resolver.WALK_OF_FIELD)
+        )
+
+    def test_an_unrecognised_status_is_still_a_warning(self):
+        result, _ = self.sweep({"status": "HELD", "walk": _walk(stopped="held")})
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("unrecognised status `HELD`", result.warnings[0])
 
 
 class MainTest(unittest.TestCase):
@@ -1502,8 +2373,8 @@ class PrCommentsSweepTest(unittest.TestCase):
             with self.subTest(url=url):
                 Path(self.home, gate.UNREADABLE_RECORD).unlink(missing_ok=True)
                 pr = dataclasses.replace(make_pr(12), url=url)
-                warnings, _ = self._unreadable_tick(prs=[pr], reason="FORGE_RATE_LIMITED")
-                self.assertIn(f"{name}'s rate limit was reached", warnings[0])
+                warnings, _ = self._unreadable_tick(prs=[pr], reason="FORGE_UNAUTHENTICATED")
+                self.assertIn(f"{name} refused Kage's credentials", warnings[0])
         self.assertEqual(gate._forge_name("gitlab.com/group/sub/project"), "GitLab")
         self.assertEqual(gate._forge_name("acme/toolkit"), "GitHub")
         self.assertEqual(gate._forge_name("git.corp.example/acme/infra"), "git.corp.example")
@@ -1705,6 +2576,670 @@ class PrCommentsSweepTest(unittest.TestCase):
         self.assertEqual(len(result.warnings), 1)
         self.assertIn(OTHER_REPO, result.warnings[0])
         self.assertIn("The other managed repositories were swept", result.warnings[0])
+
+
+class _RepoProvider(FakeProvider):
+    """A `FakeProvider` that answers each repository apart and records what it was asked."""
+
+    def __init__(self, listings=None, comment_errors=None, **kwargs):
+        super().__init__(**kwargs)
+        # Repository -> its open pull requests, or the refusal its listing raises.
+        self.listings = listings or {}
+        # (repository, number) -> the refusal reading its comments raises.
+        self.comment_errors = comment_errors or {}
+        self.listed = []
+        self.read = []
+        # Every listing and every read of comments, in the order they came.
+        self.calls = []
+
+    def list_open_prs(self, repo):
+        self.listed.append(repo)
+        self.calls.append(("list", repo))
+        answer = self.listings.get(repo, [])
+        if isinstance(answer, Exception):
+            raise answer
+        return list(answer)
+
+    def list_comments(self, repo, pr):
+        self.read.append((repo, pr.number))
+        self.calls.append(("read", repo, pr.number))
+        error = self.comment_errors.get((repo, pr.number))
+        if error is not None:
+            raise error
+        return list(self.comments.get(pr.number, []))
+
+
+def _rate_limited():
+    return forge.ForgeError("FORGE_RATE_LIMITED", "the forge refused")
+
+
+def _listing_entry(repo, proposals=(), state="listed", host="github.com", **fields):
+    """One repository's answer in the broker's `proposal-listing` shape."""
+    entry = {"repository": f"github:{host}/{repo}".lower(), "path": repo.lower(), "state": state}
+    if state == "listed":
+        entry.update({"readAt": "2026-12-17T10:00:00Z", "age": 30, "login": f"{SELF}[bot]", "proposals": list(proposals)})
+    entry.update(fields)
+    return entry
+
+
+def _listing_row(number, source="platform-agent/x", source_repo="acme/r01", labels=()):
+    return {
+        "number": number,
+        "source": source,
+        "sourceRepo": source_repo,
+        "labels": list(labels),
+        "updated": "2026-12-17T09:00:00Z",
+    }
+
+
+def _names(count):
+    return [f"acme/r{index:02d}" for index in range(1, count + 1)]
+
+
+class _PrSweepCase(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = home.name
+        env = mock.patch.dict(os.environ, {"HERMES_HOME": home.name, "PLATFORM_AGENT_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        for key in (gate.PR_MAX_PER_TICK_ENV, gate.PR_MAX_REFUSALS_ENV, gate.PR_LISTING_ENV):
+            os.environ.pop(key, None)
+
+    def _sweep(self, provider, repos, listing=None, setting=None, dry_run=False, now=None):
+        """The sweep's result, the calls made for the shared listing, and its stderr.
+
+        `listing` is the broker's answer, an exception it raises, or None for
+        a broker that must not be asked.
+        """
+        if listing is None:
+            hop = mock.Mock(side_effect=AssertionError("the shared listing was read"))
+        elif isinstance(listing, Exception):
+            hop = mock.Mock(side_effect=listing)
+        else:
+            hop = mock.Mock(return_value=listing)
+        stderr = io.StringIO()
+        env = {gate.PR_LISTING_ENV: setting} if setting is not None else {}
+        with mock.patch("gitops_workspace.get_managed_repos", return_value=list(repos)), \
+             mock.patch.object(forge, "provider_for", return_value=provider), \
+             mock.patch.object(forge, "call_install", hop), \
+             mock.patch.dict(os.environ, env), \
+             (contextlib.nullcontext() if now is None else mock.patch.object(gate.time, "time", return_value=now)), \
+             mock.patch("sys.stderr", stderr):
+            result = gate.sweep_pr_comments(dry_run)
+        return result, hop.call_args_list, stderr.getvalue()
+
+
+class PrSweepSharedListingTest(_PrSweepCase):
+    """The sweep asks the broker's kept listing which repositories hold an open proposal of the install's."""
+
+    def _quiet_listing(self, repos, **overrides):
+        entries = {repo: _listing_entry(repo) for repo in repos}
+        entries.update(overrides)
+        return {"repositories": list(entries.values())}
+
+    def test_the_listing_is_read_by_itself_above_50_repositories_and_not_at_50(self):
+        many = _names(51)
+        provider = _RepoProvider()
+        _, calls, _ = self._sweep(provider, many, listing=self._quiet_listing(many))
+        self.assertEqual([mock.call(gate.LISTING_VERB, {"maxAge": 3600})], calls)
+        self.assertEqual([], provider.listed, "a repository the listing shows quiet was asked")
+        self.assertEqual([], provider.viewer_lookups, "the identity of a quiet repository was asked")
+
+        fewer = _names(50)
+        provider = _RepoProvider()
+        _, calls, _ = self._sweep(provider, fewer, listing=None)
+        self.assertEqual([], calls)
+        self.assertEqual(fewer, provider.listed)
+
+    def test_an_explicit_setting_wins_over_the_count_either_way(self):
+        few = _names(2)
+        for value in ("on", "TRUE", "1", "yes"):
+            with self.subTest(value=value):
+                provider = _RepoProvider()
+                _, calls, _ = self._sweep(provider, few, listing=self._quiet_listing(few), setting=value)
+                self.assertEqual(1, len(calls))
+                self.assertEqual([], provider.listed)
+        many = _names(51)
+        for value in ("off", "False", "0", "no"):
+            with self.subTest(value=value):
+                provider = _RepoProvider()
+                _, calls, _ = self._sweep(provider, many, listing=None, setting=value)
+                self.assertEqual([], calls)
+                self.assertEqual(many, provider.listed)
+
+    def test_a_value_that_is_neither_on_nor_off_is_read_as_unset_and_said_on_stderr(self):
+        many = _names(51)
+        provider = _RepoProvider()
+        result, calls, stderr = self._sweep(provider, many, listing=self._quiet_listing(many), setting="maybe")
+        self.assertEqual(1, len(calls))
+        self.assertIn("PR_AGENT_SHARED_LISTING is neither on nor off", stderr)
+        self.assertEqual([], result.warnings)
+        few = _names(2)
+        provider = _RepoProvider()
+        _, calls, _ = self._sweep(provider, few, listing=None, setting="maybe")
+        self.assertEqual(few, provider.listed)
+
+    def test_a_repository_with_an_open_proposal_of_the_install_is_asked_itself_and_gets_its_card(self):
+        repos = _names(3)
+        pr = make_pr(7, head_repo="acme/r02")
+        provider = _RepoProvider(
+            listings={"acme/r02": [pr]}, comments={7: [make_comment("IC_1", "/agent please rebase")]}
+        )
+        listing = self._quiet_listing(
+            repos, **{"acme/r02": _listing_entry("acme/r02", [_listing_row(7, source_repo="acme/r02")])}
+        )
+        result, _, _ = self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/r02"], provider.listed)
+        self.assertEqual(["acme/r02"], provider.viewer_lookups[:1])
+        self.assertEqual([("acme/r02", 7)], provider.read)
+        self.assertEqual(1, len(result.cards))
+        self.assertIn("acme/r02#7", result.cards[0].title)
+        self.assertEqual([], result.warnings)
+
+    def test_only_a_current_listing_with_nothing_of_the_sweep_s_keeps_a_repository_from_being_asked(self):
+        here = "acme/r01"
+        asked = {
+            "an agent branch in this repository": _listing_entry(here, [_listing_row(1)]),
+            "unknown": _listing_entry(here, state="unknown", reason="never_listed"),
+            "too old": _listing_entry(here, state="unknown", reason="too_old"),
+            "not listed, whatever else it carries": dict(_listing_entry(here), state="unknown"),
+            "counted none": _listing_entry(here, state="none", reason="not_found", proposals=[]),
+            "kept from before too many open": _listing_entry(here, reason="too_many_open", limit=1000),
+            "no login": _listing_entry(here, login=""),
+            "no path": {key: value for key, value in _listing_entry(here).items() if key != "path"},
+            "proposals not a list": dict(_listing_entry(here), proposals=None),
+            "a row that is not an object": _listing_entry(here, ["x"]),
+            "a branch that is not text": _listing_entry(here, [_listing_row(1, source=7)]),
+            "labels that are not a list": _listing_entry(here, [dict(_listing_row(1), labels="agent:ignore")]),
+        }
+        skipped = {
+            "no proposals": _listing_entry(here),
+            "a person's branch": _listing_entry(here, [_listing_row(1, source="feat/human-work")]),
+            "an agent-named branch on a fork": _listing_entry(here, [_listing_row(1, source_repo="stranger/r01")]),
+            "a fork that was deleted": _listing_entry(here, [dict(_listing_row(1), sourceRepo=None)]),
+            "no branch named": _listing_entry(here, [dict(_listing_row(1), source=None)]),
+            "parked by the label": _listing_entry(here, [_listing_row(1, labels=["agent:ignore"])]),
+            "kept through failed refreshes": _listing_entry(here, failures=2),
+        }
+        for name, entry in asked.items():
+            with self.subTest(asked=name):
+                provider = _RepoProvider()
+                self._sweep(provider, [here], listing={"repositories": [entry]}, setting="on")
+                self.assertEqual([here], provider.listed)
+        for name, entry in skipped.items():
+            with self.subTest(skipped=name):
+                provider = _RepoProvider()
+                self._sweep(provider, [here], listing={"repositories": [entry]}, setting="on")
+                self.assertEqual([], provider.listed)
+
+    def test_a_listing_key_is_matched_to_the_managed_name_by_host_and_path(self):
+        repos = ["Acme/Toolkit", "gitlab.example/group/sub/project", "ghe.example.com/acme/infra", "acme/other"]
+        listing = {
+            "repositories": [
+                _listing_entry("acme/toolkit"),
+                _listing_entry("group/sub/project", host="gitlab.example"),
+                _listing_entry("acme/infra", host="ghe.example.com"),
+                # Another host's repository of the same path answers for nothing here.
+                _listing_entry("acme/other", host="gitlab.example"),
+            ]
+        }
+        provider = _RepoProvider()
+        self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/other"], provider.listed)
+
+    def test_a_repository_two_listing_keys_could_be_is_asked(self):
+        first = _listing_entry("acme/r01")
+        second = dict(_listing_entry("acme/r01"), repository="gitea:github.com/acme/r01")
+        provider = _RepoProvider()
+        self._sweep(provider, ["acme/r01"], listing={"repositories": [first, second]}, setting="on")
+        self.assertEqual(["acme/r01"], provider.listed)
+
+    def test_a_broker_without_the_listing_leaves_the_sweep_asking_every_repository_and_posts_nothing(self):
+        repos = _names(3)
+        off = forge.ForgeError(gate.LISTING_OFF_CODE, "the listing is off (CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING)")
+        cases = {
+            "the broker keeps none": off,
+            "ForgeError": forge.ForgeError(forge.REASON_SANDBOX_UNREACHABLE, "no answer"),
+            "not understood": {"repositories": "none"},
+        }
+        for said, answer in cases.items():
+            with self.subTest(said=said):
+                provider = _RepoProvider()
+                result, calls, stderr = self._sweep(provider, repos, listing=answer, setting="on")
+                self.assertEqual(1, len(calls))
+                self.assertEqual(repos, provider.listed)
+                self.assertEqual(([], []), (result.cards, result.warnings))
+                self.assertIn(said, stderr)
+                self.assertIn("asking each repository", stderr)
+
+    def test_a_forge_that_refuses_every_repository_asked_is_one_line_and_one_refusal_among_many_is_named(self):
+        repos = _names(4)
+        held = {
+            name: _listing_entry(name, [_listing_row(1, source_repo=name)]) for name in ("acme/r02", "acme/r03")
+        }
+        dead = forge.ForgeError("FORGE_UNAUTHENTICATED", "bad credentials")
+        provider = _RepoProvider(listings={"acme/r02": dead, "acme/r03": dead})
+        result, _, _ = self._sweep(provider, repos, listing=self._quiet_listing(repos, **held), setting="on")
+        self.assertEqual(
+            ["⚠️ **GitHub PR watcher is not running:** FORGE_UNAUTHENTICATED (bad credentials)"], result.warnings
+        )
+        only = {"acme/r02": held["acme/r02"]}
+        provider = _RepoProvider(listings={"acme/r02": dead})
+        result, _, _ = self._sweep(provider, repos, listing=self._quiet_listing(repos, **only), setting="on")
+        self.assertEqual(
+            [
+                "⚠️ **The PR watcher is not running on** `acme/r02` — FORGE_UNAUTHENTICATED (bad credentials). "
+                "The other managed repositories were swept."
+            ],
+            result.warnings,
+        )
+
+    def test_refusals_that_differ_in_reason_or_forge_are_each_named_though_every_repository_asked_refused(self):
+        repos = ["acme/r01", "acme/r02", "acme/r03", "gitlab.example/acme/infra", "gitlab.example/acme/ops"]
+        entries = {
+            "acme/r01": _listing_entry("acme/r01"),
+            "acme/r02": _listing_entry("acme/r02", [_listing_row(1, source_repo="acme/r02")]),
+            "acme/r03": _listing_entry("acme/r03", [_listing_row(1, source_repo="acme/r03")]),
+        }
+        cases = {
+            "two reasons": {
+                "acme/r02": forge.ForgeError("FORGE_NOT_FOUND", "gone"),
+                "acme/r03": forge.ForgeError("FORGE_FORBIDDEN", "no"),
+            },
+            "two forges": {
+                "acme/r02": forge.ForgeError("FORGE_UNAUTHENTICATED", "bad"),
+                "gitlab.example/acme/infra": forge.ForgeError("FORGE_UNAUTHENTICATED", "bad"),
+            },
+        }
+        for name, failing in cases.items():
+            with self.subTest(name):
+                listing = {"repositories": [entries[repo] for repo in entries if repo in failing or repo == "acme/r01"]}
+                managed = [repo for repo in repos if repo in failing or repo == "acme/r01"]
+                provider = _RepoProvider(listings=failing)
+                result, _, _ = self._sweep(provider, managed, listing=listing, setting="on")
+                self.assertEqual(sorted(failing), provider.listed)
+                self.assertEqual(
+                    [
+                        f"⚠️ **The PR watcher is not running on** `{repo}` — {error.reason} ({error.value}). "
+                        "The other managed repositories were swept."
+                        for repo, error in sorted(failing.items())
+                    ],
+                    result.warnings,
+                )
+
+    def test_a_recorded_pull_request_of_a_repository_the_listing_now_shows_quiet_drops_out_without_a_line(self):
+        Path(self.home, gate.UNREADABLE_RECORD).parent.mkdir(parents=True)
+        Path(self.home, gate.UNREADABLE_RECORD).write_text(json.dumps({"acme/r01#12": "why"}), encoding="utf-8")
+        provider = _RepoProvider()
+        result, _, _ = self._sweep(provider, ["acme/r01"], listing=self._quiet_listing(["acme/r01"]), setting="on")
+        self.assertEqual([], result.warnings)
+        self.assertEqual({}, json.loads(Path(self.home, gate.UNREADABLE_RECORD).read_text(encoding="utf-8")))
+
+
+class PrSweepRateLimitTest(_PrSweepCase):
+    """The first rate-limit refusal of a quota ends the sweep's reads there for the run."""
+
+    GITLAB = "gitlab.com/acme/infra"
+    ACME = "github.com/acme"
+    NOW = 1_800_000_000.0
+    TEN_MINUTES = 600
+
+    def _state(self):
+        return json.loads(Path(self.home, gate.PR_SWEEP_STATE).read_text(encoding="utf-8"))
+
+    def _write_state(self, state):
+        Path(self.home, gate.PR_SWEEP_STATE).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.home, gate.PR_SWEEP_STATE).write_text(json.dumps(state), encoding="utf-8")
+
+    @staticmethod
+    def _unread(left, total):
+        return "the only repository there" if total == 1 else f"{left} of the {total} repositories there"
+
+    def _stopped_line(self, where, done, total):
+        forge_name = where.split(" ")[0]
+        return (
+            f"⚠️ **Kage stopped reading pull request comments early on {where}:** {forge_name}'s rate "
+            f"limit was reached before Kage had read {self._unread(total - done, total)}. The next run, in "
+            "10 minutes, starts with what it did not read."
+        )
+
+    def _still_line(self, where, hours, left, total):
+        forge_name = where.split(" ")[0]
+        return (
+            f"⚠️ **Kage is still stopping early when it reads pull request comments on {where}:** {forge_name}'s "
+            f"rate limit has been reached in every run for at least {hours}, and this run did not read "
+            f"{self._unread(left, total)}. Each run starts with what the last one did not read."
+        )
+
+    def test_a_listing_refused_for_rate_limit_stops_that_quota_and_the_other_forge_goes_on(self):
+        repos = ["acme/c", self.GITLAB, "acme/a", "acme/b"]
+        provider = _RepoProvider(listings={"acme/b": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos, now=self.NOW)
+        self.assertEqual(["acme/a", "acme/b", self.GITLAB], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertEqual(
+            {
+                "after": {self.ACME: "acme/a"},
+                "told": [self.ACME],
+                "toldAt": {self.ACME: self.NOW},
+                "since": {self.ACME: self.NOW},
+            },
+            self._state(),
+        )
+
+    def test_comments_refused_for_rate_limit_stop_the_quota_s_other_repositories_with_one_line(self):
+        prs = {name: [make_pr(number, head_repo=name)] for number, name in ((1, "acme/a"), (2, "acme/b"), (3, "acme/c"))}
+        prs[self.GITLAB] = [make_pr(4, head_repo="acme/infra")]
+        provider = _RepoProvider(listings=prs, comment_errors={("acme/b", 2): _rate_limited()})
+        result, _, _ = self._sweep(provider, list(prs))
+        self.assertEqual(["acme/a", "acme/b", self.GITLAB], provider.listed)
+        self.assertEqual([("acme/a", 1), ("acme/b", 2), (self.GITLAB, 4)], provider.read)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertFalse(Path(self.home, gate.UNREADABLE_RECORD).exists(), "a pull request was recorded as unreadable")
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
+
+    def test_one_refused_owner_on_github_stops_only_that_owner(self):
+        # Sorted, the refused owner sits between two that answer: the one before
+        # it keeps what was read, and the one after it is still read.
+        prs = {"aab/x": [make_pr(1, head_repo="aab/x")], "bbb/y": [make_pr(2, head_repo="bbb/y")]}
+        provider = _RepoProvider(
+            listings={**prs, "aac/x": _rate_limited()},
+            comments={1: [make_comment("IC_1", "/agent do it")], 2: [make_comment("IC_2", "/agent do it")]},
+        )
+        result, _, _ = self._sweep(provider, ["bbb/y", "aac/y", "aac/x", "aab/x"], now=self.NOW)
+        self.assertEqual(["aab/x", "aac/x", "bbb/y"], provider.listed)
+        self.assertEqual([("aab/x", 1), ("bbb/y", 2)], provider.read)
+        self.assertEqual(2, len(result.cards))
+        self.assertEqual([self._stopped_line("GitHub for `aac`", 0, 2)], result.warnings)
+        self.assertEqual({"after": {}, "told": ["github.com/aac"]}, {key: self._state()[key] for key in ("after", "told")})
+
+    def test_each_owner_on_github_keeps_a_place_of_its_own(self):
+        repos = ["acme/a", "acme/b", "acme/c", "zeta/a", "zeta/b"]
+        self._sweep(_RepoProvider(listings={"acme/c": _rate_limited(), "zeta/b": _rate_limited()}), repos)
+        self.assertEqual({self.ACME: "acme/b", "github.com/zeta": "zeta/a"}, self._state()["after"])
+        provider = _RepoProvider(listings={"zeta/b": _rate_limited()})
+        self._sweep(provider, repos)
+        self.assertEqual(["acme/c", "acme/a", "acme/b", "zeta/b"], provider.listed)
+        self.assertEqual({"github.com/zeta": "zeta/a"}, self._state()["after"])
+
+    def test_a_forge_that_is_not_github_is_one_quota_whatever_the_owner(self):
+        repos = ["gitlab.com/one/a", "gitlab.com/two/b", "acme/a"]
+        provider = _RepoProvider(listings={"gitlab.com/one/a": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["acme/a", "gitlab.com/one/a"], provider.listed)
+        self.assertEqual([self._stopped_line("GitLab", 0, 2)], result.warnings)
+        self.assertEqual(["gitlab.com"], self._state()["told"])
+
+    def test_an_owner_on_the_install_s_github_enterprise_host_is_a_quota_of_its_own(self):
+        # The broker mints a token for each owner there as on github.com: one
+        # refused owner must not keep the sweep from the host's other owners.
+        host = "ghe.example.com"
+        repos = [f"{host}/alpha/a1", f"{host}/alpha/a2", f"{host}/beta/b1"]
+        prs = {f"{host}/beta/b1": [make_pr(7, head_repo="beta/b1")]}
+        with mock.patch.object(gate.gitops_workspace, "github_host", return_value=host):
+            provider = _RepoProvider(listings={**prs, f"{host}/alpha/a1": _rate_limited()})
+            result, _, _ = self._sweep(provider, repos)
+            self.assertEqual([f"{host}/alpha/a1", f"{host}/beta/b1"], provider.listed)
+            self.assertEqual([(f"{host}/beta/b1", 7)], provider.read)
+            self.assertEqual([self._stopped_line(f"{host} for `alpha`", 0, 2)], result.warnings)
+            self.assertEqual([f"{host}/alpha"], self._state()["told"])
+        # A host that is not the install's GitHub host stays one quota.
+        Path(self.home, gate.PR_SWEEP_STATE).unlink()
+        provider = _RepoProvider(listings={**prs, f"{host}/alpha/a1": _rate_limited()})
+        self._sweep(provider, repos)
+        self.assertEqual([f"{host}/alpha/a1"], provider.listed)
+
+    def test_a_github_owner_is_one_quota_however_its_name_is_written(self):
+        repos = ["Acme/a", "github.com/acme/b", "acme/c"]
+        provider = _RepoProvider(listings={"Acme/a": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["Acme/a"], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 3)], result.warnings)
+
+    def test_comments_are_read_right_after_each_listing(self):
+        prs = {name: [make_pr(number, head_repo=name)] for number, name in ((1, "acme/a"), (2, "acme/b"))}
+        provider = _RepoProvider(listings=prs)
+        self._sweep(provider, list(prs))
+        self.assertEqual(
+            [("list", "acme/a"), ("read", "acme/a", 1), ("list", "acme/b"), ("read", "acme/b", 2)], provider.calls
+        )
+
+    def test_a_stop_while_listing_keeps_what_was_read_before_it_and_moves_the_place(self):
+        prs = {"acme/a": [make_pr(1, head_repo="acme/a")], "acme/b": [make_pr(2, head_repo="acme/b")]}
+        provider = _RepoProvider(
+            listings={**prs, "acme/c": _rate_limited()},
+            comments={1: [make_comment("IC_1", "/agent do it")], 2: [make_comment("IC_2", "/agent do it")]},
+        )
+        result, _, _ = self._sweep(provider, ["acme/a", "acme/b", "acme/c", "acme/d"])
+        self.assertEqual([("acme/a", 1), ("acme/b", 2)], provider.read)
+        self.assertEqual(2, len(result.cards))
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 2, 4)], result.warnings)
+        self.assertEqual({self.ACME: "acme/b"}, self._state()["after"])
+
+    def test_a_listing_that_always_stops_one_repository_later_still_reads_every_repository_in_turn(self):
+        # The forge admits two repositories a run. Every repository is read
+        # within two runs, where a sweep that listed first read none.
+        repos = ["acme/a", "acme/b", "acme/c", "acme/d"]
+        prs = {name: [make_pr(number, head_repo=name)] for number, name in enumerate(repos, start=1)}
+        first = _RepoProvider(listings={**prs, "acme/c": _rate_limited()})
+        self._sweep(first, repos)
+        second = _RepoProvider(listings={**prs, "acme/a": _rate_limited()})
+        self._sweep(second, repos)
+        self.assertEqual([("acme/a", 1), ("acme/b", 2)], first.read)
+        self.assertEqual([("acme/c", 3), ("acme/d", 4)], second.read)
+        self.assertEqual({self.ACME: "acme/d"}, self._state()["after"])
+
+    def test_a_stop_between_two_pull_requests_of_one_repository_starts_the_next_run_at_that_repository(self):
+        prs = {"acme/a": [make_pr(1, head_repo="acme/a")], "acme/b": [make_pr(2, head_repo="acme/b"), make_pr(3, head_repo="acme/b")]}
+        provider = _RepoProvider(listings=prs, comment_errors={("acme/b", 2): _rate_limited()})
+        result, _, _ = self._sweep(provider, ["acme/a", "acme/b", "acme/c"])
+        self.assertEqual([("acme/a", 1), ("acme/b", 2)], provider.read)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
+
+    def test_two_quotas_that_stop_post_one_line_each(self):
+        repos = ["acme/a", "acme/b", self.GITLAB]
+        provider = _RepoProvider(listings={"acme/a": _rate_limited(), self.GITLAB: _rate_limited()})
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["acme/a", self.GITLAB], provider.listed)
+        self.assertEqual(
+            [self._stopped_line("GitHub for `acme`", 0, 2), self._stopped_line("GitLab", 0, 1)],
+            result.warnings,
+        )
+
+    def test_a_refusal_beside_a_stopped_quota_does_not_say_the_others_were_swept(self):
+        repos = ["acme/a", "acme/b", self.GITLAB]
+        provider = _RepoProvider(
+            listings={"acme/a": _rate_limited(), self.GITLAB: forge.ForgeError("FORGE_NOT_FOUND", "gone")}
+        )
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(
+            [
+                f"⚠️ **The PR watcher is not running on** `{self.GITLAB}` — FORGE_NOT_FOUND (gone).",
+                self._stopped_line("GitHub for `acme`", 0, 2),
+            ],
+            result.warnings,
+        )
+
+    def test_a_stop_while_reading_comments_also_drops_the_sentence_and_counts_only_what_was_not_read(self):
+        prs = {"acme/d": [make_pr(1, head_repo="acme/d")]}
+        provider = _RepoProvider(
+            listings={**prs, self.GITLAB: forge.ForgeError("FORGE_NOT_FOUND", "gone")},
+            comment_errors={("acme/d", 1): _rate_limited()},
+        )
+        result, _, _ = self._sweep(provider, ["acme/a", "acme/b", "acme/c", "acme/d", self.GITLAB])
+        self.assertEqual(
+            [
+                f"⚠️ **The PR watcher is not running on** `{self.GITLAB}` — FORGE_NOT_FOUND (gone).",
+                # Three of the four were listed and hold nothing: one is left.
+                self._stopped_line("GitHub for `acme`", 3, 4),
+            ],
+            result.warnings,
+        )
+
+    def test_a_repository_the_listing_shows_quiet_is_not_counted_as_still_to_read(self):
+        repos = ["acme/a", "acme/b", "acme/c", "acme/d"]
+        listing = {
+            "repositories": [
+                _listing_entry("acme/a", [_listing_row(1, source_repo="acme/a")]),
+                _listing_entry("acme/b"),
+                _listing_entry("acme/c", [_listing_row(3, source_repo="acme/c")]),
+                _listing_entry("acme/d"),
+            ]
+        }
+        provider = _RepoProvider(listings={"acme/a": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/a"], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 2, 4)], result.warnings)
+
+    def test_the_next_run_starts_after_the_last_repository_swept_and_a_whole_run_forgets_the_place(self):
+        repos = ["acme/a", "acme/b", "acme/c", "acme/d"]
+        self._sweep(_RepoProvider(listings={"acme/c": _rate_limited()}), repos)
+        self.assertEqual({self.ACME: "acme/b"}, self._state()["after"])
+        provider = _RepoProvider()
+        result, _, _ = self._sweep(provider, repos)
+        self.assertEqual(["acme/c", "acme/d", "acme/a", "acme/b"], provider.listed)
+        self.assertEqual([], result.warnings)
+        self.assertEqual({"after": {}, "told": [], "toldAt": {}, "since": {}}, self._state())
+        provider = _RepoProvider()
+        self._sweep(provider, repos)
+        self.assertEqual(repos, provider.listed)
+
+    def test_a_run_that_finishes_no_repository_keeps_the_place_it_started_from(self):
+        repos = ["acme/a", "acme/b", "acme/c"]
+        self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos)
+        provider = _RepoProvider(listings={"acme/b": _rate_limited()})
+        self._sweep(provider, repos)
+        self.assertEqual(["acme/b"], provider.listed)
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
+
+    def test_a_saved_name_that_left_the_list_starts_at_the_next_in_order(self):
+        self._write_state({"after": {self.ACME: "acme/bb"}, "told": []})
+        provider = _RepoProvider()
+        self._sweep(provider, ["acme/a", "acme/b", "acme/c"])
+        self.assertEqual(["acme/c", "acme/a", "acme/b"], provider.listed)
+
+    def test_runs_that_stop_in_a_row_post_once_and_a_stop_after_a_whole_run_posts_again(self):
+        repos = ["acme/a", "acme/b"]
+        stopping = lambda: _RepoProvider(listings={"acme/a": _rate_limited()})  # noqa: E731
+        first, _, _ = self._sweep(stopping(), repos, now=self.NOW)
+        second, _, _ = self._sweep(stopping(), repos, now=self.NOW + self.TEN_MINUTES)
+        self.assertEqual(([self._stopped_line("GitHub for `acme`", 0, 2)], []), (first.warnings, second.warnings))
+        self._sweep(_RepoProvider(), repos, now=self.NOW + 2 * self.TEN_MINUTES)
+        third, _, _ = self._sweep(stopping(), repos, now=self.NOW + 3 * self.TEN_MINUTES)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 2)], third.warnings)
+        self.assertEqual({self.ACME: self.NOW + 3 * self.TEN_MINUTES}, self._state()["since"])
+
+    def test_a_stop_that_still_holds_an_hour_after_the_line_is_said_again_and_then_each_hour(self):
+        repos = ["acme/a", "acme/b"]
+        said = {}
+        for run in range(13):
+            provider = _RepoProvider(listings={"acme/a": _rate_limited()})
+            result, _, _ = self._sweep(provider, repos, now=self.NOW + run * self.TEN_MINUTES)
+            if result.warnings:
+                said[run] = result.warnings
+        self.assertEqual(
+            {
+                0: [self._stopped_line("GitHub for `acme`", 0, 2)],
+                6: [self._still_line("GitHub for `acme`", "1 hour", 2, 2)],
+                12: [self._still_line("GitHub for `acme`", "2 hours", 2, 2)],
+            },
+            said,
+        )
+        self.assertEqual(
+            ({self.ACME: self.NOW + 12 * self.TEN_MINUTES}, {self.ACME: self.NOW}),
+            (self._state()["toldAt"], self._state()["since"]),
+        )
+
+    def test_a_run_one_second_short_of_the_hour_says_nothing(self):
+        repos = ["acme/a"]
+        self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), repos, now=self.NOW)
+        short, _, _ = self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), repos, now=self.NOW + 3599)
+        self.assertEqual([], short.warnings)
+        due, _, _ = self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), repos, now=self.NOW + 3600)
+        self.assertEqual([self._still_line("GitHub for `acme`", "1 hour", 1, 1)], due.warnings)
+
+    def test_a_state_file_of_the_older_shape_loads_and_its_told_forge_is_said_again_an_hour_later(self):
+        # The older file keys by host and has no times. A host that is still a
+        # quota keeps its place and its told mark; `github.com` is no quota now.
+        repos = ["gitlab.com/one/a", "gitlab.com/one/b", "gitlab.com/one/c", "acme/a"]
+        self._write_state({"after": {"gitlab.com": "gitlab.com/one/a", "github.com": "acme/a"}, "told": ["gitlab.com", "github.com"]})
+        stopping = lambda: _RepoProvider(listings={"gitlab.com/one/b": _rate_limited()})  # noqa: E731
+        provider = stopping()
+        first, _, _ = self._sweep(provider, repos, now=self.NOW)
+        self.assertEqual(["acme/a", "gitlab.com/one/b"], provider.listed)
+        self.assertEqual([], first.warnings)
+        self.assertEqual(
+            {
+                "after": {"gitlab.com": "gitlab.com/one/a"},
+                "told": ["gitlab.com"],
+                "toldAt": {"gitlab.com": self.NOW},
+                "since": {"gitlab.com": self.NOW},
+            },
+            self._state(),
+        )
+        later, _, _ = self._sweep(stopping(), repos, now=self.NOW + 3600)
+        self.assertEqual([self._still_line("GitLab", "1 hour", 3, 3)], later.warnings)
+
+    def test_a_told_time_later_than_the_clock_starts_the_hour_again_and_says_nothing(self):
+        self._write_state(
+            {"after": {}, "told": [self.ACME], "toldAt": {self.ACME: self.NOW + 86400}, "since": {self.ACME: self.NOW + 86400}}
+        )
+        result, _, _ = self._sweep(_RepoProvider(listings={"acme/a": _rate_limited()}), ["acme/a"], now=self.NOW)
+        self.assertEqual([], result.warnings)
+        self.assertEqual(({self.ACME: self.NOW}, {self.ACME: self.NOW}), (self._state()["toldAt"], self._state()["since"]))
+
+    def test_state_fields_of_the_wrong_kind_are_read_as_missing(self):
+        for state in ([], {"after": [], "told": {}, "toldAt": [], "since": 3}, {"told": [self.ACME], "toldAt": {self.ACME: "soon"}, "since": {self.ACME: True}}):
+            with self.subTest(state=state):
+                self._write_state(state)
+                provider = _RepoProvider()
+                result, _, _ = self._sweep(provider, ["acme/a", "acme/b"], now=self.NOW)
+                self.assertEqual((["acme/a", "acme/b"], []), (provider.listed, result.warnings))
+
+    def test_a_dry_run_posts_the_line_every_time_and_saves_nothing(self):
+        repos = ["acme/a", "acme/b"]
+        for _ in range(2):
+            result, _, _ = self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos, dry_run=True)
+            self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 2)], result.warnings)
+        self.assertFalse(Path(self.home, gate.PR_SWEEP_STATE).exists())
+
+    def test_a_dry_run_inside_the_hour_posts_the_first_line_and_leaves_the_state_as_it_was(self):
+        repos = ["acme/a", "acme/b"]
+        self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos, now=self.NOW)
+        before = self._state()
+        result, _, _ = self._sweep(_RepoProvider(listings={"acme/b": _rate_limited()}), repos, dry_run=True, now=self.NOW + 60)
+        # This run starts after `acme/a`, at the repository that refuses.
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 2)], result.warnings)
+        self.assertEqual(before, self._state())
+
+    def test_a_recorded_pull_request_the_stop_kept_the_sweep_from_reading_is_not_answered_again(self):
+        Path(self.home, gate.UNREADABLE_RECORD).parent.mkdir(parents=True)
+        record = {"acme/a#2": "why", "acme/b#3": "why"}
+        Path(self.home, gate.UNREADABLE_RECORD).write_text(json.dumps(record), encoding="utf-8")
+        prs = {"acme/a": [make_pr(1, head_repo="acme/a"), make_pr(2, head_repo="acme/a")], "acme/b": [make_pr(3, head_repo="acme/b")]}
+        provider = _RepoProvider(listings=prs, comment_errors={("acme/a", 1): _rate_limited()})
+        result, _, _ = self._sweep(provider, list(prs))
+        self.assertEqual((["acme/a"], [("acme/a", 1)]), (provider.listed, provider.read))
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 0, 2)], result.warnings)
+        self.assertEqual(record, json.loads(Path(self.home, gate.UNREADABLE_RECORD).read_text(encoding="utf-8")))
+
+    def test_the_stop_applies_with_the_shared_listing_and_counts_a_quiet_repository_as_swept(self):
+        repos = ["acme/a", "acme/b", "acme/c"]
+        listing = {
+            "repositories": [
+                _listing_entry("acme/a"),
+                _listing_entry("acme/b", [_listing_row(2, source_repo="acme/b")]),
+                _listing_entry("acme/c", [_listing_row(3, source_repo="acme/c")]),
+            ]
+        }
+        provider = _RepoProvider(listings={"acme/b": _rate_limited()})
+        result, _, _ = self._sweep(provider, repos, listing=listing, setting="on")
+        self.assertEqual(["acme/b"], provider.listed)
+        self.assertEqual([self._stopped_line("GitHub for `acme`", 1, 3)], result.warnings)
+        self.assertEqual({self.ACME: "acme/a"}, self._state()["after"])
 
 
 class ResolverPathTest(unittest.TestCase):
@@ -5896,6 +7431,598 @@ class CuratorDeployedGateTest(unittest.TestCase):
         self.assertIsNotNone(name, "a2aCuratorAgentEnvVar moved or changed shape")
         self.assertIsNotNone(value, "a2aCuratorAgentEnvValue moved or changed shape")
         self.assertEqual((name.group(1), value.group(1)), (gate.CURATOR_DEPLOYED_ENV, gate.CURATOR_DEPLOYED_VALUE))
+
+
+class ListingNoneSweepTest(unittest.TestCase):
+    """One notice for a repository the broker has had on its `none` list for a day."""
+
+    A = "fake:forge.example/acme/a"
+    B = "github:github.com/acme/b"
+    NOW = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    DAY_AGO = "2026-12-10T12:00:00Z"
+    HELD = (
+        "Too many repositories are in that state for Kage to count them from what it last saw, so while an "
+        "incident limit is set Kage opens no automatic incident pull requests."
+    )
+    NOW_HELD = (
+        "⚠️ **Automatic incident pull requests are on hold:** too many repositories can't be listed for Kage to "
+        "count them from what it last saw. An admin needs to check the repositories Kage reported earlier, or "
+        "remove them from the `repositories` list. The credential broker's log names each one. The hold ends by itself once Kage "
+        "can list them again."
+    )
+    TOLD_AT = "2026-12-11T12:00:00Z"
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        patch = mock.patch.dict(
+            "os.environ",
+            {
+                "HERMES_HOME": self.home.name,
+                "INCIDENT_TRIAGE_OPEN_PULL_REQUEST": "true",
+                "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS": "5",
+            },
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.answer = {"repositories": [], "countedNone": []}
+        self.calls = []
+
+    def counted(self, key, since, reason="not_found", path=None):
+        """`path` is the repository's own name on its forge, which the broker gives beside the key."""
+        self.answer["countedNone"].append({"repository": key, "reason": reason, "since": since})
+        entry = {"repository": key, "state": "none"}
+        if path is not None:
+            entry["path"] = path
+        self.answer["repositories"].append(entry)
+
+    # A key as `gitops_workspace._repository_keys` writes it, the path the
+    # broker names for it (None: a broker that names none), and what the
+    # notice calls the repository and its forge.
+    NAMED = (
+        # A forge host with no dot, registered as http://gitea:3000/acme/apps.
+        ("gitea:gitea/acme/apps", "acme/apps", "acme/apps", "gitea"),
+        ("gitea:gitea/acme/apps", None, "acme/apps", "gitea"),
+        ("github:github.com/acme/b", "acme/b", "acme/b", "GitHub"),
+        ("github:ghe.corp.example/acme/b", "acme/b", "acme/b", "ghe.corp.example"),
+        ("gitlab:gitlab.com/group/sub/apps", "group/sub/apps", "group/sub/apps", "GitLab"),
+        ("gitlab:gitlab.example/group/sub/apps", None, "group/sub/apps", "gitlab.example"),
+        ("bitbucket-datacenter:bb.example/projects/plat/repos/apps", "plat/apps", "plat/apps", "bb.example"),
+        ("bitbucket-datacenter:bb.example/scm/plat/tools", "plat/tools", "plat/tools", "bb.example"),
+        # A broker that names no path: the key's own path, whole.
+        ("bitbucket-datacenter:bb.example/scm/plat/tools", None, "scm/plat/tools", "bb.example"),
+        # A path the broker names that is not text is not used.
+        ("gitea:gitea.example/acme/apps", 7, "acme/apps", "gitea.example"),
+        ("gitea:gitea.example/acme/apps", "", "acme/apps", "gitea.example"),
+    )
+
+    def test_the_keys_named_here_are_the_ones_the_managed_list_is_keyed_by(self):
+        import gitops_workspace
+
+        for url, kind, key in (
+            # A port in the URL is in no key.
+            ("http://gitea:3000/acme/apps", "gitea", "gitea:gitea/acme/apps"),
+            ("https://git.corp.example:8443/acme/c", "gitea", "gitea:git.corp.example/acme/c"),
+            ("https://github.com/acme/b", "github", "github:github.com/acme/b"),
+            ("acme/b", "github", "github:github.com/acme/b"),
+            ("https://gitlab.com/group/sub/apps", "gitlab", "gitlab:gitlab.com/group/sub/apps"),
+            (
+                "https://bb.example/projects/PLAT/repos/apps",
+                "bitbucket-datacenter",
+                "bitbucket-datacenter:bb.example/projects/plat/repos/apps",
+            ),
+            ("https://bb.example/scm/plat/tools.git", "bitbucket-datacenter", "bitbucket-datacenter:bb.example/scm/plat/tools"),
+        ):
+            with self.subTest(url=url), mock.patch.object(gitops_workspace, "github_host", return_value="github.com"):
+                self.assertEqual([key], gitops_workspace._repository_keys([{"url": url, "type": kind}], "managed_repos"))
+        with mock.patch.object(gitops_workspace, "github_host", return_value="ghe.corp.example"):
+            self.assertEqual(
+                ["github:ghe.corp.example/acme/b"],
+                gitops_workspace._repository_keys([{"url": "https://ghe.corp.example/acme/b", "type": "github"}], "managed_repos"),
+            )
+
+    def test_one_repository_is_named_by_the_path_the_broker_gives_and_its_forge_by_the_key_s_host(self):
+        for key, path, name, forge_name in self.NAMED:
+            for reason, line in (
+                (
+                    "not_found",
+                    f"⚠️ **{name}:** Kage hasn't been able to list this repository for a day, and {forge_name} now "
+                    "refuses to show it: it is gone, renamed, or hidden from Kage's credentials. Kage counts the "
+                    "pull requests of its own that it last saw there. An admin needs to fix the repository's name or its "
+                    "access, or remove it from the `repositories` list.",
+                ),
+                (
+                    "failed_refreshes",
+                    f"⚠️ **{name}:** Kage hasn't been able to list this repository on {forge_name} for a day. Kage counts "
+                    "the pull requests of its own that it last saw there. An admin needs to check the repository, or remove it "
+                    "from the `repositories` list.",
+                ),
+            ):
+                with self.subTest(key=key, path=path, reason=reason):
+                    self.answer = {"repositories": [], "countedNone": []}
+                    self.counted(key, self.DAY_AGO, reason=reason, path=path)
+                    self.assertEqual([line], self.sweep().warnings)
+                    (Path(self.home.name) / gate.LISTING_NONE_RECORD).unlink()
+
+    def test_each_row_of_a_post_of_several_names_its_repository_and_forge_the_same_way(self):
+        named = [self.NAMED[index] for index in (0, 2, 3, 4, 6)]
+        self.assertEqual(gate.LISTING_NONE_NOTICE_MAX_NAMED, len(named))
+        for number, (key, path, _name, _forge) in enumerate(named):
+            self.counted(key, self.DAY_AGO, reason="not_found" if number % 2 else "failed_refreshes", path=path)
+        self.assertEqual(
+            [
+                "• **acme/apps** on gitea",
+                "• **acme/b** on GitHub, which now refuses to show it: it is gone, renamed, or hidden from Kage's "
+                "credentials",
+                "• **acme/b** on ghe.corp.example",
+                "• **group/sub/apps** on GitLab, which now refuses to show it: it is gone, renamed, or hidden from "
+                "Kage's credentials",
+                "• **plat/apps** on bb.example",
+            ],
+            self.sweep().warnings[1:],
+        )
+
+    def exceed(self, exceeded=True):
+        """Put the broker past its bound, where each counted repository answers unknown, or back within it."""
+        self.answer["noneBoundExceeded"] = exceeded
+        counted = {item["repository"] for item in self.answer["countedNone"]}
+        for item in self.answer["repositories"]:
+            if item["repository"] in counted:
+                item["state"] = "unknown" if exceeded else "none"
+
+    def sweep(self, dry_run=False, now=None):
+        def call(verb, payload, **kwargs):
+            self.calls.append((verb, payload))
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+        with mock.patch.object(gate.forge, "call_install", side_effect=call):
+            return gate.sweep_listing_none(dry_run, now=now or self.NOW)
+
+    def record(self):
+        path = Path(self.home.name) / gate.LISTING_NONE_RECORD
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_it_is_registered_and_reads_the_kept_listing_of_every_repository(self):
+        self.assertIs(gate.SWEEPS["listing_none"], gate.sweep_listing_none)
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual([("proposal-listing", {})], self.calls)
+
+    def test_an_install_that_counts_nothing_from_the_listing_asks_the_broker_nothing(self):
+        # The incident count reads the listing only with the opt-in on and a
+        # limit above 0. On any other install nothing counts from it, and a
+        # broker that keeps none refuses the verb, so the sweep does not send
+        # it: no hop, no refusal for the broker to count, no stderr line.
+        self.counted(self.A, self.DAY_AGO)
+        for opt_in, limit in (
+            (None, None), (None, "5"), ("true", None), ("true", "0"), ("true", "-2"), ("true", "banana"),
+            ("false", "5"), ("yes", "5"), ("", "5"), ("true", ""),
+        ):
+            with self.subTest(opt_in=opt_in, limit=limit):
+                environ = {
+                    key: value
+                    for key, value in os.environ.items()
+                    if key not in (gate.INCIDENT_PR_OPT_IN_ENV, gate.INCIDENT_PR_LIMIT_ENV)
+                }
+                if opt_in is not None:
+                    environ[gate.INCIDENT_PR_OPT_IN_ENV] = opt_in
+                if limit is not None:
+                    environ[gate.INCIDENT_PR_LIMIT_ENV] = limit
+                stderr = io.StringIO()
+                with mock.patch.dict("os.environ", environ, clear=True), mock.patch.object(sys, "stderr", stderr):
+                    self.assertEqual([], self.sweep().warnings)
+                self.assertEqual([], self.calls)
+                self.assertEqual("", stderr.getvalue())
+                self.assertIsNone(self.record())
+        for opt_in, limit in (("true", "5"), (" TRUE ", " 12 ")):
+            with self.subTest(opt_in=opt_in, limit=limit):
+                self.calls.clear()
+                with mock.patch.dict(
+                    "os.environ", {gate.INCIDENT_PR_OPT_IN_ENV: opt_in, gate.INCIDENT_PR_LIMIT_ENV: limit}
+                ):
+                    self.sweep(dry_run=True)
+                self.assertEqual([("proposal-listing", {})], self.calls)
+
+    def test_the_two_variables_are_the_ones_the_incident_count_reads(self):
+        source = (Path(gate.__file__).parent / "session_kv_server.py").read_text(encoding="utf-8")
+        self.assertIn(f'INCIDENT_TRIAGE_OPEN_PR_ENV = "{gate.INCIDENT_PR_OPT_IN_ENV}"', source)
+        self.assertIn(f'INCIDENT_TRIAGE_OPEN_PR_ON = "{gate.INCIDENT_PR_OPT_IN_ON}"', source)
+        self.assertIn(f'INCIDENT_TRIAGE_MAX_OPEN_PR_ENV = "{gate.INCIDENT_PR_LIMIT_ENV}"', source)
+
+    def test_a_repository_counted_for_less_than_a_day_posts_nothing(self):
+        self.counted(self.A, "2026-12-10T12:00:01Z")
+        self.assertEqual([], self.sweep().warnings)
+        self.assertIsNone(self.record())
+
+    def test_one_repository_counted_for_a_day_gets_one_line_that_names_it(self):
+        for key, reason, line in (
+            (
+                self.A,
+                "not_found",
+                "⚠️ **acme/a:** Kage hasn't been able to list this repository for a day, and forge.example now "
+                "refuses to show it: it is gone, renamed, or hidden from Kage's credentials. Kage counts the "
+                "pull requests of its own that it last saw there. An admin needs to fix the repository's name or its "
+                "access, or remove it from the `repositories` list.",
+            ),
+            (
+                self.B,
+                "failed_refreshes",
+                "⚠️ **acme/b:** Kage hasn't been able to list this repository on GitHub for a day. Kage counts "
+                "the pull requests of its own that it last saw there. An admin needs to check the repository, or remove it "
+                "from the `repositories` list.",
+            ),
+        ):
+            with self.subTest(reason=reason):
+                self.answer = {"repositories": [], "countedNone": []}
+                self.counted(key, self.DAY_AGO, reason=reason)
+                self.assertEqual([line], self.sweep().warnings)
+                # Not one for each tick.
+                self.assertEqual([], self.sweep().warnings)
+                self.assertEqual({key: self.DAY_AGO}, self.record())
+                (Path(self.home.name) / gate.LISTING_NONE_RECORD).unlink()
+
+    def test_several_repositories_in_one_post_say_the_effect_and_the_fix_once(self):
+        self.counted(self.A, self.DAY_AGO)
+        self.counted(self.B, "2026-12-09T00:00:00Z", reason="failed_refreshes")
+        warnings = self.sweep().warnings
+        self.assertEqual(
+            [
+                "⚠️ **Kage hasn't been able to list 2 repositories for a day.** Kage counts the pull requests of "
+                "its own that it last saw in each. An admin needs to check each repository's name and access, or "
+                "remove it from the `repositories` list.",
+                "• **acme/a** on forge.example, which now refuses to show it: it is gone, renamed, or hidden from "
+                "Kage's credentials",
+                "• **acme/b** on GitHub",
+            ],
+            warnings,
+        )
+        post = "\n".join(warnings)
+        self.assertEqual(1, post.count("Kage counts the pull requests"))
+        self.assertEqual(1, post.count("An admin needs"))
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual({self.A: self.DAY_AGO, self.B: "2026-12-09T00:00:00Z"}, self.record())
+
+    def test_a_broker_restart_does_not_post_the_notice_again(self):
+        self.counted(self.A, self.DAY_AGO)
+        self.assertEqual(1, len(self.sweep().warnings))
+        # After a restart the broker's list is empty until the repository is refused again, with a new time.
+        self.answer = {"repositories": [{"repository": self.A, "state": "unknown"}], "countedNone": []}
+        self.assertEqual([], self.sweep().warnings)
+        self.answer = {"repositories": [], "countedNone": []}
+        self.counted(self.A, "2026-12-11T11:00:00Z")
+        later = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        self.assertEqual([], self.sweep(now=later).warnings)
+
+    def test_a_repository_listed_again_or_no_longer_managed_can_be_posted_again(self):
+        for gone in ([{"repository": self.A, "state": "listed"}], []):
+            with self.subTest(repositories=gone):
+                self.answer = {"repositories": [], "countedNone": []}
+                self.counted(self.A, self.DAY_AGO)
+                self.sweep()
+                self.answer = {"repositories": gone, "countedNone": []}
+                self.sweep()
+                self.assertEqual({}, self.record())
+                self.answer = {"repositories": [], "countedNone": []}
+                self.counted(self.A, "2026-12-12T00:00:00Z")
+                later = datetime(2026, 12, 13, 0, 0, tzinfo=timezone.utc)
+                self.assertEqual(1, len(self.sweep(now=later).warnings))
+
+    def test_an_install_whose_bound_is_none_at_all_is_not_told_of_too_many_repositories(self):
+        """One or two managed repositories: the broker's bound is 0, so one unlistable repository is past it."""
+        self.counted(self.A, self.DAY_AGO)
+        self.answer["noneBound"] = 0
+        self.exceed()
+        (warning,) = self.sweep().warnings
+        self.assertEqual(
+            "⚠️ **acme/a:** Kage hasn't been able to list this repository for a day, and forge.example now refuses "
+            "to show it: it is gone, renamed, or hidden from Kage's credentials. With this few repositories Kage "
+            "does not count one it can't list from what it last saw, so while an incident limit is set Kage opens "
+            "no automatic incident pull requests. An admin needs to fix the repository's name or its access, or "
+            "remove it from the `repositories` list.",
+            warning,
+        )
+        self.assertNotIn("Too many", warning)
+        # Both of a two-repository install: the post of several says the same.
+        self.answer = {"repositories": [], "countedNone": [], "noneBound": 0}
+        self.counted(self.A, self.DAY_AGO)
+        self.counted(self.B, self.DAY_AGO)
+        self.exceed()
+        Path(self.home.name, gate.LISTING_NONE_RECORD).unlink()
+        first = self.sweep().warnings[0]
+        self.assertIn("With this few repositories Kage does not count one it can't list", first)
+        self.assertNotIn("Too many", first)
+        # A bound the answer does not give as a number keeps the usual sentence.
+        for bound in (None, False, "0"):
+            with self.subTest(bound=bound):
+                self.answer = {"repositories": [], "countedNone": [], "noneBound": bound}
+                self.counted(self.A, self.DAY_AGO)
+                self.exceed()
+                Path(self.home.name, gate.LISTING_NONE_RECORD).unlink()
+                self.assertIn(self.HELD, self.sweep().warnings[0])
+
+    def test_past_the_brokers_bound_the_notice_says_incident_pull_requests_are_held(self):
+        self.counted(self.A, self.DAY_AGO)
+        # Counted for under a day: past the bound of 1 with it, and not yet posted about.
+        self.counted(self.B, "2026-12-11T11:00:00Z", reason="failed_refreshes")
+        self.answer["noneBound"] = 1
+        self.exceed()
+        (warning,) = self.sweep().warnings
+        self.assertEqual(
+            "⚠️ **acme/a:** Kage hasn't been able to list this repository for a day, and forge.example now refuses "
+            f"to show it: it is gone, renamed, or hidden from Kage's credentials. {self.HELD} An admin "
+            "needs to fix the repository's name or its access, or remove it from the `repositories` list.",
+            warning,
+        )
+        self.assertNotIn("Kage counts the pull requests of its own", warning)
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual(
+            {
+                self.A: self.DAY_AGO,
+                gate.LISTING_NONE_RECORD_HELD_KEY: "true",
+                gate.LISTING_NONE_RECORD_HELD_AT_KEY: self.TOLD_AT,
+            },
+            self.record(),
+        )
+
+    def test_crossing_the_bound_after_the_notices_posts_once_that_pull_requests_are_on_hold(self):
+        # Four repositories noticed within the bound were told "Kage counts
+        # the pull requests of its own that it last saw in each". Past the
+        # bound that is no longer true, and no new notice would say so.
+        keys = [f"github:github.com/acme/r{index}" for index in range(4)]
+        for key in keys:
+            self.counted(key, self.DAY_AGO)
+        self.assertEqual(5, len(self.sweep().warnings))
+        self.assertNotIn(gate.LISTING_NONE_RECORD_HELD_KEY, self.record())
+        self.exceed()
+        self.assertEqual([self.NOW_HELD], self.sweep().warnings)
+        # Once for the crossing, and a watcher that starts again reads the record.
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual("true", self.record()[gate.LISTING_NONE_RECORD_HELD_KEY])
+        self.assertEqual(self.TOLD_AT, self.record()[gate.LISTING_NONE_RECORD_HELD_AT_KEY])
+
+    def test_a_crossing_on_an_install_whose_bound_is_none_at_all_does_not_say_too_many(self):
+        """A notice posted within a bound of 1, then the managed list shrinks to two repositories: the bound is 0."""
+        self.counted(self.A, self.DAY_AGO)
+        self.answer["noneBound"] = 1
+        self.assertEqual(1, len(self.sweep().warnings))
+        self.answer["noneBound"] = 0
+        self.exceed()
+        self.assertEqual(
+            [
+                "⚠️ **Automatic incident pull requests are on hold:** with this few repositories Kage does not "
+                "count one it can't list from what it last saw. An admin needs to check the repositories Kage "
+                "reported earlier, or remove them from the `repositories` list. The credential broker's log names "
+                "each one. The hold ends by itself once Kage can list them again."
+            ],
+            self.sweep().warnings,
+        )
+        self.assertEqual([], self.sweep().warnings)
+
+    def test_a_dry_run_of_a_crossing_reports_it_and_records_nothing(self):
+        self.counted(self.A, self.DAY_AGO)
+        self.sweep()
+        before = self.record()
+        self.exceed()
+        self.assertEqual([self.NOW_HELD], self.sweep(dry_run=True).warnings)
+        self.assertEqual(before, self.record())
+
+    def test_the_end_of_a_hold_posts_nothing_and_clears_the_mark(self):
+        self.counted(self.A, self.DAY_AGO)
+        self.exceed()
+        self.assertEqual(1, len(self.sweep().warnings))
+        self.exceed(False)
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual({self.A: self.DAY_AGO, gate.LISTING_NONE_RECORD_HELD_AT_KEY: self.TOLD_AT}, self.record())
+
+    def test_a_bound_crossed_again_within_a_day_does_not_post_the_hold_again(self):
+        # A repository at the bound's edge that is refused and listed on
+        # alternate ticks crosses the bound every tick.
+        keys = [f"github:github.com/acme/r{index}" for index in range(4)]
+        for key in keys:
+            self.counted(key, self.DAY_AGO)
+        self.sweep()
+        self.exceed()
+        self.assertEqual([self.NOW_HELD], self.sweep().warnings)
+        for minutes in range(10, 24 * 60, 10):
+            tick = self.NOW + timedelta(minutes=minutes)
+            self.exceed(minutes % 20 == 0)
+            self.assertEqual([], self.sweep(now=tick).warnings, minutes)
+        # A day after chat was told, a crossing is posted again, once.
+        self.exceed(False)
+        self.sweep(now=self.NOW + timedelta(days=1))
+        self.assertNotIn(gate.LISTING_NONE_RECORD_HELD_AT_KEY, self.record())
+        self.exceed()
+        self.assertEqual([self.NOW_HELD], self.sweep(now=self.NOW + timedelta(days=1, minutes=10)).warnings)
+        self.assertEqual([], self.sweep(now=self.NOW + timedelta(days=1, minutes=20)).warnings)
+
+    def test_a_hold_that_starts_within_a_day_of_the_last_and_stays_is_posted_once_the_day_is_up(self):
+        keys = [f"github:github.com/acme/r{index}" for index in range(4)]
+        for key in keys:
+            self.counted(key, self.DAY_AGO)
+        self.sweep()
+        noticed = dict.fromkeys(keys, self.DAY_AGO)
+        held, held_at = gate.LISTING_NONE_RECORD_HELD_KEY, gate.LISTING_NONE_RECORD_HELD_AT_KEY
+        # A hold is posted, and ends ten minutes later.
+        self.exceed()
+        self.assertEqual([self.NOW_HELD], self.sweep().warnings)
+        self.assertEqual({**noticed, held: "true", held_at: self.TOLD_AT}, self.record())
+        self.exceed(False)
+        self.assertEqual([], self.sweep(now=self.NOW + timedelta(minutes=10)).warnings)
+        self.assertEqual({**noticed, held_at: self.TOLD_AT}, self.record())
+        # Ten minutes on the bound is crossed again, and stays crossed: nothing
+        # is posted for the rest of the day, and chat is not recorded as told.
+        self.exceed()
+        for minutes in range(20, 24 * 60, 10):
+            self.assertEqual([], self.sweep(now=self.NOW + timedelta(minutes=minutes)).warnings, minutes)
+            self.assertEqual({**noticed, held_at: self.TOLD_AT}, self.record(), minutes)
+        # The first tick after the day posts the hold, once.
+        self.assertEqual([self.NOW_HELD], self.sweep(now=self.NOW + timedelta(days=1)).warnings)
+        self.assertEqual({**noticed, held: "true", held_at: "2026-12-12T12:00:00Z"}, self.record())
+        # Not again in the next day, nor after it while the same hold lasts.
+        for minutes in range(10, 24 * 60, 10):
+            self.assertEqual([], self.sweep(now=self.NOW + timedelta(days=1, minutes=minutes)).warnings, minutes)
+        self.assertEqual({**noticed, held: "true", held_at: "2026-12-12T12:00:00Z"}, self.record())
+        self.assertEqual([], self.sweep(now=self.NOW + timedelta(days=2)).warnings)
+        self.assertEqual({**noticed, held: "true"}, self.record())
+
+    def test_a_hold_that_lasts_is_posted_once_however_long_it_lasts(self):
+        keys = [f"github:github.com/acme/r{index}" for index in range(4)]
+        for key in keys:
+            self.counted(key, self.DAY_AGO)
+        self.sweep()
+        self.exceed()
+        self.assertEqual([self.NOW_HELD], self.sweep().warnings)
+        for days in (1, 2, 7):
+            self.assertEqual([], self.sweep(now=self.NOW + timedelta(days=days)).warnings, days)
+
+    def test_a_hold_is_not_over_while_any_repository_still_answers_unknown(self):
+        # A broker that started again has an empty list and is within its
+        # bound for a pass, while its repositories answer unknown and the
+        # count is still unknown: the hold has not ended.
+        self.counted(self.A, self.DAY_AGO)
+        self.exceed()
+        self.sweep()
+        self.answer = {
+            "repositories": [{"repository": self.A, "state": "unknown"}],
+            "countedNone": [],
+            "noneBoundExceeded": False,
+        }
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual("true", self.record()[gate.LISTING_NONE_RECORD_HELD_KEY])
+        # The repositories all listed again ends it, with nothing posted.
+        self.answer = {"repositories": [{"repository": self.A, "state": "listed"}], "countedNone": []}
+        self.assertEqual([], self.sweep().warnings)
+        self.assertEqual({gate.LISTING_NONE_RECORD_HELD_AT_KEY: self.TOLD_AT}, self.record())
+
+    def test_past_the_bound_with_nothing_noticed_yet_posts_nothing_until_the_day_is_up(self):
+        self.counted(self.A, "2026-12-11T11:00:00Z")
+        self.exceed()
+        self.assertEqual([], self.sweep().warnings)
+        self.assertIsNone(self.record())
+
+    def test_a_tick_names_a_few_repositories_and_counts_the_rest(self):
+        for bound_exceeded, effect in (
+            (False, "Kage counts the pull requests of its own that it last saw in each."),
+            (True, self.HELD),
+        ):
+            with self.subTest(exceeded=bound_exceeded):
+                self.answer = {"repositories": [], "countedNone": [], "noneBoundExceeded": bound_exceeded}
+                keys = [f"github:github.com/acme/r{index:03d}" for index in range(800)]
+                for key in keys:
+                    self.counted(key, self.DAY_AGO)
+                warnings = self.sweep().warnings
+                self.assertEqual(gate.LISTING_NONE_NOTICE_MAX_NAMED + 2, len(warnings))
+                self.assertEqual(
+                    f"⚠️ **Kage hasn't been able to list 800 repositories for a day.** {effect} An admin needs to "
+                    "check each repository's name and access, or remove it from the `repositories` list.",
+                    warnings[0],
+                )
+                self.assertTrue(warnings[1].startswith("• **acme/r000** on GitHub"), warnings[1])
+                self.assertEqual("• 795 more: the credential broker's log names each one", warnings[-1])
+                post = "\n".join(warnings)
+                self.assertEqual(1, post.count(effect))
+                self.assertEqual(1, post.count("An admin needs"))
+                self.assertNotIn("credential proxy", post)
+                # Every one is recorded, so the next tick posts nothing.
+                held_keys = {gate.LISTING_NONE_RECORD_HELD_KEY, gate.LISTING_NONE_RECORD_HELD_AT_KEY}
+                self.assertEqual(set(keys), set(self.record()) - held_keys)
+                self.assertEqual([], self.sweep().warnings)
+                (Path(self.home.name) / gate.LISTING_NONE_RECORD).unlink()
+
+    def test_one_repository_past_the_named_few_is_counted_in_the_singular(self):
+        for index in range(gate.LISTING_NONE_NOTICE_MAX_NAMED + 1):
+            self.counted(f"github:github.com/acme/r{index}", self.DAY_AGO)
+        warnings = self.sweep().warnings
+        self.assertEqual("• 1 more: the credential broker's log names it", warnings[-1])
+
+    def test_a_dry_run_reports_and_writes_no_record(self):
+        self.counted(self.A, self.DAY_AGO)
+        self.assertEqual(1, len(self.sweep(dry_run=True).warnings))
+        self.assertIsNone(self.record())
+
+    def test_a_record_write_that_fails_keeps_the_earlier_record_and_leaves_no_other_file(self):
+        self.counted(self.A, self.DAY_AGO)
+        self.assertEqual(1, len(self.sweep().warnings))
+        earlier = self.record()
+        self.assertEqual({self.A: self.DAY_AGO}, earlier)
+        folder = (Path(self.home.name) / gate.LISTING_NONE_RECORD).parent
+        self.counted(self.B, self.DAY_AGO)
+        real_open = io.open
+
+        class Full:
+            """A file that opens and takes no data: the disk is full."""
+
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def full_disk(*args, **kwargs):
+            return Full(real_open(*args, **kwargs))
+
+        for name, failure in (
+            ("the write", mock.patch("io.open", side_effect=full_disk)),
+            ("the rename", mock.patch.object(gate.os, "replace", side_effect=OSError(errno.EIO, "Input/output error"))),
+        ):
+            with self.subTest(failed=name):
+                stderr = io.StringIO()
+                with failure, mock.patch.object(sys, "stderr", stderr):
+                    self.assertEqual(1, len(self.sweep().warnings))
+                self.assertIn("github_scan_gate: listing notice record not written: ", stderr.getvalue())
+                # The record of the first notice is whole, so the next tick does not post it again.
+                self.assertEqual(earlier, self.record())
+                self.assertEqual([gate.LISTING_NONE_RECORD.name], sorted(item.name for item in folder.iterdir()))
+        # The next tick posts only the notice whose record was not written, and records it.
+        (warning,) = self.sweep().warnings
+        self.assertIn("**acme/b:**", warning)
+        self.assertEqual({self.A: self.DAY_AGO, self.B: self.DAY_AGO}, self.record())
+        self.assertEqual([gate.LISTING_NONE_RECORD.name], sorted(item.name for item in folder.iterdir()))
+
+    def test_a_listing_the_install_has_off_writes_no_line_and_any_other_failure_does(self):
+        self.counted(self.A, self.DAY_AGO)
+        line = "github_scan_gate: proposal listing not read: ForgeError\n"
+        code = "PROPOSAL_LISTING_UNAVAILABLE"
+        off = gate.forge.ForgeError(code, "the listing is off (CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING)")
+        for error, written in (
+            (off, ""),
+            # The same code from a broker that keeps none for another reason: no detail, its message.
+            (gate.forge.ForgeError(code, "the listing of open proposals is not kept on this broker"), line),
+            (gate.forge.ForgeError(code), line),
+            (gate.forge.ForgeError("BROKER_UNREACHABLE", "the listing is off"), line),
+        ):
+            with self.subTest(error=str(error)):
+                self.answer = error
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "stderr", stderr):
+                    self.assertEqual([], self.sweep().warnings)
+                self.assertEqual(written, stderr.getvalue())
+                self.assertIsNone(self.record())
+        # The code and the detail's start are the broker's own.
+        broker = (Path(gate.__file__).parent / "vcs_broker.py").read_text(encoding="utf-8")
+        self.assertIn(f'PROPOSAL_LISTING_UNAVAILABLE_CODE = "{gate.LISTING_OFF_CODE}"', broker)
+        self.assertIn(f'PROPOSAL_LISTING_OFF_DETAIL_PREFIX = "{gate.LISTING_OFF_DETAIL_PREFIX}"', broker)
+
+    def test_a_broker_that_cannot_answer_is_quiet(self):
+        self.answer = RuntimeError("PROPOSAL_LISTING_UNAVAILABLE")
+        self.assertEqual([], self.sweep().warnings)
+        self.answer = {"repositories": "nope"}
+        self.assertEqual([], self.sweep().warnings)
+
+    def test_an_entry_without_a_readable_time_or_name_is_skipped(self):
+        self.counted(self.A, "yesterday")
+        self.counted("", "2026-12-01T00:00:00Z")
+        self.assertEqual([], self.sweep().warnings)
 
 
 if __name__ == "__main__":

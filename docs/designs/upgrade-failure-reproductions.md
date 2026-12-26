@@ -85,7 +85,7 @@ the seeded fleet on `main` holds for it. The fleet can carry a before-state only
     no scenario script; nothing on the fleet.
 25. [The target patch is withdrawn before the
     window](#25-the-target-patch-is-withdrawn-before-the-window): not reproduced; no scenario
-    script; `version-laggard` on seeded-b carries the running-patch half.
+    script; `version-offered-off-channel` on seeded-b carries the running-patch half.
 26. [A known issue in an add-on at the target
     version](#26-a-known-issue-in-an-add-on-at-the-target-version): not reproduced; no scenario
     script; nothing on the fleet.
@@ -329,7 +329,7 @@ default-deny NetworkPolicy sat unenforced, switching enforcement on changed noth
 pool upgrade rebuilt the node with calico and cut traffic; the trigger is the enforcement switch
 applied at the rebuild, not a version change.
 
-Fleet: no named role, but seeded-a holds the before-state: default-deny NetworkPolicies in thirteen of its eighteen seeded namespaces (`seeded-reliability`, `seeded-debug`, `seeded-capacity`, `seeded-stall`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-cpu-cycle`, `seeded-reservation`, `seeded-qos`, `seeded-scaled-zero`, `seeded-shapes`, `seeded-defaults`; `seeded-security` and `seeded-intent` have none on purpose, `seeded-build` holds only a ConfigMap, and `seeded-deprecation` and `seeded-long-name` have an egress-only policy) with neither the network-policy add-on nor Dataplane V2 enforcing them, which the first Recommender read counted as the catch for this entry.
+Fleet: no named role, but seeded-a holds the before-state: default-deny NetworkPolicies in fourteen of its nineteen seeded namespaces (`seeded-reliability`, `seeded-debug`, `seeded-capacity`, `seeded-stall`, `seeded-token`, `seeded-requests`, `seeded-headroom`, `seeded-family`, `seeded-cpu-cycle`, `seeded-reservation`, `seeded-qos`, `seeded-scaled-zero`, `seeded-shapes`, `seeded-defaults`; `seeded-security` and `seeded-intent` have none on purpose, `seeded-build` holds only a ConfigMap, and `seeded-deprecation` and `seeded-long-name` have an egress-only policy) with neither the network-policy add-on nor Dataplane V2 enforcing them, which the first Recommender read counted as the catch for this entry.
 
 Reproduction: `bench/upgrade-scenarios/scenarios/16.sh`, evidence
 `bench/upgrade-scenarios/evidence/16/dataplane.txt`, and item 16 of the harness README. Detection,
@@ -450,8 +450,8 @@ Reproduction: none. Detection, where to look, mitigation and what reads it today
 Harness: none. The entry comes from the same support history; which patches a channel lists is
 the provider's, so no script plants a withdrawn target.
 
-Fleet: `version-laggard` on seeded-b holds the control plane at a patch the REGULAR channel has
-moved past, the rule's running-patch risk; no withdrawn target.
+Fleet: `version-offered-off-channel` on seeded-b asserts the control plane is on a patch the REGULAR
+channel has moved past, the rule's running-patch risk; no withdrawn target.
 
 Reproduction: none. Detection, where to look, mitigation and what reads it today: [catalogue entry
 25](upgrade-failure-catalogue.md#25-the-target-patch-is-withdrawn-before-the-window).

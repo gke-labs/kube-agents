@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
@@ -29,7 +30,7 @@ var projectPlannerVendored = map[string]string{
 }
 
 // The persona loads and renders for core-agent with read_file and shell
-// alone (no web search, no MCP server), its four skills, and one optional
+// alone (no web search, no MCP server), its five skills, and one optional
 // parameter, dry_run, which the review's canary sets: a consult names no
 // target, and neither does the weekly review.
 func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
@@ -40,7 +41,7 @@ func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 		skills = append(skills, s.Name)
 	}
 	slices.Sort(skills)
-	if want := []string{"project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
+	if want := []string{"project-plans", "project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
 	if ps := p.Manifest.Parameters; len(ps) != 1 || ps[0].Name != "dry_run" || ps[0].Required {
@@ -73,7 +74,8 @@ func TestTheProjectPlannerPersonaCopiesMatchTheirSources(t *testing.T) {
 
 // The instructions keep the rules the profile's answers depend on: read-only,
 // a citation for every finding, quoted text as data, and the bound stated as
-// what the install can see rather than what the asker can.
+// what the install can see rather than what the asker can, and a finding
+// held to the thing the question names (#9626).
 func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	for _, rule := range []string{
@@ -85,6 +87,7 @@ func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 		"what you didn't check",
 		"**Your reply is the answer and nothing else.** Work silently",
 		"Never name a record or item you left out",
+		"When the question names a workload, a record or item about a different workload is not a finding",
 	} {
 		if !strings.Contains(p.Instructions, rule) {
 			t.Errorf("instructions no longer say %q", rule)
@@ -137,6 +140,12 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 			"The script writes nothing.",
 			"Never put this in the weekly digest.",
 		},
+		"project-plans": {
+			"Never push, publish, branch, commit, or open, comment on or update a pull request or an issue",
+			"The script writes nothing.",
+			"Never mark a phase after the first approved.",
+			"Never invent a number.",
+		},
 	} {
 		for _, line := range lines {
 			if !strings.Contains(text[name], line) {
@@ -144,7 +153,7 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"project-review", "record-proposal"} {
+	for _, name := range []string{"project-review", "record-proposal", "project-plans"} {
 		for _, verb := range []string{"\" publish", "\" commit", "proposal create", "issue comment", "\" branch "} {
 			if strings.Contains(text[name], verb) {
 				t.Errorf("%s names the write verb %q", name, verb)
@@ -189,12 +198,14 @@ func TestTheProjectPlannerReviewSaysWhenItWasBlind(t *testing.T) {
 	if strings.Contains(review, "If there are no items, or") {
 		t.Error("project-review answers [SILENT] on no items without asking whether its reads worked")
 	}
-	if !strings.Contains(text["record-proposal"], "set `S` to the absolute path of `../project-review/scripts/planner_state.py`") {
-		t.Error("record-proposal runs \"$S\" without setting it; a chat task never follows the review's steps")
-	}
-	for _, id := range []string{"LES-2026-NNN", "DEC-2026-NNN"} {
-		if strings.Contains(text["record-proposal"], id) {
-			t.Errorf("record-proposal fixes the year in %s; the id takes the year of today's date", id)
+	for _, name := range []string{"record-proposal", "project-plans"} {
+		if !strings.Contains(text[name], "set `S` to the absolute path of `../project-review/scripts/planner_state.py`") {
+			t.Errorf("%s runs \"$S\" without setting it; a chat task never follows the review's steps", name)
+		}
+		for _, id := range []string{"LES-2026-NNN", "DEC-2026-NNN", "PLN-2026-NNN"} {
+			if strings.Contains(text[name], id) {
+				t.Errorf("%s fixes the year in %s; the id takes the year of today's date", name, id)
+			}
 		}
 	}
 }
@@ -270,6 +281,7 @@ func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
 	}
 	for skill, openings := range map[string][]string{
 		"record-proposal": {"Record proposal:", "No record to offer:"},
+		"project-plans":   {"Record proposal:", "No record to offer:"},
 		"project-review":  {"Project review failed:", "[SILENT]"},
 	} {
 		for _, o := range openings {
@@ -288,4 +300,26 @@ func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
 // personas share (assertPersonaFileReferencesResolve).
 func TestTheProjectPlannerPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
 	assertPersonaFileReferencesResolve(t, projectPlannerPersonaDir)
+}
+
+// The profile's description reaches chat sessions through the gateway's
+// delegateTargets part, which cuts descriptions at
+// lib.DelegateTargetDescriptionMax bytes on a single line. Keeping
+// persona.yaml inside that cap ensures the exclusions never get truncated
+// off when the session reads the addressee list.
+func TestTheProjectPlannerDescriptionFitsTheDelegateTargetCap(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	folded := strings.Join(strings.Fields(p.Manifest.Description), " ")
+	if len(folded) > lib.DelegateTargetDescriptionMax {
+		t.Fatalf("persona.yaml description is %d bytes, want at most %d: %q",
+			len(folded), lib.DelegateTargetDescriptionMax, folded)
+	}
+	if got := lib.DelegateTargetDescription(p.Manifest.Description); got != folded {
+		t.Fatalf("lib.DelegateTargetDescription truncated or altered persona.yaml description:\n got %q\nwant %q", got, folded)
+	}
+	for _, want := range []string{"managed repositories'", "alert history", "onboarding", "fleet-audit reports"} {
+		if !strings.Contains(folded, want) {
+			t.Errorf("persona.yaml description lacks %q: %q", want, folded)
+		}
+	}
 }

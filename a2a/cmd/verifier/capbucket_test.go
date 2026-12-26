@@ -302,8 +302,24 @@ func TestARecreatedBucketStartsTheDriftRecordAgain(t *testing.T) {
 		}
 	}
 
-	// A window from the old bucket doesn't refuse the new bucket's entries.
+	// Drift still open when the bucket is recreated: the new bucket's window
+	// starts at revision 1, not after the old bucket's last clean sequence.
 	g := &driftGuard{}
+	g.observe(false, 399, t1)
+	g.observe(true, 450, t1)
+	g.observe(true, 50, t2)
+	g.observe(false, 60, t2)
+	for _, rev := range []uint64{1, 50, 60} {
+		if !g.refuses(rev) {
+			t.Errorf("revision %d, written in a bucket recreated while drift was open, was served", rev)
+		}
+	}
+	if g.refuses(61) {
+		t.Error("revision 61, written after the recovery in the recreated bucket, was refused")
+	}
+
+	// A window from the old bucket doesn't refuse the new bucket's entries.
+	g = &driftGuard{}
 	g.observe(false, 399, t1)
 	g.observe(true, 450, t1)
 	g.observe(false, 600, t1)

@@ -711,6 +711,7 @@ OPERATOR_KEY_SECRET_NAMES = (
     "agent-a2a-nats-ca",
     "agent-a2a-task-signing-key",
     "agent-a2a-session-signing-key",
+    "agent-a2a-cap-signing-key",
 )
 
 
@@ -808,6 +809,7 @@ class KubectlIdentityFlagTest(unittest.TestCase):
         ("--client-key", "/opt/data/evil.key"),
         ("--certificate-authority", "/opt/data/evil-ca.crt"),
         ("--tls-server-name", "kubernetes.default"),
+        ("--proxy-url", "http://127.0.0.1:8080"),
     ]
 
     def test_every_identity_flag_is_refused_in_both_forms(self):
@@ -1025,6 +1027,7 @@ class KubectlFlagNameSpellingTest(unittest.TestCase):
         "--client-key": "kubernetes.identity-change-forbidden",
         "--certificate-authority": "kubernetes.identity-change-forbidden",
         "--tls-server-name": "kubernetes.identity-change-forbidden",
+        "--proxy-url": "kubernetes.identity-change-forbidden",
         "--insecure-skip-tls-verify": "kubernetes.identity-change-forbidden",
         "--profile-output": "kubernetes.file-write-forbidden",
         "--cache-dir": "kubernetes.file-write-forbidden",

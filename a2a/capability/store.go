@@ -247,9 +247,18 @@ func isTransientStoreErr(err error) bool {
 // exactly one subject — their own namespace — and nothing else.
 type Minter struct {
 	js jetstream.JetStream
+	// Sign, when set, signs each entry before it is written (signing.go).
+	// Nil writes it unsigned.
+	Sign EntrySigner
 }
 
 func NewMinter(js jetstream.JetStream) *Minter { return &Minter{js: js} }
+
+// WithSigner sets the minter's signer and returns it.
+func (m *Minter) WithSigner(s EntrySigner) *Minter {
+	m.Sign = s
+	return m
+}
 
 // Write creates an entry and returns the pinned reference. The expected-last-
 // sequence-per-subject of 0 makes this a create rather than an update: a
@@ -269,6 +278,11 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 	b, err := json.Marshal(e)
 	if err != nil {
 		return Ref{}, fmt.Errorf("marshal capability entry: %w", err)
+	}
+	if m.Sign != nil {
+		if b, err = m.Sign(key, b); err != nil {
+			return Ref{}, err
+		}
 	}
 	ack, err := m.js.PublishMsg(ctx,
 		&nats.Msg{Subject: Subject(key), Data: b},
@@ -298,7 +312,7 @@ func (m *Minter) Write(ctx context.Context, key string, e Entry) (Ref, error) {
 // profile task's child takes its parent's (read under an unattended parent).
 // The scope is the install namespace, or the task's target cluster when the
 // task names one. A schedule's task is minted by mintTriggerGrant
-// (a2a/gateway/trigger_ingress.go) at the unattended tier, on the same
+// (a2a/gateway/trigger_ingress.go) at the profile's unattended-mode tier, on the same
 // route scope, and names no run claims.
 // With the gateway's default-off A2A_MINT_RUN_CLAIMS set, a person's profile
 // root may also name its requester and, on the turn's own root, the

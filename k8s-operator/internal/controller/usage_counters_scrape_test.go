@@ -709,8 +709,8 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 	if _, asked := reading.Samples[usageCounterPositiveFeedback]; asked {
 		t.Fatalf("the chat listener was asked for the thumbs-ups it never serves: %v", reading.Samples)
 	}
-	// Nor for the post ratings, which only the A2A gateway counts.
-	for _, counter := range []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback} {
+	// Nor for the post ratings or stockout report counters, which only the A2A gateway counts.
+	for _, counter := range []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback, usageCounterStockoutReportsPosted, usageCounterStockoutReportsStoredNoHome} {
 		if _, asked := reading.Samples[counter]; asked {
 			t.Fatalf("the chat listener was asked for %s, which it never serves: %v", counter, reading.Samples)
 		}
@@ -771,6 +771,66 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 	}
 	if reading.Clusters != nil {
 		t.Errorf("a chat body yielded a cluster reading: %+v", reading.Clusters)
+	}
+}
+
+// Every (trigger, status) pair of kubeagents_a2a_gateway_event_reports_total
+// is given a distinct power-of-two weight so any leaked trigger or status
+// changes the sum: stockoutReportsPostedTotal takes only
+// trigger="event-watcher/ccc-stockout" with status="posted",
+// stockoutReportsStoredNoHomeTotal takes only trigger="event-watcher/ccc-stockout"
+// with status in {"local", "stored_no_home"}, and every other trigger or
+// status (post_failed, post_unknown, silent, no_delivery, other) counts in
+// neither. An older A2A gateway body without the series reads 0 for both.
+func TestPodUsageSource_FiltersStockoutReportsByTriggerAndStatus(t *testing.T) {
+	triggers := []string{"event-watcher/ccc-stockout", "event-watcher/k8s-event", "drift-detector/gitops-drift", "other"}
+	statuses := []string{"posted", "local", "stored_no_home", "post_failed", "post_unknown", "silent", "no_delivery", "other"}
+	lines := []string{
+		"# TYPE kubeagents_a2a_gateway_event_reports_total counter",
+	}
+	var wantPosted, wantStored int64
+	weight := int64(1)
+	for _, trigger := range triggers {
+		for _, status := range statuses {
+			lines = append(lines, fmt.Sprintf(`kubeagents_a2a_gateway_event_reports_total{trigger=%q,status=%q} %d`, trigger, status, weight))
+			if trigger == "event-watcher/ccc-stockout" {
+				switch status {
+				case "posted":
+					wantPosted += weight
+				case "local", "stored_no_home":
+					wantStored += weight
+				}
+			}
+			weight <<= 1
+		}
+	}
+	lines = append(lines, "# TYPE process_start_time_seconds gauge", "process_start_time_seconds 1759400000.5", "")
+	reading, err := newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, strings.Join(lines, "\n")), usageMetricsPath, usageA2AChatCounters, nil)
+	if err != nil {
+		t.Fatalf("Scrape of the A2A gateway: %v", err)
+	}
+	if reading.Samples[usageCounterStockoutReportsPosted] != wantPosted {
+		t.Fatalf("stockoutReportsPostedTotal = %d, want %d (trigger=event-watcher/ccc-stockout, status=posted only)", reading.Samples[usageCounterStockoutReportsPosted], wantPosted)
+	}
+	if reading.Samples[usageCounterStockoutReportsStoredNoHome] != wantStored {
+		t.Fatalf("stockoutReportsStoredNoHomeTotal = %d, want %d (trigger=event-watcher/ccc-stockout, status in local+stored_no_home only)", reading.Samples[usageCounterStockoutReportsStoredNoHome], wantStored)
+	}
+
+	// An older A2A gateway that does not export event_reports_total still
+	// scrapes cleanly with 0 for both stockout report counters.
+	older := strings.Join([]string{
+		"# TYPE kubeagents_a2a_gateway_messages_inbound_total counter",
+		`kubeagents_a2a_gateway_messages_inbound_total{platform="slack"} 3`,
+		"# TYPE process_start_time_seconds gauge",
+		"process_start_time_seconds 1759400000.5",
+		"",
+	}, "\n")
+	reading, err = newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, older), usageMetricsPath, usageA2AChatCounters, nil)
+	if err != nil {
+		t.Fatalf("Scrape of older A2A gateway: %v", err)
+	}
+	if reading.Samples[usageCounterStockoutReportsPosted] != 0 || reading.Samples[usageCounterStockoutReportsStoredNoHome] != 0 {
+		t.Fatalf("older gateway stockout samples = %v, want 0 and 0", reading.Samples)
 	}
 }
 

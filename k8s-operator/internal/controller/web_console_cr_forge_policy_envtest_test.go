@@ -322,6 +322,94 @@ func TestTheWebConsoleCRPolicyHoldsWhereAForgeCredentialGoes(t *testing.T) {
 			t.Errorf("%s: refused with %q, want the rule %q", tc.name, err, tc.rule)
 		}
 	}
+	// Two forges of providers other than GitHub that declare one host: the
+	// operator serves one forge for a host, so the forges, and the
+	// repositories that name them, stay as the administrator declared them.
+	const (
+		oneHostRepositoriesRule = "may not change the repositories of forges that declare one host"
+		forgeOneHostGitLab      = `{"name":"gl","provider":"gitlab","host":"git.corp.example","namespace":"team","credentialsRef":{"name":"gl-token"}}`
+		forgeOneHostGitea       = `{"name":"gt","provider":"gitea","host":"git.corp.example","port":3000,"namespace":"team","credentialsRef":{"name":"gt-token"}}`
+		forgeOneHostA           = `{"name":"gl-a","provider":"gitlab","host":"git.corp.example","credentialsRef":{"name":"token-a"}}`
+		forgeOneHostB           = `{"name":"gl-b","provider":"gitlab","host":"Git.Corp.example","namespace":"team-b","credentialsRef":{"name":"token-b"}}`
+		repoOnGitHub            = `{"forge":"github","repository":"gke-labs/kube-agents","role":"gitops"}`
+		repoOnA                 = `{"forge":"gl-a","repository":"team-a/app","role":"managed"}`
+		repoOnB                 = `{"forge":"gl-b","repository":"team-a/app","role":"managed"}`
+	)
+	twoProviders := forgeOneHostGitLab + "," + forgeOneHostGitea
+	oneProvider := forgeGitHub + "," + forgeOneHostA + "," + forgeOneHostB
+	for _, tc := range []struct{ name, setup, body, rule string }{
+		{"two providers at one host reordered",
+			integration(twoProviders, `[]`), integration(forgeOneHostGitea+","+forgeOneHostGitLab, `[]`), refusedRule},
+		{"two providers at one host reordered the other way",
+			integration(forgeOneHostGitea+","+forgeOneHostGitLab, `[]`), integration(twoProviders, `[]`), refusedRule},
+		{"the first of two providers at one host removed",
+			integration(twoProviders, `[]`), integration(forgeOneHostGitea, `[]`), refusedRule},
+		{"the second of two providers at one host removed",
+			integration(twoProviders, `[]`), integration(forgeOneHostGitLab, `[]`), refusedRule},
+		{"two forges of one provider at one host reordered",
+			integration(oneProvider, `[`+repoOnA+`]`),
+			integration(forgeGitHub+","+forgeOneHostB+","+forgeOneHostA, `[`+repoOnA+`]`), refusedRule},
+		{"two forges of one provider at one host reordered the other way",
+			integration(forgeGitHub+","+forgeOneHostB+","+forgeOneHostA, `[`+repoOnA+`]`),
+			integration(oneProvider, `[`+repoOnA+`]`), refusedRule},
+		{"the first of two forges of one provider at one host removed",
+			integration(oneProvider, `[]`), integration(forgeGitHub+","+forgeOneHostB, `[]`), refusedRule},
+		{"the second of two forges of one provider at one host removed",
+			integration(oneProvider, `[`+repoOnA+`]`), integration(forgeGitHub+","+forgeOneHostA, `[`+repoOnA+`]`), refusedRule},
+		{"a GitHub forge added beside two forges at one host",
+			integration(oneProvider, `[]`), integration(oneProvider+`,{"name":"gh-two","namespace":"kubernetes"}`, `[]`), refusedRule},
+		{"a repository of one of two forges at one host removed",
+			integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnA+`]`), integration(oneProvider, `[`+repoOnGitHub+`]`), oneHostRepositoriesRule},
+		{"a repository moved between two forges at one host",
+			integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnA+`]`),
+			integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnB+`]`), oneHostRepositoriesRule},
+		{"a repository added on one of two forges at one host",
+			integration(oneProvider, `[`+repoOnGitHub+`]`),
+			integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnA+`]`), oneHostRepositoriesRule},
+		{"the repositories of two forges at one host in another order",
+			integration(oneProvider, `[`+repoOnA+`,`+repoOnB+`]`),
+			integration(oneProvider, `[`+repoOnB+`,`+repoOnA+`]`), oneHostRepositoriesRule},
+		{"a field changed on a repository of one of two forges at one host",
+			integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnA+`]`),
+			integration(oneProvider, `[`+repoOnGitHub+`,`+strings.Replace(repoOnA, `"role":"managed"`, `"role":"context"`, 1)+`]`),
+			oneHostRepositoriesRule},
+	} {
+		if err := patch(admin, tc.setup); err != nil {
+			t.Fatalf("%s: setting the declaration: %v", tc.name, err)
+		}
+		err := patch(console, tc.body)
+		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+			t.Errorf("%s: %v, want refused", tc.name, err)
+		} else if !strings.Contains(err.Error(), tc.rule) {
+			t.Errorf("%s: refused with %q, want the rule %q", tc.name, err, tc.rule)
+		}
+	}
+	// Beside two forges at one host, the repositories of every other forge
+	// stay free, and the same declaration written again passes.
+	for _, tc := range []struct{ name, repos string }{
+		{"a repository of another forge added beside two forges at one host",
+			`[` + repoOnGitHub + `,` + repoOnA + `,{"forge":"github","repository":"gke-labs/other","role":"context"}]`},
+		{"the same declaration written again beside two forges at one host", `[` + repoOnGitHub + `,` + repoOnA + `]`},
+	} {
+		if err := patch(admin, integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnA+`]`)); err != nil {
+			t.Fatalf("%s: setting the declaration: %v", tc.name, err)
+		}
+		if err := patch(console, integration(oneProvider, tc.repos)); err != nil {
+			t.Errorf("%s: refused, want admitted: %v", tc.name, err)
+		}
+	}
+
+	// The check above reads the forge that each repository names. The CRD
+	// requires that field, so an entry without one is not stored.
+	if err := patch(admin, integration(oneProvider, `[`+repoOnGitHub+`,`+repoOnA+`]`)); err != nil {
+		t.Fatalf("setting the declaration: %v", err)
+	}
+	if err := patch(console, integration(oneProvider,
+		`[`+repoOnGitHub+`,`+repoOnA+`,{"repository":"team-a/other","role":"managed"}]`)); !apierrors.IsInvalid(err) ||
+		!strings.Contains(err.Error(), "forge") {
+		t.Errorf("a repository with no forge beside two forges at one host: %v, want refused by the CRD for the forge field", err)
+	}
+
 	// On a refused declaration the console still adds repositories, also when
 	// its save spells out the provider of a forge that left it out.
 	if err := patch(admin, integration(`{"name":"github","namespace":"gke-labs"},`+forgeGHE, `[]`)); err != nil {

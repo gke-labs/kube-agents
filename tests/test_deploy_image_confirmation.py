@@ -36,6 +36,8 @@ _GATEWAY_GATE = re.compile(
 )
 _TAG = "f1908801e545abffd967d3b8bf34d58833f5d945"
 _OLD = "a1456a4b0b5b60090b96bd70edb030a53873768d"
+# The digest reference of the operator image that the stager init container runs.
+_STAGER_DIGEST = "sha256:" + "5" * 64
 
 _GHCR = "ghcr.io/gke-labs/kube-agents"
 _MIRROR = "europe-docker.pkg.dev/acme/mirror"
@@ -259,7 +261,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
             sandbox-credential-cleanup={_GHCR}/platform-agent:{_TAG}
             envoy-credential-proxy={_GHCR}/credential-proxy:{_TAG}
             platform-agent={_GHCR}/platform-agent:{_TAG}
-            fluent-bit=docker.io/fluent/fluent-bit:5.2.1
+            fluent-bit=docker.io/fluent/fluent-bit:5.2.2
             """
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -269,7 +271,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
         result = self._run(
             f"""
             platform-agent={_GHCR}/platform-agent:{_TAG}
-            fluent-bit=docker.io/fluent/fluent-bit:5.2.1
+            fluent-bit=docker.io/fluent/fluent-bit:5.2.2
             """
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -283,7 +285,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
             sandbox-credential-cleanup={_MIRROR}/platform-agent:{_TAG}
             envoy-credential-proxy={_MIRROR}/credential-proxy:{_TAG}
             platform-agent={_MIRROR}/platform-agent:{_TAG}
-            fluent-bit={_MIRROR}/fluent-bit:5.2.1
+            fluent-bit={_MIRROR}/fluent-bit:5.2.2
             """
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -300,7 +302,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
             f"""
             sandbox-credential-cleanup={_GHCR}/platform-agent:{_TAG}
             platform-agent={_GHCR}/platform-agent:{_TAG}
-            fluent-bit=docker.io/fluent/fluent-bit:5.2.1
+            fluent-bit=docker.io/fluent/fluent-bit:5.2.2
             platform-agent-data-vol=
             plugin-pubsubplatform={_GHCR}/pubsub-platform:{_OLD}
             """,
@@ -337,6 +339,47 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
         other = self._run(listing, declared_sidecars="hermes-bridge", sidecar_owner="other-agent")
         self.assertEqual(other.returncode, 1, other.stdout + other.stderr)
         self.assertIn(f"hermes-bridge: {_GHCR}/hermes-bridge:{_OLD}", other.stdout)
+
+    def test_the_stager_on_the_operator_image_is_not_judged(self):
+        """Where plugins are staged, the operator renders an init container
+        that installs the staging copier from its own image, by digest. That
+        reference has no tag and does not move with the agent, so a deploy
+        must not red on it; a container of the name on any other release image
+        is judged like the rest.
+        """
+        listing = f"""
+            sandbox-credential-cleanup={_GHCR}/platform-agent:{_TAG}
+            kube-agents-stager={_GHCR}/k8s-operator@{_STAGER_DIGEST}
+            stage-pubsubplatform={_GHCR}/pubsub-platform:{_TAG}
+            platform-agent={_GHCR}/platform-agent:{_TAG}
+            """
+        result = self._run(listing)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("all 3 release image(s)", result.stdout)
+        self.assertIn(f"kube-agents-stager: {_GHCR}/k8s-operator@{_STAGER_DIGEST} (the operator's own image", result.stdout)
+
+        mirrored = self._run(listing.replace(_GHCR, _MIRROR))
+        self.assertEqual(mirrored.returncode, 0, mirrored.stdout + mirrored.stderr)
+
+        by_tag = self._run(listing.replace(f"k8s-operator@{_STAGER_DIGEST}", f"k8s-operator:{_OLD}"))
+        self.assertEqual(by_tag.returncode, 0, by_tag.stdout + by_tag.stderr)
+
+        other_image = self._run(
+            f"""
+            kube-agents-stager={_GHCR}/platform-agent:{_OLD}
+            platform-agent={_GHCR}/platform-agent:{_TAG}
+            """
+        )
+        self.assertEqual(other_image.returncode, 1, other_image.stdout + other_image.stderr)
+        self.assertIn(f"kube-agents-stager: {_GHCR}/platform-agent:{_OLD}", other_image.stdout)
+
+        other_name = self._run(
+            f"""
+            some-init={_GHCR}/k8s-operator@{_STAGER_DIGEST}
+            platform-agent={_GHCR}/platform-agent:{_TAG}
+            """
+        )
+        self.assertEqual(other_name.returncode, 1, other_name.stdout + other_name.stderr)
 
     def test_a_bridge_the_operator_renders_is_judged_and_moves_with_the_agent(self):
         """Under `mode: next` the operator renders the Hermes bridge itself,
@@ -558,7 +601,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
             sandbox-credential-cleanup={_GHCR}/platform-agent:{_OLD}
             envoy-credential-proxy={_GHCR}/credential-proxy:{_OLD}
             platform-agent={_GHCR}/platform-agent:{_OLD}
-            fluent-bit=docker.io/fluent/fluent-bit:5.2.1
+            fluent-bit=docker.io/fluent/fluent-bit:5.2.2
             """,
             cr_image=f"{_GHCR}/platform-agent:{_OLD}",
         )
@@ -638,7 +681,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
             f"""
             platform-agent={_GHCR}/platform-agent:{_TAG}
             envoy-credential-proxy={_GHCR}/credential-proxy:{_OLD}
-            fluent-bit=docker.io/fluent/fluent-bit:5.2.1
+            fluent-bit=docker.io/fluent/fluent-bit:5.2.2
             """
         )
         self.assertEqual(result.returncode, 1)
@@ -652,7 +695,7 @@ class ConfirmAgentImageScriptTest(_StubKubectl, unittest.TestCase):
 
     def test_it_fails_when_no_release_image_is_present(self):
         # An unrecognisable read-back is not a pass.
-        result = self._run("fluent-bit=docker.io/fluent/fluent-bit:5.2.1")
+        result = self._run("fluent-bit=docker.io/fluent/fluent-bit:5.2.2")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Found no first-party release image", result.stdout)
 

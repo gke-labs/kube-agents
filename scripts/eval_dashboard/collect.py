@@ -79,6 +79,14 @@ in every case, so a reader of that field alone keeps working; the consumers
 that tell a not-evaluated run from a red one (classify.py, gate_comment.py)
 read `eval_outcome`.
 
+A red run (final line `Failed`, no `NOT EVALUATED`) reads the same artifact
+for one thing: the rungs of its blocking cases (`cases[].rung` where
+`blocking` is true), recorded as `runs[].eval_red_rungs`, integers sorted and
+once each, never the case ids. gate_comment.py tells a judged regression
+(rung 6 alone) from an absolute check by it. A missing or malformed
+artifact, or one naming no blocking case, leaves the field out, and the run
+reads as before.
+
 Release candidates are collected separately and land in `releases[]`, never
 in `runs[]`. post-kube-agents-eval-rc drives the same hack/ci-eval-pr.sh, so
 its build log parses identically -- but a candidate is judged against main's
@@ -221,11 +229,13 @@ from datetime import datetime, timedelta, timezone
 
 try:
     from . import links, nightly, tiers
+    from .storm_text import clip_spans, split_marks
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/collect.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     import links
     import nightly
     import tiers
+    from storm_text import clip_spans, split_marks
 try:
     import eval_rosters
 except ImportError:  # run as a script: scripts/ is not on sys.path yet
@@ -409,6 +419,14 @@ PRIVATE_LOG_BUCKETS = links.PRIVATE_LOG_BUCKETS
 EVAL_VERDICT_FILE = "artifacts/eval-verdict.json"
 NOT_EVALUATED_MARKER = "NOT EVALUATED"
 EVAL_OUTCOME_NOT_EVALUATED = "not_evaluated"
+# A red suite's outcome word in eval-verdict.json (scoring.py's SUITE_OUTCOME_RED),
+# its per-case records, and the runs[] field the blocking cases' rungs land in.
+EVAL_OUTCOME_RED = "red"
+EVAL_CASES_KEY = "cases"
+RED_RUNGS_KEY = "eval_red_rungs"
+# The rungs scoring.py's Rung enum has (1-6) and room for a few more; an
+# integer outside this is not the suite's and is dropped.
+MAX_RUNG = 20
 # The artifact's two lists (scoring.py, SuiteVerdict.to_dict). Two writers
 # share the outcome word: weather that took an admitted case or every case
 # names the lost cases under `not_evaluated`; an inject-lane run whose every
@@ -656,6 +674,59 @@ _REP_RESULT_BY_VERDICT = {"pass": "pass", "infra": "infra"}
 # the cases, or step 0's revalidation, which is a SUCCESS.
 _EVAL_VERDICT_BY_WORD = {"Succeeded": "GREEN", "Failed": "RED"}
 
+# Replay in presubmits (EVAL_REPLAY_PRESUBMIT, hack/replay-proxy/README.md):
+# hack/ci-env.sh's resolve_replay_presubmit_cases prints this line when the
+# proxy replays the trusted nightlies' answers for the cases the base's
+# hack/eval/replay-presubmit-cases.txt lists, comma-separated after the base
+# sha. Every other case's requests go live, so only these cases' repetitions
+# have their `results_<case>_rep<N>.json` copy read (one object per
+# repetition, none for a build without the line). Each case id must have the
+# script's REPLAY_PRESUBMIT_CASE_RE shape, or the whole line is ignored.
+_REPLAY_PRESUBMIT_LINE = re.compile(
+    r"^Replay in presubmits: the proxy replays the nightly's answers for \d+ case\(s\) \S+"
+    r" lists at PULL_BASE_SHA=\S+: (?P<cases>\S+); every other request goes live\."
+)
+# hack/ci-env.sh's _replay_presubmit_live prints this when the run falls back
+# to live after the line above: no cache was seeded, so every request goes live
+# and nothing can have been served. On the paths before the keep directory is
+# set no collector writes counts, so without it every listed case's copies
+# would read `not_recorded`. The build then marks no repetition.
+_REPLAY_PRESUBMIT_LIVE_LINE = re.compile(
+    r"^WARNING: replay in presubmits: .*; the run goes on with no cache seeded, so every request goes live\.$"
+)
+_REPLAY_CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+REPLAY_CASES_SEPARATOR = ","
+# The harness's copy of a repetition's results.json in the job's artifacts
+# (hack/ci-eval-pr.sh grade_case; hack/ci-env.sh collect_bench_results copies
+# it again once the replay collector has written its counts into it).
+RESULTS_COPY_FILE = "artifacts/results_{case}_rep{rep}.json"
+# The fields hack/replay-proxy/replay_records.py writes at the top level of
+# that record (FIELD_SERVED_REQUESTS, FIELD_ABSENT and the ABSENT_* reasons
+# there; scripts/test_eval_dashboard_collect.py pins them to that file).
+RECORD_SERVED_REQUESTS = "replay_served_requests"
+RECORD_REQUESTS = "replay_requests"
+RECORD_COUNTS_ABSENT = "replay_counts_absent"
+RECORD_ABSENT_REASONS = ("no_proxy_lines", "no_line_matched_this_run", "collection_incomplete")
+# `reps[].replay` (SCHEMA.md): served, with the record's request counts, or
+# unavailable with a reason: one of RECORD_ABSENT_REASONS, `not_recorded` when the copy is missing, unreadable
+# or carries neither field (the collector was stopped before it wrote them),
+# or `unrecognised` for a reason outside that vocabulary. A labelling field:
+# nothing grades on it.
+REPLAY_KEY = "replay"
+REPLAY_STATE_KEY = "state"
+REPLAY_REASON_KEY = "reason"
+REPLAY_STATE_SERVED = "served"
+REPLAY_SERVED_REQUESTS_KEY = "served_requests"
+REPLAY_REQUESTS_KEY = "requests"
+REPLAY_STATE_UNAVAILABLE = "unavailable"
+REPLAY_REASON_NOT_RECORDED = "not_recorded"
+REPLAY_REASON_UNRECOGNISED = "unrecognised"
+# The results record's turn list; empty in the stub of a repetition that never
+# started (hack/ci-eval-pr.sh record_unit_not_run).
+RECORD_TRAJECTORY = "trajectory"
+# A lost repetition's `reps[].result` (SCHEMA.md).
+REP_RESULT_INFRA = "infra"
+
 
 # --------------------------------------------------------------------------
 # Build-log parsing
@@ -672,11 +743,18 @@ def _rep_from_match(m: re.Match) -> dict:
         # even if the verdict token in front of it ever changes.
         result = "infra"
     reason = None
+    spans: list[list[int]] = []
     if result != "pass":
-        # The text after the first ` -- `, scores tail stripped, capped. A
-        # pass needs no reason and dropping it keeps data.json lean.
-        reason = _REP_SCORES_TAIL.sub("", rest).strip()[:REP_REASON_MAX_CHARS] or None
-    return {"n": int(m.group("n")), "result": result, "reason": reason}
+        # The text after the first ` -- `, scores tail stripped, the case-span
+        # marks read off into spans (#9885), capped. A pass needs no reason and
+        # dropping it keeps data.json lean.
+        text, spans = split_marks(_REP_SCORES_TAIL.sub("", rest).strip())
+        reason = text[:REP_REASON_MAX_CHARS] or None
+        spans = clip_spans(spans, len(reason or ""))
+    rep = {"n": int(m.group("n")), "result": result, "reason": reason}
+    if spans:
+        rep["case_spans"] = spans
+    return rep
 
 
 def _attach_excerpt(task: dict, n: int, text: str) -> None:
@@ -820,6 +898,8 @@ def parse_build_log(text: str) -> dict:
     eval_duration_s = None
     not_evaluated_line = False
     lane_excluded: list[str] = []
+    replay_cases: list[str] = []
+    replay_went_live = False
     for line in text.splitlines():
         # The agent's own words first, and consumed whole: every other
         # pattern below that is an unanchored `search` (the lease, the final
@@ -854,6 +934,15 @@ def parse_build_log(text: str) -> dict:
         if m:
             if m.group("name") not in lane_excluded:
                 lane_excluded.append(m.group("name"))
+            continue
+        if _REPLAY_PRESUBMIT_LIVE_LINE.match(line):
+            replay_went_live = True
+            continue
+        m = _REPLAY_PRESUBMIT_LINE.match(line)
+        if m:
+            names = m.group("cases").split(REPLAY_CASES_SEPARATOR)
+            if all(_REPLAY_CASE_ID.match(name) for name in names):
+                replay_cases.extend(name for name in names if name not in replay_cases)
             continue
         m = _TASK_LINE.match(line)
         if m:
@@ -895,7 +984,78 @@ def parse_build_log(text: str) -> dict:
         "eval_duration_s": eval_duration_s,
         "not_evaluated_line": not_evaluated_line,
         "lane_excluded": lane_excluded,
+        "replay_cases": [] if replay_went_live else replay_cases,
     }
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def replay_state(text: str | None) -> dict | None:
+    """One repetition's `reps[].replay` from its results copy (module
+    constants): served, with `served_requests` and, when the record has it,
+    `requests`, when `replay_served_requests` is a count above zero; None
+    when it is zero (every request went live); unavailable with the
+    record's own reason when it carries `replay_counts_absent`; and
+    unavailable `not_recorded` when the copy is missing, unreadable or
+    carries neither."""
+    unrecorded = {REPLAY_STATE_KEY: REPLAY_STATE_UNAVAILABLE, REPLAY_REASON_KEY: REPLAY_REASON_NOT_RECORDED}
+    if text is None:
+        return unrecorded
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return unrecorded
+    if isinstance(data, list):
+        data = data[0] if data else None
+    if not isinstance(data, dict):
+        return unrecorded
+    served = data.get(RECORD_SERVED_REQUESTS)
+    if _is_count(served):
+        if not served:
+            return None
+        state = {REPLAY_STATE_KEY: REPLAY_STATE_SERVED, REPLAY_SERVED_REQUESTS_KEY: served}
+        if _is_count(data.get(RECORD_REQUESTS)):
+            state[REPLAY_REQUESTS_KEY] = data[RECORD_REQUESTS]
+        return state
+    if RECORD_COUNTS_ABSENT in data:
+        reason = data[RECORD_COUNTS_ABSENT]
+        return {REPLAY_STATE_KEY: REPLAY_STATE_UNAVAILABLE, REPLAY_REASON_KEY: reason if reason in RECORD_ABSENT_REASONS else REPLAY_REASON_UNRECOGNISED}
+    return unrecorded
+
+
+def _never_ran(text: str) -> bool:
+    """Whether a results copy is a repetition that sent no request: the stub
+    hack/ci-eval-pr.sh's record_unit_not_run writes, whose trajectory is an
+    empty list."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(data, list):
+        data = data[0] if data else None
+    return isinstance(data, dict) and data.get(RECORD_TRAJECTORY) == []
+
+
+def attach_replay(tasks: list[dict], replay_cases: list[str], read) -> None:
+    """Mark each graded repetition of a replayed case (`reps[].replay`).
+
+    Only the cases the replay line named, and only repetitions the grading
+    log recorded; a lost (`infra`) repetition with no copy, or whose copy is
+    the never-started stub, ran nothing to replay and gets no key. A build
+    whose log says the run fell back to live marks nothing. Display only: no result or reason moves.
+    """
+    for task in tasks:
+        if task["name"] not in replay_cases:
+            continue
+        for rep in task.get("reps") or []:
+            text = read_retrying(read, RESULTS_COPY_FILE.format(case=task["name"], rep=rep["n"]))
+            if rep["result"] == REP_RESULT_INFRA and (text is None or _never_ran(text)):
+                continue
+            state = replay_state(text)
+            if state is not None:
+                rep[REPLAY_KEY] = state
 
 
 def load_eval_verdict(text: str | None) -> dict | None:
@@ -917,6 +1077,31 @@ def load_eval_verdict(text: str | None) -> dict | None:
     if not isinstance(doc, dict) or doc.get("outcome") != EVAL_OUTCOME_NOT_EVALUATED:
         return None
     return doc
+
+
+def red_rungs(text: str | None) -> list[int] | None:
+    """The rungs of the blocking cases in a red `eval-verdict.json`, sorted
+    and once each, or None: a missing or malformed file, another outcome, or
+    no blocking case with an integer rung (an aggregate-only red, whose
+    reason names no case). Integers only: the case ids stay on the run page,
+    off the public comment (gate_comment.py)."""
+    if text is None:
+        return None
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or doc.get("outcome") != EVAL_OUTCOME_RED or not isinstance(doc.get(EVAL_CASES_KEY), list):
+        return None
+    rungs = {
+        case.get("rung")
+        for case in doc[EVAL_CASES_KEY]
+        if isinstance(case, dict)
+        and case.get("blocking") is True
+        and type(case.get("rung")) is int
+        and 1 <= case["rung"] <= MAX_RUNG
+    }
+    return sorted(rungs) or None
 
 
 def graded_nothing(doc: dict) -> bool:
@@ -1098,11 +1283,13 @@ def build_run(
 
     log_text = read_retrying(read, BUILD_LOG_FILE)
     parsed = parse_build_log(with_grading(read_retrying(read, EVAL_GRADING_FILE), log_text))
+    attach_replay(parsed["tasks"], parsed["replay_cases"], read)
     result = finished.get("result")
 
-    # The suite's own verdict (module docstring): one read of the artifact,
-    # only for a build whose final line says NOT EVALUATED, and only
-    # recorded when the artifact agrees. A line without an agreeing file
+    # The suite's own verdict (module docstring): one read of the artifact
+    # for a build whose final line says NOT EVALUATED, recorded only when
+    # the artifact agrees, or for a red build (final line `Failed`), whose
+    # blocking rungs it records; a green build never reads it. A line without an agreeing file
     # is the plain RED the line's `Failed` word already says, with a
     # warning so a renamed artifact cannot silently turn every such run
     # back into a hard failure.
@@ -1142,6 +1329,16 @@ def build_run(
             )
         else:
             suite = {"eval_outcome": EVAL_OUTCOME_NOT_EVALUATED, NOT_EVALUATED_KEY: not_evaluated_ids(doc)}
+    elif _EVAL_VERDICT_BY_WORD.get(parsed["eval_verdict"]) == "RED":
+        # A red run: the blocking cases' rungs, so the comment can tell a
+        # judged regression (rung 6) from an absolute check (module
+        # docstring). Left out when the artifact is missing or names none,
+        # which keeps such a run on the comment's existing arms.
+        # One attempt: most red builds before the field have no artifact, and a
+        # miss only leaves the field out.
+        rungs = red_rungs(read(EVAL_VERDICT_FILE))
+        if rungs:
+            suite = {RED_RUNGS_KEY: rungs}
 
     # How the build ended (module docstring). A build that ran has a log and
     # costs no extra read; the two shapes a lost pod leaves -- no log at all,
@@ -3131,7 +3328,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--validated-capabilities",
         action="store_true",
-        help=f"also read the newest GA release the validated-capabilities lane graded into {VALIDATED_FIELD}"
+        help=f"also read the newest release (GA or release candidate) the validated-capabilities lane graded into {VALIDATED_FIELD}"
         " (validated_capabilities.py; a full lane read only when a lane job's newest build changed)."
         " Omitted: none read, and --merge-with's field is carried forward",
     )

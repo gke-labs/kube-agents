@@ -390,7 +390,7 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 	// subresources.
 	if p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {
 		return forbidden(ReasonNodeMetadataWriteBlocked, p.refusal(fmt.Sprintf(
-			"%sverb %q on %s: this proxy redacts node metadata values, and changing the object through it could reveal them.",
+			"%sverb %q on %s: this proxy redacts VM metadata values, and changing the object through it could reveal them.",
 			policyPrefix, info.Verb, info.Resource), info))
 	}
 

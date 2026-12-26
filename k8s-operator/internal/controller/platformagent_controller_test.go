@@ -1417,7 +1417,7 @@ func reconcileInvalidCredentialProxyResources(t *testing.T, override *corev1.Res
 	}
 	// The operator's defaults, read from the merge with no override, so a
 	// change to them does not need a second copy here.
-	wantResources := resolveCredentialProxyResources(nil, sizingTierSmall)
+	wantResources := withEphemeralStorageRequest(resolveCredentialProxyResources(nil, sizingTierSmall))
 	if !equality.Semantic.DeepEqual(proxy.Resources, wantResources) {
 		t.Errorf("the proxy container's resources = %v, want the operator's defaults %v; a refused override is ignored", proxy.Resources, wantResources)
 	}
@@ -5929,6 +5929,7 @@ func TestInitContainerPluginStagingFailureReportsDegraded(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "test-agent-gateway"},
 		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-custom-plugin", Command: []string{"sh", "-ec"}}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
 				Name: "stage-custom-plugin",
@@ -7646,6 +7647,7 @@ func TestGetDeploymentStatusDetails_StagingInitTerminatedReportsDegraded(t *test
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "test-agent-gateway"},
 		},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "stage-custom-plugin", Command: []string{"sh", "-ec"}}}},
 		Status: corev1.PodStatus{
 			InitContainerStatuses: []corev1.ContainerStatus{{
 				Name: "stage-custom-plugin",

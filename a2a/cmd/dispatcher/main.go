@@ -34,6 +34,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/dispatch"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
@@ -152,6 +153,13 @@ func run(getenv func(string) string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Task spans (spans.Setup): off unless the operator named a collector. A
+	// failure to start the exporter leaves the binary running without them.
+	if shutdownSpans, err := spans.Setup(ctx); err != nil {
+		log.Warn("task spans: the exporter did not start; spans are off", "err", err)
+	} else {
+		defer spans.Flush(shutdownSpans, log)
+	}
 
 	restCfg, err := rest.InClusterConfig()
 	if err != nil {

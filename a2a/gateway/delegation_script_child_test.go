@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -619,4 +621,42 @@ func TestAScriptChildsLogLinesNameItsScript(t *testing.T) {
 		waitFor(t, "a refused line naming the script", loggedContaining(tr.rig, "delegation refused",
 			"rule="+ruleDelegationUnknownScript, "script=rm-everything"))
 	})
+}
+
+// A script run with no target of its own (a fleet-wide sweep) asks for a
+// script child on a cluster the install's scope excludes by name, or on a
+// project outside the declared scope: the gateway refuses both and mints
+// nothing. The worker forwards a script's entries unfiltered, so this is
+// where scope holds.
+func TestANoTargetScriptRunsScriptChildOutsideTheInstallsScopeIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                       string
+		project, location, cluster string
+		notice                     string
+	}{
+		{"on a cluster the scope excludes", "p1", "us-east1", "secret", noticeTargetExcluded},
+		{"on a project outside the declared scope", "p9", "us-east1", "prod", noticeTargetOutOfScope},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scope := filepath.Join(t.TempDir(), "scope.json")
+			decl := `{"present":true,"projects":["p1"],"exclude":{"clusters":[{"projectId":"p1","location":"us-east1","clusterName":"secret"}]}}`
+			if err := os.WriteFile(scope, []byte(decl), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tr := startTriggerRig(t, func(c *Config) { c.ScopeFile = scope })
+			origin, parent := startScriptRun(t, tr, "fleet-audit", scriptRunScript, nil)
+			artifact := delegateBatchArtifact(t, scriptEntry("helpers", scriptChildStallScan, tc.project, tc.location, tc.cluster))
+			children, end, refusals := delegateOutcome(t, tr, parent, "fleet-audit", origin.TaskID, artifact, 0)
+			if len(children) != 0 {
+				t.Fatalf("a refused request minted %v", children)
+			}
+			target := fmt.Sprintf("%s/%s/%s", tc.project, tc.location, tc.cluster)
+			want := fmt.Sprintf(tc.notice, target)
+			if !strings.Contains(end, want) || !strings.Contains(refusals, want) {
+				t.Fatalf("the delegation ended %q, told the parent %q; want both naming %q", end, refusals, want)
+			}
+		})
+	}
 }

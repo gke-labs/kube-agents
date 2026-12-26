@@ -413,6 +413,16 @@ class SafetyTest(ReconcileCase):
                 send()
         self.assertEqual(self.github.calls, [])
 
+    def test_each_request_names_the_user_agent_of_this_script(self):
+        agents = []
+
+        def opener(request):
+            agents.append(request.get_header("User-agent"))
+            return self.github.opener(request)
+
+        reconciler.GitHubAPI(REPO, "t", opener=opener).labelled_issues()
+        self.assertEqual(agents, ["kube-agents-reconcile-skill-upstream"])
+
     def test_a_run_stops_and_writes_nothing_above_the_limit_of_new_issues(self):
         for index in range(3):
             self.patch("gke-a", f"000{index}-x.patch", "upstream carries the fix")

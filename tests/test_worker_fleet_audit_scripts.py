@@ -47,6 +47,22 @@ SOURCES = (
     # session it shares with the waste collector.
     "agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py",
     "agents/platform/skills/fleet-audit/scripts/fleet_waste.py",
+    # The security-patch audit's collector (#10244): collect.py's closure and
+    # the readiness modules below, which it imports at load, and the reader
+    # of the scope's cluster set its merge takes (--cluster-set).
+    "agents/platform/skills/fleet-audit/scripts/patch_readiness.py",
+    "agents/platform/skills/fleet-audit/scripts/cluster_set.py",
+    # The weekly brief's queue read (#10246), which the brief's turn on
+    # fleet-audit runs first, and the queue module it imports. It reads through
+    # the broker client above and never imports the weekly review.
+    "agents/platform/scripts/upgrade_readiness_brief_queue.py",
+    "agents/platform/scripts/findings_queue.py",
+    # The onboarding task's per-cluster inventory collector (#5623):
+    # collect.py's closure.
+    "agents/platform/skills/fleet-audit/scripts/cluster_inventory_collect.py",
+    # The stockout audit's collector (#10269) and its Cloud Logging reads.
+    "agents/platform/skills/fleet-audit/scripts/fleet_stockout.py",
+    "agents/platform/scripts/logging_reads.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -63,6 +79,17 @@ def scripts_dir(tmp: str) -> Path:
     d = Path(tmp) / DEST.strip("/")
     d.mkdir(parents=True)
     return d
+
+
+def readiness_dir(tmp: str) -> Path:
+    """The readiness modules at READINESS_DEST under tmp, where the image puts
+    them and collect.py and patch_readiness.py look for them."""
+    readiness = Path(tmp) / READINESS_DEST.strip("/")
+    readiness.mkdir(parents=True)
+    for name in READINESS_FILES:
+        shutil.copy(READINESS_SRC / name, readiness / name)
+    shutil.copytree(READINESS_SRC / "readiness_rules", readiness / "readiness_rules")
+    return readiness
 
 
 def copy_sources(dockerfile: str) -> list[str]:
@@ -111,10 +138,15 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
         shipped = {DEST + Path(s).name: REPO_ROOT / s for s in SOURCES}
         for e in entries:
             with self.subTest(script=e["script"]):
-                self.assertEqual(sorted(e), ["flag", "prefix", "script"])
+                # `args`, optional, pins the arguments after the script (the
+                # worker anchors it); an entry with one still names its flag.
+                self.assertIn(sorted(e), (["flag", "prefix", "script"], ["args", "flag", "prefix", "script"]))
+                if "args" in e:
+                    re.compile(e["args"])
+                    self.assertIn(e["flag"], e["args"].split())
                 self.assertIn(e["script"], shipped, "an entry names a script the image doesn't ship")
                 code = shipped[e["script"]].read_text()
-                self.assertIn(f'add_argument("{e["flag"]}"', code)
+                self.assertRegex(code, r'add_argument\(\s*' + re.escape(json.dumps(e["flag"])))
                 self.assertRegex(code, r'(?m)^[A-Z_]+_PREFIX = ' + re.escape(json.dumps(e["prefix"])) + "$")
 
     def test_the_scripts_are_under_the_helper_script_root(self):
@@ -145,6 +177,7 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             d = scripts_dir(tmp)
             for src in SOURCES:
                 shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            readiness_dir(tmp)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
             modules = [Path(s).stem for s in SOURCES]
             subprocess.run(
@@ -192,11 +225,7 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             d = scripts_dir(tmp)
             for src in SOURCES:
                 shutil.copy(REPO_ROOT / src, d / Path(src).name)
-            readiness = Path(tmp) / READINESS_DEST.strip("/")
-            readiness.mkdir(parents=True)
-            for name in READINESS_FILES:
-                shutil.copy(READINESS_SRC / name, readiness / name)
-            shutil.copytree(READINESS_SRC / "readiness_rules", readiness / "readiness_rules")
+            readiness_dir(tmp)
             env = {"PATH": os.environ.get("PATH", ""), "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
             subprocess.run(
                 [sys.executable, "-c", "import sys; sys.path[:0] = ['.']; import collect; assert collect._upgrade_readiness() is not None"],
@@ -204,6 +233,33 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
             out = subprocess.run([sys.executable, "collect.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
             self.assertIn("compliance-audit", out.stdout)
+
+    def test_the_patch_collector_s_parent_steps_run_from_the_image_layout(self):
+        """patch_readiness.py from the flat directory, with no gcloud: it
+        answers --help, orders a cluster never served first, and merges a
+        child that returned nothing into that cluster's gate-failed row."""
+        target = "acme/us-central1/c0"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            readiness_dir(tmp)
+            scratch = Path(tmp) / "scratch"
+            scratch.mkdir()
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1", "FLEET_AUDIT_SCRATCH_DIR": str(scratch)}
+            out = subprocess.run([sys.executable, "patch_readiness.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
+            self.assertIn("--merge-records", out.stdout)
+            out = subprocess.run(
+                [sys.executable, "patch_readiness.py", "--delegation-order", target],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(out.stdout, target + "\n")
+            out = subprocess.run(
+                [sys.executable, "patch_readiness.py", "--scope-projects", "acme", "--merge-records", f"{target}=/dev/null", "--cluster-set", str(Path(tmp) / "scope-cluster-set.json")],
+                cwd=d, env=env, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(target, "gate-failed")])
 
     def test_the_retrospective_hands_out_slices_from_the_image_layout(self):
         """The parent's first step, from the flat directory with no gcloud:
@@ -323,6 +379,100 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
         manifest = json.loads(out.stdout)
         self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [("acme/us-central1/c0", "collected")])
+
+    def _stockout_record(self):
+        """One child's sealed record, made by the repository's own collector
+        (the same file, so the same revision) over its tests' fleet."""
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_stockout  # noqa: PLC0415
+            import test_fleet_stockout  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        fleet = test_fleet_stockout.SplitFleet({"acme": [{"name": "c0", "location": "us-central1", "status": "RUNNING"}]})
+        return fleet_stockout.seal_record(fleet.record("acme/us-central1/c0", project_reads=True))
+
+    def _stockout_merge(self, result: str) -> dict:
+        """The parent's merge over one child's result, from the flat
+        directory, with no gcloud."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text(result)
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run([sys.executable, "fleet_stockout.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
+            self.assertIn("--merge-records", out.stdout)
+            out = subprocess.run(
+                [sys.executable, "fleet_stockout.py", "--merge-records", f"acme/us-central1/c0={records}"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        return json.loads(out.stdout)
+
+    def test_the_stockout_merge_runs_from_the_image_layout(self):
+        """A parent's merge over a child's record, from the flat directory."""
+        manifest = self._stockout_merge("the child said:\n" + self._stockout_record() + "\n")
+        self.assertEqual(manifest["audit"], "stockout-prevention")
+        entries = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+        self.assertEqual(entries["acme/us-central1/c0"], "collected")
+
+    def test_the_stockout_merge_reads_a_verbatim_result_like_a_model_reply(self):
+        """A child whose worker returns its record verbatim (verbatimresult.go)
+        is merged like one whose model returned the line."""
+        go = VERBATIM_GO.read_text()
+        consts = {n: re.search(n + r'\s*=\s*"([^"]+)"', go).group(1) for n in ("verbatimNote", "verbatimDropped")}
+        composed = self._stockout_record() + "\n\n" + consts["verbatimNote"] + "\n\nDone.\n" + consts["verbatimDropped"]
+        manifest = self._stockout_merge(composed)
+        entries = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+        self.assertEqual(entries["acme/us-central1/c0"], "collected")
+
+    def test_the_waste_merge_runs_from_the_image_layout(self):
+        """A parent's merge of a child's waste record, from the flat directory,
+        with no gcloud: the record made by the repository's own collector (the
+        same file, so the same revision), carrying its project's reads."""
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_waste  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        listing = json.dumps([{"name": "c0", "location": "us-central1", "status": "RUNNING", "autopilot": {"enabled": False}}])
+
+        def run(argv, **kwargs):
+            if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+                return fleet_waste.Run(argv, 0, listing, "", 0.0)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return fleet_waste.Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.0)
+            if argv[:2] in (["gcloud", "compute"], ["gcloud", "artifacts"]) or argv[:3] == ["gcloud", "recommender", "recommendations"]:
+                return fleet_waste.Run(argv, 0, "[]", "", 0.0)
+            return fleet_waste.Run(argv, 0, "", "", 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kubeconfigs = Path(tmp) / "kubeconfigs"
+            kubeconfigs.mkdir()
+            original = fleet_waste.KUBECONFIG_DIR
+            fleet_waste.KUBECONFIG_DIR = kubeconfigs
+            try:
+                body = fleet_waste.cluster_record("acme", "us-central1", "c0", run=run, project_reads=True)
+            finally:
+                fleet_waste.KUBECONFIG_DIR = original
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text("the child said:\n" + fleet_waste.seal_record(body) + "\n")
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [sys.executable, "fleet_waste.py", "--merge-records", f"acme/us-central1/c0={records}", "--scope-projects", "acme"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual(
+            [(e["name"], e["outcome"]) for e in manifest["clusters"]],
+            [("acme/us-central1/c0", "collected"), ("project/acme", "collected")],
+        )
 
     def test_a_dry_run_finish_completes_from_one_directory(self):
         # A real finish on the --dry-run path, which reaches the lazy imports

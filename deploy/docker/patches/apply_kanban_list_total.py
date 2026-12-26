@@ -11,9 +11,13 @@ and an import trailer:
   fields are and how to count with them, since a field the model never reads
   about it does not use.
 
-No other patch touches ``_handle_list`` or the ``kanban_list`` description
-(``kanban_worker_tools`` edits the registration loop, ``kanban_progress_lines``
-and ``kanban_result_required`` other schemas), so this is order-independent;
+``apply_kanban_list_order.py`` also edits ``_handle_list`` (its ``list_tasks``
+call, three lines above this reply) and the tool's parameters, not its
+description; the two share no line and are tested stacked in either order
+(``test_kanban_list_order.py``). No other patch touches ``_handle_list`` or
+the ``kanban_list`` description (``kanban_worker_tools`` edits the
+registration loop, ``kanban_progress_lines`` and ``kanban_result_required``
+other schemas), so this is order-independent;
 its import trailer is appended the way ``apply_kanban_comment_status.py``
 appends its own. Each anchor carries the line above the edit, so an upstream
 refactor that moves the reply fails the build instead of patching whatever

@@ -31,12 +31,25 @@ from unittest import mock
 
 from providers import (
     AVAILABLE,
+    BATCH_COMBINED_SHAPES,
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUE_SHAPES,
+    BATCH_MISSING,
+    BATCH_MISSING_CODES,
+    BATCH_ROW_FIELDS,
+    BATCH_ROWS_KEY,
+    BATCH_ROWS_MAX,
+    BATCH_SHAPES,
+    BATCH_VERB,
     COLLABORATION_VERBS,
     ISSUE_VERBS,
     LABEL_FIELDS,
     Forge,
     ForgeUnsupported,
     LabelsUnsupported,
+    ProposalStateUnread,
+    batch_missing,
+    batch_query,
 )
 from providers.credentials import (
     BrokeredCredential,
@@ -44,7 +57,9 @@ from providers.credentials import (
     NoCredential,
     StaticFileCredential,
 )
-from providers.validate import MAX_PAGE_SIZE
+from providers.base import newest_update_first
+from providers.errors import forge_error
+from providers.validate import MAX_PAGE_SIZE, SHA_RE
 from workspace_paths import WorkspaceError
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -121,6 +136,15 @@ COMMENT_KINDS = frozenset({"issue", "review_comment", "review"})
 
 PROPOSAL_STATES = frozenset({"open", "closed", "merged"})
 
+# The two reads that the rule of an unattended write asks of an adapter
+# (docs/designs/unattended-write-permit.md, row 8). Not verbs, and no reading
+# of the sweep: a forge builds them or refuses.
+PROPOSAL_STATE_READS = ("branch_proposals", "proposal_armed_states")
+# Each (forge, read) that an adapter builds. Each other pair refuses.
+PROPOSAL_STATE_READS_BUILT: frozenset[tuple[str, str]] = frozenset(
+    {("github", "branch_proposals"), ("github", "proposal_armed_states")}
+)
+
 # The readings a sweep takes of a forge. Not agent verbs, so no forge lists
 # them in `verbs`, and every forge here ships a recording for each.
 READING_VERBS = (
@@ -138,7 +162,7 @@ REVIEW_STATES = frozenset({"approved", "changes_requested", "commented", "dismis
 # the forge counted, and who closed the proposal in `proposal-closer`.
 RECORDED_TOTAL = 8
 # Forges whose listing gives no count of the query, so `total` is None.
-FORGES_WITHOUT_A_COUNT = frozenset({"bitbucket-datacenter"})
+FORGES_WITHOUT_A_COUNT = frozenset({"bitbucket-datacenter", "azure-devops"})
 # Forges whose author filter cannot find the install's account, so the forge
 # reads the repository's proposals and keeps the author's itself.
 FORGES_THAT_FILTER_THE_AUTHOR_HERE = frozenset({"bitbucket-datacenter"})
@@ -686,6 +710,46 @@ class ContractTest(unittest.TestCase):
                 self.assertEqual(caught.exception.status, 501)
                 self.assertIn(verb, str(caught.exception))
 
+    def test_a_forge_that_does_not_read_a_proposals_states_refuses_and_gives_no_default(self):
+        from providers.base import PROPOSAL_STATE_UNREAD_CODE, StubForge
+
+        stub = StubForge("gitlab", ("gitlab.com",), "merge request", ["no token"])
+        forges = [("the base class", Forge()), ("a stub", stub)]
+        forges += [(name, forge) for name, forge, _directory in self.instances()]
+        # A pair of the list names an adapter of the image and one of the two
+        # reads, so no other pair drops out of the loop below.
+        for name, read in PROPOSAL_STATE_READS_BUILT:
+            self.assertIn(name, {cls.name for cls in AVAILABLE})
+            self.assertIn(read, PROPOSAL_STATE_READS)
+        for read in PROPOSAL_STATE_READS:
+            for name, forge in forges:
+                if (name, read) in PROPOSAL_STATE_READS_BUILT:
+                    continue
+                with self.subTest(read=read, forge=name):
+                    api = Recorded([])
+                    with self.assertRaises(ProposalStateUnread) as caught:
+                        getattr(forge, read)(api, "acme/infra", {"branch": "feature/x", "number": 7})
+                    # Not the class that a caller reads as "this forge has
+                    # nowhere to ask": a state that is not read is a refusal.
+                    self.assertNotIsInstance(caught.exception, ForgeUnsupported)
+                    self.assertEqual(403, caught.exception.status)
+                    self.assertEqual(PROPOSAL_STATE_UNREAD_CODE, caught.exception.fields["code"])
+                    self.assertIn(forge.name, str(caught.exception))
+                    # The refusal comes with no call to the forge.
+                    self.assertEqual([], api.calls)
+
+    def test_the_reads_of_a_proposals_states_are_no_verbs(self):
+        from providers.base import BROKER_VERBS, LIBRARY_VERBS
+
+        for read in PROPOSAL_STATE_READS:
+            verb = read.replace("_", "-")
+            with self.subTest(read=read):
+                for verbs in (READING_VERBS, COLLABORATION_VERBS, ISSUE_VERBS, BROKER_VERBS, LIBRARY_VERBS):
+                    self.assertNotIn(verb, verbs)
+                for name, forge, _directory in self.instances():
+                    self.assertNotIn(verb, forge.verbs, name)
+                    self.assertNotIn(verb, forge.capabilities("acme/infra")["verbs"], name)
+
     def test_proposal_list_by_author_returns_state_author_and_total(self):
         for name, forge, directory in self.instances():
             fixture = self.load(directory, "proposal-list-by-author")
@@ -988,6 +1052,277 @@ class ContractTest(unittest.TestCase):
 
     # -- the prohibition ----------------------------------------------------
 
+    # -- the batch listing ----------------------------------------------------
+
+    def batch_shapes(self, forge) -> list[str]:
+        """The shapes a forge answers: every one, less the issue shapes where it has no issue tracker."""
+        tracker = bool(set(ISSUE_VERBS) & set(forge.verbs))
+        return [
+            shape
+            for shape in BATCH_SHAPES
+            if (tracker or shape not in BATCH_ISSUE_SHAPES)
+            # A shape only a combined request answers, on a forge that has one for it.
+            and (shape not in BATCH_COMBINED_SHAPES or forge.batch_sizes.get(shape))
+        ]
+
+    def batch(self, forge, recorded: dict, **changed: Any) -> tuple[dict, list]:
+        """One repository's answer to a recorded batch query, and the requests it took.
+
+        Through the combined request where the forge declares a size for the
+        shape, and through the per-repository call everywhere else, which is
+        how the broker chooses.
+        """
+        query = {**recorded["query"], **changed}
+        if forge.batch_sizes.get(query["shape"]):
+            sent: list = []
+
+            def graphql(document, variables):
+                sent.append((document, variables))
+                return recorded["responses"][len(sent) - 1]
+
+            return forge.batch_list(graphql, ["acme/infra"], query)["acme/infra"], sent
+        api = Recorded(recorded["responses"])
+        return forge.batch_rows(api, "acme/infra", query), api.calls
+
+    def test_a_forge_ships_a_recording_for_every_batch_shape_it_answers(self):
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)
+            with self.subTest(forge=name):
+                self.assertEqual(set(self.batch_shapes(forge)), set(recorded))
+
+    def test_no_forge_lists_the_batch_listing_as_a_verb(self):
+        # It is the broker's: it names several repositories, and no forge verb does.
+        self.assertNotIn(BATCH_VERB, COLLABORATION_VERBS)
+        for name, forge, _ in self.instances():
+            with self.subTest(forge=name):
+                self.assertNotIn(BATCH_VERB, forge.verbs)
+
+    def test_a_batch_listing_answers_rows_and_whether_they_are_all_in_one_request(self):
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)
+            for shape in self.batch_shapes(forge):
+                if shape == BATCH_HEAD_REVISION:
+                    continue
+                key = BATCH_ROWS_KEY[shape]
+                with self.subTest(forge=name, shape=shape):
+                    answer, requests = self.batch(forge, recorded[shape])
+                    self.assertEqual({key, "complete"}, set(answer))
+                    # One request, whichever path: a call per repository, or the combined one.
+                    self.assertEqual(1, len(requests))
+                    rows = answer[key]
+                    self.assertTrue(rows, "the recording holds no row, so the shape is not exercised")
+                    for row in rows:
+                        self.assertTrue(set(BATCH_ROW_FIELDS[key]) <= set(row), row)
+                        self.assertIsInstance(row["number"], int)
+                        self.assertIsInstance(row["labels"], list)
+                        self.assertTrue(row["updated"])
+                    self.assertEqual(rows, newest_update_first(rows), "not most recently updated first")
+                    # Fewer rows than asked is the whole answer; exactly as many may not be.
+                    self.assertLess(len(rows), recorded[shape]["query"]["rows"])
+                    self.assertIs(True, answer["complete"])
+                    full, _ = self.batch(forge, recorded[shape], rows=len(rows))
+                    self.assertIs(False, full["complete"])
+                    self.assertEqual(len(rows), len(full[key]))
+
+    def test_a_batch_listing_of_open_proposals_holds_open_ones_with_their_author(self):
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)["proposals-open"]
+            with self.subTest(forge=name):
+                answer, _ = self.batch(forge, recorded)
+                for row in answer["proposals"]:
+                    # The broker keeps the install's own by this field.
+                    self.assertTrue(row["author"])
+                    self.assertIn("sourceRepo", row)
+                    self.assertTrue(row["source"])
+                    self.assertIn(row.get("state", "open"), {"open"})
+
+    def test_the_head_revision_is_one_commit_id_from_one_request(self):
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)[BATCH_HEAD_REVISION]
+            with self.subTest(forge=name):
+                answer, requests = self.batch(forge, recorded)
+                self.assertEqual({"revision"}, set(answer))
+                self.assertRegex(answer["revision"], SHA_RE.pattern)
+                self.assertEqual(1, len(requests))
+
+    def test_a_per_repository_batch_call_asks_the_forge_for_the_filter_and_the_order(self):
+        # What each forge is asked, for the forges with no combined request:
+        # the route and the parameters that carry the filter, the order and
+        # the row count. A filter applied only here would answer a page of
+        # the wrong rows.
+        since, label = "2026-01-01T00:00:00Z", None
+        asked = {
+            "github": {
+                "issues-updated": ("repos/acme/infra/issues", {"state": "all", "since": since, "sort": "updated", "direction": "desc", "per_page": 5}),
+                "issues-labelled": ("repos/acme/infra/issues", {"state": "open", "labels": label, "sort": "updated", "direction": "desc", "per_page": 5}),
+                "proposals-open": ("repos/acme/infra/pulls", {"state": "open", "sort": "updated", "direction": "desc", "per_page": 5}),
+                "head-revision": ("repos/acme/infra/commits", {"per_page": 1}),
+            },
+            "gitea": {
+                "issues-updated": ("repos/acme/infra/issues", {"type": "issues", "state": "all", "since": since, "limit": 5}),
+                "issues-labelled": ("repos/acme/infra/issues", {"type": "issues", "state": "open", "labels": label, "limit": 5}),
+                "proposals-open": ("repos/acme/infra/pulls", {"state": "open", "sort": "recentupdate", "limit": 5}),
+                "head-revision": ("repos/acme/infra/commits", {"limit": 1}),
+            },
+            "bitbucket": {
+                "proposals-open": ("repositories/acme/infra/pullrequests", {"state": ["OPEN"], "sort": "-updated_on", "pagelen": 5}),
+                # The main branch's head: the commit listing is of every branch.
+                "head-revision": ("repositories/acme/infra/commit/HEAD", None),
+            },
+            "bitbucket-datacenter": {
+                "proposals-open": ("rest/api/latest/projects/acme/repos/infra/pull-requests", {"state": "OPEN", "order": "NEWEST", "limit": 5}),
+                "head-revision": ("rest/api/latest/projects/acme/repos/infra/commits", {"limit": 1}),
+            },
+            "azure-devops": {
+                "proposals-open": ("acme/infra/_apis/git/repositories/infra/pullrequests", {"api-version": "7.1", "searchCriteria.status": "active", "$top": 5}),
+                "head-revision": ("acme/infra/_apis/git/repositories/infra/commits", {"api-version": "7.1", "$top": 1}),
+            },
+        }
+        checked = set()
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)
+            for shape in self.batch_shapes(forge):
+                if forge.batch_sizes.get(shape):
+                    continue
+                with self.subTest(forge=name, shape=shape):
+                    _, requests = self.batch(forge, recorded[shape])
+                    method, path, params, body, _raw = requests[0]
+                    route, wanted = asked[name][shape]
+                    if wanted is not None:
+                        wanted = {key: recorded[shape]["query"]["label"] if key == "labels" else value for key, value in wanted.items()}
+                    self.assertEqual(("GET", route, wanted, None), (method, path, params, body))
+                    checked.add(name)
+        # Every forge without a combined request is in the table above.
+        self.assertEqual(set(asked), checked)
+
+    def test_the_head_revision_of_an_empty_repository_is_no_revision(self):
+        # github.com and gitea.com answer the commit listing of an empty
+        # repository with 409 and these words, read on public repositories.
+        empty = "Git Repository is empty."
+        checked = set()
+        for name, forge, _ in self.instances():
+            if name not in {"github", "gitea"}:
+                continue
+            overrides = type(forge).error_overrides
+            for said, status in ((empty, 409), ("the branch moved", 409), (empty, 404)):
+                with self.subTest(forge=name, said=said, status=status):
+                    calls = []
+
+                    def api(*call, **named):
+                        calls.append(call)
+                        raise forge_error(status, said, overrides, message=json.dumps({"message": said}))
+
+                    query = {"shape": BATCH_HEAD_REVISION}
+                    if (said, status) == (empty, 409):
+                        self.assertEqual({"revision": ""}, forge.batch_rows(api, "acme/infra", query))
+                    else:
+                        # Any other refusal is still the forge's refusal.
+                        with self.assertRaises(WorkspaceError) as caught:
+                            forge.batch_rows(api, "acme/infra", query)
+                        self.assertEqual(status, caught.exception.status)
+                    self.assertEqual(1, len(calls))
+            checked.add(name)
+        self.assertEqual({"github", "gitea"}, checked)
+
+    def test_a_forge_with_no_issue_tracker_refuses_the_issue_shapes_by_name(self):
+        # And every forge refuses, by name and with no call, the per-repository
+        # call of a shape that only a combined request answers.
+        refused = set()
+        for name, forge, _ in self.instances():
+            for shape in sorted((BATCH_ISSUE_SHAPES - set(self.batch_shapes(forge))) | BATCH_COMBINED_SHAPES):
+                with self.subTest(forge=name, shape=shape):
+                    api = Recorded([])
+                    refused.add((name, shape))
+                    with self.assertRaises(ForgeUnsupported) as caught:
+                        forge.batch_rows(api, "acme/infra", {"shape": shape, "rows": 5, "excludeLabels": ["x"]})
+                    self.assertEqual(caught.exception.status, 501)
+                    self.assertIn(shape, str(caught.exception))
+                    self.assertEqual([], api.calls)
+        for shape in BATCH_COMBINED_SHAPES:
+            self.assertEqual({name for name, _, _ in self.instances()}, {name for name, asked in refused if asked == shape})
+
+    def test_a_forge_that_serves_no_batch_listing_refuses_it_by_name(self):
+        for call in ("batch_rows", "batch_list"):
+            with self.subTest(call=call):
+                with self.assertRaises(ForgeUnsupported) as caught:
+                    getattr(Forge(), call)(Recorded([]), "acme/infra", {"shape": BATCH_HEAD_REVISION})
+                self.assertEqual(caught.exception.status, 501)
+                self.assertIn(BATCH_VERB, str(caught.exception))
+
+    def test_a_forge_declares_a_batch_size_only_with_an_endpoint_and_one_shared_credential(self):
+        for name, forge, _ in self.instances():
+            with self.subTest(forge=name):
+                self.assertTrue(set(forge.batch_sizes) <= set(BATCH_SHAPES))
+                for shape, size in forge.batch_sizes.items():
+                    self.assertIsInstance(size, int)
+                    self.assertGreater(size, 0, shape)
+                if not forge.batch_sizes:
+                    continue
+                # A combined request goes to the forge's own host, and one
+                # stored token reads every repository in it.
+                self.assertTrue(forge.graphql_url.startswith(f"https://{forge.hosts[0]}/"))
+                self.assertIsInstance(forge.credential, StaticFileCredential)
+
+    def test_a_combined_request_names_each_repository_as_a_variable(self):
+        # A repository's name never becomes part of the document, so a name
+        # cannot change what the request asks.
+        hostile = 'acme/infra") { id } evil: project(fullPath: "other/secret'
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)
+            for shape in forge.batch_sizes:
+                with self.subTest(forge=name, shape=shape):
+                    sent: list = []
+
+                    def graphql(document, variables):
+                        sent.append((document, variables))
+                        return {"r0": recorded[shape]["responses"][0]["r0"], "r1": recorded[shape]["responses"][0]["r0"]}
+
+                    answers = forge.batch_list(graphql, ["acme/infra", hostile], dict(recorded[shape]["query"]))
+                    self.assertEqual({"acme/infra", hostile}, set(answers))
+                    document, variables = sent[0]
+                    self.assertNotIn("acme/infra", document)
+                    self.assertNotIn("secret", document)
+                    self.assertIn(hostile, variables.values())
+
+    def test_a_combined_request_answers_missing_for_a_repository_the_forge_has_none_for(self):
+        # The forge's answer for a repository that is gone or that the
+        # credential cannot read is that repository's alone: the one beside
+        # it in the same request answers as it does on its own.
+        for name, forge, directory in self.instances():
+            recorded = self.load(directory, BATCH_VERB)
+            for shape in forge.batch_sizes:
+                with self.subTest(forge=name, shape=shape):
+                    alone, _ = self.batch(forge, recorded[shape])
+
+                    def graphql(document, variables):
+                        return {"r0": None, "r1": recorded[shape]["responses"][0]["r0"]}
+
+                    answers = forge.batch_list(graphql, ["acme/gone", "acme/infra"], dict(recorded[shape]["query"]))
+                    self.assertEqual({BATCH_MISSING: True}, answers["acme/gone"])
+                    self.assertEqual(alone, answers["acme/infra"])
+
+    def test_the_refusals_that_are_a_missing_answer_are_not_found_and_forbidden(self):
+        said = {status: forge_error(status, "said").fields["code"] for status in (401, 403, 404, 409, 422, 429, 500, 502, 503)}
+        self.assertEqual({403, 404}, {status for status, code in said.items() if code in BATCH_MISSING_CODES})
+        for name, forge, _ in self.instances():
+            overrides = type(forge).error_overrides
+            for status in (401, 429, 500, 503):
+                with self.subTest(forge=name, status=status):
+                    self.assertFalse(batch_missing(forge_error(status, "said", overrides)))
+            with self.subTest(forge=name):
+                self.assertTrue(batch_missing(forge_error(404, "Not Found", overrides)))
+        # A forge that spends 403 on a throttle says so in words, and that is no missing repository.
+        github = next(forge for name, forge, _ in self.instances() if name == "github")
+        throttled = forge_error(403, "API rate limit exceeded", type(github).error_overrides)
+        self.assertFalse(batch_missing(throttled))
+        self.assertFalse(batch_missing(ForgeUnsupported("no such shape")))
+
+    def test_the_rows_a_request_may_ask_stay_inside_what_the_sizes_were_set_for(self):
+        self.assertEqual(BATCH_ROWS_MAX, batch_query({"shape": "proposals-open", "rows": BATCH_ROWS_MAX})["rows"])
+        for rows in (0, BATCH_ROWS_MAX + 1, True, "5"):
+            with self.subTest(rows=rows), self.assertRaises(WorkspaceError):
+                batch_query({"shape": "proposals-open", "rows": rows})
+
     def test_no_forge_runs_a_subprocess(self):
         # A forge package is ordinary Python inside the process that holds the
         # token, so nothing at the language level stops it from shelling out --
@@ -1010,7 +1345,12 @@ class ContractTest(unittest.TestCase):
         for name, forge, _ in self.instances():
             with self.subTest(forge=name):
                 self.assertTrue(forge.hosts)
-                repo = forge.parse(f"https://{forge.hosts[0]}/acme/infra.git")
+                sample = (
+                    f"https://{forge.hosts[0]}/acme/infra/_git/infra.git"
+                    if name == "azure-devops"
+                    else f"https://{forge.hosts[0]}/acme/infra.git"
+                )
+                repo = forge.parse(sample)
                 url = forge.clone_url(repo)
                 self.assertTrue(url.startswith("https://"))
                 self.assertIn(forge.hosts[0], url)
@@ -1093,7 +1433,12 @@ class ContractTest(unittest.TestCase):
         # builds no forge URL, so capabilities carries the template.
         for name, forge, _ in self.instances():
             with self.subTest(forge=name):
-                repo = forge.parse(f"https://{forge.hosts[0]}/acme/infra.git")
+                sample = (
+                    f"https://{forge.hosts[0]}/acme/infra/_git/infra.git"
+                    if name == "azure-devops"
+                    else f"https://{forge.hosts[0]}/acme/infra.git"
+                )
+                repo = forge.parse(sample)
                 if forge.file_url(repo) is None:
                     # A forge with no file page answers no `fileUrl`; the
                     # property is about the forges that give one.

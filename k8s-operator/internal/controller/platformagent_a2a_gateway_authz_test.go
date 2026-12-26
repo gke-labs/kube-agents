@@ -355,6 +355,75 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	_, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"used"}`), prev)
 	allowed("$KV.SCHEDULE_PROPOSALS compare-and-set update", err)
 
+	// An event trigger's finished run: bound, created, and read back after
+	// a create that met its own record, the verbs the gateway's best-effort
+	// writer uses.
+	events, err := js.KeyValue(ctx, a2aEventReportsBucket)
+	allowed("STREAM.INFO KV_EVENT_REPORTS (bind)", err)
+	const eventKey = "k8s-event.task-0123456789abcdef"
+	_, err = events.Create(ctx, eventKey, []byte(`{"status":"local"}`))
+	allowed("$KV.EVENT_REPORTS create", err)
+	_, err = events.Create(ctx, eventKey, []byte(`{"status":"local"}`))
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		err = nil
+	}
+	allowed("$KV.EVENT_REPORTS create over its own record", err)
+	_, err = events.Get(ctx, eventKey)
+	allowed("DIRECT.GET KV_EVENT_REPORTS (read back)", err)
+
+	// A finished run's steps, in each steps bucket: bound, put and read
+	// back by key, the only verbs a writer and a by-key reader use.
+	for _, bucket := range []string{a2aScheduledRunStepsBucket, a2aEventRunStepsBucket} {
+		steps, err := js.KeyValue(ctx, bucket)
+		allowed("STREAM.INFO KV_"+bucket+" (bind)", err)
+		if err != nil {
+			continue
+		}
+		const stepsKey = "schedule.0123456789abcdef.task-0123456789abcdef"
+		_, err = steps.Put(ctx, stepsKey, []byte(`{"v":1,"steps":[]}`))
+		allowed("$KV."+bucket+" put", err)
+		_, err = steps.Get(ctx, stepsKey)
+		allowed("DIRECT.GET KV_"+bucket+" (read by key)", err)
+	}
+
+	// Per-user and shared conversational memory notes (a2a/usermemory):
+	// bound, read (absent), created, updated by revision, purged (ForgetAll /
+	// last-note Forget), and re-created after purge.
+	userMem, err := js.KeyValue(ctx, a2aUserMemoryBucket)
+	allowed("STREAM.INFO KV_user-memory (bind)", err)
+	const userMemKey = "u.alice_0123456789ab"
+	_, err = userMem.Get(ctx, userMemKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_user-memory (read absent key)", err)
+	urev, err := userMem.Create(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-1","scope":"personal","text":"pref"}]}`))
+	allowed("$KV.user-memory create", err)
+	urev, err = userMem.Update(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-1","scope":"personal","text":"pref2"}]}`), urev)
+	allowed("$KV.user-memory update by revision", err)
+	_, err = userMem.Get(ctx, userMemKey)
+	allowed("DIRECT.GET KV_user-memory (read back)", err)
+	allowed("$KV.user-memory purge by revision (Forget / ForgetAll)", userMem.Purge(ctx, userMemKey, jetstream.LastRevision(urev)))
+	_, err = userMem.Create(ctx, userMemKey, []byte(`{"version":1,"notes":[{"id":"n-2","scope":"personal","text":"after-purge"}]}`))
+	allowed("$KV.user-memory create after purge", err)
+
+	// The console's report channels: a headers-only watch over each report
+	// bucket's keys, run to its end-of-records marker and stopped.
+	for _, bucket := range []string{a2aScheduledReportsBucket, a2aEventReportsBucket} {
+		kv, err := js.KeyValue(ctx, bucket)
+		allowed("STREAM.INFO KV_"+bucket+" (bind for the report list)", err)
+		w, err := kv.WatchAll(ctx, jetstream.IgnoreDeletes(), jetstream.MetaOnly())
+		allowed("CONSUMER.CREATE KV_"+bucket+" (headers-only watch)", err)
+		if err == nil {
+			for e := range w.Updates() {
+				if e == nil {
+					break
+				}
+			}
+			allowed("CONSUMER.DELETE KV_"+bucket+" (watch stop)", w.Stop())
+		}
+	}
+
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",
 			len(v), strings.Join(v, "\n"))
@@ -405,6 +474,19 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 		// written through the data plane, never edited as a stream.
 		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aSessionStateBucket, ""},
 		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aSessionStateBucket, ""},
+		// The run-steps buckets are read by key: no consumer and no API
+		// purge, delete, update or message delete (the data plane's rollup
+		// header is the gateway's own write path, as on every bucket it writes).
+		{"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket + ".peek", `{"stream_name":"KV_SCHEDULED_RUN_STEPS","config":{"name":"peek","deliver_subject":"_INBOX.gateway.peek"}}`},
+		{"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventRunStepsBucket + ".peek", `{"stream_name":"KV_EVENT_RUN_STEPS","config":{"name":"peek","deliver_subject":"_INBOX.gateway.peek"}}`},
+		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.UPDATE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.MSG.DELETE." + a2aKVStreamPrefix + a2aScheduledRunStepsBucket, ""},
+		{"$JS.API.STREAM.PURGE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
+		{"$JS.API.STREAM.DELETE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
+		{"$JS.API.STREAM.UPDATE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
+		{"$JS.API.STREAM.MSG.DELETE." + a2aKVStreamPrefix + a2aEventRunStepsBucket, ""},
 		// Account discovery and enumeration.
 		{"$JS.API.INFO", ""},
 		{"$JS.API.STREAM.NAMES", ""},

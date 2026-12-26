@@ -72,8 +72,10 @@ func watchIdle(resp *http.Response, d time.Duration, log *slog.Logger) {
 		return
 	}
 	path := resp.Request.URL.Path
+	// The line of the cut is on the logger that the call took at its start.
+	callLog := callLogger(resp.Request.Context(), log)
 	resp.Body = &idleBody{r: resp.Body, d: d, tm: tm, t: time.AfterFunc(d, func() {
-		log.Warn("gateway proxy: the model's answer sent nothing for too long; breaking the connection", "path", path, "idle", d.String())
+		callLog.Warn("gateway proxy: the model's answer sent nothing for too long; breaking the connection", "path", path, "idle", d.String())
 		tm.cut()
 		cancel()
 	})}
@@ -224,7 +226,7 @@ func (c *callTiming) cut() {
 // lastByteMs for an answer that sent no body. bodyError and gatewayCallId
 // appear only when there is one. firstByteMs and bytes count 2xx answers only,
 // the ones the idle bound watches; a refusal has its status and headersMs.
-func (c *callTiming) log(log *slog.Logger, path string) {
+func (c *callTiming) log(callLog *slog.Logger, path string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	since := func(t time.Time) int64 {
@@ -242,5 +244,5 @@ func (c *callTiming) log(log *slog.Logger, path string) {
 	if c.callID != "" {
 		attrs = append(attrs, "gatewayCallId", c.callID)
 	}
-	log.Info("gateway proxy: model call", attrs...)
+	callLog.Info("gateway proxy: model call", attrs...)
 }

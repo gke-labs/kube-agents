@@ -338,7 +338,12 @@ BOOT_DISK_EPHEMERAL_ALIGNMENT_PERIOD = "300s"
 BOOT_DISK_RATE_ALIGNER = "ALIGN_RATE"
 BOOT_DISK_MAX_ALIGNER = "ALIGN_MAX"
 BOOT_DISK_REDUCE_SUM = "REDUCE_SUM"
-BOOT_DISK_LOG_GROUP_BY: tuple[str, ...] = ("resource.label.node_name",)
+# The three cluster labels too: while the install excludes a cluster, the
+# broker passes a series only when its labels name the task's cluster.
+BOOT_DISK_LOG_GROUP_BY: tuple[str, ...] = (
+    "resource.label.node_name",
+    "resource.label.project_id", "resource.label.location", "resource.label.cluster_name",
+)
 BOOT_DISK_CACHE_KWARG = "boot_disk_cache"
 GKE_NODE_NAME_PREFIX_TEMPLATE = "gke-{cluster}-{pool}-"
 GKE_NODE_TAIL_MAX_HYPHENS = 1
@@ -356,8 +361,9 @@ FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
 FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
-# every `checks_run[].command`.
-BOOT_DISK_MAX_COMMAND_CHARS = 1900
+# every `checks_run[].command`. The logging read's project anchor and its three
+# cluster group-by fields (#10271) take the longest-name chain past 1900.
+BOOT_DISK_MAX_COMMAND_CHARS = 1960
 KUBELET_LOG_TIMEOUT_S = 30
 KUBELET_ROTATE_FAIL_PHRASE = "Failed to rotate log for container"
 KUBELET_NO_SPACE_PHRASE = "no space left on device"
@@ -1111,6 +1117,19 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
     "kubelet cannot unmount that volume: the deleted pod stays Terminating and "
     "its persistent disk stays attached to the node until the container lets go."
 )
+# GKE documents that Workload Identity Federation does not apply to pods on the
+# host network: their metadata requests go to the Compute Engine metadata server,
+# not gke-metadata-server, which attributes identity by pod IP. Published only
+# when the cluster has a workload pool; without one every pod already holds the
+# node's identity and `workload-identity-off` says so.
+_IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY = (
+    "On this Workload Identity cluster it also steps outside the per-pod "
+    "identity boundary: a host-networked pod's metadata requests reach the "
+    "Compute Engine metadata server rather than gke-metadata-server, so it "
+    "receives the node service account's credentials, as far as that account's "
+    "roles and the node's access scopes allow, not its own ServiceAccount's "
+    "Workload Identity binding."
+)
 
 # §3.35 `pid-exhaustion`: a container whose own command starts other processes
 # (a shell script that puts a job in the background with `&`, or a process
@@ -1521,6 +1540,14 @@ _READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
 # How many bindings, and how many hidden workloads, a §2.14 set-aside note
 # names before it gives a count for the rest, so the line stays readable.
 _SET_ASIDE_NAMES_SHOWN = 5
+# The manifest key beside `notes` naming each check and scope a check set
+# aside (`audit_report.SET_ASIDE_KEY`): `finish` wakes one scheduled run when
+# the list changes, and resolves nothing by it.
+_SET_ASIDE_KEY = "set_aside"
+# §2.14's slug as a set-aside key, and the separator before a namespace when
+# the set-aside covers one namespace only.
+_UNBOUND_SA_SLUG = "unbound-sa-automount"
+_SET_ASIDE_SCOPE_SEPARATOR = ":"
 # The same finding on a cluster where a group binding grants every
 # ServiceAccount a read of its own fleet membership and the check treated that
 # read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
@@ -7723,6 +7750,7 @@ def _read_boot_disk_monitoring(
     log_params = {
         "filter": (
             f'metric.type="{LOGGING_BYTE_COUNT_METRIC}" AND resource.type="k8s_node" '
+            f'AND resource.labels.project_id="{project}" '
             f'AND resource.labels.cluster_name="{cluster_name}" '
             f'AND resource.labels.location="{location}"'
         ),
@@ -7738,6 +7766,7 @@ def _read_boot_disk_monitoring(
     eph_params = {
         "filter": (
             f'metric.type="{NODE_EPHEMERAL_USED_METRIC}" AND resource.type="k8s_node" '
+            f'AND resource.labels.project_id="{project}" '
             f'AND resource.labels.cluster_name="{cluster_name}" '
             f'AND resource.labels.location="{location}"'
         ),
@@ -9879,6 +9908,11 @@ _IMPACT_HOST_NETWORK = (
 )
 
 
+def _workload_pool(context: dict) -> str:
+    describe = context.get("cluster_describe") or {}
+    return ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+
+
 def check_host_namespace(workload: dict, context: dict) -> dict | None:
     spec = workload["spec"]
     host_pid, host_ipc, host_net = bool(spec.get("hostPID")), bool(spec.get("hostIPC")), bool(spec.get("hostNetwork"))
@@ -9897,6 +9931,7 @@ def check_host_namespace(workload: dict, context: dict) -> dict | None:
             (host_pid, _IMPACT_HOST_PID),
             (host_ipc, _IMPACT_HOST_IPC),
             (host_net, _IMPACT_HOST_NETWORK),
+            (host_net and _workload_pool(context), _IMPACT_HOST_NETWORK_WORKLOAD_IDENTITY),
         )
         if flag
     ]
@@ -10836,8 +10871,10 @@ def _name_hidden(workloads: list[dict]) -> str:
     return f"it hid {len(workloads)} {noun}: {_name_first(refs)}"
 
 
-def _unbound_sa_set_aside(context: dict) -> str:
-    """The manifest `notes` sentence for what §2.14 set aside on this cluster.
+def _unbound_sa_set_aside(context: dict) -> tuple[str, list[str]]:
+    """The manifest `notes` sentence for what §2.14 set aside on this cluster,
+    and the `set_aside` keys for it: `unbound-sa-automount` for the cluster,
+    `unbound-sa-automount:<ns>` for each namespace. Both empty together.
 
     Without it a cluster where a broad group grant silenced the check and a
     clean cluster read the same: no candidate, and a command recorded as run.
@@ -10859,29 +10896,31 @@ def _unbound_sa_set_aside(context: dict) -> str:
     shielded = [wl for wl, _ in _unbound_sa_workloads(context, granted_namespaces={})]
     if universal:
         if not shielded:
-            return ""
+            return "", []
         verb = "grants" if len(universal) == 1 else "grant"
-        return (
+        note = (
             f"§2.14 (unbound-sa-automount) was set aside: {_name_first(universal)} {verb} a role "
             "to every ServiceAccount by group, so the check's claim that nothing has granted a "
             f"ServiceAccount anything is false on this cluster; {_name_hidden(shielded)}. The "
             "note goes when the grant does, or once each of these workloads turns its token "
             "off or gets a binding of its own."
         )
+        return note, [_UNBOUND_SA_SLUG]
     by_ns: dict[str, list[dict]] = {}
     for wl in shielded:
         if wl["ns"] in granted_namespaces:
             by_ns.setdefault(wl["ns"], []).append(wl)
     if not by_ns:
-        return ""
+        return "", []
     named = "; ".join(
         f"namespace {ns} by {_name_first(granted_namespaces[ns])} ({_name_hidden(by_ns[ns])})"
         for ns in sorted(by_ns)
     )
-    return (
+    note = (
         "§2.14 (unbound-sa-automount) was set aside where a binding grants a role to every "
         f"ServiceAccount in the namespace by group: {named}. Those workloads were not checked."
     )
+    return note, [f"{_UNBOUND_SA_SLUG}{_SET_ASIDE_SCOPE_SEPARATOR}{ns}" for ns in sorted(by_ns)]
 
 
 def _unbound_sa_workloads(context: dict, granted_namespaces: dict[str, list[str]]) -> list[tuple[dict, str]]:
@@ -11020,8 +11059,7 @@ def _cluster_object(context: dict) -> str:
 
 
 def check_workload_identity_off(context: dict) -> list[dict]:
-    describe = context.get("cluster_describe") or {}
-    pool = ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+    pool = _workload_pool(context)
     if pool:
         return []
     return [{"namespace": "", "object": _cluster_object(context), "excerpt": "workloadIdentityConfig.workloadPool is empty"}]
@@ -14238,8 +14276,7 @@ def _in_scope_annotated_serviceaccounts(
 
 def check_wi_gsa_iam_binding_unverifiable(context: dict) -> list[dict]:
     """§2.21 (arm A): a ServiceAccount naming a GSA in a project this install cannot read."""
-    describe = context.get("cluster_describe") or {}
-    workload_pool = ((describe.get("workloadIdentityConfig") or {}).get("workloadPool") or "").strip()
+    workload_pool = _workload_pool(context)
     if not workload_pool:
         return []
     project_runs = context.get(WI_PROJECT_RUNS_KEY) or {}
@@ -15592,9 +15629,10 @@ def _collect_compliance(
     sa_record = _record(paged_text(SERVICEACCOUNT_DUMP_KINDS), sa_result)
     commands["default-sa-automount"] = sa_record
     commands["unbound-sa-automount"] = sa_record
-    sa_note = _unbound_sa_set_aside(context)
+    sa_note, sa_set_aside = _unbound_sa_set_aside(context)
     if sa_note:
         context["notes"] = sa_note
+        context[_SET_ASIDE_KEY] = sa_set_aside
 
     describe_argv = [
         "gcloud", "container", "clusters", "describe", name, "--location", location, "--project", project,
@@ -16859,6 +16897,8 @@ def collect_cluster(
         result["checks_not_applicable"] = checks_not_applicable
     if collected.context.get("notes"):
         result["notes"] = collected.context["notes"]
+    if collected.context.get(_SET_ASIDE_KEY):
+        result[_SET_ASIDE_KEY] = collected.context[_SET_ASIDE_KEY]
     # Only the compliance context builder reads `gcp`, so only its entries
     # carry these keys.
     result.update(collected.context.get("kcc_health") or {})

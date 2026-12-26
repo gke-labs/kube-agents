@@ -43,6 +43,7 @@ func rpc(t *testing.T, s *Server, frame string) map[string]any {
 }
 
 func TestInitializeNegotiatesTheProtocolVersion(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	for _, tc := range []struct{ asked, want string }{
 		{"2024-11-05", "2024-11-05"},
@@ -63,6 +64,7 @@ func TestInitializeNegotiatesTheProtocolVersion(t *testing.T) {
 }
 
 func TestToolsListIsTheRegisteredToolsInOrder(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("b"), echoTool("a"))
 	out := rpc(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	tools := out["result"].(map[string]any)["tools"].([]any)
@@ -76,6 +78,7 @@ func TestToolsListIsTheRegisteredToolsInOrder(t *testing.T) {
 }
 
 func TestToolsCall(t *testing.T) {
+	t.Parallel()
 	failing := Tool{
 		Definition: ToolDefinition{Name: "fails"},
 		Call:       func(context.Context, json.RawMessage) (string, error) { return "partial", errors.New("boom") },
@@ -103,6 +106,7 @@ func TestToolsCall(t *testing.T) {
 }
 
 func TestRPCErrors(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	for _, tc := range []struct {
 		name, frame string
@@ -125,6 +129,7 @@ func TestRPCErrors(t *testing.T) {
 }
 
 func TestANotificationGetsNoAnswer(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	if out := rpc(t, s, `{"jsonrpc":"2.0","method":"notifications/initialized"}`); out != nil {
 		t.Errorf("answer = %v, want none", out)
@@ -132,6 +137,7 @@ func TestANotificationGetsNoAnswer(t *testing.T) {
 }
 
 func TestNewServerRefusesABadRegistry(t *testing.T) {
+	t.Parallel()
 	for name, tools := range map[string][]Tool{
 		"a duplicate": {echoTool("a"), echoTool("a")},
 		"no name":     {{Call: echoTool("x").Call}},
@@ -144,6 +150,7 @@ func TestNewServerRefusesABadRegistry(t *testing.T) {
 }
 
 func TestJSONRPCFramesAreValidated(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	for _, tc := range []struct {
 		name, frame string
@@ -184,6 +191,7 @@ func TestJSONRPCFramesAreValidated(t *testing.T) {
 // Batch members that are valid JSON but not objects are each an invalid
 // request, as JSON-RPC 2.0's own example has it.
 func TestABatchOfNonObjectsIsInvalidRequests(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	var out []map[string]any
 	if err := json.Unmarshal(s.HandleJSONRPC(context.Background(), []byte(`[1,2,3]`)), &out); err != nil {
@@ -200,6 +208,7 @@ func TestABatchOfNonObjectsIsInvalidRequests(t *testing.T) {
 }
 
 func TestAClientResponseGetsNoAnswer(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	if raw := s.HandleJSONRPC(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"result":{}}`)); raw != nil {
 		t.Errorf("answer = %s, want none", raw)
@@ -207,6 +216,7 @@ func TestAClientResponseGetsNoAnswer(t *testing.T) {
 }
 
 func TestABatchIsAnsweredMemberByMember(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	raw := s.HandleJSONRPC(context.Background(), []byte(`[
 		{"jsonrpc":"2.0","id":1,"method":"ping"},
@@ -291,6 +301,7 @@ func TestABatchsAnswersAreBoundedInBytes(t *testing.T) {
 // A batch inside the budget is answered as it always was: the members'
 // answers, in order, as one array, byte for byte.
 func TestABatchInsideTheBudgetIsAnsweredAsBefore(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t, echoTool("echo"))
 	members := []string{
 		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
@@ -324,6 +335,7 @@ func TestABatchInsideTheBudgetIsAnsweredAsBefore(t *testing.T) {
 
 // Nothing but whitespace may follow a batch's closing bracket.
 func TestTrailingDataAfterABatchIsAParseError(t *testing.T) {
+	t.Parallel()
 	s := mustServer(t)
 	const batch = `[{"jsonrpc":"2.0","id":1,"method":"ping"}]`
 	for _, tail := range []string{"]", "}", "x", "7", `{"jsonrpc":"2.0","id":2,"method":"ping"}`} {
@@ -341,6 +353,7 @@ func TestTrailingDataAfterABatchIsAParseError(t *testing.T) {
 }
 
 func TestANonObjectMetaIsIgnoredNotARefusal(t *testing.T) {
+	t.Parallel()
 	var gotMeta map[string]any
 	metaTool := Tool{
 		Definition: ToolDefinition{Name: "meta", InputSchema: map[string]any{"type": "object"}},

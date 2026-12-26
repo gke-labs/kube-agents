@@ -65,6 +65,7 @@ func fastRegrant() Config {
 // held (never redelivered, never offered again) and finishes. A version
 // removing the durable costs none.
 func TestAnAddedDurableReconnectsOnceAndKeepsHeldWork(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers(), "tse-0", "tse2-0")
 	b.ensure("tse", 2, 0, "read")
 	b.ensure("tse2", 2, 0, "read")
@@ -133,6 +134,7 @@ func TestAnAddedDurableReconnectsOnceAndKeepsHeldWork(t *testing.T) {
 // reconnects again (bounded, with backoff) and the bind succeeds once the
 // grants catch up.
 func TestARefusedBindAfterReconnectIsRetriedUntilGranted(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers(), "tse2-0")
 	b.ensure("tse", 2, 0, "read")
 	b.ensure("tse2", 2, 0, "read")
@@ -161,6 +163,7 @@ func TestARefusedBindAfterReconnectIsRetriedUntilGranted(t *testing.T) {
 // creates durables asynchronously) is "not yet": the bind is retried with
 // backoff, nothing fails, and the queued submission runs once it appears.
 func TestADurableNotCreatedYetIsBoundWhenItAppears(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.worker("tse", "read", "tse-0", answerAccept, 300*time.Millisecond)
 	d, _ := b.runDispatcher(fastRegrant(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
@@ -182,6 +185,7 @@ func TestADurableNotCreatedYetIsBoundWhenItAppears(t *testing.T) {
 // costs one reconnect (the bus answers "no such consumer", so the grant is
 // there), not a round of them; the durable binds when it appears.
 func TestAnAddedProfileWithALateDurableReconnectsOnce(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers(), "tse2-0")
 	b.ensure("tse", 2, 0, "read")
 	b.worker("tse2", "read", "tse2-0", answerAccept, 300*time.Millisecond)
@@ -207,6 +211,7 @@ func TestAnAddedProfileWithALateDurableReconnectsOnce(t *testing.T) {
 // A durable the grants never cover costs a bounded round of reconnects,
 // then a loud log and a cooldown: never a reconnect loop.
 func TestANeverGrantedDurableStopsReconnecting(t *testing.T) {
+	t.Parallel()
 	b := newBusWith(t, dispatcherUsers())
 	b.ensure("tse", 2, 0, "read")
 	b.ensure("tse2", 2, 0, "read")
@@ -229,6 +234,7 @@ func TestANeverGrantedDurableStopsReconnecting(t *testing.T) {
 // reconnect. Removed, none; added back, one more, since its grant went
 // with it.
 func TestAnAddedTierReconnects(t *testing.T) {
+	t.Parallel()
 	b := newBus(t)
 	b.ensure("tse", 2, 0, "read", "unattended")
 	ti := oneProfile("tse", 2)
@@ -254,6 +260,7 @@ func TestAnAddedTierReconnects(t *testing.T) {
 // tier, it costs the one reconnect the tier does and no more; the durable is
 // left to the bind retries' backoff.
 func TestARefusedHeldConfigDoesNotReconnectAgain(t *testing.T) {
+	t.Parallel()
 	b := newBus(t)
 	b.ensure("tse", 2, 0, "read", "unattended")
 	// The operator never made this one: a plain consumer with no held marker.

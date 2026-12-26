@@ -2,10 +2,10 @@
 // core-agent-harness, the worker's core-agent runner (a2a/cmd/core-agent-harness):
 // one Envelope in on stdin per turn, Event lines out on stdout.
 //
-// Everything that decides what a turn may do (its tool policy and its MCP
-// servers) travels in the Envelope, never in a file: the harness's commands
-// run as the same UID, and a file they can reach could be rewritten during
-// one turn to widen the next.
+// Everything that decides what a turn may do (its tool policy, MCP servers,
+// and remote tools) travels in the Envelope, never in a file: the harness's
+// commands run as the same UID, and a file they can reach could be rewritten
+// during one turn to widen the next.
 //
 // The conversation's history is the adapter's, by design, for the same
 // reason: the harness keeps no session file. Each turn's Envelope carries
@@ -15,7 +15,11 @@
 // turn's commands can write changes what the next turn sees.
 package coreagentwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
 
 // MaxEnvelopeBytes bounds one turn's Envelope, its trailing newline aside.
 // The harness refuses a larger one, failing the turn. The harness compacts
@@ -40,6 +44,11 @@ type Envelope struct {
 	// MCP lists the MCP servers the turn may use, built at the start of the
 	// process and closed at its exit.
 	MCP []MCPServer `json:"mcp,omitempty"`
+	// RemoteTools lists gateway-backed session tools exposed to the turn over
+	// RemoteToolSocket.
+	RemoteTools []lib.SessionToolDecl `json:"remote_tools,omitempty"`
+	// RemoteToolSocket is the adapter's per-turn Unix socket serving RemoteTools.
+	RemoteToolSocket string `json:"remote_tool_socket,omitempty"`
 	// Instructions are the worker's own system-prompt lines for the turn
 	// (a session pod's cluster-access lines),
 	// added to the agent's instruction, never to the conversation's history.
@@ -59,8 +68,8 @@ type Envelope struct {
 // allowlist today).
 type Policy struct {
 	// Tools names the built-in tools the model is offered. Beside them it is
-	// offered only the MCP tools MCP grants and the persona's read-only
-	// skill tools.
+	// offered only the MCP tools MCP grants, the declared remote tools, and the
+	// persona's read-only skill tools.
 	Tools []string `json:"tools,omitempty"`
 	// Allow and Deny are core-agent permission patterns (`tool:key` globs).
 	// A call no Allow pattern matches is refused, never prompted, unless
@@ -189,10 +198,12 @@ const ModelCutRetryLogPrefix = "model stream cut before any content after "
 // ModelStreamErrorLogPrefix starts the one line the harness writes to its
 // stderr when an attempt at a streamed model call ends in an error (#9504):
 // the prefix, the milliseconds the attempt ran, then "; text <n> B, thought
-// <n> B, function call <true|false>, silent <n> ms". The counts are bytes of
-// visible text and of thought the attempt yielded before the error, whether
-// a function-call part had begun, and how long it had been since the last
-// piece arrived. It carries no request or answer text. The worker forwards
+// <n> B, function call <true|false>, silent <n> ms, finish <reason>". The
+// counts are bytes of visible text and of thought the attempt yielded before
+// the error, whether a function-call part had begun, and how long it had been
+// since the last piece arrived; the reason is the last finish reason a chunk
+// carried (Gemini's enum, such as STOP), "none" for none, or "other". It
+// carries no request or answer text. The worker forwards
 // such lines to its own log, so a failed stream says what it had emitted.
 const ModelStreamErrorLogPrefix = "model stream ended in an error after "
 

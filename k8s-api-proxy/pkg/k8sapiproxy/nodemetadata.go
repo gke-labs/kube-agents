@@ -29,7 +29,7 @@ const (
 	eachListItem               = "[]"
 
 	redactedNodeMetadataValue          = "[REDACTED]"
-	redactedNodeMetadataAnnotationText = "true (node metadata values are redacted by kube-proxy)"
+	redactedNodeMetadataAnnotationText = "true (VM metadata values are redacted by kube-proxy)"
 
 	nodeMetadataRedactionFailed = "kube-proxy refused the Config Connector response: %s"
 )
@@ -44,6 +44,8 @@ const (
 	kccShapePairs kccMetadataShape = "pairs"
 	// kccShapeString is one string, a startup script: it is replaced whole.
 	kccShapeString kccMetadataShape = "string"
+	// kccShapeStrings is a list of strings, scripts the VMs run: each is replaced whole.
+	kccShapeStrings kccMetadataShape = "strings"
 )
 
 // kccMetadataPath is where a kind holds instance metadata: fields from the object's root,
@@ -103,7 +105,9 @@ var kccMetadataKinds = []kccMetadataKind{
 		{"status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata", kccShapeMap}}},
 	{"hypercomputecluster.cnrm.cloud.google.com", "hypercomputeclusterclusters", "HypercomputeClusterCluster", []kccMetadataPath{
 		{"spec.orchestrator.slurm.loginNodes.startupScript", kccShapeString},
-		{"spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript", kccShapeString}}},
+		{"spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript", kccShapeString},
+		{"spec.orchestrator.slurm.prologBashScripts", kccShapeStrings},
+		{"spec.orchestrator.slurm.epilogBashScripts", kccShapeStrings}}},
 	{"aiplatform.cnrm.cloud.google.com", "aiplatformnotebookruntimetemplates", "AIPlatformNotebookRuntimeTemplate", []kccMetadataPath{
 		{"spec.softwareConfig.postStartupScriptConfig.postStartupScript", kccShapeString}}},
 }
@@ -314,6 +318,18 @@ func redactKCCValue(node map[string]any, field string, value any, shape kccMetad
 		}
 		node[field] = redactedNodeMetadataValue
 		return true, nil
+	case kccShapeStrings:
+		items, ok := value.([]any)
+		if !ok {
+			return false, fmt.Errorf("%s is not a list", at)
+		}
+		for i, it := range items {
+			if _, ok := it.(string); !ok {
+				return false, fmt.Errorf("%s holds an item that is not a string", at)
+			}
+			items[i] = redactedNodeMetadataValue
+		}
+		return len(items) > 0, nil
 	default:
 		return false, fmt.Errorf("%s has an unknown shape %q", at, shape)
 	}

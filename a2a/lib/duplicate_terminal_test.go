@@ -12,6 +12,7 @@ import (
 // the second identical one is a post-final drop, and the task's state,
 // message and terminal subject are the first's.
 func TestASecondIdenticalSixTokenTerminalChangesNothingOnReplay(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provisionTasksStream(t, clientURL(s))
 	ctx := testCtx(t)

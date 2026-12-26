@@ -43,6 +43,7 @@ func readApplyCases(t *testing.T) applyCases {
 // Every case answers as the hook does, except where the table gives this
 // gateway an answer of its own: an option led by its label.
 func TestIsIncidentApply(t *testing.T) {
+	t.Parallel()
 	table := readApplyCases(t)
 	for _, c := range table.Cases {
 		report, ok := table.Reports[c.Report]
@@ -59,9 +60,32 @@ func TestIsIncidentApply(t *testing.T) {
 	}
 }
 
+// MayBeIncidentApply holds for every reply IsIncidentApply takes as an apply
+// under any of the table's reports, so a caller that asks it first never skips
+// an apply. It is false for a reply no report takes.
+func TestMayBeIncidentApplyHoldsForEveryApply(t *testing.T) {
+	t.Parallel()
+	table := readApplyCases(t)
+	for _, c := range table.Cases {
+		applies := false
+		for _, report := range table.Reports {
+			applies = applies || IsIncidentApply(c.Text, report)
+		}
+		if applies && !MayBeIncidentApply(c.Text) {
+			t.Errorf("MayBeIncidentApply(%q) = false, but IsIncidentApply takes it as an apply under some report", c.Text)
+		}
+	}
+	for _, text := range []string{"what does this mean?", "thanks", "why did it restart?"} {
+		if MayBeIncidentApply(text) {
+			t.Errorf("MayBeIncidentApply(%q) = true, want false", text)
+		}
+	}
+}
+
 // A question the report itself asks is still a question (the hook's
 // test_a_question_is_not_an_apply_even_when_the_report_asks_it_too).
 func TestIsIncidentApplyRefusesAQuestionTheReportAsks(t *testing.T) {
+	t.Parallel()
 	report := readApplyCases(t).Reports["options"] + "\nWill it restart the pods?\n"
 	if IsIncidentApply("apply B: will it restart the pods?", report) {
 		t.Error("a question the report asks was read as an apply")
@@ -79,6 +103,7 @@ var pythonSpace = []rune{
 // The space class the patterns use and the function the scanner and the
 // option text use are each exactly Python's `\s`.
 func TestPySpaceIsPythonsSpace(t *testing.T) {
+	t.Parallel()
 	want := map[rune]bool{}
 	for _, r := range pythonSpace {
 		want[r] = true
@@ -100,6 +125,7 @@ func TestPySpaceIsPythonsSpace(t *testing.T) {
 // Option text folds case as Python's casefold does, Cherokee included,
 // which x/text's Fold alone swaps rather than folds.
 func TestIncidentOptionTextFoldsAsCasefold(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"Restore THE Secret": "restore the secret",
 		"Straße":             "strasse",
@@ -117,6 +143,7 @@ func TestIncidentOptionTextFoldsAsCasefold(t *testing.T) {
 // The struck-through rule is the one RE2 cannot express, so it is a scanner;
 // these pin the boundaries the hook's lookarounds draw.
 func TestStripStruck(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[string]string{
 		"~not that one~ apply":    " apply",
 		"~apply~":                 "",
@@ -139,6 +166,7 @@ func TestStripStruck(t *testing.T) {
 // The port follows these lines of incident_context; a change to one of them
 // turns this red, so the two copies move together.
 func TestIncidentApplyMirrorsTheHook(t *testing.T) {
+	t.Parallel()
 	src, err := os.ReadFile(filepath.Join("..", "..", "agents", "platform", "plugins", "incident_context", "__init__.py"))
 	if err != nil {
 		t.Skipf("incident_context source not beside this module: %v", err)

@@ -56,6 +56,7 @@ func TestGluedAuthorizationLeavesTheRest(t *testing.T) {
 // The last step only adds markers, so a second scrub changes nothing, over
 // random glued pairs.
 func TestGluedAuthorizationIdempotent(t *testing.T) {
+	largeInput(t)
 	r := rand.New(rand.NewSource(9536))
 	keys := []string{"password", "api_key", "token", "Authorization", "authorization", "pwd", "auth", "client_secret", "x-api-key"}
 	seps := []string{"=", ":", ": ", " = ", "=\"", ":'", "*:", "_="}
@@ -82,6 +83,7 @@ func TestGluedAuthorizationIdempotent(t *testing.T) {
 // their wider pieces leaves nothing visible that the last step as it was
 // (joined parts, JWT part pieces alone) redacts.
 func TestGluedAuthorizationOnlyAddsToJoinedJWTs(t *testing.T) {
+	largeInput(t)
 	r := rand.New(rand.NewSource(9411))
 	al := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 	body := func(n int) string {

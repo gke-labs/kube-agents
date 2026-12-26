@@ -9,6 +9,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -31,7 +32,12 @@ func TestTheDispatcherFenceIsKeptOnTheRefusalPath(t *testing.T) {
 	scheme := setupScheme()
 
 	t.Run("dispatcher running", func(t *testing.T) {
+		// The operator applies its dispatcher with this agent as controller,
+		// and the fence covers only a dispatcher this agent controls.
 		dep := buildA2ADispatcherDeployment(agent)
+		if err := ctrl.SetControllerReference(agent, dep, scheme); err != nil {
+			t.Fatal(err)
+		}
 		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, dep).
 			WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
@@ -124,5 +130,30 @@ func TestTheDispatcherFenceIsAppliedOncePerPass(t *testing.T) {
 	}
 	if err := cl.Get(ctx, dispatcherFenceKey(agent), &networkingv1.NetworkPolicy{}); err != nil {
 		t.Errorf("no dispatcher fence after two passes: %v", err)
+	}
+}
+
+// The dispatcher fence step fences only an A2A dispatcher Deployment this agent
+// controls, on the gateway's terms: a Deployment of that name another agent
+// controls keeps its own policy (#9193).
+func TestTheDispatcherFenceSkipsADeploymentAnotherAgentControls(t *testing.T) {
+	x := a2aTestAgent()
+	x.Name, x.UID = "x", "uid-x"
+	other := a2aTestAgent()
+	other.Name, other.UID = "x-a2a", "uid-x-a2a"
+	foreign := ownedDeployment(other, a2aDispatcherName(x), 1)
+	r, _ := newSplitReconciler(t, x, foreign)
+	_, _, dispatcherFenced, err := r.reconcileA2ANetworkFencesNow(context.Background(), x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dispatcherFenced {
+		t.Error("agent x fenced a Deployment named for its A2A dispatcher that agent x-a2a controls")
+	}
+
+	own := ownedDeployment(x, a2aDispatcherName(x), 1)
+	r, _ = newSplitReconciler(t, x, own)
+	if _, _, dispatcherFenced, err = r.reconcileA2ANetworkFencesNow(context.Background(), x); err != nil || !dispatcherFenced {
+		t.Errorf("its own dispatcher isn't fenced: %v %v", dispatcherFenced, err)
 	}
 }

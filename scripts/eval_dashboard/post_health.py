@@ -616,12 +616,6 @@ def duration_text(delta: timedelta) -> str:
     return f"{minutes}m"
 
 
-def seconds_text(seconds) -> str:
-    if seconds is None:
-        return "n/a"
-    return duration_text(timedelta(seconds=seconds))
-
-
 def percent(value) -> str:
     return "n/a" if value is None else f"{round(value * 100)}%"
 

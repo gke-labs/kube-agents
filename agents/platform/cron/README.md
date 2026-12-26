@@ -193,8 +193,10 @@ clusters sit below it. A version a cluster is below is pending; a pending
 version the job's ledger has never seen earns the full readiness report at
 once, and a version already reported is refreshed every seven days while any
 cluster is still pending it. A version no cluster is pending any more is
-retired from the ledger with one line. A tick with nothing due prints nothing,
-so a quiet day costs no message.
+retired from the ledger with one line. A tick with nothing due prints only
+`[SILENT]`, so a quiet day costs no message: Hermes drops it, and so does an
+AgentSchedule that sets `delivery.silentWhenClean: true` (without it the gateway
+posts the marker).
 
 Which clusters it reads is decided on the agent pod: `UPGRADE_READINESS_PROJECTS`
 when set, otherwise the management project and every project a Cluster Agent
@@ -286,7 +288,15 @@ pending clusters, the reasons and remedies per project and the report's path
 on the gateway pod, goes to `logs/upgrade_readiness_watch.log` under the agent
 home.
 `--dry-run` prints what a tick would do and changes nothing, the failure
-marker included.
+marker included. A run given the script parameter `dry_run` (`KA_PARAM_DRY_RUN`
+set to anything but `0`, `false`, `no`, `off` or empty) is the same dry run for a
+canary beside the Hermes job: it prints only `[SILENT]`, and its preview goes to
+stderr, which the gateway's script mode does not keep. A failed tick still prints
+its line on stdout, so a failed tick is not read as a quiet one; the line is led
+by `dry run:` so it is not taken for the real job's, and with no failure marker it
+is printed on every failed run. A dry run does not name a project it could not
+read (that only holds back retirement), so a partly read canary run looks quiet;
+a run that read no project fails, and says so.
 
 Daily at 10:10 UTC, after the morning audits and before the US day; the
 version table is a handful of `gcloud` list calls and the readiness report
@@ -380,7 +390,7 @@ and on a Saturday `gcloud projects describe` fails, the number's run is booked a
 read; name the project by its id alone to avoid both. The script writes the technical report under `upgrade-readiness/weekly/` beside the
 watch's ledger, keeps the newest eight runs, and places a copy of `latest.md` and `latest.json` in
 the sandbox at `/opt/data/upgrade-readiness/weekly/` so the agent can read it when asked. It prints
-nothing on success: the brief speaks for the week and the queue for each finding. A project it could
+only `[SILENT]` on success (silence on Hermes, and under an AgentSchedule with `delivery.silentWhenClean: true`): the brief speaks for the week and the queue for each finding. `--dry-run` runs the reports and prints the summary without registering or writing anything; the script parameter `dry_run`, read as the watch reads it, does the same with the summary on stderr, only `[SILENT]` on stdout, and a failure line led by `dry run:`. A project it could
 not read is one line naming it; a batch the findings queue refused, or a sandbox copy that failed,
 is one line each, since both leave the week's findings where the brief cannot act on them; a
 failure of the run is one line, once per distinct failure (numbers aside), with the recovery line
@@ -1021,7 +1031,9 @@ itself is down. Its product is a GitHub ledger issue and an `ALERT` line in
 which passes through chat, and a chat delivery for it would be circular. The
 design is in
 [`docs/designs/cron-report-relay.md`](../../../docs/designs/cron-report-relay.md)
-under "Detecting a broken leg".
+under "Detecting a broken leg". It reads the reports Hermes schedules; for an
+`AgentSchedule`, the PlatformAgent's `ChatDeliveryHealthy` condition does the
+same.
 
 `test_every_watchdog_declares_all_delivery` in
 `../skills/fleet-audit/scripts/test_audit_report.py` enforces this, and carries
@@ -1113,9 +1125,12 @@ into `KUBE_AGENTS_BUILTIN_SCHEDULES` on the gateway container, and the
 entrypoint passes that to `profile_scaffold.py --cron-suspend` in the platform
 scaffold and force-sync steps. `suspend_cron_jobs` then writes `enabled: false`
 on each suspended job this roster ships, in the same write as the merge. It is
-the one exception to "the image wins every key it ships": a volume can hold
+one of two exceptions to "the image wins every key it ships": a volume can hold
 `enabled: false` for a job this file enables. It can only hold a job off, and
-it never touches a job this file does not ship.
+it never touches a job this file does not ship. The other is the Hermes cron
+off-switch's mark (#5625, `deploy/docker/patches/cron_off_gate.py`): a job
+carrying `disabled_by: kube-agents-hermes-cron` stays off while the operator's
+yield list still marks it, because its built-in `AgentSchedule` runs it.
 
 `spec.schedules.destinations`, the list beside those two, does not reach this
 roster. It moves the reports of a built-in `AgentSchedule` only, and the
@@ -1209,7 +1224,9 @@ Step 2c-bis closes that gap: `cron_jobs_sync.py` reconciles
 `$HERMES_HOME/cron/jobs.json` against the shipped roster by job id, per key,
 under the rule `merge_cron_store` applies on this roster — the image wins every
 key it ships, `enabled` among them, and a key it ships nothing for stays as the
-volume had it. Two rosters obeying opposite merge rules would be a trap for
+volume had it. The Hermes cron off-switch's mark is the exception here too
+(`merge_job`): a job carrying it that the operator's yield list still marks
+stays off. Two rosters obeying opposite merge rules would be a trap for
 whoever edits either. The cron-retirement step 2c (the entrypoint labels two
 steps `2c`; this is the one immediately before 2c-bis) forces exactly one id
 (`--cron-jobs "profile-cron-tick"`); that narrowness is a deliberate subset of

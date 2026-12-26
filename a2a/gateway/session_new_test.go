@@ -322,7 +322,7 @@ func TestABystandersPressIsRefusedAndTheAskersSettlesThePrompt(t *testing.T) {
 	prompt := freshPromptID(t, r, conv)
 	m := freshPromptMessage()
 	press := func(id, author string, choice int) {
-		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: author, MessageID: id, Text: m.Chat.Choices[choice].Reply, Click: true, GatewayPress: true}
+		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: author, MessageID: id, Text: m.Chat.Choices[choice].Reply, Click: true, GatewayPressOn: prompt}
 	}
 	editsOfPrompt := func() int {
 		r.adapter.mu.Lock()
@@ -504,7 +504,7 @@ func TestAPressAfterSessionOffIsDropped(t *testing.T) {
 	// The prompt is set aside with the route, so its buttons don't stay
 	// drawn over a question nobody can answer any more.
 	waitFor(t, "the prompt set aside", promptEditedTo(r, conv, prompt, noticeFreshRouteOff))
-	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "po-4", Text: freshYes, Click: true, GatewayPress: true}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "po-4", Text: freshYes, Click: true, GatewayPressOn: prompt}
 	waitFor(t, "the press dropped", loggedContaining(r, "dropping a press on a gateway prompt"))
 	// The typed message after it is the sync point: the inbox is ordered,
 	// and it is the platform's first turn here.

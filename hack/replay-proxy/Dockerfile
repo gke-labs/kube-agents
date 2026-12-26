@@ -22,7 +22,8 @@ RUN apt-get update \
 RUN pip uninstall -y pip \
     && ! python3 -c 'import pip' 2>/dev/null
 COPY hack/replay-proxy/schema.py hack/replay-proxy/normalizer.py hack/replay-proxy/diagnosis.py \
-     hack/replay-proxy/request_store.py hack/replay-proxy/spool.py hack/replay-proxy/replay_cache.py hack/replay-proxy/replay_proxy.py /app/
+     hack/replay-proxy/request_store.py hack/replay-proxy/spool.py hack/replay-proxy/replay_cache.py hack/replay-proxy/replay_proxy.py \
+     hack/replay-proxy/litellm_key.py /app/
 # The scrubbers request_store.py loads by path (REPLAY_REDACTOR_PATH and
 # REPLAY_TRANSCRIPT_RULES_PATH default to these).
 COPY agents/chat/defaults/plugins/common/redactor.py /app/scrubbers/redactor.py

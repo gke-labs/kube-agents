@@ -56,18 +56,20 @@ func TestAChatStopPressOnAFanOutChildsLineStopsTheTree(t *testing.T) {
 func TestAChatStopPressOnAnEndedFanOutChildCancelsNothing(t *testing.T) {
 	t.Parallel()
 	r, spawn := startChatFanOutRig(t)
-	ctx := context.Background()
 	conv := "gchat:spaces/S1/threads/T-fanout-press-ended"
 	f := fanOut(t, r, spawn, conv, platformTask("one"), platformTask("two"))
 	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "one is done")
 	childEndedLogged(t, r, f.kids[0].ID)
 
+	since := lastUserMessage(t, r, conv)
 	chatStopPressOn(r, conv, "spaces/S1/messages/P2", f.kids[0].ID)
 	waitFor(t, "the stale press answered", loggedContaining(r, "chat stop press on a task that has ended", f.kids[0].ID))
+	// The record the press's turn wrote: a cancel it sent, and a sibling it
+	// marked, would both be in by then (#9988).
+	rec := waitForTurnWritten(t, r, conv, since, "the press's turn on the record")
 	if cancelSentTo(t, r, targetPlatform, f.kids[1].ID) {
 		t.Fatal("a press on an ended child's line canceled its running sibling")
 	}
-	rec, _ := r.g.reg.Get(ctx, conv)
 	if ref, _ := rec.TaskRefFor(f.kids[1].ID); ref.Canceled {
 		t.Fatal("the running sibling is marked canceled")
 	}

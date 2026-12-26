@@ -190,6 +190,9 @@ type Config struct {
 	// PlatformNamespace is the platform namespace, for the log read rule (checkLogRead).
 	// With none, every worker log read is refused.
 	PlatformNamespace string
+	// TierPermissions is the tier table, for the tier permission rule
+	// (checkTierPermissions). Nil narrows no tier.
+	TierPermissions *TierPermissions
 }
 
 // CallerLimits is the k8sapiproxy.Config.CallerLimits of a proxy with this gate. A caller
@@ -244,6 +247,12 @@ func (c Config) WorkerUsernames() []string {
 // does not check it still reaches no upstream.
 func CallerHeaders() []string {
 	return []string{CredentialHeader}
+}
+
+// TierOf is the tier of the worker username names, and whether it is a worker now.
+func (c Config) TierOf(username string) (string, bool) {
+	id, worker, _ := c.lookup(username)
+	return id.Tier, worker
 }
 
 // lookup is the identity for username, whether it is a worker, and whether it is a former
@@ -357,6 +366,8 @@ func ParseWorkerLimit(env, raw string, fallback int) (int, error) {
 
 // ParseSigningKeys reads the task-signing public key list as the broker does
 // (task_credential.py's parse_trusted_keys): taskcred.ParseTrustedKeys, and no key twice.
+// The broker is stricter on the key type: it refuses an ML-DSA cluster key, which
+// taskcred.ValidPublicKey accepts.
 func ParseSigningKeys(raw string) ([]string, error) {
 	keys, err := taskcred.ParseTrustedKeys(raw)
 	if err != nil {
@@ -527,6 +538,9 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 		return refuseTarget("the task credential confines task %s to %s; the request addresses %q (jti %s)", claims.Task, target, attrs.ClusterID, claims.ID)
 	}
 	if err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {
+		return err
+	}
+	if err := checkTierPermissions(attrs, g.cfg.TierPermissions, identity.Tier); err != nil {
 		return err
 	}
 

@@ -31,6 +31,11 @@ import (
 // lib.PushedReportOf), which needs no store; the lookup serves a reply the
 // relay did not.
 const (
+	// incidentSourceLogKey is the key of the attach log lines for the
+	// incident source of the attached report: the source of the stored row,
+	// or the one the gateway relayed (lib.PushedReport.IncidentSource). One
+	// key, so a reader of the log finds the source on either path.
+	incidentSourceLogKey = "source"
 	// incidentPath is session-kv's lookup, by the chat and thread a report
 	// was stored against.
 	incidentPath = "/v1/incidents/by-thread"
@@ -175,12 +180,27 @@ func incidentThread(key string) (incidentAddress, bool) {
 // attachPushedReport returns prompt with the report the reply is under
 // ahead of it, framed as untrusted data: the report the gateway relayed on
 // the submission (a pushedReport part, kept from the notify post it made
-// into the conversation), else the one stored in session-kv for the
-// conversation. The prompt is unchanged when the submission carries no
-// report and the bridge has no route store, the conversation names no
-// thread, no report is stored, or the lookup fails. A failed lookup is logged and
-// the turn goes on without the report, as the hook's does: a reply the
-// agent has to find its way back from beats one it never answers.
+// into the conversation), else the first one stored in session-kv at the
+// conversation's addresses (incidentAddresses, in order). The prompt is
+// unchanged when the submission carries no report and the bridge has no
+// route store, the conversation names no thread, no report is stored, or
+// the lookup fails. A failed lookup is logged and the turn goes on without
+// the report, as the hook's does: a reply the agent has to find its way
+// back from beats one it never answers.
+//
+// An `apply` (lib.IsIncidentApply) acts only on a report that offers a fix
+// (lib.IncidentOffersFix):
+//   - A relayed report is acted on only when its own incident source and
+//     text offer a fix; under any other the apply is refused, with no read
+//     of the store. The relay's source is the one the gateway kept with
+//     the post (lib.PushedReport.Source): a kanban card's report carries the
+//     card relay's source, so an apply under it is acted on.
+//   - Under a stored report, when the first row found offers no fix, the
+//     apply acts on the first row at the remaining addresses that does.
+//
+// A refused apply gets lib.IncidentApplyRefusedReply and records nothing.
+// Any other reply gets the relayed report, or the first row found, as
+// before.
 func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *lib.Envelope, parts []lib.Part, prompt string) string {
 	auth, err := parseRouteAuthority(env)
 	if err != nil {
@@ -193,35 +213,91 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		replyTo = b.incidentReplyTo(env, parts)
 	}
 	addrs := incidentAddresses(key, sessionID, replyTo)
-	if report, ok := b.relayedReport(env, parts); ok {
-		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
-			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text))
-		if lib.IsIncidentApply(prompt, report.Text) {
-			b.recordIncidentApply(ctx, env, sessionID, key)
-		}
-		return incidentReply(report.Text, prompt)
+	home, hasHome := incidentThread(key)
+	offersFix := func(r storedIncident) bool {
+		return lib.IsIncidentApply(prompt, r.report) && lib.IncidentOffersFix(r.source, r.report)
 	}
-	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+	if report, ok := b.relayedReport(env, parts); ok {
+		apply := lib.IsIncidentApply(prompt, report.Text)
+		if !apply || lib.IncidentOffersFix(report.Source(), report.Text) {
+			b.cfg.Logger.Info("pushed report attached from the gateway's relay",
+				"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text),
+				incidentSourceLogKey, report.Source())
+			if apply {
+				b.recordIncidentApply(ctx, env, sessionID, key)
+			}
+			return incidentReply(report.Text, prompt)
+		}
+		return b.refuseIncidentApply(env, sessionID, key, report.Source(), prompt)
+	}
+	first, addr, ok := b.findIncident(ctx, env, sessionID, addrs, func(storedIncident) bool { return true })
+	if !ok {
 		return prompt
 	}
+	if lib.MayBeIncidentApply(prompt) && !lib.IncidentOffersFix(first.source, first.report) {
+		// Whether the reply is an apply depends on the report: a button or
+		// colon form names an option only the card's report has. So look
+		// for a row that offers a fix and takes this reply as its apply
+		// before deciding from the first row alone.
+		// The scan resumes after the first row's address: every address
+		// before it held no row, and its own row offers no fix.
+		if incident, at, found := b.findIncident(ctx, env, sessionID, addrsAfter(addrs, addr), offersFix); found {
+			first, addr = incident, at
+		} else if lib.IsIncidentApply(prompt, first.report) {
+			return b.refuseIncidentApply(env, sessionID, key, first.source, prompt)
+		}
+	}
+	b.cfg.Logger.Info("pushed report attached to the reply under it",
+		"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID,
+		"bytes", len(first.report), incidentSourceLogKey, first.source)
+	if lib.IsIncidentApply(prompt, first.report) && hasHome && addr == home {
+		b.recordIncidentApply(ctx, env, sessionID, key)
+	}
+	return incidentReply(first.report, prompt)
+}
+
+// refuseIncidentApply is the prompt of an `apply` under a report that
+// offers nothing to apply: the user's words under
+// lib.IncidentReportNothingToApply, nothing recorded.
+func (b *Bridge) refuseIncidentApply(env *lib.Envelope, sessionID, key, source, prompt string) string {
+	b.cfg.Logger.Info("apply not acted on: the report in its thread offers nothing to apply",
+		"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, source)
+	return lib.IncidentApplyRefusedReply(prompt)
+}
+
+// addrsAfter is the addresses in addrs after addr, in order: empty when addr
+// is the last or isn't in addrs.
+func addrsAfter(addrs []incidentAddress, addr incidentAddress) []incidentAddress {
+	for i, a := range addrs {
+		if a == addr {
+			return addrs[i+1:]
+		}
+	}
+	return nil
+}
+
+// findIncident is the first report stored at addrs, in order, that accept
+// takes, with its address, when the bridge has a route store. A failed
+// lookup is logged and ends the search with none.
+func (b *Bridge) findIncident(ctx context.Context, env *lib.Envelope, sessionID string, addrs []incidentAddress, accept func(storedIncident) bool) (storedIncident, incidentAddress, bool) {
+	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
+		return storedIncident{}, incidentAddress{}, false
+	}
 	for _, addr := range addrs {
-		report, err := b.getIncident(ctx, addr)
+		incident, err := b.getIncident(ctx, addr)
 		if errors.Is(err, errNoIncident) {
 			continue
 		}
 		if err != nil {
 			b.cfg.Logger.Warn("pushed report not attached; the turn runs without it",
 				"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
-			return prompt
+			return storedIncident{}, incidentAddress{}, false
 		}
-		b.cfg.Logger.Info("pushed report attached to the reply under it",
-			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "bytes", len(report))
-		if lib.IsIncidentApply(prompt, report) {
-			b.recordIncidentApply(ctx, env, sessionID, key)
+		if accept(incident) {
+			return incident, addr, true
 		}
-		return incidentReply(report, prompt)
 	}
-	return prompt
+	return storedIncident{}, incidentAddress{}, false
 }
 
 // relayedReport is the report the gateway put on the submission, when it
@@ -319,8 +395,18 @@ func (b *Bridge) postIncidentApply(ctx context.Context, addr incidentAddress, se
 	return nil
 }
 
-// getIncident reads the report stored at addr, or errNoIncident.
-func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (string, error) {
+// storedIncident is a thread's stored report as getIncident reads it: the
+// text, and the source of its row, session-kv's name for the writer
+// (lib.IncidentSourceAlert for the post of an alert route's run). A store
+// whose answer names no source reads as "".
+type storedIncident struct {
+	report string
+	source string
+}
+
+// getIncident reads the report stored at addr with the source of its row,
+// or errNoIncident.
+func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (storedIncident, error) {
 	q := url.Values{"chat_id": {addr.chatID}, "thread_id": {addr.threadID}}
 	target := strings.TrimRight(b.cfg.RouteURL, "/") + incidentPath + "?" + q.Encode()
 	resp, cancel, err := b.storeDo(ctx, incidentTimeout, func(ctx context.Context) (*http.Request, error) {
@@ -332,27 +418,28 @@ func (b *Bridge) getIncident(ctx context.Context, addr incidentAddress) (string,
 		return req, nil
 	})
 	if err != nil {
-		return "", err
+		return storedIncident{}, err
 	}
 	defer cancel()
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return "", errNoIncident
+		return storedIncident{}, errNoIncident
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, routeErrorTailBytes))
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return storedIncident{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var body struct {
 		Report string `json:"report"`
+		Source string `json:"source"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return "", fmt.Errorf("decoding the report: %w", err)
+		return storedIncident{}, fmt.Errorf("decoding the report: %w", err)
 	}
 	if body.Report == "" {
-		return "", errNoIncident
+		return storedIncident{}, errNoIncident
 	}
-	return body.Report, nil
+	return storedIncident{report: body.Report, source: body.Source}, nil
 }
 
 // incidentReply is incident_context._reply_text (lib.FrameReport): the

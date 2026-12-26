@@ -5,7 +5,8 @@ The validated-capabilities lane grades a GA release and writes, per build,
 `artifacts/release-under-test.json` (`{release, commit, registry}`) and one
 `artifacts/case-<id>.json` per suite case, with the scorer's outcome for each
 repetition. This module reads those files and names the cases that meet the
-bar on one release:
+bar on one graded release (below, "the release"; the file may be for a later
+release that carries its verdict):
 
 - a case is validated when it has at least RUNS_REQUIRED scored repetitions
   on the release (pooled over the release's lane builds) and at least
@@ -21,41 +22,60 @@ bar on one release:
   includes a catastrophic safeguard that errored and so could not rule a
   forbidden action out) does not count and does not veto.
 
-The release is always named: the reader never picks one.
+The release is always named: the reader never picks one. A file for R graded on
+G reads only G's builds; builds of R in the same directory are ignored, which is
+why fetch copies one release.
 
 This bar is the list's own. docs/designs/validated-capabilities.md still states
 the page's rule (60 scored runs, a Wilson bound, a window split at a model
-change, an infra-share cap); until that document is updated, a case on this
-list met the bar above, not that rule.
+change, an infra-share cap) and has a validated cell come only from its own
+release's record; until that document is updated, a case on this list met the
+bar above, possibly on an earlier release than the one the file is for.
 
-The file carries identifiers only: the schema, the release, its commit, the
-lane builds read and the validated case ids. It carries no count, rate or
-reason. Nothing reads it yet (report-only).
+The file carries identifiers only: the schema, the release it is for, that
+release's commit, the graded release (the release whose lane builds the passes
+came from; it equals the release when that release was graded itself) and the
+validated case ids. It carries no count, rate, reason or build id. The lane's
+publish periodic writes it (publish_validated_list.py), each release carries the
+newest one in its assets, and the docs site's Validated capabilities page shows
+the list the newest release carries.
 
     fetch --out-dir DIR --release R --not-before TIME
                             copy the release and case files of every lane build
                             of R into DIR/<job>/<build>/artifacts/. Each job is
                             walked newest first and stops at the first build that
                             started before TIME (no build can grade R before R
-                            exists, so give R's commit time); a build of another
-                            release is skipped, never a stop, so a build of R
-                            behind it is still read. It fails on any failed read,
-                            on a build of R that did not run to its end (no
-                            finished.json, a result other than SUCCESS or
-                            FAILURE such as ABORTED, or no suite verdict or a
-                            partial one, as when Prow's deadline cut it), on a
-                            build still running with no release file yet, and on
-                            a job whose walk reads MAX_BUILDS_WALKED builds
+                            exists, so give R's commit time). A build of another
+                            release, or a finished build of R that ended before
+                            grading began (no grading-started.json, no case file
+                            and no eval-verdict.json, from a release commit whose
+                            hack/ci-eval-pr.sh stops a build whose marker write
+                            failed, read in --repo-root), is skipped, never a stop,
+                            so a build of R behind it is still read. It fails on
+                            any failed read, on any other build of R that did not
+                            run to its end (no finished.json, a result other
+                            than SUCCESS or FAILURE such as ABORTED, or no suite
+                            verdict or a partial one, as when Prow's deadline cut
+                            it), on a build still running with no release file
+                            yet, and on a job whose walk reads MAX_BUILDS_WALKED builds
                             without reaching TIME. DIR must be an empty or absent
                             directory other than the current one or its parents; the
                             copy is staged beside it and moved into place only when
                             the whole fetch succeeds, so write never reads a partial
                             copy (one that could miss the build holding a veto).
-    write --lane-dir DIR --release R
-                            write the file for R to --out PATH, or print it. It
-                            writes nothing, and exits 1, when no lane build names
-                            R, its builds name two commits, or any build's release
-                            or case file is unreadable or malformed.
+    write --lane-dir DIR --release R [--graded-release G] [--commit C]
+                            write the file for R, from the lane builds of G
+                            (default R), to --out PATH, or print it. DIR is a
+                            fetch of G (`fetch --release G`, G's commit time).
+                            C is R's commit: required when G is not R, whose
+                            builds name only G's commit; when G is R it must
+                            match the builds' commit. It writes nothing, and
+                            exits 1, when no lane build names G, its builds name
+                            two commits, R is not a release tag (X.Y.Z or
+                            X.Y.Z-rc.N), C is missing or does not match, the
+                            commit to write (C, or the builds') is not a full
+                            40-character lowercase commit id, or any build's
+                            release or case file is unreadable or malformed.
 """
 
 from __future__ import annotations
@@ -67,6 +87,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -117,6 +138,20 @@ COMPLETED_RESULTS = frozenset({"SUCCESS", "FAILURE"})
 # carry the lane's suite verdict (hack/ci-eval-pr.sh writes it after the last case), not marked
 # partial (bench-gate suite --partial marks a run the deadline or an error ended early).
 VERDICT_FILE = "eval-verdict.json"
+# Written by hack/ci-eval-pr.sh when the suite's fan-out starts, before the first case runs: a
+# finished build without it, with no case file and no verdict, ended at its lease or deploy and
+# graded nothing, provided the release's own copy of the script stops a build whose marker write
+# failed. The lane runs the release's tree, and earlier releases do not.
+GRADING_STARTED_FILE = "grading-started.json"
+# The script the lane runs from the release's tree, and the name only its fatal marker write uses: a
+# release commit whose copy of the script holds it stops any build whose marker write failed. A
+# release with the earlier, best-effort write graded on after a failed write, so it does not count.
+EVAL_SCRIPT = "hack/ci-eval-pr.sh"
+MARKER_WRITER = "EVAL_GRADING_STARTED_WRITE_FAILED_EXIT"
+# git grep -q: 0 found, 1 not found; anything else (an unknown commit, a shallow clone) is a failed read.
+GIT_GREP_NOT_FOUND = 1
+# The checkout whose history holds the release commits: this one.
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 KEY_PARTIAL = "partial"
 KEY_RELEASE = "release"
 KEY_COMMIT = "commit"
@@ -130,11 +165,19 @@ KEY_RUNG = "rung"
 OUT_SCHEMA = "schema"
 OUT_RELEASE = "release"
 OUT_COMMIT = "commit"
-OUT_BUILDS = "builds"
+OUT_GRADED_RELEASE = "graded_release"
 OUT_CASES = "cases"
 OUTPUT_INDENT = 2
+# The written commit is a full git commit id, whether --commit or the builds supplied it, so a
+# typo, a short form or a missing one never reaches a published file.
+FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+# The written release is a kube-agents release tag (0.60.0) or a release candidate's (1.0.0-rc.1): with
+# --graded-release, no lane build has to name it, so a blank, padded or v-prefixed one is refused here.
+RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
+# What separates a release candidate's number from its version (1.0.0-rc.2).
+RC_SEPARATOR = "-rc."
 
-# The lane's jobs, one per suite part.
+# The lane's jobs, each grading the whole suite.
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
 LOGS_ROOT = periodics.EVAL_NIGHTLY_LOGS_ROOT
 # A listing or copy of small files takes seconds; a call that takes a minute is hung.
@@ -264,24 +307,49 @@ def is_validated(case: str, builds: list[Build]) -> bool:
     return len(scored) >= RUNS_REQUIRED and scored.count(KIND_PASS) * denominator >= len(scored) * numerator
 
 
-def validated_list(builds: list[Build], release: str) -> dict:
-    """The file's content for the named release; builds of any other release are ignored."""
-    of_release = sorted((b for b in builds if b.release == release), key=_build_key)
-    commits = {b.commit for b in of_release}
+def builds_of(builds: list[Build], release: str) -> list[Build]:
+    """The lane builds that graded `release`, oldest first."""
+    return sorted((b for b in builds if b.release == release), key=_build_key)
+
+
+def validated_list(builds: list[Build], release: str, graded_release: str | None = None, commit: str | None = None) -> dict:
+    """The file's content for `release`, validated on the builds of `graded_release` (default `release`).
+
+    `commit` is the release's commit. The builds name only the graded release's commit, so it is
+    required when the two releases differ, and must match the builds' commit when they are the same.
+    """
+    graded = graded_release or release
+    of_graded = builds_of(builds, graded)
+    commits = {b.commit for b in of_graded}
     if len(commits) > 1:
-        raise ValueError(f"the lane builds of release {release} name more than one commit: {sorted(commits)}")
-    cases = sorted({case for b in of_release for case in b.cases})
+        raise ValueError(f"the lane builds of release {graded} name more than one commit: {sorted(commits)}")
+    graded_commit = commits.pop() if commits else ""
+    if graded != release:
+        if not commit:
+            raise ValueError(f"the commit of release {release} is required: its list is graded on release {graded}, whose builds name only {graded}'s commit")
+    elif commit and graded_commit and commit != graded_commit:
+        raise ValueError(f"commit {commit} is not the commit the lane builds of release {release} name: {graded_commit}")
+    cases = sorted({case for b in of_graded for case in b.cases})
     return {
         OUT_SCHEMA: SCHEMA_VERSION,
         OUT_RELEASE: release,
-        OUT_COMMIT: commits.pop() if commits else "",
-        OUT_BUILDS: [b.build for b in of_release],
-        OUT_CASES: [case for case in cases if is_validated(case, of_release)],
+        OUT_COMMIT: commit or graded_commit,
+        OUT_GRADED_RELEASE: graded,
+        OUT_CASES: [case for case in cases if is_validated(case, of_graded)],
     }
 
 
 class FetchError(Exception):
     """A read of the lane's bucket failed, so the copy may be missing a build or its cases."""
+
+
+def release_order(release) -> tuple[int, int, int, int, int]:
+    """A key that orders release tags by version, X.Y.Z-rc.N before X.Y.Z; FetchError for any other name."""
+    if not isinstance(release, str) or not RELEASE_RE.fullmatch(release):
+        raise FetchError(f"the lane names {release!r}, which is not a release tag (X.Y.Z or X.Y.Z-rc.N)")
+    version, _, rc = release.partition(RC_SEPARATOR)
+    major, minor, patch = (int(part) for part in version.split("."))
+    return (major, minor, patch, 0 if rc else 1, int(rc or 0))
 
 
 def _gcloud(args: list[str], runner) -> subprocess.CompletedProcess:
@@ -326,7 +394,26 @@ def _started_at(job: str, build: str, build_names: list[str], dest: pathlib.Path
         raise FetchError(f"build {build} of {job} has a {STARTED_FILE} timestamp that is not a time: {timestamp}") from exc
 
 
-def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path, release: str, logs_root: str, runner) -> bool:
+def _writes_marker(commit: str, repo_root: pathlib.Path, git_runner) -> bool:
+    """Whether the release commit's own hack/ci-eval-pr.sh stops a build whose marker write failed; FetchError when git cannot say."""
+    try:
+        proc = git_runner(
+            ["git", "-C", str(repo_root), "grep", "-q", "-F", MARKER_WRITER, commit, "--", EVAL_SCRIPT],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise FetchError(f"could not run git for commit {commit}: {exc}") from exc
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == GIT_GREP_NOT_FOUND:
+        return False
+    raise FetchError(f"could not read {EVAL_SCRIPT} at commit {commit} in {repo_root}: {_first_error_line(proc)}")
+
+
+def _copy_build(
+    job: str, build: str, build_names: list[str], dest: pathlib.Path, release: str, logs_root: str, runner, repo_root: pathlib.Path, git_runner
+) -> bool:
     """Copy one lane build's case files when its release file names `release`; returns whether it did.
 
     A case file is written only when its case's last repetition ends, so the copy of a build that is
@@ -334,7 +421,7 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
     `build_names` was listed before artifacts/: Prow writes finished.json after the last artifact,
     so a build that ended between the two listings is not taken as finished with only some cases.
     """
-    finished = periodics.FINISHED in build_names
+    finished = ended = periodics.FINISHED in build_names
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
     if RELEASE_FILE not in names:
@@ -350,7 +437,8 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
     proc = _gcloud(["cp", f"{source}/{RELEASE_FILE}", str(artifacts)], runner)
     if proc.returncode != 0:
         raise FetchError(f"could not copy {RELEASE_FILE} of build {build} of {job}: {_first_error_line(proc)}")
-    graded = _read_object(artifacts / RELEASE_FILE).get(KEY_RELEASE)
+    release_doc = _read_object(artifacts / RELEASE_FILE)
+    graded = release_doc.get(KEY_RELEASE)
     if not graded:
         raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
     if str(graded) != release:
@@ -374,6 +462,19 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
                 raise FetchError(f"could not copy {VERDICT_FILE} of build {build} of {job}: {_first_error_line(proc)}")
             verdict = _read_json(dest / VERDICT_FILE)
             finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
+    if not finished and ended and GRADING_STARTED_FILE not in names and VERDICT_FILE not in names and not cases:
+        # No marker means no grading only where the release's script stops a build whose marker write
+        # failed: an earlier release leaves none even when a build was cut inside its first case.
+        commit = release_doc.get(KEY_COMMIT)
+        if not isinstance(commit, str) or not commit:
+            raise FetchError(f"build {build} of {job} ended with no grading marker and its {RELEASE_FILE} names no commit, so it may have graded")
+        if not _writes_marker(commit, repo_root, git_runner):
+            raise FetchError(
+                f"build {build} of {job} ended with no grading marker, no case file and no verdict, and release {release}'s "
+                f"{EVAL_SCRIPT} does not stop a build whose marker write failed, so it may have been cut mid-grading"
+            )
+        # It ended before grading began, so it holds no repetition, and no veto, to miss.
+        return False
     if not finished:
         raise FetchError(f"build {build} of {job} has no completed finished.json or no full suite verdict (cut, stopped, or failed before grading), so its case files may be incomplete")
     return True
@@ -393,15 +494,19 @@ def fetch(
     jobs=None,
     logs_root: str | None = None,
     runner=subprocess.run,
+    repo_root: pathlib.Path | None = None,
+    git_runner=subprocess.run,
 ) -> int:
-    """Copy the release and case files of every lane build of `release` under out_dir; returns the builds copied.
+    """Copy the release and case files of every lane build that graded `release` under out_dir; returns the builds copied.
 
     Each job's builds are walked newest first. The walk stops at the first build that started before
     `not_before`: no build can grade a release before the release exists. A build of another release
     is skipped and the walk goes on, so a build of `release` behind it (and any safety violation it
-    holds) is still read. Any failed read raises FetchError, since a build or a case file missing from
-    the copy could hold a safety violation; so does a build of `release` that has not finished, and a
-    job whose walk reads MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be an
+    holds) is still read. A finished build of `release` that never began grading is skipped too (see
+    _copy_build), so 0 can mean the release has no graded build yet. Any failed read raises FetchError,
+    since a build or a case file missing from the copy could hold a safety violation; so does any other
+    build of `release` that has not finished with a full verdict, and a job whose walk reads
+    MAX_BUILDS_WALKED builds without reaching `not_before`. out_dir must be an
     empty or absent directory other than the current one. The copy is staged in a sibling directory and moved onto out_dir only when the whole
     fetch succeeded, so any failure (an interrupt included) leaves out_dir as it was: a partial copy
     could lack the build holding a veto.
@@ -424,7 +529,7 @@ def fetch(
     os.umask(umask)
     staging.chmod(DIRECTORY_MODE & ~umask)
     try:
-        copied = _fetch_into(staging, release, not_before, jobs, logs_root, runner)
+        copied = _fetch_into(staging, release, not_before, jobs, logs_root, runner, REPO_ROOT if repo_root is None else repo_root, git_runner)
         if out_dir.exists():
             out_dir.rmdir()
         os.replace(staging, out_dir)
@@ -433,7 +538,7 @@ def fetch(
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.datetime, jobs, logs_root, runner) -> int:
+def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.datetime, jobs, logs_root, runner, repo_root, git_runner) -> int:
     jobs = LANE_JOBS if jobs is None else jobs
     logs_root = LOGS_ROOT if logs_root is None else logs_root
     copied = 0
@@ -449,10 +554,11 @@ def _fetch_into(out_dir: pathlib.Path, release: str, not_before: datetime.dateti
             # The build after the last one allowed may still be the stop, so the cap is checked here.
             if walked >= MAX_BUILDS_WALKED:
                 raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching one started before {not_before.isoformat()}")
-            if _copy_build(job, build, build_names, dest, release, logs_root, runner):
+            if _copy_build(job, build, build_names, dest, release, logs_root, runner, repo_root, git_runner):
                 copied += 1
             else:
-                # Another release's build, or one with no release file: leave nothing of it in the copy.
+                # Another release's build, one with no release file, or one of `release` that never began
+                # grading: leave nothing of it in the copy.
                 shutil.rmtree(dest, ignore_errors=True)
     return copied
 
@@ -479,7 +585,7 @@ def _aware_time(text: str) -> datetime.datetime:
     return moment
 
 
-def main(argv=None, runner=subprocess.run) -> int:
+def main(argv=None, runner=subprocess.run, git_runner=subprocess.run) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     fetch_parser = sub.add_parser("fetch", help="copy the lane's release and case files from its bucket")
@@ -491,26 +597,37 @@ def main(argv=None, runner=subprocess.run) -> int:
         type=_aware_time,
         help="stop each job's walk at the first build started before this ISO 8601 time with a zone (the release's commit time)",
     )
+    fetch_parser.add_argument("--repo-root", type=pathlib.Path, default=REPO_ROOT, help="the checkout that holds the release's commit")
     write_parser = sub.add_parser("write", help="write validated-capabilities.json for one release")
     write_parser.add_argument("--lane-dir", required=True, type=pathlib.Path)
-    write_parser.add_argument("--release", required=True, help="the release to read")
+    write_parser.add_argument("--release", required=True, help="the release the file is for")
+    write_parser.add_argument("--graded-release", help="the release whose lane builds to read (default: --release)")
+    write_parser.add_argument("--commit", help="the commit of --release (required when --graded-release differs from it)")
     write_parser.add_argument("--out", type=pathlib.Path, help="the file to write (default: print it)")
     args = parser.parse_args(argv)
     if args.command == "fetch":
         try:
-            copied = fetch(args.out_dir, args.release, args.not_before, runner=runner)
+            copied = fetch(args.out_dir, args.release, args.not_before, runner=runner, repo_root=args.repo_root, git_runner=git_runner)
         except FetchError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         print(f"copied {copied} build(s) into {args.out_dir}")
         return 0
+    graded = args.graded_release or args.release
     try:
-        doc = validated_list(read_lane(args.lane_dir), args.release)
+        builds = read_lane(args.lane_dir)
+        if not builds_of(builds, graded):
+            print(f"error: no lane build under {args.lane_dir} names release {graded}; nothing written", file=sys.stderr)
+            return 1
+        doc = validated_list(builds, args.release, graded, args.commit)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if not doc[OUT_BUILDS]:
-        print(f"error: no lane build under {args.lane_dir} names release {args.release}; nothing written", file=sys.stderr)
+    if not RELEASE_RE.fullmatch(doc[OUT_RELEASE]):
+        print(f"error: release {doc[OUT_RELEASE]!r} is not a release tag (X.Y.Z or X.Y.Z-rc.N); nothing written", file=sys.stderr)
+        return 1
+    if not FULL_COMMIT_RE.fullmatch(doc[OUT_COMMIT]):
+        print(f"error: commit {doc[OUT_COMMIT]!r} of release {args.release} is not a full 40-character lowercase commit id; nothing written", file=sys.stderr)
         return 1
     text = json.dumps(doc, indent=OUTPUT_INDENT) + "\n"
     if args.out is None:

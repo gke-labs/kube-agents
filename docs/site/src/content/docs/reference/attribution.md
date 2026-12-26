@@ -18,9 +18,9 @@ Every agent action can be traced back to a requester. The full design rationale 
 
 ## What ships today
 
-- **OTel defaults on the Platform Agent Deployment.** Service name, namespace, and agent identity always; collector endpoint and OTLP protocol whenever the agent has somewhere to export. The endpoint is resolved per reconcile, and on a cluster where discovery finds no collector the operator omits it and sets `OTEL_SDK_DISABLED=true` instead. [Deploy → Telemetry](/kube-agents/deploy/telemetry/#pointing-at-your-own-collector) owns the full ladder.
+- **OTel defaults on the Platform Agent Deployment.** Service name, namespace, and agent identity always; collector endpoint and OTLP protocol whenever the agent has somewhere to export. The endpoint is resolved per reconcile, and on a cluster where discovery finds no collector the operator omits it and sets `OTEL_SDK_DISABLED=true` instead. [Deploy → Telemetry](/deploy/telemetry/#pointing-at-your-own-collector) owns the full ladder.
 - **Session-to-user span enrichment.** The `session_store` plugin persists requester metadata (platform and a pseudonymised user id) keyed by session, and the `session_otel_bridge` plugin reads it to stamp `session.id`, `user.id`, and `hermes.sender.id` onto spans. Both plugins run on the Planning Agent (`default`) profile, which owns chat ingress; work the Planning Agent delegates to the Platform Agent runs as a kanban worker whose card links back to the originating chat session. See [Google Chat session metadata data flow](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/gchat-session-metadata-data-flow.md).
-- **Structured chat and tool audit records in the profile's `logs/audit.jsonl`.** The `fluent-bit` sidecar tails that file as JSON and streams the records to its stdout, where GKE's log agent collects them, without giving the workload direct write access to Cloud Logging. Which records carry a `session_id`, and their other fields, are listed under [Concepts → Observability → Tool-call audit](/kube-agents/concepts/observability/#tool-call-audit).
+- **Structured chat and tool audit records in the profile's `logs/audit.jsonl`.** The `fluent-bit` sidecar tails that file as JSON and streams the records to its stdout, where GKE's log agent collects them, without giving the workload direct write access to Cloud Logging. Which records carry a `session_id`, and their other fields, are listed under [Concepts → Observability → Tool-call audit](/concepts/observability/#tool-call-audit).
 - **Reference API-server audit policy for self-managed clusters:** [`k8s-operator/config/audit/audit-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/audit/audit-policy.yaml).
 
 ## Enable Managed OpenTelemetry on an existing cluster
@@ -47,7 +47,7 @@ Runtime follow-up will set these on objects the agent creates:
 
 Annotations (not labels) because label values reject characters common in email addresses, and annotations avoid placing PII in selector indexes.
 
-These are per-requester attribution on objects the agent creates, and are distinct from the project-identity labels the operator, kustomizations, and Helm chart stamp on the infrastructure kube-agents installs — see [Resource labels](/kube-agents/reference/resource-labels/).
+These are per-requester attribution on objects the agent creates, and are distinct from the project-identity labels the operator, kustomizations, and Helm chart stamp on the infrastructure kube-agents installs — see [Resource labels](/reference/resource-labels/).
 
 ## Trust boundary
 
@@ -121,4 +121,4 @@ jsonPayload.session_id="20260702_153830_50074bf0"
 ## Where to go next
 
 - [`docs/designs/audit-logging-user-attribution.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/audit-logging-user-attribution.md) — full design.
-- [Concepts → Observability](/kube-agents/concepts/observability/) — telemetry export and Console link generation.
+- [Concepts → Observability](/concepts/observability/) — telemetry export and Console link generation.

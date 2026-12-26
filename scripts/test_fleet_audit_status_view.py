@@ -325,6 +325,12 @@ class TestFlags(unittest.TestCase):
         # It ran: the STATUS cell must not say otherwise beside the flag.
         self.assertEqual(view.status_cell(doc, {}), ("died before finish", "red"))
 
+    def test_a_failed_run_reads_failed_never_never_ran(self):
+        """A helper's stored failure (#5622) has no `status`: it ran, and it is red."""
+        doc = stream(liveness="failed")
+        self.assertEqual(view.status_cell(doc, {"outcome": "failed"}), ("FAILED", "red"))
+        self.assertTrue(view.needs_attention({"flags": [], "latest": {"outcome": "failed"}}))
+
     def test_an_in_flight_run_never_trips_died(self):
         doc = stream(liveness="running", started=started(age_s=300))
         self.assertEqual(self.flags(doc), [])

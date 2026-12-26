@@ -53,10 +53,14 @@ const agentScheduleCreatorPolicyName = "kube-agents-agentschedule-creator"
 // on the kustomize path or Kubernetes 1.29, no user schedule is admitted.
 const AgentScheduleCreatorPolicyEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
 
-// agentScheduleCreatorPolicyValidations are the policy's three rules, as the
-// source file spells them (agentschedule_creator_policy_test.go holds the
-// two copies equal). A policy whose rules differ in any way is not in place: a
-// loosened rule could let anyone name a creator.
+// agentScheduleCreatorPolicyValidations are the policy's three rules
+// without a param, as the release before #9233's second step shipped them:
+// the operator still reads that shape as in place (creatorPolicyLoosened), so
+// a chart rolled back beside this operator admits as before. The shipped file
+// carries agentScheduleCreatorPolicyRunnerValidations instead
+// (agentschedule_creator_policy_test.go holds it and the operator equal). A
+// policy whose rules differ in any way is not in place: a loosened rule could
+// let anyone name a creator.
 var agentScheduleCreatorPolicyValidations = []string{
 	"variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||\n  (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 	"!variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))",
@@ -69,32 +73,60 @@ var agentScheduleCreatorPolicyValidations = []string{
 		"  variables.newAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'] == variables.oldAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'])",
 }
 
-// agentScheduleCreatorPolicyRunnerAlternative is the one alternative the
-// policy's run-now rule gains when it takes ScheduleRunners as its param
-// (#9233, the release after this one renders it): a username the namespace's
-// ScheduleRunners lists (the A2A gateway, relaying a person's own run) may
-// set a creator's schedule's run-now, by an update that changes nothing else:
-// no spec field (spec.suspend aside, which anyone may change), no label, no
-// other annotation. With no param (a namespace with no PlatformAgent) params
-// is null and the alternative is false; the binding's
-// parameterNotFoundAction Deny refuses such a namespace's matched writes
-// before the rules run.
-const agentScheduleCreatorPolicyRunnerAlternative = "(params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames &&\n" +
+// agentScheduleCreatorPolicyRunnerIs is the condition every runner
+// alternative starts with: the writer is a username the namespace's
+// ScheduleRunners lists (#9233), which the operator writes from the
+// namespace's PlatformAgents and is its only writer: the A2A gateway, which
+// verifies the requester's credential before it writes (#4685). With no param
+// (a namespace with no PlatformAgent) params is null and every alternative is
+// false; the binding's parameterNotFoundAction Deny refuses such a
+// namespace's matched writes before the rules run.
+const agentScheduleCreatorPolicyRunnerIs = "params != null && has(params.spec.usernames) && request.userInfo.username in params.spec.usernames"
+
+// agentScheduleCreatorPolicyCreatorAlternative is rule 1's runner
+// alternative: a listed gateway may set the creator and its provenance on
+// CREATE, the schedule tool's confirmed create. Admission bounds who may
+// stamp a creator; which stamps count stays the reconciler's: a provenance
+// that isn't the live policy's uid reads NeedsAdoption (creatorWrittenUnder),
+// and a creator not in the gateway's form reads NeedsAdoption too
+// (hasUserScheduleCreator). A VAP can't name its own uid, so the policy
+// doesn't compare it. On UPDATE the gateway gets nothing here: rule 1 holds it
+// as it holds anyone.
+const agentScheduleCreatorPolicyCreatorAlternative = "(" + agentScheduleCreatorPolicyRunnerIs + " &&\n" +
+	"  request.operation == 'CREATE')"
+
+// agentScheduleCreatorPolicySpecAlternative is rule 2's runner alternative:
+// a listed gateway may change a creator's schedule's spec (the schedule
+// tool's confirmed update) while every creator key stays exactly as it was,
+// so it can never move a schedule to another person, claim one, or move its
+// provenance.
+const agentScheduleCreatorPolicySpecAlternative = "(" + agentScheduleCreatorPolicyRunnerIs + " &&\n" +
+	"  request.operation == 'UPDATE' &&\n" +
+	"  variables.creatorKeys.all(k, k in variables.newAnnotations && k in variables.oldAnnotations &&\n" +
+	"    variables.newAnnotations[k] == variables.oldAnnotations[k]))"
+
+// agentScheduleCreatorPolicyRunnerAlternative is rule 3's runner
+// alternative: a listed gateway (relaying a person's own run) may set a
+// creator's schedule's run-now, by an update that changes nothing else: no
+// spec field (spec.suspend aside, which anyone may change), no label, no
+// other annotation. Unchanged from #9233's first step, whose operator checks
+// for it.
+const agentScheduleCreatorPolicyRunnerAlternative = "(" + agentScheduleCreatorPolicyRunnerIs + " &&\n" +
 	"  request.operation == 'UPDATE' && !variables.specChanged &&\n" +
 	"  (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&\n" +
 	"  variables.newAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' ||\n" +
 	"    (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&\n" +
 	"  variables.oldAnnotations.all(k, k == '" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' || k in variables.newAnnotations))"
 
-// agentScheduleCreatorPolicyRunnerRule is the run-now rule (the third) as
-// the policy carries it with ScheduleRunners as its param: today's rule or
-// the runner alternative.
-var agentScheduleCreatorPolicyRunnerRule = agentScheduleCreatorPolicyValidations[2] + " ||\n" + agentScheduleCreatorPolicyRunnerAlternative
-
 // agentScheduleCreatorPolicyRunnerValidations are the policy's rules with
-// ScheduleRunners as its param: the first two unchanged.
+// ScheduleRunners as its param: each paramless rule or its runner
+// alternative.
 func agentScheduleCreatorPolicyRunnerValidations() []string {
-	return []string{agentScheduleCreatorPolicyValidations[0], agentScheduleCreatorPolicyValidations[1], agentScheduleCreatorPolicyRunnerRule}
+	return []string{
+		agentScheduleCreatorPolicyValidations[0] + " ||\n" + agentScheduleCreatorPolicyCreatorAlternative,
+		agentScheduleCreatorPolicyValidations[1] + " ||\n" + agentScheduleCreatorPolicySpecAlternative,
+		agentScheduleCreatorPolicyValidations[2] + " ||\n" + agentScheduleCreatorPolicyRunnerAlternative,
+	}
 }
 
 // creatorPolicyTakesRunners is whether policy takes ScheduleRunners as its

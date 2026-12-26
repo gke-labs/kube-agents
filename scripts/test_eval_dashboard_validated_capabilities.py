@@ -62,12 +62,18 @@ class GitRepo:
 
     WHEN = "2026-12-04T17:30:00+00:00"
 
-    def __init__(self):
+    def __init__(self, eval_script=None):
+        """`eval_script` is the text of the commit's hack/ci-eval-pr.sh (none when None)."""
         self._tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self._tmp.name)
         env = {"GIT_AUTHOR_DATE": self.WHEN, "GIT_COMMITTER_DATE": self.WHEN}
         git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"]
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        if eval_script is not None:
+            script = self.root / vcl.EVAL_SCRIPT
+            script.parent.mkdir(parents=True)
+            script.write_text(eval_script)
+            subprocess.run([*git, "add", vcl.EVAL_SCRIPT], check=True)
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "release"], check=True, env={**_path_env(), **env})
         self.commit = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -120,12 +126,31 @@ class NewestGradedReleaseTest(unittest.TestCase):
         self.bucket.add(OTHER_JOB, 5, "0.10.0", {"b": passes(3)})
         self.assertEqual(self.newest()[0], "0.10.0")
 
-    def test_a_release_name_that_is_not_dotted_decimal_is_an_error(self):
-        # The lane grades GA releases only; a name it cannot order must not be passed over in silence.
-        self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
-        self.bucket.add(OTHER_JOB, 7, "0.48.0-rc.1", {"b": passes(3)})
-        with self.assertRaises(vcl.FetchError):
-            self.newest()
+    def test_a_release_name_that_is_not_a_release_tag_is_an_error(self):
+        # A name the lane cannot order must not be passed over in silence.
+        for name in ("0.48.0-beta.1", "v0.48.0", "0.48", "0.48.0-rc.", "0.48.0-rc.1 "):
+            with self.subTest(name=name):
+                bucket = lane.FakeBucket()
+                bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
+                bucket.add(OTHER_JOB, 7, name, {"b": passes(3)})
+                with self.assertRaises(vcl.FetchError):
+                    vc.newest_graded_release(jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=bucket)
+
+    def test_a_release_candidate_is_named_when_it_is_the_newest(self):
+        # The v1.0 record grades a release candidate (1.0.0-rc.1) before its GA exists.
+        self.bucket.add(JOB, 12, "1.0.0-rc.1", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "0.61.0", {"b": passes(3)})
+        self.assertEqual(self.newest()[0], "1.0.0-rc.1")
+
+    def test_a_later_release_candidate_wins_over_an_earlier_one_by_number(self):
+        self.bucket.add(JOB, 12, "1.0.0-rc.2", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "1.0.0-rc.10", {"b": passes(3)})
+        self.assertEqual(self.newest()[0], "1.0.0-rc.10")
+
+    def test_a_ga_wins_over_its_own_release_candidates(self):
+        self.bucket.add(JOB, 12, "1.0.0-rc.3", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 7, "1.0.0", {"b": passes(3)})
+        self.assertEqual(self.newest()[0], "1.0.0")
 
     def test_two_jobs_naming_one_release_with_two_commits_is_an_error(self):
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(3)})
@@ -147,8 +172,10 @@ class NewestGradedReleaseTest(unittest.TestCase):
 
 
 class CommitTimeTest(unittest.TestCase):
+    EVAL_SCRIPT_TEXT = None
+
     def setUp(self):
-        self.repo = GitRepo()
+        self.repo = GitRepo(self.EVAL_SCRIPT_TEXT)
         self.addCleanup(self.repo.close)
 
     def test_the_commit_time_is_read_from_the_checkout_with_its_zone(self):
@@ -212,8 +239,10 @@ class TallyTest(unittest.TestCase):
 class _LaneFixture(unittest.TestCase):
     """A fake lane bucket, a checkout holding the release's commit, and a private temp dir."""
 
+    EVAL_SCRIPT_TEXT = None
+
     def setUp(self):
-        self.repo = GitRepo()
+        self.repo = GitRepo(self.EVAL_SCRIPT_TEXT)
         self.addCleanup(self.repo.close)
         self.committed = datetime.fromisoformat(GitRepo.WHEN)
         self.bucket = lane.FakeBucket()
@@ -224,9 +253,9 @@ class _LaneFixture(unittest.TestCase):
         self.enterContext(mock.patch.object(vcl, "LANE_JOBS", (JOB, OTHER_JOB)))
         self.enterContext(mock.patch.object(tempfile, "tempdir", scratch))
 
-    def add(self, job, build, release=RELEASE, cases=None, hours_after_commit=24):
+    def add(self, job, build, release=RELEASE, cases=None, hours_after_commit=24, **build_state):
         started = int((self.committed + timedelta(hours=hours_after_commit)).timestamp())
-        self.bucket.add(job, build, release, cases or {}, started=started)
+        self.bucket.add(job, build, release, cases or {}, started=started, **build_state)
         if release is not None:
             self.bucket.raw[(job, str(build), "release-under-test.json")] = release_file(release, commit=self.repo.commit)
 
@@ -263,6 +292,16 @@ class CollectFieldReadTest(_LaneFixture):
         with mock.patch.object(tempfile, "tempdir", None):
             vcl.fetch(out, RELEASE, self.committed, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket)
         return out
+
+    def test_a_release_candidate_the_lane_graded_is_read_as_the_release(self):
+        rc = "1.0.0-rc.1"
+        self.add(JOB, 15, release=rc, cases={"a": passes(10)})
+        self.add(OTHER_JOB, 8, release=rc, cases={"b": passes(10)})
+        self.add(JOB, 14, release=OLDER_RELEASE, cases={"old-only": passes(10)}, hours_after_commit=-1)
+        field = self.field()
+        self.assertEqual((field["release"], field["error"]), (rc, None))
+        self.assertEqual(field["parts"], {JOB: rc, OTHER_JOB: rc})
+        self.assertEqual(field["validated"], ["a", "b"])
 
     def test_parts_name_the_release_each_job_last_graded(self):
         # A rerun of one job on a newer release leaves the other job's part on the older one.
@@ -430,6 +469,27 @@ class CollectFieldCarryTest(_LaneFixture):
 
     def test_the_retry_window_is_an_hour(self):
         self.assertEqual(vc.RETRY_AFTER, timedelta(hours=1))
+
+
+class CollectFieldUngradedReleaseTest(_LaneFixture):
+    # The release's script stops a build whose marker write failed, so fetch skips a build of it that never began grading.
+    EVAL_SCRIPT_TEXT = f"readonly {vcl.MARKER_WRITER}=1\n"
+
+    def test_a_newer_release_whose_builds_all_ended_before_grading_keeps_the_prior_release(self):
+        self.add(JOB, 15, release=OLDER_RELEASE, cases={"a": passes(10)})
+        self.add(OTHER_JOB, 8, release=OLDER_RELEASE, cases={"b": passes(10)})
+        prior = self.field(now=NOW - timedelta(hours=6))
+        self.assertEqual((prior["release"], prior["error"]), (OLDER_RELEASE, None))
+        # Both jobs' builds of the new release died at lease or deploy: a release file and nothing else.
+        self.add(JOB, 16, finished="FAILURE", verdict=None, graded=False)
+        self.add(OTHER_JOB, 9, finished="FAILURE", verdict=None, graded=False)
+        field = self.field(prior=prior)
+        self.assertIn(f"no lane build of release {RELEASE} graded it yet", field["error"] or "")
+        self.assertEqual(parse_z(field["error_at"]), NOW)
+        for key in ("release", "commit", "builds", "parts", "bar", "validated", "cases", "read_at"):
+            with self.subTest(key=key):
+                self.assertEqual(field[key], prior[key])
+        self.assertEqual(field["newest_builds"], {JOB: "16", OTHER_JOB: "9"})
 
 
 class CollectWiringTest(unittest.TestCase):
@@ -679,15 +739,18 @@ class ValidatedPageTest(unittest.TestCase):
                 with self.subTest(case=cells[0][1], column=column):
                     self.assertRegex(cells[column][0], r'class="[^"]*\bvcase\b')
 
-    def test_the_lede_states_both_weekly_runs(self):
-        # Each run grades the newest GA release at its time, so Sunday is a run of its own, not a backup.
-        text = self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY)
-        for words in ("Saturday and Sunday", "14:00 UTC", "each time the newest GA release", "next scheduled run"):
+    def test_the_lede_states_the_first_run_and_its_backup(self):
+        # Saturday grades the newest GA release; Sunday is its backup, which runs only when
+        # Saturday's build graded nothing.
+        lede = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY))).lower()
+        for words in ("Saturday and Sunday at 14:00 UTC", "the first grades the newest GA release",
+                      "the next is a backup, which runs only when the first build graded nothing",
+                      "next scheduled run"):
             with self.subTest(words=words):
-                self.assertIn(words.lower(), text.lower())
-        for words in ("once a week", "backup"):
+                self.assertIn(words.lower(), lede)
+        for words in ("once a week", "each time the newest ga release"):
             with self.subTest(absent=words):
-                self.assertNotIn(words, text.lower())
+                self.assertNotIn(words, lede)
 
     def test_the_next_scheduled_run_is_the_next_saturday_or_sunday_at_14_utc(self):
         for now, expected, other in ((FRIDAY_EARLY, SATURDAY_RUN_ET, SUNDAY_RUN_ET),
@@ -699,12 +762,34 @@ class ValidatedPageTest(unittest.TestCase):
                 self.assertIn(expected, tail[:300])
                 self.assertNotIn(other, tail[:300])
 
+    def banner(self, parts):
+        text = re.sub(r"<[^>]+>", "", self.page_text({**RenderTest.FIELD, "parts": parts}))
+        return re.sub(r"\s+", " ", text)
+
     def test_a_job_left_on_an_older_release_is_named_on_the_page(self):
-        text = self.page_text({**RenderTest.FIELD, "parts": {JOB: RELEASE, OTHER_JOB: OLDER_RELEASE}})
-        lede = re.sub(r"<[^>]+>", "", text)
-        at = lede.find(OTHER_JOB)
+        text = self.banner({JOB: RELEASE, OTHER_JOB: OLDER_RELEASE})
+        at = text.find(OTHER_JOB)
         self.assertGreaterEqual(at, 0, "the job left behind is not named")
-        self.assertIn(OLDER_RELEASE, lede[at:at + 200])
+        self.assertIn(OLDER_RELEASE, text[at:at + 200])
+
+    def test_a_job_behind_means_fewer_runs_not_missing_cases(self):
+        # Every job grades the whole suite, so a job behind thins the runs; no case is missing.
+        # A job whose parts value is null has graded no release yet, as a newly added job shows.
+        for name, parts, verb in (
+            ("one job on an older release", {JOB: RELEASE, OTHER_JOB: OLDER_RELEASE}, "until it grades it"),
+            ("one job with no release", {JOB: RELEASE, OTHER_JOB: None}, "until it grades it"),
+            ("several jobs behind", {JOB: None, OTHER_JOB: OLDER_RELEASE}, "until they grade it"),
+        ):
+            with self.subTest(name):
+                text = self.banner(parts)
+                self.assertIn("Fewer runs:", text)
+                self.assertIn(f"so the cases on {RELEASE} have fewer runs {verb}", text)
+                self.assertNotIn("missing", text.lower())
+                for job, release in parts.items():
+                    if release != RELEASE:
+                        self.assertIn(job, text)
+                if None in parts.values():
+                    self.assertIn("has graded no release", text)
 
     def test_jobs_on_the_same_release_are_not_called_out(self):
         text = self.page_text({**RenderTest.FIELD, "parts": {JOB: RELEASE, OTHER_JOB: RELEASE}})

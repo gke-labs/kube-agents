@@ -54,7 +54,12 @@ func notifyThreadKey(platform, chatID, threadID string) string {
 // notifyThreadID is thread in the one form the record keeps and compares,
 // and whether it is a thread of chat on platform at all: on Slack the bare
 // ts (a channel-qualified thread must name chat), on Google Chat the full
-// thread name inside chat (a bare id is put inside it).
+// thread name inside chat (a bare id is put inside it), on Teams the full
+// channel thread id, chat + ";messageid=" + the root post's id, as the home
+// post answers it (teamsNotifyLanded). A Teams thread is held to the rule
+// the notify route already applies to one (teamsThreadInHome), less the
+// home itself, which is no thread: a personal or group chat home, which
+// Teams does not thread, has none.
 func notifyThreadID(platform, chatID, thread string) (string, bool) {
 	switch platform {
 	case lib.NotifyPlatformSlack:
@@ -70,15 +75,20 @@ func notifyThreadID(platform, chatID, thread string) (string, bool) {
 			return "", false
 		}
 		return thread, true
+	case lib.NotifyPlatformTeams:
+		if thread == chatID || !teamsThreadInHome(thread, chatID) {
+			return "", false
+		}
+		return thread, true
 	}
 	return "", false
 }
 
 // notifyThreadPlatform reports whether a thread delivery can name a thread
-// on platform: Slack and Google Chat, whose thread ids notifyThreadID reads.
-// Teams has no thread form here yet.
+// on platform: Slack, Google Chat and Teams, whose thread ids
+// notifyThreadID reads.
 func notifyThreadPlatform(platform string) bool {
-	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat
+	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat || platform == lib.NotifyPlatformTeams
 }
 
 // notifyThreadStore is the NOTIFY_THREADS store, every operation inside ctx.
@@ -92,6 +102,13 @@ func (g *Gateway) notifyThreadStore(ctx context.Context) scheduledStore {
 func (g *Gateway) recordNotifyThread(platform, chatID, landed string) {
 	if !notifyThreadPlatform(platform) {
 		// No thread delivery can name it, so there is nothing to record.
+		return
+	}
+	if platform == lib.NotifyPlatformTeams && landed == chatID {
+		// The post opened no thread: a Teams personal or group chat, which
+		// Teams does not thread, answers the chat itself, as does a channel
+		// post whose activity id came back empty.
+		g.log.Debug("notify thread not recorded: the post opened no thread", "platform", platform, "chatId", chatID)
 		return
 	}
 	thread, ok := notifyThreadID(platform, chatID, landed)
@@ -195,8 +212,9 @@ func (g *Gateway) threadDeliveryRefusal(ctx context.Context, source string, d li
 // again here, since it can change between the submission and the post, and
 // a thread outside the channel the route posts into now is never posted.
 // SCHEDULE_THREADS is not read: the thread is d's, not the day's.
-func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter, home string, d lib.ScheduleDelivery, report ScheduledReport) (homePost, error) {
-	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "platform", d.Platform, "chatId", d.ChatID}
+// correlationID is the run's task's, for the log lines.
+func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter, home string, d lib.ScheduleDelivery, report ScheduledReport, correlationID string) (homePost, error) {
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, report.TaskID, correlationAttr(correlationID), "platform", d.Platform, "chatId", d.ChatID}
 	if reporter.Backend() != d.Platform || home != d.ChatID {
 		return homePost{}, fmt.Errorf("the home channel is no longer the thread delivery's %s %s", d.Platform, d.ChatID)
 	}
@@ -204,7 +222,20 @@ func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter,
 	if !ok {
 		return homePost{}, errors.New("the thread delivery's thread is not a thread of the home channel")
 	}
-	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat)
+	// The post is kept for the relay with the incident source of the run
+	// that posted report, as a chat delivery's is (reportRoute.post): the
+	// alert runs' own for an alert route's run. Its stored incident row has
+	// the delivery's own source below, which is never the alert runs'
+	// (lib.ValidIncidentSource). A triage report is relayed under the
+	// triage source, held to the standard of one an apply acts on, only
+	// when its row would be kept (triageIncidentRefusal, on a platform the bridge keeps a row
+	// for, incidentKeptOn); else as any other report, so a failure notice,
+	// or a Teams post no row can back, is never framed as a report to apply.
+	relayed := postedIncidentSource(report)
+	if d.IncidentSourceOf() == lib.IncidentSourceTriage && incidentKeptOn(d.Platform) && g.triageIncidentRefusal(report) == "" {
+		relayed = lib.IncidentSourceTriage
+	}
+	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat, relayed)
 	if err != nil {
 		return homePost{}, err
 	}

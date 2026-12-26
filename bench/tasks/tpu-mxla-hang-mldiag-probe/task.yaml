@@ -12,6 +12,7 @@
 id: tpu-mxla-hang-mldiag-probe
 name: TPU multi-slice MXLA hang with FINGERPRINT_MISMATCH dumps HLO without node replacement and routes ICI or DCN Ready-node hangs to support
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-

@@ -824,7 +824,7 @@ func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
 		ev := gchatClickEvent(t)
 		ev.click.Parameters[gchatChatParamGateway] = gchatChatParamGatewayValue
 		ev.click.User.Email = email
-		ev.click.User.Name = gchatUsersToken + "1" + email[:1]
+		ev.click.User.Name = "users/" + strings.Split(email, "@")[0]
 		msg, reason := a.classify(ev)
 		if reason != "" {
 			t.Fatalf("click by %s dropped: %s", email, reason)
@@ -832,17 +832,12 @@ func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
 		return msg
 	}
 	bystander := click("bystander@example.com")
+	if bystander.Viewer != "users/bystander" || bystander.GatewayPressOn != "spaces/_c2fixtureAA/messages/BOT1.BOT1" {
+		t.Errorf("bystander's press names viewer %q on %q; want the clicker and the card", bystander.Viewer, bystander.GatewayPressOn)
+	}
 	if bystander.AuthorID != "bystander@example.com" || bystander.Text != "Look at the first one: prod-eu" || !bystander.Click ||
 		bystander.Conversation != "gchat:dm/spaces/_c2fixtureAA" {
 		t.Errorf("bystander's click turn = %+v", bystander)
-	}
-	// The turn says it is a press on a gateway prompt, and names its clicker
-	// as a private post addresses them (#9106).
-	if !bystander.GatewayPress {
-		t.Errorf("a gateway-owned click is not marked GatewayPress: %+v", bystander)
-	}
-	if want := gchatUsersToken + "1b"; bystander.Viewer != want {
-		t.Errorf("a gateway-owned click's viewer = %q, want the clicker %q", bystander.Viewer, want)
 	}
 	// The gateway refuses the bystander, or a verdict refuses the sender:
 	// either way the adapter writes nothing on the message.

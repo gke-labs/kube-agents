@@ -103,6 +103,10 @@ func TestAVolumeSourcingAnInferenceKeyIsLeftOut(t *testing.T) {
 		}{
 			{"a secret volume of a class's key", corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-curator"}},
 				"test-agent-inference-key-curator"},
+			// The rule reads the form of the name, for a PlatformAgent of any name
+			// (agentv1alpha1.IsInferenceKeySecretName).
+			{"a secret volume with the key form and another name in front", corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-inference-key-agent"}},
+				"other-agent-inference-key-agent"},
 			{"a projected source of the caller-key map", corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
 				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}},
 				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: agentv1alpha1.InferenceCallerKeysSecretName}}},
@@ -169,16 +173,18 @@ func TestAVolumeSourcingAnInferenceKeyIsLeftOut(t *testing.T) {
 	}
 }
 
-// A Secret volume of another agent's key, or of a Secret merely named like
-// one, is not an inference key source here, and is kept.
+// A Secret volume of a Secret merely named like an inference key (no class
+// after the infix), or of a Secret with another name, is not an inference
+// key source, and is kept. A name with the whole form is left out for a
+// PlatformAgent of any name (TestAVolumeSourcingAnInferenceKeyIsLeftOut).
 func TestAnotherSecretVolumeIsKept(t *testing.T) {
 	agent := brokerPodAgent()
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{
-		{Name: "other-agent", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-inference-key-agent"}}},
+		{Name: "other-secret", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-settings"}}},
 		{Name: "bare-infix", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-"}}},
 	}}
 	pod := renderHostPathPod(t, agent)
-	for _, name := range []string{"other-agent", "bare-infix"} {
+	for _, name := range []string{"other-secret", "bare-infix"} {
 		if !hasVolume(pod.Volumes, name) {
 			t.Errorf("volume %s is not in the Pod", name)
 		}

@@ -51,17 +51,17 @@ func TestATasksMaxTurnsLowersTheWorkersBudgetAndNeverRaisesIt(t *testing.T) {
 		{"neither is none", newCoreAgentDriver(), 0, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := envelopeBudget(t, taskTurnBudget(c.d, c.asked, nil, "task-x")); got != c.want {
+			if got := envelopeBudget(t, taskTurnBudget(c.d, c.asked, nil)); got != c.want {
 				t.Errorf("max_turns %d, want %d", got, c.want)
 			}
 		})
 	}
 	// The worker's own driver is left as it was: the cap is the task's copy.
-	_ = taskTurnBudget(budget20, 5, nil, "task-x")
+	_ = taskTurnBudget(budget20, 5, nil)
 	if got := envelopeBudget(t, budget20); got != 20 {
 		t.Errorf("the worker's driver became %d after a task's cap", got)
 	}
-	if got := taskTurnBudget(agyDriver{}, 5, nil, "task-x"); got != (agyDriver{}) {
+	if got := taskTurnBudget(agyDriver{}, 5, nil); got != (agyDriver{}) {
 		t.Errorf("a non-core-agent driver changed: %#v", got)
 	}
 }
@@ -184,7 +184,7 @@ exit 0
 	cfg := adapterConfig(url, taskID, session, harness)
 	// As profileWorker.start sets it for a task that asked for 5 on a
 	// worker whose budget is 20.
-	cfg.Driver = taskTurnBudget(WithMaxTurns(newCoreAgentDriver(), 20), 5, nil, taskID)
+	cfg.Driver = taskTurnBudget(WithMaxTurns(newCoreAgentDriver(), 20), 5, nil)
 	useRespawnScope(t)
 	done := runAdapter(context.Background(), cfg)
 	waitFileFor(t, filepath.Join(dir, "turn.1"), 10*time.Second)
@@ -220,7 +220,7 @@ func TestATasksCapAboveTheBudgetIsLogged(t *testing.T) {
 	log := slog.New(slog.NewJSONHandler(&buf, nil))
 	budget20 := WithMaxTurns(newCoreAgentDriver(), 20)
 
-	_ = taskTurnBudget(budget20, 50, log, "task-over")
+	_ = taskTurnBudget(budget20, 50, withTaskKey(log, "task-over"))
 	var line map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &line); err != nil {
 		t.Fatalf("log %q: %v", buf.String(), err)
@@ -231,9 +231,9 @@ func TestATasksCapAboveTheBudgetIsLogged(t *testing.T) {
 	}
 
 	buf.Reset()
-	_ = taskTurnBudget(budget20, 5, log, "task-under")
-	_ = taskTurnBudget(budget20, 0, log, "task-none")
-	_ = taskTurnBudget(budget20, 20, log, "task-equal")
+	_ = taskTurnBudget(budget20, 5, log)
+	_ = taskTurnBudget(budget20, 0, log)
+	_ = taskTurnBudget(budget20, 20, log)
 	if buf.Len() != 0 {
 		t.Errorf("a cap at or below the budget, or none, logged %q", buf.String())
 	}
