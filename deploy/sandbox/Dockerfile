@@ -1339,6 +1339,10 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/credential_shapes.py \
      agents/platform/scripts/feedback_broker.py \
      agents/platform/scripts/feedback_summary.py \
+     agents/platform/scripts/release_broker.py \
+     agents/platform/scripts/self_update_bootstrap.py \
+     agents/platform/scripts/self_update_report.py \
+     agents/platform/scripts/self_update_worker.py \
      agents/platform/scripts/fleet_scope_args.py \
      agents/platform/scripts/kubeagents_switches.py \
      agents/platform/scripts/automation_rules.py \
@@ -1487,6 +1491,11 @@ COPY agents/platform/scripts/forge.py \
      agents/platform/scripts/wif_credentials.py \
      agents/platform/scripts/untrusted_text.py \
      agents/platform/scripts/gke_cluster_reads.py \
+     agents/platform/scripts/credential_shapes.py \
+     agents/platform/scripts/release_broker.py \
+     agents/platform/scripts/self_update_bootstrap.py \
+     agents/platform/scripts/self_update_report.py \
+     agents/platform/scripts/self_update_worker.py \
      /opt/vcs/libexec/platform/
 COPY deploy/sandbox/trusted-closure-guard.py /opt/vcs/libexec/trusted-closure-guard.py
 RUN set -e; \

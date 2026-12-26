@@ -1001,6 +1001,7 @@ def clone(
     *,
     force: bool = False,
     key: str | None = None,
+    symlinks: bool = True,
 ) -> dict:
     """Bring the repository down as history, not as a directory listing.
 
@@ -1051,11 +1052,15 @@ def clone(
         # It is removed immediately: a remote is a thing a later command can be
         # talked into fetching from or pushing to, and there is nothing here
         # that should ever do either. Revisions go up through `publish`.
+        clone_flags = ["-c", "core.symlinks=false"] if not symlinks else []
         local_git(
             destination.parent,
+            *clone_flags,
             "clone", "--quiet", "--no-recurse-submodules",
             "--branch", answer["branch"], str(bundle_file), str(destination),
         )
+        if not symlinks:
+            local_git(destination, "config", "core.symlinks", "false", check=False)
         local_git(destination, "remote", "remove", "origin", check=False)
         # Into the copy, not just onto this script's own invocations. SKILL
         # Step 2 has the agent run the sandbox git directly, and that git reads
