@@ -1703,7 +1703,7 @@ console.log(JSON.stringify(out));`
 		t.Fatalf("decode: %v", err)
 	}
 	anchor := func(href, label string) string {
-		return `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
+		return `<a class="msg-link" href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
 	}
 	for name, want := range map[string][]string{
 		"boldLink":          {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
