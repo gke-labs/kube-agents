@@ -29,6 +29,13 @@ Each slot gets one verdict:
 - `differs`: a finding is `missed` one way or the other, one run called a check
   inapplicable on a cluster where the other found something with it, or the
   id schemes differ.
+- `no-data`: the live run audited clusters but covered no check on any of
+  them (each cluster's `checks_run` and `checks_not_applicable` empty), or the
+  reader is too old to say what it covered. Nothing is missed or short then,
+  so it would otherwise read as `match`, yet there is nothing to agree with:
+  it never counts toward parity (#10249). The reader is the agent image's, so
+  until the cluster runs an image whose reader reports the count, every slot
+  reads `no-data`: update the image before comparing.
 - `died`: the task wrote no entry. `unread`: the comparison couldn't be made
   (no live run in the window, an unreadable store or entry, kubectl failed,
   a live run that audited no cluster, which leaves nothing to compare, or an
@@ -41,8 +48,8 @@ withholds every finding of its declarable checks, so this comparison can't see
 a canary-only finding on those checks.
 - `no-task`, `running`: the run has no task yet, or hasn't ended.
 
-Exit 0 when every ended run was compared, 1 when any was `died`, `unread` or
-`no-task`, 2 when the schedule itself could not be read.
+Exit 0 when every ended run was compared, 1 when any was `died`, `unread`,
+`no-data` or `no-task`, 2 when the schedule itself could not be read.
 """
 
 from __future__ import annotations
@@ -90,7 +97,8 @@ DIED = "died"
 UNREAD = "unread"
 NO_TASK = "no-task"
 RUNNING = "running"
-NOT_COMPARED = (DIED, UNREAD, NO_TASK)
+NO_DATA = "no-data"
+NOT_COMPARED = (DIED, UNREAD, NO_TASK, NO_DATA)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -158,6 +166,11 @@ def verdict(run: dict, payload: dict | None) -> str:
         # The live entry that may have been the pair couldn't be read, so the
         # one compared may not be it.
         return UNREAD
+    if not payload["live"].get("checks_covered"):
+        # Clusters audited, no check covered (or a reader that predates the
+        # count, which can't say): nothing is missed or short, and nothing
+        # was compared either.
+        return NO_DATA
     missed = payload["live_only"][MISSED]["total"] + payload["canary_only"][MISSED]["total"]
     # A finding on a check the other run called inapplicable there is a
     # disagreement about the cluster, in either direction.
@@ -213,6 +226,8 @@ def markdown(rows: list[dict]) -> str:
             notes.append("canary didn't cover " + ", ".join(r["canary_checks_short"]))
         if r.get("unreadable_live_runs"):
             notes.append("unreadable live runs " + ", ".join(r["unreadable_live_runs"]))
+        if r.get("verdict") == NO_DATA:
+            notes.append("the live run covered no check, or the reader can't say")
         note = r.get("error") or "; ".join(notes)
         cells = [r["slot"], r["task"], r["outcome"], r["verdict"], r.get("in_both", ""),
                  r.get("canary_missed", ""), r.get("canary_extra", ""), r.get("withheld_by_canary", ""),

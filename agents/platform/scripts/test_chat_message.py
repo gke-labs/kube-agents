@@ -15,6 +15,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chat_message as cm
+
+#: The shared label-check fixtures, beside the Go rule (a2a/lib/chattext).
+CHATTEXT_TESTDATA = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "chattext" / "testdata"
 import slack_presenter as sp
 
 #: The Go port's shared cases (a2a/lib/chatanswer), whose expected values are this module's.
@@ -43,7 +46,7 @@ class StandaloneTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 roots.add(node.module.split(".")[0])
         self.assertEqual(
-            roots - {"__future__", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
+            roots - {"__future__", "bisect", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
                      "slack_status"},
             set(),
         )
@@ -66,8 +69,13 @@ class BridgeCasesTest(unittest.TestCase):
         for case in cases["answer_chat"]:
             with self.subTest(answer=case["in"][:40]):
                 self.assertEqual(cm.answer_message(case["in"]), case["chat"])
+        for case in cases["posted_offer"]:
+            with self.subTest(posted=case["in"][:40]):
+                self.assertEqual(cm._moments.posted_offer(case["in"]),
+                                 (case["summary"], case["posted"], case["rest"], case["ok"]))
         self.assertGreater(len(cases["split_answer"]), 0)
         self.assertGreater(len(cases["answer_chat"]), 0)
+        self.assertGreater(len(cases["posted_offer"]), 0)
 
 
 class CommandWordTest(unittest.TestCase):
@@ -114,6 +122,19 @@ class ButtonTextTest(unittest.TestCase):
                            ("Pro\u00adcedure", "https://example.com/p")])
         self.assertEqual([l["text"] for l in links], ["\U0001f9d1\U0001f4bb On-call runbook", "Procedure"])
 
+    def test_the_label_host_check_answers_as_the_validator_does(self):
+        # The vector the Go rule and the console page are held to (#9316).
+        cases = json.loads((CHATTEXT_TESTDATA / "label-host-cases.json").read_text())
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(case=c["name"]):
+                self.assertEqual(cm._label_misnames_host(c["label"], c["dest"]), c["misnames"])
+
+    def test_the_ignorable_ranges_are_the_go_rules(self):
+        # chattext.LabelIgnorable's set, which a Go test keeps current in this file.
+        want = json.loads((CHATTEXT_TESTDATA / "label-ignorable-ranges.json").read_text())
+        self.assertEqual([list(r) for r in cm.LABEL_IGNORABLE_RANGES], want)
+
     def test_letters_emoji_and_punctuation_are_kept(self):
         for label in ("Région · Zürich", "🚀 Canary first", "a – b"):
             with self.subTest(label=label):
@@ -152,6 +173,25 @@ class AnswerTest(unittest.TestCase):
         self.assertNotIn("choices", chat)
         self.assertEqual(chat["detail"], "1. **stop**\n2. **Keep going**\n\nWhich do you want?")
 
+    def test_an_offer_with_a_fixed_option_reply_as_a_label_keeps_the_plain_layout(self):
+        # Catches: an option button whose click the gateway reads as a click on an incident
+        # option; the option's words lost with its button.
+        offer = "Two ways to go.\n\n- **{label}**: the first way.\n- **Wait**: do nothing for now.\n\nWhich one should I go with?"
+        # The third label is a fixed option reply once its format character is gone and its
+        # spaces are single. Catches: the rule read on the label as written.
+        for label in ("apply", "apply Option B", "apply  Option\u200b B"):
+            with self.subTest(label=label):
+                chat = cm.answer_message(offer.format(label=label))
+                self.assertNotIn("choices", chat)
+                self.assertEqual(chat["detail"], offer.format(label=label).split("\n\n", 1)[1])
+        # The controls: the same offer with another label, with a label that only holds a
+        # fixed option reply, or with one in another letter case, is two choices. Catches:
+        # the rule applied to a longer label or to another letter case.
+        for label in ("Raise it", "apply Option B to payments-api", "Apply option b"):
+            with self.subTest(control=label):
+                self.assertEqual(cm.answer_message(offer.format(label=label))["choices"],
+                                 [{"text": label}, {"text": "Wait"}])
+
     def test_a_detail_keeps_its_markdown(self):
         md = _case("answer-markdown-detail")["input"]["markdown"]
         chat = cm.answer_message(md)
@@ -159,6 +199,75 @@ class AnswerTest(unittest.TestCase):
         self.assertIn("## Evidence\n- Last state:", chat["detail"])
         self.assertIn("  ```yaml\n", chat["detail"])
         self.assertNotIn("choices", chat)
+
+
+class ConfirmMarkerTest(unittest.TestCase):
+    """A final ``[confirm: <summary>]`` line is the gateway's offer marker (#4429): the layout
+    leaves it out and makes no choice of it, and the answer's text keeps it."""
+
+    MARKER = "[confirm: upgrade seeded-c to 1.33.4]"
+
+    def test_left_out_of_the_layout(self):
+        chat = cm.answer_message(f"seeded-c is behind. It runs 1.32.9.\n\n{self.MARKER}")
+        self.assertEqual(chat, cm.answer_message("seeded-c is behind. It runs 1.32.9."))
+        self.assertEqual((chat["headline"], chat["detail"]), ("seeded-c is behind.", "It runs 1.32.9."))
+        self.assertNotIn("choices", chat)
+
+    def test_the_text_keeps_it(self):
+        answer = f"Up.\n\n{self.MARKER}"
+        self.assertEqual(cm._moments.visible_text(answer), answer)
+
+    def test_a_step_line_above_it_stays_the_step(self):
+        chat = cm.answer_message(f"Up.\n\n[next: check seeded-b]\n{self.MARKER}")
+        self.assertEqual(chat, {"schema": cm.SCHEMA, "headline": "Up.", "choices": [{"text": "check seeded-b", "next": True}]})
+
+    def test_anywhere_else_it_is_prose(self):
+        for answer, detail in (
+            (f"Up.\n\n{self.MARKER}\n\nSay the word.", f"{self.MARKER}\n\nSay the word."),
+            (f"Up. Below.\n\n```\n{self.MARKER}", f"Below.\n\n```\n{self.MARKER}"),
+            (f"Up.\n\n{self.MARKER}\n[next: check seeded-b]\nMore.", f"{self.MARKER}\n[next: check seeded-b]\nMore."),
+        ):
+            with self.subTest(answer=answer):
+                self.assertEqual(cm.answer_message(answer)["detail"], detail)
+
+    def test_a_step_line_below_it_comes_off_the_posted_text_so_the_gateway_takes_it(self):
+        # The posted text drops the trailing step line and ends on the marker, which the gateway
+        # takes: the layout leaves it out and the step is the choice (#4429).
+        answer = f"Up.\n\n{self.MARKER}\n[next: check seeded-b]"
+        self.assertEqual(cm._moments.posted_offer(answer),
+                         ("upgrade seeded-c to 1.33.4", f"Up.\n\n{self.MARKER}", "Up.", True))
+        self.assertEqual(cm.answer_message(answer),
+                         {"schema": cm.SCHEMA, "headline": "Up.", "choices": [{"text": "check seeded-b", "next": True}]})
+
+    def test_only_a_marker_is_no_offer_and_shows(self):
+        self.assertEqual(cm.answer_message(self.MARKER)["headline"], self.MARKER)
+
+    def test_offer_marker_is_the_gateways_rule(self):
+        om = cm._moments.offer_marker
+        long = "x" * cm._moments.OFFER_SUMMARY_MAX
+        self.assertEqual(om("Up.\n\n[confirm: a]"), ("a", "Up.", True))
+        self.assertEqual(om("\r\nUp.\n[confirm:  a b ]\r\n\n"), ("a b", "Up.", True))
+        self.assertEqual(om(f"Up.\n[confirm: {long}]"), (long, "Up.", True))
+        self.assertEqual(om("Up.\n[next: a]\n[confirm: b]"), ("b", "Up.\n[next: a]", True))
+        for text in (f"Up.\n[confirm: {long}x]", "Up.\n[confirm: ]", "Up.\n[confirm: a [b]]",
+                     "Up.\n[confirm: a\u200eb]", "Up.\n[confirm: a\x7fb]", "Up.\n[confirm: a\ud800b]",
+                     "Up.\n[confirm: a]\x1f", "Up.\n[confirm: a]\n[confirm: b]", "Up.\n[confirm: a]\nMore.",
+                     "Up.\n```\n[confirm: a]", "[confirm: a]", "[CONFIRM: a]", ""):
+            with self.subTest(text=text):
+                self.assertEqual(om(text), ("", text, False))
+
+    def test_visible_text_sets_the_offer_aside(self):
+        vt = cm._moments.visible_text
+        for text, shown in (
+            ("Up.\n[next: a]\n[confirm: b]", "Up.\n\n[confirm: b]"),
+            ("Up.\n\n[next: a]\n\n  [confirm: b]  \n\n", "Up.\n\n[confirm: b]"),
+            ("Up.\n[confirm: b]", "Up.\n[confirm: b]"),
+            ("[next: a]\n[confirm: b]", "[confirm: b]"),
+            ("Up.\n[next: a]\n[confirm: [b]]", "Up.\n[next: a]\n[confirm: [b]]"),
+            ("Up.\n[confirm: b]\n[next: a]", "Up.\n[confirm: b]"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(vt(text), shown)
 
 
 class NextStepTest(unittest.TestCase):
@@ -184,6 +293,39 @@ class NextStepTest(unittest.TestCase):
             with self.subTest(step=step):
                 self.assertEqual(cm.answer_message(f"Running.\n\n[next: {step}]"),
                                  {"schema": cm.SCHEMA, "headline": "Running."})
+
+    def test_a_step_that_reads_as_a_fixed_option_reply_is_no_button_and_is_said_in_words(self):
+        # The Go port's rule (a2a/lib/chatanswer, TestAStepThatReadsAsAFixedOptionReplyIsNoButton).
+        # Catches: a step button whose click the gateway reads as a click on an incident
+        # option; the words of the step lost with its button.
+        for step, said in (("apply", "apply"), ("apply Option B", "apply Option B"),
+                           ("**apply Option B**", "apply Option B"), ("apply  Option\u200b B", "apply Option B")):
+            with self.subTest(step=step):
+                self.assertEqual(
+                    cm.answer_message(f"The limit is too low.\n\nOption B raises it.\n\n[next: {step}]"),
+                    {"schema": cm.SCHEMA, "headline": "The limit is too low.",
+                     "detail": f"Option B raises it.\n\nNext step: {said}"})
+
+    def test_a_step_that_only_holds_a_fixed_option_reply_stays_a_button(self):
+        # Catches: the rule applied to a longer step, to another letter case, or to a step
+        # that is no fixed option reply once its format characters are gone.
+        for step, text in (("apply Option B to payments-api", "apply Option B to payments-api"),
+                           ("Apply option b", "Apply option b"), ("apply option B", "apply option B"),
+                           ("apply Option BB", "apply Option BB"), ("reapply", "reapply"),
+                           ("apply the fix", "apply the fix"), ("apply Option\u200b\u200bB", "apply OptionB")):
+            with self.subTest(step=step):
+                self.assertEqual(cm.answer_message(f"The limit is too low.\n\n[next: {step}]"),
+                                 {"schema": cm.SCHEMA, "headline": "The limit is too low.",
+                                  "choices": [{"text": text, "next": True}]})
+
+    def test_a_fixed_option_reply_step_past_the_detail_cap_goes_in_the_fold_with_the_rest(self):
+        # The rest alone fits the detail: the line of the step takes it past the cap.
+        rest = "X" + "x" * (cm.DETAIL_MAX - 2)
+        self.assertEqual(cm.answer_message(f"Behind. {rest}")["detail"], rest)
+        chat = cm.answer_message(f"Behind. {rest}\n\n[next: apply Option B]")
+        self.assertNotIn("detail", chat)
+        self.assertNotIn("choices", chat)
+        self.assertEqual(chat["fold"], {"title": "why", "text": f"{rest}\n\nNext step: apply Option B"})
 
     def test_a_step_the_scrub_redacted_is_said_in_words_not_shown_as_its_line(self):
         case = _case("answer-says-a-refused-step")
@@ -300,17 +442,69 @@ class ChoicesTest(unittest.TestCase):
         chat = cm.report_message("x", after_rows="\n".join(f"line {i}" for i in range(7)))
         self.assertEqual(chat["after"], [f"line {i}" for i in range(5)])
 
-    def test_a_triage_reply_starts_with_its_label(self):
+    def test_a_triage_reply_names_its_option_and_holds_no_title(self):
         triage = {"headline": "Down.", "fold_title": "why", "links": [],
-                  "choices": [("Roll back (recommended)", "apply Option A: Roll back", True),
-                              ("Scale", "apply Option B: Scale", False)]}
+                  "choices": [("Roll back (recommended)", "apply Option A", True),
+                              ("Scale", "apply Option B", False)]}
         chat = cm.triage_message(triage, "report")
         self.assertEqual(chat["choices"], [
-            {"text": "Roll back", "reply": "Roll back — apply Option A", "primary": True},
-            {"text": "Scale", "reply": "Scale — apply Option B"},
+            {"text": "Roll back", "reply": "apply Option A", "primary": True},
+            {"text": "Scale", "reply": "apply Option B"},
         ])
         self.assertIsNone(cm.triage_message(triage, "x" * (cm.FOLD_TEXT_MAX + 1)))
-        self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\n"))
+        # The fallback names each option beside the reply that asks for it.
+        self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\nScale — apply Option B\n"))
+        single = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", "apply", True)]}
+        self.assertEqual(cm.triage_message(single, "report")["choices"], [{"text": "Roll back", "reply": "apply", "primary": True}])
+
+    def test_a_triage_fallback_names_an_option_by_the_text_of_its_button(self):
+        # A zero-width space between two spaces and a right-to-left override in the title, by their code points.
+        title = "Roll " + chr(0x200B) + " back" + chr(0x202E)
+        triage = {"headline": "Down.", "fold_title": "why", "links": [],
+                  "choices": [(title, "apply Option A", True), ("Scale", "apply Option B", False)]}
+        chat = cm.triage_message(triage, "report")
+        self.assertEqual(chat["choices"][0], {"text": "Roll back", "reply": "apply Option A", "primary": True})
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join([
+            "Down.",
+            cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A"),
+            cm.TRIAGE_OFFER.format(label="Scale", reply="apply Option B"),
+        ]))
+
+    def test_a_triage_fallback_has_its_headline_and_its_detail_on_one_line_each_with_no_format_character(self):
+        # A zero-width space between two spaces and a right-to-left override, by their code points.
+        mark, override = chr(0x200B), chr(0x202E)
+        offer = cm.TRIAGE_OFFER.format(label="Roll back", reply="apply Option A")
+        triage = {"headline": "Down " + mark + " since " + override + "noon.", "detail": "Changed " + mark + " by a person." + override,
+                  "fold_title": "why", "links": [], "choices": [("Roll back", "apply Option A", True)]}
+        head = cm.triage_text(triage, "report").split("\n\n", 1)[0]
+        self.assertEqual(head, "\n".join(["Down since noon.", "Changed by a person.", offer]))
+        # A headline or a detail that holds nothing else gives no line.
+        bare = dict(triage, headline=override, detail=mark)
+        self.assertEqual(cm.triage_text(bare, "report").split("\n\n", 1)[0], offer)
+        # The limit of the headline counts the characters that the line keeps.
+        long = dict(triage, headline=mark * cm._presenter.HEADLINE_MAX + "Checkout is down.", detail="")
+        self.assertEqual(cm.triage_text(long, "report").split("\n\n", 1)[0], "\n".join(["Checkout is down.", offer]))
+
+    def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
+        # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
+        for reply in (
+            "apply Option A: Roll back", "apply: Roll back", "Roll back — apply Option A", "Roll back",
+            "apply option a", "apply Option AB", "apply Option A\nScale", "apply Option A ", "",
+            "apply:", "apply Option b",
+        ):
+            with self.subTest(reply=reply):
+                triage = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", reply, True)]}
+                self.assertIsNone(cm.triage_message(triage, "report"))
+
+    def test_only_a_fixed_option_reply_may_leave_its_label_out(self):
+        for reply in ("apply", "apply Option A", "apply Option Z"):
+            self.assertEqual(cm._choice("Roll back", reply), {"text": "Roll back", "reply": reply})
+        for reply in (
+            "apply Option A: Scale", "apply the second one", "apply Option a", "apply Option A\nnow", "Apply",
+            "apply:", "apply Option b",
+        ):
+            self.assertIsNone(cm._choice("Roll back", reply), reply)
 
     def test_a_link_whose_label_names_another_host_is_dropped(self):
         # The validator refuses the whole message for it; the composer drops the one link.
@@ -349,6 +543,16 @@ class PrOpenedTest(unittest.TestCase):
         ])
         self.assertTrue(cm.pr_text(mr, "infra", "12", "x").startswith("I opened merge request !12 in infra."))
 
+    def test_a_bitbucket_cloud_pull_request_links_its_diff(self):
+        pr = "https://bitbucket.org/acme/infra/pull-requests/12"
+        chat = cm.pr_message(pr, "infra", "12", f"Opened {pr} for review.")
+        self.assertEqual(chat["headline"], "I opened PR #12 in infra. It's yours to review.")
+        self.assertEqual(chat["note"], "Opened PR #12 for review.")
+        self.assertEqual(chat["links"], [
+            {"text": "Open PR ↗", "url": pr, "primary": True},
+            {"text": "Files changed ↗", "url": pr + "/diff"},
+        ])
+
     def test_a_pull_request_keeps_its_layout(self):
         pr = "https://github.com/acme/fleet-config/pull/412"
         chat = cm.pr_message(pr, "fleet-config", "412", f"Opened {pr} for review.")
@@ -356,6 +560,16 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(chat["note"], "Opened PR #412 for review.")
         self.assertEqual([link["text"] for link in chat["links"]], ["Open PR ↗", "Files changed ↗"])
         self.assertEqual(chat["links"][1]["url"], pr + "/files")
+
+    def test_a_draft_proposal_says_it_is_a_draft(self):
+        pr = "https://github.com/acme/fleet-config/pull/412"
+        headline = "I opened draft PR #412 in fleet-config. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", draft=True)["headline"], headline)
+        self.assertTrue(cm.pr_text(pr, "fleet-config", "412", "x", draft=True).startswith(headline))
+        mr = "https://gitlab.com/platform/infra/-/merge_requests/12"
+        mr_headline = "I opened draft merge request !12 in infra. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(mr, "infra", "12", f"Opened {mr}", draft=True)["headline"], mr_headline)
+        self.assertTrue(cm.pr_text(mr, "infra", "12", "x", draft=True).startswith(mr_headline))
 
     def test_a_merged_proposal_says_it_auto_merged(self):
         pr = "https://github.com/acme/fleet-config/pull/412"

@@ -11,7 +11,7 @@ func TestFeedbackWordsAreOneCopyForEveryBackend(t *testing.T) {
 		feedbackNoteTitle: "What went wrong?", feedbackNoteLabel: "Anything else?",
 		feedbackNoteSend: "Send", feedbackNoteCancel: "Cancel",
 		feedbackThanksLine: "Thanks. I kept this answer for your team to review.",
-		feedbackFormURL:    "https://gke-labs.github.io/kube-agents/feedback",
+		feedbackFormURL:    "https://kubeagents.dev/feedback",
 	} {
 		if got != want {
 			t.Errorf("%q, want %q", got, want)
@@ -27,7 +27,7 @@ func TestFeedbackWordsAreOneCopyForEveryBackend(t *testing.T) {
 		t.Error(got)
 	}
 	// Slack's thanks line is byte-for-byte what it was.
-	if got := slackFeedbackThanks(); got != "Thanks. I kept this answer for your team to review. To tell the kube-agents maintainers as well, use <https://gke-labs.github.io/kube-agents/feedback>. It opens a public issue, so leave out cluster names and other details from your install." {
+	if got := slackFeedbackThanks(); got != "Thanks. I kept this answer for your team to review. To tell the kube-agents maintainers as well, use <https://kubeagents.dev/feedback>. It opens a public issue, so leave out cluster names and other details from your install." {
 		t.Error(got)
 	}
 }

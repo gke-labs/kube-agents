@@ -155,6 +155,83 @@ class ReplayRecordsTest(unittest.TestCase):
         written = [case for case in ("case-a", "case-b") if "replay_requests" in self.record(case, 1)]
         self.assertEqual(len(written), 1, "the write after the failed one still lands")
 
+    def test_lines_kept_out_of_order_still_group_by_ts(self):
+        # The continuation lands in the segment before its opening; sorted by ts,
+        # the opening still joins its conversation and counts toward the run.
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        self.world.lines.reverse()
+        self.annotate()
+        self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 100)
+
+    def test_a_line_without_a_numeric_ts_still_counts_by_its_own_card(self):
+        for name, value in (("missing", None), ("text", "not-a-time"), ("boolean", True), ("nan", "nan"),
+                            ("overflow", int("9" * 400))):
+            with self.subTest(ts=name):
+                self.setUp()
+                self.run_with_record("case-a", 1, ["t_00000001"])
+                self.conversation("t_00000001", (False, False), mode="record", tokens=(100, 250))
+                if value is None:
+                    del self.world.lines[-1]["ts"]
+                else:
+                    self.world.lines[-1]["ts"] = value
+                stats = self.annotate()
+                self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 350)
+                self.assertEqual(stats["undated_lines"], 1)
+
+    def test_a_cardless_line_without_a_ts_joins_no_conversation_and_counts_toward_no_run(self):
+        # The opening names no card and has no ts, so it cannot inherit the run
+        # through its conversation; its continuation still counts.
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        del self.world.lines[-1]["ts"]
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        stats = self.annotate()
+        self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 70)
+        self.assertEqual(stats["undated_lines"], 1)
+
+    def test_an_undated_continuation_leaves_its_cardless_opening_without_a_run(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        del self.world.lines[-1]["ts"]
+        stats = self.annotate()
+        self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 70)
+        self.assertEqual(stats["undated_lines"], 1)
+
+    def test_only_lines_of_the_counted_modes_are_counted_as_undated(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.conversation("t_00000001", (False, False), mode="record")
+        self.line(front(), "fp-shadow", mode="shadow", prompt_tokens=5)
+        del self.world.lines[-1]["ts"]
+        stats = self.annotate()
+        self.assertEqual(stats["undated_lines"], 0, "a shadow line is not grouped, dated or not")
+
+    def test_a_numeric_string_ts_is_dated_and_orders_with_the_rest(self):
+        # Line.from_entry reads `ts` with float(), so "1800000001.0" sorts like 1800000001.0.
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        self.world.lines[-1]["ts"] = str(self.world.lines[-1]["ts"])
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        self.world.lines.reverse()
+        stats = self.annotate()
+        self.assertEqual(self.counts("case-a", 1)["replay_live_prompt_tokens"], 100)
+        self.assertEqual(stats["undated_lines"], 0)
+
+    def test_the_log_counts_counted_and_absent_runs_apart(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.run_with_record("case-a", 2, ["t_00000002"])
+        self.run_with_record("case-a", 3, ["t_00000003"])
+        self.conversation("t_00000001", (True, True))
+        self.conversation("t_00000002", (False, True))
+        stats = self.annotate()
+        self.assertEqual((stats["runs"], stats["counted"], stats["absent"], stats["undated_lines"]), (3, 2, 1, 0))
+
     def test_a_run_no_line_matched_has_its_counts_absent_with_the_reason(self):
         self.run_with_record("case-a", 1, ["t_00000001"])
         self.run_with_record("case-a", 2, ["t_00000002"])

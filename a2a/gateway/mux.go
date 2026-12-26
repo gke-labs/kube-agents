@@ -311,6 +311,20 @@ func (m *MultiAdapter) PostTerminal(conversation string, t ConsoleTerminal) erro
 	return poster.PostTerminal(conversation, t)
 }
 
+// PostRefusal goes to the backend that owns the conversation
+// (ConsoleRefusalPoster); one that does not implement it takes a plain
+// notice, as every backend but the console posts one.
+func (m *MultiAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return "", err
+	}
+	if p, ok := a.(ConsoleRefusalPoster); ok {
+		return p.PostRefusal(conversation, text, replySubject, inReplyTo)
+	}
+	return a.Post(conversation, text)
+}
+
 // ShowsTaskStatus answers for the backend that owns the conversation
 // (StatusShower); one that does not implement it keeps the rolling line.
 func (m *MultiAdapter) ShowsTaskStatus(conversation string) bool {
@@ -423,6 +437,28 @@ func (m *MultiAdapter) TaskStarted(conversation, taskID string) {
 	}
 }
 
+// ObservesHandOffs and TaskHandedOff go to the backend that owns the
+// conversation's prefix, when it is a HandOffObserver; one that isn't
+// takes no mark, as it would alone.
+func (m *MultiAdapter) ObservesHandOffs(conversation string) bool {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return false
+	}
+	observer, ok := a.(HandOffObserver)
+	return ok && observer.ObservesHandOffs(conversation)
+}
+
+func (m *MultiAdapter) TaskHandedOff(conversation, taskID string) {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return
+	}
+	if observer, ok := a.(HandOffObserver); ok {
+		observer.TaskHandedOff(conversation, taskID)
+	}
+}
+
 func (m *MultiAdapter) TaskTerminal(conversation, taskID string, state lib.TaskState, source TerminalSource, reason string) {
 	if observer, ok := m.observerFor(conversation); ok {
 		observer.TaskTerminal(conversation, taskID, state, source, reason)
@@ -491,4 +527,17 @@ func (m *MultiAdapter) SetFeedbackRecorder(r FeedbackRecorder) {
 			sink.SetFeedbackRecorder(r)
 		}
 	}
+}
+
+// PostTurnEnd goes to the backend that owns the conversation, when it ends
+// console turns (ConsoleTurnEnder); any other backend has nothing to end.
+func (m *MultiAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return err
+	}
+	if e, ok := a.(ConsoleTurnEnder); ok {
+		return e.PostTurnEnd(conversation, inReplyTo, replySubject, onOut)
+	}
+	return nil
 }

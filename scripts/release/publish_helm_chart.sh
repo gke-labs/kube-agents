@@ -137,7 +137,7 @@ publish_chart_to_registry() {
       sign_target="${chart_tag_ref}"
     fi
     echo "🛡️ Signing Helm chart with Cosign (${sign_target})..."
-    if ! cosign sign --yes "${sign_target}"; then
+    if ! cosign_with_retry sign --yes "${sign_target}"; then
       echo "❌ ERROR: Failed to sign Helm chart ${sign_target} with cosign!" >&2
       return 1
     fi

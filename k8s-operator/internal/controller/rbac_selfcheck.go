@@ -132,7 +132,7 @@ const (
 )
 
 // requiredPermission is one rule the controller needs, in the shape the
-// +kubebuilder:rbac markers above Reconcile declare it.
+// +kubebuilder:rbac markers in this package declare it.
 type requiredPermission struct {
 	Group     string
 	Resources []string
@@ -173,7 +173,7 @@ var (
 	rbacSecretsWatchLabel = describePermission("watch", "", "secrets")
 )
 
-// requiredPermissions mirrors the +kubebuilder:rbac markers above Reconcile,
+// requiredPermissions mirrors the +kubebuilder:rbac markers in this package,
 // which controller-gen turns into config/rbac/role.yaml. The markers are
 // comments and role.yaml is not in the binary, so this is a second copy by
 // necessity; TestRequiredPermissionsMatchTheGeneratedRole parses role.yaml and
@@ -216,6 +216,12 @@ var requiredPermissions = []requiredPermission{
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules"}, Verbs: rbacReadVerbs},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules"}, Verbs: agentScheduleWriteVerbs, Namespaced: true},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules/status"}, Verbs: []string{"get", "update"}},
+	// schedulerunners: the PlatformAgent reconciler writes each namespace's
+	// list of gateways the creator policy lets run a schedule now, and the
+	// AgentSchedule reconciler reads it (schedule_runners.go, #9233). The
+	// operator alone writes the kind: no aggregated role grants it.
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"schedulerunners"}, Verbs: rbacReadVerbs},
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"schedulerunners"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	// Every rendered kind is two tuples: the reads cluster-wide, for the
 	// informers and for escalation prevention, and the writes namespaced, in
 	// the Role document (the markers carry `namespace=`), which both install
@@ -230,6 +236,10 @@ var requiredPermissions = []requiredPermission{
 	{Group: "", Resources: []string{"serviceaccounts", "persistentvolumeclaims", "configmaps", "services", "pods"}, Verbs: rbacReadVerbs},
 	{Group: "", Resources: []string{"serviceaccounts", "persistentvolumeclaims", "configmaps", "services", "pods"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	{Group: "", Resources: []string{"namespaces", "nodes", "persistentvolumes", "limitranges", "endpoints", "pods/log"}, Verbs: rbacReadVerbs},
+	// pods/eviction create: restartProxyProfileMapStraggler evicts a proxy
+	// replica still on an older profile map, so the proxy's
+	// PodDisruptionBudget applies. Namespaced, like the other pod writes.
+	{Group: "", Resources: []string{"pods/eviction"}, Verbs: []string{"create"}, Namespaced: true},
 	// events: read with the rest, plus create and patch for the Recorder's
 	// Events on the PlatformAgent, in its namespace. On an install whose
 	// RBAC predates the recorder this is the shortfall the self-check names.
@@ -277,6 +287,16 @@ var requiredPermissions = []requiredPermission{
 	// name before a user schedule is admitted (creatorPolicyInPlace).
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: agentScheduleCreatorPolicyName},
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: agentScheduleCreatorPolicyName},
+	// The AgentSchedule provenance admission policy and its binding, read by
+	// name before a migrated schedule is admitted and for the PlatformAgent's
+	// ProvenancePolicy condition (provenancePolicyInPlace).
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: agentScheduleProvenancePolicyName},
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: agentScheduleProvenancePolicyName},
+	// The unattended writes admission policy and its binding, read by name
+	// at each pass for the operator's record of
+	// spec.schedules.unattendedWrites (readUnattendedWritesPolicy).
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: unattendedWritesPolicyName},
+	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: unattendedWritesPolicyName},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacReadVerbs},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	{Group: "node.k8s.io", Resources: []string{"runtimeclasses"}, Verbs: rbacReadVerbs},
@@ -713,6 +733,23 @@ func TierAccessDenied(c *RBACChecker) []string {
 // (agentScheduleWriteVerbs, on the namespaced Role) don't, so an older Role that lacks them
 // keeps the schedule controller running, and the renderer reports the
 // refusal itself (reconcileBuiltinSchedules).
+// ScheduleRunnersReadDenied is the read verbs on schedulerunners the
+// operator's role lacks: with any of them missing the ScheduleRunners watch
+// would never sync, so it isn't registered.
+func ScheduleRunnersReadDenied(c *RBACChecker) []string {
+	denied := c.Denied()
+	if len(denied) == 0 {
+		return nil
+	}
+	var out []string
+	for _, tuple := range flattenRequiredPermissions() {
+		if tuple.resource == "schedulerunners" && slices.Contains(rbacReadVerbs, tuple.verb) && slices.Contains(denied, tuple.label) {
+			out = append(out, tuple.label)
+		}
+	}
+	return out
+}
+
 func AgentScheduleAccessDenied(c *RBACChecker) []string {
 	denied := c.Denied()
 	if len(denied) == 0 {

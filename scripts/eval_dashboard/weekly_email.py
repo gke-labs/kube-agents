@@ -174,7 +174,7 @@ STATES_CLOSED = ["CLOSED"]
 ISSUES_SEARCH_URL = "https://github.com/{repo}/issues?q={query}"
 BUG_QUERY = "is:issue is:open label:{label} label:{domain_label}"
 # The robot, from the published docs site (docs/site/public/agent-icon.png).
-DOCS_SITE_URL = "https://gke-labs.github.io/kube-agents"
+DOCS_SITE_URL = "https://kubeagents.dev"
 ROBOT_URL = f"{DOCS_SITE_URL}/agent-icon.png"
 # A link a mail client keeps whole: https, a host, and only characters RFC
 # 3986 allows in a URL, with every % starting an escape.

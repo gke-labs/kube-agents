@@ -2,7 +2,6 @@ package authcallout
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 // The measurement the whole of claim narrowing rests on, taken against a real
@@ -48,16 +46,7 @@ type podClaimHarness struct {
 
 func startPodClaimHarness(t *testing.T) *podClaimHarness {
 	t.Helper()
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Skip("KUBEBUILDER_ASSETS is unset; run with the envtest binaries (make -C k8s-operator setup-envtest)")
-	}
-
-	env := &envtest.Environment{}
-	cfg, err := env.Start()
-	if err != nil {
-		t.Fatalf("starting the API server: %v", err)
-	}
-	t.Cleanup(func() { _ = env.Stop() })
+	cfg := startEnvtest(t)
 
 	admin, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
@@ -142,6 +131,7 @@ func (h *podClaimHarness) mintPodToken(t *testing.T, pod *corev1.Pod) string {
 // The claim itself. If this fails, session.go's entire derivation is built on a
 // field the API server does not send, and no amount of grant enumeration helps.
 func TestLiveAPodBoundTokenCarriesThePodClaim(t *testing.T) {
+	t.Parallel()
 	h := startPodClaimHarness(t)
 	pod := h.createPod(t, "chat-otter-1a2b")
 
@@ -176,6 +166,7 @@ func TestLiveAPodBoundTokenCarriesThePodClaim(t *testing.T) {
 // carries no pod at all. Without this, "no pod claim" could equally mean "this
 // build does not read the field".
 func TestLiveATokenBoundToNoPodCarriesNoPodClaim(t *testing.T) {
+	t.Parallel()
 	h := startPodClaimHarness(t)
 
 	tr, err := h.k8s.CoreV1().ServiceAccounts(h.namespace).CreateToken(context.Background(), sessionSAName,
@@ -202,6 +193,7 @@ func TestLiveATokenBoundToNoPodCarriesNoPodClaim(t *testing.T) {
 // naming the right pod with the wrong UID is refused at mint. This is what
 // makes a pod name unforgeable rather than merely attested.
 func TestLiveAPodBoundTokenWithAMismatchedUIDIsRefusedAtMint(t *testing.T) {
+	t.Parallel()
 	h := startPodClaimHarness(t)
 	pod := h.createPod(t, "chat-badger-9f9f")
 
@@ -225,6 +217,7 @@ func TestLiveAPodBoundTokenWithAMismatchedUIDIsRefusedAtMint(t *testing.T) {
 // server caches successful authentications briefly, so the refusal is not
 // instant; this measures the window rather than asserting it away.
 func TestLiveDeletingThePodStopsItsTokenAuthenticating(t *testing.T) {
+	t.Parallel()
 	h := startPodClaimHarness(t)
 	pod := h.createPod(t, "chat-heron-3c3c")
 	token := h.mintPodToken(t, pod)
@@ -273,6 +266,7 @@ func TestLiveDeletingThePodStopsItsTokenAuthenticating(t *testing.T) {
 // That is the chain #1270 is closed by. If any link fakes the previous one, the
 // demonstration is of the fake.
 func TestLiveASessionPodGetsGrantsDerivedFromItsOwnPodAndNoOthers(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 	const (
 		mine   = "chat-otter-1a2b"
@@ -333,6 +327,7 @@ func TestLiveASessionPodGetsGrantsDerivedFromItsOwnPodAndNoOthers(t *testing.T) 
 // credential out of it without binding it to a pod, and binding it to a pod is
 // what names the grants.
 func TestLiveASessionTokenWithNoPodBindingIsRefusedByTheRealCallout(t *testing.T) {
+	t.Parallel()
 	h := startLiveHarness(t)
 
 	unbound := h.mintToken(t, sessionSAName, busAudience)

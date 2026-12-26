@@ -1,0 +1,347 @@
+{
+  "audit_id": "compliance-audit",
+  "coverage_gaps": [
+    "declared intent: 4 posture finding(s) withheld (netpol-missing on prod-us-east/payments/Namespace/minor-one, netpol-missing on prod-us-east/payments/Namespace/crit-one, netpol-missing on prod-us-east/payments/Namespace/major-one, netpol-missing on prod-us-east/payments/Namespace/crit-two) \u2014 repositories not searched: acme/gitops"
+  ],
+  "current_ids": [],
+  "declared": 0,
+  "delta_known": true,
+  "document": {
+    "audit": "compliance-audit",
+    "declared_intent_searched": [
+      "acme/fleet@0123456789abcdef0123456789abcdef01234567"
+    ],
+    "findings": [],
+    "postures_withheld": {
+      "findings": [
+        {
+          "check": "netpol-missing",
+          "cluster": "prod-us-east",
+          "evidence": {
+            "command": "kubectl get networkpolicy -n payments",
+            "excerpt": "No resources found in payments namespace."
+          },
+          "id": "netpol-missing.prod-us-east.payments.namespace-minor-one",
+          "impact": "All pod-to-pod traffic in payments is unrestricted.",
+          "namespace": "payments",
+          "object": "Namespace/minor-one",
+          "recommendation": {
+            "action": "Apply a default-deny NetworkPolicy to the payments namespace.",
+            "rationale": "Namespace-scoped default-deny is the smallest change that closes east-west exposure; a mesh AuthorizationPolicy would only cover injected pods.",
+            "risk": "Unlabelled cross-namespace traffic into payments breaks on apply. Check current flows first."
+          },
+          "remediation": {
+            "kind": "manifest",
+            "note": "Apply a default-deny NetworkPolicy.",
+            "path": "clusters/prod-us-east/payments-netpol.yaml"
+          },
+          "severity": "minor",
+          "title": "Minor one"
+        },
+        {
+          "check": "netpol-missing",
+          "cluster": "prod-us-east",
+          "evidence": {
+            "command": "kubectl get networkpolicy -n payments",
+            "excerpt": "No resources found in payments namespace."
+          },
+          "id": "netpol-missing.prod-us-east.payments.namespace-crit-one",
+          "impact": "All pod-to-pod traffic in payments is unrestricted.",
+          "namespace": "payments",
+          "object": "Namespace/crit-one",
+          "recommendation": {
+            "action": "Apply a default-deny NetworkPolicy to the payments namespace.",
+            "rationale": "Namespace-scoped default-deny is the smallest change that closes east-west exposure; a mesh AuthorizationPolicy would only cover injected pods.",
+            "risk": "Unlabelled cross-namespace traffic into payments breaks on apply. Check current flows first."
+          },
+          "remediation": {
+            "kind": "manifest",
+            "note": "Apply a default-deny NetworkPolicy.",
+            "path": "clusters/prod-us-east/payments-netpol.yaml"
+          },
+          "severity": "critical",
+          "title": "Crit one"
+        },
+        {
+          "check": "netpol-missing",
+          "cluster": "prod-us-east",
+          "evidence": {
+            "command": "kubectl get networkpolicy -n payments",
+            "excerpt": "No resources found in payments namespace."
+          },
+          "id": "netpol-missing.prod-us-east.payments.namespace-major-one",
+          "impact": "All pod-to-pod traffic in payments is unrestricted.",
+          "namespace": "payments",
+          "object": "Namespace/major-one",
+          "recommendation": {
+            "action": "Apply a default-deny NetworkPolicy to the payments namespace.",
+            "rationale": "Namespace-scoped default-deny is the smallest change that closes east-west exposure; a mesh AuthorizationPolicy would only cover injected pods.",
+            "risk": "Unlabelled cross-namespace traffic into payments breaks on apply. Check current flows first."
+          },
+          "remediation": {
+            "kind": "manifest",
+            "note": "Apply a default-deny NetworkPolicy.",
+            "path": "clusters/prod-us-east/payments-netpol.yaml"
+          },
+          "severity": "major",
+          "title": "Major one"
+        },
+        {
+          "check": "netpol-missing",
+          "cluster": "prod-us-east",
+          "evidence": {
+            "command": "kubectl get networkpolicy -n payments",
+            "excerpt": "No resources found in payments namespace."
+          },
+          "id": "netpol-missing.prod-us-east.payments.namespace-crit-two",
+          "impact": "All pod-to-pod traffic in payments is unrestricted.",
+          "namespace": "payments",
+          "object": "Namespace/crit-two",
+          "recommendation": {
+            "action": "Apply a default-deny NetworkPolicy to the payments namespace.",
+            "rationale": "Namespace-scoped default-deny is the smallest change that closes east-west exposure; a mesh AuthorizationPolicy would only cover injected pods.",
+            "risk": "Unlabelled cross-namespace traffic into payments breaks on apply. Check current flows first."
+          },
+          "remediation": {
+            "kind": "manifest",
+            "note": "Apply a default-deny NetworkPolicy.",
+            "path": "clusters/prod-us-east/payments-netpol.yaml"
+          },
+          "severity": "critical",
+          "title": "Crit two"
+        }
+      ],
+      "run_record": true,
+      "unsearched": [
+        "acme/gitops"
+      ]
+    },
+    "scope": {
+      "clusters": [
+        {
+          "checks_run": [
+            {
+              "check": "privileged-container",
+              "command": "kubectl --context prod-us-east get privileged-container --all-namespaces -o json"
+            },
+            {
+              "check": "host-namespace",
+              "command": "kubectl --context prod-us-east get host-namespace --all-namespaces -o json"
+            },
+            {
+              "check": "hostpath-mount",
+              "command": "kubectl --context prod-us-east get hostpath-mount --all-namespaces -o json"
+            },
+            {
+              "check": "cluster-admin-binding",
+              "command": "kubectl --context prod-us-east get cluster-admin-binding --all-namespaces -o json"
+            },
+            {
+              "check": "wildcard-rbac",
+              "command": "kubectl --context prod-us-east get wildcard-rbac --all-namespaces -o json"
+            },
+            {
+              "check": "netpol-missing",
+              "command": "kubectl --context prod-us-east get netpol-missing --all-namespaces -o json"
+            },
+            {
+              "check": "default-sa-automount",
+              "command": "kubectl --context prod-us-east get default-sa-automount --all-namespaces -o json"
+            },
+            {
+              "check": "workload-identity-off",
+              "command": "kubectl --context prod-us-east get workload-identity-off --all-namespaces -o json"
+            },
+            {
+              "check": "legacy-metadata",
+              "command": "kubectl --context prod-us-east get legacy-metadata --all-namespaces -o json"
+            },
+            {
+              "check": "public-control-plane",
+              "command": "kubectl --context prod-us-east get public-control-plane --all-namespaces -o json"
+            },
+            {
+              "check": "podsecurity-gaps",
+              "command": "kubectl --context prod-us-east get podsecurity-gaps --all-namespaces -o json"
+            },
+            {
+              "check": "kcc-object-wedged",
+              "command": "kubectl --context prod-us-east get kcc-object-wedged --all-namespaces -o json"
+            },
+            {
+              "check": "image-floating-tag",
+              "command": "kubectl --context prod-us-east get image-floating-tag --all-namespaces -o json"
+            },
+            {
+              "check": "unbound-sa-automount",
+              "command": "kubectl --context prod-us-east get unbound-sa-automount --all-namespaces -o json"
+            },
+            {
+              "check": "lb-world-open",
+              "command": "kubectl --context prod-us-east get lb-world-open --all-namespaces -o json"
+            },
+            {
+              "check": "anonymous-rbac-binding",
+              "command": "kubectl --context prod-us-east get anonymous-rbac-binding --all-namespaces -o json"
+            },
+            {
+              "check": "configsync-reconciler-stalled",
+              "command": "kubectl --context prod-us-east get configsync-reconciler-stalled --all-namespaces -o json"
+            },
+            {
+              "check": "webhook-backend-unreachable",
+              "command": "kubectl --context prod-us-east get webhook-backend-unreachable --all-namespaces -o json"
+            },
+            {
+              "check": "serviceentry-host-collision",
+              "command": "kubectl --context prod-us-east get serviceentry-host-collision --all-namespaces -o json"
+            },
+            {
+              "check": "webhook-ca-bundle-expired",
+              "command": "kubectl --context prod-us-east get webhook-ca-bundle-expired --all-namespaces -o json"
+            },
+            {
+              "check": "wi-gsa-iam-binding-unverifiable",
+              "command": "kubectl --context prod-us-east get wi-gsa-iam-binding-unverifiable --all-namespaces -o json"
+            },
+            {
+              "check": "kcc-kubelet-cfs-quota-drift",
+              "command": "kubectl --context prod-us-east get kcc-kubelet-cfs-quota-drift --all-namespaces -o json"
+            }
+          ],
+          "location": "us-east1",
+          "name": "prod-us-east",
+          "project": "acme-prod"
+        },
+        {
+          "checks_run": [
+            {
+              "check": "privileged-container",
+              "command": "kubectl --context stage-eu get privileged-container --all-namespaces -o json"
+            },
+            {
+              "check": "host-namespace",
+              "command": "kubectl --context stage-eu get host-namespace --all-namespaces -o json"
+            },
+            {
+              "check": "hostpath-mount",
+              "command": "kubectl --context stage-eu get hostpath-mount --all-namespaces -o json"
+            },
+            {
+              "check": "cluster-admin-binding",
+              "command": "kubectl --context stage-eu get cluster-admin-binding --all-namespaces -o json"
+            },
+            {
+              "check": "wildcard-rbac",
+              "command": "kubectl --context stage-eu get wildcard-rbac --all-namespaces -o json"
+            },
+            {
+              "check": "netpol-missing",
+              "command": "kubectl --context stage-eu get netpol-missing --all-namespaces -o json"
+            },
+            {
+              "check": "default-sa-automount",
+              "command": "kubectl --context stage-eu get default-sa-automount --all-namespaces -o json"
+            },
+            {
+              "check": "workload-identity-off",
+              "command": "kubectl --context stage-eu get workload-identity-off --all-namespaces -o json"
+            },
+            {
+              "check": "legacy-metadata",
+              "command": "kubectl --context stage-eu get legacy-metadata --all-namespaces -o json"
+            },
+            {
+              "check": "public-control-plane",
+              "command": "kubectl --context stage-eu get public-control-plane --all-namespaces -o json"
+            },
+            {
+              "check": "podsecurity-gaps",
+              "command": "kubectl --context stage-eu get podsecurity-gaps --all-namespaces -o json"
+            },
+            {
+              "check": "kcc-object-wedged",
+              "command": "kubectl --context stage-eu get kcc-object-wedged --all-namespaces -o json"
+            },
+            {
+              "check": "image-floating-tag",
+              "command": "kubectl --context stage-eu get image-floating-tag --all-namespaces -o json"
+            },
+            {
+              "check": "unbound-sa-automount",
+              "command": "kubectl --context stage-eu get unbound-sa-automount --all-namespaces -o json"
+            },
+            {
+              "check": "lb-world-open",
+              "command": "kubectl --context stage-eu get lb-world-open --all-namespaces -o json"
+            },
+            {
+              "check": "anonymous-rbac-binding",
+              "command": "kubectl --context stage-eu get anonymous-rbac-binding --all-namespaces -o json"
+            },
+            {
+              "check": "configsync-reconciler-stalled",
+              "command": "kubectl --context stage-eu get configsync-reconciler-stalled --all-namespaces -o json"
+            },
+            {
+              "check": "webhook-backend-unreachable",
+              "command": "kubectl --context stage-eu get webhook-backend-unreachable --all-namespaces -o json"
+            },
+            {
+              "check": "serviceentry-host-collision",
+              "command": "kubectl --context stage-eu get serviceentry-host-collision --all-namespaces -o json"
+            },
+            {
+              "check": "webhook-ca-bundle-expired",
+              "command": "kubectl --context stage-eu get webhook-ca-bundle-expired --all-namespaces -o json"
+            },
+            {
+              "check": "wi-gsa-iam-binding-unverifiable",
+              "command": "kubectl --context stage-eu get wi-gsa-iam-binding-unverifiable --all-namespaces -o json"
+            },
+            {
+              "check": "kcc-kubelet-cfs-quota-drift",
+              "command": "kubectl --context stage-eu get kcc-kubelet-cfs-quota-drift --all-namespaces -o json"
+            }
+          ],
+          "location": "europe-west1",
+          "name": "stage-eu",
+          "project": "acme-stage"
+        }
+      ],
+      "skipped": []
+    }
+  },
+  "finished_at": "2026-12-11T06:38:42.263047+00:00",
+  "id_scheme": 6,
+  "inspect_s": 0.0,
+  "issue_number": null,
+  "issue_url": null,
+  "ledger_body": "",
+  "ledger_held_open": false,
+  "new_ids": [],
+  "partial": true,
+  "prs_closed": [],
+  "prs_opened": [],
+  "prs_still_open": [],
+  "publish_s": 0.0,
+  "repo": "acme/gitops",
+  "resolved_ids": [],
+  "scheduled": true,
+  "scheduled_coverage_gaps": [
+    "declared intent: 4 posture finding(s) withheld (netpol-missing on prod-us-east/payments/Namespace/minor-one, netpol-missing on prod-us-east/payments/Namespace/crit-one, netpol-missing on prod-us-east/payments/Namespace/major-one, netpol-missing on prod-us-east/payments/Namespace/crit-two) \u2014 repositories not searched: acme/gitops"
+  ],
+  "scheduled_noted_ids": [],
+  "scheduled_published_ids": [],
+  "scheduled_reported_under_gap": [],
+  "shadow": true,
+  "shadow_stream": "compliance-audit-canary",
+  "shadow_summary": "Security & RBAC Posture Audit: no findings.\nCoverage is incomplete: declared intent: 4 posture finding(s) withheld (netpol-missing on prod-us-east/payments/Namespace/minor-one, netpol-missing on prod-us-east/payments/Namespace/crit-one, netpol-missing on prod-us-east/payments/Namespace/major-one, netpol-missing on prod-us-east/payments/Namespace/crit-two) \u2014 repositories not searched: acme/gitops\nNo GitOps repository is connected, so no ledger issue or fix pull requests were opened.",
+  "silent_ok": false,
+  "started_at": "2026-12-11T06:38:42+00:00",
+  "status": "NO_FORGE",
+  "unaccounted": [],
+  "uncorroborated_findings": [],
+  "unpublished_candidates": [],
+  "wholly_unpublished_checks": []
+}

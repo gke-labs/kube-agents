@@ -111,13 +111,17 @@ PRESENTER_FILES = ("slack_presenter.py", "slack_moments.py")
 def change(tmp_path):
     """A repository whose HEAD edits the grader and the cases on top of a base.
 
-    Base: grader.py says "main", cases `kept` and `gone`, and the presenter
-    files say "main". Change: grader.py says "change", `kept` edited, `gone`
-    deleted, `added` new, and the presenter files say "change".
+    Base: grader.py says "main", cases `kept` and `gone`, the presenter files
+    say "main", uv.lock says "# main" and .python-version 3.13. Change:
+    grader.py says "change", `kept` edited, `gone` deleted, `added` new, the
+    presenter files say "change", uv.lock says "# change" and .python-version
+    3.14.
     """
     repo = tmp_path / "repo"
     _write(repo / "hack" / ".keep", "")
     _write(repo / "bench" / "kube_agents_bench" / "grader.py", "main\n")
+    _write(repo / "bench" / "uv.lock", "# main\n")
+    _write(repo / "bench" / ".python-version", "3.13\n")
     _write(repo / "bench" / "tasks" / "kept" / "task.yaml", "id: kept  # main\n")
     _write(repo / "bench" / "tasks" / "gone" / "task.yaml", "id: gone\n")
     _write(repo / "bench" / "tf" / "fleet" / "fixtures.json", '{"catalog": "main"}\n')
@@ -128,6 +132,8 @@ def change(tmp_path):
     _git(repo, "commit", "-qm", "base")
     base = _git(repo, "rev-parse", "HEAD")
     _write(repo / "bench" / "kube_agents_bench" / "grader.py", "change\n")
+    _write(repo / "bench" / "uv.lock", "# change\n")
+    _write(repo / "bench" / ".python-version", "3.14\n")
     _write(repo / "bench" / "tasks" / "kept" / "task.yaml", "id: kept  # change\n")
     shutil.rmtree(repo / "bench" / "tasks" / "gone")
     _write(repo / "bench" / "tasks" / "added" / "task.yaml", "id: added\n")
@@ -153,6 +159,9 @@ def test_the_grader_comes_from_the_base_and_the_cases_from_the_change(change, tm
     bench = out / "bench"
     # The change's grader edit is ignored.
     assert (bench / "kube_agents_bench" / "grader.py").read_text(encoding="utf-8") == "main\n"
+    # So are its lock and its Python pin: they reach a smoke run once the change merges.
+    assert (bench / "uv.lock").read_text(encoding="utf-8") == "# main\n"
+    assert (bench / ".python-version").read_text(encoding="utf-8") == "3.13\n"
     # Its cases are taken whole: edited, added, and deleted.
     assert (bench / "tasks" / "kept" / "task.yaml").read_text(encoding="utf-8") == "id: kept  # change\n"
     assert (bench / "tasks" / "added" / "task.yaml").is_file()

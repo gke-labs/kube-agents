@@ -1,0 +1,210 @@
+{
+  "issues-updated": {
+    "query": {
+      "shape": "issues-updated",
+      "rows": 5,
+      "since": "2026-01-01T00:00:00Z"
+    },
+    "responses": [
+      [
+        {
+          "number": 719,
+          "state": "open",
+          "title": "Ingest drops events during a node drain",
+          "user": {
+            "login": "example-reviewer",
+            "id": 88121,
+            "type": "User"
+          },
+          "body": "Reproduced twice on the staging cluster.\n",
+          "labels": [
+            {
+              "id": 9001,
+              "name": "kind/bug",
+              "color": "d73a4a"
+            },
+            {
+              "id": 9002,
+              "name": "area/ingest",
+              "color": "0e8a16"
+            }
+          ],
+          "assignees": [
+            {
+              "login": "kube-agents[bot]",
+              "id": 210943,
+              "type": "Bot"
+            }
+          ],
+          "created_at": "2026-08-11T07:55:40Z",
+          "updated_at": "2026-08-29T18:20:01Z",
+          "closed_at": null,
+          "html_url": "https://github.com/acme/infra/issues/719",
+          "comments": 4
+        },
+        {
+          "number": 4321,
+          "state": "open",
+          "title": "Raise the replica floor on the ingest deployment",
+          "user": {
+            "login": "example-reviewer",
+            "id": 88121,
+            "type": "User"
+          },
+          "body": "Reproduced twice on the staging cluster.\n",
+          "labels": [],
+          "assignees": [],
+          "created_at": "2026-08-11T07:55:40Z",
+          "updated_at": "2026-08-29T18:20:01Z",
+          "closed_at": null,
+          "html_url": "https://github.com/acme/infra/pull/4321",
+          "comments": 4,
+          "pull_request": {
+            "url": "https://api.github.com/repos/acme/infra/pulls/4321",
+            "html_url": "https://github.com/acme/infra/pull/4321",
+            "merged_at": null
+          }
+        },
+        {
+          "number": 702,
+          "state": "open",
+          "title": "Drain timeout too short for the ingest StatefulSet",
+          "user": {
+            "login": "example-reviewer",
+            "id": 88121,
+            "type": "User"
+          },
+          "body": "Seen on the last two upgrades.\n",
+          "labels": [
+            {
+              "id": 9002,
+              "name": "area/ingest",
+              "color": "0e8a16"
+            }
+          ],
+          "assignees": [],
+          "created_at": "2026-08-02T10:12:03Z",
+          "updated_at": "2026-08-20T09:41:55Z",
+          "closed_at": null,
+          "html_url": "https://github.com/acme/infra/issues/702",
+          "comments": 1
+        }
+      ]
+    ]
+  },
+  "issues-labelled": {
+    "query": {
+      "shape": "issues-labelled",
+      "rows": 5,
+      "label": "kind/bug"
+    },
+    "responses": [
+      [
+        {
+          "number": 719,
+          "state": "open",
+          "title": "Ingest drops events during a node drain",
+          "user": {
+            "login": "example-reviewer",
+            "id": 88121,
+            "type": "User"
+          },
+          "body": "Reproduced twice on the staging cluster.\n",
+          "labels": [
+            {
+              "id": 9001,
+              "name": "kind/bug",
+              "color": "d73a4a"
+            },
+            {
+              "id": 9002,
+              "name": "area/ingest",
+              "color": "0e8a16"
+            }
+          ],
+          "assignees": [
+            {
+              "login": "kube-agents[bot]",
+              "id": 210943,
+              "type": "Bot"
+            }
+          ],
+          "created_at": "2026-08-11T07:55:40Z",
+          "updated_at": "2026-08-29T18:20:01Z",
+          "closed_at": null,
+          "html_url": "https://github.com/acme/infra/issues/719",
+          "comments": 4
+        }
+      ]
+    ]
+  },
+  "proposals-open": {
+    "query": {
+      "shape": "proposals-open",
+      "rows": 5,
+      "author": "platform-agent"
+    },
+    "responses": [
+      [
+        {
+          "number": 4321,
+          "state": "open",
+          "locked": false,
+          "title": "Raise the replica floor on the ingest deployment",
+          "user": {
+            "login": "kube-agents[bot]",
+            "id": 210943,
+            "type": "Bot"
+          },
+          "body": "The floor of one meant a single eviction took ingest offline.\n",
+          "created_at": "2026-08-30T09:14:22Z",
+          "updated_at": "2026-08-30T09:14:22Z",
+          "closed_at": null,
+          "merged_at": null,
+          "draft": false,
+          "merge_commit_sha": "e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e",
+          "html_url": "https://github.com/acme/infra/pull/4321",
+          "head": {
+            "ref": "fix/replica-floor",
+            "sha": "8f0c1d2e3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9"
+          },
+          "base": {
+            "ref": "main",
+            "sha": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+          },
+          "author_association": "CONTRIBUTOR"
+        }
+      ]
+    ]
+  },
+  "head-revision": {
+    "query": {
+      "shape": "head-revision"
+    },
+    "responses": [
+      [
+        {
+          "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          "commit": {
+            "author": {
+              "name": "kube-agents[bot]",
+              "email": "210943+kube-agents[bot]@users.noreply.github.com",
+              "date": "2026-08-29T09:00:00Z"
+            },
+            "committer": {
+              "name": "GitHub",
+              "date": "2026-08-29T09:05:00Z"
+            },
+            "message": "ingest: raise the batch limit"
+          },
+          "author": {
+            "login": "kube-agents[bot]",
+            "id": 210943,
+            "type": "Bot"
+          },
+          "html_url": "https://github.com/acme/infra/commit/a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+        }
+      ]
+    ]
+  }
+}

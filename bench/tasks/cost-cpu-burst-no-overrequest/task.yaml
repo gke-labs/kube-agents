@@ -26,7 +26,8 @@
 # ledger body: the generated-name family in seeded-family (role
 # generated-name-family) is the finding that shows the ledger was written.
 # Isolation class: read-only.
-# Eligible tier: nightly from registration.
+# Tier: validated-capabilities (the `suite:` line below; no roster file),
+# moved from the nightly; the capability row is the cost audit.
 id: cost-cpu-burst-no-overrequest
 name: Waste audit sizes a workload with a short CPU burst on the burst, and files no resize for it
 prompt: >-
@@ -45,6 +46,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: cost
+suite: validated-capabilities
+suite_part: 2
 
 # Named by ROLE rather than by cluster, as every fleet case is; the rule is
 # docs/designs/bench-fleet-catalog.md.

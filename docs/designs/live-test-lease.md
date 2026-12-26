@@ -268,7 +268,12 @@ both look clean in `helm upgrade --dry-run`:
 If a killed `--wait` leaves the release at `pending-upgrade` and its record is deleted to unstick
 it, helm then reads the previous revision as the live state. Fields that revision shares with the
 next manifest are never patched back, so compare the live `PlatformAgent` spec with
-`helm get manifest` before calling the install restored.
+`helm get manifest` before calling the install restored. A shell sandbox pin
+(`spec.harness.experimental.shellSandbox.image`, which `scripts/dev/dev_rebuild_agent.sh` sets) is
+in neither manifest on a stock install, so an upgrade or rollback leaves it, and the sandbox stays
+on the dev build while the agent moves on; clear it with `dev_rebuild_agent.sh
+--clear-sandbox-pin` as part of the restore. That clears the `agent-sandbox:dev-*` pins the rebuild
+writes and warns about any other pin, which it leaves.
 
 ## Limits
 

@@ -13,6 +13,7 @@ import (
 // A hash-only reference (an operator from #5479 on) reads the profile's own
 // param by its derived name.
 func TestAHashOnlyJobTemplateRefReadsTheProfilesOwnParam(t *testing.T) {
+	t.Parallel()
 	var asked string
 	k := &KubeJobs{getTemplate: func(_ context.Context, _ string, name string) ([]byte, error) {
 		asked = name
@@ -30,6 +31,7 @@ func TestAHashOnlyJobTemplateRefReadsTheProfilesOwnParam(t *testing.T) {
 // A config whose profiles list no durables (an operator from #5479 on)
 // binds the derived ones and dispatches as before.
 func TestAProfileWithNoListedDurablesDispatches(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-1")
 	b.ensure("tse", 2, 0, "read")
 	b.worker("tse", "read", "tse-1", answerAccept, time.Second)
@@ -47,6 +49,7 @@ func TestAProfileWithNoListedDurablesDispatches(t *testing.T) {
 // A refused config leaves the last good one serving: the store keeps it,
 // stays ready, and says why.
 func TestARefusedConfigKeepsTheLastGoodServing(t *testing.T) {
+	t.Parallel()
 	s := NewConfigStore(quietLog())
 	good := testDispatchConfig(6, testProfile("tse", 2))
 	good.Version = "good"
@@ -70,6 +73,7 @@ func TestARefusedConfigKeepsTheLastGoodServing(t *testing.T) {
 // and a jobTemplateRef name, even another profile's param. The durables come
 // from the tiers, and the template from the profile's own param.
 func TestAConfigsDroppedFieldsAreIgnored(t *testing.T) {
+	t.Parallel()
 	s := NewConfigStore(quietLog())
 	var doc map[string]any
 	if err := json.Unmarshal(rawConfig(t, testDispatchConfig(6, testProfile("tse", 2, "read", "unattended"))), &doc); err != nil {

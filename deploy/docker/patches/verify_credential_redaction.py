@@ -285,6 +285,70 @@ for label, glued in (
 ):
     out = R.redact_sensitive_text(glued, force=True)
     check(f"a value after a key glued to a real-length ya29. token is masked: {label}", GLUED_VALUE not in out, out[-DETAIL_CHARS:])
+# A value after a glued key is masked wherever upstream alone masks it under
+# the whole key or under its last word: every prefix upstream's key-word
+# patterns name, before ``key`` or ``token``, joined and separated, three
+# letter cases, a short value and an opaque one, with and without a URL on
+# the line. Read from upstream's own patterns, so a prefix upstream adds fails
+# here until the glued step keeps it with the word. The token's body ends in a
+# letter, as a real one may: upstream's mask keeps the last characters of what
+# it masks, and a digit there would make upstream's own pass read a short
+# prefix as part of the key.
+GLUED_VALUES = ("SYNTHshort1", "SYNTHopaqueValue12345XYZ")
+GLUED_TAILS = (" y", " see https://example.invalid/ y")
+upstream_prefixes = set()
+for name in ("_KEY_KEYWORD_RE", "_STRONG_KEY_KEYWORD_RE"):
+    pattern = getattr(R, name, None)
+    found = re.match(r"\(\?:([a-z|]+)\)", pattern.pattern) if pattern is not None else None
+    check(f"upstream's {name} opens with a prefix group this check can read", found is not None, getattr(pattern, "pattern", "")[:DETAIL_CHARS])
+    if found:
+        upstream_prefixes.update(found.group(1).split("|"))
+
+
+def upstream_alone_masks(keys, value: str, tail: str) -> bool:
+    """True when upstream alone masks ``value`` under one of ``keys``, at a line's start or after a word."""
+    return any(value not in plain_upstream(f"{lead}{k}={value}{tail}", force=True) for k in keys for lead in ("", "x "))
+
+
+def glued_masks(key: str, value: str, tail: str) -> bool:
+    return value not in R.redact_sensitive_text(f"x ya29.SYNTHETICabcdefghij123x{key}={value}{tail}", force=True)
+
+
+ran = 0
+for prefix in sorted(upstream_prefixes):
+    for word in ("token", "key"):
+        for sep in ("_", "-", ""):
+            for plural in ("", "s"):
+                lower = f"{prefix}{sep}{word}{plural}"
+                for key in (lower, lower.upper(), f"{prefix}{sep}{word.capitalize()}{plural}"):
+                    for value in GLUED_VALUES:
+                        for tail in GLUED_TAILS:
+                            if not upstream_alone_masks((key, key[len(key) - len(word) - len(plural) :]), value, tail):
+                                continue
+                            ran += 1
+                            check(f"a value after a glued {key} is masked as upstream masks it alone ({len(value)} chars)", glued_masks(key, value, tail))
+check("the glued prefix cases ran (a stand-in that masked nothing would skip them all)", ran >= 300, str(ran))
+# The glued step cut a key with a prefix main's list didn't hold at the word
+# (#8828), so for those prefixes a value upstream masks under the word alone
+# stays masked, in any letter case and before any credential word: a prefix
+# the step keeps where upstream reads only the word fails here.
+PRE_8828_PREFIXES = {"access", "client", "api", "secret", "auth", "private"}
+ran = 0
+for prefix in sorted(upstream_prefixes - PRE_8828_PREFIXES):
+    half = len(prefix) // 2
+    spellings = {prefix, prefix.upper(), prefix.capitalize(), prefix[:half] + prefix[half:].upper(), prefix[:-1] + prefix[-1].upper()}
+    for word in ("token", "key", "password", "secret"):
+        for sep in ("_", "-", ""):
+            for spelled_prefix in sorted(spellings):
+                for spelled_word in (word, word.upper(), word.capitalize()):
+                    key = f"{spelled_prefix}{sep}{spelled_word}"
+                    for value in GLUED_VALUES:
+                        for tail in GLUED_TAILS:
+                            if not upstream_alone_masks((spelled_word,), value, tail):
+                                continue
+                            ran += 1
+                            check(f"a value after a glued {key} is masked as upstream masks it under the word ({len(value)} chars)", glued_masks(key, value, tail))
+check("the glued word cases ran", ran >= 300, str(ran))
 plain = f"token={GLUED_VALUE}"
 check(
     "a plain assignment is masked as plain upstream masks it",
@@ -516,6 +580,35 @@ with tempfile.TemporaryDirectory() as bad_home:
     bad_env.update({"HERMES_HOME": bad_home, "KUBE_AGENTS_REDACTION_CONFIG": str(bad_file), "KUBE_AGENTS_REDACTOR_MODULE": REDACTOR_MODULE})
     bad = subprocess.run([sys.executable, "-c", "import agent.redact"], capture_output=True, text=True, env=bad_env, cwd=os.getcwd(), timeout=CHILD_TIMEOUT_SECONDS)
 check("a rule file that does not parse stops the import", bad.returncode != 0 and "KUBE_AGENTS_REDACTION_CONFIG" in bad.stderr, bad.stderr[-TAIL_CHARS:])
+
+# The patched tools/mcp_tool_config.py: an MCP server's stderr, written by a
+# real child onto the handle upstream gives it, reaches mcp-stderr.log through
+# the real redactor. The key body is split over lines, as a server prints one.
+PEM_BODY = "MIIEv" + "Qk9" * 20
+MCP_STDERR_CHILD = """
+import os, stat, subprocess, sys, time
+from pathlib import Path
+from tools.mcp_tool_config import _get_mcp_stderr_log
+from hermes_constants import get_hermes_home
+fh = _get_mcp_stderr_log()
+print("handle fifo", stat.S_ISFIFO(os.fstat(fh.fileno()).st_mode))
+token, pem = sys.argv[1], sys.argv[2]
+child = ("import sys; w = sys.stderr.write; w('server token ' + sys.argv[1] + chr(10)); "
+         "w('-----BEGIN PRIVATE KEY-----' + chr(10) + sys.argv[2] + chr(10) + sys.argv[2] + chr(10) + '-----END PRIVATE KEY-----' + chr(10)); w('server done' + chr(10))")
+subprocess.run([sys.executable, "-c", child, token, pem], stderr=fh, check=True)
+log = get_hermes_home() / "logs" / "mcp-stderr.log"
+deadline = time.monotonic() + 10
+while "server done" not in log.read_text() and time.monotonic() < deadline:
+    time.sleep(0.05)
+print("log=" + log.read_text().replace(chr(10), "|"))
+"""
+with tempfile.TemporaryDirectory() as mcp_home:
+    mcp_out = run_child(MCP_STDERR_CHILD, TOKEN, PEM_BODY, env_extra={"HERMES_HOME": mcp_home})
+mcp_log = next((line for line in mcp_out.splitlines() if line.startswith("log=")), "")
+check("the MCP stderr handle is a pipe with a real descriptor", "handle fifo True" in mcp_out, mcp_out[-TAIL_CHARS:])
+check("mcp-stderr.log got the server's output", "server token" in mcp_log and "server done" in mcp_log, mcp_log[:DETAIL_CHARS])
+check("mcp-stderr.log holds no 20+ character ya29 run", mcp_log and not leaked(mcp_log), mcp_log[:DETAIL_CHARS])
+check("mcp-stderr.log holds no line of a private key", PEM_BODY not in mcp_log and "[REDACTED PRIVATE KEY]" in mcp_log, mcp_log[:DETAIL_CHARS])
 print()
 
 if FAILURES:

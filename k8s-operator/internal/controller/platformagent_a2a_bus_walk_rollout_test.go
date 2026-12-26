@@ -51,7 +51,7 @@ func TestABusReplicasChangeWaitsForTheBusRollToFinish(t *testing.T) {
 	recorder := record.NewFakeRecorder(16)
 	m.r.Recorder = recorder
 	m.agent.Status.BusMigration = nil
-	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.11")}
 	// A read found every server on the record; the StatefulSet still rolls.
 	m.r.busServersSettled.Store(m.agent.UID, true)
 	setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
@@ -84,7 +84,7 @@ func TestABusReplicasChangeWaitsForTheBusRollToFinish(t *testing.T) {
 // record are held earlier, as a walk under way.
 func TestABusReshapeIsRefusedWhileTheBusRollIsInFlight(t *testing.T) {
 	t.Setenv(operatorImageEnvVar, "registry.example/operator:v1")
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	rig.reconcile()
 	if rig.poller.r.a2aBusWalking(rig.agent()) {
 		t.Fatal("every server read on the record and the walk still reads as under way")
@@ -107,7 +107,7 @@ func TestABusReshapeIsRefusedWhileTheBusRollIsInFlight(t *testing.T) {
 func TestAStuckBusRollHoldsAndAnUnreadyServerOnASettledBusDoesnt(t *testing.T) {
 	t.Setenv(a2aNATSImageEnvVar, "")
 	m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
-	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.11")}
 	key := client.ObjectKeyFromObject(m.sts)
 	for _, c := range []struct {
 		name            string
@@ -171,7 +171,7 @@ func TestTheRollHoldIsOnlyForAWalkedBusAndAStartableRun(t *testing.T) {
 		setBusProvisionedCondition(m.agent, true, "provision-job", metav1.Now())
 		recorder := record.NewFakeRecorder(16)
 		m.r.Recorder = recorder
-		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.11")}
 		setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
 		if msg, _ := m.r.a2aBusRollInFlightForStart(context.Background(), m.agent, 3, 1); msg != "" {
 			t.Fatalf("a change that wouldn't start a run waits on the roll: %q", msg)
@@ -194,7 +194,7 @@ func TestTheRollHoldsEdges(t *testing.T) {
 	t.Run("no change asked", func(t *testing.T) {
 		m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
 		m.agent.Status.BusMigration = nil
-		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.11")}
 		setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
 		if msg, _ := m.r.a2aBusRollInFlightForStart(context.Background(), m.agent, 3, 3); msg != "" {
 			t.Fatalf("a change to the count the bus runs waits on the roll: %q", msg)
@@ -212,7 +212,7 @@ func TestTheRollHoldsEdges(t *testing.T) {
 	})
 	t.Run("unreadable StatefulSet", func(t *testing.T) {
 		m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
-		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.11")}
 		m.r.Client = interceptor.NewClient(m.cl.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*appsv1.StatefulSet); ok {
 				return errors.New("the API server is unavailable")
@@ -256,7 +256,7 @@ func TestARollRevertedToTheCurrentRevisionStillHolds(t *testing.T) {
 		}
 	}
 	t.Run("reverted mid-roll", func(t *testing.T) {
-		rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+		rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 		setPodRevision(t, rig, "test-agent-a2a-nats-0", "rev-a")
 		setPodRevision(t, rig, "test-agent-a2a-nats-1", "rev-b")
 		setPodRevision(t, rig, "test-agent-a2a-nats-2", "rev-b")
@@ -266,7 +266,7 @@ func TestARollRevertedToTheCurrentRevisionStillHolds(t *testing.T) {
 		}
 	})
 	t.Run("one pod missing on a settled revision", func(t *testing.T) {
-		rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+		rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 		setPodRevision(t, rig, "test-agent-a2a-nats-0", "rev-a")
 		setPodRevision(t, rig, "test-agent-a2a-nats-1", "rev-a")
 		pod := &corev1.Pod{}
@@ -282,7 +282,7 @@ func TestARollRevertedToTheCurrentRevisionStillHolds(t *testing.T) {
 		}
 	})
 	t.Run("one pod terminating on a settled revision", func(t *testing.T) {
-		rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+		rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 		setPodRevision(t, rig, "test-agent-a2a-nats-0", "rev-a")
 		setPodRevision(t, rig, "test-agent-a2a-nats-1", "rev-a")
 		setPodRevision(t, rig, "test-agent-a2a-nats-2", "rev-a")

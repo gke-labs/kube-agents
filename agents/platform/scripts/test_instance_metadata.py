@@ -118,6 +118,35 @@ class CheckArgvTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 check_argv(argv)
 
+    CLAUSE = 'NOT name~"^gk[e3]-(scratch)-"'
+
+    def test_the_brokers_own_listing_clause_is_set_aside(self):
+        # The proxy passes the clause it ANDed on for an excluded cluster
+        # (cluster_metadata_scope.listing_clause): alone, or after a pinned
+        # filter of the caller's, the listing passes.
+        pinned = sorted(instance_metadata.PINNED_FILTERS)[0]
+        for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+            for value in (self.CLAUSE, f"({pinned}) AND {self.CLAUSE}"):
+                with self.subTest(words=words, value=value):
+                    check_argv(["gcloud", "compute", *words, f"--filter={value}"], self.CLAUSE)
+
+    def test_only_the_recorded_clause_is_set_aside(self):
+        # The same words written by the caller, a clause other than the one
+        # the proxy recorded, or a caller filter ahead of the recorded clause
+        # that isn't pinned, are all judged as the caller's filter.
+        other = 'NOT name~"^gk[e3]-(other)-"'
+        for value, recorded in (
+            (self.CLAUSE, None),
+            (f"(status=RUNNING) AND {self.CLAUSE}", None),
+            (self.CLAUSE, other),
+            (f"(status=RUNNING) AND {self.CLAUSE}", self.CLAUSE),
+            (f"{self.CLAUSE} AND status=RUNNING", self.CLAUSE),
+            (f"({self.CLAUSE}) AND {self.CLAUSE}", self.CLAUSE),
+        ):
+            with self.subTest(value=value, recorded=recorded):
+                with self.assertRaises(MetadataRefusal):
+                    check_argv(["gcloud", "compute", "instances", "list", f"--filter={value}"], recorded)
+
 
 class ForcedJsonTest(unittest.TestCase):
     def test_a_callers_format_never_reaches_gcloud(self):
@@ -401,8 +430,10 @@ class ComputeAuditClauseTest(unittest.TestCase):
     def test_only_listed_compute_methods_come_back(self):
         service = instance_metadata.COMPUTE_SERVICE_TERM
         prefix = f"NOT ({service} AND NOT protoPayload.methodName=~"
-        self.assertTrue(self.CLAUSE.startswith(prefix), self.CLAUSE)
-        pattern = self.CLAUSE[len(prefix):].removesuffix(")").strip('"')
+        compute = instance_metadata._compute_audit_clause(instance_metadata.KEPT_COMPUTE_METHODS)
+        self.assertTrue(self.CLAUSE.startswith(f"{compute} AND "), self.CLAUSE)
+        self.assertTrue(compute.startswith(prefix), compute)
+        pattern = compute[len(prefix):].removesuffix(")").strip('"')
         for method in instance_metadata.KEPT_COMPUTE_METHODS:
             with self.subTest(method=method):
                 self.assertRegex(f"v1.compute.{method}", pattern)
@@ -415,6 +446,29 @@ class ComputeAuditClauseTest(unittest.TestCase):
                        "v1.compute.instances.aMethodAddedLater", "compute.instances.update", ""):
             with self.subTest(method=method):
                 self.assertNotRegex(method, pattern)
+
+    def test_only_listed_container_methods_come_back(self):
+        service = instance_metadata.CONTAINER_SERVICE_TERM
+        prefix = f"NOT ({service} AND NOT protoPayload.methodName=~"
+        container = instance_metadata._container_audit_clause(instance_metadata.KEPT_CONTAINER_METHODS)
+        self.assertTrue(self.CLAUSE.endswith(f" AND {container}"), self.CLAUSE)
+        self.assertTrue(container.startswith(prefix), container)
+        pattern = container[len(prefix):].removesuffix(")").strip('"')
+        for method in instance_metadata.KEPT_CONTAINER_METHODS:
+            with self.subTest(method=method):
+                self.assertRegex(f"google.container.v1.ClusterManager.{method}", pattern)
+                self.assertRegex(f"google.container.v1beta1.ClusterManager.{method}", pattern)
+        for method in ("google.container.v1.ClusterManager.CreateCluster",
+                       "google.container.v1.ClusterManager.CreateNodePool",
+                       "google.container.v1.ClusterManager.UpdateCluster",
+                       "google.container.v1.ClusterManager.UpdateNodePool",
+                       "google.container.v1.ClusterManager.SetNodePoolSizeX",
+                       "google.container.v1.ClusterManager.AMethodAddedLater", ""):
+            with self.subTest(method=method):
+                self.assertNotRegex(method, pattern)
+
+    def test_an_empty_container_list_leaves_out_every_container_entry(self):
+        self.assertEqual(f"NOT {instance_metadata.CONTAINER_SERVICE_TERM}", instance_metadata._container_audit_clause(()))
 
     def test_an_empty_list_leaves_out_every_compute_entry(self):
         self.assertEqual(f"NOT {instance_metadata.COMPUTE_SERVICE_TERM}", instance_metadata._compute_audit_clause(()))

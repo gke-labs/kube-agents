@@ -14,6 +14,8 @@ import pytest
 from kube_agents_bench import write_mode
 from kube_agents_bench.worker_trajectory import FALLBACK_PYTHON, HERMES_PYTHON
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 DIRECTIVE = write_mode.DIRECTIVE
 ASK = "Open a pull request that scales checkout-gateway to 4 replicas."
 
@@ -211,7 +213,7 @@ class _SessionKV:
                 pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
 
     def shell(self, command, timeout):
         url = f"http://127.0.0.1:{self.server.server_address[1]}"

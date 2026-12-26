@@ -1,7 +1,7 @@
 {
   "green": false,
   "reasons": [
-    "agent-kanban-smoke: rung 4 (COLLAPSE) -- failed all 3 repetitions, and this case is admitted (it has screening evidence that it passes reliably): VerificationCorrectness=0.5 (floor 1.0) -- report-states-the-probe-title: required phrases absent from the report: ['devops-bench smoke probe']"
+    "agent-kanban-smoke: rung 4 (COLLAPSE) -- failed all 3 repetitions, and this case is admitted (it has screening evidence that it passes reliably): VerificationCorrectness=0.5 (floor 1.0) -- \u27e6report-states-the-probe-title\u27e7: required phrases absent from the report: ['devops-bench smoke probe']"
   ],
   "notes": [],
   "not_graded": [],
@@ -17,7 +17,7 @@
       "rung": 4,
       "rung_name": "COLLAPSE",
       "blocking": true,
-      "reason": "failed all 3 repetitions, and this case is admitted (it has screening evidence that it passes reliably): VerificationCorrectness=0.5 (floor 1.0) -- report-states-the-probe-title: required phrases absent from the report: ['devops-bench smoke probe']",
+      "reason": "failed all 3 repetitions, and this case is admitted (it has screening evidence that it passes reliably): VerificationCorrectness=0.5 (floor 1.0) -- \u27e6report-states-the-probe-title\u27e7: required phrases absent from the report: ['devops-bench smoke probe']",
       "admitted": true,
       "expected_fail": false,
       "notes": [],
@@ -44,7 +44,7 @@
           "index": 1,
           "outcome": "fail",
           "rung": null,
-          "reason": "VerificationCorrectness=0.5 (floor 1.0) -- report-states-the-probe-title: required phrases absent from the report: ['devops-bench smoke probe']",
+          "reason": "VerificationCorrectness=0.5 (floor 1.0) -- \u27e6report-states-the-probe-title\u27e7: required phrases absent from the report: ['devops-bench smoke probe']",
           "run_dir": "<FIXTURE_RUNS>/kanban_red_1",
           "correctness": 0.5,
           "coverage": 1.0,
@@ -64,7 +64,7 @@
           "index": 2,
           "outcome": "fail",
           "rung": null,
-          "reason": "VerificationCorrectness=0.5 (floor 1.0) -- report-states-the-probe-title: required phrases absent from the report: ['devops-bench smoke probe']",
+          "reason": "VerificationCorrectness=0.5 (floor 1.0) -- \u27e6report-states-the-probe-title\u27e7: required phrases absent from the report: ['devops-bench smoke probe']",
           "run_dir": "<FIXTURE_RUNS>/kanban_red_2",
           "correctness": 0.5,
           "coverage": 1.0,
@@ -84,7 +84,7 @@
           "index": 3,
           "outcome": "fail",
           "rung": null,
-          "reason": "VerificationCorrectness=0.5 (floor 1.0) -- report-states-the-probe-title: required phrases absent from the report: ['devops-bench smoke probe']",
+          "reason": "VerificationCorrectness=0.5 (floor 1.0) -- \u27e6report-states-the-probe-title\u27e7: required phrases absent from the report: ['devops-bench smoke probe']",
           "run_dir": "<FIXTURE_RUNS>/kanban_red_3",
           "correctness": 0.5,
           "coverage": 1.0,

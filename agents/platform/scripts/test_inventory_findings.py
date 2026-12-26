@@ -665,5 +665,189 @@ class SelectCommandTests(unittest.TestCase):
         self.assertFalse(self.shown.exists())
 
 
+def coverage_table(*rows: tuple[str, str, str, str]) -> str:
+    """The raw file's Coverage section as bootstrap_handoff.py writes it, from (cluster, project, location, scanned)."""
+    lines = [
+        "## Coverage",
+        "",
+        "| Cluster | Project | Location | Card | Workloads audited | Scanned in full |",
+        "| :------ | :------ | :------- | :--- | ----------------: | :-------------- |",
+    ]
+    lines += [f"| {c} | {p} | {loc} | t_1 | 3 | {scanned} |" for c, p, loc, scanned in rows]
+    return "\n".join(lines) + "\n\n"
+
+
+class SameNamedClustersTests(unittest.TestCase):
+    """Two clusters of one name in two locations of one project (#5083).
+
+    The queue keys a finding and a complete claim by project and cluster, so
+    the two are one batch there: the claim is sent only when every location
+    under the name was scanned in full. Nothing the worker reads changes; the
+    card tells the reader (test_inventory_card.py).
+    """
+
+    US, EU = "us-central1", "europe-west1"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.items = self.dir / "items.json"
+        self.scores = self.dir / "scores.json"
+        self.sent = []
+
+        def capture(endpoint, findings, scope):
+            self.sent.append((findings, scope))
+            return {"results": [{"id": f["object"], "outcome": "created"} for f in findings]}
+
+        real_post = inv.post_batch
+        inv.post_batch = capture
+        self.addCleanup(setattr, inv, "post_batch", real_post)
+
+    def write_raw(self, coverage: str, *lines: str):
+        (self.dir / "raw.md").write_text(coverage + raw_file(*lines), encoding="utf-8")
+
+    def extract(self) -> str:
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(inv.main(["extract", "--raw", str(self.dir / "raw.md"), "--out", str(self.items)]), 0)
+        return out.getvalue()
+
+    def register(self, scores: dict) -> str:
+        self.scores.write_text(json.dumps(scores), encoding="utf-8")
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(inv.main(["register", "--items", str(self.items), "--scores", str(self.scores)]), 0)
+        return out.getvalue()
+
+    def select(self) -> str:
+        argv = [
+            "select", "--items", str(self.items), "--scores", str(self.scores),
+            "--limits", str(self.dir / "limits.json"), "--out", str(self.dir / "shown.json"),
+        ]
+        with unittest.mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(inv.main(argv), 0)
+        return out.getvalue()
+
+    def two_prods(self, us_scanned: str, eu_scanned: str):
+        self.write_raw(
+            coverage_table(("prod", "acme", self.US, us_scanned), ("prod", "acme", self.EU, eu_scanned)),
+            item_line(location=self.US, object="api"),
+            item_line(location=self.EU, object="web"),
+        )
+
+    def assert_unchanged_for_the_worker(self, *outputs: str):
+        for out in outputs:
+            self.assertNotIn(self.EU, out)
+            self.assertNotIn(self.US, out)
+
+    def posture(self, text: str) -> str:
+        [line] = [line for line in text.splitlines() if line.startswith("posture: ")]
+        return line.removeprefix("posture: ")
+
+    def test_a_complete_mark_waits_for_every_location(self):
+        self.two_prods("yes", "no — see Gaps")
+        extracted = self.extract()
+        self.assertEqual(
+            json.loads(self.items.read_text())[inv.ITEMS_CLUSTERS],
+            [
+                {"project": "acme", "location": self.EU, "cluster": "prod", "scanned_in_full": False},
+                {"project": "acme", "location": self.US, "cluster": "prod", "scanned_in_full": True},
+            ],
+        )
+        out = self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
+        [(batch, scope)] = self.sent
+        self.assertEqual({f["object"] for f in batch}, {"api", "web"})
+        self.assertIsNone(scope)
+        self.assertIn("acme/prod: 2 created, scope=omitted", out)
+        selected = self.select()
+        self.assertEqual(self.posture(selected), inv.SCAN_SCOPE_LINE)
+        self.assert_unchanged_for_the_worker(extracted, out, selected)
+
+    def test_two_coverage_rows_for_one_cluster_are_in_full_only_when_both_are(self):
+        # A cluster with its own card that the sweep audited too gets a row from each.
+        def row(scanned):
+            return {"project": "acme", "location": self.EU, "cluster": "prod", inv.SCANNED_IN_FULL: scanned}
+
+        for rows in ([row(False), row(True)], [row(True), row(False)]):
+            with self.subTest(rows=rows):
+                self.assertEqual(inv.cluster_list([], rows), [row(False)])
+        self.assertEqual(inv.cluster_list([], [row(True), row(True)]), [row(True)])
+
+    def test_every_location_scanned_in_full_sends_the_complete_mark(self):
+        self.two_prods("yes", "yes")
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertEqual(scope, {"project": "acme", "cluster": "prod", "complete": True})
+
+    def test_a_twin_with_no_findings_still_holds_the_mark(self):
+        # The Coverage table is what names it: its findings block has no line.
+        self.write_raw(
+            coverage_table(("prod", "acme", self.US, "yes"), ("prod", "acme", self.EU, "no — see Gaps")),
+            item_line(location=self.US, object="api"),
+        )
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertIsNone(scope)
+
+    def test_a_collision_without_a_coverage_table_holds_the_mark(self):
+        # A raw file typed by hand: the locations come from the lines alone.
+        self.write_raw("", item_line(location=self.US, object="api"), item_line(location=self.EU, object="web"))
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertIsNone(scope)
+
+    def test_unique_names_are_unchanged(self):
+        self.write_raw(
+            coverage_table(("prod", "acme", self.US, "yes"), ("dev", "acme", self.EU, "yes")),
+            item_line(location=self.US, object="api"),
+            item_line(cluster="dev", location=self.EU, object="web"),
+        )
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod", "acme/dev"], "scores": {"f001": SCORE, "f002": SCORE}})
+        self.assertEqual(
+            sorted((s["cluster"], s["complete"]) for _, s in self.sent), [("dev", True), ("prod", True)]
+        )
+        self.assertEqual(self.posture(self.select()), inv.SCAN_SCOPE_LINE)
+
+    def test_one_name_in_two_projects_is_two_clusters(self):
+        self.write_raw(
+            coverage_table(("prod", "acme", self.US, "yes"), ("prod", "other", self.EU, "yes")),
+            item_line(location=self.US, object="api"),
+            item_line(project="other", location=self.EU, object="web"),
+        )
+        self.extract()
+        self.assertEqual(inv.same_named(json.loads(self.items.read_text())[inv.ITEMS_CLUSTERS]), {})
+
+    def test_a_caller_without_the_cluster_list_keeps_the_old_batches(self):
+        # bootstrap_delivery.py registers from its own pod; before it passes the
+        # list, a name's complete mark is what complete_clusters says.
+        payloads = [{"project": "acme", "cluster": "prod", "object": "api"}]
+        [(where, _, scope)] = inv.cluster_batches(payloads, {"acme/prod"})
+        self.assertEqual((where, scope), ("acme/prod", {"project": "acme", "cluster": "prod", "complete": True}))
+
+    def test_a_twin_only_the_fleet_names_holds_the_mark(self):
+        # No audit reported on it, so it has no Coverage row, only a Gaps line.
+        gaps = f"## Gaps\n\n- prod (acme, {self.EU}): {inv.FLEET_UNAUDITED}\n\n"
+        self.write_raw(coverage_table(("prod", "acme", self.US, "yes")) + gaps, item_line(location=self.US, object="api"))
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertIsNone(scope)
+
+    def test_a_twin_whose_audit_gave_no_location_holds_the_mark(self):
+        self.write_raw(
+            coverage_table(("prod", "acme", self.US, "yes"), ("prod", "acme", inv.COVERAGE_NO_VALUE, "no — see Gaps")),
+            item_line(location=self.US, object="api"),
+            item_line(object="web"),
+        )
+        self.extract()
+        self.register({"complete_clusters": ["acme/prod"], "scores": {"f001": SCORE, "f002": SCORE}})
+        [(_, scope)] = self.sent
+        self.assertIsNone(scope)
+
+
 if __name__ == "__main__":
     unittest.main()

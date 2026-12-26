@@ -1,0 +1,103 @@
+"""Checks every fenced and inline command in the cluster persona's
+pod-pending-scheduling skill against the credential broker's real evaluators.
+
+    python3 -m unittest tests/test_pod_pending_persona_skill_commands.py
+
+Delegates directly to the shared ``validate_markdown`` validator in
+``tests/test_stockout_persona_skill_commands.py`` so every Markdown, shell,
+``jq``, placeholder, and broker guard stays in lockstep across both skills:
+- credential_proxy.session_kubectl_flag_refusal (profile role)
+- command_policy.evaluate
+- task_confinement.confine (regional and zonal ClusterTarget)
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import unittest
+
+_TESTS_DIR = pathlib.Path(__file__).resolve().parent
+_REPO_ROOT = _TESTS_DIR.parent
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+
+import test_stockout_persona_skill_commands as _stockout  # noqa: E402
+
+_SKILL_PATH = (
+    _REPO_ROOT / "agents" / "cluster" / "persona" / "skills" / "pod-pending-scheduling" / "SKILL.md"
+)
+_ALLOWED_GCLOUD_PATHS = frozenset({
+    ("container", "clusters", "describe"),
+})
+_ALLOWED_PROJECT_VALUES = frozenset({"<project_id>", "$PROFILE_TASK_PROJECT"})
+_ALLOWED_CLUSTER_VALUES = frozenset({"<cluster_name>", "$PROFILE_TASK_CLUSTER"})
+_PLACEHOLDER_VALUES = {
+    "<pod>": "demo-pod",
+    "<namespace>": "demo-ns",
+    "<cluster_name>": _stockout._SAMPLE_CLUSTER,
+    "<project_id>": _stockout._SAMPLE_PROJECT,
+}
+_LOCATION_PLACEHOLDERS = ("<cluster_location>",)
+
+
+def validate_markdown(markdown_text: str, *, require_all_gcloud_paths: bool = False) -> list[str]:
+    """Validate every fenced and inline command in markdown_text via the shared validator."""
+    return _stockout.validate_markdown(
+        markdown_text,
+        require_all_gcloud_paths=require_all_gcloud_paths,
+        allowed_gcloud_paths=_ALLOWED_GCLOUD_PATHS,
+        allowed_project_values=_ALLOWED_PROJECT_VALUES,
+        allowed_cluster_values=_ALLOWED_CLUSTER_VALUES,
+        placeholder_values=_PLACEHOLDER_VALUES,
+        location_placeholders=_LOCATION_PLACEHOLDERS,
+    )
+
+
+class PodPendingPersonaSkillCommandsTest(unittest.TestCase):
+    """Pins that every command in pod-pending-scheduling/SKILL.md passes broker checks."""
+
+    def test_shipped_skill_commands_pass_broker_evaluators(self):
+        text = _SKILL_PATH.read_text(encoding="utf-8")
+        errors = validate_markdown(text, require_all_gcloud_paths=True)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_guard_rejects_disallowed_forms(self):
+        base = (
+            "```bash\n"
+            "kubectl get events -n <namespace> --field-selector involvedObject.name=<pod>\n"
+            "gcloud container clusters describe <cluster_name> --location <cluster_location> --project <project_id>\n"
+            "```\n"
+        )
+        self.assertEqual(validate_markdown(base), [])
+
+        bad_snippets = {
+            "kubectl_secrets": "```bash\nkubectl get secrets -A -o yaml\n```",
+            "gcloud_projects_list": "```bash\ngcloud projects list\n```",
+            "gcloud_get_credentials": "```bash\ngcloud container clusters get-credentials <cluster_name> --location <cluster_location> --project <project_id>\n```",
+            "gcloud_missing_project": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location>\n```",
+            "gcloud_hardcoded_project": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj\n```",
+            "gcloud_hardcoded_cluster": "```bash\ngcloud container clusters describe demo-cluster --location <cluster_location> --project <project_id>\n```",
+            "gcloud_hardcoded_region": "```bash\ngcloud container clusters describe <cluster_name> --location us-central1 --project <project_id>\n```",
+            "kubectl_watch": "```bash\nkubectl get pods -n <namespace> --watch\n```",
+            "kubectl_delete_chain": "```bash\nkubectl get pods -n <namespace> && kubectl delete pod <pod>\n```",
+            "sh_fence": "```sh\nkubectl get pods -n <namespace>\n```",
+            "indented_code_block": "    kubectl delete pod foo -n prod",
+            "inline_delete": "Run `kubectl delete pod foo -n default`.",
+            "escaped_single_quote_chain": "```bash\nkubectl get pods -n <namespace> \\' ; kubectl delete pod foo \\'\n```",
+            "ansi_c_quote_chain": "```bash\nkubectl get pods -n <namespace> $'\\'' ; kubectl delete pod foo \\'\n```",
+            "double_quoted_single_var": "```bash\nkubectl get pods -n \"'$EVIL_NS'\"\n```",
+            "double_quoted_escaped_single_var": '```bash\nkubectl get pods -n "\\"\'$EVIL_NS\'\\""\n```',
+            "escaped_quote_parity_flip": '```bash\nkubectl get pods -n "\\"$PROFILE_TASK_PROJECT"x"\'$EVIL_NS\'""\\"$PROFILE_TASK_PROJECT"\n```',
+            "gcloud_project_filter_spoof": "```bash\ngcloud container clusters describe <cluster_name> --location <cluster_location> --project demo-proj --filter='name=--project <project_id>'\n```",
+            "jq_extra_file_arg": "```bash\nkubectl get pod <pod> -n <namespace> -o json | jq '.' /etc/passwd\n```",
+            "jq_unexpanded_var": '```bash\nkubectl get pod <pod> -n <namespace> -o json | jq "$EVIL"\n```',
+        }
+        for name, snippet in bad_snippets.items():
+            with self.subTest(name=name):
+                errs = validate_markdown(base + "\n" + snippet + "\n")
+                self.assertTrue(errs, f"expected {name} to be rejected, got []")
+
+
+if __name__ == "__main__":
+    unittest.main()

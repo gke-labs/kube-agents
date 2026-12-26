@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; readonly SCRIPT_DIR
-readonly NAMESPACE="${NAMESPACE:-kubeagents-system}" SCRIPTED_MODEL_NAME="${SCRIPTED_MODEL_NAME:-scripted-smoke}" SCRIPTED_MODEL_IMAGE="${SCRIPTED_MODEL_IMAGE:-mirror.gcr.io/library/python:3.14-slim}"
+readonly NAMESPACE="${NAMESPACE:-kubeagents-system}" SCRIPTED_MODEL_NAME="${SCRIPTED_MODEL_NAME:-scripted-smoke}" SCRIPTED_MODEL_IMAGE="${SCRIPTED_MODEL_IMAGE:-mirror.gcr.io/library/python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e}"
 readonly INJECT_LOCAL_PORT="${SMOKE_INJECT_LOCAL_PORT:-28099}" SMOKE_TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-180}"
 readonly MODEL_APP="scripted-model" MODEL_CONFIGMAP="scripted-model-code" MODEL_PORT=8080 MODEL_UID=65534 MODEL_HEALTHZ="/healthz" MODEL_PROBE_PERIOD=3 ROLLOUT_TIMEOUT="180s"
 readonly MODEL_CPU_REQ="100m" MODEL_CPU_LIM="500m" MODEL_MEM_REQ="128Mi" MODEL_MEM_LIM="256Mi" MODEL_EPHEM="64Mi"
@@ -65,6 +65,8 @@ verify_install() {
   if kubectl get "${SHELL_WORKLOAD}" -n "${NAMESPACE}" >/dev/null 2>&1; then probe_endpoints "${SHELL_WORKLOAD}" "${SHELL_CONTAINER}" "${ENDPOINT_CRED_PROXY}" "${ENDPOINT_KUBE_PROXY}"; fi
   local token since deadline card="" rc=0 i ready=0
   token="$(kubectl get secret "${INJECT_SECRET}" -n "${NAMESPACE}" -o jsonpath='{.data.token}' | base64 --decode)"
+  while [[ "${token}" == *$'\r' || "${token}" == *$'\n' ]]; do token="${token%?}"; done
+  if [ -z "${token}" ]; then echo "ERROR: ${INJECT_SECRET} token is empty" >&2; return 1; fi
   pf_log="$(mktemp)"; poll_err="$(mktemp)"
   trap 'kill "${PF_PID:-}" 2>/dev/null || true; rm -f "${pf_log:-}" "${poll_err:-}"' EXIT
   env NAMESPACE="${NAMESPACE}" "${SCRIPT_DIR}/gateway-port-forward.sh" "${INJECT_REMOTE_PORT}" "${INJECT_LOCAL_PORT}" >"${pf_log}" 2>&1 &
@@ -77,11 +79,11 @@ verify_install() {
   if [ "${ready}" -ne 1 ]; then echo "ERROR: inject port-forward not ready:" >&2; cat "${pf_log}" >&2; return 1; fi
   since="$(( $(kubectl exec -n "${NAMESPACE}" "${GATEWAY_WORKLOAD}" -c "${GATEWAY_CONTAINER}" -- date +%s 2>/dev/null || date +%s) - CLOCK_SKEW_SECONDS ))"
   python3 -c 'import json,sys,time,urllib.error,urllib.request
-url,tok,author,marker,timeout=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4],int(sys.argv[5]); run=f"install-smoke-{int(time.time())}"
+url,author,marker,timeout=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]); tok=sys.stdin.read().rstrip("\r\n"); run=f"install-smoke-{int(time.time())}"
 req=urllib.request.Request(url,data=json.dumps({"conversation":run,"author":author,"text":f"{marker} Verify dispatch.","messageId":run}).encode(),headers={"Authorization":f"Bearer {tok}","Content-Type":"application/json"})
 try: raw=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=timeout).read()
 except urllib.error.HTTPError as exc: err=exc.read().decode("utf-8",errors="replace"); sys.exit(f"inject HTTP {exc.code}: {err}")
-res=json.loads(raw); tid=res.get("taskId"); assert tid, f"inject refused: {res}"; print("dispatched task", tid)' "http://${INJECT_HOST}:${INJECT_LOCAL_PORT}${INJECT_PATH}" "${token}" "${SMOKE_AUTHOR}" "${DISPATCH_MARKER}" "${INJECT_TIMEOUT_SECONDS}"
+res=json.loads(raw); tid=res.get("taskId"); assert tid, f"inject refused: {res}"; print("dispatched task", tid)' "http://${INJECT_HOST}:${INJECT_LOCAL_PORT}${INJECT_PATH}" "${SMOKE_AUTHOR}" "${DISPATCH_MARKER}" "${INJECT_TIMEOUT_SECONDS}" <<<"${token}"
   deadline=$((SECONDS + SMOKE_TIMEOUT_SECONDS))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
     # shellcheck disable=SC2016 # expanded inside container sh -c

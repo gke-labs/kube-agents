@@ -10,6 +10,7 @@ import (
 // known, and each other text is not, also a text that differs only in case or
 // in a space.
 func TestValidTargetShape(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		shape TargetShape
 		want  bool
@@ -32,6 +33,7 @@ func TestValidTargetShape(t *testing.T) {
 // that this build does not know or a value of another JSON type is a mark
 // that the value check does not know.
 func TestTheMarkIsAKeyOfTheCardAndOfTheDispatchLineOnlyWhenSet(t *testing.T) {
+	t.Parallel()
 	const (
 		key    = `"targetShape"`
 		marked = `"targetShape":"namespace"`

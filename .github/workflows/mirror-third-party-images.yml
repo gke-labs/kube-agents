@@ -1,0 +1,156 @@
+name: Mirror Third-Party Images for Scanning
+
+# Copies each `third-party` image of `images.json`, at its pin, into a private
+# Artifact Registry repository, so that Artifact Analysis scans the images that
+# the project does not build. The images that the project builds are already in
+# Artifact Registry. A `build-time` entry is a base or builder image: what
+# ships of it is inside the first-party images, and the scan of those covers it.
+#
+# The copies are for the scan only. No install pulls from this repository, and
+# no default of the chart, the operator or the installer names it.
+#
+# The repository variable `THIRD_PARTY_SCAN_REGISTRY_PREFIX` names the
+# destination (`<location>-docker.pkg.dev/<project>/<repository>`). While it is
+# unset the job is skipped. `scripts/release/README.md` says what a maintainer
+# provisions.
+#
+# `scripts/mirror_images.sh` makes the copies, as `make mirror-images` does for
+# a mirror of an install: the image list is `images.json`, the destination of
+# an entry is `<prefix>/<name>:<tag>`, and `crane` copies the manifest list, so
+# each platform of an image is in the copy at the digest of the source. For an
+# image that is already there at that digest, a run uploads no layer and no
+# manifest: the copy is one existence check. The run then reads the manifest of
+# each destination back (`--read-back`, a GET).
+#
+# The run is a report of its own: no release step waits for it. A copy that
+# fails makes this run red, names the image, and stops no release.
+#
+# Triggers:
+# - `release`: `release-publish.yml` publishes the GitHub Release with the
+#   token of the release App, so the event starts this workflow with no step in
+#   the release workflow. The run copies the pins of that release.
+# - `schedule`: each day, the pins of the newest release. Artifact Analysis
+#   stops the updates of the findings of an image that nobody pushed or pulled
+#   for 30 days. The daily read-back is meant to keep each copy inside that
+#   time. Not verified: Artifact Analysis may not count a read of a manifest as
+#   a pull. `(stale)` in the findings of a copy shows that it does not.
+# - `workflow_dispatch`: the pins of the newest release, or of `inventory_ref`
+#   (a branch or a tag of this repository; `main` gives the pins that the next
+#   release will have). A pull request head and a bare commit are refused:
+#   either can hold the commit of a fork, and the copy step runs on the
+#   inventory with a Google credential.
+
+on:
+  schedule:
+    - cron: "41 7 * * *" # each day, before image-scan.yml's 08:23 run
+  release:
+    types: [published]
+  #checkov:skip=CKV_GHA_7:A hand-started copy can name the ref whose pins it copies
+  workflow_dispatch:
+    inputs:
+      inventory_ref:
+        description: "Branch or tag of this repository whose images.json to copy (default: the newest release)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One group for each inventory. A running copy is not cancelled. GitHub keeps
+# one queued run for a group, so a newer queued run for the same inventory
+# replaces an older queued one; a run for another release has its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || inputs.inventory_ref || 'newest' }}
+  cancel-in-progress: false
+
+env:
+  # The origins of images.json that this workflow copies.
+  MIRRORED_ORIGINS: third-party
+  # .agents/rules/github_actions.md, "Pull Docker Hub images through
+  # mirror.gcr.io". The script reads an image there by digest, and from Docker
+  # Hub when the mirror does not serve it.
+  DOCKER_HUB_MIRROR: mirror.gcr.io
+
+jobs:
+  mirror:
+    name: Copy the third-party images
+    # The variable is part of the condition, so that a repository with no scan
+    # repository has a skipped job and no red run.
+    if: github.repository == 'gke-labs/kube-agents' && vars.THIRD_PARTY_SCAN_REGISTRY_PREFIX != ''
+    runs-on: ubuntu-latest
+    # Room for a first copy with no layer in the destination yet; a later run
+    # uploads only the layers of a changed pin.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      THIRD_PARTY_SCAN_REGISTRY_PREFIX: ${{ vars.THIRD_PARTY_SCAN_REGISTRY_PREFIX }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The login below sends a Google access token to this host, so the script
+      # writes it only when it is an Artifact Registry Docker host. Artifact
+      # Analysis scans no other kind of registry, so another kind fails here.
+      - name: Resolve the Artifact Registry host
+        id: registry
+        run: |
+          ./scripts/release/resolve_artifact_registry_hosts.sh
+          if ! grep -q '^third_party_scan=' "${GITHUB_OUTPUT}"; then
+            echo "::error title=Not an Artifact Registry repository::THIRD_PARTY_SCAN_REGISTRY_PREFIX must be <location>-docker.pkg.dev/<project>/<repository>."
+            exit 1
+          fi
+
+      # The image list is the images.json of a release, or of the branch or tag
+      # that a dispatch names. The copy step runs on that file with the Google
+      # credential, so the script takes it only from a branch or a tag of this
+      # repository, and refuses an entry that could change where a copy goes or
+      # what the copy step reads. The scripts are the ones of this checkout.
+      - name: Read the image inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_RELEASE: ${{ github.event.release.tag_name }}
+          INVENTORY_REF: ${{ inputs.inventory_ref }}
+          INCLUDE: ${{ env.MIRRORED_ORIGINS }}
+        run: ./scripts/release/read_scan_image_inventory.sh "${RUNNER_TEMP}/images.json"
+
+      # `crane` copies a manifest list as it is. Without it the script takes
+      # skopeo or docker, and docker copies one platform only. The release is
+      # pinned by version and by the sha256 of its archive.
+      - name: Install crane
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/${archive}"
+          echo "${CRANE_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" crane
+          sudo install -m 0755 "$RUNNER_TEMP/crane" /usr/local/bin/crane
+          crane version
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
+          service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
+
+      # `crane` reads the Docker credentials that this login writes.
+      - name: Log in to Google Artifact Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.registry.outputs.third_party_scan }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Copy the images
+        env:
+          MIRROR_PREFIX: ${{ vars.THIRD_PARTY_SCAN_REGISTRY_PREFIX }}
+          INCLUDE: ${{ env.MIRRORED_ORIGINS }}
+        run: ./scripts/mirror_images.sh --read-back

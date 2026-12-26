@@ -50,6 +50,10 @@ const (
 	// bound-object claim, never by the client.
 	extraPodName = "authentication.kubernetes.io/pod-name"
 	extraPodUID  = "authentication.kubernetes.io/pod-uid"
+
+	// sessionToolReplySubSuffix bounds a session pod's tool-call reply
+	// subscription to a single request-id token under its own pod prefix.
+	sessionToolReplySubSuffix = ".*"
 )
 
 // sessionGrants is what one session incarnation may do on the bus, derived
@@ -154,6 +158,12 @@ func sessionGrants(pod string) (Grants, error) {
 	// grant (web and console hold one), as credential.session.turnend is.
 	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
 	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
+
+	// The session tool-call path: same per-pod ask-and-answer shape outside
+	// a2a.* and _INBOX. The ask carries this pod as its exact final token, and
+	// answers arrive only under this pod's single-token reply prefix.
+	g.Publish = append(g.Publish, lib.SessionToolAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.SessionToolReplyPrefix+pod+sessionToolReplySubSuffix)
 
 	g.Publish = append(g.Publish, inbox)
 	return g, nil

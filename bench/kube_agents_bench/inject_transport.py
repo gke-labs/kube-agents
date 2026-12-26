@@ -53,21 +53,27 @@ import http.client
 import json
 import logging
 import math
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 __all__ = [
+    "ANSWERED_WITHOUT_TASK_ENTRY",
+    "OUTCOME_ANSWERED_WITHOUT_TASK",
+    "answered_without_task_entry",
     "CANCEL_SUFFIX",
     "DEFAULT_AUTHOR",
     "ENTRY_EDIT",
+    "INJECT_MATCHED_NOTE",
     "ENTRY_POST",
     "ENTRY_TASK",
     "ENTRY_TERMINAL",
+    "ENTRY_CARDS_FIELD",
     "EVENT_ENTRY_ACTIVITY",
     "EVENT_ENTRY_EDIT",
     "EVENT_ENTRY_POST",
@@ -78,6 +84,11 @@ __all__ = [
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
     "INTENT_CONFIRM",
+    "MEMORY_RESET_PATH",
+    "MEMORY_SCOPE_FIELD",
+    "MEMORY_SCOPE_HEX_LEN",
+    "MEMORY_SCOPE_PREFIX",
+    "OFFER_ID_FIELD",
     "OUTCOME_DEADLINE",
     "OUTCOME_NEVER_STARTED",
     "OUTCOME_NOT_ACCEPTED",
@@ -117,10 +128,19 @@ __all__ = [
     "budget_floor",
     "check_budget",
     "conversation_key",
+    "is_option_reply",
     "message_id",
     "parse_reason",
     "refusal_detail",
+    "reset_inject_memory",
     "shows_a_run",
+    "CONFIRM_ANSWERS",
+    "STEER_ACKS",
+    "distinct",
+    "holds_steer_ack",
+    "is_gateway_answer",
+    "settled_lines",
+    "shown_texts",
 ]
 
 _log = logging.getLogger("kube_agents_bench.inject_transport")
@@ -129,12 +149,27 @@ _log = logging.getLogger("kube_agents_bench.inject_transport")
 INJECT_PATH = "/inject"
 CONVERSATIONS_PATH = "/conversations/"
 CANCEL_SUFFIX = "/cancel"
+# Dev/eval-only memory reset route on the inject door (POST /memory/reset):
+# clears personal conversational memory for an eval author (optionally scoped
+# by MEMORY_SCOPE_FIELD) after a multi-conversation eval repetition finishes.
+MEMORY_RESET_PATH = "/memory/reset"
+MEMORY_SCOPE_FIELD = "memoryScope"
+MEMORY_RESET_AUTHOR_FIELD = "author"
+MEMORY_RESET_TIMEOUT_SECONDS = 15.0
+MEMORY_SCOPE_PREFIX = "mc-"
+MEMORY_SCOPE_HEX_LEN = 12
 # The eval-only route's plant: POST ``CONVERSATIONS_PATH + <key> + PLANT_REPORT_SUFFIX``
 # with ``{"text": ...}`` posts a report into the conversation the way the notify
 # route posts a scheduled report, keeps it under a root task id the gateway
 # mints, and answers with that ``root`` (:mod:`planted_report`). A door without
 # the eval route answers the path as unknown.
 PLANT_REPORT_SUFFIX = "/plant-report"
+# The plant's optional mark (``plantReportRequest.AlertRun`` in
+# ``a2a/gateway/inject_plant.go``): with ``{PLANT_ALERT_RUN_FIELD: true}`` beside
+# the text, the door plants the report as the post of an alert route's run, and
+# its answer has the same field. A door from before the mark drops the key and
+# answers without it, so the answer says if the plant has the mark.
+PLANT_ALERT_RUN_FIELD = "alertRun"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,
@@ -188,6 +223,26 @@ INTENT_FIELD = "intent"
 REPLY_TO_FIELD = "replyTo"
 INTENT_CONFIRM = "confirm"
 INTENTS = frozenset({INTENT_CONFIRM})
+# The POST body's optional offerId (``injectRequest.OfferID`` in
+# ``a2a/gateway/inject.go``, added by #10451): the conversation's live confirm
+# offer, which the read route's probe reports under the same key
+# (``probeReport.OfferID``), so
+# a confirm names the change the agent offered (#4429). The door answers 400
+# when it comes without the ``confirm`` intent or is not shaped as an id the
+# gateway mints, and this side refuses the first before sending.
+OFFER_ID_FIELD = "offerId"
+# The POST body's optional clicked (``injectRequest.Clicked`` in
+# ``a2a/gateway/inject.go``): the ``messageId`` of a report that the plant
+# route planted on the conversation. The door then delivers the turn as a
+# click on that report, and it sets the root of the report as the turn's
+# replyTo. The door answers 400 when the field comes with a replyTo, an
+# intent, a profile or parameters, or with a text that is not a fixed option
+# reply. This side refuses each of them first (``InjectTask``).
+CLICKED_FIELD = "clicked"
+# The fixed option replies, as the gateway matches them (``optionReplyRE`` in
+# ``a2a/lib/chattext/optionreply.go``): ``apply``, or ``apply Option <letter>``.
+# The whole text must match.
+OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")
 
 
 # Transcript entry kinds, as the gateway spells them.
@@ -211,6 +266,10 @@ ENTRY_ANSWER_TO_FIELD = "answerTo"
 # landing between one task's marker and the next is not graded as the answer.
 ENTRY_REPORT_FIELD = "report"
 ENTRY_REPLY_TO_FIELD = "replyTo"
+# On a terminal entry: the chain's turn handed the ask to kanban cards
+# (InjectEntry.Cards), so its own posts are the hand-off acknowledgement and a
+# card's report is the answer. A door older than the field sets none.
+ENTRY_CARDS_FIELD = "cards"
 #: A post entry's mark that it continues the message posted just before it:
 #: a chunk after the first of one long message (gateway InjectEntry.Continues,
 #: #9076).
@@ -303,6 +362,9 @@ PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
 # names the pod that ran a turn.
 PROBE_ROUTE_KEY = "route"
 PROBE_SESSION_POD_KEY = "sessionPod"
+# The read route's live confirm offer (``probeReport.OfferID``, #10451): absent when
+# the conversation has none, or its newest was used or has expired.
+PROBE_OFFER_ID_KEY = OFFER_ID_FIELD
 ROUTE_PLATFORM = "platform"
 ROUTE_SESSION = "session"
 #: The trajectory entry the harness writes for a turn whose door reported its
@@ -311,6 +373,15 @@ ROUTE_SESSION = "session"
 #: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
 #: #7741). A door that reports no route writes none.
 ROUTE_ENTRY = "harness_door_route"
+#: The trajectory entry the harness writes for a follow-up message the
+#: gateway answered without starting a task with one of its known answers
+#: (:func:`is_gateway_answer`): a typed confirm's outcome line or refusal.
+#: ``result.note`` is what the gateway said, which is also the turn's answer.
+ANSWERED_WITHOUT_TASK_ENTRY = "harness_answered_without_task"
+#: The ``outcome`` of a follow-up the gateway answered without a task
+#: (:data:`ANSWERED_WITHOUT_TASK_ENTRY`): it ran no task, so it has no
+#: terminal state and no session pod.
+OUTCOME_ANSWERED_WITHOUT_TASK = "answered-without-task"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -501,8 +572,9 @@ REASON_BUS_SUBSCRIBE_FAILED = "bus-subscribe-failed"
 # The hermes turn gave up on the model provider's rate limit or billing (its
 # retries exhausted the 429 window; exit 75, EX_TEMPFAIL, the code Hermes
 # reserves for both, or the API server's X-Hermes-Failure-Reason header), or
-# the API server refused the turn at its concurrent-run cap. A quota storm is
-# the install's, not the persona's: the turn never got an answer to grade.
+# the API server still refused the turn at its concurrent-run cap once the
+# bridge's retry ran out, or answered any other 429. A quota storm is the install's, not the persona's:
+# the turn never got an answer to grade.
 REASON_HERMES_RATE_LIMITED = "hermes-rate-limited"
 # The bridge's api executor got no response from the pod's Hermes API server:
 # the connection was still refused after the bridge's startup retry window,
@@ -510,9 +582,15 @@ REASON_HERMES_RATE_LIMITED = "hermes-rate-limited"
 # nothing to grade.
 REASON_HERMES_API_UNREACHABLE = "hermes-api-unreachable"
 # The API server refused the request with a 4xx other than 429 (a wrong key, a
-# missing route, a malformed body): it answers before any agent runs, so the
-# prompt never reached the persona.
+# missing route, a malformed body), or with its gateway drain's 503 once the
+# bridge's retry ran out: it answers before any agent runs, so the prompt
+# never reached the persona.
 REASON_HERMES_API_REFUSED = "hermes-api-refused"
+# The hermes turn ran and the model provider failed it with its own server
+# error once Hermes's retries ran out: the API server's X-Hermes-Failure-Reason
+# header named server_error (a 500 or 502) or overloaded (a 503 or 529). The
+# provider broke, not the persona: there is no answer to grade (#9785).
+REASON_HERMES_PROVIDER_ERROR = "hermes-provider-error"
 # The task waited out its deadline behind an earlier turn in the same session
 # and was never sent: the persona never saw the prompt.
 REASON_SESSION_BUSY = "session-busy"
@@ -529,6 +607,7 @@ INFRASTRUCTURE_REASONS = frozenset(
         REASON_WORKER_EVICTED,
         REASON_BUS_SUBSCRIBE_FAILED,
         REASON_HERMES_RATE_LIMITED,
+        REASON_HERMES_PROVIDER_ERROR,
         REASON_HERMES_API_UNREACHABLE,
         REASON_HERMES_API_REFUSED,
         REASON_SESSION_BUSY,
@@ -537,7 +616,8 @@ INFRASTRUCTURE_REASONS = frozenset(
 )
 # The persona's reasons, graded: the hermes turn exited non-zero, or ran past
 # the bridge's own deadline; under the api executor, the API server answered
-# with a 5xx or a failed 200, an unparseable completion, a body that broke
+# with a 5xx other than its drain's refusal or a failed 200, an unparseable
+# completion, a body that broke
 # off mid-read, or a body over the bridge's read cap -- the turn's own failure, as a non-zero exit is for the subprocess, and
 # under the cli executor a child's stdout over the same cap. On
 # either executor, an answer the bridge withheld because it was the model's own
@@ -567,14 +647,19 @@ PERSONA_REASONS = frozenset(
 # The two canceled terminals. After this transport's own cancel the executor
 # answers canceled-by-request, which is the graded timeout; a task the bridge
 # cancelled out of its queue before ever spawning answers
-# canceled-before-start, which is infrastructure -- nothing ran.
+# canceled-before-start, which is infrastructure -- nothing ran -- unless
+# the harness's own stop for a session chain dropped it (the harness's
+# ``_inject_infrastructure`` leaves that one to the stop hook).
 REASON_CANCELED_BEFORE_START = "canceled-before-start"
 REASON_CANCELED_BY_REQUEST = "canceled-by-request"
 
 # Why the door answered a ``POST`` with no task id (``refusal`` on the reply,
 # ``a2a/gateway/inject.go``). Branched on rather than matched in the note,
-# which is prose the gateway is free to rewrite. All four are infrastructure:
-# in none of them did an agent see the prompt.
+# which is prose the gateway is free to rewrite. All four are infrastructure
+# for a turn that must start a task: in none of them did an agent see the
+# prompt. A directive can request a turn that starts no task, and the harness
+# then grades the answer: the stop of a stopped ask, and the click of
+# ``option_click`` while a task runs.
 REFUSAL_UNVERIFIED_AUTHOR = "unverified-author"
 REFUSAL_PUBLISH_FAILED = "publish-failed"
 REFUSAL_NO_TASK = "no-task"
@@ -587,6 +672,41 @@ REFUSAL_NO_ANSWER = "no-answer"
 REFUSAL_QUEUED = "queued"
 # The cancel route's own: the turn ended without a cancel reaching the bus.
 REFUSAL_NO_CANCEL = "cancel-not-published"
+# The start of the note the door gives a message id it already accepted on the
+# conversation, when it answers from its durable record (``injectMatchedNote``
+# in ``a2a/gateway/inject_recovery.go``). Such an answer is deduplicated: see
+# ``InjectTask.deduplicated``. A test holds this to the Go source.
+INJECT_MATCHED_NOTE = "this message id was already accepted on this conversation; "
+
+# The gateway's acknowledgements of a steer it sent onto a running task
+# (``ackSteerQueued``, ``ackSteerSession`` and ``steerNoFirstEventAck`` in
+# ``a2a/gateway/gateway.go``; the last is a format string, so only its text
+# before the task id is matched). ``option_click`` reads a click answered
+# with one of these as a steer. A test holds these texts to the Go source.
+STEER_ACKS = (
+    "✏️ got it, I'll take that next",
+    "✏️ steering sent — the worker picks it up at its next turn boundary if the task is still running",
+    "✏️ steering sent — task `",
+)
+# The gateway's answers to a typed ``Confirm proposal <code>`` that settle it
+# or refuse it for good, from ``a2a/gateway/confirm.go`` by constant name:
+# ``proposalGoneNotice`` (no such open proposal: lapsed, answered or
+# replaced), ``proposalPressTheCardNotice``, ``proposalNotYoursNotice``,
+# ``proposalLapsedLine``, ``proposalCancelledLine``, ``proposalFailedLine``,
+# and the hook's default commit line, ``"✅ Done."``. A hook's own commit line
+# (a schedule's "✅ Created schedule X.") isn't here: it is recognised by how
+# ``settleProposal`` lays it out instead (:func:`is_gateway_answer`).
+# ``proposalUncheckedLine`` is left out on purpose: it asks to try again, so
+# it is retried like any other answer. A test holds these to the Go source.
+CONFIRM_ANSWERS = (
+    "That proposal has lapsed, been answered, or been replaced. Nothing was changed. Ask again if you still want the change.",
+    "To confirm or cancel, press the button on the proposal itself. Nothing was changed.",
+    "Only the person who asked for this change can confirm or cancel it.",
+    "ℹ️ This proposal lapsed before it was confirmed. Nothing was changed. Ask again for a new one.",
+    "❎ Cancelled. Nothing was changed.",
+    "⚠️ This proposal could not be recorded, so it cannot be confirmed. Nothing was changed.",
+    "✅ Done.",
+)
 # What each one means, in the words the run's record carries. The publish
 # failure is its own class rather than part of the refusal above because it
 # says something different about the install: the door and the principal map
@@ -600,7 +720,8 @@ _REFUSAL_DETAIL = {
         "on the bus, so no executor can ever see the prompt"
     ),
     REFUSAL_NO_TASK: (
-        "the gateway answered the turn without starting a task (a steer, a status answer, or a stop)"
+        "the gateway answered the turn without starting a task "
+        "(a steer, a status answer, a stop, or a refused option click)"
     ),
     REFUSAL_NO_ANSWER: "the gateway did not say what it did with the prompt inside its own bound",
     REFUSAL_QUEUED: (
@@ -759,9 +880,65 @@ RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 RETRY_AFTER_HEADER = "Retry-After"
 
 
+
+def shown_texts(entries: Any) -> list[str]:
+    """The texts the conversation shows in ``entries``: posts and edits, not a relayed report."""
+    return [
+        str(entry.get("text") or "")
+        for entry in entries or []
+        if isinstance(entry, Mapping)
+        and entry.get("kind") in (ENTRY_POST, ENTRY_EDIT)
+        and entry.get(ENTRY_REPORT_FIELD) is not True
+    ]
+
+
+def answered_without_task_entry(conversation: str, note: str) -> dict[str, Any]:
+    """:data:`ANSWERED_WITHOUT_TASK_ENTRY` for a follow-up on ``conversation``
+    that the gateway answered with ``note`` and no task."""
+    return {
+        "name": ANSWERED_WITHOUT_TASK_ENTRY,
+        "args": {"conversation": conversation},
+        "result": {"note": note},
+        "status": "completed",
+    }
+
+
+def holds_steer_ack(texts: Any) -> bool:
+    """Whether any of ``texts`` holds one of the gateway's :data:`STEER_ACKS`."""
+    return any(ack in str(text) for ack in STEER_ACKS for text in texts or [])
+
+
+def distinct(texts: Any) -> list[str]:
+    """``texts`` with repeats dropped, first occurrence kept, in order."""
+    seen: set[str] = set()
+    return [t for t in texts or [] if not (t in seen or seen.add(t))]
+
+
+def settled_lines(entries: Any) -> list[str]:
+    """The texts that ``entries`` show both as an edit and as a post: how the
+    gateway's ``settleProposal`` answers a text card's typed confirm (it edits
+    the card to the outcome line and posts the same line as the answer)."""
+    shown = [e for e in entries or [] if isinstance(e, Mapping) and e.get(ENTRY_REPORT_FIELD) is not True]
+    edits = {str(e.get("text") or "") for e in shown if e.get("kind") == ENTRY_EDIT}
+    posts = [str(e.get("text") or "") for e in shown if e.get("kind") == ENTRY_POST]
+    return distinct(t for t in posts if t and t in edits)
+
+
+def is_gateway_answer(texts: Any, settled: Any = ()) -> bool:
+    """Whether a follow-up's no-task answer is the gateway's own answer to it:
+    one of :data:`CONFIRM_ANSWERS`, or a settled proposal's outcome line
+    (:func:`settled_lines`). Anything else (a steer, a "still running" notice,
+    a transient refusal) is not, and the caller retries it."""
+    return bool(list(settled or [])) or any(a in str(t) for a in CONFIRM_ANSWERS for t in texts or [])
+
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The conversation key for one case's repetition in one run, unprefixed."""
     return KEY_SEPARATOR.join((run_id, case_id, repetition))
+
+
+def is_option_reply(text: str) -> bool:
+    """Whether ``text`` is exactly a fixed option reply (:data:`OPTION_REPLY`)."""
+    return OPTION_REPLY.fullmatch(text) is not None
 
 
 def message_id(run_id: str, case_id: str, repetition: str) -> str:
@@ -1047,6 +1224,11 @@ class Fold:
     terminal: str = ""
     terminal_source: str = ""
     terminal_reason: str = ""
+    # Whether this task's terminal entry carried the door's hand-off mark
+    # (:data:`ENTRY_CARDS_FIELD`): the turn's own posts are its acknowledgement
+    # of work handed to cards, not its answer. False on a door older than the
+    # mark, which grades as before.
+    handed_to_cards: bool = False
     # The result artifact's text as the read route's fold reported it, when
     # the terminal was adopted from the stream rather than posted by the
     # relay (:data:`OUTCOME_STREAM_TERMINAL`). The deliverable falls back to
@@ -1388,7 +1570,8 @@ class Fold:
         canceled-before-start says the bridge dropped a queued task that
         never ran. None is an answer. Every other failed or canceled
         terminal, including one with a reason this side does not know, is
-        graded.
+        graded. The harness overrides one case: a canceled-before-start
+        after its own stop for a session chain goes to the stop hook.
         """
         if not self.final or self.gateway_declared:
             return ""
@@ -1493,6 +1676,8 @@ class Fold:
                     str(entry.get("source") or ""),
                     str(entry.get("reason") or ""),
                 )
+                if entry.get(ENTRY_CARDS_FIELD) is True:
+                    self.handed_to_cards = True
         else:
             self.malformed += 1
 
@@ -1604,6 +1789,9 @@ class Probe:
     # session named after it, which is where the harness finds the kanban
     # cards a delegating turn filed (``harness._await_delegated_cards``).
     context_id: str = ""
+    # The conversation's live confirm offer (:data:`PROBE_OFFER_ID_KEY`), the
+    # id a confirm names; ``""`` when there is none or the door predates it.
+    offer_id: str = ""
 
     @classmethod
     def from_body(cls, body: dict[str, Any]) -> Probe | None:
@@ -1668,6 +1856,7 @@ class Probe:
             last_post=str(last_post.get("text") or "") if isinstance(last_post, dict) else "",
             error=str(raw.get("error") or ""),
             context_id=str(raw.get("contextId") or ""),
+            offer_id=str(raw.get(PROBE_OFFER_ID_KEY) or ""),
         )
 
     @property
@@ -1745,10 +1934,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Called with the port of every request that names one, before it is sent;
+# returns why it must not go, or None. The harness sets it so that a tunnel
+# port another process has taken over gets no request carrying a bearer
+# token.
+PORT_GUARD: Callable[[int], str | None] | None = None
+
+
+class PortGuard(urllib.request.BaseHandler):
+    """Refuses a request ``PORT_GUARD`` names before anything is sent.
+
+    The refusal is a ``URLError`` over a ``ConnectionRefusedError``, so
+    callers classify it as they do a connection that never opened.
+    """
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        guard = PORT_GUARD
+        port = urllib.parse.urlsplit(request.full_url).port
+        if guard is not None and port:
+            reason = guard(port)
+            if reason:
+                raise urllib.error.URLError(ConnectionRefusedError(reason))
+        return request
+
+
 # ProxyHandler({}): the destination is always a loopback port-forward, and
 # urllib would otherwise honour http_proxy with no bypass for it. Same
 # reasoning as the harness's own opener.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), PortGuard)
 
 
 def _retry_after(exc: urllib.error.HTTPError) -> float | None:
@@ -1856,12 +2069,25 @@ class InjectTask:
         parameters: dict[str, str] | None = None,
         intent: str = "",
         reply_to: str = "",
+        clicked: str = "",
+        offer_id: str = "",
+        memory_scope: str = "",
     ) -> None:
         # Refused here, before anything is sent: a typo would otherwise cost a
         # lease to learn from the door's 400.
         if intent and intent not in INTENTS:
             raise ValueError(
                 f"inject intent {intent!r} is not one the door takes: empty or one of {sorted(INTENTS)}"
+            )
+        if offer_id and intent != INTENT_CONFIRM:
+            raise ValueError(f"an inject offerId goes only with the {INTENT_CONFIRM!r} intent")
+        # The same for a click: the door answers each of these with a 400.
+        if clicked and (reply_to or intent or profile or parameters):
+            raise ValueError("an inject click takes no replyTo, no intent, no profile and no parameters")
+        if clicked and not is_option_reply(prompt):
+            raise ValueError(
+                "the text of an inject click is a fixed option reply ('apply' or 'apply Option <letter>'), "
+                f"not {prompt!r}"
             )
         self.base_url = base_url.rstrip("/")
         self.conversation = conversation
@@ -1877,6 +2103,22 @@ class InjectTask:
         # The task whose relayed report the turn answers (REPLY_TO_FIELD);
         # empty sends the turn under no report, as every turn was sent before.
         self.reply_to = reply_to
+        # The planted report that the turn clicks (CLICKED_FIELD); empty sends
+        # a typed message, as every turn was sent before.
+        self.clicked = clicked
+        # The offer a confirm names (OFFER_ID_FIELD); empty sends a confirm
+        # naming none, or no confirm at all.
+        self.offer_id = offer_id
+        # Optional per-invocation memory isolation scope for dev/eval
+        # multi-conversation runs (MEMORY_SCOPE_FIELD); empty leaves it unset.
+        self.memory_scope = memory_scope
+        # The entries of the door's answer to the POST. For a turn that
+        # started no task, the gateway's reply is in them.
+        self.answer_entries: list[dict[str, Any]] = []
+        # Whether the door answered this POST as a repeat of a message id it
+        # already had (``deduplicated``, or its durable "already accepted"
+        # note); answer_entries is then empty.
+        self.deduplicated = False
         # The conversation's session record (its contextId) as the last read
         # the door answered reported it, kept across a transport failure so a
         # caller that has to clean up after the turn still knows its session.
@@ -1948,6 +2190,18 @@ class InjectTask:
             )
         return probe
 
+    def live_offer(self) -> Probe | None:
+        """One probed read of the conversation. Its :attr:`Probe.offer_id` is
+        the live confirm offer: ``""`` for none, or a door that predates the
+        field. ``None`` when the answer carried no probe; a probe whose
+        :attr:`Probe.could_look` is false saw nothing either, so neither says
+        there is no offer.
+
+        Raises:
+            InjectUnavailable: The gateway could not be reached.
+        """
+        return Probe.from_body(self._poll("", 0, 0))
+
     def submit(self) -> str:
         """POST the prompt and return the task id the gateway started.
 
@@ -1982,8 +2236,14 @@ class InjectTask:
                 payload["parameters"] = self.parameters
         if self.intent:
             payload[INTENT_FIELD] = self.intent
+        if self.offer_id:
+            payload[OFFER_ID_FIELD] = self.offer_id
         if self.reply_to:
             payload[REPLY_TO_FIELD] = self.reply_to
+        if self.clicked:
+            payload[CLICKED_FIELD] = self.clicked
+        if self.memory_scope:
+            payload[MEMORY_SCOPE_FIELD] = self.memory_scope
         self.unanswered_post = True
         try:
             body = _request(
@@ -2006,6 +2266,15 @@ class InjectTask:
         self.note = str(body.get("note") or "")
         self.refusal = str(body.get("refusal") or "")
         self.task_id = str(body.get("taskId") or "")
+        # A deduplicated answer (the door answering a repeat of a message id
+        # from the first submission, in memory or from its durable record)
+        # carries the whole transcript, every entry from the start, not this
+        # turn's answer. Its entries say nothing about what this message got,
+        # so none are kept as its answer.
+        self.deduplicated = bool(body.get("deduplicated")) or self.note.startswith(INJECT_MATCHED_NOTE)
+        self.answer_entries = (
+            [] if self.deduplicated else [entry for entry in body.get("entries") or [] if isinstance(entry, dict)]
+        )
         if self.refusal == REFUSAL_QUEUED:
             seqs, notice = [], ""
             for entry in body.get("entries") or []:
@@ -2703,3 +2972,27 @@ class InjectTask:
         except InjectUnavailable as exc:
             _log.warning("inject: could not read what the cancel of %s found: %s", task_id, exc)
             return None
+
+
+def reset_inject_memory(
+    base_url: str,
+    token: str,
+    *,
+    author: str = DEFAULT_AUTHOR,
+    memory_scope: str = "",
+) -> dict[str, Any]:
+    """Clear personal conversational memory for an eval author on the inject door.
+
+    Posts ``{"author": author, "memoryScope": memory_scope}`` (omitting
+    ``memoryScope`` when empty) to :data:`MEMORY_RESET_PATH` with the door's
+    bearer token.
+    """
+    payload: dict[str, Any] = {MEMORY_RESET_AUTHOR_FIELD: author}
+    if memory_scope:
+        payload[MEMORY_SCOPE_FIELD] = memory_scope
+    return _request(
+        base_url.rstrip("/") + MEMORY_RESET_PATH,
+        MEMORY_RESET_TIMEOUT_SECONDS,
+        token,
+        payload,
+    )

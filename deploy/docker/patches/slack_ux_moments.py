@@ -22,7 +22,8 @@ forge confirms the agent's own credential authored it, so the worker's
 wording decides nothing. :func:`pr_opened` reads a note or report
 saying a PR was opened, as the fallback for one opened any other way; the two
 share one record of what each thread was shown, so a PR posts once whichever
-path reaches it first. A GitLab merge request gets the same message, with
+path reaches it first. A Bitbucket Cloud pull request (bitbucket.org) gets the
+same message, with "Files changed" at its diff. A GitLab merge request gets the same message, with
 "Open MR" for its first button, when it is on gitlab.com or on the host of a
 GitLab entry in the mounted ``managed_repos`` file (the GitOps repository and
 the managed ones), which is read only for a text holding a merge request url.
@@ -124,6 +125,8 @@ except ImportError:  # not staged for the image-build check: gitlab.com only
 
 #: The ``pr_opened`` event field carrying the forge's proposal state (``open`` or ``merged``).
 PR_STATE_FIELD = "state"
+#: The ``pr_opened`` event field that is true when the forge holds the proposal as a draft.
+PR_DRAFT_FIELD = "draft"
 
 #: The ``type`` of a ``managed_repos`` entry on GitLab, as in
 #: ``gitops_workspace.FORGE_PROPOSAL_NOUNS``. The host of each such entry is one
@@ -318,7 +321,7 @@ def _managed_gitlab_hosts() -> frozenset[str]:
 
 
 async def _announce(
-    adapter: Any, sub: dict, url: str, repo: str, number: str, line: str, state: str = ""
+    adapter: Any, sub: dict, url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False
 ) -> bool:
     """Post the PR at ``url`` in the card's thread unless that thread already has it; True when it posted.
 
@@ -329,11 +332,11 @@ async def _announce(
     if key in _announced:
         return False
     if _chat_route(adapter):
-        chat = _chat.pr_message(url, repo, number, line, state=state)
-        if not await _send_chat(adapter, sub, _chat.pr_text(url, repo, number, line, state=state), chat):
+        chat = _chat.pr_message(url, repo, number, line, state=state, draft=draft)
+        if not await _send_chat(adapter, sub, _chat.pr_text(url, repo, number, line, state=state, draft=draft), chat):
             return False
     else:
-        blocks, fallback = _moments.pr_opened(url, repo, number, line, state=state)
+        blocks, fallback = _moments.pr_opened(url, repo, number, line, state=state, draft=draft)
         if await _post(adapter, sub, blocks, fallback, _moments.PR_SIDE_BAR) is None:
             return False
     _remember(_announced, key, None)
@@ -344,7 +347,7 @@ async def pr_event(adapter: Any, sub: dict, payload: Any, text: str = "") -> boo
     """Post the PR a ``pr_opened`` event recorded, once per thread; True when it posted.
 
     ``payload`` is the event's: the ``url``, ``number``, ``title`` and optional
-    ``state`` the forge answered with when the work opened it. No wording is
+    ``state`` and ``draft`` the forge answered with when the work opened it. No wording is
     read to decide, and the url must be one :func:`pr_opened` would announce.
     The evidence line is the first line of ``text`` (the worker's words
     delivered after the event) naming the PR, else its title.
@@ -360,7 +363,8 @@ async def pr_event(adapter: Any, sub: dict, payload: Any, text: str = "") -> boo
     line = _moments.evidence_line(text, url, number) or str(payload.get("title") or "").strip()
     raw_state = payload.get(PR_STATE_FIELD)
     state = raw_state if isinstance(raw_state, str) else ""
-    return await _announce(adapter, sub, url, repo, number, line, state=state)
+    draft = payload.get(PR_DRAFT_FIELD) is True
+    return await _announce(adapter, sub, url, repo, number, line, state=state, draft=draft)
 
 
 async def pr_opened(adapter: Any, sub: dict, text: str) -> bool:

@@ -1,11 +1,12 @@
 """The agent images ship a Node at or above the release that fixed their last finding.
 
 The Hermes image brings one Node binary, /usr/local/bin/node, and the pinned
-Hermes ships 26.5.1, which has a Critical finding (CVE-2026-111497, fixed in
-26.12.1). The Hermes pin does not move for it, so the `hermes-cleaned` stage of
-deploy/docker/Dockerfile replaces the binary with the one of a pinned release
-from nodejs.org. That stage is not shipped: `agent-base` copies its tree in as
-one layer, so no layer of a pushed image holds the old binary.
+Hermes ships 26.5.1, which has two Critical findings (CVE-2026-111497, fixed in
+26.12.1, and CVE-2026-143945, fixed in 26.15.1). The Hermes pin does not move
+for them, so the `hermes-cleaned` stage of deploy/docker/Dockerfile replaces
+the binary with the one of a pinned release from nodejs.org. That stage is not
+shipped: `agent-base` copies its tree in as one layer, so no layer of a pushed
+image holds the old binary.
 
 These tests read the Dockerfile as instructions and hold:
 
@@ -43,8 +44,8 @@ from test_agent_image_npm_layers import _stages
 
 _DOCKERFILE = Path(__file__).resolve().parents[1] / "deploy" / "docker" / "Dockerfile"
 
-# The first Node 26 release without CVE-2026-111497.
-_FLOOR = (26, 12, 1)
+# The first Node 26 release without CVE-2026-143945.
+_FLOOR = (26, 15, 1)
 
 _STAGE = "hermes-cleaned"
 _SHIPPED = ("agent-base", "platform")
@@ -202,7 +203,7 @@ class AgentImageNodePinTest(unittest.TestCase):
         self.assertEqual([], problems(self.text))
 
     def test_a_pin_below_the_floor_is_caught(self) -> None:
-        for version in ("26.5.1", "26.12.0", "24.99.9"):
+        for version in ("26.5.1", "26.12.0", "26.15.0", "24.99.9"):
             with self.subTest(version=version):
                 changed = self._changed(self._pin(), f"ARG NODE_VERSION={version}")
                 self.assertIn(

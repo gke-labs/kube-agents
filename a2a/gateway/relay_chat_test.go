@@ -418,7 +418,7 @@ func TestAChildsEndLeavesTheMarkToTheWake(t *testing.T) {
 		return len(pref.Children) == 1
 	})
 	completeTask(t, exec, "delegated to platform")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	publishFinal(t, r, child, targetPlatform, lib.StateFailed, "reason: quota - exceeded")
 	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
 	wakeSession := spawn.calls()[1].Session

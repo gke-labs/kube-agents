@@ -18,11 +18,11 @@ type hookedHomeReporter struct {
 	atPost func()
 }
 
-func (h *hookedHomeReporter) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
+func (h *hookedHomeReporter) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error) {
 	if h.atPost != nil {
 		h.atPost()
 	}
-	return h.fakeHomeReporter.postHomeReport(ctx, home, thread, text, chat)
+	return h.fakeHomeReporter.postHomeReport(ctx, home, thread, text, chat, incidentSource)
 }
 
 // TestAScheduledRunIsRecordedPostingBeforeItsPost: the record saying a post

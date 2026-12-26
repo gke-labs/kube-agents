@@ -48,7 +48,6 @@ import (
 )
 
 const (
-	credentialProxyControlSecretSuffix = "-credential-proxy-control"           // #nosec G101 -- Secret name suffix, not a credential.
 	credentialProxyControlDataKey      = "token"                               // #nosec G101 -- Secret data map key, not a credential.
 	credentialProxyControlVolume       = "credential-proxy-control"            // #nosec G101 -- Volume name, not a credential.
 	credentialProxyControlMountPath    = "/var/run/secrets/kubeagents/control" // #nosec G101 -- Mount directory path, not a credential.
@@ -119,7 +118,7 @@ type brokerControlSnapshot struct {
 }
 
 func credentialProxyControlSecretName(agent *agentv1alpha1.PlatformAgent) string {
-	return agent.Name + credentialProxyControlSecretSuffix
+	return agentv1alpha1.CredentialProxyControlSecretName(agent.Name)
 }
 
 func credentialProxyControlFilePath() string {
@@ -617,6 +616,62 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 		return 0, nil
 	}
 
+	// Which pods are current: the Deployment's newest ReplicaSet's, once
+	// the Deployment controller has observed its spec and unless the
+	// template carries fields another manager added; otherwise the stamped
+	// template hash, as before (credential_proxy_handoff_currency.go).
+	currentRS, currentRSKnown, err := r.credentialProxyCurrentReplicaSet(ctx, proxyDep)
+	if err != nil {
+		return 0, err
+	}
+	foreign := r.credentialProxyForeignFields(agent, proxyDep)
+	byReplicaSet := currentRSKnown && len(foreign) == 0
+	// With such fields on the template, a pod of the newest ReplicaSet is
+	// held when a pod of another ReplicaSet matches the stamped hash as
+	// well, even one being deleted (its replacement may not be listed
+	// yet): then only an outside edit tells them apart. A held pod never
+	// matches and is never activated, so the hold survives the active pod
+	// restarting as a standby, when the newest-first tie-break would
+	// otherwise pick it (credential_proxy_handoff_currency.go).
+	heldPods := map[string]bool{}
+	if currentRSKnown && len(foreign) > 0 {
+		otherMatches := false
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if !podOnReplicaSet(pod, currentRS) && matchesProxyPodTemplate(pod, proxyDep) {
+				otherMatches = true
+				break
+			}
+		}
+		if otherMatches {
+			for i := range pods.Items {
+				if pod := &pods.Items[i]; podOnReplicaSet(pod, currentRS) {
+					heldPods[pod.Name] = true
+				}
+			}
+		}
+	}
+	// A rollout the handoff won't promote, because its template carries
+	// fields another manager added, is said so on the PlatformAgent, whether
+	// or not its held pod is running yet.
+	for i := range pods.Items {
+		if pod := &pods.Items[i]; heldPods[pod.Name] && pod.DeletionTimestamp == nil {
+			credentialProxyHandoffHeldFrom(ctx).set(credentialProxyHandoffHeldMessage(proxyDep, foreign))
+			log.Info("credential-proxy rollout held: its template carries fields another manager added",
+				"deployment", proxyDep.Name, "namespace", proxyDep.Namespace, "pod", pod.Name)
+			break
+		}
+	}
+	podMatches := func(pod *corev1.Pod) bool {
+		if heldPods[pod.Name] {
+			return false
+		}
+		if byReplicaSet {
+			return podOnReplicaSet(pod, currentRS)
+		}
+		return matchesProxyPodTemplate(pod, proxyDep)
+	}
+
 	probed := make([]brokerPodProbe, 0, len(live))
 	var targetCandidates []brokerPodProbe
 	var retireOnly []brokerPodProbe
@@ -626,7 +681,7 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 			pod:     pod,
 			status:  status,
 			snap:    snap,
-			matches: matchesProxyPodTemplate(pod, proxyDep),
+			matches: podMatches(pod),
 			legacy:  qerr == nil && status == http.StatusNotFound,
 			err:     qerr,
 		}
@@ -693,6 +748,12 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 		}
 		return strings.Compare(a.pod.Name, b.pod.Name)
 	})
+
+	// A held pod sorts last, but can still lead when no other pod is
+	// running: the other ReplicaSet's replacement is starting. Wait for it.
+	if heldPods[targetCandidates[0].pod.Name] {
+		return credentialProxyControlRequeueInterval, nil
+	}
 
 	target := targetCandidates[0]
 	if target.err != nil {

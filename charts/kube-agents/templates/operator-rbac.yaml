@@ -59,6 +59,24 @@ rules:
     verbs:
       - get
   - apiGroups:
+      - admissionregistration.k8s.io
+    resourceNames:
+      - kube-agents-agentschedule-provenance
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    verbs:
+      - get
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resourceNames:
+      - kube-agents-unattended-writes
+    resources:
+      - validatingadmissionpolicies
+      - validatingadmissionpolicybindings
+    verbs:
+      - get
+  - apiGroups:
       - apiextensions.k8s.io
     resources:
       - customresourcedefinitions
@@ -136,6 +154,7 @@ rules:
     resources:
       - agentplugins
       - agentschedules
+      - schedulerunners
       - tiers
     verbs:
       - get
@@ -359,6 +378,7 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods/eviction
       - podtemplates
     verbs:
       - create
@@ -395,6 +415,7 @@ rules:
     resources:
       - agentschedules
       - dispatchjobtemplates
+      - schedulerunners
     verbs:
       - create
       - delete

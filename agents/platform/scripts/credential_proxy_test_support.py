@@ -77,7 +77,9 @@ _UNREAD_RESPONSE_BYTES = 8 << 20
 # whole request head would never close on it.
 _DRIP_INTERVAL_SECONDS = _SHORT_IDLE_SECONDS / 5
 # A request line, header or body long enough that, dripped at that interval,
-# it is still incomplete when every window the tests arm has passed.
+# it is still incomplete when every window the tests arm has passed. The drip
+# tests wait up to half its drip time for the window's close, which tells a
+# window from none only while that is several windows long; they assert it.
 _DRIPPED_HEAD_BYTES = 400
 
 
