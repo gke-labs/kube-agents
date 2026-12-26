@@ -1272,7 +1272,7 @@ func TestHandleModelsTestAndPostAcceptGatewayVerifiedVertexModel(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models/test", strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("", "1")
+	req.Header.Set(consoleHeader, consoleHeaderValue)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verified":true`) {
@@ -1282,7 +1282,7 @@ func TestHandleModelsTestAndPostAcceptGatewayVerifiedVertexModel(t *testing.T) {
 	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/api/models", strings.NewReader(body))
 	req2.RemoteAddr = "127.0.0.1:12345"
 	req2.Header.Set("Content-Type", "application/json")
-	req2.Header.Set("", "1")
+	req2.Header.Set(consoleHeader, consoleHeaderValue)
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
