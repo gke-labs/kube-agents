@@ -60,6 +60,28 @@ func TestIsIncidentApply(t *testing.T) {
 	}
 }
 
+// MayBeIncidentApply holds for every reply IsIncidentApply takes as an apply
+// under any of the table's reports, so a caller that asks it first never skips
+// an apply. It is false for a reply no report takes.
+func TestMayBeIncidentApplyHoldsForEveryApply(t *testing.T) {
+	t.Parallel()
+	table := readApplyCases(t)
+	for _, c := range table.Cases {
+		applies := false
+		for _, report := range table.Reports {
+			applies = applies || IsIncidentApply(c.Text, report)
+		}
+		if applies && !MayBeIncidentApply(c.Text) {
+			t.Errorf("MayBeIncidentApply(%q) = false, but IsIncidentApply takes it as an apply under some report", c.Text)
+		}
+	}
+	for _, text := range []string{"what does this mean?", "thanks", "why did it restart?"} {
+		if MayBeIncidentApply(text) {
+			t.Errorf("MayBeIncidentApply(%q) = true, want false", text)
+		}
+	}
+}
+
 // A question the report itself asks is still a question (the hook's
 // test_a_question_is_not_an_apply_even_when_the_report_asks_it_too).
 func TestIsIncidentApplyRefusesAQuestionTheReportAsks(t *testing.T) {

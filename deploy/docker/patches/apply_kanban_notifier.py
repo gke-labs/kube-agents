@@ -217,8 +217,8 @@ WAKE_PATCHED = (
 # ``ev``, not ``self.d["events"]``: this loop runs once per event, and the
 # helper asks whether *this* send was the report. Handed the list it would fire
 # on a ``commented`` event too, storing the row before the ``completed``
-# iteration sends the report it claims the reader has. ``INSERT OR IGNORE``
-# would absorb the duplicate row; the premise and the log line are what it
+# iteration sends the report it claims the reader has. The store keeps the
+# notifier's first row, so it would absorb the duplicate; the premise and the log line are what it
 # would not absorb.
 #
 # ``posted=self.send_passive`` for the same reason the marker call takes it:

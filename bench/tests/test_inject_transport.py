@@ -56,6 +56,15 @@ from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import profile_hook, pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
 
+
+@pytest.fixture(autouse=True)
+def _no_session_opening_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests grade the door's fold, not the session pod's capture of
+    the opening turn, which ``test_session_trajectory.py`` covers: the
+    entry would exec into a session pod, or add an ``error`` entry for a
+    stub door that reports no route, to every record here."""
+    monkeypatch.setattr(harness, "_session_opening_entry", lambda exchange, session_capture: None)
+
 # The gateway's own placeholder, which the relay then edits in place. Spelled
 # here because the stub has to behave like the gateway, not because the
 # transport recognises it -- the whole point of the deliverable rule is that
@@ -7050,3 +7059,61 @@ def test_lifting_still_reads_the_shown_posts_as_the_text() -> None:
     # breaks ride inside the posts, so it still is.
     fold = _post_fold([("⏳ waiting on the child", False), ("the answer", False)])
     assert harness._lift_posts(fold.shown, fold.shown_posts, {0}) == "the answer"
+
+
+def test_inject_task_submit_sends_memory_scope_only_when_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_request(url: str, timeout: float, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert payload is not None
+        captured.append((url, dict(payload)))
+        return {"conversation": "inject:c", "taskId": "task-1"}
+
+    monkeypatch.setattr(inject, "_request", fake_request)
+
+    scoped = inject.InjectTask(
+        base_url="http://127.0.0.1:9999",
+        conversation="c-scoped",
+        prompt="hello",
+        token="tok",
+        memory_scope="mc-0123456789ab",
+    )
+    assert scoped.submit() == "task-1"
+    assert captured[-1][0] == "http://127.0.0.1:9999/inject"
+    assert captured[-1][1][inject.MEMORY_SCOPE_FIELD] == "mc-0123456789ab"
+
+    plain = inject.InjectTask(
+        base_url="http://127.0.0.1:9999",
+        conversation="c-plain",
+        prompt="hello",
+        token="tok",
+    )
+    assert plain.submit() == "task-1"
+    assert inject.MEMORY_SCOPE_FIELD not in captured[-1][1]
+
+
+def test_reset_inject_memory_posts_to_reset_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, float, str, dict[str, Any] | None]] = []
+
+    def fake_request(url: str, timeout: float, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        captured.append((url, timeout, token, payload))
+        return {"ok": True, "deleted": 2}
+
+    monkeypatch.setattr(inject, "_request", fake_request)
+
+    res = inject.reset_inject_memory(
+        "http://127.0.0.1:9999/",
+        "tok-123",
+        author="eval-user-a",
+        memory_scope="mc-abcdef012345",
+    )
+    assert res == {"ok": True, "deleted": 2}
+    assert captured[-1] == (
+        "http://127.0.0.1:9999/memory/reset",
+        inject.MEMORY_RESET_TIMEOUT_SECONDS,
+        "tok-123",
+        {"author": "eval-user-a", "memoryScope": "mc-abcdef012345"},
+    )
+
+    inject.reset_inject_memory("http://127.0.0.1:9999", "tok-123", author="devops-bench")
+    assert captured[-1][3] == {"author": "devops-bench"}

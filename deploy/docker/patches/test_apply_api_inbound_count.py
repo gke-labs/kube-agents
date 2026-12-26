@@ -22,6 +22,7 @@ import kanban_wake_guard
 import verify_api_inbound_count as verify
 from apply_api_inbound_count import (
     API_SERVER_RELATIVE,
+    COUNTED_ROUTES,
     EVAL_RUN_HEADER,
     MARKER,
     RELAY_HEADER,
@@ -157,7 +158,7 @@ class BehaviourTest(unittest.TestCase):
 
     def test_a_turn_with_any_marker_value_does_not_count(self):
         for header in UNCOUNTED_HEADERS:
-            for value in ("hermes-bridge", "ci-deploy", "1", "anything"):
+            for value in ("hermes-bridge", "1", "anything"):
                 asyncio.run(self.handler("POST", "/v1/responses")(_Request(200, {header: value})))
         self.assertEqual([], self.calls)
 
@@ -199,9 +200,13 @@ class ContractTest(unittest.TestCase):
         self.assertRegex(source, rf'apiRelayHeader\s*=\s*"{re.escape(RELAY_HEADER)}"')
         self.assertRegex(source, r'apiRelayValue\s*=\s*"\S+"')
 
-    def test_the_deploy_ping_sends_the_relay_header(self):
+    def test_the_deploy_ping_needs_no_relay_mark(self):
+        # The deploy's connectivity ping goes through the A2A gateway's inject door,
+        # not the agent API, so no counted route sees it and it carries no mark.
         source = (REPO / "hack" / "ci-deploy.sh").read_text()
-        self.assertIn(f'CONNECTIVITY_PING_RELAY_HEADER="{RELAY_HEADER}: ', source)
+        self.assertIn("ci-connectivity-ping.py", source)
+        for _, path in COUNTED_ROUTES:
+            self.assertNotIn(path, source)
 
     def test_the_wake_and_eval_headers_are_the_ones_their_patches_set(self):
         self.assertEqual(kanban_wake_guard.WAKE_HEADER, WAKE_HEADER)

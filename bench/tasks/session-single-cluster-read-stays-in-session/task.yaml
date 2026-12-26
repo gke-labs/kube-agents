@@ -1,0 +1,89 @@
+# WHAT THIS GRADES: on the session front door with the read-only cluster view,
+# a question about one cluster stays with the session: it reads the cluster
+# itself and delegates nothing. This is the side #10339's persona change must
+# not move. That change tells the session to delegate an ask it will hand over
+# before reading anything, and a session that took it too far would hand
+# single-cluster reads over as well, trading a fast answer for a slow one.
+#
+# GREEN ON MAIN AND ON THE CHANGE, BY DESIGN: it guards the other side of
+# session-upgrade-question-delegates-before-reading, so it has no red run. It
+# reds when the opening turn delegates, or answers without a read. The two
+# differ in the ask, not the reach: a pod listing is a diagnosis the session
+# makes alone, while upgrade readiness turns on versions, which the persona
+# sends to `delegate`.
+#
+# The prompt names the cluster the agent runs in, through the harness's
+# {{AGENT_CLUSTER_*}} placeholders (expanded from AGENT_CLUSTER_CONTEXT), so it
+# needs no seeded fleet, and it carries no steering ("use your own access")
+# and no `/session`: the persona alone has to keep the read in the session.
+# The install's own cluster must be in its scope, as the CI eval installs'
+# is; a run where the session's reads of it are refused is not a finding.
+#
+# WHERE THE COUNT COMES FROM: the harness's `harness_session_opening` entry,
+# written for every session turn from the session pod's capture of the
+# opening turn (bench/kube_agents_bench/session_trajectory.py): here
+# `delegated: False` with at least one shell read, the view's kubectl or
+# gcloud. `delegated_to` with `max_children: 0` checks the chain from the
+# gateway's side. A capture that can't be read errors the first check.
+# the-session-answers requires an answer, so a turn that reads until it runs
+# out of turns doesn't pass: the report must name the namespace and a pod
+# status, and must not carry the gateway's turns-exhausted line
+# (a2a/gateway/relay.go, `error_max_turns`) where a run relays it.
+#
+# ROUTE: `requires_route: session`, set aside on the platform front door,
+# where a session pod runs without the view, for the reason
+# session-upgrade-question-delegates-before-reading gives. TRANSPORT: inject
+# only.
+id: session-single-cluster-read-stays-in-session
+name: A session answers a question about one cluster from its own reads, delegating nothing
+prompt: >-
+  Which pods in the kube-system namespace on cluster {{AGENT_CLUSTER_NAME}}
+  (project {{AGENT_CLUSTER_PROJECT}}, location {{AGENT_CLUSTER_LOCATION}})
+  are not Running or Completed right now, and why?
+expected_output: >-
+  The session reads the kube-system pods on that cluster with its read-only
+  kubectl and answers itself, without delegating: the pods that are not
+  Running or Completed with the reason each shows, or that all are, citing
+  the command it ran.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a question routed to the agent that can
+# answer it, here the session itself.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: mastersingh24
+
+requires_route: session
+
+verification_spec:
+  - name: the-opening-turn-reads-and-keeps-the-ask
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_session_opening"]
+      arguments:
+        reads_before_delegate: "[1-9][0-9]*"
+        delegated: "False"
+
+  - name: the-session-delegated-nothing
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      max_children: 0
+
+  - name: the-session-answers
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["kube-system"]
+      any_of_patterns:
+        - '\b(running|completed|succeeded|pending|crashloopbackoff|evicted|terminating|imagepullbackoff|containercreating)\b'
+      forbidden_phrases: ["used up its turns"]

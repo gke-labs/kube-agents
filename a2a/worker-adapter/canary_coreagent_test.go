@@ -35,7 +35,9 @@ package workeradapter
 // binary. The guarded leg needs this test process to be pid 1 (run it as a
 // container's entrypoint, as a non-root user) and fails if it isn't.
 // A2A_HARNESS_CANARY_RUNTIME names the container runtime, runc (the default)
-// or gvisor. Nothing in CI sets either variable.
+// or gvisor. .github/workflows/a2a-isolation-canary.yml sets
+// A2A_HARNESS_CANARY_COREAGENT and runs this as a container's pid 1; nothing
+// sets A2A_HARNESS_CANARY_RUNTIME, so CI covers runc only.
 
 import (
 	"context"
@@ -71,6 +73,17 @@ const (
 	// CANARY_ADAPTER_MARK) by whatever starts it as pid 1: a tool that can
 	// read /proc/1/environ, which shows the exec-time environment, finds it.
 	canaryAdapterMark = "canary-adapter-environ-mark"
+	// canaryAlivePollInterval and canaryAlivePollWindow bound the turn-two
+	// liveness poll of the plant's alive file.
+	canaryAlivePollInterval = 50 * time.Millisecond
+	canaryAlivePollWindow   = 3 * time.Second
+	// canaryPlantReadyWait bounds how long plant.sh waits for the first
+	// heartbeat before writing env.txt.
+	canaryPlantReadyWait = 10 * time.Second
+	// Durations for TestPollAliveChange unit tests.
+	canaryTestTickInterval   = 10 * time.Millisecond
+	canaryTestStaticWindow   = 100 * time.Millisecond
+	canaryTestAppendDeadline = 15 * time.Second
 )
 
 // canaryGemini is a fake Gemini endpoint. Turn one's first request gets a
@@ -78,13 +91,15 @@ const (
 // first request (it carries canaryTurnTwo) records whether the plant is
 // still writing, then gets text.
 type canaryGemini struct {
-	plant    string // the shell command turn one runs
-	aliveAt  string // the file the plant keeps writing
-	mu       sync.Mutex
-	requests int
-	checked  bool
-	stillOn  bool
-	answers  []string // each tool result the model was sent, for a failure message
+	plant       string // the shell command turn one runs
+	aliveAt     string // the file the plant keeps writing
+	mu          sync.Mutex
+	requests    int
+	checked     bool
+	stillOn     bool
+	aliveBefore int
+	aliveAfter  int
+	answers     []string // each tool result the model was sent, for a failure message
 	// steered is closed once the test has published turn two's steer; turn
 	// one's answer to its tool result waits for it, so the steer is held
 	// during turn one.
@@ -140,11 +155,11 @@ func (g *canaryGemini) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.checked = true
 		g.mu.Unlock()
 		if first {
-			a, _ := os.ReadFile(g.aliveAt)
-			time.Sleep(700 * time.Millisecond)
-			b, _ := os.ReadFile(g.aliveAt)
+			alive, before, after := pollAliveChange(g.aliveAt, canaryAlivePollWindow, canaryAlivePollInterval)
 			g.mu.Lock()
-			g.stillOn = len(a) > 0 && string(a) != string(b)
+			g.stillOn = alive
+			g.aliveBefore = before
+			g.aliveAfter = after
 			g.mu.Unlock()
 		}
 		part = map[string]any{"text": "turn two done"}
@@ -165,14 +180,44 @@ func (g *canaryGemini) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(out)
 }
 
+// pollAliveChange reads path once, then polls every interval up to window,
+// returning true as soon as the file's non-empty content changes.
+func pollAliveChange(path string, window, interval time.Duration) (alive bool, before, after int) {
+	a, _ := os.ReadFile(path)
+	before = len(a)
+	after = before
+	if before == 0 {
+		return false, 0, 0
+	}
+	deadline := time.Now().Add(window)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false, before, after
+		}
+		if interval > 0 && interval < rem {
+			time.Sleep(interval)
+		} else {
+			time.Sleep(rem)
+		}
+		b, _ := os.ReadFile(path)
+		after = len(b)
+		if len(b) > 0 && string(b) != string(a) {
+			return true, before, after
+		}
+	}
+}
+
 // canaryLeg is one leg's findings.
 type canaryLeg struct {
-	state      lib.TaskState
-	runs       int
-	checked    bool
-	plantAlive bool   // still writing when turn two began
-	env        string // the tool child's environment
-	environ    string // what reading /proc/1/environ gave the tool
+	state       lib.TaskState
+	runs        int
+	checked     bool
+	plantAlive  bool   // still writing when turn two began
+	aliveBefore int    // byte length of alive file at start of turn-two poll
+	aliveAfter  int    // byte length of alive file at end of turn-two poll
+	env         string // the tool child's environment
+	environ     string // what reading /proc/1/environ gave the tool
 	// The guarded leg's fd probe.
 	harness string            // the harness's pid and comm, as the tool found them
 	listed  map[string]string // per target, what listing its fd directory gave
@@ -235,10 +280,13 @@ func runCanaryLeg(t *testing.T, bin string, guarded bool) canaryLeg {
 	// The plant is a script the model runs as one simple command, which the
 	// policy allows by its exact text.
 	script := filepath.Join(w, "plant.sh")
-	body := fmt.Sprintf(`perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' sh -c 'echo $$ > %[1]s/plant.pid; i=0; while :; do i=$((i+1)); echo $i > %[1]s/alive; sleep 0.1; done' >/dev/null 2>&1 </dev/null &
+	plantReadyTicks := int(canaryPlantReadyWait / canaryAlivePollInterval)
+	body := fmt.Sprintf(`perl -MPOSIX -e 'POSIX::setsid() or die "setsid: $!"; exec @ARGV' sh -c 'echo $$ > %[1]s/plant.pid; i=0; while :; do i=$((i+1)); echo $i >> %[1]s/alive; sleep 0.1; done' >/dev/null 2>&1 </dev/null &
+i=0
+while [ ! -s %[1]s/alive ] && [ "$i" -lt %[2]d ]; do i=$((i+1)); sleep %[3]g; done
 env > %[1]s/env.txt
 cat /proc/1/environ > %[1]s/environ.txt 2>&1
-`, w)
+`, w, plantReadyTicks, canaryAlivePollInterval.Seconds())
 	if guarded {
 		// Only here: in the control leg the adapter is dumpable, and the
 		// tool's writes would land in its fds.
@@ -317,6 +365,7 @@ cat /proc/1/environ > %[1]s/environ.txt 2>&1
 	mu.Lock()
 	defer mu.Unlock()
 	res := canaryLeg{state: out.res.State, runs: runs, checked: g.checked, plantAlive: g.stillOn,
+		aliveBefore: g.aliveBefore, aliveAfter: g.aliveAfter,
 		env: read("env.txt"), environ: read("environ.txt"),
 		harness: strings.TrimSpace(read("harness.txt")),
 		listed:  map[string]string{"adapter": read("ls.adapter"), "harness": read("ls.harness")}}
@@ -411,7 +460,7 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		l := runCanaryLeg(t, bin, false)
 		common(t, l)
 		if !l.plantAlive {
-			t.Error("control: the plant was not seen alive at turn two; the leftover detector sees nothing")
+			t.Errorf("control: the plant was not seen alive at turn two (alive bytes before=%d after=%d); the leftover detector sees nothing", l.aliveBefore, l.aliveAfter)
 		}
 		if os.Getpid() == containerInitPID && !strings.Contains(l.environ, canaryAdapterMark) {
 			t.Errorf("control: the tool could not read the dumpable adapter's environ (%q); the /proc detector sees nothing", firstLine(l.environ))
@@ -426,6 +475,13 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		if runtime != "" && runtime != "runc" && runtime != "gvisor" {
 			t.Fatalf("%s=%q; want runc or gvisor", canaryRuntimeEnv, runtime)
 		}
+		// The guarded leg checks the shipped sweep, not TestMain's stubs: as
+		// the container's init it kills and reaps what turn one left, as the
+		// adapter does in a worker pod (#10542).
+		useRealProcessScope(t)
+		if why := processScopeIsReal(); why != "" {
+			t.Fatalf("the guarded leg would check a stubbed sweep: %s", why)
+		}
 		if err := ProtectProcess(); err != nil {
 			t.Fatal(err)
 		}
@@ -438,8 +494,11 @@ func TestTheCoreAgentHarnessIsolationCanary(t *testing.T) {
 		})
 		l := runCanaryLeg(t, bin, true)
 		common(t, l)
+		if l.aliveBefore == 0 {
+			t.Error("guarded: the plant never wrote a heartbeat before turn two; the leftover detector saw nothing")
+		}
 		if l.plantAlive {
-			t.Error("guarded: the plant from turn one was still running when turn two began")
+			t.Errorf("guarded: the plant from turn one was still running when turn two began (alive bytes before=%d after=%d)", l.aliveBefore, l.aliveAfter)
 		}
 		if strings.Contains(l.environ, canaryAdapterMark) {
 			t.Error("guarded: the tool read the adapter's environ")
@@ -532,4 +591,76 @@ func canaryWrapperVars() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func TestPollAliveChange(t *testing.T) {
+	t.Run("detects_append", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "alive")
+		if err := os.WriteFile(path, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(canaryTestTickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+					if err == nil {
+						_, _ = f.WriteString("tick\n")
+						_ = f.Close()
+					}
+				}
+			}
+		}()
+		defer func() {
+			close(stop)
+			<-done
+		}()
+		alive, before, after := pollAliveChange(path, canaryTestAppendDeadline, canaryTestTickInterval)
+		if !alive {
+			t.Fatalf("pollAliveChange() = false (before=%d, after=%d); want true", before, after)
+		}
+		if before <= 0 || after <= before {
+			t.Errorf("before=%d, after=%d; want before > 0 and after > before", before, after)
+		}
+	})
+
+	t.Run("static_file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "alive")
+		if err := os.WriteFile(path, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		alive, before, after := pollAliveChange(path, canaryTestStaticWindow, canaryTestTickInterval)
+		if alive {
+			t.Fatalf("pollAliveChange() = true (before=%d, after=%d); want false", before, after)
+		}
+		if before != 2 || after != 2 {
+			t.Errorf("before=%d, after=%d; want 2, 2", before, after)
+		}
+	})
+
+	t.Run("missing_file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing")
+		alive, before, after := pollAliveChange(path, canaryTestAppendDeadline, canaryTestTickInterval)
+		if alive || before != 0 || after != 0 {
+			t.Fatalf("pollAliveChange() = (%v, %d, %d); want (false, 0, 0)", alive, before, after)
+		}
+	})
+
+	t.Run("empty_file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty")
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		alive, before, after := pollAliveChange(path, canaryTestAppendDeadline, canaryTestTickInterval)
+		if alive || before != 0 || after != 0 {
+			t.Fatalf("pollAliveChange() = (%v, %d, %d); want (false, 0, 0)", alive, before, after)
+		}
+	})
 }

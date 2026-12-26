@@ -513,6 +513,7 @@ KUBECTL_VALUE_FLAGS = frozenset(
         "--user", "--token", "-s", "--server", "--as", "--as-group", "--request-timeout",
         "--certificate-authority", "--client-certificate", "--client-key", "--tls-server-name",
         "-v", "--v", "--field-manager", "--subresource", "--cache-dir", "--profile", "--profile-output",
+        "--proxy-url",
     )
 )
 KUBECTL_FILE_FLAGS = frozenset(("-f", "--filename", "-k", "--kustomize", "--raw"))

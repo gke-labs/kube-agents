@@ -135,6 +135,11 @@ var (
 		// (withDelegateTaskDirEnv): where a collector writes each child's
 		// task text for text_file, and the sign that the tool takes it
 		EnvDelegateTaskDir,
+		// a declared-part file whose scope takes in tool children
+		// (declaredfiles.go): the submission's scopeClusterSet, for a split
+		// merge's --cluster-set. Like every name here, it reaches the shell
+		// tool, MCP stdio servers, hooks and sciontool alike.
+		EnvScopeClusterSetFile,
 		// read by credential_proxy_client.kubeconfig_dir and the fleet-audit
 		// collectors: the per-cluster kubeconfig directory, on a profile
 		// worker's scratch mount

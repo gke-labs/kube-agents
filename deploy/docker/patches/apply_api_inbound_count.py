@@ -44,9 +44,9 @@ ROUTES_REPLACEMENT = ROUTES_ANCHOR + (
 )
 
 # Headers whose presence, with any non-empty value, marks a turn no person sent:
-# the relay mark (the hermes-bridge sends `hermes-bridge`, hack/ci-deploy.sh's
-# connectivity ping `ci-deploy`), a Hermes wake self-post (kanban_wake_guard.py's
-# WAKE_HEADER) and an eval harness turn (eval_run_tag.py's header).
+# the relay mark (the hermes-bridge sends `hermes-bridge`), a Hermes wake
+# self-post (kanban_wake_guard.py's WAKE_HEADER) and an eval harness turn
+# (eval_run_tag.py's header).
 RELAY_HEADER = "X-Kube-Agents-Relay"
 WAKE_HEADER = "X-Kube-Agents-Wake-Turn"
 EVAL_RUN_HEADER = "X-Kube-Agents-Eval-Run"

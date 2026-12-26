@@ -84,11 +84,16 @@ jobs:
       # Base images and the builder image through mirror.gcr.io, as in
       # docker-build.yml: Docker Hub's per-IP anonymous limit failed five publishes
       # on main on 2026-10-09 (#2870).
+      #
+      # cleanup: false for the reason docker-build.yml gives: the builder
+      # removal frees nothing on a discarded runner. Here it took a median of
+      # 10 seconds (1 to 18 over 19 runs on 2026-12-22).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
 
       # The identity copy-candidate-images.yml writes the candidate repository
       # with. Its credentials file lands in the workspace, which is a build
@@ -152,11 +157,16 @@ jobs:
       # Base images and the builder image through mirror.gcr.io, as in
       # docker-build.yml: Docker Hub's per-IP anonymous limit failed five publishes
       # on main on 2026-10-09 (#2870).
+      #
+      # cleanup: false for the reason docker-build.yml gives: the builder
+      # removal frees nothing on a discarded runner. Here it took a median of
+      # 137 seconds (61 to 258 over 19 runs on 2026-12-22).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           buildkitd-config: .github/buildkitd.toml
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          cleanup: false
 
       # The identity copy-candidate-images.yml writes the candidate repository
       # with. Its credentials file lands in the workspace, which is a build
@@ -201,6 +211,7 @@ jobs:
         id: build-replay-proxy
         with:
           context: examples/inference-replay/replay-proxy
+          platforms: linux/amd64
           push: true
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/replay-proxy:${{ github.sha }}
@@ -279,7 +290,7 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/agent-sandbox:${{ github.sha }}
 
-      # The two plugin images and the four persona images below upgrade the
+      # The two plugin images and the six persona images below upgrade the
       # Debian base's packages in a RUN whose text never changes, so none of
       # these steps takes cache-from or cache-to: a cached layer would hold the
       # packages of the day it was first built
@@ -416,6 +427,19 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers-cluster:${{ github.sha }}
 
+      # The triage persona (#10588): the cluster persona's skills and tools,
+      # with the triage report formats and the report parameters.
+      - name: Build and Push Triage Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-triage
+        with:
+          context: agents/triage/persona
+          file: a2a/Dockerfile.persona-triage
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-triage:${{ github.sha }}
+
       - name: Build and Push A2A Auth Callout
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-a2a-authcallout
@@ -496,6 +520,28 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      # Refresh the candidate registry login just before signing (following
+      # docker-publish-gcp.yml, #6447). The initial login holds a one-hour
+      # access token; if the sequential builds finish close to that limit,
+      # Install Cosign and signing would otherwise cross expiry and fail
+      # UNAUTHORIZED, leaving remaining images unsigned. Note: unlike
+      # docker-publish-gcp.yml (where Cloud Build pushes inside GCP), late
+      # sequential build-push-action steps here still share the initial token.
+      - name: Authenticate to Google Cloud for signing
+        id: candidate-registry-auth-sign
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
+          service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
+
+      - name: Refresh the candidate registry login for signing
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.CANDIDATE_REGISTRY_HOST }}
+          username: oauth2accesstoken
+          password: ${{ steps.candidate-registry-auth-sign.outputs.access_token }}
+
       - name: Sign Agent Images
         env:
           PLATFORM_DIGEST: ${{ steps.build-platform.outputs.digest }}
@@ -515,6 +561,7 @@ jobs:
           PERSONA_HELPERS_DIGEST: ${{ steps.build-persona-helpers.outputs.digest }}
           PERSONA_HELPERS_CLUSTER_DIGEST: ${{ steps.build-persona-helpers-cluster.outputs.digest }}
           PERSONA_PROJECT_PLANNER_DIGEST: ${{ steps.build-persona-project-planner.outputs.digest }}
+          PERSONA_TRIAGE_DIGEST: ${{ steps.build-persona-triage.outputs.digest }}
           A2A_AUTHCALLOUT_DIGEST: ${{ steps.build-a2a-authcallout.outputs.digest }}
           A2A_TOOLS_DIGEST: ${{ steps.build-a2a-tools.outputs.digest }}
           A2A_TEAMS_INBOUND_DIGEST: ${{ steps.build-a2a-teams-inbound.outputs.digest }}
@@ -540,6 +587,7 @@ jobs:
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-triage@$PERSONA_TRIAGE_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-tools@$A2A_TOOLS_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-teams-inbound@$A2A_TEAMS_INBOUND_DIGEST"

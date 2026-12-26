@@ -111,7 +111,7 @@ func TestALoosenedProvenancePolicyIsNotInPlace(t *testing.T) {
 		{"run-now opened", func(x pb) { x.p.Spec.Validations[3].Expression = "true" }},
 		{"the wait annotations opened", func(x pb) { x.p.Spec.Validations[4].Expression = "true" }},
 		{"a wait annotation dropped", func(x pb) {
-			variable("waitAnnotations")(x).Expression = "['kubeagents.x-k8s.io/migrated-paused']"
+			variable("importAnnotations")(x).Expression = "['kubeagents.x-k8s.io/migrated-paused']"
 		}},
 		{"a marked schedule's creator opened", func(x pb) { x.p.Spec.Validations[5].Expression = "true" }},
 		{"a creator annotation dropped", func(x pb) {

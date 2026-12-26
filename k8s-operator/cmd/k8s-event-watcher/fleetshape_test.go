@@ -138,6 +138,8 @@ func gauge(t *testing.T, m *metrics, name string) float64 {
 	switch name {
 	case "nodes":
 		return testutil.ToFloat64(m.fleetNodes)
+	case "node_pools":
+		return testutil.ToFloat64(m.fleetNodePools)
 	case "max_cluster_nodes":
 		return testutil.ToFloat64(m.fleetMaxClusterNodes)
 	case "controllers":
@@ -391,5 +393,34 @@ func TestClusterSet_ClustersListsTheRunningSetInProfileOrder(t *testing.T) {
 	s.stop("cluster-a")
 	if got := s.clusters(); len(got) != 1 || got[0].Profile != "cluster-b" {
 		t.Errorf("after stopping cluster-a, clusters() = %v; want cluster-b alone", identities(got))
+	}
+}
+
+func TestFleetShapeProbe_CountsNodePools(t *testing.T) {
+	_, tcA := newCountCluster(t, "a", "p", shapeCounts(10, 1, 0, 0, 0))
+	_, tcB := newCountCluster(t, "b", "p", shapeCounts(20, 2, 0, 0, 0))
+	p, m := newTestProbe([]targetCluster{tcA, tcB}, map[string]int64{"a": 10, "b": 20})
+	p.describe = func(_ context.Context, id clusterprofiles.Identity) (*container.Cluster, error) {
+		switch id.Cluster {
+		case "a":
+			return &container.Cluster{
+				CurrentNodeCount: 10,
+				NodePools:        []*container.NodePool{{Name: "p1"}, {Name: "p2"}, {Name: "p3"}},
+			}, nil
+		case "b":
+			return &container.Cluster{
+				CurrentNodeCount: 20,
+				NodePools:        []*container.NodePool{{Name: "p1"}, {Name: "p2"}},
+			}, nil
+		default:
+			return nil, fmt.Errorf("unexpected cluster %s", id.Cluster)
+		}
+	}
+	shape := p.probe(context.Background())
+	if shape.nodePools != 5 {
+		t.Fatalf("shape.nodePools = %d, want 5", shape.nodePools)
+	}
+	if got := gauge(t, m, "node_pools"); got != 5 {
+		t.Fatalf("k8s_event_watcher_fleet_node_pools = %v, want 5", got)
 	}
 }

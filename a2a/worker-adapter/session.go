@@ -51,6 +51,9 @@ const (
 	// warmStatusReadHeaderTimeout bounds a request's headers on the warm
 	// status endpoint.
 	warmStatusReadHeaderTimeout = 5 * time.Second
+	// warmStatusNetwork is the network warm status listeners bind when
+	// WarmStatusListener is nil.
+	warmStatusNetwork = "tcp"
 )
 
 // errWatcherConnRenewed marks an idle pull canceled because the raw bus
@@ -165,13 +168,17 @@ func runWarm(ctx context.Context, cfg Config, b *busConns) (Result, error) {
 // the gateway never claims it and its pool replaces it: a pod that is never
 // handed a task is the safe failure.
 func serveWarmStatus(ctx context.Context, cfg Config) {
-	if cfg.WarmStatusAddr == "" {
-		return
-	}
-	ln, err := net.Listen("tcp", cfg.WarmStatusAddr)
-	if err != nil {
-		cfg.Logger.Error("could not serve this warm pod's status; it will not be claimed", "addr", cfg.WarmStatusAddr, "err", err)
-		return
+	ln := cfg.WarmStatusListener
+	if ln == nil {
+		if cfg.WarmStatusAddr == "" {
+			return
+		}
+		var err error
+		ln, err = net.Listen(warmStatusNetwork, cfg.WarmStatusAddr)
+		if err != nil {
+			cfg.Logger.Error("could not serve this warm pod's status; it will not be claimed", "addr", cfg.WarmStatusAddr, "err", err)
+			return
+		}
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(lib.SessionWarmReadyPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -181,7 +188,7 @@ func serveWarmStatus(ctx context.Context, cfg Config) {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	cfg.Logger.Info("warm pod ready: its task watcher is live", "addr", cfg.WarmStatusAddr)
+	cfg.Logger.Info("warm pod ready: its task watcher is live", "addr", ln.Addr().String())
 }
 
 // sessionLoop is runSessionLoop's body over a watcher already positioned,

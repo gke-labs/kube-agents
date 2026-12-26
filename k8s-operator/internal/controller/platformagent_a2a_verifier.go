@@ -417,7 +417,7 @@ func buildA2AVerifierNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluste
 // this step included.
 //
 // capSigningPublic is the capability-signing public key list, which the
-// verifier checks an entry's signature against (a2aCapSigningKeyList).
+// verifier checks an entry's signature against (a2aKeyRotation.renderList).
 func (r *PlatformAgentReconciler) reconcileA2AVerifier(ctx context.Context, agent *agentv1alpha1.PlatformAgent, capSigningPublic string) error {
 	dep := buildA2AVerifierDeployment(agent)
 	withA2ACapSigningPublicKeys(&dep.Spec.Template.Spec, a2aVerifierContainerName, capSigningPublic)

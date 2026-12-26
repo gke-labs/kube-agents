@@ -42,6 +42,7 @@ import time
 import types
 from datetime import datetime, timezone
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -108,6 +109,21 @@ SCORED = {"scores": {"f001": SCORE, "f002": SCORE, "f003": SCORE}, "complete_clu
 
 # The audits note with no oobe marker: the chain's sentence, then where the summaries go.
 RUNNING_NOTE = f"{bootstrap_delivery.AUDITS_RUNNING_NOTE} {bootstrap_delivery.AUDITS_HOME_SENTENCE}"
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def delivered(report: str) -> str:

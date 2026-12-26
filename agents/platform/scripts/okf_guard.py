@@ -497,10 +497,6 @@ def _precedence_suppression(
     return whole_file, excluded_resources
 
 
-def _suppressed_files(records: List[Dict[str, Any]], target_files: List[str]) -> Dict[str, set]:
-    return _precedence_suppression(records, target_files)[0]
-
-
 def _filter_yaml_content_excluding_resources(
     content: str, excluded_globs: List[str]
 ) -> Tuple[str, bool]:

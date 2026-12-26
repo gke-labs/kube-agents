@@ -262,13 +262,12 @@ func TestAWarmPodRemovesAStaleTurnCredentialAtStart(t *testing.T) {
 	if err := os.WriteFile(path, []byte("stale.stale.stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	addr := freeLoopbackAddr(t)
-	cfg := warmConfig(url, "chat-warm-k1", credStub(t, dir, path), addr)
+	cfg := warmConfig(t, url, "chat-warm-k1", credStub(t, dir, path))
 	cfg.TurnCredentialFile = path
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := runAdapter(ctx, cfg)
-	waitWarmReady(t, addr)
+	waitWarmReady(t, cfg.WarmStatusAddr)
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Errorf("a warm pod kept a stale credential while waiting: %v", err)
 	}

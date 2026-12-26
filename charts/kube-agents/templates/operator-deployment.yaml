@@ -241,6 +241,37 @@ spec:
             - name: IMAGE_PULL_SECRETS
               value: {{ . | quote }}
             {{- end }}
+            {{- /* The pins of the profiles gated built-in rows run on, one JSON
+                   document keyed by profile name (kube-agents.profilePins). The
+                   helpers entry is there always, profileShips saying whether
+                   the chart ships the helpers profile, with its images and script paths rendered from the
+                   same defines the kube-agents-helpers-script-paths admission
+                   policy renders its pins from, and admissionPolicy true only
+                   where that policy ships; the operator checks the live profile
+                   against it before it renders sa-role-watch-canary (#9905).
+                   Rendered always: an operator that finds it unset withholds
+                   gated rows. operator.extraEnv may not name it, nor the
+                   variable it replaced (HELPERS_PROFILE_IMAGE_REPOSITORIES): an
+                   entry there comes last and would win, so the render fails
+                   rather than let a value set what the operator checks. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- $n := toString (index ($e | default dict) "name") }}
+            {{- if has $n (list "KUBE_AGENTS_PROFILE_PINS" "HELPERS_PROFILE_IMAGE_REPOSITORIES") }}
+            {{- fail (printf "operator.extraEnv sets %s. The chart sets the operator's profile pins itself, in KUBE_AGENTS_PROFILE_PINS, from the chart's profile values. Remove the entry." $n) }}
+            {{- end }}
+            {{- end }}
+            {{- /* CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS, the broker's table
+                   of streams for findings writes, comes from the operator's
+                   built-in schedule rows alone. operator.extraEnv may not name
+                   it: the render fails rather than let a value look like it
+                   sets the table. */}}
+            {{- range $e := (.Values.operator.extraEnv | default list) }}
+            {{- if eq (toString (index ($e | default dict) "name")) "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS" }}
+            {{- fail "operator.extraEnv sets CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS. The operator renders it on the broker from its built-in schedule rows. Remove the entry." }}
+            {{- end }}
+            {{- end }}
+            - name: KUBE_AGENTS_PROFILE_PINS
+              value: {{ include "kube-agents.profilePins" . | quote }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
                    operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
                    operator.slackTestUsers). */}}

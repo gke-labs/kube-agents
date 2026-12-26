@@ -311,7 +311,9 @@ type TriggerRun struct {
 	// published again exactly as minted: the creator's tier it runs at, the
 	// creator as its requester, the schedule it belongs to (<ns>/<name>),
 	// and the run claims its grant binds, which its authority must equal.
-	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	// Empty on a built-in schedule's run at the built-in unattended tier; a
+	// built-in run at a Tier resource of the unattended mode (#9769) records
+	// that tier alone.
 	Tier         string              `json:"tier,omitempty"`
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
@@ -500,6 +502,16 @@ type TaskRef struct {
 	// other task, and on a run recorded or rewritten by a gateway from before
 	// the field, which then keeps scheduledCauseNoStoredReport.
 	ScopeListingUnavailable bool `json:"scopeListingUnavailable,omitempty"`
+	// ScriptRounds is the delegation rounds a script run's parent was
+	// advertised and is held to (Gateway.roundsFor): ceil(listed clusters /
+	// width) under ScriptDelegationRoundsMax, from the scope sweep built when
+	// the run was published, so the cap and the list it sweeps are one
+	// snapshot. Zero on every other task.
+	ScriptRounds int `json:"scriptRounds,omitempty"`
+	// scriptLeftOut is what the run's sweep won't reach this run, carried
+	// from publishTriggerRun's one build of the scope (scriptSweepParts) to
+	// its delegateTargets part; it is never stored.
+	scriptLeftOut *lib.DelegateLeftOut
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -582,6 +594,16 @@ type TaskRef struct {
 	// older gateway drops it when it rewrites the record, and the pod's ask
 	// is then refused: the turn runs without a credential, as before.
 	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
+	// InjectEvalAttributed marks a human session turn admitted through an
+	// armed eval-only inject door with a verified eval: principal from
+	// A2A_INJECT_PRINCIPAL_MAP and a non-empty memoryScope so in-turn
+	// user-memory tool calls classify its scope identically to pre-turn recall
+	// without storing plaintext principals.
+	InjectEvalAttributed bool `json:"injectEvalAttributed,omitempty"`
+	// InjectMemoryPrincipal, when set beside InjectEvalAttributed, holds the
+	// HMAC'd scoped eval principal (g.ps.Hash(rawPrincipal + ":" + memoryScope))
+	// so in-turn tool calls hit the same isolated bucket as pre-turn recall.
+	InjectMemoryPrincipal string `json:"injectMemoryPrincipal,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the
@@ -782,8 +804,8 @@ type TaskRef struct {
 	Target     string    `json:"target,omitempty"`
 	BatchEnd   *BatchEnd `json:"batchEnd,omitempty"`
 	// BatchRound is, on a profile parent's child (single or batch), the
-	// delegation round whose request minted it, from 1; 0 is read as 1 and
-	// is all a record holds while DelegationRoundsMax is one. Its ends carry
+	// delegation round whose request minted it, from 1; 0 is read as 1, and
+	// is all a record holds outside a script run's later rounds. Its ends carry
 	// it (lib.ChildResult.Round), and batchChildren reads a parent's current
 	// round's children by it.
 	BatchRound int `json:"batchRound,omitempty"`
@@ -799,10 +821,12 @@ type TaskRef struct {
 	// current round; a new round moves Children to EarlierChildren and
 	// clears the rest (startDelegationRound), so every batch path reads one
 	// round. EarlierChildren holds the finished rounds' children, at most
-	// DelegationRoundsMax x DelegationWidthMax ids, for the stop walks
-	// (taskChildren). While the cap is one, no record gets either field
-	// past its first request, so a rollback to a gateway before rounds
-	// loses nothing.
+	// roundsFor(parent) x widthFor(parent) ids, for the stop walks
+	// (taskChildren). Only a script run's parent (ScriptRounds) takes more
+	// than one round, so only its record carries either field past its
+	// first request. A gateway before rounds drops both on a rewrite: the
+	// run falls back to one round, and that gateway's stop walk no longer
+	// reaches the earlier rounds' children.
 	DelegationRound int      `json:"delegationRound,omitempty"`
 	EarlierChildren []string `json:"earlierChildren,omitempty"`
 	// WaitClosedRound is, on a profile parent, the latest delegation round
@@ -1057,6 +1081,23 @@ func (rec *SessionRecord) trimHistory() []string {
 	live := map[string]bool{}
 	if rec.ActiveTask != nil {
 		live[rec.ActiveTask.TaskID] = true
+		// The active task's ancestors too: a one-child round hands the active
+		// slot to the child, and its parent, which a script run's earlier
+		// rounds can leave as the oldest entry, takes the child's end back.
+		for id, seen := rec.ActiveTask.TaskID, 0; seen <= len(rec.Tasks); seen++ {
+			ref, ok := rec.TaskRefFor(id)
+			if !ok {
+				break
+			}
+			if ref.RootTaskID != "" {
+				live[ref.RootTaskID] = true
+			}
+			if ref.ParentTaskID == "" {
+				break
+			}
+			live[ref.ParentTaskID] = true
+			id = ref.ParentTaskID
+		}
 	}
 	for _, ref := range rec.Tasks {
 		// A stopped task not yet seen to end may still run: its cancel to
@@ -1147,6 +1188,19 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 		}
 	}
 	return true
+}
+
+// refusedHandOff reports whether a completed turn ended on a request the
+// gateway refused: the turn minted no child and its entry carries the refusal
+// (refusedEnd). When its result is only the refused request's hand-off line
+// (heldRefusalLine), nothing was delegated, so the room doesn't get that line
+// as an answer; the refusal's notice is the turn's one post. A turn whose
+// request ended for any other reason keeps its post: it has no notice to post
+// in its place.
+func (rec *SessionRecord) refusedHandOff(taskID string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	return ok && ref.Tier == "" && len(ref.Children) == 0 &&
+		strings.HasPrefix(ref.DelegationEnd, refusedEnd(""))
 }
 
 // handOffLine is the worker's hand-off text exactly (worker-adapter

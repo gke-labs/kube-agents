@@ -8,7 +8,9 @@
 > `fleet_waste.py` one for `fleet-wide-cost-analysis`, `fleet_stockout.py` one for
 > `stockout-prevention`, `gce-compute-fleet-audit/scripts/compute_fleet_audit.py` one for
 > `gce-compute-fleet-audit`, `gcp-networking-fabric-audit/scripts/networking_audit.py` one for
-> `gcp-networking-fabric-audit`, and `upgrade_retrospective.py` one for `upgrade-retrospective`;
+> `gcp-networking-fabric-audit`, `upgrade_retrospective.py` one for `upgrade-retrospective`, and
+> `cluster_inventory_collect.py --merge-records` one for `onboarding`, from the records its
+> per-cluster `--record` runs print;
 > each of those streams' SOPs runs its collector and passes the flag, and every other stream
 > publishes on the document's own attestation, exactly as it did before the flag existed.
 > `fleet_health.py` emits the same shape for `fleet-health`, a chat-only sweep that no stream and
@@ -34,6 +36,14 @@ The claim is not impossibility. The manifest is a file in the agent's filesystem
 determined to fabricate can forge one. The claim is that the failure the ledger design's §7.2
 recounts — a ten-word attestation line becoming a published all-clear — now requires forging a
 multi-field document whose per-command record is mechanically checkable against a re-collection.
+
+One manifest is not written by a collector that ran the commands: `assemble --record-file ...
+--manifest-out <path>` (#10252) builds one from the children's sealed records it accepted
+(`"collector": "assemble --record-file"`, no `version` key), with a gate-failed entry for each
+delegated cluster no record covered. No route passes it yet. Only a record stamped by the
+collecting seal (`record --collect`, which collects and seals in one process) makes its cluster
+`collected`; any other record's cluster gets the outcome `record-not-collected`, with no commands
+and no candidates, so it vouches for nothing.
 
 ## 2. Shape
 

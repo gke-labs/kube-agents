@@ -502,14 +502,18 @@ func a2aDispatcherCeiling(agent *agentv1alpha1.PlatformAgent, profiles []agentv1
 // way out of Reconcile, as syncDispatcherJobMode does and for its reasons:
 // nil leaves it as it was, dispatcherCeilingRemoved takes it away, anything
 // else is its new value. A move into NearBudget, ProfilesRefused or
-// OverBudget is also a Warning event, once per transition.
+// OverBudget is also a Warning event, once per transition, once stored.
 func (r *PlatformAgentReconciler) syncDispatcherCeiling(ctx context.Context, agent *agentv1alpha1.PlatformAgent, verdict *metav1.Condition) error {
 	switch verdict {
 	case nil:
 		return nil
 	case dispatcherCeilingRemoved:
+		before := agent.Status.DeepCopy()
 		if meta.RemoveStatusCondition(&agent.Status.Conditions, dispatcherCeilingCondition) {
-			return r.Status().Update(ctx, agent)
+			if err := r.Status().Update(ctx, agent); err != nil {
+				agent.Status = *before
+				return err
+			}
 		}
 		return nil
 	}
@@ -521,13 +525,24 @@ func (r *PlatformAgentReconciler) syncDispatcherCeiling(ctx context.Context, age
 	if prior := meta.FindStatusCondition(agent.Status.Conditions, dispatcherCeilingCondition); prior != nil {
 		priorReason = prior.Reason
 	}
+	before := agent.Status.DeepCopy()
 	if !meta.SetStatusCondition(&agent.Status.Conditions, condition) {
 		return nil
+	}
+	// The event only once the condition is stored, as in syncSessionHarness:
+	// a write that conflicts leaves the condition unstored, so the next pass
+	// would read the old priorReason and warn again. Restoring agent.Status
+	// on error (as reconcileProvenancePolicy does) also prevents a trailing
+	// deferred writer from persisting the unwarned mutation after a transient
+	// non-conflict failure.
+	if err := r.Status().Update(ctx, agent); err != nil {
+		agent.Status = *before
+		return err
 	}
 	if condition.Reason != dispatcherCeilingReasonWithin && priorReason != condition.Reason {
 		r.recordEvent(agent, "Warning", "Dispatcher"+condition.Reason, condition.Message)
 	}
-	return r.Status().Update(ctx, agent)
+	return nil
 }
 
 // a2aTaskSigningKeyPlaceholder stands in for the task-signing public key

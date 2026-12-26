@@ -553,6 +553,10 @@ func buildShellSandboxService(agent *agentv1alpha1.PlatformAgent) *corev1.Servic
 // the old one — and the sandbox is where the shell reads it, so the skills that read
 // SETTINGS.md by path would be the ones getting the stale answer.
 func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorizedKeysSecret, credentialProxyURL, settingsConfigHash string) *appsv1.StatefulSet {
+	return buildShellSandboxStatefulSetFor(agent, authorizedKeysSecret, credentialProxyURL, settingsConfigHash, false)
+}
+
+func buildShellSandboxStatefulSetFor(agent *agentv1alpha1.PlatformAgent, authorizedKeysSecret, credentialProxyURL, settingsConfigHash string, autopilot bool) *appsv1.StatefulSet {
 	name := shellSandboxName(agent)
 	labels := shellSandboxSelector(agent)
 
@@ -624,7 +628,7 @@ func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorized
 	}
 	env = append(env, autonomySwitchEnv(agent)...)
 
-	containers := buildShellSandboxContainers(agent, env)
+	containers := buildShellSandboxContainersFor(agent, env, autopilot)
 	volumes := buildShellSandboxVolumes(agent, authorizedKeysSecret)
 
 	annotations := map[string]string{
@@ -781,13 +785,13 @@ func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorized
 	}
 }
 
-// buildShellSandboxContainers is the shell, and only the shell.
+// buildShellSandboxContainersFor is the shell, and only the shell.
 //
 // One container, because the credential runtime is never here. A broker in this
 // pod is a broker on the model's loopback, and everything that pod can reach is
 // reachable from the shell along with it — see credentialProxySandboxURL.
-func buildShellSandboxContainers(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar) []corev1.Container {
-	return []corev1.Container{buildShellSandboxContainer(agent, env)}
+func buildShellSandboxContainersFor(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar, autopilot bool) []corev1.Container {
+	return []corev1.Container{buildShellSandboxContainerFor(agent, env, autopilot)}
 }
 
 // buildShellSandboxVolumes is the shell's own set.
@@ -981,14 +985,18 @@ func buildShellSandboxImageTreesInitContainer(agent *agentv1alpha1.PlatformAgent
 
 // resolveShellSandboxResources merges the CR's
 // spec.harness.experimental.shellSandbox.resources override over the tier's
-// row (shellSandboxTierResources; the small row is the operator's defaults),
+// row (shellSandboxTierResourcesFor; the small row is the operator's defaults),
 // one key at a time, so a CR that sets only requests.memory keeps every other
 // figure of the row. A nil override on the small row returns the defaults
 // unchanged, which the goldens and the chart's quota preflight carry.
 // ValidateShellSandboxResources reads the same merged result, and
 // reconcileShellSandbox renders the row in place of an override it refuses.
 func resolveShellSandboxResources(agent *agentv1alpha1.PlatformAgent, tier sizingTier) corev1.ResourceRequirements {
-	resolved := shellSandboxTierResources(tier)
+	return resolveShellSandboxResourcesFor(agent, false, tier)
+}
+
+func resolveShellSandboxResourcesFor(agent *agentv1alpha1.PlatformAgent, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
+	resolved := shellSandboxTierResourcesFor(tier, autopilot)
 	spec := shellSandboxSpec(agent)
 	if spec == nil || spec.Resources == nil {
 		return resolved
@@ -999,10 +1007,17 @@ func resolveShellSandboxResources(agent *agentv1alpha1.PlatformAgent, tier sizin
 	for name, quantity := range spec.Resources.Limits {
 		resolved.Limits[name] = quantity.DeepCopy()
 	}
+	if autopilot {
+		clampAutopilotOverrideRequests(&resolved, spec.Resources)
+	}
 	return resolved
 }
 
 func buildShellSandboxContainer(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar) corev1.Container {
+	return buildShellSandboxContainerFor(agent, env, false)
+}
+
+func buildShellSandboxContainerFor(agent *agentv1alpha1.PlatformAgent, env []corev1.EnvVar, autopilot bool) corev1.Container {
 	env = append(slices.Clone(env),
 		corev1.EnvVar{Name: shellSandboxImageTreesEnvVar, Value: shellSandboxImageTreesMode},
 		corev1.EnvVar{Name: shellSandboxHomeRootsEnvVar, Value: shellSandboxHomeRoots()},
@@ -1063,7 +1078,7 @@ func buildShellSandboxContainer(agent *agentv1alpha1.PlatformAgent, env []corev1
 		// spec.harness.experimental.shellSandbox.resources merged over them
 		// per key; the constants' comment says why every container carries
 		// both sides.
-		Resources: resolveShellSandboxResources(agent, renderedSizingTier(agent)),
+		Resources: resolveShellSandboxResourcesFor(agent, autopilot, renderedSizingTier(agent)),
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: shellSandboxKeysVolume, MountPath: shellSandboxKeysPath, ReadOnly: true},
 			{Name: shellSandboxDataVolume, MountPath: shellSandboxDataPath},
