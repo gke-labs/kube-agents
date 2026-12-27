@@ -79,6 +79,10 @@ type InboundMessage struct {
 	// Run). Empty means the gateway's own configured backend, which is only
 	// the case for a hand-built single-adapter gateway with no mux.
 	Backend string
+	// MemoryScope is an optional eval-only key suffix set exclusively by the
+	// armed inject door (POST /inject memoryScope) to isolate concurrent or
+	// repeated multi-conversation eval runs under a shared eval author.
+	MemoryScope string
 
 	// Profile, when set, addresses this turn to an AgentProfile, with
 	// Parameters its task parameters (the target cluster's project, location

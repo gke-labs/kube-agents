@@ -64,10 +64,8 @@ runs `/prometheus-nats-exporter` under the image's `/bin/sh`, in a loop that res
 if it exits.
 
 The bases those images are built from are inventory entries too. `golang`, `ubuntu` and
-`distroless-static` in the build-time table below carry `a2a/Dockerfile.authcallout`,
-`a2a/Dockerfile.tools`, `a2a/Dockerfile.dispatcher`, `a2a/Dockerfile.gateway`, `a2a/Dockerfile.verifier`,
-`a2a/Dockerfile.worker`, `a2a/Dockerfile.hermes-bridge`, `a2a/Dockerfile.teams-inbound` and `a2a/Dockerfile.web-console` alongside
-every other builder, so a build in a mirrored environment can resolve them like any other.
+`distroless-static` in the build-time table below cover the A2A images alongside every
+other builder, so a build in a mirrored environment can resolve them like any other.
 
 Several images keep a second copy of their pin elsewhere in the tree: a chart value, a Dockerfile
 `ARG` default, a compiled constant in the operator, or the chart's template default for the A2A bus.
@@ -89,7 +87,6 @@ Tagged with the release version; `:latest` is the newest release.
 | `kube-proxy` | `ghcr.io/gke-labs/kube-agents/kube-proxy` | release tag | `KUBE_PROXY_IMAGE` | The kube-proxy Deployment the operator renders beside every agent pod. |
 | `agent-sandbox` | `ghcr.io/gke-labs/kube-agents/agent-sandbox` | release tag | `AGENT_SANDBOX_IMAGE` | The shell sandbox StatefulSet the operator renders beside every agent pod. |
 | `k8s-operator` | `ghcr.io/gke-labs/kube-agents/k8s-operator` | release tag | `OPERATOR_IMAGE` | The controller-manager Deployment. Where image volumes are unavailable, also the kube-agents-stager init container of the agent Pod with an AgentPlugin attached and of every profile worker pod that stages a persona or tools image. |
-| `replay-proxy` | `ghcr.io/gke-labs/kube-agents/replay-proxy` | release tag | `REPLAY_IMAGE` | The optional inference-replay integration. |
 | `pubsub-platform` | `ghcr.io/gke-labs/kube-agents/pubsub-platform` | release tag | — | The pubsub-platform AgentPlugin. |
 | `gke-stockout-investigator` | `ghcr.io/gke-labs/kube-agents/gke-stockout-investigator` | release tag | — | The gke-stockout-investigator AgentPlugin. |
 | `a2a-gateway` | `ghcr.io/gke-labs/kube-agents/a2a-gateway` | release tag | `A2A_GATEWAY_IMAGE` | The A2A gateway Deployment the operator renders. The operator derives it from its own image, else from the agent image it resolves (registry and tag), unless the override is set; the worker, the callout and the other a2a images resolve the same way. |
@@ -100,6 +97,7 @@ Tagged with the release version; `:latest` is the newest release.
 | `persona-helpers` | `ghcr.io/gke-labs/kube-agents/persona-helpers` | release tag | — | The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-helpers-cluster` | `ghcr.io/gke-labs/kube-agents/persona-helpers-cluster` | release tag | — | The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-project-planner` | `ghcr.io/gke-labs/kube-agents/persona-project-planner` | release tag | — | The worker pods of the project-planner AgentProfile, when the chart's profiles.projectPlanner.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
+| `persona-triage` | `ghcr.io/gke-labs/kube-agents/persona-triage` | release tag | — | No AgentProfile pulls it yet: no triage AgentProfile runs this persona. Once one does, that AgentProfile's worker pods will pull it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `a2a-authcallout` | `ghcr.io/gke-labs/kube-agents/a2a-authcallout` | release tag | `A2A_CALLOUT_IMAGE` | The auth callout Deployment the operator renders. |
 | `a2a-tools` | `ghcr.io/gke-labs/kube-agents/a2a-tools` | release tag | `A2A_TOOLS_IMAGE` | The MCP server Deployment the operator renders unless `operator.mcpServer.enabled` is `false`, and the opt-in OKF memory curator Deployment when A2A_CURATOR is set. |
 | `a2a-teams-inbound` | `ghcr.io/gke-labs/kube-agents/a2a-teams-inbound` | release tag | `A2A_TEAMS_INBOUND_IMAGE` | The Teams inbound receiver Deployment the operator renders when spec.integration.teams.inbound is enabled. |
@@ -138,13 +136,13 @@ Needed only to rebuild the images above from source, not to run an install. Each
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
-| `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
-| `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, hack/ghes-proxy/Dockerfile and mocks/fleet/Dockerfile builder stages, deploy/sandbox/Dockerfile (yq-builder, helm-builder, leeway-builder, and tofu-builder stages), and deploy/github-token-minter/Dockerfile (licenses-tool and minty-builder stages). |
-| `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | hack/replay-proxy/Dockerfile and mocks/llm/Dockerfile. |
-| `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools, deploy/github-token-minter/Dockerfile and mocks/fleet/Dockerfile runtime stages. |
-| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | — | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images. |
-| `ubuntu` | `docker.io/library/ubuntu` | `resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `UBUNTU_IMAGE` | a2a/Dockerfile.worker, deploy/docker/Dockerfile (proxy-tools stage), deploy/sandbox/Dockerfile and examples/inference-replay/replay-proxy/Dockerfile. |
+| `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | Upstream Hermes stage of the platform-agent image build. |
+| `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed` | `ENVOY_IMAGE` | Envoy binary stage of the credential-proxy image build. |
+| `golang` | `docker.io/library/golang` | `1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1` | `GOLANG_IMAGE` | Go builder stages across the repository. |
+| `python` | `docker.io/library/python` | `3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e` | `PYTHON_IMAGE` | Python-based eval and mock fixture images. |
+| `distroless-static` | `gcr.io/distroless/static` | `nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5` | `DISTROLESS_IMAGE` | Runtime stages for Go binaries. |
+| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | — | AgentPlugin and persona images. |
+| `ubuntu` | `docker.io/library/ubuntu` | `resolute@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd` | `UBUNTU_IMAGE` | Ubuntu-based worker, sandbox, and proxy images. |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: container-images -->
@@ -193,10 +191,6 @@ The Kubernetes API reverse proxy (`k8s-api-proxy`), which runs in its own `<name
 
 The same reverse proxy as a standalone binary, with no kube-agents code in it: the image to use when running the proxy for another platform. No install pulls it, so it is not in the inventory above and `make mirror-images` does not copy it; an install runs `kube-proxy`, which adds a kube-agents-specific check of the credentials its profile workers present. It is published, signed and tagged `X.Y.Z` with the other images, for `linux/amd64`; a release that ships it lists `k8s-api-proxy-<X.Y.Z>.spdx.json` among its assets. A release without that asset has no image of this name: that covers releases cut before the image joined the release, and later patches on those lines. Built from [`deploy/k8s-api-proxy/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/k8s-api-proxy/Dockerfile) on `gcr.io/distroless/static:nonroot`; the [module README](https://github.com/gke-labs/kube-agents/tree/main/k8s-api-proxy) describes its flags.
 
-### `replay-proxy`
-
-The inference replay proxy used for record/replay of model traffic. Built from [`examples/inference-replay/replay-proxy/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/examples/inference-replay/replay-proxy/Dockerfile).
-
 ### `k8s-operator`
 
 The Kubebuilder-generated operator manager image. Built from `k8s-operator/Dockerfile` (`make docker-build IMG=...`).
@@ -205,7 +199,7 @@ The Kubebuilder-generated operator manager image. Built from `k8s-operator/Docke
 
 `platform-agent` runs [`deploy/shared/docker-entrypoint.sh`](https://github.com/gke-labs/kube-agents/blob/main/deploy/shared/docker-entrypoint.sh) as its `ENTRYPOINT`, with `CMD ["hermes", "gateway", "run"]`. `credential-proxy` has `/usr/local/bin/start-services` as its own `ENTRYPOINT`, and for both `envoy-credential-proxy` and `agent-api-auth` the operator also sets `command` to it.
 
-Before it `exec`s whatever command it was handed, the entrypoint does its setup. It converts Hermes' SQLite databases out of WAL when the managed config pins `database.journal_mode: delete` (see `availability.runtimeClassName` on the [CRD reference](/operator/platformagent-crd/#specdeployment)). It pins every session another session names as its parent, so the gateway's start-up prune keeps it, and seeds `$HERMES_HOME` from `/opt/defaults`. It then scaffolds the `platform` profile, reconciles optional built-in profiles (`KUBE_AGENTS_ENABLED_PROFILES`), links profile-targeted plugin volumes, merges the operator-rendered config overlays, copies the managed terminal settings into every profile's `.env`, and starts the Session KV server.
+Before it `exec`s whatever command it was handed, the entrypoint does its setup. It converts Hermes' SQLite databases and the Session KV store out of WAL when the managed config pins `database.journal_mode: delete` (see `availability.runtimeClassName` on the [CRD reference](/operator/platformagent-crd/#specdeployment)). It pins every session another session names as its parent, so the gateway's start-up prune keeps it, and seeds `$HERMES_HOME` from `/opt/defaults`. It then scaffolds the `platform` profile, reconciles optional built-in profiles (`KUBE_AGENTS_ENABLED_PROFILES`), links profile-targeted plugin volumes, merges the operator-rendered config overlays, copies the managed terminal settings into every profile's `.env`, and starts the Session KV server.
 
 Every one of those writes to the data volume, and a Pod runs this image in more than one container against a single copy of it. Exactly one container may do the setup. A second pass from a container that lacks the plugin volumes and the overlay ConfigMap does worse than duplicate the work. It reads the first container's fresh plugin links as dangling and unlinks them, and reverts the overlay whose source it cannot see. `AGENT_SHARED_STATE_SETUP` decides which container that is:
 
@@ -578,4 +572,4 @@ yourself from the mirror and set `enable_cert_manager = false`.
 
 ## Local builds
 
-`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy, github-token-minter and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-github-token-minter`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above) and `replay-proxy` from its own Dockerfile. For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.
+`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy, github-token-minter and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-github-token-minter`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above), and the development-only `replay-proxy` example image builds locally from `examples/inference-replay/replay-proxy/Dockerfile` (it is not published as a release image). For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.

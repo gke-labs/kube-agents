@@ -1,7 +1,7 @@
 # Cluster-wide ValidatingAdmissionPolicies that backstop agent RBAC at apply
 # time: read verbs only, no Secrets, and no cluster-scoped binding to a
 # namespace-tier agent ServiceAccount. Read the header of
-# templates/agent-rbac-admission-policy.yaml before relying on them — notably,
+# k8s-operator/config/admission/agent-rbac-policy.yaml before relying on them — notably,
 # they cannot check the rules of a *referenced* Role, and the content policy is
 # evadable by a manifest that carries neither the `kube-agents/tier` label nor
 # the `*-agent` naming convention.
@@ -36,7 +36,8 @@
 # Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
 # clusterroles.
 # And templates/helpers-script-paths-admission-policy.yaml, written in the chart: the helpers
-# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch and listing-none-watch script entries at the
+# AgentProfile must keep its sa-role-watch, upgrade-readiness-watch, listing-none-watch and
+# eod-event-watcher-daily-report script entries at the
 # paths reserved for them in the worker image, spec.scriptsOnly true, no spec.tools, and its harness and persona images in the
 # repositories this chart renders for it from profiles.helpers and global.imageRegistry (any tag
 # or digest).
@@ -55,7 +56,7 @@
 # operator's record of that list.
 #
 # What the policies do and do not enforce is in the header of
-# templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
+# k8s-operator/config/admission/agent-rbac-policy.yaml. Read it before relying on them:
 # on a default install with no GitOps overlay, the content policy matches
 # nothing the operator creates.
 admissionPolicy:
@@ -71,7 +72,7 @@ admissionPolicy:
   # named principal (the impersonate verb, a token of a named ServiceAccount)
   # writes under that name. A delete is not held, but a delete with foreground
   # or orphan propagation finishes only when a named principal removes the
-  # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  # finalizer. k8s-operator/config/admission/teambinding-policy.yaml has the details.
   teamBindingPrincipals: []
 
 # The TeamBindings of the install: the chart renders one TeamBinding for each
@@ -199,8 +200,9 @@ operator:
   # below, so a
   # mirrored install does not need to hand-write them; anything set here is
   # appended afterwards and therefore still wins. The exceptions are
-  # KUBE_AGENTS_PROFILE_PINS and the HELPERS_PROFILE_IMAGE_REPOSITORIES it
-  # replaced: an entry of either name fails the render.
+  # KUBE_AGENTS_PROFILE_PINS, the HELPERS_PROFILE_IMAGE_REPOSITORIES it replaced,
+  # and CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS (the broker's table of streams,
+  # which the operator renders): an entry of any of these names fails the render.
   extraEnv: []
   image:
     repository: ghcr.io/gke-labs/kube-agents/k8s-operator
@@ -1518,14 +1520,20 @@ platformAgent:
     # sets one or more of cluster ({projectId, location, clusterName}, only
     # clusterName required), namespace, reason, kind and name (a trailing *
     # is a prefix), and matches when every part it sets matches; an event is
-    # excluded when any rule matches. At most 64 rules. Empty omits the block.
-    # A change is in force within about two minutes, without a pod restart
-    # (at the next pod restart if the agent image is older than the operator).
-    # See spec.harness.eventWatcher in the PlatformAgent CRD reference.
-    # Removing the last rule through helm upgrade removes the CR's whole
-    # eventWatcher block, so an enabled: false set there with kubectl patch is
-    # lost too; set it again afterwards. The watcher's tuning settings are
-    # under platformAgent.deployment.eventWatcher.
+    # excluded when any rule matches. At most 64 rules. The chart omits the
+    # CR's eventWatcher block when alertExclude is empty,
+    # capacityMetricsEnabled is false, and
+    # plugins.stockoutInvestigator.enabled is false. A change is in force
+    # within about two minutes, without a pod restart (at the next pod restart
+    # if the agent image is older than the operator). See
+    # spec.harness.eventWatcher in the PlatformAgent CRD reference. A helm
+    # upgrade that removes the last rendered eventWatcher setting (removing
+    # the last alertExclude rule with both flags off, or turning off the last
+    # of capacityMetricsEnabled / plugins.stockoutInvestigator.enabled with no
+    # alertExclude rules) removes the CR's whole eventWatcher block, so an
+    # enabled: false set there with kubectl patch is lost too; set it again
+    # afterwards. The watcher's tuning settings are under
+    # platformAgent.deployment.eventWatcher.
     eventWatcher:
       alertExclude: []
         # - namespace: payments
@@ -1534,6 +1542,15 @@ platformAgent:
         # - namespace: shop
         #   kind: Pod
         #   name: inventory-api-*
+      # Opt into polling Cloud Monitoring for sustained GKE ComputeClass
+      # unable_to_provision pending-pod stockouts through the credential proxy.
+      # Default off. Enabling this requires a credential proxy release whose
+      # policy admits the Monitoring timeSeries route and roles/monitoring.viewer
+      # on the broker's Google service account. When
+      # plugins.stockoutInvestigator.enabled is true, the chart renders
+      # capacityMetricsEnabled: false unconditionally so the two paths do not
+      # compete. A change takes effect without rolling the gateway pod.
+      capacityMetricsEnabled: false
     # The controller stall watch, the stall-watch cron job that alerts on
     # controllers that stopped making progress. Empty omits the block and
     # keeps the watch's defaults. A change rolls the agent pod. The
@@ -1704,6 +1721,16 @@ platformAgent:
       # server and three, keeping its data; one to three freezes writes for its
       # window.
       # busReplicas: 3
+      # triage.watcherSubmit (spec.harness.tuning.triage.watcherSubmit; default
+      # off) gives the event watcher and the drift detector a bus principal of
+      # their own that may submit their triage runs to the A2A gateway, and
+      # renders the triage AgentProfile those runs go to: the cluster profile's
+      # persona and images (profiles.cluster), the unattended tier only, and
+      # taking runs from those two watchers alone. The watchers in this release
+      # don't submit yet. Turned on against a PlatformAgent CRD that predates
+      # the field the chart fails; apply crds/ first (upgrade.sh does).
+      # triage:
+      #   watcherSubmit: true
       # admission is the memory admission the kanban dispatcher applies to its
       # own workers, board-wide: past the budget it refuses a card rather than
       # spawn a worker, blocking the card with kind "capacity" and telling its
@@ -1772,8 +1799,8 @@ platformAgent:
       # harness.experimental.shellSandbox.runtimeClassName, which defaults to
       # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
       # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
-      # want to isolate the gateway pod itself (which pins Hermes' SQLite
-      # databases to DELETE journal mode; the session KV store stays in WAL).
+      # want to isolate the gateway pod itself (which pins most of its SQLite
+      # databases to DELETE journal mode; the CRD reference lists which).
       runtimeClassName: ""
       # Pod placement forwarded to spec.deployment.availability on the
       # PlatformAgent CR when non-empty. The operator applies these three
@@ -3060,8 +3087,8 @@ profiles:
   # `unattended` for a scheduled run's children. Off by default; while on, the
   # operator runs the compliance-audit-canary, obtainability-audit-canary,
   # ai-security-audit-canary, fleet-consistency-drift-canary,
-  # upgrade-retrospective-canary and security-patch-orchestrator-canary
-  # built-ins (shadow runs) on it. It also renders
+  # upgrade-retrospective-canary, security-patch-orchestrator-canary and
+  # stockout-prevention-canary built-ins (shadow runs) on it. It also renders
   # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
@@ -3082,8 +3109,8 @@ profiles:
       maxTurns: 120
     # A scheduled audit runs at unattended. No read tier until the persona
     # can do an on-demand run: a read tier on the card makes the profile a
-    # delegate target of every chat session, and today a run without dry_run
-    # only says it can't and stops.
+    # delegate target of every chat session, and today a run with neither
+    # dry_run nor a built-in schedule's report_only only says it can't and stops.
     allowedTiers:
       - unattended
     # The profile's tasks delegate each cluster's checks to the cluster
@@ -3111,8 +3138,15 @@ profiles:
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
   # shadow run that runs no curator command). It also holds sa-role-watch, run
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
-  # nothing) only where the policy below ships and the live profile passes its
-  # pins. The kube-agents-helpers-script-paths admission policy pins that entry,
+  # nothing), listing-none-watch, run hourly by the listing-none-watch-canary
+  # built-in (likewise) where the incident count reads the proposal listing,
+  # and eod-event-watcher-daily-report, run by the
+  # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
+  # shadow run that records its recap on its own report-store stream and
+  # posts nothing, rendered only once the
+  # operator detects the findings listener, #10067), each only where the
+  # policy below ships and the live profile passes its pins. The
+  # kube-agents-helpers-script-paths admission policy pins those entries,
   # scriptsOnly, an empty spec.tools and its harness and persona image
   # repositories. It always sets scriptsOnly (not a value), so the gateway
   # refuses a prompt task on it.
@@ -3259,8 +3293,8 @@ profiles:
   # Nothing compares the profile's list with the persona's, so keep them the
   # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
-  # or session. Off unless platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, triage,
+  # platform or session. Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

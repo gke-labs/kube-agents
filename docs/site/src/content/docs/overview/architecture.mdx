@@ -130,11 +130,10 @@ The gateway holds each chat interface you enable: Google Chat, Slack and Microso
 
 <Aside type="note">
   Google Chat is fully wired and end-to-end tested. Slack is opt-in via the
-  installer's chat menu; see [ChatOps](/concepts/chatops/).
-  Microsoft Teams follows this flow while the A2A gateway serves it; see
-  [ChatOps → Microsoft Teams](/concepts/chatops/#microsoft-teams). A
-  message typed in Teams arrives only with
-  `spec.integration.teams.inbound.enabled`; see [Microsoft Teams app
+  installer's chat menu; see [ChatOps](/concepts/chatops/). Microsoft Teams
+  follows this flow while the A2A gateway serves it; see [ChatOps → Microsoft
+  Teams](/concepts/chatops/#microsoft-teams). A message typed in Teams arrives
+  only with `spec.integration.teams.inbound.enabled`; see [Microsoft Teams app
   setup](/install/teams-app/).
 </Aside>
 
@@ -175,7 +174,7 @@ Everything except the LLM (and, for hosted providers, the LLM API endpoint) runs
 
 ### Capacity and isolation
 
-The operator, LiteLLM and Minty stay small across fleet sizes. The Platform Agent starts at `small` and promotes runtime pods under `sizingProfile: auto` at 10 (`medium`) and 25 (`fleet`) managed clusters (see [Fleet sizing](/deploy/fleet-sizing/)). What drives node capacity:
+The operator, LiteLLM and Minty stay small across fleet sizes. Under `sizingProfile: auto`, the Platform Agent starts at `small` and promotes runtime pods to `medium` or `fleet` from fleet shape and live utilization. The proactive floor tracks clusters, nodes, node pools, controllers, fleet and single-cluster pods, and open remediation pull requests. See [Fleet sizing](/deploy/fleet-sizing/) for tier thresholds and [Single-install limits](/deploy/fleet-sizing/#single-install-limits) for hard caps. What drives node capacity:
 
 - **vLLM.** Local inference needs a GPU node pool; hosted LiteLLM does not.
 - **gVisor and fleet sizing.** Sandboxed model execution puts the shell sandbox, `AgentProfile` workers, and A2A session pods under the `gvisor` RuntimeClass by default (`--enable-gvisor=false` turns it off), while the gateway pod stays on the standard runtime. On Autopilot, the default cluster shape, it costs no extra capacity. On Standard it adds a `gvisor-pool` (`e2-standard-4` per zone by default, autoscaling to two) and a default pool. Fresh installs using `auto` or `fleet` at 25 or more clusters set or offer `TF_VAR_sizing_profile=fleet` (`n2-standard-8`, 8 vCPU) so the 4 vCPU fleet broker schedules. The module's [sizing inputs](https://github.com/gke-labs/kube-agents/blob/main/terraform/modules/gke-cluster/README.md#sizing-the-node-pools) change machine types, disks and bounds.

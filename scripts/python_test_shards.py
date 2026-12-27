@@ -54,8 +54,8 @@ not the sum of its files' seconds: the workers take the shard's files in the
 order the split gives them, each worker the next file when it is free, as the
 sweep's xargs does, and the shard ends when the last worker does. So a shard
 takes at least its longest file, and about its sum over the workers when no
-file is that long. That is the sweep alone: a shard job's step also joins
-and reports the coverage after it. `<workers>` is at most MAX_WORKERS. It
+file is that long. That is the sweep alone: a shard job's step also combines
+its coverage data after it. `<workers>` is at most MAX_WORKERS. It
 prints each shard's wall seconds under both and, last,
 ``refresh=true`` when the slowest shard of the checked-in split is more than
 REFRESH_MARGIN_PERCENT longer than the slowest shard of the re-recorded one,
@@ -206,7 +206,7 @@ def shard_wall_seconds(shards: list[list[str]], durations: dict[str, float], wor
     own log records. A job predicted from the recorded medians of several
     runs, which is what `compare` does, can sit tens of seconds off its sweep,
     because a runner's speed differs from run to run. And the job's step is
-    longer than its sweep: after the sweep it joins and reports the coverage,
+    longer than its sweep: after the sweep it combines its coverage data,
     which this does not count.
     """
     walls = []

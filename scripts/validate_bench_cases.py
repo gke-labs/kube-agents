@@ -118,6 +118,9 @@ REQUIRED_ROUTES = ("platform", "session")
 # The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
 SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
+# The runner's reader of `watcher_submit:` (hack/ci-eval-pr.sh), loaded the same way.
+WATCHER_SUBMIT_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "watcher_submit.py"
+WATCHER_SUBMIT_MODULE_NAME = "bench_watcher_submit"
 # The top-level key a case declares its total of requested pull requests under
 # (bench/kube_agents_bench/lane.py's REQUESTED_KEY); the check types that request a
 # pull request, as lane.py's REQUESTING_CHECK_TYPES names them; and the keys a check
@@ -338,6 +341,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The web console's gateway turn (#10581). The console transport records
+    # no trajectory and no token usage, so scoring's rung 3 reads every run as
+    # NOT_A_REAL_RUN ("the trajectory is empty", "tokens.total is null"), as
+    # the first nightlies showed. Off the nightly lists until the console
+    # transport gives the scorer its liveness evidence (#10581).
+    "console-card-synthesis": (
+        "#10581: the console transport records no trajectory or token usage, so rung 3 reads every run as not a real run"
+    ),
     # The project planner's weekly review (#8281). They fire the
     # project-review-canary built-in schedule, which a later pull request
     # renders together with the broker's schedule-table entry that lets it read
@@ -369,6 +380,11 @@ KNOWN_UNREGISTERED = {
     "obtainability-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The report-only live finish's cases (#11071). They fire a live built-in
+    # fleet-audit row, which none ships yet: each audit's flip pull request
+    # adds its row, points `schedule` at it and gets both green first.
+    "fleet-audit-live-row-report-only-finish-posts-the-report": "no live fleet-audit row ships until a flip",
+    "fleet-audit-live-row-report-only-finish-is-quiet-when-clean": "no live fleet-audit row ships until a flip",
     # The stall watch canary's case (#11016). It needs the helpers and
     # helpers-cluster profiles, the schedule reconciler and the canary row
     # (#5622 S6), which no lane installs yet; its red and green come from a
@@ -376,6 +392,14 @@ KNOWN_UNREGISTERED = {
     # hack/eval/fleet-audit-lane-cases.txt with S6.
     "stall-watch-canary-would-raise-stores-only": (
         "#11016: needs the helpers and helpers-cluster profiles, A2A_AGENT_SCHEDULES and the stall-watch-canary row (#5622 S6); joins the fleet-audit lane's cases file with S6"
+    ),
+    # The weekday recap canary's case (#11132). It needs profiles.helpers, the
+    # schedule reconciler and the recap's canary row, whose broker read goes
+    # through the findings listener (#10067); no lane installs both yet. The
+    # flip PR carries its red and greens; the entry goes when the case joins a
+    # lane's cases file.
+    "eod-recap-canary-names-the-held-back-workloads": (
+        "#11132: needs an eval lane with profiles.helpers (#11202) and an operator that renders the recap's canary row, which it leaves out until it detects the findings listener (#10067); joins the fleet-audit lane's cases file then"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -1066,6 +1090,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, schedule-status-reading: the fired run's delivery. The
+    # `expect` the verifier's model requires (`posted` or `silent`) is the
+    # assertion.
+    "schedule_report_delivered": ("expect",),
     # This repository, agent-pod-reading: the stall watch's helper-run checks
     # (#11016). No field: "the canary's run would raise once for the namespace,
     # kept its ledger on its own stream and raised nothing", and "the live run
@@ -1073,6 +1101,12 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # `stream`, `namespace` and the state files say whose run.
     "stall_watch_canary_run": (),
     "stall_watch_episode_raised": (),
+    # This repository, agent-pod-reading: the weekday recap's run check
+    # (#11132). No field: "the recap's run read the ledger, listed each planted
+    # workload as held back and stored only on its own stream" is the whole
+    # assertion; `stream`, `namespace`, `workloads` and the state file say
+    # whose run and which rows.
+    "eod_recap_run": (),
     # This repository, agent-pod-reading: the project review's checks (#8281).
     # `candidates` (required, `sourced` or `none`) is the digest check's
     # assertion. The silence check has no field: "the second run wrote no
@@ -1760,6 +1794,15 @@ def _cached_platform_job_ids(path: pathlib.Path) -> frozenset[str]:
     if not isinstance(jobs, list):
         raise CaseError(f"{path}: expected a list of jobs")
     return frozenset(job["id"] for job in jobs if isinstance(job, dict) and job.get("id"))
+
+
+def watcher_submit_reader() -> Any:
+    spec = importlib.util.spec_from_file_location(WATCHER_SUBMIT_MODULE_NAME, WATCHER_SUBMIT_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{WATCHER_SUBMIT_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def platform_job_ids() -> set[str]:
@@ -3029,6 +3072,36 @@ def validate_case(
             problems.append(f"{exc}")
         if "scope_exclude" in spec:
             problems.append("'scope_hold:' and 'scope_exclude:' in one case: the runner runs each in a phase of its own; declare one")
+
+    # The triage watchers' submit switch (a bare true). The runner runs such a
+    # case alone after every other phase, in a loop of its own; a case that also
+    # excluded scope or held a cluster would run twice.
+    if "watcher_submit" in spec:
+        reader = watcher_submit_reader()
+        try:
+            reader.validate(spec["watcher_submit"], str(path))
+        except reader.WatcherSubmitError as exc:
+            problems.append(f"{exc}")
+        for other in ("scope_exclude", "scope_hold"):
+            if other in spec:
+                problems.append(f"'watcher_submit:' and '{other}:' in one case: the runner runs each in a phase of its own; declare one")
+        # A writer's repetitions each start from a reset repository, which only
+        # the writers' phase gives them; the switch's phase runs none. The
+        # writers are the runner's phase-one set (unit_phase in
+        # hack/ci-eval-pr.sh): a case whose own checks or key request a pull
+        # request (INJECT_LANE_REQUESTING, from lane.py), a stopped ask
+        # (STOPPED_ASK_CASES, from the prompt's first line as stop_hook reads
+        # it) and a writes_alone case.
+        for other in ("writes_alone", "requested_pull_requests"):
+            if spec.get(other):
+                problems.append(f"'watcher_submit:' and '{other}:' in one case: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
+        if _requesting_leaves(spec.get("verification_spec")) > 0:
+            problems.append("'watcher_submit:' on a case whose checks request a pull request: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
+        asked_prompt = asked.get("prompt")
+        if isinstance(asked_prompt, str) and asked_prompt.strip().partition("\n")[0].startswith(
+            (eval_rosters.STOP_DIRECTIVE, eval_rosters.MID_TURN_DIRECTIVE, eval_rosters.CARD_WAIT_DIRECTIVE)
+        ):
+            problems.append("'watcher_submit:' on a stopped ask: the switch's phase runs no per-repetition repository reset; a writing case cannot turn the switch on yet")
 
     # The expected-fail marker. bench-gate inverts a marked case's verdict,
     # and its loader (bench/kube_agents_bench/cases.py, _coerce_bool) refuses

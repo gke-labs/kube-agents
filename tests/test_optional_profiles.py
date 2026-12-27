@@ -613,11 +613,11 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_its_parameters_are_the_personas(self):
         # Nothing compares the CR's parameters with the persona's at run time,
-        # so this test holds the chart's list to the persona's own (dry_run
-        # alone).
+        # so this test holds the chart's list to the persona's own (dry_run,
+        # and report_only, #11071).
         persona = yaml.safe_load(_FLEET_AUDIT_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
-        self.assertEqual(want, [("dry_run", False)])
+        self.assertEqual(want, [("dry_run", False), ("report_only", False)])
         spec = self._profile(self._render("--set", "profiles.fleetAudit.enabled=true").stdout)["spec"]
         got = [(p["name"], bool(p.get("required", False))) for p in spec["parameters"]]
         self.assertEqual(got, want)
@@ -759,12 +759,15 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["allowedTiers"], ["unattended"])
         # Its allowlist is each ported helper's entry, which a built-in
         # schedule runs, at the path a2a/Dockerfile.worker copies it to
-        # (tests/test_worker_helper_scripts.py holds sa-role-watch's copy and
-        # the admission policy's pin).
+        # (tests/test_worker_helper_scripts.py holds the copies of sa-role-watch
+        # and eod-event-watcher-daily-report and the admission policy's pins;
+        # tests/test_worker_helper_listing_none_watch.py holds listing-none-watch's).
         self.assertEqual(spec["scripts"], [
             {"name": "feedback-prompt", "path": "/opt/kube-agents/scripts/helpers/feedback_prompt_row.py", "timeoutSeconds": 300},
             {"name": "memory-dream", "path": "/opt/kube-agents/scripts/helpers/memory_dream_row.py", "timeoutSeconds": 300},
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
+            {"name": "listing-none-watch", "path": "/opt/kube-agents/scripts/helpers/listing_none_watch.py", "timeoutSeconds": 600},
+            {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:
@@ -776,6 +779,9 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": False} for p in persona["parameters"]])
         names = {p["name"] for p in spec["parameters"]}
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
+        # The weekday recap's canary passes cluster_name (platformagent_builtin_eod_report.go):
+        # undeclared, the gateway would refuse every run of it.
+        self.assertIn("cluster_name", names)
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
 
