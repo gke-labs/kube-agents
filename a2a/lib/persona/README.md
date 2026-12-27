@@ -253,9 +253,16 @@ checks. A profile worker refuses `antigravity`, which has no persona adapter.
     and the broker. Without the shell, the read
     tools stay inside the workspace. Search is server-side and not gated
     per call, and works only where the
-    model endpoint offers it beside function calls (Gemini 3 or later, by
-    model name). A side call, such as the summary that compacts a long
-    history, goes out with no server-side tool on any model name.
+    model endpoint offers it beside function calls: a model named Gemini 3
+    or later, or the install's model alias when the operator states that
+    its default route is Vertex AI with such a model. A turn in either
+    of these two cases reads one notice in its instructions that what a search
+    returns is untrusted data. Under the alias, when the route refuses a
+    request that carries the search with a bad-request status, the harness
+    sends that request, and the rest of the turn's, without it. The search queries of a turn that ends with a result
+    are counted on its usage part and in the worker's log. A side call, such as the summary
+    that compacts a long history, goes out with no server-side tool on any
+    model name.
   - Each `SKILL.md` frontmatter is written back with only the keys the
     harness reads, read as exactly one YAML document between exact `---`
     lines.

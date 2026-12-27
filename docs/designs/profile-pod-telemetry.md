@@ -1,7 +1,7 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Six parts here ship: the adapter's per-tool line, with the
-> task keys and its label ("The activity of a task"), the task keys in the log lines of the
+> **STATUS: draft for a decision.** Six parts here ship: the adapter's per-tool line and its web
+> search line, with the task keys and their label ("The activity of a task"), the task keys in the log lines of the
 > adapter, the dispatcher and the gateway ("The task keys"), the log read rule of "Who can read
 > these lines", the dispatcher's task counter ("The dispatcher's metrics port"), the task spans of the gateway and the dispatcher ("Task spans"), and the broker's
 > audit record with the task keys on each broker route that the profile role reaches (the row
@@ -338,6 +338,17 @@ name and, for a failed `read_file`, the path it asked for when it lies under the
 keys".
 
 The activity entry stays on the bus, and this design does not change it.
+
+A web search of the model is no tool call of the worker: the model provider runs it, so it has no
+per-tool line. A core-agent turn whose model responses name search queries gets one line when
+its result arrives, with the message `web searches in the turn`, the task keys of the task's
+logger, the count `webSearches`, `content` with the value `untrusted`, and the label `reportedBy`
+with the value `worker`. The count is the harness's reading of the responses (the query list of
+their grounding metadata), and the same count is on the turn's `usage` part when the turn has
+one. A turn that is stopped before its result gets no line and no count, as it gets no token
+counts. The line holds no query and no result. A turn whose model route refused a request that
+carried the search gets one more line, with the task keys and a fixed message that says that
+the harness sends the rest of the turn without the search.
 
 What the trail is and is not:
 

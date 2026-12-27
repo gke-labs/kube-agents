@@ -385,13 +385,16 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 		if ln.Usage != nil {
 			// Each count passes lib.UsageFigure, as the other drivers'
 			// do: a bad one is that field dropped and named, and the
-			// other still reaches the bus.
+			// others still reach the bus.
 			var ok bool
 			if ev.Telemetry.usage.InputTokens, ok = lib.UsageFigure(float64(ln.Usage.Input)); !ok {
 				ev.Telemetry.dropped = append(ev.Telemetry.dropped, "usage.input")
 			}
 			if ev.Telemetry.usage.OutputTokens, ok = lib.UsageFigure(float64(ln.Usage.Output)); !ok {
 				ev.Telemetry.dropped = append(ev.Telemetry.dropped, "usage.output")
+			}
+			if ev.Telemetry.usage.WebSearches, ok = lib.UsageFigure(float64(ln.Usage.WebSearches)); !ok {
+				ev.Telemetry.dropped = append(ev.Telemetry.dropped, "usage.web_searches")
 			}
 		}
 		if ln.Failed {

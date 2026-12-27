@@ -47,6 +47,12 @@ func (m *mapper) observe(ev *session.Event) {
 		m.usage.Cached += int64(u.CachedContentTokenCount)
 		m.usage.Thoughts += int64(u.ThoughtsTokenCount)
 	}
+	// The searches of a response are its grounding metadata's queries. A
+	// streamed response carries that metadata on its last partial event and
+	// again on the whole one, so only the whole event counts.
+	if g := ev.GroundingMetadata; g != nil && !ev.Partial {
+		m.usage.WebSearches += int64(len(g.WebSearchQueries))
+	}
 	if ev.Content == nil {
 		return
 	}

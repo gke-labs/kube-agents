@@ -21,6 +21,9 @@ Contracts that each fail silently today when the two sides drift:
 * The CI-health bot reads the pool-pressure periodic's artifact instead of
   importing it, so a renamed field raises nothing: it blanks every number in
   the Chat note and sends the fallback message.
+* The eval harness reads a turn's web search count under the JSON key the Go
+  usage part writes it under; a rename on one side turns the case that reads
+  the count red, as if no turn searched.
 """
 
 from __future__ import annotations
@@ -329,6 +332,7 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_session_opening": "bench/kube_agents_bench/session_trajectory.py",
         "harness_multi_conversation": "bench/kube_agents_bench/multi_conversation.py",
         "harness_answered_without_task": "bench/kube_agents_bench/inject_transport.py",
+        "harness_web_searches": "bench/kube_agents_bench/web_searches.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"
@@ -704,6 +708,33 @@ class SpecToolRegistryTest(unittest.TestCase):
                 f"{entry} is registered as a harness entry but neither {self.HARNESS} nor {module} "
                 f"writes it from a {module} constant — stale registry entry",
             )
+
+
+class UsageWebSearchKeyJoinTest(unittest.TestCase):
+    """The usage part's web search count is written under a JSON key by Go and
+    read under the same key by the eval harness, with no shared constant. A
+    rename on one side leaves each side's unit tests green, and the eval case
+    that reads the count then finds no search on any run.
+    """
+
+    PAYLOAD = "a2a/lib/payload.go"
+    INJECT_TRANSPORT = "bench/kube_agents_bench/inject_transport.py"
+    GO_FIELD = "WebSearches"
+    PY_CONSTANT = "USAGE_WEB_SEARCHES_KEY"
+
+    def test_the_go_tag_and_the_python_constant_name_the_same_key(self):
+        payload = (REPO_ROOT / self.PAYLOAD).read_text(errors="replace")
+        tag = re.search(rf'^\s*{self.GO_FIELD}\s+int64\s+`json:"([^",]+)', payload, re.M)
+        self.assertIsNotNone(tag, f"{self.PAYLOAD} no longer has the field {self.GO_FIELD} with a json tag")
+        transport = (REPO_ROOT / self.INJECT_TRANSPORT).read_text(errors="replace")
+        constant = re.search(rf'^{self.PY_CONSTANT}\s*=\s*"([^"]+)"\s*$', transport, re.M)
+        self.assertIsNotNone(constant, f"{self.INJECT_TRANSPORT} no longer defines {self.PY_CONSTANT}")
+        self.assertEqual(
+            tag.group(1),
+            constant.group(1),
+            f"{self.PAYLOAD} writes the web search count as {tag.group(1)!r} and "
+            f"{self.INJECT_TRANSPORT} reads {constant.group(1)!r}",
+        )
 
 
 class DnsPredicateParityTest(unittest.TestCase):

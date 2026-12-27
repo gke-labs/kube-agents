@@ -6106,6 +6106,114 @@ def test_usage_with_no_readable_count_leaves_the_buckets_null() -> None:
     assert harness._inject_tokens({"input": 1200, "output": None})["total"] == 1200
 
 
+# --- The front door's web search count, from the same usage object
+# (``webSearches``). It is a field of its own on the probe and the fold, so
+# the two token buckets stay as they are. Only a count of one or more is a
+# count, and only a turn with one gets the harness's entry.
+
+
+@pytest.mark.parametrize("value, count", [(3, 3), (1, 1), (2.7, 2)], ids=["three", "one", "float"])
+def test_a_web_search_count_of_one_or_more_is_read(value: Any, count: int) -> None:
+    """By the rule of the token counts: a float of one or more by its floor."""
+    probe = inject.Probe.from_body(probe_body(usage={**USAGE, "webSearches": value}))
+    assert probe is not None and probe.web_searches == count
+    assert probe.usage == {"input": 1500, "output": 200}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        probe_body(),
+        probe_body(usage="none"),
+        probe_body(childUsage={**USAGE, "webSearches": 3}),
+        probe_body(usage=USAGE),
+        *(
+            probe_body(usage={**USAGE, "webSearches": value})
+            for value in (0, None, True, False, "3", "", -1, -0.5, 0.0, 0.5, float("nan"), float("inf"), [3], {"count": 3})
+        ),
+    ],
+    ids=["no-usage", "usage-no-object", "child-usage-only", "no-key", "zero", "null", "true", "false", "text",
+         "empty-text", "negative", "negative-float", "float-zero", "fraction", "nan", "infinity", "list", "object"],
+)
+def test_every_other_web_search_input_gives_no_count(body: dict[str, Any]) -> None:
+    probe = inject.Probe.from_body(body)
+    assert probe is not None and probe.web_searches is None
+
+
+def test_a_partial_usage_with_a_count_gives_no_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The door could not read a link, so the sum may be short of a turn."""
+    fold = usage_read_fold(
+        monkeypatch, lambda *a, **k: probe_body(usage={**USAGE, "webSearches": 4}, usagePartial=True)
+    )
+
+    assert fold.usage_partial and fold.web_searches == 4
+    assert harness.web_searches.entry("task-1", fold) is None
+
+
+def test_a_full_second_answer_replaces_a_partial_web_search_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = [
+        probe_body(usage={**USAGE, "webSearches": 1}, usagePartial=True),
+        probe_body(usage={**USAGE, "webSearches": 3}),
+    ]
+    fold = usage_read_fold(monkeypatch, lambda *a, **k: replies.pop(0))
+
+    assert not fold.usage_partial and fold.web_searches == 3
+
+
+def test_a_run_with_a_count_writes_one_web_search_entry(stub_gateway: _StubGatewayServer) -> None:
+    """One entry on the record of a run whose usage names a search: the count
+    of the door's ``usage``, with the token buckets as before."""
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "all quiet")
+    stub_gateway.probe_usage = {**USAGE, "webSearches": 2}
+
+    result = KubeAgentsHarness().run("watch it")
+
+    assert [e for e in result.trajectory if e["name"] == harness.web_searches.ENTRY] == [
+        {"name": "harness_web_searches", "args": {"count": 2}, "result": {"task": stub_gateway.task_id},
+         "status": "completed"}
+    ]
+    assert (result.tokens["input"], result.tokens["output"], result.tokens["total"]) == (1500, 200, 1700)
+
+
+def test_a_run_with_no_count_writes_no_web_search_entry(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A usage with no ``webSearches`` key, what a build with no count sends:
+    no entry of the name, and the record's trajectory is the one of the same
+    run with the reader absent."""
+    stub_gateway.probe_usage = USAGE
+
+    def run() -> list[dict[str, Any]]:
+        stub_gateway.entries = completed_transcript(stub_gateway.task_id, "all quiet")
+        return KubeAgentsHarness().run("watch it").trajectory
+
+    with_reader = run()
+    monkeypatch.setattr(harness.web_searches, "entry", lambda task_id, fold: None)
+    without_reader = run()
+
+    assert with_reader == without_reader
+    assert harness.web_searches.ENTRY not in {e["name"] for e in with_reader}
+
+
+def test_a_timeouts_cancel_settle_carries_the_web_search_count_onto_the_record(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The count moves with the usage it came from, from the settle's fold."""
+    stub_gateway.entries = running_transcript(stub_gateway.task_id, "partial findings")
+    stub_gateway.on_cancel = [
+        entry(5, inject.ENTRY_POST, text="cancel sent", messageId="inj-5"),
+        entry(6, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="canceled",
+              source=inject.TERMINAL_SOURCE_EXECUTOR, reason="reason: canceled-by-request"),
+    ]
+    stub_gateway.probe_usage = {**USAGE, "webSearches": 2}
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
+
+    result = KubeAgentsHarness().run("take your time")
+
+    assert result.metadata["terminal_state"] == "canceled"
+    assert [e["args"] for e in result.trajectory if e["name"] == harness.web_searches.ENTRY] == [{"count": 2}]
+
+
 def test_usage_is_read_once_after_the_terminal_and_asks_for_the_chain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

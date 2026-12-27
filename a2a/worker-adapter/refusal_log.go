@@ -22,8 +22,9 @@ var refusalLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.Refusa
 // refusalLines is a harness stderr writer that logs each refused-call line
 // the harness writes (coreagentwire.RefusalLogPrefix), with its tool and
 // reason as fields, each model-call retry line
-// (coreagentwire.ModelCutRetryLogPrefix) and each failed-stream line
-// (coreagentwire.ModelStreamErrorLogPrefix), and drops everything else.
+// (coreagentwire.ModelCutRetryLogPrefix), each failed-stream line
+// (coreagentwire.ModelStreamErrorLogPrefix) and the refused-web-search line
+// (coreagentwire.WebSearchRefusedLogLine), and drops everything else.
 type refusalLines struct {
 	log  *slog.Logger
 	mu   sync.Mutex
@@ -99,6 +100,10 @@ func (r *refusalLines) emit(line []byte) {
 		if err == nil {
 			r.log.Info("the harness is retrying a model call whose stream was cut before any content", "cutAfterMs", ms)
 		}
+		return
+	}
+	if string(line) == coreagentwire.WebSearchRefusedLogLine {
+		r.log.Info("the model route refused a request that carried web search; the harness sends the rest of the turn without it")
 		return
 	}
 	m := refusalLine.FindSubmatch(line)

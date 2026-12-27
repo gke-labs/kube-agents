@@ -283,6 +283,12 @@
                     "value": "broker"
                   },
                   {
+                    "name": "A2A_ROUTE_PROVIDER"
+                  },
+                  {
+                    "name": "A2A_ROUTE_MODEL"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -683,6 +689,12 @@
               {
                 "name": "FLEET_AUDIT_REPORT_STORE",
                 "value": "broker"
+              },
+              {
+                "name": "A2A_ROUTE_PROVIDER"
+              },
+              {
+                "name": "A2A_ROUTE_MODEL"
               },
               {
                 "name": "A2A_MODEL",
@@ -1121,6 +1133,12 @@
                     "value": "broker"
                   },
                   {
+                    "name": "A2A_ROUTE_PROVIDER"
+                  },
+                  {
+                    "name": "A2A_ROUTE_MODEL"
+                  },
+                  {
                     "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
                     "value": "true"
                   },
@@ -1513,6 +1531,12 @@
               {
                 "name": "FLEET_AUDIT_REPORT_STORE",
                 "value": "broker"
+              },
+              {
+                "name": "A2A_ROUTE_PROVIDER"
+              },
+              {
+                "name": "A2A_ROUTE_MODEL"
               },
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
@@ -1950,6 +1974,12 @@
                     "value": "broker"
                   },
                   {
+                    "name": "A2A_ROUTE_PROVIDER"
+                  },
+                  {
+                    "name": "A2A_ROUTE_MODEL"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -2367,6 +2397,12 @@
               {
                 "name": "FLEET_AUDIT_REPORT_STORE",
                 "value": "broker"
+              },
+              {
+                "name": "A2A_ROUTE_PROVIDER"
+              },
+              {
+                "name": "A2A_ROUTE_MODEL"
               },
               {
                 "name": "A2A_MODEL",
@@ -2948,6 +2984,12 @@
                     "value": "broker"
                   },
                   {
+                    "name": "A2A_ROUTE_PROVIDER"
+                  },
+                  {
+                    "name": "A2A_ROUTE_MODEL"
+                  },
+                  {
                     "name": "A2A_MODEL",
                     "value": "model-default"
                   },
@@ -3489,6 +3531,12 @@
               {
                 "name": "FLEET_AUDIT_REPORT_STORE",
                 "value": "broker"
+              },
+              {
+                "name": "A2A_ROUTE_PROVIDER"
+              },
+              {
+                "name": "A2A_ROUTE_MODEL"
               },
               {
                 "name": "A2A_MODEL",

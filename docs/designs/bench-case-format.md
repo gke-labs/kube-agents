@@ -893,6 +893,15 @@ pattern as its string (`"True"`). A capture no pod holds whole, or a door that r
 front door nor a session pod, writes the entry with its arguments withheld, so such a leaf errors.
 The adapter keeps no capture of a turn that made no call, so a turn on the pod the door named that
 minted no child and whose door trace is whole and empty counts zero calls instead.
+A worker's web search is no tool call (the model provider runs it), so no trace holds it: the
+harness writes `harness_web_searches` only for an inject turn whose whole usage on the door's read
+route names one or more searches (`bench/kube_agents_bench/web_searches.py`), with `count`, the
+searches the worker counted, read by a `tool_called` leaf's `arguments` pattern as its string
+(`"[1-9][0-9]*"` for one or more). Every other turn's record has no such entry, so a leaf that needs
+it fails, whether the worker recorded no search or the harness holds no whole usage for the turn (no
+answer to its read, no usage object, a partial sum, a value it cannot read). The count is the front
+door's own turns', which for a `[bench:profile ...]` ask are the profile's; a delegated child's
+searches are not in it.
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears

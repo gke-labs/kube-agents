@@ -77,6 +77,12 @@ const (
 	// defaultModel is the profile-neutral alias LiteLLM routes; naming the
 	// concrete model belongs in the install, not here.
 	defaultModel = "model-default"
+	// routeProviderEnv and routeModelEnv are where the operator states the
+	// provider and the model behind the install's default route, from the
+	// PlatformAgent's status.inference, on a profile worker pod. Empty when
+	// the operator does not know them, and unset on any other pod.
+	routeProviderEnv = "A2A_ROUTE_PROVIDER"
+	routeModelEnv    = "A2A_ROUTE_MODEL"
 	// defaultMaxTurns bounds one task's agent loop when A2A_MAX_TURNS is
 	// unset: a string, as the variable is, parsed by coreAgentMaxTurns.
 	defaultMaxTurns = "20"
@@ -774,12 +780,19 @@ func harnessCommand() []string {
 	}
 	// The turn budget isn't argv: core-agent takes it in each turn's
 	// envelope (coreAgentMaxTurns, selectHarness).
-	return activeHarness.command(harnessSpec{
+	spec := harnessSpec{
 		path:       path,
 		model:      model,
 		extra:      strings.Fields(os.Getenv("A2A_HARNESS_EXTRA_ARGS")),
 		turnBudget: harnessTurnBudget(),
-	})
+	}
+	// The operator states what stands behind the install's default route.
+	// That describes this pod's model only when the model is the alias, and
+	// half a statement is none.
+	if provider, routeModel := os.Getenv(routeProviderEnv), os.Getenv(routeModelEnv); model == defaultModel && provider != "" && routeModel != "" {
+		spec.routeProvider, spec.routeModel = provider, routeModel
+	}
+	return activeHarness.command(spec)
 }
 
 // profileHarnessCommand is a profile worker's base argv, harnessCommand's:

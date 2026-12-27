@@ -87,6 +87,12 @@ const (
 	kubeconfigDirEnv = "KUBE_AGENTS_KUBECONFIG_DIR"
 	// profileWorkerKubeconfigDir is on the scratch mount; see its env entry.
 	profileWorkerKubeconfigDir = profileWorkerScratchPath + "/.kubeconfigs"
+	// profileWorkerRouteProviderEnv and profileWorkerRouteModelEnv state the
+	// provider and the model behind the install's default model route to a
+	// profile worker (a2a/cmd/worker-adapter, routeProviderEnv and
+	// routeModelEnv); see profileWorkerRouteEnv.
+	profileWorkerRouteProviderEnv = "A2A_ROUTE_PROVIDER"
+	profileWorkerRouteModelEnv    = "A2A_ROUTE_MODEL"
 
 	profileWorkerScratchVolume = "scratch"
 	profileWorkerScratchPath   = "/scratch"
@@ -526,6 +532,29 @@ func profileWorkerStripUserinfo(v string) (string, bool) {
 // schemeless repository value may carry.
 var profileWorkerGitSCPRE = regexp.MustCompile(`^git@[^/:@\s]+:[^@\s]+$`)
 
+// profileWorkerRouteEnv states what stands behind the install's default model
+// route, the alias a profile's model defaults to: the provider and the model
+// of the PlatformAgent's status.inference, as the install's LiteLLM config
+// states them. The worker passes them to its harness only when its model is
+// that alias, and the harness sends web search under the alias only on a
+// route it knows to offer it. Both values or neither: a status that names
+// no default model states nothing, and the worker then runs as it did
+// before. Both variables render on every pod, empty when nothing is stated:
+// pod env overrides the image's ENV, so a worker image can't state a route.
+// A pod reads its environment at its start, and both values are in the pod
+// template the PlatformAgent's reconcile renders: a change of either
+// changes the template, which rolls the warm pools.
+func profileWorkerRouteEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	var provider, model string
+	if inference := agent.Status.Inference; inference != nil && inference.Provider != "" && inference.Model != "" {
+		provider, model = inference.Provider, inference.Model
+	}
+	return []corev1.EnvVar{
+		{Name: profileWorkerRouteProviderEnv, Value: provider},
+		{Name: profileWorkerRouteModelEnv, Value: model},
+	}
+}
+
 // buildProfileWorkerPodSpec is the worker pod for one (profile, tier), as a
 // warm pool or a Job renders it. serviceAccount is the (profile, tier)'s,
 // from the identity resolution. imageVolumes says whether the persona and
@@ -601,6 +630,7 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	if universe := effectiveUniverseDomain(agent); isCustomUniverseDomain(universe) {
 		env = append(env, corev1.EnvVar{Name: agentv1alpha1.GoogleCloudUniverseDomainEnv, Value: universe})
 	}
+	env = append(env, profileWorkerRouteEnv(agent)...)
 	if m := profile.Spec.Harness.Model; m != "" {
 		env = append(env, corev1.EnvVar{Name: "A2A_MODEL", Value: m})
 	}

@@ -241,6 +241,44 @@ func TestOnlyTheExactCutRetryLineReachesTheWorkerLog(t *testing.T) {
 	}
 }
 
+// TestOnlyTheExactRefusedWebSearchLineReachesTheWorkerLog: the harness's line
+// for a model route that refused a request with web search is logged once
+// for each such line; a line that adds anything to it, or puts anything
+// before it, is dropped whole.
+func TestOnlyTheExactRefusedWebSearchLineReachesTheWorkerLog(t *testing.T) {
+	var out bytes.Buffer
+	r := &refusalLines{log: slog.New(slog.NewJSONHandler(&out, nil)).With("task", "t1")}
+	l := coreagentwire.WebSearchRefusedLogLine
+	for _, w := range []string{
+		l + "\n",
+		l + " and the prompt was secret\n",
+		"model text: " + l + "\n",
+		l[:len(l)-1] + "\n",
+		l,
+		"\n",
+	} {
+		if _, err := r.Write([]byte(w)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("the worker logged %d lines, want 2 (the exact line, whole and in two writes): %s", len(lines), out.String())
+	}
+	for _, line := range lines {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		if rec["task"] != "t1" || !strings.Contains(fmt.Sprint(rec["msg"]), "refused a request that carried web search") {
+			t.Errorf("record %v, want the refused-web-search record of task t1", rec)
+		}
+	}
+	if strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "model text") {
+		t.Errorf("other text reached the log: %s", out.String())
+	}
+}
+
 // TestOnlyTheExactStreamErrorLineReachesTheWorkerLog: the harness's line for
 // a streamed model call attempt that ended in an error (#9504) is logged with
 // its counts as fields; a line that adds anything, puts anything before it,

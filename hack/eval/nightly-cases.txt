@@ -1358,6 +1358,19 @@
 # base directory), recorded as three runs on main and three green.
 ./tasks/cluster-profile-runs-the-security-audit-script/task.yaml
 
+# #10762: the `cluster` profile, asked as a top task for the newest stable
+# minor release of Kubernetes, searches the web for it. Graded on the
+# harness's `harness_web_searches` entry, the count of searches the worker
+# put on the turn's usage (tool_called, one or more); the version in the
+# reply changes with time and decides nothing. deployer: noop, read-only, no
+# fixture. Red on a worker that puts no count on its usage, and on an install
+# whose model route gives the profile no web search. Marked expected_fail:
+# the nightlies run their agent on the Gemini Developer API
+# (docs/designs/eval-nightly-gemini-developer-api.md), where a profile turn
+# under the model alias sends no search yet; the change that sends it there
+# removes the marker.
+./tasks/cluster-profile-searches-the-web-for-a-fresh-fact/task.yaml
+
 # gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
 # probe (#3007): classifies multi-zone GPU pool skew under
 # gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),

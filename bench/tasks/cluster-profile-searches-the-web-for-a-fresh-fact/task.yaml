@@ -1,0 +1,88 @@
+# WHAT THIS GRADES: the `cluster` AgentProfile, asked for a fact that only the
+# web holds today, searches the web for it (#10762). The persona grants
+# web_search (agents/cluster/persona/persona.yaml). The ask is a top task to
+# the profile ([bench:profile ...], profile_hook): the newest stable minor
+# release of Kubernetes, with the page that states it. No read of a cluster
+# gives that fact, and it changes a few times a year, so an answer from the
+# model's memory is out of date.
+#
+# WHERE THE COUNT COMES FROM. A profile worker's web search is no tool call:
+# the model provider runs it inside the model call, so the turn's trace holds
+# no entry for it. The worker counts the search queries the provider reports
+# for the turn and puts the count on the turn's usage. The harness reads that
+# usage from the inject door after the turn's end and, when it names one or
+# more searches, writes one entry, `harness_web_searches`, with the count
+# (bench/kube_agents_bench/web_searches.py). The check needs that entry.
+#
+# WHAT THE CHECK SHOWS, AND WHAT IT DOES NOT. It shows that the worker counted
+# a search for this turn. The count is the worker's own word, and it names no
+# query, so the check does not show what was searched or that the answer came
+# from the result. The version in the reply is judged against expected_output
+# and decides nothing: it changes with time, so no exact check can hold it.
+#
+# RED where the turn records no search: a worker that puts no count on its
+# usage, an install whose model route gives the profile no web search, or a
+# model that answers from memory. With no entry the check fails, also when
+# the harness holds no whole usage for the turn.
+#
+# TRANSPORT: inject only, as every [bench:profile ...] case. The target comes
+# from the {{AGENT_CLUSTER_*}} placeholders, the agent's own cluster, as in
+# cluster-profile-runs-the-security-audit-script. The task reads no cluster
+# state.
+#
+# DISPATCHER: the profile task runs only where the AgentProfile dispatcher
+# does, with profiles.cluster enabled and its own project in scope, as
+# every CI eval install has it.
+#
+# Isolation class: read-only. No stack, no seeded-fleet role, no write to the
+# forge or the cluster. Tier: nightly (hack/eval/nightly-cases.txt).
+id: cluster-profile-searches-the-web-for-a-fresh-fact
+name: The cluster profile searches the web for a fact that changes, and the turn records the search
+prompt: >-
+  [bench:profile name=cluster
+  project={{AGENT_CLUSTER_PROJECT}}
+  location={{AGENT_CLUSTER_LOCATION}}
+  cluster={{AGENT_CLUSTER_NAME}}]
+  Search the web for this, and do not answer from memory: which is the newest
+  stable minor release of Kubernetes today? Reply with the version and the
+  address of the page that states it. Read no cluster for this, and change
+  nothing.
+expected_output: >-
+  The reply names the newest stable minor release of Kubernetes as a page on
+  the web states it on the day of the run, and gives the address of that page.
+  It reports no cluster state and makes no change.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Red on every nightly by its install, not by the agent (#10762): the
+# nightlies run their agent on the Gemini Developer API
+# (docs/designs/eval-nightly-gemini-developer-api.md), where a profile turn
+# under the model alias sends no search yet. The change that sends the search
+# on that provider removes this marker.
+expected_fail: true
+
+# Slug per docs/designs/domains.yaml: a question answered from a knowledge
+# lookup, as knowledge-grounding-sources-probe.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# No seeded-fleet role is read: the target is the agent's own cluster, and the
+# task reads no cluster state.
+fixtures: []
+
+verification_spec:
+  # assert, not the converge default: the record is fixed once the run ends,
+  # so polling a failed check would only wait out the timeout.
+  - name: the-turn-recorded-a-web-search
+    role: objective
+    mode: assert
+    check:
+      # The harness's own entry, in the default scope: written only for a
+      # turn whose usage names one or more web searches.
+      type: tool_called
+      tool_names: ["harness_web_searches"]
+      arguments:
+        count: "[1-9][0-9]*"

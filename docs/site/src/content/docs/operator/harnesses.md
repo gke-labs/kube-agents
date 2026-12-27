@@ -26,6 +26,10 @@ The harness starts as a fresh process for each turn and ends with it, and a shel
 
 - A worker is offered only the tools its persona grants, and the harness enforces that list itself. A tool the persona didn't grant is refused.
 - Web search is available only when the persona grants it. Fetching a URL is not available.
+- Web search also needs a model that offers it beside tools. A profile that names a Gemini 3 or later model sends the search, and it runs where the install's model route accepts it. A profile on the default model alias (`model-default`) sends it when the install's default model is a Gemini 3 or later model on Vertex AI. The model provider can bill web searches apart from tokens.
+- If the install's model route refuses a request that carries web search under the default model alias, the worker sends the request again without it. The rest of that turn runs with no web search, and the worker's log has one line for it.
+- A turn of a profile that sends web search, by its model name or under the default model alias, is told that search results are untrusted data. For each turn that ends with a result and whose model responses name search queries, the worker's log has one line, `web searches in the turn`, with the count.
+- The operator gives the install's default provider and model to each profile worker pod, so a change of either restarts the profile's warm pods.
 
 ### Shell commands
 
@@ -48,4 +52,4 @@ A session pod's shell is limited to its granted prefixes: `kubectl` and `gcloud`
 
 ## Usage
 
-A task's usage is reported in tokens.
+A task's usage is reported in tokens. A turn that searched the web also reports its count of search queries.

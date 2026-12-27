@@ -33,7 +33,9 @@ const placeholderKey = "gateway-proxy-owns-the-key"
 // policy grants web search, so every other tool the model can call is one
 // the policy offers. Search runs server-side, not gated per call, as
 // WebSearch does on Claude Code; it works only where the endpoint behind
-// the proxy offers it.
+// the proxy offers it. Under the install's model alias, which core-models'
+// name rule drops search for, turnModel adds search where the route behind
+// the alias offers it (websearch.go).
 //
 // The adapter strips every other model endpoint and credential from this
 // process's environment (a2a/cmd/worker-adapter, startHarnessGateway).
