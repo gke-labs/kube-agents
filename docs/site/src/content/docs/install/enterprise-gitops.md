@@ -153,7 +153,7 @@ The `podMonitoring`, `serviceMonitor`, and `vmPodScrape` flags default to `null`
 
 ## Pipeline 2: Reconcile the chart with Flux or Argo CD
 
-Each official release publishes the signed chart to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents` at version `<RELEASE_VERSION>` (for example, `0.29.0`, with no `v` prefix). Pass the [Minimal Helm chart values](#minimal-helm-chart-values) above in your Flux `HelmRelease` or Argo CD `Application`.
+Each official release publishes the signed chart to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents` at version `<RELEASE_VERSION>` (the release tag, with no `v` prefix). Pass the [Minimal Helm chart values](#minimal-helm-chart-values) above in your Flux `HelmRelease` or Argo CD `Application`.
 
 ### Flux (`OCIRepository` and `HelmRelease`)
 
