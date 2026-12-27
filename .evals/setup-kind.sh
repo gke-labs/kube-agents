@@ -14,6 +14,14 @@ KIND_VERSION="v0.27.0"
 SANDBOX_DOCKERFILE="deploy/sandbox/Dockerfile"
 PLATFORM_DOCKERFILE="deploy/docker/Dockerfile"
 CA_CERT="${EVAL_SERVICE_PORTAL_CA_CERT:-/etc/service-portal/ca/tls.crt}"
+readonly MOCK_GITHUB_HOST="mock-github.eval.test"
+readonly MOCK_GITHUB_ORG="eval-org"
+readonly MOCK_GITHUB_REPO="eval-infra"
+readonly MOCK_GITHUB_FORGE="github"
+readonly MOCK_GITHUB_CA_SECRET="mock-github-ca"
+readonly MOCK_GITHUB_CA_KEY="ca.crt"
+readonly MOCK_GITHUB_MANIFEST=".evals/mocks/github/k8s/manifest.yaml"
+readonly MOCK_TOKEN_MINTER_ROLLOUT_TIMEOUT="120s"
 
 export DEBIAN_FRONTEND=noninteractive
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
@@ -134,6 +142,31 @@ EXTRA_HELM_ARGS=()
 [ -f "${CA_CERT}" ] && EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
 [ -n "${EVAL_MAX_SESSIONS:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.maxSessions=${EVAL_MAX_SESSIONS}")
 [ -n "${EVAL_DEFAULT_ROUTE:-}" ] && EXTRA_HELM_ARGS+=(--set "platformAgent.harness.tuning.defaultRoute=${EVAL_DEFAULT_ROUTE}")
+
+if [ "${EVAL_MOCK_GITHUB:-0}" = "1" ]; then
+  echo "==> [t=${SECONDS}s] configuring mock GitHub forge (${MOCK_GITHUB_HOST}) and in-cluster token minter stub" | tee -a "${LOG_FILE}"
+  [ -f "${CA_CERT}" ] || { echo "ERROR: service portal CA cert not found at ${CA_CERT}" >&2; exit 1; }
+  kubectl --context "${CTX}" create namespace "${NS}" --dry-run=client -o yaml \
+    | kubectl --context "${CTX}" apply -f - >>"${LOG_FILE}" 2>&1
+  kubectl --context "${CTX}" -n "${NS}" create secret generic "${MOCK_GITHUB_CA_SECRET}" \
+    --from-file="${MOCK_GITHUB_CA_KEY}=${CA_CERT}" \
+    --dry-run=client -o yaml | kubectl --context "${CTX}" apply -f - >>"${LOG_FILE}" 2>&1
+  sed "s|__CREDENTIAL_PROXY_IMAGE__|${EVAL_IMAGE_REGISTRY}/kube-agents/credential-proxy:${TAG}|g" \
+    "${MOCK_GITHUB_MANIFEST}" | kubectl --context "${CTX}" apply -f - >>"${LOG_FILE}" 2>&1
+  kubectl --context "${CTX}" -n "${NS}" rollout status deployment/github-token-minter --timeout="${MOCK_TOKEN_MINTER_ROLLOUT_TIMEOUT}" >>"${LOG_FILE}" 2>&1
+  EXTRA_HELM_ARGS+=(
+    --set-string "platformAgent.integration.github.gitRepo="
+    --set-string "platformAgent.integration.forges[0].name=${MOCK_GITHUB_FORGE}"
+    --set-string "platformAgent.integration.forges[0].provider=github"
+    --set-string "platformAgent.integration.forges[0].host=${MOCK_GITHUB_HOST}"
+    --set-string "platformAgent.integration.forges[0].namespace=${MOCK_GITHUB_ORG}"
+    --set-string "platformAgent.integration.forges[0].caBundleRef.name=${MOCK_GITHUB_CA_SECRET}"
+    --set-string "platformAgent.integration.forges[0].caBundleRef.key=${MOCK_GITHUB_CA_KEY}"
+    --set-string "platformAgent.integration.repositories[0].forge=${MOCK_GITHUB_FORGE}"
+    --set-string "platformAgent.integration.repositories[0].repository=https://${MOCK_GITHUB_HOST}/${MOCK_GITHUB_ORG}/${MOCK_GITHUB_REPO}"
+    --set-string "platformAgent.integration.repositories[0].role=gitops"
+  )
+fi
 
 echo "==> [t=${SECONDS}s] installing kube-agents chart (registry=${EVAL_IMAGE_REGISTRY}/kube-agents, tag=${TAG})" | tee -a "${LOG_FILE}"
 helm --kube-context "${CTX}" upgrade --install kube-agents ./charts/kube-agents \

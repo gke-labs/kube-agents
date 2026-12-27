@@ -52,6 +52,7 @@ updates:
       - "/hack/chart-release-size"
       - "/deploy/github-token-minter"
       - "/mocks/fleet"
+      - "/.evals/mocks/github"
     schedule:
       interval: "weekly"
     cooldown:

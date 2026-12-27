@@ -12,6 +12,54 @@ SANDBOX_IMAGE = "ubuntu:24.04"
 UNSUPPORTED_PLACEHOLDERS = ("{{AGENT_CLUSTER_", "{{PROJECT_ID}}")
 CAP2_TASK = "session-front-door-cap-busy-notice"
 API_TASK = "chat-question-typed-answer-fresh-session"
+GITHUB_TASKS = (
+    "vcs-review-feedback-read-back",
+    "vcs-spent-branch-reuse",
+)
+MOCK_GITHUB_ENV_PREFIX = ("env", "EVAL_MOCK_GITHUB=1")
+GITHUB_EVAL_SET_NAME = "kind-kube-agents-github"
+GITHUB_ID_PREFIX = "kube-agents-github"
+MOCK_GITHUB_NAME = "mock-github"
+MOCK_GITHUB_CONTEXT = ".evals/mocks/github"
+MOCK_GITHUB_HOST = "mock-github.eval.test"
+MOCK_GITHUB_ORG = "eval-org"
+MOCK_GITHUB_REPO = "eval-infra"
+MOCK_GITHUB_REPOS_DIR = "/var/lib/mock-github/repos"
+MOCK_GITHUB_GHES_PORT = 18443
+MOCK_GITHUB_TOKEN_PORT = 18080
+MOCK_GITHUB_READINESS_PATH = "/version"
+MOCK_GITHUB_RESET_PATH = "/_admin/reset"
+MOCK_GITHUB_METADATA_HOSTS = (
+    "169.254.169.254",
+    "metadata.google.internal",
+    "mock-token-minter.eval.test",
+)
+MOCK_GITHUB_SPEC = {
+    "name": MOCK_GITHUB_NAME,
+    "imageBuild": {"context": MOCK_GITHUB_CONTEXT},
+    "args": [
+        f"--listen=:{MOCK_GITHUB_GHES_PORT}",
+        f"--token-listen=:{MOCK_GITHUB_TOKEN_PORT}",
+        f"--public-host={MOCK_GITHUB_HOST}",
+        f"--owner={MOCK_GITHUB_ORG}",
+        f"--repo={MOCK_GITHUB_REPO}",
+        f"--repos-dir={MOCK_GITHUB_REPOS_DIR}",
+    ],
+    "routes": [
+        {
+            "protocol": "https",
+            "hostnames": [MOCK_GITHUB_HOST],
+            "targetPort": MOCK_GITHUB_GHES_PORT,
+        },
+        {
+            "protocol": "http",
+            "hostnames": list(MOCK_GITHUB_METADATA_HOSTS),
+            "targetPort": MOCK_GITHUB_TOKEN_PORT,
+        },
+    ],
+    "readiness": {"path": MOCK_GITHUB_READINESS_PATH, "port": MOCK_GITHUB_TOKEN_PORT},
+    "reset": {"path": MOCK_GITHUB_RESET_PATH, "port": MOCK_GITHUB_TOKEN_PORT},
+}
 SESSION_ROUTE_PREFIXES = ("chat-", "session-")
 SKIP_TASKS = {
     CAP2_TASK,
@@ -96,8 +144,8 @@ def make_eval(case_id, prefix=(), id_prefix="kube-agents"):
     }
 
 
-def make_eval_set(name, evals, setup_prefix=()):
-    return {
+def make_eval_set(name, evals, setup_prefix=(), reset_prefix=(), mocks=()):
+    entry = {
         "name": name,
         "image": SANDBOX_IMAGE,
         "prebuild": "kube-agents-images",
@@ -107,10 +155,13 @@ def make_eval_set(name, evals, setup_prefix=()):
         ],
         "setupCommand": [*setup_prefix, "bash", ".evals/setup-kind.sh"],
         "setupTimeoutSeconds": 1800,
-        "resetCommand": ["bash", ".evals/reset-kind.sh"],
+        "resetCommand": [*reset_prefix, "bash", ".evals/reset-kind.sh"],
         "resetTimeoutSeconds": 120,
         "evals": evals,
     }
+    if mocks:
+        entry["mocks"] = list(mocks)
+    return entry
 
 
 tasks = sorted(p.parent.name for p in pathlib.Path("bench/tasks").glob("*/task.yaml") if is_kind_task(p))
@@ -128,6 +179,17 @@ if pathlib.Path(f"bench/tasks/{CAP2_TASK}/task.yaml").exists():
     eval_sets.append(make_eval_set("kind-kube-agents-cap2", [make_eval(CAP2_TASK)], ["env", "EVAL_MAX_SESSIONS=2"]))
 if pathlib.Path(f"bench/tasks/{API_TASK}/task.yaml").exists():
     eval_sets.append(make_eval_set("kind-kube-agents-api", [make_eval(API_TASK, ["env", "AGENT_TRANSPORT=api"])]))
+github_tasks = [t for t in GITHUB_TASKS if pathlib.Path(f"bench/tasks/{t}/task.yaml").exists()]
+if github_tasks:
+    eval_sets.append(
+        make_eval_set(
+            GITHUB_EVAL_SET_NAME,
+            [make_eval(t, MOCK_GITHUB_ENV_PREFIX, id_prefix=GITHUB_ID_PREFIX) for t in github_tasks],
+            setup_prefix=MOCK_GITHUB_ENV_PREFIX,
+            reset_prefix=MOCK_GITHUB_ENV_PREFIX,
+            mocks=[MOCK_GITHUB_SPEC],
+        )
+    )
 
 manifest = {
     "prebuilds": {

@@ -659,7 +659,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 # deploy/github-token-minter pins upstream minty modules), so gosec and verify
 # skip them along with foreign directories.
 GO_TOOL_PIN_MODULES := hack/gosec hack/licenses deploy/github-token-minter
-GO_FOREIGN_MODULE_DIRS := node_modules .claude testdata
+GO_FOREIGN_MODULE_DIRS := node_modules .claude testdata .evals
 GOSEC_PIN_MODULE := hack/gosec
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_MODULE := k8s-operator
