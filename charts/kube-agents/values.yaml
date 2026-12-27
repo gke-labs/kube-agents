@@ -3123,7 +3123,9 @@ profiles:
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
   # shadow run that runs no curator command). It also holds sa-role-watch, run
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
-  # nothing), and eod-event-watcher-daily-report, run by the
+  # nothing), listing-none-watch, run hourly by the listing-none-watch-canary
+  # built-in (likewise) where the incident count reads the proposal listing,
+  # and eod-event-watcher-daily-report, run by the
   # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
   # shadow run that records its recap on its own report-store stream and
   # posts nothing, rendered only once the

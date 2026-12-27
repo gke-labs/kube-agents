@@ -46,15 +46,6 @@
       "description": "The Kubebuilder controller manager reconciling PlatformAgent resources, and stage, the static copier that stages plugin, persona and tools images into their pods."
     },
     {
-      "name": "replay-proxy",
-      "origin": "first-party",
-      "repository": "ghcr.io/gke-labs/kube-agents/replay-proxy",
-      "tagPolicy": "release",
-      "override": "REPLAY_IMAGE",
-      "pulledBy": "The optional inference-replay integration.",
-      "description": "Record/replay proxy for model traffic."
-    },
-    {
       "name": "pubsub-platform",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/pubsub-platform",
@@ -135,6 +126,14 @@
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the project-planner AgentProfile, when the chart's profiles.projectPlanner.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
       "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
+    },
+    {
+      "name": "persona-triage",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-triage",
+      "tagPolicy": "release",
+      "pulledBy": "No AgentProfile pulls it yet: no triage AgentProfile runs this persona. Once one does, that AgentProfile's worker pods will pull it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The triage persona (agents/triage/persona) as a persona image (a2a/Dockerfile.persona-triage): the cluster persona's skills, tools and scripts with the triage report formats in its instructions, under /files, on Debian for the staging copy."
     },
     {
       "name": "a2a-authcallout",
