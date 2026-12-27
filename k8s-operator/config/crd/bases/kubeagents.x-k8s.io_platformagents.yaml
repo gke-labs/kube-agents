@@ -7818,6 +7818,13 @@ spec:
                         outcome merged and le 0."
                       format: int64
                       type: integer
+                    prsScannedForMemoryTotal:
+                      description:
+                        PRsScannedForMemoryTotal is the cumulative count
+                        of pull requests fetched from a forge for decision-memory scanning
+                        (such as historical bootstrap harvests).
+                      format: int64
+                      type: integer
                     remediationsClosedUnmergedTotal:
                       description:
                         "RemediationsClosedUnmergedTotal is the forge's
@@ -7865,6 +7872,14 @@ spec:
                         verified_fixed and verified_healthy), read from...
                       format: int64
                       type: integer
+                    repositoriesCount:
+                      description:
+                        RepositoriesCount is the number of distinct configured
+                        repositories in spec.integration.repositories (or 1 when the
+                        deprecated spec.integration.github.gitRepo field names a repository,
+                        0 when none are configured).
+                      format: int64
+                      type: integer
                     sessionsTotal:
                       description:
                         "SessionsTotal is the cumulative count of sessions
@@ -7873,6 +7888,19 @@ spec:
                         a session whose inject was filtered, suppressed or failed is..."
                       format: int64
                       type: integer
+                    sizingCappedByQuota:
+                      description:
+                        SizingCappedByQuota reports whether the SizingCappedByQuota
+                        condition is currently True on this PlatformAgent, mirrored
+                        beside SizingTier for status.usage readers.
+                      type: boolean
+                    sizingTier:
+                      description:
+                        SizingTier mirrors status.effectiveSizingTier ("small",
+                        "medium", or "fleet") inside status.usage so telemetry readers
+                        that inspect status.usage see the active resolved sizing tier
+                        alongside fleet and repository scale.
+                      type: string
                     spendMicrosUSDTotal:
                       description:
                         "SpendMicrosUSDTotal is the cumulative spend the

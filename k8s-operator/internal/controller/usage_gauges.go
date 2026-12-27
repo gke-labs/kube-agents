@@ -45,6 +45,8 @@ const (
 	usageExportFleetControllers    = "fleetControllers"
 	usageExportFleetPods           = "fleetPods"
 	usageExportFleetMaxClusterPods = "fleetMaxClusterPods"
+	// The configured repository count gauge, sharing usageNewerFieldEnvScale.
+	usageExportRepositoriesCount = "repositoriesCount"
 	// The six broker proposal readings' field names (usageReadingSpecs), which
 	// share one pruning record (usageNewerFieldReadings); the two people
 	// readings below share another.
@@ -136,6 +138,7 @@ var usageExportFields = []usageExportField{
 	{name: "chatMessagesInboundTotal", read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.ChatMessagesInboundTotal })},
 	{name: "toolExecutionsBlockedTotal", read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.ToolExecutionsBlockedTotal })},
 	{name: "brokerFailuresTotal", read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.BrokerFailuresTotal })},
+	{name: usageCounterPRsScannedForMemory, read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.PRsScannedForMemoryTotal })},
 	{name: "chatTurnsErroredTotal", read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.ChatTurnsErroredTotal })},
 	{name: "backgroundTasksGaveUpTotal", read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.BackgroundTasksGaveUpTotal })},
 	{name: "negativeFeedbackTotal", read: usageInt(func(u *agentv1alpha1.AgentUsageStatus) int64 { return u.NegativeFeedbackTotal })},
@@ -154,6 +157,7 @@ var usageExportFields = []usageExportField{
 	usageGaugeField(usageExportFleetControllers, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetControllers }),
 	usageGaugeField(usageExportFleetPods, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetPods }),
 	usageGaugeField(usageExportFleetMaxClusterPods, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.FleetMaxClusterPods }),
+	usageGaugeField(usageExportRepositoriesCount, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RepositoriesCount }),
 	usageGaugeField(usageExportRemediationsMerged, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsMergedTotal }),
 	usageGaugeField(usageExportRemediationsOpen, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.RemediationsOpen }),
 	usageGaugeField(usageExportProposalsAuthored, func(u *agentv1alpha1.AgentUsageStatus) *int64 { return u.ProposalsAuthored }),
@@ -268,7 +272,7 @@ func (g *usageGauges) publishPhase(agent *agentv1alpha1.PlatformAgent) {
 // that landed: the first poll baselines a broker that already ran commands
 // without moving a counter, yet projects its tool table as topTools.
 func usageBlockEmpty(u *agentv1alpha1.AgentUsageStatus) bool {
-	if len(u.ActiveInterfaces) != 0 || len(u.TopTools) != 0 {
+	if len(u.ActiveInterfaces) != 0 || len(u.TopTools) != 0 || u.SizingTier != "" || u.SizingCappedByQuota != nil {
 		return false
 	}
 	for _, f := range usageExportFields {
@@ -312,6 +316,8 @@ func usageExportFieldsOfRecord(record string) []string {
 		return append([]string(nil), usageLiteLLMCounters...)
 	case usageNewerFieldStockoutReports:
 		return append([]string(nil), usageStockoutReportCounters...)
+	case usageNewerFieldEnvScale:
+		return []string{usageExportRepositoriesCount}
 	case usageNewerFieldGauges:
 		return []string{usageExportClustersRegistered, usageExportClustersMonitored}
 	case usageNewerFieldFleetShape:
