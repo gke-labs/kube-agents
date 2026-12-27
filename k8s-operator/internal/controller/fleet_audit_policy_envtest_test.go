@@ -82,7 +82,7 @@ func chartFleetAuditProfile(t *testing.T, path string) *agentv1alpha1.AgentProfi
 // TestFleetAuditPolicyHoldsTheProfileToItsChartShape runs the chart's rendered
 // policy in a real API server (#10332), once per set of values, against the
 // chart's own rendered fleet-audit profile. The chart's profile is admitted, as
-// is each change the chart may make to it (report_only added, the images'
+// is each change the chart may make to it (report_only removed and added back, the images'
 // tags and digests moved, delegates off, the read tier). Each widening field,
 // set alone, is refused on create and on update, for anyone; another profile
 // and another namespace pass.
@@ -181,8 +181,8 @@ func fleetAuditPolicyCasesFor(t *testing.T, policyFile, profileFile string) {
 	// Admitted creates: the chart's profile (T3), and what the chart may change in it.
 	allowedCreate(shaped(nil), "the chart's rendered fleet-audit profile")
 	allowedCreate(shaped(func(p *agentv1alpha1.AgentProfile) {
-		p.Spec.Parameters = append(p.Spec.Parameters, agentv1alpha1.AgentProfileParameter{Name: "report_only"})
-	}), "the chart's profile with report_only added")
+		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "dry_run"}}
+	}), "the chart's profile with dry_run alone, as a chart before report_only renders it")
 	for _, images := range []struct{ harness, persona string }{
 		{harnessRepo + ":1.2.4", personaRepo + ":1.2.4"},
 		{harnessRepo + "@" + fleetAuditTestDigest, personaRepo + "@" + fleetAuditTestDigest},
@@ -226,7 +226,7 @@ func fleetAuditPolicyCasesFor(t *testing.T, policyFile, profileFile string) {
 			p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "dry_run", Required: true}}
 		}},
 		{"report_only required", fleetAuditParametersRefusal, func(p *agentv1alpha1.AgentProfile) {
-			p.Spec.Parameters = append(p.Spec.Parameters, agentv1alpha1.AgentProfileParameter{Name: "report_only", Required: true})
+			p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "dry_run"}, {Name: "report_only", Required: true}}
 		}},
 		{"a clusterRef", fleetAuditClusterRefRefusal, withClusterRef},
 		{"yieldToPinned", fleetAuditClusterRefRefusal, func(p *agentv1alpha1.AgentProfile) { p.Spec.YieldToPinned = true }},
@@ -303,7 +303,12 @@ func fleetAuditPolicyCasesFor(t *testing.T, policyFile, profileFile string) {
 		}
 	}
 	if err := update(func(p *agentv1alpha1.AgentProfile) {
-		p.Spec.Parameters = append(p.Spec.Parameters, agentv1alpha1.AgentProfileParameter{Name: "report_only"})
+		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "dry_run"}}
+	}); err != nil {
+		t.Errorf("report_only removed: %v", err)
+	}
+	if err := update(func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "dry_run"}, {Name: "report_only"}}
 	}); err != nil {
 		t.Errorf("report_only added: %v", err)
 	}

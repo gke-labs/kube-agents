@@ -103,7 +103,7 @@ from one process ([its README](cmd/k8s-event-watcher/README.md) has the numbers)
 skips it.
 
 `make test` does not run gosec; `make gosec` at the repository root does, over every Go module in
-the tree, from this module's pin.
+the tree, from `hack/gosec/go.mod`'s pin.
 
 `make build`, `make run` and `make test` all run `manifests`, `generate`, `fmt` and `vet` first, so
 generated code and manifests stay in sync automatically. `make install`, `make uninstall` and

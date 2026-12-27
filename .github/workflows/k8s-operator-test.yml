@@ -47,6 +47,8 @@ on:
       # tests), so a change to them must run this job too, or a stale fixture
       # reds main while every PR that touches only it skips the check.
       - "a2a/authcallout/testdata/**"
+      # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
+      - "a2a/internal/envtestguard/**"
       # TestTheCompiledHopsMatchTheInventory holds the operator's compiled NATS
       # hop images to this file's nats-hop-* rows.
       - "images.json"
@@ -96,6 +98,9 @@ on:
       # gate and that test.
       - "scripts/gen_crd_docs.go"
       - "scripts/generate_docs.py"
+      # The gosec step builds the scanner from hack/gosec/go.mod's pin.
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
       - ".github/workflows/k8s-operator-test.yml"
   workflow_dispatch:
 
@@ -149,6 +154,8 @@ jobs:
             operator:
               - "k8s-operator/**"
               - "a2a/authcallout/testdata/**"
+              # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
+              - "a2a/internal/envtestguard/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
               # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
@@ -169,6 +176,8 @@ jobs:
               - "tests/scale/kwok/profiles/**"
               - "scripts/gen_crd_docs.go"
               - "scripts/generate_docs.py"
+              - "hack/gosec/go.mod"
+              - "hack/gosec/go.sum"
               - ".github/workflows/k8s-operator-test.yml"
 
       - name: Set up Go
@@ -177,7 +186,10 @@ jobs:
         with:
           go-version-file: "k8s-operator/go.mod"
           cache: true
-          cache-dependency-path: "k8s-operator/go.sum"
+          # Both modules: the gosec step below builds from hack/gosec.
+          cache-dependency-path: |
+            k8s-operator/go.sum
+            hack/gosec/go.sum
 
       # `make test` fetches the envtest binaries from GitHub's release-asset
       # CDN on every run of every operator pull request, and a 504 there failed
@@ -292,7 +304,7 @@ jobs:
       # today trace back to it — one of them, a log.Printf whose only
       # argument is an int, is the analyzer being imprecise. G304 stays
       # enabled and still catches a file path that does come from outside.
-      # The pin is k8s-operator/go.mod's; the module's tools.go imports it.
+      # The pin is hack/gosec/go.mod's.
       #
       # gosec hands golang.org/x/tools/go/packages one absolute path per
       # file, and go/packages loads a list over 16383 bytes in separate
@@ -305,11 +317,12 @@ jobs:
         if: steps.filter.outputs.operator == 'true'
         run: |
           set -o pipefail
+          go -C hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           link="$(mktemp -d /tmp/ko.XXXXXX)/m"
           trap 'rm -rf "$(dirname "$link")"' EXIT
           ln -s "$GITHUB_WORKSPACE/k8s-operator" "$link"
           cd "$link"
-          go run github.com/securego/gosec/v2/cmd/gosec -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
+          "$RUNNER_TEMP/gosec" -exclude=G703,G706 ./... 2>&1 | sed -e "s#$link/#k8s-operator/#g" -e "s#$link\$#k8s-operator#"
 
       # Earlier steps in this job already verified gofmt and ran `make manifests`
       # and `make generate` against the committed files. Skip those prerequisites

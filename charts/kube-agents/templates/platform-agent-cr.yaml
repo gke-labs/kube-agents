@@ -829,6 +829,16 @@ spec:
     {{- if hasKey $userEnvNames $listingNoneWatchRoutesName }}
     {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $listingNoneWatchRoutesName) }}
     {{- end }}
+    {{- /*
+      CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS is the broker's table of streams
+      for findings writes. The operator renders it on the broker from its own
+      built-in schedule rows and reserves the name; no value may set it, so the
+      render fails rather than drop the entry quietly.
+    */}}
+    {{- $findingsWriteStreamsName := "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS" }}
+    {{- if hasKey $userEnvNames $findingsWriteStreamsName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The operator renders it on the broker from its built-in schedule rows. Remove the entry." $findingsWriteStreamsName) }}
+    {{- end }}
     {{- $eodReportRoutesName := "CREDENTIAL_PROXY_EOD_REPORT_ROUTES" }}
     {{- if hasKey $userEnvNames $eodReportRoutesName }}
     {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $eodReportRoutesName) }}

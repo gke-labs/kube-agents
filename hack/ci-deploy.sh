@@ -842,6 +842,9 @@ readonly PERSONA_HELPERS_CLUSTER_IMAGE_NAME="persona-helpers-cluster"
 # (a2a/Dockerfile.persona-project-planner, context agents/project-planner/persona),
 # built the same way (#8279).
 readonly PERSONA_PROJECT_PLANNER_IMAGE_NAME="persona-project-planner"
+# The triage persona image (a2a/Dockerfile.persona-triage, context
+# agents/triage/persona), built the same way (#10588).
+readonly PERSONA_TRIAGE_IMAGE_NAME="persona-triage"
 # The bridge image goes to the operator too (A2A_BRIDGE_IMAGE_ENV_VAR), which
 # renders the bridge sidecar from it.
 readonly A2A_BRIDGE_IMAGE_NAME="hermes-bridge"
@@ -2317,6 +2320,7 @@ PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:$
 PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
+PERSONA_TRIAGE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TRIAGE_IMAGE_NAME}:${TAG}"
 A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[0].name=${A2A_GATEWAY_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[0].value=${A2A_GATEWAY_URI}"
@@ -2405,16 +2409,30 @@ A2A_OPERATOR_ENV_ARGS=(
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
 # canaries' built-in schedules (compliance-audit-canary,
-# obtainability-audit-canary and ai-security-audit-canary daily, and
-# fleet-consistency-drift-canary, upgrade-retrospective-canary and
-# security-patch-orchestrator-canary weekly,
+# obtainability-audit-canary, ai-security-audit-canary and
+# stockout-prevention-canary daily, and fleet-consistency-drift-canary,
+# upgrade-retrospective-canary and security-patch-orchestrator-canary weekly,
 # all rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. So is onboarding-canary, which has no cron (it is
 # run-now-only) but whose first-boot run-now the operator sets on a new
 # session-route install (EVAL_FRONT_DOOR=session); the override stops only
-# that, and its case still fires it by run-now. This is a CI opt-in for this
-# install, not a change to the chart's defaults.
+# that, and its case still fires it by run-now. The lane also turns on the
+# helpers profile (#5622), so its built-in rows render and a helper's case can
+# fire one by run-now, and the helpers-cluster profile, where a helper's
+# cluster children run (the stall watch canary's scans). Neither profile binds
+# a cloud identity of its own (helpers-cluster renders no row today): their
+# scripts reach GCP only through the broker, on the broker's credential, so
+# they need nothing new of the pool project. The helpers canaries with a cron
+# (sa-role-watch-canary and memory-dream-canary hourly, feedback-prompt-canary
+# daily) are suspended on the same terms. The weekday recap's canary isn't:
+# the operator renders it only once it detects the findings listener (#10067),
+# and an override naming a row the table doesn't hold reads as
+# OverrideUnknown; that pull request adds its override. When the repo watcher
+# leaves the image's cron roster, memory-dream-canary renders as the live
+# memory-dream row instead (#11068), and override [10] must name it.
+# tests/test_fleet_audit_lane.py fails on either. This is a CI opt-in for this install, not a change to the
+# chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
 case "${EVAL_FLEET_AUDIT_LANE}" in
@@ -2449,8 +2467,18 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[5].suspend=true"
       --set-string "platformAgent.schedules.overrides[6].name=security-patch-orchestrator-canary"
       --set "platformAgent.schedules.overrides[6].suspend=true"
+      --set-string "platformAgent.schedules.overrides[7].name=stockout-prevention-canary"
+      --set "platformAgent.schedules.overrides[7].suspend=true"
+      --set "profiles.helpers.enabled=true"
+      --set "profiles.helpersCluster.enabled=true"
+      --set-string "platformAgent.schedules.overrides[8].name=sa-role-watch-canary"
+      --set "platformAgent.schedules.overrides[8].suspend=true"
+      --set-string "platformAgent.schedules.overrides[9].name=feedback-prompt-canary"
+      --set "platformAgent.schedules.overrides[9].suspend=true"
+      --set-string "platformAgent.schedules.overrides[10].name=memory-dream-canary"
+      --set "platformAgent.schedules.overrides[10].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective and security-patch canaries' crons and the onboarding canary's first-boot run (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and the helpers and helpers-cluster profiles, and suspends the compliance-audit, obtainability-audit, drift, ai-security-audit, upgrade-retrospective, security-patch and stockout-prevention canaries' crons, the helpers canaries' crons (sa-role-watch, feedback-prompt, memory-dream) and the onboarding canary's first-boot run (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2495,8 +2523,8 @@ else
   # The GitHub token minter, built on every lane: a lane with a GitOps
   # repository installs it, at the reference section 2a gave the chart.
   GITHUB_TOKEN_MINTER_BUILD_SUBSTITUTIONS=",_GITHUB_TOKEN_MINTER_URI=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI},_PERSONA_TRIAGE_URI=${PERSONA_TRIAGE_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster, project-planner and triage personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"

@@ -197,8 +197,8 @@ func TestABadCursorIsMalformedNeverTheFirstPage(t *testing.T) {
 		}
 	}
 	for _, op := range []string{lib.ConsoleReadConversations, lib.ConsoleReadConversation, lib.ConsoleReadTranscript} {
-		// Neither kind of cursor pages a conversation op.
-		for _, cursor := range []string{lib.FormatConsoleReportCursor(5), lib.ConsoleRunCursorPrefix + "5"} {
+		// No kind of cursor pages a conversation op.
+		for _, cursor := range []string{lib.FormatConsoleReportCursor(5), lib.ConsoleRunCursorPrefix + "5", lib.ConsoleRunKeptCursorPrefix + "5"} {
 			ans := consoleRead(context.Background(), keys.v, crPS, reader, op, crAsk(t, lib.ConsoleReadAsk{Token: tok, Conversation: "console:" + crTokenA, Before: cursor}))
 			if ans.Code != lib.ConsoleReadMalformed {
 				t.Errorf("%s with before %q: %+v, want malformed", op, cursor, ans)
@@ -208,6 +208,12 @@ func TestABadCursorIsMalformedNeverTheFirstPage(t *testing.T) {
 	// A run's step cursor doesn't page a report op: each op reads only its own kind.
 	if ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadScheduled, crAsk(t, lib.ConsoleReadAsk{Token: tok, Before: lib.ConsoleRunCursorPrefix + "5"})); ans.Code != lib.ConsoleReadMalformed || ans.Reports != nil {
 		t.Errorf("scheduled with a step cursor: %+v, want malformed and no reports", ans)
+	}
+	// Nor does a run's kept-record cursor (#10231), on either report op.
+	for _, op := range []string{lib.ConsoleReadScheduled, lib.ConsoleReadAlerts} {
+		if ans := consoleRead(context.Background(), keys.v, crPS, reader, op, crAsk(t, lib.ConsoleReadAsk{Token: tok, Before: lib.ConsoleRunKeptCursorPrefix + "5"})); ans.Code != lib.ConsoleReadMalformed || ans.Reports != nil {
+			t.Errorf("%s with a kept-record cursor: %+v, want malformed and no reports", op, ans)
+		}
 	}
 	// A good cursor on the alerts op is read.
 	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadAlerts, crAsk(t, lib.ConsoleReadAsk{Token: tok, Before: lib.FormatConsoleReportCursor(5)}))

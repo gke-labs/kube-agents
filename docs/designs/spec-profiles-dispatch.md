@@ -443,7 +443,7 @@ leave open:
   `proxyToken` with no cluster that carries the trigger. A migrated schedule's run (#9880) is no
   report run: with no cluster the dispatcher refuses it at admission (`parameters-invalid`), and
   with one it gets a `proxyToken` for that cluster carrying its trigger. The broker admits a report credential to
-  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are five exceptions. The
+  the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). There are six exceptions. The
   first is the seven version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its
   profile; the table lists the compliance audit, the AI security audit, the fleet-wide cost analysis (`fleet-wide-cost-analysis`), the obtainability audit, the security-patch audit (`security-patch-orchestrator`) and the stockout audit (`stockout-prevention`), each on the fleet-audit profile, ahead of its
   flip. The second is the three `sa-role-watch` reads under `/v1/helpers/sa-role-watch/`, for a
@@ -453,7 +453,7 @@ leave open:
   `/v1/helpers/listing-none-watch/listing`, for a built-in run of that script on the same profile while
   `CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES` is on (I-1030). The fourth is the weekday recap's one events read,
   `GET /v1/helpers/eod-event-watcher-daily-report/events`, for a built-in run of the `eod-event-watcher-daily-report` script
-  there while `CREDENTIAL_PROXY_EOD_REPORT_ROUTES` is on (#10605). The fifth is the four read routes of the findings queue, for a run of a built-in schedule whose profile and stream are, together, on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The worker sends a report credential only on the audit-report routes, on those read verbs, on the helper scripts' reads above, on those findings routes and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
+  there while `CREDENTIAL_PROXY_EOD_REPORT_ROUTES` is on (#10605). The fifth is the four read routes of the findings queue, for a run of a built-in schedule whose profile and stream are, together, on the broker's read allowlist, which is empty by default ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "How the broker holds a read"). The sixth is the two write routes of the findings queue, the surfaced mark and the snooze expiry, for such a run whose stream also has a row in the broker's table of streams that names the verb; the table ships with no row ([`platform-as-profile-state-homes.md`](platform-as-profile-state-homes.md), "Who may write"). The worker sends a report credential only on the routes of the client's list ([`unattended-write-permit.md`](unattended-write-permit.md), row 9): those above, and the verbs of an unattended write, the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, and the five reads of a publish. Its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
