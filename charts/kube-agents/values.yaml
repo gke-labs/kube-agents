@@ -1520,14 +1520,20 @@ platformAgent:
     # sets one or more of cluster ({projectId, location, clusterName}, only
     # clusterName required), namespace, reason, kind and name (a trailing *
     # is a prefix), and matches when every part it sets matches; an event is
-    # excluded when any rule matches. At most 64 rules. Empty omits the block.
-    # A change is in force within about two minutes, without a pod restart
-    # (at the next pod restart if the agent image is older than the operator).
-    # See spec.harness.eventWatcher in the PlatformAgent CRD reference.
-    # Removing the last rule through helm upgrade removes the CR's whole
-    # eventWatcher block, so an enabled: false set there with kubectl patch is
-    # lost too; set it again afterwards. The watcher's tuning settings are
-    # under platformAgent.deployment.eventWatcher.
+    # excluded when any rule matches. At most 64 rules. The chart omits the
+    # CR's eventWatcher block when alertExclude is empty,
+    # capacityMetricsEnabled is false, and
+    # plugins.stockoutInvestigator.enabled is false. A change is in force
+    # within about two minutes, without a pod restart (at the next pod restart
+    # if the agent image is older than the operator). See
+    # spec.harness.eventWatcher in the PlatformAgent CRD reference. A helm
+    # upgrade that removes the last rendered eventWatcher setting (removing
+    # the last alertExclude rule with both flags off, or turning off the last
+    # of capacityMetricsEnabled / plugins.stockoutInvestigator.enabled with no
+    # alertExclude rules) removes the CR's whole eventWatcher block, so an
+    # enabled: false set there with kubectl patch is lost too; set it again
+    # afterwards. The watcher's tuning settings are under
+    # platformAgent.deployment.eventWatcher.
     eventWatcher:
       alertExclude: []
         # - namespace: payments
@@ -1536,6 +1542,15 @@ platformAgent:
         # - namespace: shop
         #   kind: Pod
         #   name: inventory-api-*
+      # Opt into polling Cloud Monitoring for sustained GKE ComputeClass
+      # unable_to_provision pending-pod stockouts through the credential proxy.
+      # Default off. Enabling this requires a credential proxy release whose
+      # policy admits the Monitoring timeSeries route and roles/monitoring.viewer
+      # on the broker's Google service account. When
+      # plugins.stockoutInvestigator.enabled is true, the chart renders
+      # capacityMetricsEnabled: false unconditionally so the two paths do not
+      # compete. A change takes effect without rolling the gateway pod.
+      capacityMetricsEnabled: false
     # The controller stall watch, the stall-watch cron job that alerts on
     # controllers that stopped making progress. Empty omits the block and
     # keeps the watch's defaults. A change rolls the agent pod. The
