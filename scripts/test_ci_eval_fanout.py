@@ -847,6 +847,7 @@ EXEMPT_CASES = (
     "fleet-audit-scheduled-gce-compute-run-files-the-finding",
     "fleet-audit-scheduled-ai-security-run-files-the-finding",
     "fleet-audit-canary-shadow-run-stores-only",
+    "fleet-audit-canary-seal-settles-a-scrubbed-record",
     "upgrade-retrospective-canary-merges-child-reviews",
     "fleet-drift-canary-votes-over-child-records",
     "onboarding-canary-merges-sealed-child-records",
@@ -997,6 +998,7 @@ class StateLockTest(unittest.TestCase):
         self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
         self.assertIn("onboarding-canary-merges-sealed-child-records", cases)
         self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
+        self.assertIn("fleet-audit-canary-seal-settles-a-scrubbed-record", cases)
         for case in cases:
             with self.subTest(case=case):
                 self.assertEqual(self.state_lock(case), BUILTIN_SCHEDULE_RUN_NOW_LOCK)
