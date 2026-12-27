@@ -519,6 +519,13 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # The record seal over a record the answer scrub changes (#9847): role
+    # scrubbed-record-plant lands with this case in #10627, and the fleet's
+    # postsubmit plants it; a later pull request moves the case onto the
+    # fleet-audit lane with the reconcile report and a healthy scan.
+    "fleet-audit-canary-seal-settles-a-scrubbed-record": (
+        "#10627: needs role scrubbed-record-plant planted on every pool project by the fleet's postsubmit"
+    ),
     # Waiting on public GKE MCP server rollout (#9868): `run_preflight_check`
     # is not yet published on the public GKE MCP endpoint used by pool projects.
     "upgrade-preflight-check-report": (

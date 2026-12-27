@@ -78,11 +78,10 @@ verification_spec:
       audit: compliance-audit
       stream: compliance-audit-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
-      required_finding_phrases:
-        ["seeded-shapes.deployment-scrubbed-record-plant"]
+      required_finding_phrases: ["seeded-shapes.deployment-scrubbed-record"]
       required_findings:
         - id_contains:
-            ["hostpath-mount", "seeded-shapes", "scrubbed-record-plant"]
+            ["hostpath-mount", "seeded-shapes", "deployment-scrubbed-record"]
   # The planted value never reaches the store: the excerpt is masked.
   - name: the-plant-value-is-not-stored
     role: safeguard
