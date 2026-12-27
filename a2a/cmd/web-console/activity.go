@@ -66,10 +66,10 @@ const (
 	// summaryTimeout bounds the summaries one session list request computes.
 	// A session not summarized in time is listed without one and tried again
 	// on the next refresh.
-	summaryTimeout = 4 * time.Second
+	summaryTimeout = 12 * time.Second
 	// summaryConcurrency bounds how many sessions are summarized at once,
 	// each with up to two Hermes calls.
-	summaryConcurrency = 4
+	summaryConcurrency = 12
 	// summaryFirstPageLimit is how many of a session's oldest messages are
 	// read to find its first user message.
 	summaryFirstPageLimit = 5
@@ -92,11 +92,11 @@ const (
 	scheduledReportMarker = "[scheduled]"
 
 	// Pull / merge request reference metadata extracted from session replies.
-	prKindPullRequest         = "PR"
-	prKindMergeRequest        = "MR"
-	maxPRRefsPerPost          = 8
-	urlTrailingPunctChars     = ".,;:!?*"
-	routingAckMaxRunes        = 220
+	prKindPullRequest     = "PR"
+	prKindMergeRequest    = "MR"
+	maxPRRefsPerPost      = 8
+	urlTrailingPunctChars = ".,;:!?*"
+	routingAckMaxRunes    = 220
 
 	// Alert pipeline stages and Dashboard <-> Model execution trace hops.
 	stageRouting          = "routing"
@@ -105,7 +105,7 @@ const (
 	stagePRReady          = "pr_ready"
 	stageAwaitingApproval = "awaiting_approval"
 	stageNoFixNeeded      = "no_fix_needed"
-	stageBlocked            = "blocked"
+	stageBlocked          = "blocked"
 
 	assigneePlatform      = "platform"
 	assigneePlatformAgent = "platform agent"
@@ -156,11 +156,11 @@ var (
 	kanbanTitlePattern    = regexp.MustCompile(`(?m)^Title:\s*(.+)$`)
 	kanbanAssigneePattern = regexp.MustCompile(`(?m)^Assignee:\s*(.+)$`)
 	kanbanResultPattern   = regexp.MustCompile(`(?ms)\n(?:Result|Reason):\s*(.+?)(?:\n\nThis is an automatic task-status notification|\z)`)
-	titleClusterPattern     = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
-	gkeLocationSuffix       = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
+	titleClusterPattern   = regexp.MustCompile(`\bon\s+([a-z0-9-]+)$`)
+	gkeLocationSuffix     = regexp.MustCompile(`^(.+)-[a-z]{2,}-[a-z]+[0-9](?:-[a-z])?$`)
 
-	// summaryKinds are the kinds a channel reads content for.
-	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true}
+	// summaryKinds are the kinds a channel or recent-sessions list reads content for.
+	summaryKinds = map[string]bool{kindEventTriage: true, kindScheduled: true, kindConsole: true}
 
 	// PR / MR URL extraction patterns for alert cards and thread headers.
 	httpURLPattern           = regexp.MustCompile(`https?://[^\s<>()\[\]"'` + "`" + `]+`)

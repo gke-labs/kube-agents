@@ -104,8 +104,9 @@ import (
 )
 
 const (
-	defaultListenPort = "8080"
-	defaultHermesURL  = "http://127.0.0.1:8642"
+	defaultListenPort   = "8080"
+	defaultHermesURL    = "http://127.0.0.1:8642"
+	faviconCacheControl = "public, max-age=86400"
 
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
@@ -564,9 +565,22 @@ type server struct {
 	model        modelCache
 	fetchModel   func(ctx context.Context, baseURL string) (modelInfo, error)
 
-	summaries      summaryCache
-	channelCacheMu sync.Mutex
-	channelCache   map[string]channelSnapshotEntry
+	summaries              summaryCache
+	channelCacheMu         sync.Mutex
+	channelCacheEnabled    bool
+	channelCacheGen        uint64
+	channelCache           map[string]channelSnapshotEntry
+	channelCacheRefreshing map[string]bool
+
+	recentCacheMu  sync.Mutex
+	recentCacheGen uint64
+	recentCacheAt  time.Time
+	recentCache    []recentSession
+
+	modelsRespMu  sync.Mutex
+	modelsRespGen uint64
+	modelsRespAt  time.Time
+	modelsResp    *ModelsResponse
 
 	// kube reads the Kubernetes API for /api/environment and the
 	// PlatformAgent's usage totals for /api/insights; nil when the pod has no
@@ -595,6 +609,7 @@ type server struct {
 
 	// reposMu guards the dynamically loaded / updated GitOps & IAM repositories.
 	reposMu        sync.RWMutex
+	reposCachedAt  time.Time
 	cachedRepos    []repositoryInfo
 	cachedTopology string
 	cachedForges   []forgeInfo
@@ -642,6 +657,10 @@ func (s *server) routes() http.Handler {
 	// binary from before that setting answers it 403 (the probe's Host is the
 	// pod IP), so an older image behind the setting never becomes ready.
 	mux.HandleFunc("GET /healthz/gateway", s.handleHealthz)
+	mux.Handle("GET /favicon.ico", s.requireLocalHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", faviconCacheControl)
+		w.WriteHeader(http.StatusNoContent)
+	})))
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
 	mux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("GET /api/sessions/recent", s.requireLocalHost(http.HandlerFunc(s.handleRecentSessions)))
@@ -831,8 +850,9 @@ func (s *server) doorName() string {
 
 // recentSession is the subset of a Hermes session row the page shows.
 // Hermes' message preview is left out on purpose. Kind is added here. Summary
-// is set only on channel posts (channels.go), for the kinds summaryKinds
-// lists, so a Slack or Google Chat session shows its title and nothing else.
+// is set on channel posts (channels.go) and on kindConsole sessions in
+// /api/sessions/recent, so a Slack or Google Chat session shows its title and
+// nothing else.
 type recentSession struct {
 	ID           string          `json:"id"`
 	Title        string          `json:"title"`
@@ -848,6 +868,14 @@ type recentSession struct {
 	Report *doorReport `json:"report,omitempty"`
 }
 
+func (s *server) invalidateRecentCache() {
+	s.recentCacheMu.Lock()
+	s.recentCacheGen++
+	s.recentCache = nil
+	s.recentCacheAt = time.Time{}
+	s.recentCacheMu.Unlock()
+}
+
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 	if s.door != nil {
 		// The console door is on: the person's console conversations
@@ -855,12 +883,49 @@ func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 		s.doorRecentSessions(w, r)
 		return
 	}
+	s.recentCacheMu.Lock()
+	gen := s.recentCacheGen
+	if !s.recentCacheAt.IsZero() && time.Since(s.recentCacheAt) < recentSessionsCacheTTL && s.recentCache != nil {
+		cached := s.recentCache
+		s.recentCacheMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": cached})
+		return
+	}
+	s.recentCacheMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)
 		return
+	}
+	// Summarize console sessions (cached by message count) so the Threads
+	// sidebar shows each thread's opening prompt rather than a raw session ID.
+	var consoleIdx []int
+	var consoleOnly []recentSession
+	for i := range sessions {
+		if sessions[i].Kind == kindConsole {
+			consoleIdx = append(consoleIdx, i)
+			consoleOnly = append(consoleOnly, sessions[i])
+		}
+	}
+	var sumErr error
+	if len(consoleOnly) > 0 {
+		sumCtx, sumCancel := context.WithTimeout(r.Context(), summaryTimeout)
+		s.attachSummaries(sumCtx, consoleOnly)
+		sumErr = sumCtx.Err()
+		sumCancel()
+		for j, idx := range consoleIdx {
+			sessions[idx].Summary = consoleOnly[j].Summary
+		}
+	}
+	if r.Context().Err() == nil && sumErr == nil {
+		s.recentCacheMu.Lock()
+		if s.recentCacheGen == gen {
+			s.recentCacheAt = time.Now()
+			s.recentCache = sessions
+		}
+		s.recentCacheMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -1105,6 +1170,8 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	defer s.release(sid)
 	if s.door != nil && !agentSession {
 		s.doorTurn(w, r, sid, msg)
@@ -1750,6 +1817,10 @@ func main() {
 		IdleTimeout:       serverIdleTimeout,
 	}
 
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	defer warmCancel()
+	go s.warmChannelCaches(warmCtx)
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -1759,6 +1830,7 @@ func main() {
 		}
 	}()
 	<-stop
+	warmCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
