@@ -7,6 +7,8 @@ Enterprise GKE teams often provision Google Cloud IAM in a dedicated Terraform p
 
 This path installs the full operator, inference gateway, A2A stack, and `PlatformAgent` custom resource from the published OCI chart. If you instead want to copy the raw `agents/platform/` workspace files into your own Hermes runtime without the operator or chart, see [Manual install](/install/manual/).
 
+For fleet sizing profiles and single-install caps, see [Fleet sizing](/deploy/fleet-sizing/) and [Single-install limits](/deploy/fleet-sizing/#single-install-limits).
+
 ## Cluster and project prerequisites
 
 Your target GKE cluster must meet the [Cluster requirements](/install/prerequisites/#cluster-requirements): GKE 1.29 or newer, Workload Identity (`<PROJECT_ID>.svc.id.goog`) with `GKE_METADATA` on every node pool, NetworkPolicy enforcement via Dataplane V2 or Calico, and [cert-manager](/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ for the operator's admission webhook certificates.
