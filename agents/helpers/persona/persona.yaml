@@ -58,3 +58,9 @@ parameters:
       Hours between two dreams of one managed repository, clamped to 1-168;
       unset is 24 (memory-dream).
     required: false
+  - name: cluster_name
+    description: >-
+      The cluster the recap titles itself with, which the operator sets from
+      spec.harness.clusterName (eod-event-watcher-daily-report). A name, not
+      a target: the task's credential is not confined by it.
+    required: false

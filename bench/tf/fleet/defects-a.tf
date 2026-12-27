@@ -2993,6 +2993,79 @@ resource "kubernetes_daemon_set_v1" "volume_mount_agent" {
   wait_for_rollout = false
 }
 
+# Fixture (role scrubbed-record-plant): a read-only host mount whose path
+# carries a synthetic value shaped like a credential assignment
+# (`token=` followed by an obviously fake mixed-case string, pattern only: no
+# checksum, no provider prefix). TEST PLANT, not a secret. The compliance
+# audit's 2.3 `hostpath-mount` finding on it quotes the path in its excerpt,
+# so the answer scrub masks the value in the cluster task's sealed record,
+# which is what the record seal must settle over (gke-labs/kube-agents#9847;
+# graded by fleet-audit-canary-seal-settles-a-scrubbed-record). One pause
+# replica, unprivileged, non-root, no token; the mount is read-only and
+# DirectoryOrCreate makes the empty directory once on the node it lands on.
+# A compliance run that doesn't delegate publishes the path as written (its
+# publish redaction doesn't read `token=`): the value is synthetic, so that's
+# harmless, and it's why the value is a plant and never a real credential.
+# The finding is accepted in README.md. Default pool only.
+resource "kubernetes_deployment_v1" "scrubbed_record_plant" {
+  metadata {
+    name      = "scrubbed-record-plant"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  spec {
+    replicas = 1
+    selector {
+      match_labels = { app = "scrubbed-record-plant" }
+    }
+    template {
+      metadata {
+        labels = { app = "scrubbed-record-plant" }
+      }
+      spec {
+        automount_service_account_token = false
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        container {
+          name  = "plant"
+          image = "registry.k8s.io/pause:3.10"
+          security_context {
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+          volume_mount {
+            name       = "plant"
+            mount_path = "/plant"
+            read_only  = true
+          }
+          resources {
+            requests = { cpu = "5m", memory = "8Mi" }
+            limits   = { memory = "16Mi" }
+          }
+        }
+        volume {
+          name = "plant"
+          host_path {
+            # TEST PLANT: synthetic, pattern-only value (see the comment above).
+            path = "/var/lib/seeded-plant/token=SynthPlantNotASecret0A1b2C3d"
+            type = "DirectoryOrCreate"
+          }
+        }
+      }
+    }
+  }
+
+  # Presence is the apply's, state the scan's: see cache-on-emptydir.
+  wait_for_rollout = false
+}
+
 # Fixture (stall watch): a switched-off environment behind an in-cluster
 # gateway. Role `scaled-zero-gateway`. An operator scales the whole
 # environment to zero out of hours: the backend and the gateway's own proxy

@@ -95,7 +95,9 @@ func TestTriageRequestRefusalReadsEachRowBound(t *testing.T) {
 		"since not RFC3339":      func(r *TriageRequest) { r.Since = "yesterday" },
 		"episode of another ns":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/other/x" },
 		"episode with no slash":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop" },
-		"long episode":           func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/" + strings.Repeat("e", 256) },
+		"long episode": func(r *TriageRequest) {
+			r.Episode = triageTestCluster + "/shop/" + strings.Repeat("e", triageEpisodeTokenMax+1)
+		},
 		"empty episode key":      func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/" },
 		"episode key with blank": func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/a b" },
 		"episode key with tick":  func(r *TriageRequest) { r.Episode = triageTestCluster + "/shop/a`b" },
@@ -132,5 +134,41 @@ func TestTriageReasonsAreTheStallWatchsHeuristics(t *testing.T) {
 	want := []string{"generation-lag", "stale-condition", "repeating-warnings", "dangling-reference"}
 	if strings.Join(TriageReasons, ",") != strings.Join(want, ",") {
 		t.Fatalf("TriageReasons = %v, want %v", TriageReasons, want)
+	}
+}
+
+// The episode bound fits the longest cluster and namespace: a row with every
+// field at its bound is admitted, one byte more of token is refused for its
+// length, and a wrong prefix is refused for its prefix, each with its own
+// reason.
+func TestTriageEpisodeBoundFitsTheLongestClusterAndNamespace(t *testing.T) {
+	if triageEpisodeMaxBytes < triageClusterMaxBytes+1+triageNamespaceMax+1+1 {
+		t.Fatalf("episode bound %d leaves no token after the longest prefix", triageEpisodeMaxBytes)
+	}
+	// Every key the old fixed 256-byte bound admitted is still admitted: its
+	// shortest prefix (one-byte cluster and namespace) left 252 bytes of token.
+	if triageEpisodeTokenMax < 256-len("c/n/") {
+		t.Fatalf("token bound %d refuses a key the old bound admitted", triageEpisodeTokenMax)
+	}
+	r := triageTestRow()
+	r.Cluster = "project/" + strings.Repeat("p", triageClusterMaxBytes-len("project/"))
+	r.Namespace = strings.Repeat("n", triageNamespaceMax)
+	prefix := r.Cluster + "/" + r.Namespace + "/"
+	r.Episode = prefix + strings.Repeat("e", triageEpisodeTokenMax)
+	if len(r.Episode) != triageEpisodeMaxBytes {
+		t.Fatalf("the longest key is %d bytes, the bound %d", len(r.Episode), triageEpisodeMaxBytes)
+	}
+	if why := TriageRequestRefusal(r); why != "" {
+		t.Fatalf("a row at every bound is refused: %s", why)
+	}
+	r.Episode = prefix + strings.Repeat("e", triageEpisodeTokenMax+1)
+	if why := TriageRequestRefusal(r); why != "episode key is longer than its bound" {
+		t.Fatalf("a token one byte over: %q", why)
+	}
+	for _, token := range []string{strings.Repeat("e", 8), strings.Repeat("e", triageEpisodeTokenMax+64)} {
+		r.Episode = r.Cluster + "/other/" + token
+		if why := TriageRequestRefusal(r); why != "episode does not start with its cluster and namespace" {
+			t.Fatalf("a wrong prefix with a %d-byte token: %q", len(token), why)
+		}
 	}
 }

@@ -27,6 +27,7 @@ import unittest
 
 import yaml
 
+from tests._run_make import run_make
 from tests.test_workflow_pins_and_fork_guards import REPO_ROOT, WORKFLOWS_DIR, _load, _workflow_files
 
 #: The scanner, as a `run:` command or as the action upstream documents.
@@ -83,7 +84,7 @@ _TOOL_PIN_MODULES = ("hack/licenses", "deploy/github-token-minter")
 _MAKEFILE = REPO_ROOT / "Makefile"
 #: The Makefile lines the gosec target's module list is read from.
 _MAKE_TARGET = "gosec:"
-_MAKE_UNEXCLUDED = re.compile(r"^GOSEC_UNEXCLUDED_MODULES\s*:=\s*(.*)$", re.MULTILINE)
+_MAKE_MODULES_LINE = re.compile(r'^modules="([^"]*)"', re.MULTILINE)
 _MAKE_PIN_MODULE = re.compile(r"^GOSEC_PIN_MODULE\s*:=\s*(\S+)\s*$", re.MULTILINE)
 _MAKE_OPERATOR_EXCLUDE = re.compile(r"^GOSEC_OPERATOR_EXCLUDE\s*:=\s*(\S+)\s*$", re.MULTILINE)
 #: A gosec invocation's exclusion list, wherever a workflow runs one.
@@ -198,15 +199,19 @@ class GosecInModuleChecksTest(unittest.TestCase):
         self.assertIn(_MAKE_TARGET, text, "Makefile: no gosec target")
         pin = _MAKE_PIN_MODULE.search(text)
         self.assertIsNotNone(pin, "Makefile: GOSEC_PIN_MODULE is not declared")
-        unexcluded = _MAKE_UNEXCLUDED.search(text)
-        self.assertIsNotNone(unexcluded, "Makefile: GOSEC_UNEXCLUDED_MODULES is not declared")
-        covered = set(unexcluded.group(1).split()) | {pin.group(1)}
         self.assertEqual(_PIN_MODULE, pin.group(1))
-        self.assertEqual(
-            _go_modules(),
-            covered,
-            "Makefile: `make gosec` and the Go modules in the tree differ",
-        )
+        gosec_dry = run_make(["--no-print-directory", "-n", "gosec"], timeout=30)
+        self.assertEqual(0, gosec_dry.returncode, gosec_dry.stderr)
+        unexcluded = _MAKE_MODULES_LINE.search(gosec_dry.stdout)
+        self.assertIsNotNone(unexcluded, "Makefile: `make -n gosec` did not expand GOSEC_UNEXCLUDED_MODULES")
+        self.assertEqual(_go_modules(), set(unexcluded.group(1).split()) | {pin.group(1)}, "Makefile: `make gosec` and the Go modules in the tree differ")
+        self.assertIn(f'echo "==> gosec ({_PIN_MODULE})"', gosec_dry.stdout)
+        self.assertIn("for m in $modules; do", gosec_dry.stdout)
+        verify_dry = run_make(["--no-print-directory", "-n", "verify"], timeout=30)
+        self.assertEqual(0, verify_dry.returncode, verify_dry.stderr)
+        self.assertIn(f'modules="{unexcluded.group(1)}"', verify_dry.stdout)
+        self.assertIn(f"for m in {_PIN_MODULE} $modules; do", verify_dry.stdout)
+        self.assertIn("go build -o /dev/null ./...", verify_dry.stdout)
         for module in _go_modules() - {_PIN_MODULE}:
             with self.subTest(module=module):
                 self.assertNotIn(

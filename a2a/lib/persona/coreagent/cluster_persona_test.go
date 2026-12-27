@@ -24,7 +24,8 @@ func TestTheClusterPersonaRendersWhole(t *testing.T) {
 
 	wantSkills := []string{
 		"gke-load-bearing-change", "gke-observability", "gke-reliability", "gke-stall-detection",
-		"gke-storage", "gke-workload-scaling", "gke-workload-security", "gke-workload-troubleshooting",
+		"gke-stockout-investigator", "gke-storage", "gke-workload-scaling", "gke-workload-security",
+		"gke-workload-troubleshooting",
 		"pod-container-creating", "pod-crashloop-oom", "pod-pending-scheduling", "service-connectivity",
 		"version-control", "workload-triage-scan",
 	}
@@ -152,8 +153,12 @@ var scriptSources = map[string]string{
 // a profile reaches a narrower verb set, writes only under the task's
 // permit, and searches in plain words, so it is pinned by
 // TestTheClusterPersonaVersionControlSkillCallsOnlyProfileVerbs instead.
+// gke-stockout-investigator's source is a plugin the platform agent loads,
+// with its own reporting and pull-request steps; the persona's copy only
+// diagnoses, and TestTheClusterPersonaStockoutSkillOnlyDiagnoses pins it.
 var personaOnlySkills = map[string]bool{
-	"version-control": true,
+	"gke-stockout-investigator": true,
+	"version-control":           true,
 }
 
 // Every file of a persona skill but its markdown files (the scripts and the

@@ -1034,6 +1034,26 @@ start_event_watcher() {
     alert_exclude_arg=(--alert-exclude-file="${WATCHER_ALERT_EXCLUDE_FILE}")
   fi
 
+  # Opt-in scope ConfigMap discovery: inert until all three files are named
+  # in the container's environment. Management project and cluster location
+  # travel beside them when set.
+  scope_args=()
+  if [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" && -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" && -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    scope_args+=(
+      --scope-file="${KUBEAGENTS_SCOPE_FILE}"
+      --resolved-scope-file="${KUBEAGENTS_RESOLVED_SCOPE_FILE}"
+      --scope-clusters-file="${KUBEAGENTS_SCOPE_CLUSTERS_FILE}"
+    )
+  elif [[ -n "${KUBEAGENTS_SCOPE_FILE:-}" || -n "${KUBEAGENTS_RESOLVED_SCOPE_FILE:-}" || -n "${KUBEAGENTS_SCOPE_CLUSTERS_FILE:-}" ]]; then
+    echo "start-services: partial scope ConfigMap env (need KUBEAGENTS_SCOPE_FILE, KUBEAGENTS_RESOLVED_SCOPE_FILE, and KUBEAGENTS_SCOPE_CLUSTERS_FILE); leaving scope discovery off" >&2
+  fi
+  if [[ -n "${KUBEAGENTS_MANAGEMENT_PROJECT:-}" ]]; then
+    scope_args+=(--management-project="${KUBEAGENTS_MANAGEMENT_PROJECT}")
+    if [[ -n "${EVENT_WATCHER_CLUSTER_LOCATION:-}" && -n "${EVENT_WATCHER_CLUSTER_NAME:-}" ]]; then
+      scope_args+=(--cluster-location="${EVENT_WATCHER_CLUSTER_LOCATION}")
+    fi
+  fi
+
   (
     # Leave the loop on SIGTERM instead of going round it again. bash runs a trap
     # between commands, so this one is deferred until the foreground watcher below
@@ -1067,6 +1087,7 @@ start_event_watcher() {
         --settle="${WATCHER_SETTLE}" \
         --quiet-after="${WATCHER_QUIET_AFTER}" \
         --autopilot-scale-to-zero-hold="${WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD}" \
+        ${scope_args[@]+"${scope_args[@]}"} \
         "${alert_exclude_arg[@]}" || true
       ran=$(( SECONDS - started ))
 

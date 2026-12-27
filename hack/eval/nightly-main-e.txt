@@ -26,3 +26,7 @@ gitops-drift-client-side-apply-triage
 # security-wildcard-rbac-baseline. main-e, which held the fewest stack cases
 # (12) at d3c919042, after #8776 added a case to main-c.
 security-unbound-sa-broad-group-set-aside
+# console-card-synthesis (#10581): two ConfigMaps planted on the host
+# cluster, one console turn. main-e, the shortest of the four stack chains
+# when it was added.
+console-card-synthesis

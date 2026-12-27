@@ -964,19 +964,14 @@ func (w *watcher) eachEventPage(ctx context.Context, opts metav1.ListOptions, fn
 	}
 }
 
-// recordMarksFromStream wraps a watch opened with sendInitialEvents, which is
-// how the reflector's watch-list mode replaces the list, and records each mark
-// as it streams in (see recordMark). The reflector hands the initial events
-// to the reflector's queue only once the bookmark that ends them has arrived,
-// so every mark is on record before any of the batch is delivered; the count
-// is logged at that bookmark. Events pass through unchanged and in order.
-func (w *watcher) recordMarksFromStream(wi watch.Interface) watch.Interface {
-	return observeWatch(wi, w.markObserver())
-}
-
-// markObserver is the per-stream observer recordMarksFromStream installs,
-// on its own so gatedWatch can compose it with the slot release on one
-// forwarding layer rather than stacking a second.
+// markObserver returns the per-stream observer for a watch opened with
+// sendInitialEvents (how the reflector's watch-list mode replaces the list),
+// recording each mark as it streams in (see recordMark). The reflector hands
+// the initial events to its queue only once the bookmark that ends them has
+// arrived, so every mark is on record before any of the batch is delivered;
+// the count is logged at that bookmark. Returned as a callback so gatedWatch
+// can compose it with the slot release on one forwarding layer rather than
+// stacking a second.
 func (w *watcher) markObserver() func(watch.Event) {
 	recorded := 0
 	return func(in watch.Event) {

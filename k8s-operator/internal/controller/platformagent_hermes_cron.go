@@ -223,9 +223,13 @@ var hermesCronIdleHoldSince = ""
 // hermesCronMarkerSince is the first release whose agent image honours the
 // yield mark (#9913: the cron syncs keep a marked job off while the list marks
 // it, and #10537: they refresh a marked job's recorded enabled, so a lift
-// gives back today's value). "" until that release is known: nothing is
-// marked.
-var hermesCronMarkerSince = ""
+// gives back today's value). 0.62.0 is the first whose agent image carries
+// both (#9913 and #10662, the fix for #10537, checked against the released
+// platform-agent image, which 0.61.0's lacks). It marks nothing by itself: a
+// job is marked only once its gate row's liveSince is set too
+// (hermesCronMarked), and a live replacing row must go live at or after it
+// (hermesCronLiveRowProblems).
+var hermesCronMarkerSince = "0.62.0"
 
 // hermesCronRemovalSince is the release that removes Hermes cron from the
 // image, "" until it is known. TestTheRemovalReleaseMeetsEveryGate refuses a

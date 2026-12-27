@@ -183,6 +183,22 @@ class FromTest(RootCase):
     def test_a_from_in_lower_case_and_over_two_lines_is_read(self):
         self.assert_one_fault("from \\\n  alpine:3.24 \\\n  as base\n", 1, "`alpine`")
 
+    def test_a_build_arg_entry_requires_arg_from_except_in_plugin_and_persona_dockerfiles(self):
+        inv = {"images": [{**INVENTORY["images"][0], "buildArg": "GOLANG_IMAGE"}]}
+        (self.root / "images.json").write_text(json.dumps(inv), encoding="utf-8")
+        literal = "FROM golang:1.27-alpine\n"
+        self.assert_one_fault(literal, 1, "must parameterize repository (`${GOLANG_IMAGE}`)")
+        self.assert_one_fault("ARG GOLANG_IMAGE=golang\nARG GO_VERSION=1.27-alpine\nFROM ${GOLANG_IMAGE}:${GO_VERSION}\n", 3, "`${GOLANG_VERSION}`")
+        self.assert_one_fault("ARG GOLANG_IMAGE=golang GOLANG_VERSION=1.27-alpine\nFROM ${GOLANG_IMAGE}:${GOLANG_VERSION}\n", 2, "`${GOLANG_VERSION}`")
+        self.assert_passes("ARG GOLANG_IMAGE=golang\nARG GOLANG_VERSION=1.27-alpine\nFROM ${GOLANG_IMAGE}:${GOLANG_VERSION}\n")
+        for path in ("agentplugins/foo/Dockerfile", "a2a/Dockerfile.persona-foo"):
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(literal, encoding="utf-8")
+        self.assertEqual(
+            check.check(self.root, ["agentplugins/foo/Dockerfile", "a2a/Dockerfile.persona-foo"], exceptions=(), not_read=()),
+            [],
+        )
+
 
 class CopyAndMountTest(RootCase):
     def test_copy_from_a_stage_or_a_stage_index_passes(self):

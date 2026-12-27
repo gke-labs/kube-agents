@@ -218,7 +218,9 @@ type pushedReport struct {
 	root, message, text string
 	// incidentSource is the incident source of the run that posted the
 	// report (lib.PushedReport.IncidentSource), for the post of an alert
-	// route's run or a plant that the plant route marked as one; or the card
+	// route's run or a plant that the plant route marked as one;
+	// lib.IncidentSourceTriage for a triage thread delivery that passed the
+	// gate (triageIncidentRefusal); or the card
 	// relay's source for a kanban card's report (lib.CardReportSource,
 	// lib.PushedReport.CardSource); "" for each other report.
 	incidentSource string

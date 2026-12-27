@@ -653,8 +653,10 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 // shape only, which is all a gateway built before batches takes, so the
 // session's tool offers a batch only when the part says more (Width).
 //
-// RoundsMax is how many delegate requests this turn's task may make (the
-// gateway's A2A_DELEGATION_ROUNDS_MAX). A gateway advertises at most
+// RoundsMax is how many delegate requests this turn's task may make: for a
+// script run's parent, the rounds recorded for its scope sweep (held to
+// A2A_SCRIPT_DELEGATION_ROUNDS_MAX), else the gateway's
+// A2A_DELEGATION_ROUNDS_MAX. A gateway advertises at most
 // DelegateRoundsCeiling, and a reader takes up to DelegateRoundsReadCeiling.
 // Absent means one, which is all a gateway built before rounds takes
 // (Rounds).
@@ -678,8 +680,9 @@ type DelegateTargets struct {
 }
 
 // DelegateRoundsCeiling bounds the delegation rounds a writer offers: New
-// holds A2A_DELEGATION_ROUNDS_MAX to at most this bound, so it is the most a
-// gateway's delegateTargets part advertises. Every round reader takes up to
+// holds A2A_DELEGATION_ROUNDS_MAX and A2A_SCRIPT_DELEGATION_ROUNDS_MAX (which
+// bounds a script run's recorded rounds) to at most this bound, so it is the
+// most a gateway's delegateTargets part advertises. Every round reader takes up to
 // DelegateRoundsReadCeiling, so a release can raise this once the readers of
 // the one before take more, and a rollback to that one still reads what the
 // higher bound wrote.
@@ -1449,7 +1452,9 @@ type PushedReport struct {
 	// IncidentSource is the incident source of the run that posted the
 	// report: IncidentSourceAlert for the post of an alert route's run, and
 	// for a report that the inject door planted with the mark of such a
-	// post. Empty for each other report, from a gateway from before the field,
+	// post; IncidentSourceTriage for a triage trigger's thread delivery that
+	// passed the gateway's gate (a completed run whose report offers
+	// options). Empty for each other report, from a gateway from before the field,
 	// and for a report that the gateway reads back from a row stored before
 	// the field. It is the word that the stored incident row of a new alert
 	// thread has (IncidentKeep.Source), but the two can differ: a reply in a
