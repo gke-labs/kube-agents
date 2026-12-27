@@ -119,11 +119,14 @@ GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 # The scope publisher imports cluster_agent_reconcile for its lookups, and with
 # it cluster_agent_profile, whose profile seeding imports four helpers of
 # deploy/shared (one of them imports Hermes). The agent pod runs that seeding;
-# the publisher creates no profile. Session KV reaches two more files this way:
+# the publisher creates no profile. Session KV reaches three more files this way:
 # kanban_block_recheck, of which kanban_board_health takes constants and
-# plain_age, never the recheck that writes the board through Hermes; and
+# plain_age, never the recheck that writes the board through Hermes;
 # slack_relay_patch, of which slack_blocks_post takes relayed_slack_error, never
-# install, which patches the Hermes gateway, nor is_silent_text.
+# install, which patches the Hermes gateway, nor is_silent_text; and stall_watch,
+# of which it takes card_for_session and kanban (and that recheck the sandbox
+# hop), never run_as_script, the helpers profile's script-run task: that imports
+# helper_state, and with it report_status, two files a2a/Dockerfile.worker ships.
 SCRIPTS = "agents/platform/scripts/"
 UNTAKEN_IMPORTS = frozenset({
     ("fleet_scope_targets", SCRIPTS + "sa_role_watch.py"),
@@ -136,6 +139,7 @@ UNTAKEN_IMPORTS = frozenset({
     ("gateway", SCRIPTS + "slack_relay_patch.py"),
     ("plugins", SCRIPTS + "slack_relay_patch.py"),
     ("slack_bolt", SCRIPTS + "slack_relay_patch.py"),
+    ("helper_state", SCRIPTS + "stall_watch.py"),
 })
 # The pairs whose proof is the broker's own use of sa_role_watch
 # (test_the_broker_derivation_takes_no_untaken_path): the broker holds that
@@ -160,6 +164,7 @@ UNTAKEN_PLACES = {
     ("gateway", SCRIPTS + "slack_relay_patch.py"): ("install",),
     ("plugins", SCRIPTS + "slack_relay_patch.py"): ("is_silent_text",),
     ("slack_bolt", SCRIPTS + "slack_relay_patch.py"): ("install",),
+    ("helper_state", SCRIPTS + "stall_watch.py"): ("run_as_script",),
 }
 
 # Imports that a function of the closure does run, of a module this image does
