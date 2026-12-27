@@ -890,6 +890,8 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
     # The onboarding canary's case (#5623), on the same stack.
     "onboarding-canary-merges-sealed-child-records": ("idle_wait", "run_wait", "delivery_wait"),
+    # The record seal's case over a record the answer scrub changes (#9847), on the same stack.
+    "fleet-audit-canary-seal-settles-a-scrubbed-record": ("idle_wait", "run_wait", "delivery_wait"),
 }
 # The fleet-audit lane's canary stack, whose cases share one state file too.
 BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"

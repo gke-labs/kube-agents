@@ -14,6 +14,9 @@
 # install suspends every canary's built-in cron and the run-now-only onboarding
 # row's first-boot run, and a case fires one by run-now.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
+# The record seal over a record the answer scrub changes (#9847): red on a
+# build without the settled seal, green on one with it.
+./tasks/fleet-audit-canary-seal-settles-a-scrubbed-record/task.yaml
 # The upgrade retrospective canary's case (#8996): green on a held twin on
 # main's build with the lane on.
 ./tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml
