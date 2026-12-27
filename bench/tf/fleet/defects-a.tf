@@ -3003,6 +3003,9 @@ resource "kubernetes_daemon_set_v1" "volume_mount_agent" {
 # graded by fleet-audit-canary-seal-settles-a-scrubbed-record). One pause
 # replica, unprivileged, non-root, no token; the mount is read-only and
 # DirectoryOrCreate makes the empty directory once on the node it lands on.
+# A compliance run that doesn't delegate publishes the path as written (its
+# publish redaction doesn't read `token=`): the value is synthetic, so that's
+# harmless, and it's why the value is a plant and never a real credential.
 # The finding is accepted in README.md. Default pool only.
 resource "kubernetes_deployment_v1" "scrubbed_record_plant" {
   metadata {
