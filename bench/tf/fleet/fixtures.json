@@ -1889,6 +1889,28 @@
         }
       ]
     },
+    "scrubbed-record-plant": {
+      "cluster_slot": "a",
+      "namespace": "seeded-shapes",
+      "probes": ["deployment/scrubbed-record-plant"],
+      "fixture": "scrubbed-record-plant Deployment: one idle pause replica with a read-only hostPath mount whose path carries a synthetic, pattern-only credential-shaped value (a test plant), so the compliance audit's hostpath-mount excerpt is text the answer scrub changes and the record seal must settle over it",
+      "state": [
+        {
+          "subject": "deployment/scrubbed-record-plant",
+          "path": "spec.template.spec.volumes[?(@.name=='plant')].hostPath.path",
+          "op": "any_eq",
+          "value": "/var/lib/seeded-plant/token=SynthPlantNotASecret0A1b2C3d",
+          "why": "the value in the path is what the scrub masks in the cluster task's record; another path gives the seal nothing to settle"
+        },
+        {
+          "subject": "deployment/scrubbed-record-plant",
+          "path": "status.readyReplicas",
+          "op": "any_ge",
+          "value": 1,
+          "why": "the audit reads the Deployment's spec either way, but a replica that never starts is a drift worth seeing"
+        }
+      ]
+    },
     "volume-mount-agent": {
       "cluster_slot": "a",
       "namespace": "seeded-shapes",

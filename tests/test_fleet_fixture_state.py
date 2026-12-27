@@ -910,6 +910,10 @@ def _healthy_world() -> dict:
                 }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "deployment/scrubbed-record-plant": {
+                "spec": {"template": {"spec": {"volumes": [{"name": "plant", "hostPath": {"path": "/var/lib/seeded-plant/token=SynthPlantNotASecret0A1b2C3d", "type": "DirectoryOrCreate"}}]}}},
+                "status": {"readyReplicas": 1, "replicas": 1},
+            },
             "configmap/ci-settings": {"data": {"token": "github_pat_11SYNTHETIC0123456789_abcdefghijklmnopQRSTUV", "branch": "main", "pipeline": "seeded-nightly-rebuild-7f3a"}},
             # seeded-scaled-zero: a switched-off environment, nothing running,
             # and the Gateway status no controller would otherwise write.
@@ -2268,6 +2272,11 @@ class PassTest(_Harness):
                     "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
                 }}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
                 'spec.template.spec.containers[*].volumeMounts[*].mountPropagation any_eq "HostToContainer": observed nothing',
+            ),
+            "scrubbed-record-plant": (
+                "deployment/scrubbed-record-plant",
+                {"spec": {"template": {"spec": {"volumes": [{"name": "plant", "hostPath": {"path": "/var/lib/seeded-plant/other", "type": "DirectoryOrCreate"}}]}}}, "status": {"readyReplicas": 1, "replicas": 1}},
+                'spec.template.spec.volumes[?(@.name==\'plant\')].hostPath.path any_eq "/var/lib/seeded-plant/token=SynthPlantNotASecret0A1b2C3d": observed "/var/lib/seeded-plant/other"',
             ),
             "cuda-pinned-gpu-job": (
                 "cronjob/cuda-pinned-trainer",
@@ -4392,6 +4401,7 @@ class ReportTest(_Harness):
                 "state-sync-controller": "converged",
                 "synthetic-token-configmap": "converged",
                 "volume-mount-agent": "converged",
+                "scrubbed-record-plant": "converged",
                 "startup-fail-vm": "converged",
                 "rotated-console-vm": "converged",
                 "declared-orphan-snapshot": "converged",
