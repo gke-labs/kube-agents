@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"math/rand/v2"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,43 +68,113 @@ func TestTheCommandRefusesAnInputOverItsCap(t *testing.T) {
 	}
 }
 
-// The command is pure: it imports only what reads standard input and writes
-// standard output, and the scrub, and of package os it uses Stdin, Stdout,
-// Stderr and Exit alone, whatever name it imports it under. A read of a file,
-// the environment or the network would have to change this test.
+// The command is pure: across every non-test file of its package, it imports
+// only what reads standard input and writes standard output, and the scrub, and
+// of package os it uses Stdin, Stdout, Stderr and Exit alone, whatever name it
+// imports it under. A dot-import of any package is refused, since its calls
+// would read as bare names. A read of a file, the environment or the network
+// would have to change this test.
 func TestTheCommandReadsOnlyStandardInput(t *testing.T) {
-	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got []string
-	osName := ""
-	for _, imp := range f.Imports {
-		path, _ := strconv.Unquote(imp.Path.Value)
-		got = append(got, path)
-		if path == "os" {
-			osName = "os"
-			if imp.Name != nil {
-				osName = imp.Name.Name
+	fset := token.NewFileSet()
+	files := map[string]*ast.File{}
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[name] = f
+	}
+	if _, ok := files["main.go"]; !ok {
+		t.Fatal("no main.go in the package")
+	}
+	for _, problem := range purityProblems(files) {
+		t.Error(problem)
+	}
+}
+
+// pureImports are the imports the command's package may hold, across its files.
+var pureImports = []string{"fmt", "github.com/gke-labs/kube-agents/a2a/lib/answerscrub", "io", "os"}
+
+// purityProblems is what makes files, a package's non-test sources by name, not
+// pure: imports other than pureImports, a dot-import, or a use of package os
+// beyond Stdin, Stdout, Stderr and Exit.
+func purityProblems(files map[string]*ast.File) []string {
+	var problems []string
+	seen := map[string]bool{}
+	allowed := map[string]bool{"Stdin": true, "Stdout": true, "Stderr": true, "Exit": true}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		f := files[name]
+		osName := ""
+		for _, imp := range f.Imports {
+			path, _ := strconv.Unquote(imp.Path.Value)
+			seen[path] = true
+			if !slices.Contains(pureImports, path) {
+				problems = append(problems, fmt.Sprintf("%s imports %s", name, path))
+			}
+			if imp.Name != nil && imp.Name.Name == "." {
+				problems = append(problems, fmt.Sprintf("%s dot-imports %s", name, path))
+			}
+			if path == "os" {
+				osName = "os"
+				if imp.Name != nil {
+					osName = imp.Name.Name
+				}
 			}
 		}
-	}
-	slices.Sort(got)
-	want := []string{"fmt", "github.com/gke-labs/kube-agents/a2a/lib/answerscrub", "io", "os"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("imports %v, want exactly %v", got, want)
-	}
-	allowed := map[string]bool{"Stdin": true, "Stdout": true, "Stderr": true, "Exit": true}
-	ast.Inspect(f, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok && osName != "" && id.Name == osName && !allowed[sel.Sel.Name] {
+				problems = append(problems, fmt.Sprintf("%s uses %s.%s", name, osName, sel.Sel.Name))
+			}
 			return true
+		})
+	}
+	for _, path := range pureImports {
+		if !seen[path] {
+			problems = append(problems, fmt.Sprintf("the package no longer imports %s", path))
 		}
-		if id, ok := sel.X.(*ast.Ident); ok && id.Name == osName && !allowed[sel.Sel.Name] {
-			t.Errorf("main.go uses %s.%s", osName, sel.Sel.Name)
+	}
+	return problems
+}
+
+// The purity check catches a second source file that reads the environment
+// or the network, and a dot-import of os, which the first version missed.
+func TestThePurityCheckCatchesASecondFileAndADotImport(t *testing.T) {
+	parse := func(src string) *ast.File {
+		t.Helper()
+		f, err := parser.ParseFile(token.NewFileSet(), "x.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return true
-	})
+		return f
+	}
+	main := parse("package main\nimport (\n\"fmt\"\n\"io\"\n\"os\"\n\"github.com/gke-labs/kube-agents/a2a/lib/answerscrub\"\n)\nvar _ = fmt.Sprint\nvar _ io.Reader\nvar _ = answerscrub.Redacted\nfunc main() { os.Exit(0) }\n")
+	if got := purityProblems(map[string]*ast.File{"main.go": main}); len(got) != 0 {
+		t.Fatalf("a pure package: %v", got)
+	}
+	second := parse("package main\nimport (\n\"net/http\"\n\"os\"\n)\nvar _ = http.Get\nvar _ = os.Getenv\n")
+	if got := purityProblems(map[string]*ast.File{"main.go": main, "extra.go": second}); len(got) != 2 {
+		t.Fatalf("a second file importing net/http and reading the environment: %v, want two problems", got)
+	}
+	dot := parse("package main\nimport (\n\"fmt\"\n\"io\"\n. \"os\"\n\"github.com/gke-labs/kube-agents/a2a/lib/answerscrub\"\n)\nvar _ = fmt.Sprint\nvar _ io.Reader\nvar _ = answerscrub.Redacted\nfunc main() { _ = Getenv(\"x\") }\n")
+	if got := purityProblems(map[string]*ast.File{"main.go": dot}); len(got) == 0 || !strings.Contains(strings.Join(got, ";"), "dot-imports os") {
+		t.Fatalf("a dot-import of os: %v", got)
+	}
 }
 
 // A seal-shaped corpus: findings-record lines whose string fields carry

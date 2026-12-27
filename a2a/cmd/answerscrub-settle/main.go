@@ -25,7 +25,7 @@ import (
 
 // maxInputBytes bounds what one call reads: a child's result's cap
 // (lib.ChildResultTextCap, 64 KiB), well past a sealed record's
-// (audit_report.RECORD_MAX_BYTES, 24 KiB). Each call runs the chain twice,
+// (audit_report.RECORD_MAX_BYTES, 48 KiB). Each call runs the chain twice,
 // and a text that takes every round costs about ten scrub passes.
 const maxInputBytes = 64 << 10
 
