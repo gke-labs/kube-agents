@@ -226,3 +226,9 @@ da6e0bec6ef16dfd7cee610a0572452c343ef412 the schedule tool lists, pauses, resume
 87cab104f4da749ac73b017828c52c6bd7b9ab91 the task credential readers take an audit-report-read claim
 67ad2ee5e1c645e8186d83b5b16b2fe769ce70de The chart takes platformAgent.harness.tuning.triage.watcherSubmit, and with it on renders a triage AgentProfile; triage becomes a reserved profiles.custom name
 9021ab9b6c01101565a8d7065e43b1cd5297d774 the helpers profile lists the weekday recap script, which reads the event ledger through a gated broker route, and the operator gains its canary row, left out until the operator detects the findings listener
+d450feb5f679e528717bcacb6b6be646bcea42e0 the A2A gateway adds session conversational memory recall and the session memory tools provider
+6fe597538631feff83178986bcb0dc01cb263afe the credential broker carries an empty table of streams for findings writes, `CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS`
+6bb00d80484d213ec226cfe532af18977a00fe4c a live fleet-audit built-in row would finish report-only and quiet when clean
+d808bff6cd29defa76b10971e35b456a2da32760 an admitted migrated AgentSchedule now fires, once its Hermes cron copy stands down
+9c41867e2d849c6888f6a7fd6af2ae55f38f07f6 the security-patch audit's canary judges `fleet-spread` and names the fleet's notification topic when its cluster set is confirmed
+8c2fd3103b1705749afeb4ba78ba409a1dd43b0c the stockout prevention audit's canary runs daily where the fleet-audit profile is enabled

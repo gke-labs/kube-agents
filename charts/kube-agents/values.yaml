@@ -1520,14 +1520,20 @@ platformAgent:
     # sets one or more of cluster ({projectId, location, clusterName}, only
     # clusterName required), namespace, reason, kind and name (a trailing *
     # is a prefix), and matches when every part it sets matches; an event is
-    # excluded when any rule matches. At most 64 rules. Empty omits the block.
-    # A change is in force within about two minutes, without a pod restart
-    # (at the next pod restart if the agent image is older than the operator).
-    # See spec.harness.eventWatcher in the PlatformAgent CRD reference.
-    # Removing the last rule through helm upgrade removes the CR's whole
-    # eventWatcher block, so an enabled: false set there with kubectl patch is
-    # lost too; set it again afterwards. The watcher's tuning settings are
-    # under platformAgent.deployment.eventWatcher.
+    # excluded when any rule matches. At most 64 rules. The chart omits the
+    # CR's eventWatcher block when alertExclude is empty,
+    # capacityMetricsEnabled is false, and
+    # plugins.stockoutInvestigator.enabled is false. A change is in force
+    # within about two minutes, without a pod restart (at the next pod restart
+    # if the agent image is older than the operator). See
+    # spec.harness.eventWatcher in the PlatformAgent CRD reference. A helm
+    # upgrade that removes the last rendered eventWatcher setting (removing
+    # the last alertExclude rule with both flags off, or turning off the last
+    # of capacityMetricsEnabled / plugins.stockoutInvestigator.enabled with no
+    # alertExclude rules) removes the CR's whole eventWatcher block, so an
+    # enabled: false set there with kubectl patch is lost too; set it again
+    # afterwards. The watcher's tuning settings are under
+    # platformAgent.deployment.eventWatcher.
     eventWatcher:
       alertExclude: []
         # - namespace: payments
@@ -1536,6 +1542,15 @@ platformAgent:
         # - namespace: shop
         #   kind: Pod
         #   name: inventory-api-*
+      # Opt into polling Cloud Monitoring for sustained GKE ComputeClass
+      # unable_to_provision pending-pod stockouts through the credential proxy.
+      # Default off. Enabling this requires a credential proxy release whose
+      # policy admits the Monitoring timeSeries route and roles/monitoring.viewer
+      # on the broker's Google service account. When
+      # plugins.stockoutInvestigator.enabled is true, the chart renders
+      # capacityMetricsEnabled: false unconditionally so the two paths do not
+      # compete. A change takes effect without rolling the gateway pod.
+      capacityMetricsEnabled: false
     # The controller stall watch, the stall-watch cron job that alerts on
     # controllers that stopped making progress. Empty omits the block and
     # keeps the watch's defaults. A change rolls the agent pod. The
@@ -3072,8 +3087,8 @@ profiles:
   # `unattended` for a scheduled run's children. Off by default; while on, the
   # operator runs the compliance-audit-canary, obtainability-audit-canary,
   # ai-security-audit-canary, fleet-consistency-drift-canary,
-  # upgrade-retrospective-canary and security-patch-orchestrator-canary
-  # built-ins (shadow runs) on it. It also renders
+  # upgrade-retrospective-canary, security-patch-orchestrator-canary and
+  # stockout-prevention-canary built-ins (shadow runs) on it. It also renders
   # onboarding-canary, which doesn't run yet: its first-boot run-now ships off.
   fleetAudit:
     enabled: false
@@ -3094,8 +3109,8 @@ profiles:
       maxTurns: 120
     # A scheduled audit runs at unattended. No read tier until the persona
     # can do an on-demand run: a read tier on the card makes the profile a
-    # delegate target of every chat session, and today a run without dry_run
-    # only says it can't and stops.
+    # delegate target of every chat session, and today a run with neither
+    # dry_run nor a built-in schedule's report_only only says it can't and stops.
     allowedTiers:
       - unattended
     # The profile's tasks delegate each cluster's checks to the cluster
@@ -3123,9 +3138,12 @@ profiles:
   # nothing), and memory-dream, by the memory-dream-canary built-in (hourly, a
   # shadow run that runs no curator command). It also holds sa-role-watch, run
   # hourly by the sa-role-watch-canary built-in (a shadow run that posts
-  # nothing), and eod-event-watcher-daily-report, run by the
+  # nothing), listing-none-watch, run hourly by the listing-none-watch-canary
+  # built-in (likewise) where the incident count reads the proposal listing,
+  # and eod-event-watcher-daily-report, run by the
   # eod-event-watcher-daily-report-canary built-in (21:00 UTC on weekdays, a
-  # shadow run that keeps its recap and posts nothing, rendered only once the
+  # shadow run that records its recap on its own report-store stream and
+  # posts nothing, rendered only once the
   # operator detects the findings listener, #10067), each only where the
   # policy below ships and the live profile passes its pins. The
   # kube-agents-helpers-script-paths admission policy pins those entries,

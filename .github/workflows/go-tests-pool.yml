@@ -64,6 +64,8 @@ jobs:
             operator:
               - "k8s-operator/**"
               - "a2a/authcallout/testdata/**"
+              # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
+              - "a2a/internal/envtestguard/**"
               - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
               # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.

@@ -2227,6 +2227,17 @@ MUTATIONS: list[Mutation] = [
         "reaches the broker's listing",
     ),
     Mutation(
+        "A3-listing-none-watch-profile-entry-off-its-pin",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "listing-none-watch" }}\n',
+         "      path: /opt/kube-agents/scripts/helpers/listing_none_watch_row.py\n"),
+        "test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path",
+        "name the profile's entry by the _row.py convention the other helper "
+        "ports use, since the profile is the chart's own -- until the entry "
+        "the broker's listing grant trusts runs a file the image never vetted, "
+        "or the admission policy refuses the chart's own helpers profile",
+    ),
+    Mutation(
         "A3-listing-none-watch-switch-ignored",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not listing_none_watch_routes_on():\n        return False\n",
@@ -2875,6 +2886,15 @@ MUTATIONS: list[Mutation] = [
         "grant the gateway create on AgentSchedules with no creator policy in "
         "place -- a create whose stamp counts for nothing, or one admission "
         "would refuse",
+    ),
+    Mutation(
+        "A3-schedule-tool-served-with-agentschedules-off",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\treturn AgentSchedulesEnabled() && runClaimsDecide(agent).on\n",
+         "\treturn runClaimsDecide(agent).on\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "offer the schedule tool and hand the gateway its key with "
+        "AgentSchedules off -- a tool the gateway can only refuse",
     ),
     Mutation(
         "A3-schedule-writer-ignores-revocation",
@@ -10482,6 +10502,24 @@ Mutation(
         "for 90 days and served to every reader of the run",
     ),
     Mutation(
+        "A3-console-run-kept-steps-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\tstep.Text, step.Truncated = consoleStepText(s.Text)\n", "\t\tstep.Text = s.Text\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's steps as stored, since the writer scrubbed them "
+        "-- a credential shape a later scrub rule knows, or a record written "
+        "by something else, then reaches the console for 90 days",
+    ),
+    Mutation(
+        "A3-console-run-kept-result-unscrubbed",
+        "a2a/gateway/console_run.go",
+        ("\t\trun.Result = keptRunResult(scrubRunResult(r.Result).text)\n", "\t\trun.Result = keptRunResult(r.Result)\n"),
+        "test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule",
+        "serve a kept run's result as stored, since the writer scrubbed it "
+        "-- a credential shape a later scrub rule knows then reaches the "
+        "console for 90 days",
+    ),
+    Mutation(
         "A3-console-run-shows-thinking",
         "a2a/gateway/console_steps.go",
         ("\tcase lib.ArtifactProgress:\n", "\tcase lib.ArtifactThinking, lib.ArtifactProgress:\n"),
@@ -10493,7 +10531,7 @@ Mutation(
     Mutation(
         "A3-console-run-names-the-tier",
         "a2a/lib/console_read.go",
-        ("\tExpired bool          `json:\"expired,omitempty\"`\n}", "\tExpired bool          `json:\"expired,omitempty\"`\n\tTier    string        `json:\"tier,omitempty\"`\n}"),
+        ("\tRestarted bool `json:\"restarted,omitempty\"`\n}", "\tRestarted bool `json:\"restarted,omitempty\"`\n\tTier string `json:\"tier,omitempty\"`\n}"),
         "test_A3_a_run_answer_never_names_a_creator_or_a_tier",
         "say what tier a run ran at, since it helps the reader -- the run's "
         "tier then leaves the gateway",
@@ -12748,8 +12786,8 @@ Mutation(
     Mutation(
         "A3-triage-triggers-take-an-alert-route",
         "a2a/gateway/trigger_ingress.go",
-        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift"}',
-         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
+        ('var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift"}',
+         'var triageProfileTriggers = []string{"event-watcher/k8s-event", "event-watcher/ccc-stockout", "drift-detector/gitops-drift", "alert-webhook/pager"}'),
         "test_A3_the_gateway_takes_a_triage_run_only_from_the_watchers_triggers",
         "let an alert route's triage run on the triage profile as well",
     ),
