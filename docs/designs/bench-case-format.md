@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `watcher_submit`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -485,6 +485,32 @@ tasks/<id>/task.yaml --context <ctx> --namespace <ns> --name <cr>` before devops
 after (restore takes no `--task`; `--wait` also waits `PROPAGATION_SECONDS` for the lift to reach
 the pods). The validator refuses a malformed value and a case that
 declares both `scope_hold` and `scope_exclude`. devops-bench ignores the key.
+
+`watcher_submit` is for a case whose precondition is an install with the triage watchers'
+submit switch on (`spec.harness.tuning.triage.watcherSubmit`, #10594): `watcher_submit: true`,
+a bare `true` and nothing else. The switch is install-wide, so the runner (`hack/ci-eval-pr.sh`,
+`watcher_submit_apply`) runs the case's repetitions alone, after every other unit, phase 3
+included. It is a chart value, not a CR edit, because the chart renders the `triage`
+AgentProfile from it and owns that name: the helper
+(`bench/kube_agents_bench/watcher_submit.py`) runs one `helm upgrade --reuse-values --set
+platformAgent.harness.tuning.triage.watcherSubmit=true` on the release `hack/ci-deploy.sh`
+installed, with helm's output discarded, then waits for the operator to render the gateway, for each
+workload the switch rolls (the gateway, the A2A gateway, the auth callout and the bus) to take its
+new template, and for every one of those rollouts to finish; a timeout is infrastructure. The restore is the same upgrade with `false`, run only when the install shows the
+switch on; it then reads back the CR field, the `triage` AgentProfile, the `triage-watchers`
+identity in the operator's identity map and the gateway's `agent-api-auth` container, and a
+restore that does not read back clear stops the run. The EXIT trap and every lease start run the
+restore too, so a run that died with the switch on does not grade the next one under it. Both
+refuse a release that is mid-upgrade or was installed from another chart (the chart digest
+`hack/ci-deploy.sh` stamps on the release from the chart's tracked files only, `chart_digest` in
+`hack/ci-env.sh`), or with no stamp at all, and both fail when any Deployment or StatefulSet in the
+namespace or its `-profiles` namespace changed beyond what the switch rolls (the gateway, the A2A gateway,
+the auth callout and the bus) and the triage profile's own pools. A switch that does not take effect
+is recorded as infrastructure. On an install whose CRD has no such field, or whose chart reads no
+such value, the helper upgrades nothing and the case runs on the install as it is, graded. For a
+local run, see the module's docstring. The validator refuses any value but `true`, a case that
+also declares `scope_hold` or `scope_exclude`, and a writing case (`writes_alone: true`, a non-zero
+`requested_pull_requests`, a check that requests a pull request, or a stopped ask): the switch's phase runs no per-repetition repository reset. devops-bench ignores the key.
 
 `delegating_profile: true` is for a case that grades a profile task delegating to another profile
 (#6789). The eval install's chart profiles don't delegate, so the harness makes one per run: at the
@@ -1364,7 +1390,7 @@ compares a known boolean field such as `spec.suspend` to the string `"true"` or 
 nothing; the judged fields are the validator's `BOOLEAN_FIELD_PAIRS` table, and a path with recursive
 descent or a script expression is not judged), an `audit_streams:` that is not a non-empty list or names a job the Platform Agent
 does not have, a `scope_exclude:` that is not `{slots: [...]}` with distinct slot letters and an optional `absent` from 1 to `MAX_ABSENT`, names a slot
-`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
+`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a `watcher_submit:` that is not a bare `true`, sits beside a `scope_hold:`, `scope_exclude:`, `writes_alone: true` or a non-zero `requested_pull_requests:`, or is on a case whose checks request a pull request or a stopped ask (the switch's phase resets no repository between repetitions), a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
 the same mapping, which PyYAML would load with the last value and devops-bench's loader
 refuses (a key that overrides one merged in with `<<:` is not a repeat). It
 also applies the entry vocabulary above — role, the severity pairing, the rejected `hold`
