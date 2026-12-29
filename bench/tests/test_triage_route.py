@@ -329,6 +329,9 @@ def test_the_verifier_is_published_as_an_entry_point() -> None:
     assert VERIFIERS.get("triage_route") is TriageRouteVerifier
 
 
+# The case lands after its verifier: the eval presubmit grades with the base branch's bench, so the
+# verifier merges first and this test skips until the case is in the tree.
+@pytest.mark.skipif(not TASK.exists(), reason="the triage-watcher-submit case is not in this tree")
 def test_parse_node_builds_the_case_check() -> None:
     spec = yaml.safe_load(TASK.read_text())["verification_spec"]
     check = next(n["check"] for n in spec if n["check"]["type"] == "triage_route")
