@@ -3884,9 +3884,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	})
 	// The agent class's inference gateway key, once the gateway serves it: the
 	// managed config's model.api_key expands it (renderConfigYAMLWith), and the
-	// pod's other in-process callers read it by this name. After the plugin
-	// merge, so a plugin's entry of the same name gives way (lastWinsEnv in
-	// buildBaseContainers). The platform-agent container alone: the shell
+	// pod's other in-process callers read it by this name. The name is
+	// reserved for AgentPlugin env (isAgentPluginDisallowedEnvName), so
+	// filterAgentPluginEnvVars drops a plugin's entry whether or not the key is
+	// rendered this pass. The platform-agent container alone: the shell
 	// sandbox stays keyless.
 	if env, ok := opts.inferenceKeys.envVar(inferenceKeyClassAgent, agentInferenceKeyEnv); ok {
 		envVars = append(envVars, env)
