@@ -240,11 +240,13 @@ var hermesCronMarkerSince = "0.62.0"
 // every job.
 var hermesCronRemovalSince = ""
 
-// hermesCronScheduleSettingsSince is the first release whose operator writes a
-// built-in row's helper settings (spec.settings, #10787), "" until that release
-// is known. A row carrying settings may replace its Hermes job only from the
-// release after (hermesCronLiveRowProblems).
-var hermesCronScheduleSettingsSince = ""
+// hermesCronScheduleSettingsSince is the first release whose operator carries
+// a built-in row's helper settings (spec.settings and its render, #10787 in
+// #11049): 0.66.0, checked against the released operator image, which 0.65.0's
+// lacks. It turns nothing on by itself: no row sets spec.settings until a
+// helper's row calls the render. A row carrying settings may replace its Hermes
+// job only from the release after (hermesCronLiveRowProblems).
+var hermesCronScheduleSettingsSince = "0.66.0"
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
 // which the chart sets from its appVersion, taken only when checkOperatorImage
