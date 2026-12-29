@@ -205,6 +205,8 @@ func TestFilterAgentPluginEnvVars(t *testing.T) {
 		secretEnv("PLUGIN_KUBE_PROXY_TLS", agentv1alpha1.KubeProxyTLSSecretName(agent.Name)),
 		secretEnv("PLUGIN_CALLER_KEY", agentv1alpha1.InferenceKeySecretName(agent.Name, "agent")),
 		secretEnv("PLUGIN_SALT", "custom-salt"),
+		secretEnv("PLUGIN_LITELLM_MASTER", "litellm-master-key"),
+		secretEnv("PLUGIN_WEBHOOK_TLS", "my-release-webhook-certs"),
 		{Name: "EXAMPLE_MCP_URL", Value: "https://first.example"},
 		{Name: "EXAMPLE_MCP_URL", Value: "https://second.example"},
 	}
