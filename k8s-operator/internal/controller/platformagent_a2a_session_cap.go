@@ -128,6 +128,10 @@ const (
 	// sessionCapWaitingReason: the bus's width has not been read yet, so
 	// the provision Job waits and plain conversations stay with platform.
 	sessionCapWaitingReason = "WaitingOnBusWidth"
+	// sessionCapWaitingOnRouteReason: the same wait, on an install already
+	// on the session route with no cap stored (a2aGatewayOnSessionRoute):
+	// the provision Job waits, and the route stays session.
+	sessionCapWaitingOnRouteReason = "WaitingOnBusWidthOnSessionRoute"
 	// sessionCapRefusedReason: the install isn't on the session route yet
 	// and TASKS has room for fewer sessions than maxSessions, so the switch
 	// is refused and plain conversations stay with platform.
@@ -171,6 +175,8 @@ const (
 		sessionCapRefusedRemedy
 	sessionCapWaitingMessage = "the session cap waits on the A2A bus's TASKS width, which could not be read yet; " +
 		"until it is, plain conversations stay with platform and the provision Job waits"
+	sessionCapWaitingOnRouteMessage = "the session cap waits on the A2A bus's TASKS width, which could not be read yet; " +
+		"until it is, the install stays on the session route at spec.harness.tuning.maxSessions and the provision Job waits"
 
 	// sessionCapEventFormat is the Warning recorded when the fit changes:
 	// the live width, what maxSessions needs on the session route, the
@@ -468,10 +474,16 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 	// A stream this pass creates, or a bus never provisioned, is made with
 	// room for the warm pods beside maxSessions (a2aTasksMaxConsumers).
 	created := a2aWarmSessionsAt(asked, configured)
-	// On the session route already: a stored cap of at least 1. Only an
-	// install that isn't is refused the switch.
-	engaged := stored != nil && *stored >= 1
 	refused := a2aSessionRouteRefused(agent)
+	// On the session route with no cap stored: an install from before the
+	// cap (0.35 to 0.38) whose gateway renders the session route, or one an
+	// earlier pass found so and still waits on its first reading. It keeps
+	// the route, fitted like any install on it, never refused.
+	onRoute := stored == nil && !refused &&
+		(a2aSessionCapWaitingOnRoute(agent) || r.a2aGatewayOnSessionRoute(ctx, agent))
+	// On the session route already: a stored cap of at least 1, or onRoute.
+	// Only an install that isn't is refused the switch.
+	engaged := stored != nil && *stored >= 1 || onRoute
 	// A refused install reuses its reading as a stored cap does, so it
 	// doesn't make a blocking GET of the bus on every pass while it waits.
 	width, present, known := r.a2aTasksLiveWidth(ctx, agent, stored != nil || refused)
@@ -481,7 +493,9 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 	// nothing: the provision Job creates TASKS at maxSessions' width, and
 	// holding it would hold the one Job that makes the stream. The route
 	// stays platform (resolveA2ADefaultRoute) until a reading of the stream.
-	absentOnExisting := known && !present && a2aBusExisted(agent)
+	// An install on the route (onRoute) stores maxSessions instead, below,
+	// as it renders now.
+	absentOnExisting := known && !present && a2aBusExisted(agent) && !onRoute
 	switch {
 	case (!known || absentOnExisting) && stored != nil:
 		kept := *stored
@@ -514,6 +528,9 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 	case !known && !a2aBusExisted(agent):
 		// A bus never provisioned: TASKS will be created at maxSessions' width.
 		return &configured, &created, nil, ""
+	case !known && onRoute:
+		// The Job waits as below; the route stays session (resolveA2ADefaultRoute).
+		return nil, nil, sessionCapCondition(agent, metav1.ConditionUnknown, sessionCapWaitingOnRouteReason, sessionCapWaitingOnRouteMessage), ""
 	case !known:
 		return nil, nil, sessionCapCondition(agent, metav1.ConditionUnknown, sessionCapWaitingReason, sessionCapWaitingMessage), ""
 	case absentOnExisting:
@@ -640,15 +657,46 @@ func a2aBusExisted(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // a2aSessionCapWaiting reports a pass whose session cap waits on the bus's
-// width (sessionCapWaitingReason): the provision Job is not created on it.
-// Only on the session route, so a platform install's Job is never held, even
-// on the pass before clearA2ASessionCap removes a condition an opt-in left.
+// width (sessionCapWaitingReason or sessionCapWaitingOnRouteReason): the
+// provision Job is not created on it. Only on the session route, so a
+// platform install's Job is never held, even on the pass before
+// clearA2ASessionCap removes a condition an opt-in left.
 func a2aSessionCapWaiting(agent *agentv1alpha1.PlatformAgent) bool {
 	if a2aSpecDefaultRoute(agent) != agentv1alpha1.DefaultRouteSession {
 		return false
 	}
 	c := meta.FindStatusCondition(agent.Status.Conditions, sessionCapFittedConditionType)
-	return c != nil && c.Reason == sessionCapWaitingReason
+	return c != nil && (c.Reason == sessionCapWaitingReason || c.Reason == sessionCapWaitingOnRouteReason)
+}
+
+// a2aSessionCapWaitingOnRoute reports the wait of an install already on the
+// session route (sessionCapWaitingOnRouteReason), whose route stays session
+// while it waits. Only on the session route, as a2aSessionCapWaiting.
+func a2aSessionCapWaitingOnRoute(agent *agentv1alpha1.PlatformAgent) bool {
+	if a2aSpecDefaultRoute(agent) != agentv1alpha1.DefaultRouteSession {
+		return false
+	}
+	c := meta.FindStatusCondition(agent.Status.Conditions, sessionCapFittedConditionType)
+	return c != nil && c.Reason == sessionCapWaitingOnRouteReason
+}
+
+// a2aGatewayOnSessionRoute reports a live gateway Deployment that renders the
+// session route (A2A_DEFAULT_ADDRESSEE, the same variable since 0.35): an
+// install already on it. False when there is none to read or the read fails,
+// so such an install is held to the switch's check (#8095).
+func (r *PlatformAgentReconciler) a2aGatewayOnSessionRoute(ctx context.Context, agent *agentv1alpha1.PlatformAgent) bool {
+	dep := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aGatewayName(agent)}, dep); err != nil {
+		return false
+	}
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name == a2aDefaultAddresseeEnvVar && e.Value == agentv1alpha1.DefaultRouteSession {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // a2aSessionRouteRefused reports an install refused the switch to the

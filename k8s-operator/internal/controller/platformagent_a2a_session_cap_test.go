@@ -1486,3 +1486,191 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 		}
 	})
 }
+
+// gatewayRenderingRoute is a live A2A gateway Deployment whose
+// A2A_DEFAULT_ADDRESSEE is route, as an earlier release left it.
+func gatewayRenderingRoute(agent *agentv1alpha1.PlatformAgent, route string) *appsv1.Deployment {
+	return &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: a2aGatewayName(agent), Namespace: agent.Namespace},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "gateway", Env: []corev1.EnvVar{{Name: a2aDefaultAddresseeEnvVar, Value: route}},
+		}}}}},
+	}
+}
+
+// fromBeforeTheCapRig is an install as 0.35 to 0.38 left it: defaultRoute:
+// session on a provisioned bus, no cap stored (those releases had none), and
+// a gateway rendering gatewayRoute ("" for no gateway). getFails makes every
+// read of that Deployment fail.
+func fromBeforeTheCapRig(t *testing.T, gatewayRoute string, getFails bool, streams func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error)) (*PlatformAgentReconciler, client.Client, *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	agent := sessionRouteTestAgent()
+	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+	objs := []client.Object{agent}
+	if gatewayRoute != "" {
+		objs = append(objs, gatewayRenderingRoute(agent, gatewayRoute))
+	}
+	b := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{})
+	if getFails {
+		b = b.WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				return goerrors.New("the cache is not synced")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}})
+	}
+	cl := b.Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: streams}
+	return r, cl, storedCapAgent(t, cl, agent)
+}
+
+// An install on the session route from before the cap (0.35 to 0.38, no cap
+// stored) keeps the route at upgrade, as main does: fitted on a narrow TASKS,
+// session at maxSessions while the width can't be read, and maxSessions on a
+// bus answering without TASKS. Only no room for one session sends it to
+// platform, as for any install on the route. The switch from platform is
+// still refused (#8095).
+func TestAnInstallOnTheSessionRouteFromBeforeTheCapKeepsIt(t *testing.T) {
+	ctx := context.Background()
+	fitted := func(t *testing.T, streams func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error), wantCap int, wantReason, wantRoute string) {
+		t.Helper()
+		r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, false, streams)
+		r.resolveA2ASessionCap(ctx, agent, nil)
+		got := storedCapAgent(t, cl, agent)
+		c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType)
+		reason := ""
+		if c != nil {
+			reason = c.Reason
+		}
+		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != wantCap || reason != wantReason ||
+			resolveA2ADefaultRoute(agent) != wantRoute {
+			t.Errorf("cap %v, condition %q, route %q; want %d, %q, %q", got.Status.EffectiveSessionCap, reason,
+				resolveA2ADefaultRoute(agent), wantCap, wantReason, wantRoute)
+		}
+	}
+	t.Run("narrow: fitted, on the session route", func(t *testing.T) {
+		fitted(t, tasksAt(110), 4, sessionCapNarrowReason, agentv1alpha1.DefaultRouteSession)
+	})
+	t.Run("no room: platform, as any install on the route", func(t *testing.T) {
+		fitted(t, tasksAt(86), 0, sessionCapNoRoomReason, agentv1alpha1.DefaultRoutePlatform)
+	})
+	t.Run("a bus answering without TASKS: maxSessions", func(t *testing.T) {
+		fitted(t, noTasks, 10, "", agentv1alpha1.DefaultRouteSession)
+	})
+
+	t.Run("unreadable: session while it waits, then fitted", func(t *testing.T) {
+		r, cl, agent := fromBeforeTheCapRig(t, agentv1alpha1.DefaultRouteSession, false, unreadableBus)
+		r.resolveA2ASessionCap(ctx, agent, nil)
+		got := storedCapAgent(t, cl, agent)
+		c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType)
+		if got.Status.EffectiveSessionCap != nil || c == nil || c.Status != metav1.ConditionUnknown || c.Reason != sessionCapWaitingOnRouteReason {
+			t.Fatalf("cap %v, condition %+v; want none and Unknown/%s", got.Status.EffectiveSessionCap, c, sessionCapWaitingOnRouteReason)
+		}
+		if !a2aSessionCapWaiting(agent) {
+			t.Error("the provision Job is not held while an install on the route waits on its width")
+		}
+		if resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRouteSession || gatewayEnv(t, agent, "A2A_MAX_SESSIONS") != "10" {
+			t.Errorf("route %q at %q while it waits, want session at 10", resolveA2ADefaultRoute(agent), gatewayEnv(t, agent, "A2A_MAX_SESSIONS"))
+		}
+		// The wait holds the route even when the gateway can't be read on a
+		// later pass.
+		if err := cl.Delete(ctx, gatewayRenderingRoute(agent, agentv1alpha1.DefaultRouteSession)); err != nil {
+			t.Fatal(err)
+		}
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		if c := meta.FindStatusCondition(pass.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapWaitingOnRouteReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("a later unreadable pass with no gateway to read: condition %+v, route %q; want still waiting on session", c, resolveA2ADefaultRoute(pass))
+		}
+		r.busStreamState = tasksAt(110)
+		pass = storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(ctx, pass, nil)
+		got = storedCapAgent(t, cl, agent)
+		if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap == nil ||
+			*got.Status.EffectiveSessionCap != 4 || c == nil || c.Reason != sessionCapNarrowReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("once read narrow: cap %v, condition %+v, route %q; want the fitted 4 on session", got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass))
+		}
+	})
+
+	// The switch from platform: a gateway on platform, none, or one that
+	// can't be read, is held to the check.
+	for name, rig := range map[string]struct {
+		route    string
+		getFails bool
+	}{
+		"a gateway on platform":        {agentv1alpha1.DefaultRoutePlatform, false},
+		"no gateway":                   {"", false},
+		"a gateway that can't be read": {agentv1alpha1.DefaultRouteSession, true},
+	} {
+		t.Run("the switch, "+name+", narrow: refused", func(t *testing.T) {
+			r, cl, agent := fromBeforeTheCapRig(t, rig.route, rig.getFails, tasksAt(110))
+			r.resolveA2ASessionCap(ctx, agent, nil)
+			got := storedCapAgent(t, cl, agent)
+			if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap != nil ||
+				c == nil || c.Reason != sessionCapRefusedReason || resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRoutePlatform {
+				t.Errorf("cap %v, condition %+v, route %q; want refused on platform", got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(agent))
+			}
+		})
+		t.Run("the switch, "+name+", unreadable: waits on platform", func(t *testing.T) {
+			r, cl, agent := fromBeforeTheCapRig(t, rig.route, rig.getFails, unreadableBus)
+			r.resolveA2ASessionCap(ctx, agent, nil)
+			got := storedCapAgent(t, cl, agent)
+			if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap != nil ||
+				c == nil || c.Reason != sessionCapWaitingReason || resolveA2ADefaultRoute(agent) != agentv1alpha1.DefaultRoutePlatform {
+				t.Errorf("cap %v, condition %+v, route %q; want waiting on platform", got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(agent))
+			}
+		})
+	}
+}
+
+// The provision Job waits while an install on the session route from before
+// the cap waits on its width, as it does for any wait, and is created once
+// the width reads; the gateway stays on the session route throughout.
+func TestTheProvisionJobWaitsForTheWidthOfAnInstallOnTheRoute(t *testing.T) {
+	agent := sessionRouteTestAgent()
+	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+	r, cl, req := a2aGateTestReconciler(t, agent, gatewayRenderingRoute(agent, agentv1alpha1.DefaultRouteSession))
+	r.busStreamState = unreadableBus
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %d: %v", i+1, err)
+		}
+	}
+	letTheGatewayThrough(t, ctx, cl, r, req, agent)
+	jobs := &batchv1.JobList{}
+	if err := cl.List(ctx, jobs, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("%d provision Jobs exist while the session cap waits on the bus's width, want none", len(jobs.Items))
+	}
+	stored := storedCapAgent(t, cl, agent)
+	if c := meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType); c == nil || c.Reason != sessionCapWaitingOnRouteReason {
+		t.Fatalf("SessionCapFitted = %+v, want %s", c, sessionCapWaitingOnRouteReason)
+	}
+	if gwRoute, gwCap, _ := routesRendered(t, cl, agent); gwRoute != agentv1alpha1.DefaultRouteSession || gwCap != "10" {
+		t.Errorf("while it waits the gateway routes to %q at %q, want session at 10", gwRoute, gwCap)
+	}
+
+	r.busStreamState = tasksAt(110)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	stored = storedCapAgent(t, cl, agent)
+	if stored.Status.EffectiveSessionCap == nil || *stored.Status.EffectiveSessionCap != 4 {
+		t.Fatalf("effectiveSessionCap = %v once the width reads narrow, want the fitted 4", stored.Status.EffectiveSessionCap)
+	}
+	if err := cl.List(ctx, jobs, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 || jobs.Items[0].Name != buildA2AProvisionJob(stored).Name {
+		t.Fatalf("provision Jobs %d once the width reads, want the one rendered at the fitted cap", len(jobs.Items))
+	}
+	if gwRoute, gwCap, _ := routesRendered(t, cl, agent); gwRoute != agentv1alpha1.DefaultRouteSession || gwCap != "4" {
+		t.Errorf("once fitted the gateway routes to %q at %q, want session at 4", gwRoute, gwCap)
+	}
+}

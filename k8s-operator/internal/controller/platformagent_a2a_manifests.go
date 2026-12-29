@@ -6170,7 +6170,11 @@ func a2aSpecDefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 // answers without TASKS. Only a bus never provisioned renders session with
 // no cap stored: its TASKS will be created at maxSessions' width, and its
 // first pass stores maxSessions. An install already on the session route
-// keeps its stored cap, so none of these takes a live route away.
+// keeps its stored cap, so none of these takes a live route away. One on it
+// with no cap stored (from 0.35 to 0.38, before the cap; resolveA2ASessionCap
+// reads its gateway) stores a fitted cap like any install on the route, and
+// while its width can't be read stays session as it waits
+// (a2aSessionCapWaitingOnRoute).
 //
 // The gateway's A2A_DEFAULT_ADDRESSEE and the platform agent container's
 // (which the hermes-bridge sidecar copies) all come from here, so the two
@@ -6194,7 +6198,11 @@ func resolveA2ADefaultRoute(agent *agentv1alpha1.PlatformAgent) string {
 		// (gke-labs/kube-agents#8095): refused while TASKS is narrow, while
 		// its width can't be read, and on a provisioned bus with no stream
 		// read yet. Only a bus never provisioned renders session with no
-		// cap stored, before its first pass stores maxSessions.
+		// cap stored, before its first pass stores maxSessions, and an
+		// install already on the route that waits on its first reading.
+		if a2aSessionCapWaitingOnRoute(agent) {
+			return agentv1alpha1.DefaultRouteSession
+		}
 		if a2aSessionCapWaiting(agent) || a2aSessionRouteRefused(agent) || a2aBusExisted(agent) {
 			return agentv1alpha1.DefaultRoutePlatform
 		}
