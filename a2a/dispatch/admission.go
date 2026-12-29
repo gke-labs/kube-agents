@@ -166,6 +166,11 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	if bad != "" {
 		return admitted{}, &refusal{ReasonParametersInvalid, bad}, nil
 	}
+	// A batch script child's members (#9950), nil for every other task.
+	members, bad := taskBatch(env, cluster)
+	if bad != "" {
+		return admitted{}, &refusal{ReasonParametersInvalid, bad}, nil
+	}
 	// A task whose credential would carry a write permit runs in its own
 	// one-pod Job, never on a pool pod: with no Job runner for its tier it
 	// is refused, not run without one.
@@ -181,6 +186,19 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	if err != nil {
 		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's child script is not well-formed"}, nil
 	}
+	// Members are a script child's alone (#9950): every other task reads its
+	// one target, and a member list on it is a parameter it may not carry,
+	// so it is refused as parameters-invalid rather than read as one cluster
+	// with the rest ignored. The child-script checks below hold a batch to
+	// a child at read in Job mode, as they hold every script child. A batch
+	// reads: it asks for no change, so no member's token ever carries the
+	// write permit.
+	switch {
+	case members != nil && childScript == "":
+		return admitted{}, &refusal{ReasonParametersInvalid, "batch targets are for a script child alone, and this submission names no child script"}, nil
+	case members != nil && changeRequested:
+		return admitted{}, &refusal{ReasonParametersInvalid, "a batch script child reads, so it asks for no change"}, nil
+	}
 	// A child of the current half-open probe is part of the probe's own
 	// attempt, not a fresh one: holding it would hold the probe until its
 	// deadline. Every other child waits as a top task does. A permit-carrying
@@ -195,6 +213,13 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	}
 	if ref := profileParentRefusal(env, snap, prof, hk.kind, target); ref != nil {
 		return admitted{}, ref, nil
+	}
+	// Each member is held to the parent's scope as the first is: a member
+	// outside it would read a cluster the parent can't.
+	for _, m := range members {
+		if ref := profileParentRefusal(env, snap, prof, hk.kind, clusterScope(m)); ref != nil {
+			return admitted{}, ref, nil
+		}
 	}
 	ref, present, err := capability.RefFromAuthority(env.Authority)
 	if err != nil {
@@ -293,17 +318,29 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	// it, so a retry can carry another capability or another cluster under
 	// the same key: that is a cache miss, checked afresh, never the old
 	// permit stretched over an unchecked target.
-	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger, childScript: childScript, claims: claims}
+	asked := permit{ref: ref, target: target, cluster: cluster, members: members, trigger: trigger, childScript: childScript, claims: claims}
 	// changeRequested is read from this delivery every time, never cached
 	// with the permit: it is not the verifier's to answer, and a retry's
 	// newer submission says whether a change is asked for now.
-	adm := admitted{cluster: cluster, trigger: credentialTrigger(trigger), changeRequested: changeRequested, script: script}
+	adm := admitted{cluster: cluster, members: members, trigger: credentialTrigger(trigger), changeRequested: changeRequested, script: script}
 	d.mu.Lock()
 	p, cached := d.verified[hk]
 	d.mu.Unlock()
 	if cached && now.Sub(p.at) <= verifiedFor && p.covers(asked) {
 		adm.claims = credentialRunClaims(claims, p.answer.RunClaimsChecked)
 		return d.withChildScript(adm, childScript, p.answer)
+	}
+	if members != nil {
+		answer, why, err := d.verifyBatch(ctx, ref, prof.Name, tier, members, childScript, claims)
+		if why != nil || err != nil {
+			return admitted{}, why, err
+		}
+		asked.at, asked.answer = now, answer
+		adm.claims = credentialRunClaims(claims, answer.RunClaimsChecked)
+		d.mu.Lock()
+		d.verified[hk] = asked
+		d.mu.Unlock()
+		return d.withChildScript(adm, childScript, answer)
 	}
 	answer, err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger, childScript, claims)
 	if err != nil {
@@ -321,6 +358,40 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	d.verified[hk] = asked
 	d.mu.Unlock()
 	return d.withChildScript(adm, childScript, answer)
+}
+
+// verifyBatch asks the verifier about each member of a batch script child
+// (#9950) in turn, with the same ref, profile, tier, child script and run
+// claims, and no trigger (admission refuses a trigger beside a child
+// script): one question per member's cluster, the scope a single script
+// child on that cluster is asked about. Every member must be permitted with
+// its child script compared, or the whole task is refused, naming the
+// member: a batch is never admitted in part. The answer handed back is one
+// permitting answer whose RunClaimsChecked holds only when every member's
+// did, so a claim reaches the members' tokens only if each check compared
+// it.
+func (d *Dispatcher) verifyBatch(ctx context.Context, ref capability.Ref, profile, tier string, members []taskcred.Target, childScript string, claims capability.RunClaims) (capability.Response, *refusal, error) {
+	all := capability.Response{Allowed: true, RunClaimsChecked: true, ChildScriptChecked: true}
+	for i, m := range members {
+		scope := clusterScope(m)
+		answer, err := d.verifier.CheckProfileRun(ctx, ref, profile, capability.Tier(tier), scope, nil, childScript, claims)
+		if err != nil {
+			if ctx.Err() != nil {
+				return capability.Response{}, nil, errStopping
+			}
+			if errors.Is(err, ErrVerifierUnreachable) {
+				return capability.Response{}, nil, err
+			}
+			return capability.Response{}, &refusal{ReasonVerifierRefused, fmt.Sprintf("batch member %d (%s): %s", i+1, scope, capability.Reason(err))}, nil
+		}
+		if !answer.ChildScriptChecked {
+			// As withChildScript refuses a single script child an older
+			// verifier permitted unchecked, named here by member.
+			return capability.Response{}, &refusal{ReasonVerifierRefused, fmt.Sprintf("batch member %d (%s): the verifier did not compare the child script with the grant's", i+1, scope)}, nil
+		}
+		all.RunClaimsChecked = all.RunClaimsChecked && answer.RunClaimsChecked
+	}
+	return all, nil, nil
 }
 
 // withChildScript finishes a permitted admission for a script child: the
@@ -358,6 +429,11 @@ type admitted struct {
 	cluster         *taskcred.Target
 	trigger         *taskcred.Trigger
 	changeRequested bool
+	// members are a batch script child's member clusters (#9950), in the
+	// order its submission listed them, the first equal to cluster; nil for
+	// every other task. Each gets its own single-cluster credential-proxy
+	// token.
+	members []taskcred.Target
 	// script is the profile's entry for the trigger's script, resolved from
 	// the snapshot admission checked: what the confirm hands the worker.
 	script *lib.DispatchScript
@@ -440,6 +516,9 @@ type permit struct {
 	trigger     *capability.Trigger
 	childScript string
 	claims      capability.RunClaims
+	// members are the batch members the verifier was asked about, one
+	// question each, in order (#9950); nil for a task that is no batch.
+	members []taskcred.Target
 	// answer is the verifier's permitting answer; the reuse mints the
 	// claims and the child script only on its flags, as the first
 	// admission did.
@@ -447,10 +526,15 @@ type permit struct {
 }
 
 // covers says p was given for exactly what q asks: the same ref, the same
-// verifier target, the same cluster fields, the same trigger and the same
-// run claims.
+// verifier target, the same cluster fields, the same batch members in the
+// same order, the same trigger and the same run claims. A single target's
+// permit (no members) never covers a batch, nor a batch's a single target or
+// another batch, even one holding the same clusters in another order.
 func (p permit) covers(q permit) bool {
 	if p.ref != q.ref || p.target != q.target || (p.cluster == nil) != (q.cluster == nil) {
+		return false
+	}
+	if (p.members == nil) != (q.members == nil) || !slices.Equal(p.members, q.members) {
 		return false
 	}
 	if (p.trigger == nil) != (q.trigger == nil) || (p.trigger != nil && *p.trigger != *q.trigger) {
@@ -520,14 +604,62 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 		// the way in): no "/", so the scope is project/<id> and no other.
 		return capability.Scope(projectTargetForm + project), &taskcred.Target{Project: project}, changeRequested, ""
 	case hasProject && hasLocation && hasCluster:
-		return capability.Scope(fmt.Sprintf(clusterTargetForm, project, location, clusterName)),
-			&taskcred.Target{Project: project, Location: location, Cluster: clusterName}, changeRequested, ""
+		c := taskcred.Target{Project: project, Location: location, Cluster: clusterName}
+		return clusterScope(c), &c, changeRequested, ""
 	case hasProject || hasLocation || hasCluster:
 		return "", nil, false, "a cluster target needs all of project, location and cluster"
 	case namespace == "":
 		return "", nil, false, "the task names no cluster and the dispatcher has no namespace to scope it to"
 	}
 	return capability.Scope(namespaceTarget + namespace), nil, changeRequested, ""
+}
+
+// clusterScope is the verifier's target for cluster c: the one spelling of a
+// cluster scope, for a task's single cluster and for each batch member.
+func clusterScope(c taskcred.Target) capability.Scope {
+	return capability.Scope(fmt.Sprintf(clusterTargetForm, c.Project, c.Location, c.Cluster))
+}
+
+// taskBatch reads a batch script child's members (#9950) from the
+// submission's task parameters: nil and no detail for a task that names
+// none. A batch names 1 to lib.BatchTargetsMax full clusters, none twice,
+// and its first is the cluster the parameters name (cluster, from
+// taskTarget), so the task's single target stays its first member and the
+// batch never widens it. lib.TaskParametersOf holds the members to their
+// wire bounds already; this holds them again because the credentials are
+// minted from them. A non-empty bad is the parameters-invalid detail.
+func taskBatch(env *lib.Envelope, cluster *taskcred.Target) (members []taskcred.Target, bad string) {
+	var msg lib.Message
+	if err := json.Unmarshal(env.Payload, &msg); err != nil {
+		return nil, "the submission's message does not parse"
+	}
+	tp, _, err := lib.TaskParametersOf(msg.Parts)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if len(tp.Targets) == 0 {
+		return nil, ""
+	}
+	if len(tp.Targets) > lib.BatchTargetsMax {
+		return nil, fmt.Sprintf("a batch names %d clusters, at most %d", len(tp.Targets), lib.BatchTargetsMax)
+	}
+	if cluster == nil || !cluster.IsCluster() {
+		return nil, "a batch's parameters name no cluster for its first member"
+	}
+	members = make([]taskcred.Target, 0, len(tp.Targets))
+	for i, t := range tp.Targets {
+		m := taskcred.Target{Project: t.Project, Location: t.Location, Cluster: t.Cluster}
+		switch {
+		case m.Project == "" || !m.IsCluster():
+			return nil, fmt.Sprintf("batch member %d is not a full cluster: it needs all of project, location and cluster", i+1)
+		case slices.Contains(members, m):
+			return nil, fmt.Sprintf("batch member %d names cluster %s a second time", i+1, clusterScope(m))
+		case i == 0 && m != *cluster:
+			return nil, fmt.Sprintf("batch member 1 (%s) is not the cluster the task's parameters name (%s)", clusterScope(m), clusterScope(*cluster))
+		}
+		members = append(members, m)
+	}
+	return members, ""
 }
 
 // takesProjectTarget reports whether prof declares the project parameter and

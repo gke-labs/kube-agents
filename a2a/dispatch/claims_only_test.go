@@ -139,7 +139,7 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := tc.h()
 			h.profile, h.taskID = "tse", "task-1"
-			_, proxy, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+			_, proxy, _, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,7 +163,7 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 	h := holding{profile: "tse", taskID: "task-1", kind: lib.SubmitKindTop, tier: "read",
 		claims: runClaims{requester: req, interactive: true, scheduledRun: &taskcred.ScheduledRun{Origin: "user", Schedule: "kubeagents-system/nightly"}}}
 	logs := &syncBuffer{}
-	_, proxy, err := d.taskCredentials(slog.New(slog.NewTextHandler(logs, nil)), &h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+	_, proxy, _, err := d.taskCredentials(slog.New(slog.NewTextHandler(logs, nil)), &h, "tse-0", "uid-0", time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

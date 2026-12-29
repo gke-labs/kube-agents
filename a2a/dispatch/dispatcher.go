@@ -148,6 +148,11 @@ type holding struct {
 	// cluster is the cluster admission checked the task against, nil when
 	// it names none: the target of its credential-proxy token (#3889).
 	cluster *taskcred.Target
+	// members are a batch script child's member clusters (#9950), the
+	// first equal to cluster, nil for every other task: each gets a
+	// single-cluster credential-proxy token of its own, and the confirm
+	// carries them as ProxyTokens in place of ProxyToken.
+	members []taskcred.Target
 	// changeRequested is the submission's ChangeRequested: whether its
 	// credential-proxy token carries the vcs:proposal-create permit (#3993).
 	changeRequested bool
@@ -970,7 +975,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		return
 	}
 	d.offeringWaiting(hk)
-	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
+	h.cluster, h.members, h.changeRequested = adm.cluster, adm.members, adm.changeRequested
 	h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript
 	h.script = adm.script
 	h.repositoryReads = prof.RepositoryReads
@@ -1476,7 +1481,7 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 		confirm := lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: h.taskID, Script: h.script}
 		if d.mint != nil {
 			var err error
-			confirm.TaskCredential, confirm.ProxyToken, err = d.taskCredentials(log, h, pod, uid, deadline)
+			confirm.TaskCredential, confirm.ProxyToken, confirm.ProxyTokens, err = d.taskCredentials(log, h, pod, uid, deadline)
 			if err != nil {
 				log.Warn("task credentials not minted; withdrawing the offer", "pod", pod, "err", err)
 				giveUp(abandonNoCredential)
@@ -1545,9 +1550,16 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 // task runs on a Job of its own (#5646), and no permits claim at all
 // otherwise (#3993); the bus credential never carries one. Each is read back with the key's public
 // half before it is used, and only its jti is logged, never the token.
-func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid string, deadline time.Time) (natsToken, proxyToken string, err error) {
+//
+// A batch script child (#9950, h.members) gets no proxyToken: proxyTokens
+// carries one credential-proxy token per member in member order, each the
+// single-cluster child-script token a script child on that member alone
+// would get, so the proxy and the broker read nothing new. A worker that
+// reads only ProxyToken then runs no script. Any member's mint failing
+// fails the whole confirm, as a single mint failure does.
+func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid string, deadline time.Time) (natsToken, proxyToken string, proxyTokens []lib.DispatchProxyToken, err error) {
 	if now := d.pool.PodUID(h.profile, h.tier, pod); now != uid {
-		return "", "", fmt.Errorf("the pod's UID changed since the offer (%q, now %q)", uid, now)
+		return "", "", nil, fmt.Errorf("the pod's UID changed since the offer (%q, now %q)", uid, now)
 	}
 	now := d.now()
 	expires := deadline.Add(authcallout.TaskCredentialSkew)
@@ -1562,7 +1574,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 	mode := func(tier string) bool { return tier == h.tier && h.unattended }
 	natsToken, _, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, nil, runClaims{}, mode, now)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if repoReadTask(h) {
 		// A repository-read credential (#8290): a read-tier task of a
@@ -1580,7 +1592,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		rr.RepoRead = true
 		proxyToken, h.proxyJTI, err = d.mintOne(log, rr, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 	} else if claimsOnlyTurn(h) {
 		// A claims-only credential (#5624, Track 7): a person's own top-level
@@ -1597,7 +1609,12 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		}
 		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
+		}
+	} else if h.cluster != nil && h.members != nil {
+		proxyTokens, err = d.memberProxyTokens(log, h, base, mode, now)
+		if err != nil {
+			return "", "", nil, err
 		}
 	} else if h.cluster != nil {
 		proxy := base
@@ -1622,7 +1639,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		}
 		proxyToken, h.proxyJTI, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, mode, now)
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 	} else if h.trigger != nil && h.trigger.Origin == taskcred.TriggerOriginBuiltin && h.unattended {
 		// A report credential (#5619): an unattended task a built-in trigger
@@ -1634,7 +1651,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// resource of that mode that names no cluster (#9769).
 		proxyToken, h.proxyJTI, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, mode, now)
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 	} else if h.trigger != nil {
 		// Admission checked the trigger, but a grant binds one only at an
@@ -1644,13 +1661,47 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// nothing.
 		log.Warn("trigger dropped: the task names no cluster and is not a built-in trigger at an unattended-mode tier, so no credential-proxy token carries it", "pod", pod)
 	}
-	if proxyToken == "" && h.claims.any() {
+	if proxyToken == "" && proxyTokens == nil && h.claims.any() {
 		// Only the credential-proxy token carries the run claims, and this
 		// task gets none. Named by field, never by value: a requester's
 		// subject is a person's pseudonym.
 		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "pod", pod)
 	}
-	return natsToken, proxyToken, nil
+	return natsToken, proxyToken, proxyTokens, nil
+}
+
+// memberProxyTokens mints a batch script child's credential-proxy tokens
+// (#9950): one per member, in member order, each exactly the token a script
+// child on that one cluster gets (base, the member as its only target, the
+// checked trigger and run claims, and the child script only on a Job's pod,
+// where admission puts a script child). Never a write permit: admission
+// refuses a batch that asks for a change. h.proxyJTI, which the task's span
+// reads, is the first member's jti; mintOne logs every member's, never a
+// token. One member's mint failing fails them all, so a confirm never
+// carries part of a batch.
+func (d *Dispatcher) memberProxyTokens(log *slog.Logger, h *holding, base taskcred.Claims, mode taskcred.UnattendedMode, now time.Time) ([]lib.DispatchProxyToken, error) {
+	proxy := base
+	if h.childScript != "" {
+		if h.onJob {
+			proxy.ChildScript = h.childScript
+		} else {
+			log.Error("a batch script child reached a pool pod; minting no child script")
+		}
+	}
+	out := make([]lib.DispatchProxyToken, 0, len(h.members))
+	var firstJTI string
+	for i, m := range h.members {
+		token, jti, err := d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, &m, h.trigger, h.claims, mode, now)
+		if err != nil {
+			return nil, fmt.Errorf("batch member %d: %w", i+1, err)
+		}
+		if i == 0 {
+			firstJTI = jti
+		}
+		out = append(out, lib.DispatchProxyToken{Project: m.Project, Location: m.Location, Cluster: m.Cluster, Token: token})
+	}
+	h.proxyJTI = firstJTI
+	return out, nil
 }
 
 // repoReadTask reports whether h gets a repository-read credential-proxy
