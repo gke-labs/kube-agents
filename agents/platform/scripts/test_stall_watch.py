@@ -22,7 +22,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -4075,6 +4075,20 @@ class RunRecord(ResolvedScope):
         alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=after_good)
         self.assertEqual((seeded, alerted), (set(), {"storefront"}), "a failure after a good run is no first run")
 
+    def test_a_run_that_failed_its_sweep_leaves_the_first_good_run_to_seed(self):
+        cutover = "2026-10-02T12:20:00+00:00"
+        os.environ["KA_PARAM_DRY_RUN"] = ""
+        os.environ[stall_watch.CUTOVER_PARAM_ENV] = cutover
+        project = os.environ.get(stall_watch.MANAGEMENT_PROJECT_PARAM_ENV)
+        os.environ[stall_watch.MANAGEMENT_PROJECT_PARAM_ENV] = ""
+        store = FakeHelperState()
+        self.run_script(store, self.seed_rows({"storefront": 2 * 86400}), now="2026-10-02T12:25:00+00:00")
+        [failed] = store.saves
+        self.assertIsNotNone(failed["failure"], "a sweep of nothing is no good run")
+        os.environ[stall_watch.MANAGEMENT_PROJECT_PARAM_ENV] = project or ""
+        alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=FakeHelperState(failure=failed["failure"]))
+        self.assertEqual((seeded, alerted), ({"storefront"}, set()), "the first good run still seeds")
+
     def test_only_a_stream_with_no_good_run_seeds(self):
         cutover = "2026-10-02T12:20:00+00:00"
         alerted, seeded, _ = self.live_first_run({"storefront": 2 * 86400}, cutover, store=FakeHelperState(stall_watch.empty_state()))
@@ -4484,10 +4498,45 @@ class RunRecord(ResolvedScope):
         before = dict(os.environ)
         store = FakeHelperState()
         out, _, fake = self.run_script(store, {})
-        self.assertIn("no GCP project", out)
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="RuntimeError") + "\n")
+        self.assertIn("no GCP project", store.saves[0]["failure"]["detail"])
         self.assertFalse([argv for argv, _, _ in fake.calls if argv[:3] == ["gcloud", "config", "get-value"]])
         self.assertEqual(dict(os.environ), before)
         self.assertFalse(stall_watch._record_mode)
+
+    def test_a_sweep_that_fails_for_any_reason_fails_the_run_at_its_stage(self):
+        # Not stored as the Hermes path's sweep_error in a good run: that
+        # would say ok, print the recovered line after a failure, and spend
+        # the stream's first good run.
+        project = os.environ.get(stall_watch.MANAGEMENT_PROJECT_PARAM_ENV) or ""
+        os.environ[stall_watch.MANAGEMENT_PROJECT_PARAM_ENV] = ""
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, {})
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="RuntimeError") + "\n")
+        [save] = store.saves
+        self.assertEqual(save["failure"]["stage"], stall_watch.RUN_RECORD_STAGE_TICK)
+        self.assertIsNone(save["summary"], "nothing saved as a good run")
+        # Standing after another failure: silent, never the recovered line.
+        standing = FakeHelperState({}, failure=save["failure"])
+        out, _, _ = self.run_script(standing, {})
+        self.assertEqual(out, stall_watch.RUN_RECORD_SILENT + "\n")
+        self.assertIsNotNone(standing.saves[0]["failure"])
+        other = FakeHelperState({}, failure={"stage": "delegate-unavailable", "error_class": "DelegateUnavailable"})
+        out, _, _ = self.run_script(other, {})
+        self.assertNotIn(stall_watch.RUN_RECORD_RECOVERED_LINE, out)
+        # A hand dry run saves no record, so it prints the detail on stderr.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out, _, _ = self.run_script(FakeHelperState(), {}, argv=["--dry-run"])
+        self.assertEqual(out, stall_watch.RUN_RECORD_FAILED_LINE.format(error_class="RuntimeError") + "\n")
+        self.assertIn("no GCP project", err.getvalue())
+        # Any other sweep error, with the project set, the same.
+        self.assertTrue(project)
+        os.environ[stall_watch.MANAGEMENT_PROJECT_PARAM_ENV] = project
+        with patch.object(stall_watch, "sweep_fleet", side_effect=ValueError("a sweep bug")):
+            crashed = FakeHelperState()
+            self.run_script(crashed, {})
+        self.assertEqual(crashed.saves[0]["failure"]["error_class"], "ValueError")
 
     def test_a_crash_is_announced_once_and_its_recovery_said(self):
         store = FakeHelperState()
@@ -4901,6 +4950,25 @@ class ChildPartSize(unittest.TestCase):
         self.assertTrue(got.failed)
         self.assertIn("over the child output cap", next(iter(got.unreadable.values())))
         self.assertIsNone(got.namespaces)
+
+    def test_a_first_namespace_over_the_cap_alone_fails_the_cluster_with_its_rows_held(self):
+        part = self.part(["a", "b"], rows=1)
+        [key] = part.rows
+        part.rows[key]["detail"] = "x" * stall_watch.CHILD_PART_MAX_BYTES
+        got = self.back(stall_watch.fit_child_part(part))
+        self.assertTrue(got.failed, "a part that keeps no namespace read nothing")
+        self.assertIn("over the child output cap", next(iter(got.unreadable.values())))
+        self.assertIsNone(got.namespaces)
+        sweep = self.sweep_of(got)
+        self.assertNotIn(self.CID, sweep.read_clusters)
+        self.assertIn(self.CID, sweep.failed_clusters)
+        self.assertEqual(sweep.verdict({"cluster": self.CID, "namespace": "a"}), stall_watch.UNKNOWN, "its rows are held")
+        # One namespace that fits on its own is kept, cut at the next.
+        small = self.part(["a", "b"], rows=2)
+        small.rows[sorted(small.rows, key=lambda k: small.rows[k]["namespace"])[1]]["detail"] = "x" * stall_watch.CHILD_PART_MAX_BYTES
+        got = self.back(stall_watch.fit_child_part(small))
+        self.assertFalse(got.failed)
+        self.assertEqual((got.cut, got.cut_namespace, got.read_scopes), (True, "b", {stall_watch.scope_key(self.CID, "a")}))
 
     def test_the_child_prints_its_part_fitted(self):
         big = self.part([self.name(i) for i in range(1000)])

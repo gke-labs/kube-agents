@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1026,6 +1027,197 @@ func TestAScriptsBoundIsItsTimeoutWithinTheTasksDeadline(t *testing.T) {
 			t.Errorf("%s: bound %v, refusal %q; want it refused for the deadline", name, boundOf(sr), why)
 		}
 	}
+}
+
+// A script is told when the worker will kill it, as KA_SCRIPT_DEADLINE: the start plus the
+// bound prepareScript chose, the smaller of its own timeout and what is left of the task's
+// deadline, in whole unix seconds.
+func TestAScriptIsToldTheDeadlineItsBoundSets(t *testing.T) {
+	kp, pub := signingKey(t)
+	root, check := scriptRoot(t)
+	writeScript(t, filepath.Join(root, "watch.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	w := &profileWorker{cfg: Config{PodName: pwPod}, pw: ProfileWorkerConfig{OneShot: true, TaskSigningKeys: pub, scriptCheck: check}}
+	heldFor := func(timeoutSeconds int) *held {
+		return &held{offer: lib.DispatchMessage{TaskID: "t1"}, origin: profileSubmission(t, "t1", "x", nil),
+			proxyToken: mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy),
+			script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "watch.sh", TimeoutSeconds: timeoutSeconds}}
+	}
+	for name, tc := range map[string]struct {
+		timeoutSeconds int
+		taskDeadline   time.Duration
+		want           time.Duration
+	}{
+		"the script's timeout, inside the task's deadline": {120, time.Hour, 120 * time.Second},
+		"the task's deadline, inside the script's timeout": {3600, 300 * time.Second, 300 * time.Second},
+	} {
+		// Taken before prepareScript: where the task's deadline is the tighter
+		// limit, the stamped deadline is prepareScript's time plus it.
+		before := time.Now()
+		sr, why := w.prepareScript(heldFor(tc.timeoutSeconds), tc.taskDeadline)
+		if why != "" || sr == nil {
+			t.Fatalf("%s: refused: %q", name, why)
+		}
+		// env itself prints what the script was given.
+		sr.path = "/usr/bin/env"
+		res := execScript(context.Background(), sr, scriptSignals{})
+		after := time.Now()
+		if res.exitCode != 0 || res.startErr != nil {
+			t.Fatalf("%s: env: exit %d, %v", name, res.exitCode, res.startErr)
+		}
+		got, ok := scriptDeadlineIn(res.stdout)
+		if !ok {
+			t.Fatalf("%s: no %s in the script's environment: %q", name, scriptDeadlineEnv, res.stdout)
+		}
+		if lo, hi := before.Add(tc.want).Unix(), after.Add(tc.want).Unix(); got < lo || got > hi {
+			t.Errorf("%s: %s=%d; want the start plus %s, in [%d, %d]", name, scriptDeadlineEnv, got, tc.want, lo, hi)
+		}
+	}
+}
+
+// The deadline is floored to a whole second, never rounded up past the kill, and adding it
+// leaves the run's own environment as it was.
+func TestTheScriptDeadlineIsFlooredAndAddedToACopy(t *testing.T) {
+	now := time.Unix(1000, 900_000_000) // 1000.9 s
+	env := make([]string, 1, 4)
+	env[0] = "PATH=/usr/bin:/bin"
+	got := withScriptDeadline(env, now, 2*time.Second)
+	if want := []string{"PATH=/usr/bin:/bin", scriptDeadlineEnv + "=1002"}; !slices.Equal(got, want) {
+		t.Errorf("env %q; want %q (1000.9 s plus 2 s, floored)", got, want)
+	}
+	if spare := env[:cap(env)]; spare[1] != "" {
+		t.Errorf("the run's own environment was written past its length: %q", spare)
+	}
+	if got := withScriptDeadline(nil, now, 0); len(got) != 1 || got[0] != scriptDeadlineEnv+"=1000" {
+		t.Errorf("an empty environment gave %q; want only the deadline", got)
+	}
+}
+
+// A script killed at its bound was told a deadline no later than the kill.
+func TestAScriptKilledAtItsBoundWasToldADeadlineBeforeTheKill(t *testing.T) {
+	root, _ := scriptRoot(t)
+	p := filepath.Join(root, "slow.sh")
+	writeScript(t, p, "#!/bin/sh\necho \"$KA_SCRIPT_DEADLINE\"\nsleep 30\n", 0o755)
+	res := execScript(context.Background(), &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: 3 * time.Second}, scriptSignals{})
+	killedBy := time.Now().Unix()
+	if !res.timedOut {
+		t.Fatalf("the script wasn't killed at its bound: %+v", res)
+	}
+	told, err := strconv.ParseInt(strings.TrimSpace(res.stdout), 10, 64)
+	if err != nil {
+		t.Fatalf("the script printed %q, not a deadline: %v", res.stdout, err)
+	}
+	if told > killedBy {
+		t.Errorf("told %d, but killed by %d", told, killedBy)
+	}
+}
+
+// A script that starts some time after it was prepared, where the task's deadline is the
+// tighter of its two limits, is told and killed at that deadline, not at its start plus the
+// bound prepareScript measured: setup time between the two never pushes either past the task's
+// deadline.
+func TestASlowStartingScriptIsStillToldTheTasksDeadline(t *testing.T) {
+	kp, pub := signingKey(t)
+	root, check := scriptRoot(t)
+	writeScript(t, filepath.Join(root, "watch.sh"), "#!/bin/sh\necho ok\n", 0o755)
+	w := &profileWorker{cfg: Config{PodName: pwPod}, pw: ProfileWorkerConfig{OneShot: true, TaskSigningKeys: pub, scriptCheck: check}}
+	h := &held{offer: lib.DispatchMessage{TaskID: "t1"}, origin: profileSubmission(t, "t1", "x", nil),
+		proxyToken: mintProxy(t, kp, "t1", pwPod, "stall-watch", taskcred.AudienceCredentialProxy),
+		script:     &lib.DispatchScript{Name: "stall-watch", Path: lib.ScriptRoot + "watch.sh", TimeoutSeconds: 600}}
+	prepared := time.Now()
+	sr, why := w.prepareScript(h, 10*time.Second)
+	if why != "" || sr == nil {
+		t.Fatalf("refused: %q", why)
+	}
+	time.Sleep(3 * time.Second) // the run's setup, between prepareScript and the start
+	sr.path = "/usr/bin/env"
+	res := execScript(context.Background(), sr, scriptSignals{})
+	got, ok := scriptDeadlineIn(res.stdout)
+	if !ok {
+		t.Fatalf("no %s in the script's environment: %q", scriptDeadlineEnv, res.stdout)
+	}
+	if limit := prepared.Add(10 * time.Second).Add(time.Second).Unix(); got > limit {
+		t.Errorf("%s=%d is past the task's deadline (%d): it was measured from the start, not the end", scriptDeadlineEnv, got, limit)
+	}
+	// And the kill follows it: a script that would outlive the task's deadline is cut there.
+	p := filepath.Join(root, "slow.sh")
+	writeScript(t, p, "#!/bin/sh\nsleep 60\n", 0o755)
+	slow := &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: 2 * time.Minute, end: time.Now().Add(5 * time.Second)}
+	began := time.Now()
+	r := execScript(context.Background(), slow, scriptSignals{})
+	if r.notStarted {
+		t.Fatalf("the run missed its 5s window before starting: %+v", r)
+	}
+	if !r.timedOut {
+		t.Fatalf("a script past the task's deadline wasn't killed at its bound: %+v", r)
+	}
+	if took := time.Since(began); took > 40*time.Second {
+		t.Errorf("killed after %s: the timer ran to the script's own timeout, not the task's deadline", took)
+	}
+	// Its reason names the bound it was held to, in whole seconds, and that the task's deadline
+	// cut it; not the two minutes its timeoutSeconds gave.
+	if r.bound <= 0 || r.bound > 5*time.Second {
+		t.Errorf("held to %s; want the task deadline's cut of at most 5s", r.bound)
+	}
+	if why := scriptTimeoutReason("slow", slow.timeout, r); strings.Contains(why, "2m0s") || !strings.Contains(why, "cut to the task's deadline") || strings.Contains(why, ".") {
+		t.Errorf("reason %q; want the bound it was held to, whole seconds, cut to the task's deadline", why)
+	}
+	if why := scriptTimeoutReason("slow", time.Minute, scriptResult{timedOut: true, bound: time.Minute}); why != "reason: script-timeout - script slow ran past its 1m0s bound" {
+		t.Errorf("a run held to its own timeout: reason %q", why)
+	}
+}
+
+// The delegate's reserve falls inside the bound the kill timer uses, however tight the task's
+// deadline: reserve-length before that bound's end, never before the end of timeoutSeconds.
+func TestTheDelegateReserveFallsInsideATightTaskDeadline(t *testing.T) {
+	start := time.Unix(10_000, 0)
+	tight := &scriptRun{timeout: 10 * time.Minute, end: start.Add(time.Minute)}
+	if got, want := scriptDelegateReserveAt(tight, start), start.Add(time.Minute-childWaitReserve(time.Minute)); !got.Equal(want) {
+		t.Errorf("reserve at %s; want %s, inside the task's deadline", got.Sub(start), want.Sub(start))
+	}
+	loose := &scriptRun{timeout: 10 * time.Minute, end: start.Add(time.Hour)}
+	if got, want := scriptDelegateReserveAt(loose, start), start.Add(10*time.Minute-childWaitReserve(10*time.Minute)); !got.Equal(want) {
+		t.Errorf("reserve at %s; want %s, from timeoutSeconds", got.Sub(start), want.Sub(start))
+	}
+}
+
+// A run whose task deadline ran out during its setup doesn't start the script at all.
+func TestAScriptWhoseDeadlinePassedDuringSetupDoesNotStart(t *testing.T) {
+	root, _ := scriptRoot(t)
+	marker := filepath.Join(root, "ran")
+	p := filepath.Join(root, "late.sh")
+	writeScript(t, p, "#!/bin/sh\ntouch "+marker+"\n", 0o755)
+	r := execScript(context.Background(), &scriptRun{name: "late", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(-time.Second)}, scriptSignals{})
+	if !r.timedOut {
+		t.Errorf("result %+v; want it timed out", r)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the script ran after its task's deadline had passed")
+	}
+	if why := scriptTimeoutReason("late", time.Minute, r); !strings.Contains(why, "passed before script late could start") {
+		t.Errorf("reason %q; want it to say the script never started", why)
+	}
+	// A SIGTERM during the setup is still an eviction, not a timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ev := execScript(ctx, &scriptRun{name: "late", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Minute, end: time.Now().Add(-time.Second)}, scriptSignals{})
+	if !ev.stopped || ev.timedOut {
+		t.Errorf("result %+v; want it stopped, not timed out", ev)
+	}
+}
+
+// scriptDeadlineIn is KA_SCRIPT_DEADLINE's value in env's output, if there is exactly one.
+func scriptDeadlineIn(out string) (int64, bool) {
+	var vals []string
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, scriptDeadlineEnv+"="); ok {
+			vals = append(vals, v)
+		}
+	}
+	if len(vals) != 1 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(vals[0], 10, 64)
+	return n, err == nil
 }
 
 // boundOf is a prepared run's bound, or nil for none: what a failure prints, not the run's

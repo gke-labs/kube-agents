@@ -504,18 +504,43 @@ func signRaw(t *testing.T, kp nkeys.KeyPair, alg, payload string) string {
 }
 
 // A genuine v1 credential, signed the v1 way by a trusted key, so its
-// signature verifies: refused for its header alone.
+// signature verifies: refused for its header alone. jwt/v2 v2.9+ picks v1
+// verification only when the payload's nats.version is <= 1 (otherwise the
+// legacy "ed25519" header verifies as v2 over header.payload), so test both.
 func TestARealV1CredentialIsRefused(t *testing.T) {
 	kp, pub := signingKey(t)
 	now := time.Now()
 	parts := strings.Split(mint(t, kp, validClaims(now)), ".")
 	raw, _ := base64.RawURLEncoding.DecodeString(parts[1])
-	v1 := signRaw(t, kp, jwt.AlgorithmNkeyOld, string(raw))
+
+	v1Payload := strings.Replace(string(raw), `"version":2`, `"version":1`, 1)
+	if v1Payload == string(raw) {
+		t.Fatal("the minted payload did not carry version 2")
+	}
+	v1 := signRaw(t, kp, jwt.AlgorithmNkeyOld, v1Payload)
 	if _, err := jwt.DecodeGeneric(v1); err != nil {
 		t.Fatalf("the hand-made v1 token is not a valid v1 JWT, so this test proves nothing: %v", err)
 	}
 	if _, err := Verify(v1, []string{pub}, AudienceNATS, now, testLifetime, testSkew); err == nil || !strings.Contains(err.Error(), "header") {
 		t.Errorf("a validly signed v1 credential: %v, want a header refusal", err)
+	}
+
+	// jwt/v2 v2.9+ also accepts the legacy "ed25519" header on a v2 payload
+	// when signed over header.payload. Only checkHeader stands between this
+	// token and acceptance.
+	head, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkeyOld})
+	h := base64.RawURLEncoding.EncodeToString(head)
+	p := parts[1]
+	sig, err := kp.Sign([]byte(h + "." + p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyAlgV2 := h + "." + p + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if _, err := jwt.DecodeGeneric(legacyAlgV2); err != nil {
+		t.Fatalf("the hand-made legacy-alg v2 token did not decode, so this check proves nothing: %v", err)
+	}
+	if _, err := Verify(legacyAlgV2, []string{pub}, AudienceNATS, now, testLifetime, testSkew); err == nil || !strings.Contains(err.Error(), "header") {
+		t.Errorf("a validly signed v2 credential with legacy ed25519 header: %v, want a header refusal", err)
 	}
 }
 

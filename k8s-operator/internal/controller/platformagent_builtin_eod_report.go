@@ -23,7 +23,8 @@ import (
 // The weekday recap as a helpers script row (#10605): the Hermes job
 // eod-event-watcher-daily-report's replacement. It ships as a canary beside the unchanged
 // Hermes job, as sa-role-watch-canary does: its result is delivered locally and it carries
-// dry_run, so it keeps its recap and posts nothing.
+// dry_run, so it posts nothing and records its recap only on its own report-store stream,
+// as a ring entry and latest marked shadow.
 //
 // A run of the eod-event-watcher-daily-report script on the helpers profile is the one task
 // the credential broker gives the recap's events read (credential_proxy.report_eod_report_permits),
