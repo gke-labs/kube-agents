@@ -10,6 +10,8 @@ import (
 
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"github.com/gke-labs/kube-agents/a2a/internal/envtestguard"
 )
 
 // How the envtest suite starts its API server, and why it does not call
@@ -106,6 +108,7 @@ func startEnvtestFrom(t *testing.T, newEnv func(attempt int) *envtest.Environmen
 	var lastStderr string
 	for attempt := range envtestStartAttempts {
 		env := newEnv(attempt)
+		envtestguard.Wrap(env)
 		if env.ControlPlane.Etcd == nil {
 			env.ControlPlane.Etcd = &envtest.Etcd{}
 		}
@@ -152,6 +155,7 @@ func TestLiveAnEnvtestStartSurvivesATakenEtcdPort(t *testing.T) {
 		URL: &url.URL{Scheme: etcdClientScheme, Host: taken.Addr().String()},
 	}
 	keepEtcdStderr(blocked.ControlPlane.Etcd, blockedStderr)
+	envtestguard.Wrap(blocked)
 	_, err = blocked.Start()
 	blockedDataDir := blocked.ControlPlane.Etcd.DataDir
 	stopFailedEnvtest(blocked, "")

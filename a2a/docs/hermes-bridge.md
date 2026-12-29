@@ -550,7 +550,9 @@ a click on an incident option whose button carries the mark of a card held to it
 the thread, or when the gateway can tie the click to no report (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). A click through the inject door names the clicked message in its request, and the door
 sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
 route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
-planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
+planted is kept in memory alone and never stored, unless the plant asked to be durable: that one is also stored at the thread address of its
+inject thread conversation (`inject:thread/<id>`, stored at `(key, key)`, so its chat id keeps the `inject:` prefix), and only there
+(`docs/designs/spec-chatops-gateway.md`, the plant route). Then, with no relayed part (the post was one
 the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
 gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports

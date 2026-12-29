@@ -543,6 +543,9 @@ type Gateway struct {
 	// of TASKS (lib.Client.TasksGetEvents).
 	runSteps       runStepsWrites
 	runStepsEvents func(ctx context.Context, addressee, taskID string) (*lib.Task, []*lib.Envelope, error)
+	// runStepsReadWarned holds each run steps bucket a failed read has
+	// been logged at Warn for (runStepsReadLevel).
+	runStepsReadWarned sync.Map
 	// reportIncidents keeps each posted report against the thread it
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
@@ -4627,7 +4630,7 @@ func (g *Gateway) mintSession(ctx context.Context, msg InboundMessage) (*Session
 		return nil, fmt.Errorf("lost the mint race but cannot read the winner: %w", gerr)
 	}
 	if winner == nil {
-		return nil, errors.New("lost the mint race but winner record not found")
+		return nil, errors.New("lost the mint race but no record for this conversation could be read")
 	}
 	return winner, nil
 }
