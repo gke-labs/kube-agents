@@ -24,22 +24,25 @@ id back with ``/v1/triage-gate/{row}/started``. The store records that on the al
 watcher handed back with ``/legacy``, or that the store's 15-minute expiry took back from a watcher
 that never reported a start, reads ``legacy``, and a row ``/inject`` wrote has no route.
 
-This passes when every admitted row for the namespace's pods reads ``watcher`` with a task id.
+This passes when every admitted row graded (below) reads ``watcher`` with a task id.
 A row with no route or ``legacy`` is a fail naming it: the alert was triaged the old way.
 
 The switch is read first, from the Deployment's spec rather than a shell in the pod. Off, or
 set indirectly, is an error: the case grades the watcher's route, which an install with the
 switch off does not have, and that is the install's configuration rather than a red.
 
-Rows are joined to this run's pods by ``object_uid``, read from the cluster, as
-``triage_starts`` does: the stack creates the namespace on apply and deletes it on destroy, so a
-repetition's pods have UIDs of their own.
+The rows graded are every row in the namespace written since the namespace was created, plus
+the rows of the pods in it now (joined by ``object_uid``). The stack creates the namespace on
+apply and deletes it on destroy, so an earlier repetition's rows predate it and stay out. A pod
+replaced mid-run keeps its rows in: grading only the live pods would let a replacement's start
+hide the first alert's old-way triage, a pass that should be a fail.
 """
 
 import json
 import os
 import shlex
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Literal
 
 from devops_bench.verification.base import VERIFIERS, VerificationStatus
@@ -79,8 +82,8 @@ SWITCH_INDIRECT = "indirect"
 # gate), or a sqlite failure, is printed as an error rather than raised.
 _READ_SCRIPT = """
 import json, os, sqlite3, sys
-kv_db, sentinel, namespace = sys.argv[1:4]
-uids = sys.argv[4:]
+kv_db, sentinel, namespace, since = sys.argv[1:5]
+uids = sys.argv[5:]
 HANDED_BACK = "handed_back"
 kv_db = os.environ.get("SESSION_KV_DB_PATH") or kv_db
 COLUMNS = ("id", "object_uid", "workload", "reason", "notified", "delivery_error", "session_id",
@@ -99,21 +102,22 @@ try:
     # gate_record is read for its handed_back flag alone; nothing else in it leaves the pod.
     gated = "gate_record" in have
     select = COLUMNS + (("gate_record",) if gated else ())
-    if uids:
-        for row in kv.execute(
-                "SELECT " + ", ".join(select) + " FROM intercepted_events"
-                " WHERE namespace = ? AND object_uid IN (%s) ORDER BY id" % ",".join("?" for _ in uids),
-                [namespace] + uids):
-            rec = dict(zip(COLUMNS, row))
-            handed_back = False
-            if gated and row[-1]:
-                try:
-                    record = json.loads(row[-1])
-                    handed_back = isinstance(record, dict) and record.get(HANDED_BACK) is True
-                except ValueError:
-                    pass
-            rec[HANDED_BACK] = handed_back
-            out["rows"].append(rec)
+    # created_at is the store's CURRENT_TIMESTAMP, "YYYY-MM-DD HH:MM:SS" in UTC, as since is.
+    for row in kv.execute(
+            "SELECT " + ", ".join(select) + " FROM intercepted_events"
+            " WHERE namespace = ? AND (created_at >= ? OR object_uid IN (%s)) ORDER BY id"
+            % ",".join("?" for _ in uids),
+            [namespace, since] + uids):
+        rec = dict(zip(COLUMNS, row))
+        handed_back = False
+        if gated and row[-1]:
+            try:
+                record = json.loads(row[-1])
+                handed_back = isinstance(record, dict) and record.get(HANDED_BACK) is True
+            except ValueError:
+                pass
+        rec[HANDED_BACK] = handed_back
+        out["rows"].append(rec)
 except (OSError, LookupError, sqlite3.Error) as exc:
     out["error"] = str(exc)
 print(sentinel + json.dumps(out))
@@ -148,10 +152,40 @@ def read_switch(timeout: float) -> str | None:
     return SWITCH_INDIRECT if indirect.strip() else value
 
 
-def read_command(namespace: str, uids: list[str]) -> str:
+def read_namespace_created(namespace: str, timeout: float) -> str | None:
+    """When ``namespace`` was created, as the store writes ``created_at`` ("YYYY-MM-DD HH:MM:SS",
+    UTC), or ``None`` if it could not be read. The two clocks differ (the API server's, the agent
+    node's), but a run's alert comes minutes after its namespace, once the planted pod has backed
+    off and settled, so seconds of skew cannot move a run's row before it."""
+    proc = _kubectl(
+        [
+            "kubectl",
+            "get",
+            "namespace",
+            namespace,
+            "-o",
+            "jsonpath={.metadata.creationTimestamp}",
+        ],
+        timeout,
+    )
+    if proc is None or proc.returncode != 0:
+        return None
+    return store_time(proc.stdout.strip())
+
+
+def store_time(rfc3339: str) -> str | None:
+    """An API server timestamp ("2026-01-02T03:04:05Z") in the store's form, or ``None``."""
+    try:
+        when = datetime.strptime(rfc3339, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return when.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def read_command(namespace: str, since: str, uids: list[str]) -> str:
     """The ``sh -c`` line that runs the read in the agent container."""
     args = " ".join(
-        shlex.quote(a) for a in [SESSION_KV_DB, ROUTE_READ, namespace, *uids]
+        shlex.quote(a) for a in [SESSION_KV_DB, ROUTE_READ, namespace, since, *uids]
     )
     return (
         f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
@@ -160,10 +194,15 @@ def read_command(namespace: str, uids: list[str]) -> str:
 
 
 def read_routes(
-    shell: Callable[[str, float], str], namespace: str, uids: list[str], timeout: float
+    shell: Callable[[str, float], str],
+    namespace: str,
+    since: str,
+    uids: list[str],
+    timeout: float,
 ) -> dict[str, Any] | None:
-    """The ledger rows for ``uids`` with their routes, or ``None`` if the read did not run."""
-    reply = shell(read_command(namespace, uids), timeout)
+    """The ledger rows in ``namespace`` written at or after ``since`` or for ``uids``, with their
+    routes, or ``None`` if the read did not run."""
+    reply = shell(read_command(namespace, since, uids), timeout)
     marker = reply.rfind(ROUTE_READ)
     if marker < 0:
         return None
@@ -333,7 +372,16 @@ class TriageRouteVerifier(_OnboardingPollVerifier):
                 f"the pods in {self.namespace} could not be listed (kubectl get pods failed)",
                 None,
             )
-        read = read_routes(agent_shell, self.namespace, sorted(pods), read_timeout)
+        since = read_namespace_created(self.namespace, read_timeout)
+        if since is None:
+            return (
+                "error",
+                f"when {self.namespace} was created could not be read (kubectl get namespace failed)",
+                None,
+            )
+        read = read_routes(
+            agent_shell, self.namespace, since, sorted(pods), read_timeout
+        )
         if read is None:
             return (
                 "error",
