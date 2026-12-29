@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1438,7 +1439,12 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 		}
 	})
 
-	t.Run("a probe whose follow-up write fails leaves a cap that does not engage", func(t *testing.T) {
+	// A hold for a CRD that prunes the cap marks an install on the session
+	// route (or a wide switch): it begins only on a pass whose fit stores a
+	// cap, which a refused switch never does, and every released operator
+	// before this one wrote it only for an install main keeps on the session
+	// route. So its probe fits it as on the route, as main does.
+	t.Run("a probe whose follow-up write fails leaves the fitted cap, which engages as on main", func(t *testing.T) {
 		agent := sessionRouteTestAgent()
 		setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
 		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapPrunedReason, sessionCapPrunedMessage))
@@ -1454,22 +1460,22 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 		r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tasksAt(110)}
 		r.resolveA2ASessionCap(ctx, storedCapAgent(t, cl, agent), nil)
 		left := storedCapAgent(t, cl, agent)
-		if left.Status.EffectiveSessionCap == nil || *left.Status.EffectiveSessionCap != 0 {
-			t.Fatalf("the probe left cap %v, want 0", left.Status.EffectiveSessionCap)
+		if left.Status.EffectiveSessionCap == nil || *left.Status.EffectiveSessionCap != 4 {
+			t.Fatalf("the probe left cap %v, want the fitted 4", left.Status.EffectiveSessionCap)
 		}
-		// The next pass, writes working again, is still a refused switch.
+		// The next pass, writes working again, is on the session route at it.
 		r.Client = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(left.DeepCopy()).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
 		r.sessionCapPruned.Clear()
 		r.sessionCapReadings.Clear()
 		stored := storedCapAgent(t, r.Client, left)
 		r.resolveA2ASessionCap(ctx, stored, nil)
-		if c := meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType); resolveA2ADefaultRoute(stored) != agentv1alpha1.DefaultRoutePlatform ||
-			c == nil || c.Reason != sessionCapRefusedReason {
-			t.Errorf("the pass after a stray probe: route %q, condition %+v; want platform, %s", resolveA2ADefaultRoute(stored), c, sessionCapRefusedReason)
+		if c := meta.FindStatusCondition(stored.Status.Conditions, sessionCapFittedConditionType); resolveA2ADefaultRoute(stored) != agentv1alpha1.DefaultRouteSession ||
+			c == nil || c.Reason != sessionCapNarrowReason {
+			t.Errorf("the pass after the probe: route %q, condition %+v; want session, %s", resolveA2ADefaultRoute(stored), c, sessionCapNarrowReason)
 		}
 	})
 
-	t.Run("a refusal under a CRD that pruned the cap probes without engaging", func(t *testing.T) {
+	t.Run("a hold under a CRD that pruned the cap is fitted as on the route once the CRD keeps it", func(t *testing.T) {
 		agent := sessionRouteTestAgent()
 		setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
 		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapPrunedReason, sessionCapPrunedMessage))
@@ -1479,10 +1485,10 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 		r.resolveA2ASessionCap(ctx, pass, nil)
 		got := storedCapAgent(t, cl, agent)
 		c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType)
-		if got.Status.EffectiveSessionCap != nil || c == nil || c.Reason != sessionCapRefusedReason ||
-			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRoutePlatform {
-			t.Errorf("after the probe on an updated CRD: cap %v, condition %+v, route %q; want no cap, %s, platform",
-				got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass), sessionCapRefusedReason)
+		if got.Status.EffectiveSessionCap == nil || *got.Status.EffectiveSessionCap != 4 || c == nil || c.Reason != sessionCapNarrowReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("after the probe on an updated CRD: cap %v, condition %+v, route %q; want the fitted 4, %s, session",
+				got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass), sessionCapNarrowReason)
 		}
 	})
 }
@@ -1726,8 +1732,8 @@ func TestTheProvisionJobWaitsForTheWidthOfAnInstallOnTheRoute(t *testing.T) {
 // An install on the session route from before the cap whose upgrade meets a
 // CRD that prunes the cap is held on platform, as on main, and once the CRD
 // is updated the reprobe fits it as on the route, as main does, rather than
-// refusing it as a switch: the hold remembers it was on the route, though
-// the hold's own render put the gateway on platform.
+// refusing it as a switch: the hold marks it as on the route, though the
+// hold's own render put the gateway on platform.
 func TestAPrunedHoldRemembersAnInstallOnTheSessionRoute(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1753,8 +1759,8 @@ func TestAPrunedHoldRemembersAnInstallOnTheSessionRoute(t *testing.T) {
 			heldOnRoute := func(step string, a *agentv1alpha1.PlatformAgent) {
 				t.Helper()
 				c := meta.FindStatusCondition(a.Status.Conditions, sessionCapFittedConditionType)
-				if resolveA2ADefaultRoute(a) != agentv1alpha1.DefaultRoutePlatform || c == nil || c.Reason != sessionCapPrunedOnRouteReason {
-					t.Fatalf("%s: route %q, condition %+v; want held on platform by %s", step, resolveA2ADefaultRoute(a), c, sessionCapPrunedOnRouteReason)
+				if resolveA2ADefaultRoute(a) != agentv1alpha1.DefaultRoutePlatform || c == nil || c.Reason != sessionCapPrunedReason {
+					t.Fatalf("%s: route %q, condition %+v; want held on platform by %s", step, resolveA2ADefaultRoute(a), c, sessionCapPrunedReason)
 				}
 			}
 			resolve := func() *agentv1alpha1.PlatformAgent {
@@ -1796,5 +1802,51 @@ func TestAPrunedHoldRemembersAnInstallOnTheSessionRoute(t *testing.T) {
 					resolveA2ADefaultRoute(pass), meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType), tc.wantCap)
 			}
 		})
+	}
+}
+
+// A pass that can't read the gateway, on an install it might find on the
+// session route, fails before anything renders: the gateway keeps the route
+// it has, and the requeue reads it again.
+func TestAnUnreadableGatewayFailsThePassBeforeAnyRender(t *testing.T) {
+	agent := sessionRouteTestAgent()
+	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+	gw := gatewayRenderingRoute(agent, agentv1alpha1.DefaultRouteSession)
+	failing := true
+	funcs := assigningUIDsOnCreate(fakeServerSideApplyInterceptors())
+	funcs.Get = func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*appsv1.Deployment); ok && failing && key.Name == a2aGatewayName(agent) {
+			return goerrors.New("the cache is not synced")
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(agent, sandboxKeysSecret(agent), discordBotSecret(agent), gw).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(funcs).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, busStreamState: tasksAt(110)}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
+	// The first passes set the install up (finalizer, defaults) before the
+	// one that reaches the session cap.
+	var last error
+	for i := 0; i < 4; i++ {
+		if _, last = r.Reconcile(context.Background(), req); last != nil {
+			break
+		}
+	}
+	if last == nil || !strings.Contains(last.Error(), "the cache is not synced") {
+		t.Fatalf("Reconcile = %v, want the gateway read's error", last)
+	}
+	failing = false
+	live := &appsv1.Deployment{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), live); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := envValueCount(live.Spec.Template.Spec.Containers[0].Env, a2aDefaultAddresseeEnvVar); v != agentv1alpha1.DefaultRouteSession {
+		t.Errorf("the gateway routes to %q after a pass that couldn't read it, want it left on session", v)
+	}
+	if c := meta.FindStatusCondition(storedCapAgent(t, cl, agent).Status.Conditions, sessionCapFittedConditionType); c != nil {
+		t.Errorf("SessionCapFitted = %+v after a pass that couldn't read the gateway, want none written", c)
 	}
 }

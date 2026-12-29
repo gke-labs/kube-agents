@@ -61,7 +61,8 @@ import (
 //
 // The switch to the session route waits for a TASKS wide enough for
 // maxSessions (gke-labs/kube-agents#8095). An install that is not on the
-// session route yet, which stores no cap of at least 1, is refused it while
+// session route yet (no cap of at least 1 stored, and none of the marks of
+// one on it with no cap, below) is refused it while
 // the stream is narrower than maxSessions needs: no cap is stored, plain
 // conversations stay with platform, and the SessionCapFitted condition says
 // so with both remedies (sessionCapRefusedReason), the Warning carrying the
@@ -102,11 +103,10 @@ import (
 // install does not make a blocking GET of the bus on every pass. A served CRD
 // that prunes status.effectiveSessionCap (one older than the operator) can't
 // store the cap the session route renders from, so the install falls back to
-// platform with SessionCapFitted saying why (sessionCapPrunedReason, or
-// sessionCapPrunedOnRouteReason for an install that was on the session route,
-// so the reprobe after the CRD is updated fits it as on the route rather than
-// refusing it as a switch). The condition is the record: it survives a
-// restart, and the route reads it.
+// platform with SessionCapFitted saying why (sessionCapPrunedReason). The
+// condition is the record: it survives a restart, and the route reads it.
+// The reprobe after the CRD is updated fits the install as on the session
+// route (a2aSessionOnRouteWithoutCap), as main does.
 // Every sessionCapPrunedReprobe a pass writes the fitted cap again, keeping
 // platform for that pass's render; only an echo that keeps the cap engages
 // the session route. A pass that can't read the bus doesn't probe, so it
@@ -150,10 +150,6 @@ const (
 	// status.effectiveSessionCap, so the session route can't keep its cap,
 	// and plain conversations stay with platform until the CRD is updated.
 	sessionCapPrunedReason = "StatusFieldPruned"
-	// sessionCapPrunedOnRouteReason: the same hold, on an install that was on
-	// the session route when it began, so the reprobe after the CRD is
-	// updated fits it as on the route rather than refusing it as a switch.
-	sessionCapPrunedOnRouteReason = "StatusFieldPrunedOnSessionRoute"
 
 	// sessionCapReadingTTL is how long a reading of the bus's TASKS width is
 	// reused while a cap is stored: the bus stream poller's period. A stream
@@ -268,7 +264,9 @@ func (r *PlatformAgentReconciler) a2aTasksLiveWidth(ctx context.Context, agent *
 // track. The patch's version and both fields are carried to instance too, so
 // the pass's later status writes neither drop them nor conflict on them.
 // Under a served CRD that prunes the cap the install is held on platform
-// (holdSessionCapPruned), probed every sessionCapPrunedReprobe.
+// (holdSessionCapPruned), probed every sessionCapPrunedReprobe. A read of the
+// gateway that fails (a2aSessionOnRouteWithoutCap) is returned before any
+// write, so Reconcile fails the pass before anything renders and requeues.
 func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agent, instance *agentv1alpha1.PlatformAgent) error {
 	key := client.ObjectKeyFromObject(agent)
 	if a2aSpecDefaultRoute(agent) != agentv1alpha1.DefaultRouteSession {
@@ -283,7 +281,7 @@ func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agen
 		return nil
 	}
 	if r.sessionCapStatusPruned(agent) {
-		r.holdSessionCapPruned(ctx, agent, instance, a2aSessionCapPrunedOnRoute(agent))
+		r.holdSessionCapPruned(ctx, agent, instance)
 		return nil
 	}
 	// A pruned write past its reprobe, or a condition saying so from before
@@ -297,10 +295,6 @@ func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agen
 	if err != nil {
 		return fmt.Errorf("reading the A2A gateway's route for the session cap: %w", err)
 	}
-	// A hold on platform for a pruned CRD remembers an install that was on
-	// the session route, so the reprobe after the CRD is updated fits it
-	// as on the route rather than refusing it as a switch.
-	wasOnRoute := onRoute || agent.Status.EffectiveSessionCap != nil && *agent.Status.EffectiveSessionCap >= 1
 	sessionCap, warm, cond, event := r.fitA2ASessionCap(ctx, agent, onRoute)
 	if event == "" {
 		r.sessionCapWarned.Delete(key)
@@ -320,7 +314,7 @@ func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agen
 			// still drops the field: platform, and the next probe after
 			// the reprobe.
 			r.sessionCapPruned.Store(key, time.Now())
-			r.holdSessionCapPruned(ctx, agent, instance, wasOnRoute)
+			r.holdSessionCapPruned(ctx, agent, instance)
 			return nil
 		}
 		r.sessionCapPruned.Delete(key)
@@ -370,7 +364,7 @@ func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agen
 			instance.Status.EffectiveSessionCap = copyIntPtr(written.Status.EffectiveSessionCap)
 			instance.Status.EffectiveWarmSessions = copyIntPtr(written.Status.EffectiveWarmSessions)
 		}
-		r.holdSessionCapPruned(ctx, agent, instance, wasOnRoute)
+		r.holdSessionCapPruned(ctx, agent, instance)
 		return nil
 	}
 	if !warmPruned && warm != nil && written.Status.EffectiveWarmSessions == nil {
@@ -405,12 +399,8 @@ func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agen
 // status.effectiveSessionCap: no cap, and the SessionCapFitted condition
 // saying why (sessionCapPrunedReason), which resolveA2ADefaultRoute reads.
 // The condition is written only when it changes.
-func (r *PlatformAgentReconciler) holdSessionCapPruned(ctx context.Context, agent, instance *agentv1alpha1.PlatformAgent, onRoute bool) {
-	reason := sessionCapPrunedReason
-	if onRoute {
-		reason = sessionCapPrunedOnRouteReason
-	}
-	cond := sessionCapCondition(agent, metav1.ConditionTrue, reason, sessionCapPrunedMessage)
+func (r *PlatformAgentReconciler) holdSessionCapPruned(ctx context.Context, agent, instance *agentv1alpha1.PlatformAgent) {
+	cond := sessionCapCondition(agent, metav1.ConditionTrue, sessionCapPrunedReason, sessionCapPrunedMessage)
 	if !sessionCapCurrent(agent, nil, nil, cond, false) {
 		patch := client.MergeFromWithOptions(agent.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		written := agent.DeepCopy()
@@ -731,15 +721,18 @@ func (r *PlatformAgentReconciler) a2aGatewayOnSessionRoute(ctx context.Context, 
 // a2aSessionOnRouteWithoutCap reports an install on the session route with no
 // cap stored, never refused: one whose live gateway renders the session route
 // (from 0.35 to 0.38, before the cap, or one an earlier release rendered
-// there while it waited), or one an earlier pass found so and recorded in
-// the condition (sessionCapWaitingOnRouteReason, sessionCapPrunedOnRouteReason).
-// Only those reasons carry it: a platform install switching never gets
-// either, since it is not on the route when its first pass runs.
+// there while it waited), or one whose condition records it: the wait of an
+// install an earlier pass found so (sessionCapWaitingOnRouteReason), which a
+// platform install switching never gets, or a hold for a CRD that prunes the
+// cap (sessionCapPrunedReason). That hold begins only on a pass whose fit
+// stores a cap, which a refused switch never does, so it marks an install on
+// the route or a wide switch, which engages at maxSessions anyway; any
+// release's hold reads the same, as main does.
 func (r *PlatformAgentReconciler) a2aSessionOnRouteWithoutCap(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
 	if agent.Status.EffectiveSessionCap != nil || a2aSessionRouteRefused(agent) {
 		return false, nil
 	}
-	if a2aSessionCapWaitingOnRoute(agent) || a2aSessionCapPrunedOnRoute(agent) {
+	if a2aSessionCapWaitingOnRoute(agent) || a2aSessionCapPrunedHeld(agent) {
 		return true, nil
 	}
 	return r.a2aGatewayOnSessionRoute(ctx, agent)
@@ -764,18 +757,7 @@ func a2aSessionCapPrunedHeld(agent *agentv1alpha1.PlatformAgent) bool {
 		return false
 	}
 	c := meta.FindStatusCondition(agent.Status.Conditions, sessionCapFittedConditionType)
-	return c != nil && (c.Reason == sessionCapPrunedReason || c.Reason == sessionCapPrunedOnRouteReason)
-}
-
-// a2aSessionCapPrunedOnRoute reports a pruned-CRD hold on an install that was
-// on the session route (sessionCapPrunedOnRouteReason). Only on the session
-// route, as a2aSessionCapWaiting.
-func a2aSessionCapPrunedOnRoute(agent *agentv1alpha1.PlatformAgent) bool {
-	if a2aSpecDefaultRoute(agent) != agentv1alpha1.DefaultRouteSession {
-		return false
-	}
-	c := meta.FindStatusCondition(agent.Status.Conditions, sessionCapFittedConditionType)
-	return c != nil && c.Reason == sessionCapPrunedOnRouteReason
+	return c != nil && c.Reason == sessionCapPrunedReason
 }
 
 // UseA2ABusWithoutTasksForTesting answers every reconciler's bus stream read
