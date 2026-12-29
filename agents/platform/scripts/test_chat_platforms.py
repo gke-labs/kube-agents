@@ -242,9 +242,8 @@ class ConfigPathContractTest(unittest.TestCase):
 
     @staticmethod
     def _definition(module: str, name: str) -> str:
-        # Read as text rather than imported: importing either neighbour for its
-        # constant would pull FastMCP in, which ImportCostTest below exists to
-        # prevent. Consumes lines until the parentheses balance, so a one-line and a
+        # Read as text rather than imported: session_kv_server needs fastapi,
+        # and a text read holds both neighbours the same way. Consumes lines until the parentheses balance, so a one-line and a
         # wrapped definition are both handled.
         src = (Path(__file__).resolve().parent / module).read_text().splitlines()
         start = next(i for i, l in enumerate(src) if l.startswith(f"{name} ="))
@@ -256,13 +255,13 @@ class ConfigPathContractTest(unittest.TestCase):
                 break
         return " ".join(block)
 
-    def test_config_path_matches_agent_common_server(self):
-        # CONFIG_PATH is deliberately repeated rather than imported — importing
-        # agent_common_server for it would pull FastMCP in. The copy is the cheap half
-        # of that trade; this is the other half, so the two cannot silently
-        # desynchronise.
+    def test_config_path_matches_agent_common_env(self):
+        # chat_platforms repeats CONFIG_PATH rather than import a sibling
+        # script for it. Its other home is agent_common_env, which
+        # agent_common_server and session_kv_server take it from. This holds
+        # the two copies equal, so they cannot silently desynchronise.
         self.assertEqual(self._definition("chat_platforms.py", "CONFIG_PATH"),
-                         self._definition("agent_common_server.py", "CONFIG_PATH"))
+                         self._definition("agent_common_env.py", "CONFIG_PATH"))
 
     def test_managed_config_path_matches_session_kv_server(self):
         # The same trade, for the constant #1111 added. These two modules resolve the
