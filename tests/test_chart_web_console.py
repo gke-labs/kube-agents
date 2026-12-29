@@ -916,11 +916,18 @@ class WebConsoleGatewayTest(unittest.TestCase):
     def test_admin_subjects_reach_the_console_as_one_json_list(self) -> None:
         self.assertNotIn("GATEWAY_ADMIN_SUBJECTS", self._env(self._block()))
         subjects = ["CN=alice,OU=platform,O=example", "bob@example.com"]
-        self.assertEqual(json.loads(self._env(self._block(adminSubjects=subjects))["GATEWAY_ADMIN_SUBJECTS"]), subjects)
+        block = self._block(adminSubjects=subjects, identityToken=self._identity())
+        self.assertEqual(json.loads(self._env(block)["GATEWAY_ADMIN_SUBJECTS"]), subjects)
 
     def test_an_admin_subject_kubernetes_would_expand_is_refused(self) -> None:
         for subject in ["$(PORT)", "a$$b"]:
-            self.assertIn("adminSubjects", self._refused(self._block(adminSubjects=[subject]), f"adminSubjects {subject!r}"))
+            stderr = self._refused(self._block(adminSubjects=[subject], identityToken=self._identity()), f"adminSubjects {subject!r}")
+            self.assertIn("Kubernetes expands", stderr)
+            self.assertIn("adminSubjects", stderr)
+
+    def test_admin_subjects_without_identity_token_are_refused(self) -> None:
+        stderr = self._refused(self._block(adminSubjects=["bob@example.com"]), "adminSubjects without identityToken")
+        self.assertIn("webConsole.gateway.adminSubjects is set without webConsole.gateway.identityToken", stderr)
 
     def test_a_sign_out_url_the_page_would_not_link_to_is_refused(self) -> None:
         for url in SIGN_OUT_URLS_REFUSED:

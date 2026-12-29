@@ -71,11 +71,15 @@ see is refused here.
 {{- fail (printf "webConsole.gateway.ingressFrom: %q is the release's own namespace; name the namespace the ingress gateway's pods run in" .namespace) }}
 {{- end }}
 {{- end }}
-{{- /* The schema refuses a "$" too. A render that skips the schema is refused
-here, because the console cannot do it: Kubernetes rewrites the value first. */}}
+{{- /* A "$" in signOutUrl or an adminSubjects entry is refused here, because
+the console cannot do it: Kubernetes rewrites the value first. The schema
+refuses it in signOutUrl too; for adminSubjects only this check does. */}}
 {{- $signOutUrl := toString ($gateway.signOutUrl | default "") }}
 {{- if contains "$" $signOutUrl }}
 {{- fail (printf "webConsole.gateway.signOutUrl: %q holds a \"$\"; Kubernetes expands $(NAME) in a container's environment, so the console could get another address than the one written. Write the dollar sign as %%24" $signOutUrl) }}
+{{- end }}
+{{- if and $gateway.adminSubjects (not $gateway.identityToken) }}
+{{- fail "webConsole.gateway.adminSubjects is set without webConsole.gateway.identityToken. The console matches adminSubjects against the subject of the login token it checks, so without identityToken no subject is verified and every configuration change through the ingress gateway is refused. Set identityToken, or remove adminSubjects" }}
 {{- end }}
 {{- range ($gateway.adminSubjects | default list) }}
 {{- if contains "$" (toString .) }}
