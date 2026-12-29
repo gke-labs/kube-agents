@@ -232,3 +232,6 @@ d450feb5f679e528717bcacb6b6be646bcea42e0 the A2A gateway adds session conversati
 d808bff6cd29defa76b10971e35b456a2da32760 an admitted migrated AgentSchedule now fires, once its Hermes cron copy stands down
 9c41867e2d849c6888f6a7fd6af2ae55f38f07f6 the security-patch audit's canary judges `fleet-spread` and names the fleet's notification topic when its cluster set is confirmed
 8c2fd3103b1705749afeb4ba78ba409a1dd43b0c the stockout prevention audit's canary runs daily where the fleet-audit profile is enabled
+49ad0dcbef44eecede09926a9bd026e4cd93666c The PlatformAgent gains spec.harness.eventWatcher.capacityMetricsEnabled (off by default), and agent-api-auth mounts <agent>-hold read-only and receives WATCHER_CCC_WATCH_CONFIG_FILE and WATCHER_HOLD_FILE
+e2a69263e8530c7bbec76b24252e12fe1bf97b3d the repo watcher's notice about repositories the broker can't list gets a dry-run canary on the helpers profile
+565a8a9273fb22a5ca155e9ea6e573e39534b248 the schedule tool's broker switch and the A2A gateway's task-signing key follow AgentSchedules

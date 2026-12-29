@@ -237,6 +237,13 @@ type flags struct {
 	// pods) is measured and published as the fleet gauges (fleetshape.go);
 	// 0 measures nothing and leaves the gauges at 0.
 	fleetShapeInterval time.Duration
+	// cccWatchInterval is how often Cloud Monitoring is polled for sustained
+	// ComputeClass unable_to_provision stockouts (cccwatch.go); 0 disables the
+	// loop. cccWatchConfigFile holds ccc-watch.json (default off when absent or
+	// malformed) and holdFile holds hold.json (<agent>-hold).
+	cccWatchInterval   time.Duration
+	cccWatchConfigFile string
+	holdFile           string
 }
 
 // parseFlags reads command-line arguments into the flags struct.
@@ -277,7 +284,7 @@ func parseFlags(args []string) (*flags, error) {
 	fs.BoolVar(&f.inCluster, "in-cluster", false, "Use in-cluster service account credentials. Auto-detected inside a pod.")
 	fs.StringVar(&f.kubeconfig, "kubeconfig", "", "Explicit kubeconfig path (single cluster). Used outside a pod.")
 	fs.StringVar(&f.profilesDir, "profiles-dir", "", "Hermes profiles directory (normally /opt/data/profiles). Enables multi-cluster fan-in: every Cluster Agent profile found becomes a watched cluster, addressed by asking the GKE API about that profile's cluster_identity. Combines with --in-cluster / --kubeconfig, which add one directly-reachable cluster on top; that combination also requires --cluster-name to name it.")
-	fs.StringVar(&f.scopeFile, "scope-file", "", "Path to the operator-rendered scope.json ConfigMap file (e.g. /etc/kube-agents/scope.json). Must be set together with --resolved-scope-file and --scope-clusters-file to enable scope ConfigMap cluster discovery.")
+	fs.StringVar(&f.scopeFile, "scope-file", "", "Path to the operator-rendered scope.json ConfigMap file (e.g. /etc/kube-agents/scope/scope.json). Must be set together with --resolved-scope-file and --scope-clusters-file to enable scope ConfigMap cluster discovery.")
 	fs.StringVar(&f.resolvedScopeFile, "resolved-scope-file", "", "Path to the scope publisher's resolved-scope.json ConfigMap file (e.g. /etc/kube-agents-resolved/resolved-scope.json). Must be set together with --scope-file and --scope-clusters-file.")
 	fs.StringVar(&f.scopeClustersFile, "scope-clusters-file", "", "Path to the scope publisher's gzipped scope-clusters.json.gz ConfigMap file (e.g. /etc/kube-agents-scope-clusters/scope-clusters.json.gz). Must be set together with --scope-file and --resolved-scope-file.")
 	fs.StringVar(&f.managementProject, "management-project", "", "Optional management project ID for scope evaluation (always in scope and exempt from exclude.projects) and, with --cluster-location and --cluster-name, exact direct-cluster identity matching.")
@@ -295,6 +302,9 @@ func parseFlags(args []string) (*flags, error) {
 	fs.StringVar(&f.gatewayURL, "gateway-url", "", "Base URL of the agent gateway the daemon starts triage turns on. When set, events are not watched until it answers or --gateway-wait passes. Empty = do not wait.")
 	fs.DurationVar(&f.gatewayWait, "gateway-wait", defaultGatewayWait, "Longest time to wait for --gateway-url to answer before watching events anyway.")
 	fs.DurationVar(&f.fleetShapeInterval, "fleet-shape-interval", defaultFleetShapeInterval, "How often the fleet's shape is measured and published as the k8s_event_watcher_fleet_* gauges: every watched cluster's node count from its GKE description, and its pods, Deployments, StatefulSets, DaemonSets and CronJobs counted as one-item metadata-only lists (limit=1, Accept PartialObjectMetadataList) plus the server's remainingItemCount. Eight clusters at a time, 5s per call. 0 = off (the gauges stay at 0).")
+	fs.DurationVar(&f.cccWatchInterval, "ccc-watch-interval", defaultCCCWatchInterval, "How often to poll Cloud Monitoring for sustained GKE ComputeClass unable_to_provision pending-pod stockouts (cccwatch.go) when enabled via --ccc-watch-config-file. 0 = off.")
+	fs.StringVar(&f.cccWatchConfigFile, "ccc-watch-config-file", "", "Path to the hot-reloaded ccc-watch.json config file written by the operator. Missing, empty, or malformed files default to disabled (off).")
+	fs.StringVar(&f.holdFile, "hold-file", "", "Path to the hot-reloaded hold.json file (<agent>-hold ConfigMap) written by the operator. When set, held clusters and spec.hold.all are skipped without ticking recovery, and an unreadable or malformed file fails closed.")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -409,6 +419,9 @@ func (f *flags) validate() error {
 	}
 	if f.fleetShapeInterval < 0 {
 		return errors.New("--fleet-shape-interval must be >= 0 (0 = off)")
+	}
+	if f.cccWatchInterval < 0 {
+		return errors.New("--ccc-watch-interval must be >= 0 (0 = off)")
 	}
 	if strings.HasSuffix(f.gatewayURL, "/") {
 		return fmt.Errorf("--gateway-url must not end with '/' (got %q)", f.gatewayURL)
@@ -1956,6 +1969,14 @@ func realMain(argv []string) error {
 		log.Printf("k8s-event-watcher: measuring the fleet's shape now and every %s (--fleet-shape-interval)", f.fleetShapeInterval)
 		go runFleetShapeLoop(ctx, newFleetShapeProbe(set.clusters, m), f.fleetShapeInterval)
 	}
+
+	// ComputeClass capacity-metrics poll loop (cccwatch.go): reads
+	// --ccc-watch-config-file on every tick and defaults off when absent or
+	// malformed, so enabling or disabling spec.harness.eventWatcher.capacityMetricsEnabled
+	// takes effect without restarting the pod.
+	startCCCWatchIfEnabled(ctx, f, set.clusters, filter.alertExcludeRules, m, func(ctx context.Context, w *cccWatcher, interval time.Duration) {
+		go runCCCWatchLoop(ctx, w, interval)
+	})
 
 	// Refuse to sit there watching nothing. Individual informers deliberately
 	// never give up — the reflector retries a failed list forever, so a cluster

@@ -27,6 +27,7 @@ var (
 	// the doors: a drift here would stop the primary being handed a gate or
 	// a sink whenever a side door sits in front of it.
 	_ TerminalPoster        = (*sideDoorAdapter)(nil)
+	_ ConsoleStepPoster     = (*sideDoorAdapter)(nil)
 	_ StatusShower          = (*sideDoorAdapter)(nil)
 	_ PrivatePoster         = (*sideDoorAdapter)(nil)
 	_ LineAnswerer          = (*sideDoorAdapter)(nil)
