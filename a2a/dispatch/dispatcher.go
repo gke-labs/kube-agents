@@ -1531,8 +1531,9 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 // taskCredentials mints the task credential (audience nats) and, when the
 // task names a cluster, the credential-proxy token for the pod being
 // confirmed (#3889), or for a batch script child (#9950, h.members) one
-// credential-proxy token per member, returned as proxyTokens. A task that names no cluster gets a credential-proxy
-// token only as a report credential (#5619): at an unattended-mode tier
+// credential-proxy token per member, returned as proxyTokens. A task that
+// names no cluster gets a credential-proxy token only as a report
+// credential (#5619): at an unattended-mode tier
 // (h.unattended, Config.unattendedFor) with a checked built-in trigger
 // (admission refuses a migrated one with no cluster), and then with no
 // target, which the broker holds to the
