@@ -54,12 +54,59 @@ const (
 	VersionEnv = "A2A_BUS_NATS_SERVER_VERSION"
 
 	logTail = 4096
+
+	// ephemeralPortRangePath is Linux's sysctl file listing the kernel's
+	// local ephemeral port range as "<low> <high>".
+	ephemeralPortRangePath = "/proc/sys/net/ipv4/ip_local_port_range"
+	// ipLocalPortRangeFields is the expected number of whitespace-separated
+	// fields in ephemeralPortRangePath.
+	ipLocalPortRangeFields = 2
+	// maxTCPPort is the highest valid TCP port number.
+	maxTCPPort = 65535
+	// defaultFreePortLow and defaultFreePortHigh are the fallback [low, high)
+	// range FreePorts picks from: above well-known and most registered service
+	// ports, below Linux's default ephemeral range.
+	defaultFreePortLow  = 20000
+	defaultFreePortHigh = 32768
+	// minFreePortLow is the lowest port FreePorts will use when the host's
+	// ephemeral range starts below defaultFreePortHigh.
+	minFreePortLow = 10000
+	// minFreePortSpan is the smallest sub-ephemeral span accepted before
+	// falling back to [defaultFreePortLow, defaultFreePortHigh).
+	minFreePortSpan = 1024
+	// maxFreePortTries is the retry cap per FreePorts call.
+	maxFreePortTries = 1000
+	// tcpNetwork and loopbackHost are the network and address FreePorts probes.
+	tcpNetwork   = "tcp"
+	loopbackHost = "127.0.0.1"
+	// rebindWait is how long listenRetry and probePortFree retry net.Listen on
+	// EADDRINUSE while a forked child finishes closing an inherited O_CLOEXEC
+	// listener descriptor (on Linux, do_close_on_exec defers __fput via
+	// task_work after the exec status pipe wakes the parent).
+	rebindWait = 2 * time.Second
+	// rebindPoll is the sleep between EADDRINUSE retries in listenRetry and
+	// probePortFree.
+	rebindPoll = 5 * time.Millisecond
 )
 
 // stopGrace is how long a child gets to exit on SIGINT (its graceful
 // shutdown, as the embedded Shutdown is) before its group is killed. A
 // variable so the package's own test can shorten it.
 var stopGrace = 10 * time.Second
+
+var (
+	freePortRangeOnce sync.Once
+	freePortRangeLow  int
+	freePortRangeHigh int
+
+	leasedPortsMu sync.Mutex
+	leasedPorts   = map[int]struct{}{}
+
+	// startProcessMu serializes StartProcess's cmd.Start against closeListeners
+	// so a listener closed in the parent is not rebound while a child forked by
+	// StartProcess still holds its O_CLOEXEC descriptor before execve completes.
+	startProcessMu sync.RWMutex
+)
 
 // Server is one running nats-server. The embedded and the child-process
 // kinds answer the same questions; a child answers through its monitoring
@@ -146,38 +193,91 @@ func binaryVersion(bin string) (string, error) {
 	return m[1], nil
 }
 
+// parseFreePortRange parses the contents of /proc/sys/net/ipv4/ip_local_port_range
+// (two whitespace-separated integers: low high) and returns the [low, high) port
+// range FreePorts should pick from. When the kernel's ephemeral range starts
+// below defaultFreePortHigh and leaves at least minFreePortSpan ports above
+// minFreePortLow, it returns [minFreePortLow, ephemeralLow); otherwise it falls
+// back to [defaultFreePortLow, defaultFreePortHigh).
+func parseFreePortRange(raw string) (int, int) {
+	fields := strings.Fields(raw)
+	if len(fields) != ipLocalPortRangeFields {
+		return defaultFreePortLow, defaultFreePortHigh
+	}
+	ephemeralLow, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return defaultFreePortLow, defaultFreePortHigh
+	}
+	ephemeralHigh, err := strconv.Atoi(fields[1])
+	if err != nil || ephemeralLow <= 0 || ephemeralHigh < ephemeralLow || ephemeralHigh > maxTCPPort {
+		return defaultFreePortLow, defaultFreePortHigh
+	}
+	if ephemeralLow < defaultFreePortHigh && ephemeralLow-minFreePortLow >= minFreePortSpan {
+		return minFreePortLow, ephemeralLow
+	}
+	return defaultFreePortLow, defaultFreePortHigh
+}
+
+func freePortRange() (int, int) {
+	freePortRangeOnce.Do(func() {
+		raw, err := os.ReadFile(ephemeralPortRangePath)
+		if err != nil {
+			freePortRangeLow, freePortRangeHigh = defaultFreePortLow, defaultFreePortHigh
+			return
+		}
+		freePortRangeLow, freePortRangeHigh = parseFreePortRange(string(raw))
+	})
+	return freePortRangeLow, freePortRangeHigh
+}
+
 // FreePorts reserves n distinct loopback ports and releases them for servers
-// to bind. They are picked below Linux's ephemeral range (32768 and up), as
-// the fixed ports the bus tests used were, so an outgoing connection can't
-// take one as its source port in between; another listener still can, as
-// with any free-port pick, but two test runs no longer meet on fixed ports.
+// to bind. They are picked below the host's ephemeral range (read once from
+// /proc/sys/net/ipv4/ip_local_port_range, falling back to [20000, 32768)), so
+// an outgoing connection can't take one as its source port in between. Leased
+// ports are tracked in-process until t ends so parallel tests in the same
+// binary do not pick the same port while one server is stopped for a restart.
 func FreePorts(t testing.TB, n int) []int {
 	t.Helper()
+	low, high := freePortRange()
 	ports := make([]int, 0, n)
+	leased := make([]int, 0, n)
 	held := make([]net.Listener, 0, n)
-	defer func() {
-		for _, l := range held {
-			_ = l.Close()
+	t.Cleanup(func() {
+		leasedPortsMu.Lock()
+		for _, p := range leased {
+			delete(leasedPorts, p)
 		}
+		leasedPortsMu.Unlock()
+	})
+	defer func() {
+		closeListeners(held...)
 	}()
 	for tries := 0; len(ports) < n; tries++ {
-		if tries > 1000 {
-			t.Fatalf("no free loopback port in [%d, %d) after %d tries", freePortLow, freePortHigh, tries)
+		if tries > maxFreePortTries {
+			t.Fatalf("no free loopback port in [%d, %d) after %d tries", low, high, tries)
 		}
-		port := freePortLow + rand.IntN(freePortHigh-freePortLow) // #nosec G404 -- a test port pick, not a secret
-		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		port := low + rand.IntN(high-low) // #nosec G404 -- a test port pick, not a secret
+		leasedPortsMu.Lock()
+		if _, taken := leasedPorts[port]; taken {
+			leasedPortsMu.Unlock()
+			continue
+		}
+		leasedPorts[port] = struct{}{}
+		leasedPortsMu.Unlock()
+
+		l, err := net.Listen(tcpNetwork, net.JoinHostPort(loopbackHost, strconv.Itoa(port)))
 		if err != nil {
+			leasedPortsMu.Lock()
+			delete(leasedPorts, port)
+			leasedPortsMu.Unlock()
 			continue
 		}
 		held = append(held, l)
 		ports = append(ports, port)
+		leased = append(leased, port)
 	}
 	return ports
 }
-
-// The range FreePorts picks from: above the well-known and most registered
-// service ports, below the ephemeral range.
-const freePortLow, freePortHigh = 20000, 32768
 
 // Options is the part of a server's configuration the bus tests set. A test
 // that needs anything else uses the embedded server directly.
@@ -268,11 +368,13 @@ func Restart(t testing.TB, o Options, s Server) Server {
 	s.Shutdown()
 	// Another listener can take the port while the server is down; say so
 	// here, rather than leave a failed bind to read as the server's fault.
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
+	// Retry on EADDRINUSE up to rebindWait to tolerate the brief window where a
+	// forked child's deferred __fput is still releasing an inherited copy of
+	// the stopped server's or HoldPort's listener.
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+	if err := probePortFree(addr, rebindWait); err != nil {
 		t.Fatalf("%s: client port %d was taken while the server was down, so it can't restart there: %v", o.Name, port, err)
 	}
-	_ = l.Close()
 	o.Port = port
 	return Start(t, o)
 }
@@ -386,7 +488,7 @@ func StartProcess(t testing.TB, bin, conf string, ready time.Duration) (*Process
 	p.cmd = exec.Command(bin, "-c", confPath) // #nosec G204 -- test helper: the version-checked binary and the test's own config
 	p.cmd.Stdout, p.cmd.Stderr = logFile, logFile
 	p.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := p.cmd.Start(); err != nil {
+	if err := startChild(p.cmd); err != nil {
 		_ = logFile.Close()
 		return nil, err
 	}
@@ -585,4 +687,118 @@ func (p *Process) LogTail() string {
 		lines = append(lines, sc.Text())
 	}
 	return strings.Join(lines, "\n")
+}
+
+// startChild runs cmd.Start under startProcessMu so closeListeners can wait for
+// any in-flight child fork/exec to finish execve and drop inherited O_CLOEXEC
+// listener descriptors.
+func startChild(cmd *exec.Cmd) error {
+	startProcessMu.Lock()
+	defer startProcessMu.Unlock()
+	return cmd.Start()
+}
+
+// listenRetry binds tcpNetwork on addr, retrying on EADDRINUSE up to wait so a
+// caller rebinding a recently closed port tolerates the brief Linux window in
+// which a forked child's execve has woken the parent but its deferred __fput
+// has not finished releasing an inherited O_CLOEXEC copy of the listener.
+func listenRetry(addr string, wait time.Duration) (net.Listener, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		l, err := net.Listen(tcpNetwork, addr)
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) || !time.Now().Before(deadline) {
+			return l, err
+		}
+		time.Sleep(rebindPoll)
+	}
+}
+
+// probePortFree verifies addr can be bound and immediately closes the probe
+// listener while holding startProcessMu.RLock so no StartProcess child can
+// inherit the probe descriptor. Retries on EADDRINUSE up to wait so callers
+// wait out any child's deferred __fput on a previously closed listener.
+func probePortFree(addr string, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		startProcessMu.RLock()
+		l, err := net.Listen(tcpNetwork, addr)
+		if err == nil {
+			_ = l.Close()
+			startProcessMu.RUnlock()
+			return nil
+		}
+		startProcessMu.RUnlock()
+		if !errors.Is(err, syscall.EADDRINUSE) || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(rebindPoll)
+	}
+}
+
+// closeListeners closes every listener in ls and waits until each port is
+// bindable again (probing under startProcessMu.RLock so the probe itself is not
+// inherited by StartProcess).
+//
+// On Linux, draining syscall.ForkLock and startProcessMu after l.Close() is not
+// sufficient on its own: do_close_on_exec defers __fput via LIFO task_work, so
+// the child's exec status pipe can close and wake cmd.Start() before the child's
+// __fput finishes releasing an inherited O_CLOEXEC listener socket. Probing
+// each address with probePortFree waits out that window before the caller
+// rebinds the port.
+func closeListeners(ls ...net.Listener) {
+	addrs := make([]string, 0, len(ls))
+	for _, l := range ls {
+		if l == nil {
+			continue
+		}
+		if addr := l.Addr(); addr != nil {
+			addrs = append(addrs, addr.String())
+		}
+		_ = l.Close()
+	}
+	syscall.ForkLock.RLock()
+	syscall.ForkLock.RUnlock()
+	startProcessMu.RLock()
+	startProcessMu.RUnlock()
+	for _, addr := range addrs {
+		_ = probePortFree(addr, rebindWait)
+	}
+}
+
+// HoldPort binds a stopped server's loopback TCP port and holds it until
+// release, closing every connection it accepts so reconnecting clients see a
+// failed handshake instead of another parallel test process taking the port.
+//
+// Call release right before starting the replacement server on the port; it
+// closes the listener, waits until the port is bindable again (tolerating any
+// concurrent child fork/exec still finishing deferred O_CLOEXEC teardown), and
+// waits for the accept goroutine to exit. It is also registered as a t.Cleanup
+// and is safe to call more than once.
+func HoldPort(t testing.TB, port int) (release func()) {
+	t.Helper()
+	addr := net.JoinHostPort(loopbackHost, strconv.Itoa(port))
+	l, err := listenRetry(addr, rebindWait)
+	if err != nil {
+		t.Fatalf("hold port %d while the server is down: %v", port, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			closeListeners(l)
+			<-done
+		})
+	}
+	t.Cleanup(release)
+	return release
 }

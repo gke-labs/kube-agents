@@ -32,13 +32,15 @@ This reads both and puts every case in one class:
 - ``a-only`` / ``b-only``: the case ran on one side.
 
 A class is only as good as the checks behind it on each door. The platform door
-files work as Kanban cards and the session door as gateway child tasks, so a
-check about card filing can't measure B. A case that grades filing a card
-declares ``requires_route: platform`` and is set aside on B until its
-session-door twin exists. A check that no card was filed passes on B whatever
-the turn did, unless it also bounds the child tasks (``delegated_to``
-``max_children: 0``). So a B pass on a "no card" safeguard is not parity
-evidence: read those rows by hand (gke-labs/kube-agents#8138).
+files work as Kanban cards and reads the board itself; the session door has no
+Kanban tools and delegates through gateway child tasks, whose calls are not in
+its trace. So a check on the front door's own ``kanban_create`` or
+``kanban_list`` call, or on the cards it filed, can't measure B. A case whose
+objective needs one declares ``requires_route: platform`` and is set aside on B
+until a case grades the same duty on the session door. A check that no card was
+filed passes on B whatever the turn did, unless it also bounds the child tasks
+(``delegated_to`` ``max_children: 0``). So a B pass on a "no card" safeguard is
+not parity evidence: read those rows by hand (gke-labs/kube-agents#8138).
 
 It prints a Markdown table and exits 1 when any case regressed, 0 otherwise.
 When both runs carry their grading log (``eval-grading.log``), it also compares

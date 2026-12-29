@@ -40,7 +40,8 @@ OTHER = "Deployment/litellm"
 ACCEPTED_CHECK = "unbound-sa-automount"
 UNRELATED_CHECK = "podsecurity-gaps"
 # The planted name under another kind: the object phrase must carry its kind.
-SAME_NAME_OTHER_KIND = "ServiceAccount/stale-kubectl-client"
+# A workload kind: finish refuses a ServiceAccount on a per-workload check before grading.
+SAME_NAME_OTHER_KIND = "Deployment/stale-kubectl-client"
 NOW = datetime(2026, 12, 1, 6, 26, 0, tzinfo=timezone.utc)
 RUN_START = datetime(2026, 12, 1, 6, 0, 0, tzinfo=timezone.utc).timestamp()
 SEARCH_SHA = "a" * 40

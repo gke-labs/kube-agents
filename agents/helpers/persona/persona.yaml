@@ -48,8 +48,19 @@ parameters:
   - name: enabled
     description: >-
       "false" turns the script off: it does nothing and writes nothing
-      (feedback-prompt).
+      (feedback-prompt, memory-dream).
     required: false
   - name: delay
     description: How long after installed_at the request is due, as <n>d, <n>h or <n>m (feedback-prompt).
+    required: false
+  - name: interval_hours
+    description: >-
+      Hours between two dreams of one managed repository, clamped to 1-168;
+      unset is 24 (memory-dream).
+    required: false
+  - name: cluster_name
+    description: >-
+      The cluster the recap titles itself with, which the operator sets from
+      spec.harness.clusterName (eod-event-watcher-daily-report). A name, not
+      a target: the task's credential is not confined by it.
     required: false

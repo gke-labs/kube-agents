@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ const (
 type fakeDispatcher struct {
 	t       *testing.T
 	nc      *nats.Conn
+	profile string
 	accepts chan lib.DispatchAccept
 	leases  chan lib.LeaseRenewal
 	// finals records the state each task's final renewal named.
@@ -64,13 +66,20 @@ func (d *fakeDispatcher) finalState(task string) (lib.TaskState, bool) {
 
 func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	t.Helper()
+	return newFakeDispatcherFor(t, url, pwProfile)
+}
+
+// newFakeDispatcherFor is newFakeDispatcher for a pod of profile, on
+// pwTier and pwPod.
+func newFakeDispatcherFor(t *testing.T, url, profile string) *fakeDispatcher {
+	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
-	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
+	d := &fakeDispatcher{t: t, nc: nc, profile: profile, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
+	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(profile, pwTier, pwPod), func(m *nats.Msg) {
 		var a lib.DispatchAccept
 		if json.Unmarshal(m.Data, &a) == nil {
 			d.accepts <- a
@@ -78,7 +87,7 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
+	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(profile, pwTier, pwPod), func(m *nats.Msg) {
 		var r lib.LeaseRenewal
 		if json.Unmarshal(m.Data, &r) == nil {
 			if r.Final {
@@ -112,7 +121,7 @@ func (d *fakeDispatcher) send(m lib.DispatchMessage) {
 	if err != nil {
 		d.t.Fatal(err)
 	}
-	if err := d.nc.Publish(lib.DispatchSubject(pwProfile, pwTier, pwPod), data); err != nil {
+	if err := d.nc.Publish(lib.DispatchSubject(d.profile, pwTier, pwPod), data); err != nil {
 		d.t.Fatal(err)
 	}
 }
@@ -1239,6 +1248,9 @@ esac
 // and after a task once that task's terminal is out, so the kubelet restarts
 // it rather than leaving a pod that's alive and useless. A startup reset that
 // runs past its bound ends it the same way.
+//
+// A worker that doesn't end prints its log and every goroutine's stack, so a
+// red names the frame it's held in (#11196).
 func TestAFailedResetEndsTheWorker(t *testing.T) {
 	harness := stub(t, `
 read first || exit 1
@@ -1246,7 +1258,14 @@ echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in *RMWORD*) rm -rf "$RESETDIR" ;; esac
 echo '{"type":"result","text":"done"}'
 `)
-	waitEnd := func(t *testing.T, done <-chan error, want string) {
+	// workerCtx ends the worker with the subtest, so a worker that never
+	// ended doesn't run on for the rest of the package.
+	workerCtx := func(t *testing.T) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		return ctx
+	}
+	waitEnd := func(t *testing.T, done <-chan error, want string, logBuf *syncBuffer) {
 		t.Helper()
 		select {
 		case err := <-done:
@@ -1254,26 +1273,29 @@ echo '{"type":"result","text":"done"}'
 				t.Errorf("the worker ended with %v, want an error naming %q", err, want)
 			}
 		case <-time.After(15 * time.Second):
-			t.Fatal("the worker didn't end")
+			var stacks bytes.Buffer
+			_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+			t.Fatalf("the worker didn't end\nworker log:\n%s\ngoroutines:\n%s", logBuf.String(), stacks.String())
 		}
 	}
 	t.Run("at startup", func(t *testing.T) {
 		url := startServer(t)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
-		waitEnd(t, done, "workspace reset (startup)")
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{filepath.Join(t.TempDir(), "missing")}}, &logBuf, false)
+		waitEnd(t, done, "workspace reset (startup)", &logBuf)
 	})
 	t.Run("past its bound", func(t *testing.T) {
 		url := startServer(t)
 		dir := t.TempDir()
-		for i := 0; i < 200; i++ {
-			if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+		// The reset holds until the subtest ends, so it always outlasts its
+		// bound. A reset that finished first could win the select and read as
+		// a success, and the worker would then run on (#11196).
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		hold := func(string) { <-release }
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond}, &logBuf, false)
-		waitEnd(t, done, "took longer")
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}, resetTimeout: time.Nanosecond, resetHook: hold}, &logBuf, false)
+		waitEnd(t, done, "took longer", &logBuf)
 	})
 	t.Run("after a task", func(t *testing.T) {
 		url := startServer(t)
@@ -1284,11 +1306,11 @@ echo '{"type":"result","text":"done"}'
 		}
 		t.Setenv("RESETDIR", dir)
 		var logBuf syncBuffer
-		_, done := startWorkerWithReset(t, context.Background(), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
+		_, done := startWorkerWithReset(t, workerCtx(t), url, harness, ProfileWorkerConfig{ResetPaths: []string{dir}}, &logBuf, true)
 		d.offer("task-rm", profileSubmission(t, "task-rm", "RMWORD", nil), 5)
 		d.nextAccept(5 * time.Second)
 		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: "task-rm"})
-		waitEnd(t, done, "workspace reset (after-task)")
+		waitEnd(t, done, "workspace reset (after-task)", &logBuf)
 		if got := foldTask(t, testClient(t, url), pwProfile, "task-rm"); !got.Final || got.State != lib.StateCompleted {
 			t.Errorf("the task before the failed reset = %s (final %v), want its own completed terminal", got.State, got.Final)
 		}

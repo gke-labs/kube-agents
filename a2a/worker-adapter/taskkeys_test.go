@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -16,12 +17,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -716,6 +719,8 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 	// Functions that make a task logger with no key of the envelope.
 	wantBareTaskLoggers := []string{
 		// Before the fetch of the envelope; its keys join after the fetch.
+		// The bus connections of a pod of one task keep the logger as the
+		// dial got it, with no key of the envelope.
 		"Run",
 		// A declined offer: no envelope that the worker read.
 		"loop",
@@ -940,5 +945,299 @@ func TestBeginTaskWithNoLoggerWritesOnTheLoopbacksOwn(t *testing.T) {
 	defer end()
 	if !strings.Contains(out.String(), "the task's cluster credential isn't shaped like one") {
 		t.Errorf("the loopback's own logger has no line for the misshapen credential: %q", out.String())
+	}
+}
+
+// The five lines that the dial gives the NATS library for the raw connection
+// are on the logger of the dial: a dial with the logger of a task writes each
+// of them with that task's id, one time.
+func TestTheLinesOfTheBusConnectionAreOnTheLoggerOfTheDial(t *testing.T) {
+	s, err := server.NewServer(&server.Options{
+		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		Users: []*server.User{{Username: "pod", Password: "pw", Permissions: &server.Permissions{
+			Publish: &server.SubjectPermission{Deny: []string{"forbidden.>"}},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	go s.Start()
+	if !s.ReadyForConnections(10 * time.Second) {
+		t.Fatal("nats server not ready")
+	}
+	t.Cleanup(s.Shutdown)
+
+	const task = "task-dial-keys"
+	var logs syncBuffer
+	cfg := adapterConfig(s.ClientURL(), task, "sess-dial-keys", nil)
+	cfg.NATSUser, cfg.NATSPassword = "pod", "pw"
+	cfg.Logger = withTaskKey(slog.New(slog.NewJSONHandler(&logs, nil)), task)
+	cfg.applyDefaults()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conns, closeBus, err := dialBusWith(ctx, cfg, nil, true)
+	if err != nil {
+		t.Fatalf("dialBusWith: %v", err)
+	}
+	defer closeBus()
+
+	const (
+		refused  = "the bus refused this session"
+		asyncErr = "nats async error"
+		dropped  = "the bus connection dropped; reconnecting"
+		back     = "the bus connection is back"
+		closed   = "the bus connection closed and will not reconnect"
+	)
+	// The refusal is the bus's own: it denies the publish. It also leaves the
+	// connection the last error that the close line needs.
+	if err := conns.nc.Publish("forbidden.x", nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = conns.nc.Flush()
+	awaitResend(t, "the line of the bus's refusal", func() bool {
+		return conns.nc.LastError() != nil && strings.Contains(logs.String(), refused)
+	})
+	// The other four, through the handlers that the raw connection holds.
+	handlers := conns.nc.Opts
+	handlers.AsyncErrorCB(conns.nc, nil, errors.New("an error that is no refusal"))
+	handlers.DisconnectedErrCB(conns.nc, errors.New("a drop"))
+	handlers.ReconnectedCB(conns.nc)
+	handlers.ClosedCB(conns.nc)
+
+	got := map[string]int{}
+	for _, line := range jsonLogLines(logs.String()) {
+		keys := lineKeys(t, line)
+		msg, _ := keys["msg"].(string)
+		if !slices.Contains([]string{refused, asyncErr, dropped, back, closed}, msg) {
+			continue
+		}
+		got[msg]++
+		if keys[lib.LogKeyTask] != task {
+			t.Errorf("%q: %s = %v, want the id of the dial's logger (%s)", msg, lib.LogKeyTask, keys[lib.LogKeyTask], task)
+		}
+	}
+	for _, msg := range []string{refused, asyncErr, dropped, back, closed} {
+		if got[msg] == 0 {
+			t.Errorf("no line %q on the logger of the dial:\n%s", msg, logs.String())
+		}
+	}
+}
+
+// Run hands the dial the logger of the task only in a pod of one task. There
+// the lines of the bus connection carry the task id, and no correlationId:
+// the dial comes before the fetch of the envelope. A session pod with reuse
+// runs each later task on the same connection, and a warm pod dials with no
+// task: their lines carry no task id.
+func TestOnlyAPodOfOneTaskWritesTheLinesOfItsBusConnectionWithItsTask(t *testing.T) {
+	const (
+		asyncErr = "nats async error"
+		dropped  = "the bus connection dropped; reconnecting"
+	)
+	for _, tc := range []struct {
+		name string
+		// task is the id that the pod starts with; a warm pod has none.
+		task string
+		cfg  func(t *testing.T, url, session, task string) Config
+		// serving waits until a pod that outlives its first task has dialed
+		// and serves. A pod of one task has none: it ends by itself.
+		serving func(t *testing.T, c *lib.Client, cfg Config)
+		// wantTask is whether the lines carry the pod's task id.
+		wantTask bool
+	}{
+		{name: "a pod of one task", task: "task-dial-one", wantTask: true,
+			cfg: func(t *testing.T, url, session, task string) Config {
+				return adapterConfig(url, task, session, recordingStub(t, t.TempDir(), ""))
+			}},
+		{name: "a session pod with reuse", task: "task-dial-reuse",
+			cfg: func(t *testing.T, url, session, task string) Config {
+				return reuseConfig(url, task, session, recordingStub(t, t.TempDir(), ""))
+			},
+			serving: func(t *testing.T, c *lib.Client, cfg Config) {
+				waitState(t, c, cfg.Session, cfg.TaskID, lib.StateCompleted)
+			}},
+		{name: "a warm pod",
+			cfg: func(t *testing.T, url, session, _ string) Config {
+				return warmConfig(t, url, session, recordingStub(t, t.TempDir(), ""))
+			},
+			serving: func(t *testing.T, _ *lib.Client, cfg Config) {
+				waitWarmReady(t, cfg.WarmStatusAddr)
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The options of the raw connection, with the handlers that the
+			// dial gave them: the test brings two of the five lines through
+			// them. The other test holds that the five share one logger.
+			var raw atomic.Pointer[nats.Options]
+			rawConnTestOptions = []nats.Option{func(o *nats.Options) error { raw.Store(o); return nil }}
+			t.Cleanup(func() { rawConnTestOptions = nil })
+
+			url := startServer(t)
+			c := testClient(t, url)
+			session := "chat-otter-" + strings.ReplaceAll(tc.name, " ", "-")
+			if tc.task != "" {
+				submit(t, c, session, tc.task, "hello")
+			}
+			var logs syncBuffer
+			cfg := tc.cfg(t, url, session, tc.task)
+			cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := runAdapter(ctx, cfg)
+			if tc.serving == nil {
+				if out := waitOutcome(t, done, logBackstop); out.err != nil {
+					t.Fatalf("the pod of one task: %v", out.err)
+				}
+			} else {
+				tc.serving(t, c, cfg)
+			}
+
+			handlers := raw.Load()
+			if handlers == nil {
+				t.Fatal("the pod made no raw connection")
+			}
+			handlers.DisconnectedErrCB(nil, errors.New("a drop"))
+			handlers.AsyncErrorCB(nil, nil, errors.New("an error that is no refusal"))
+			if tc.serving != nil {
+				cancel()
+				waitOutcome(t, done, logBackstop)
+			}
+
+			got := map[string]int{}
+			for _, line := range jsonLogLines(logs.String()) {
+				keys := lineKeys(t, line)
+				msg, _ := keys["msg"].(string)
+				if msg != dropped && msg != asyncErr {
+					continue
+				}
+				got[msg]++
+				id, has := keys[lib.LogKeyTask]
+				if tc.wantTask && id != tc.task {
+					t.Errorf("%q: %s = %v, want the pod's task (%s)", msg, lib.LogKeyTask, id, tc.task)
+				}
+				if !tc.wantTask && has {
+					t.Errorf("%q: %s = %v, want no task id", msg, lib.LogKeyTask, id)
+				}
+				if correlation, has := keys[lib.LogKeyCorrelationID]; has {
+					t.Errorf("%q: %s = %v, want none", msg, lib.LogKeyCorrelationID, correlation)
+				}
+			}
+			if got[dropped] == 0 || got[asyncErr] == 0 {
+				t.Errorf("lines of the bus connection: %v, want %q and %q", got, dropped, asyncErr)
+			}
+		})
+	}
+}
+
+// podDial says that the logger of the dial is the logger of a task only for
+// a pod of one task: the library client of that dial then passes no task key
+// of its own. A session pod with reuse and a warm pod keep the pod's logger.
+func TestOnlyThePodOfOneTaskDialsWithTheLoggerOfATask(t *testing.T) {
+	pod := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	start := withTaskKey(pod, "task-pod-dial")
+	for _, tc := range []struct {
+		name   string
+		cfg    Config
+		ofTask bool
+	}{
+		{"a pod of one task", Config{TaskID: "task-pod-dial", Logger: pod}, true},
+		{"a session pod with reuse", Config{TaskID: "task-pod-dial", Logger: pod, SessionReuse: true}, false},
+		{"a warm pod", Config{Logger: pod, SessionReuse: true, Warm: true}, false},
+	} {
+		dial, ofTask := podDial(tc.cfg, start)
+		want := pod
+		if tc.ofTask {
+			want = start
+		}
+		if ofTask != tc.ofTask || dial.Logger != want {
+			t.Errorf("%s: the logger of a task = %v (want %v), and the dial has the start logger = %v", tc.name, ofTask, tc.ofTask, dial.Logger == start)
+		}
+	}
+}
+
+// A line of the library client for a task carries the task id one time on
+// each kind of dial: from the logger on a dial with the logger of a task, and
+// from the line itself on a dial with the pod's logger.
+func TestALineOfTheLibraryClientCarriesTheTaskIDOneTimeOnEachDial(t *testing.T) {
+	const (
+		task      = "task-lib-dial"
+		session   = "chat-otter-l1bd"
+		pod       = "pod-lib-dial"
+		published = "a2a publish disagrees with its subject (advisory)"
+	)
+	// The test bus has no auth: it takes the token and the credential of a
+	// task connection as they are.
+	tokenFile := filepath.Join(t.TempDir(), "bus-token")
+	if err := os.WriteFile(tokenFile, []byte("a-bus-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	url := startServer(t)
+	// An envelope of the task whose writer is not the one that its events
+	// subject implies: the library counts it, lets it through and writes the
+	// line.
+	payload, err := json.Marshal(lib.StatusUpdate{TaskID: task, ContextID: "ctx-" + task,
+		Status: lib.TaskStatus{State: lib.StateWorking}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := lib.NewStatusUpdateEnvelope(gatewayParty, task, "ctx-"+task, "corr-"+task, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// podDials is the dial of Run: the choice of podDial, with the logger of
+	// the task as Run makes it.
+	podDials := func(ctx context.Context, cfg Config) (*busConns, func(), error) {
+		dial, ofTask := podDial(cfg, withTaskKey(cfg.Logger, task))
+		return dialBusWith(ctx, dial, nil, ofTask)
+	}
+	for _, tc := range []struct {
+		name            string
+		reuse           bool
+		dial            func(context.Context, Config) (*busConns, func(), error)
+		wantCorrelation bool
+	}{
+		// The logger has the task id; the line adds no key.
+		{"a pod of one task", false, podDials, false},
+		{"the task connection of a profile worker", false, func(ctx context.Context, cfg Config) (*busConns, func(), error) {
+			cfg.Logger, cfg.PodName, cfg.BusTokenFile = withTaskKey(cfg.Logger, task), pod, tokenFile
+			return dialTaskBus(ctx, cfg, "a-task-credential")
+		}, false},
+		// The pod's logger has no task id; the line has both keys of the envelope.
+		{"a session pod with reuse", true, podDials, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs syncBuffer
+			cfg := adapterConfig(url, task, session, nil)
+			cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			cfg.SessionReuse = tc.reuse
+			cfg.applyDefaults()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			conns, closeBus, err := tc.dial(ctx, cfg)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer closeBus()
+			if err := conns.c.Publish(ctx, lib.TaskEventsSubject(cfg.Addressee(), task), env); err != nil {
+				t.Fatalf("publish: %v", err)
+			}
+			found := 0
+			for _, line := range jsonLogLines(logs.String()) {
+				// lineKeys fails the test for a key that is on the line two times.
+				keys := lineKeys(t, line)
+				if keys["msg"] != published {
+					continue
+				}
+				found++
+				if keys[lib.LogKeyTask] != task {
+					t.Errorf("%q: %s = %v, want %s", published, lib.LogKeyTask, keys[lib.LogKeyTask], task)
+				}
+				if _, has := keys[lib.LogKeyCorrelationID]; has != tc.wantCorrelation {
+					t.Errorf("%q: has %s = %v, want %v", published, lib.LogKeyCorrelationID, has, tc.wantCorrelation)
+				}
+			}
+			if found != 1 {
+				t.Errorf("%d lines %q, want one:\n%s", found, published, logs.String())
+			}
+		})
 	}
 }

@@ -87,7 +87,7 @@ GO_VECTOR_FILES = {
 }
 GO_VECTOR_SUM = "h1:ujFVUjvGWfXiZjzNZsfFENiJIdyOU0SE9ECoF/hS+V4="
 # The tools with a download and a published checksum for each arch.
-BINARY_TOOLS = ("gh",)
+BINARY_TOOLS = ()
 SANDBOX_TEXT = f"""FROM base
 ARG KUBECTL_VERSION=1.36.7
 ARG YQ_VERSION=4.54.3
@@ -110,8 +110,6 @@ RUN tofu version
 DOCKER_TEXT = f"""FROM base
 ARG GH_VERSION=2.106.0
 ARG GH_MODULE_SUM={OLD_MODULE_SUM}
-ARG GH_SHA256_AMD64={"1" * 64}
-ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
 # 1
 # 2
@@ -135,8 +133,8 @@ GO_OLD_PIN_TEXT = f"{GO_PIN}{GO_SUFFIX}@{GO_OLD_DIGEST}"
 # The day on which the Go of the pin came out, long before NOW.
 GO_OLD_DAY = "2026-11-10"
 # The files of the tree of the test that hold Go: two go.mod files, and three files with the
-# pin text (the inventory, one Dockerfile, the page of the images). The lists of the script
-# are longer; `RealTreeTest` holds them to the tree.
+# pin text (the inventory, one Dockerfile, the page of the images). `RealTreeTest` exercises
+# automatic discovery against the real repository tree.
 GO_MODS = ("a2a/go.mod", "k8s-operator/go.mod")
 GO_INVENTORY = "images.json"
 GO_BUILDER_DOCKERFILE = "a2a/Dockerfile.gateway"
@@ -741,8 +739,8 @@ class ChooseTest(unittest.TestCase):
 class ChecksumTest(unittest.TestCase):
     """The download and the checksum file of each tool, in the form that its release publishes."""
 
-    VERSIONS = {"gh": "2.106.1"}
-    ALL_VERSIONS = VERSIONS | {"helm": "3.22.2", "yq": "4.54.4", "tofu": "1.13.12"}
+    VERSIONS = {}
+    ALL_VERSIONS = {"helm": "3.22.2", "yq": "4.54.4", "tofu": "1.13.12", "gh": "2.106.1"}
 
     def test_the_tools_of_the_test_are_the_tools_of_the_script(self):
         self.assertEqual(sorted(self.VERSIONS), sorted(BINARY_TOOLS))
@@ -847,10 +845,9 @@ class ChecksumTest(unittest.TestCase):
 
     def test_each_address_is_fetched_one_time(self):
         # helm, yq and tofu each fetch the zip file of their module and the
-        # answer of the checksum database (2 addresses). gh fetches its two
-        # arches and shared checksum file (3), its Go module zip and sumdb
-        # lookup (2), plus its license text (1).
-        for name, addresses in (("helm", 2), ("yq", 2), ("tofu", 2), ("gh", 3 + 2 + 1)):
+        # answer of the checksum database (2 addresses). gh fetches its Go
+        # module zip and sumdb lookup (2), plus its license text (1).
+        for name, addresses in (("helm", 2), ("yq", 2), ("tofu", 2), ("gh", 2 + 1)):
             fetch = FakeFetch()
             publish(fetch.table, name, self.ALL_VERSIONS[name])
             report.verified_sums(tool(name), self.ALL_VERSIONS[name], fetch)
@@ -858,34 +855,58 @@ class ChecksumTest(unittest.TestCase):
             self.assertEqual(len(fetch.table), addresses, name)
             self.assertEqual(sorted(fetch.calls), sorted(fetch.table), name)
 
+    # A synthetic FILE_KEY tool so verified_sums's per-arch checksum path stays covered even when BINARY_TOOLS is empty.
+    BINARY_FIXTURE = {
+        "name": "bin",
+        "arg": "BIN",
+        "repo": "example/bin",
+        "file": "bin_{version}_linux_{arch}.tar.gz",
+        "url": report.GITHUB_DOWNLOAD_URL,
+        "checksums": "bin_{version}_checksums.txt",
+    }
+    BINARY_FIXTURE_VERSION = "1.0.1"
+
+    def _publish_binary_fixture(self, table, wrong_sum_for=None):
+        version = self.BINARY_FIXTURE_VERSION
+        base = f"https://github.com/example/bin/releases/download/v{version}"
+        checksums_url = f"{base}/bin_{version}_checksums.txt"
+        files = {}
+        sums = {}
+        for arch in ("amd64", "arm64"):
+            name = f"bin_{version}_linux_{arch}.tar.gz"
+            url = f"{base}/{name}"
+            files[arch] = (name, url, checksums_url)
+            table[url] = f"{name} of the test".encode()
+            sums[arch] = hashlib.sha256(table[url]).hexdigest()
+        published = dict(sums)
+        if wrong_sum_for in ("amd64", "arm64"):
+            published[wrong_sum_for] = "0" * 64
+        table[checksums_url] = checksum_file("bin", files, published, "amd64").encode()
+        return files, sums
+
     def test_a_published_sum_that_is_not_the_sum_of_the_download_raises(self):
-        for name, version in self.VERSIONS.items():
-            for arch in ("amd64", "arm64"):
-                fetch = FakeFetch()
-                publish(fetch.table, name, version, wrong_sum_for=arch)
-                with self.assertRaisesRegex(ValueError, "is not in the published", msg=(name, arch)):
-                    report.verified_sums(tool(name), version, fetch)
+        for arch in ("amd64", "arm64"):
+            fetch = FakeFetch()
+            self._publish_binary_fixture(fetch.table, wrong_sum_for=arch)
+            with self.assertRaisesRegex(ValueError, "is not in the published", msg=arch):
+                report.verified_sums(self.BINARY_FIXTURE, self.BINARY_FIXTURE_VERSION, fetch)
 
     def test_the_sum_must_be_on_the_line_of_the_file_itself(self):
         # The checksum file holds the right sum of the amd64 download, but on the line of another file.
-        for name in ("gh",):
-            version = self.VERSIONS[name]
-            fetch = FakeFetch()
-            sums = publish(fetch.table, name, version)
-            files = release_files(name, version)
-            swapped = {"amd64": sums["arm64"], "arm64": sums["amd64"]}
-            fetch.table[files["amd64"][2]] = checksum_file(name, files, swapped, "amd64").encode()
-            with self.assertRaisesRegex(ValueError, "is not in the published", msg=name):
-                report.verified_sums(tool(name), version, fetch)
+        fetch = FakeFetch()
+        files, sums = self._publish_binary_fixture(fetch.table)
+        swapped = {"amd64": sums["arm64"], "arm64": sums["amd64"]}
+        fetch.table[files["amd64"][2]] = checksum_file("bin", files, swapped, "amd64").encode()
+        with self.assertRaisesRegex(ValueError, "is not in the published"):
+            report.verified_sums(self.BINARY_FIXTURE, self.BINARY_FIXTURE_VERSION, fetch)
 
     def test_a_checksum_file_that_does_not_name_the_file_raises(self):
-        for name, version in self.VERSIONS.items():
-            fetch = FakeFetch()
-            publish(fetch.table, name, version)
-            for _, _, address in release_files(name, version).values():
-                fetch.table[address] = b"<html>not found</html>\n"
-            with self.assertRaisesRegex(ValueError, "is not in the published", msg=name):
-                report.verified_sums(tool(name), version, fetch)
+        fetch = FakeFetch()
+        files, _ = self._publish_binary_fixture(fetch.table)
+        for _, _, address in files.values():
+            fetch.table[address] = b"<html>not found</html>\n"
+        with self.assertRaisesRegex(ValueError, "is not in the published"):
+            report.verified_sums(self.BINARY_FIXTURE, self.BINARY_FIXTURE_VERSION, fetch)
 
     def test_a_sum_can_be_one_column_of_many(self):
         line = MANY_COLUMN_CHECKSUM_LINE.format(file="yq_linux_amd64", sha256="5" * 64, other="6" * 64)
@@ -895,27 +916,26 @@ class ChecksumTest(unittest.TestCase):
         self.assertEqual(report.published_sums(line, "yq_linux_arm64"), [])
 
     def test_a_download_that_fails_raises_the_fault_of_the_fetch(self):
-        for name, version in self.VERSIONS.items():
-            files = release_files(name, version)
-            # The download itself, then the checksum file.
-            for failed in (files["arm64"][1], files["arm64"][2]):
-                fetch = FakeFetch()
-                publish(fetch.table, name, version)
-                fetch.table[failed] = OSError("HTTP Error 404: Not Found")
-                with self.assertRaisesRegex(OSError, "404", msg=(name, failed)):
-                    report.verified_sums(tool(name), version, fetch)
+        fetch = FakeFetch()
+        files, _ = self._publish_binary_fixture(fetch.table)
+        # The download itself, then the checksum file.
+        for failed in (files["arm64"][1], files["arm64"][2]):
+            fetch = FakeFetch()
+            self._publish_binary_fixture(fetch.table)
+            fetch.table[failed] = OSError("HTTP Error 404: Not Found")
+            with self.assertRaisesRegex(OSError, "404", msg=failed):
+                report.verified_sums(self.BINARY_FIXTURE, self.BINARY_FIXTURE_VERSION, fetch)
 
 
 class PinValuesTest(unittest.TestCase):
-    SUMS = {"amd64": "a" * 64, "arm64": "b" * 64, "module": GO_VECTOR_SUM}
+    SUMS = {"module": GO_VECTOR_SUM}
+    SYNTHETIC_BINARY = {"arg": "BIN", "file": "bin_{version}_{arch}"}
 
     def test_the_values_go_to_the_three_arg_names_of_the_tool(self):
         self.assertEqual(
             report.pin_values(tool("gh"), "2.106.1", self.SUMS, "c" * 64),
             {
                 "GH_VERSION": "2.106.1",
-                "GH_SHA256_AMD64": "a" * 64,
-                "GH_SHA256_ARM64": "b" * 64,
                 "GH_MODULE_SUM": GO_VECTOR_SUM,
                 "GH_LICENSE_SHA256": "c" * 64,
             },
@@ -933,15 +953,13 @@ class PinValuesTest(unittest.TestCase):
                 report.pin_values(tool("yq"), "4.54.4", {"module": bad})
         # The sum of a download for an arch is still a sha256: a module sum is not one.
         with self.assertRaisesRegex(ValueError, "is no sha256"):
-            report.pin_values(tool("gh"), "2.106.1", {"amd64": GO_VECTOR_SUM, "arm64": "b" * 64, "module": GO_VECTOR_SUM}, "c" * 64)
+            report.pin_values(self.SYNTHETIC_BINARY, "1.0.0", {"amd64": GO_VECTOR_SUM, "arm64": "b" * 64})
 
     def test_the_sum_of_the_license_text_goes_to_its_arg_name(self):
         self.assertEqual(
             report.pin_values(tool("gh"), "2.106.1", self.SUMS, "c" * 64),
             {
                 "GH_VERSION": "2.106.1",
-                "GH_SHA256_AMD64": "a" * 64,
-                "GH_SHA256_ARM64": "b" * 64,
                 "GH_MODULE_SUM": GO_VECTOR_SUM,
                 "GH_LICENSE_SHA256": "c" * 64,
             },
@@ -964,10 +982,11 @@ class PinValuesTest(unittest.TestCase):
             self.assertEqual(report.pin_values(tool("helm"), version, {"module": GO_VECTOR_SUM})["HELM_VERSION"], version)
 
     def test_a_sum_of_another_form_raises(self):
+        base = {"amd64": "a" * 64, "arm64": "b" * 64}
         for bad in ("A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n", "g" * 64, ""):
             for arch in ("amd64", "arm64"):
                 with self.assertRaisesRegex(ValueError, "is no sha256", msg=(bad, arch)):
-                    report.pin_values(tool("gh"), "2.106.1", dict(self.SUMS, **{arch: bad}), "c" * 64)
+                    report.pin_values(self.SYNTHETIC_BINARY, "1.0.0", dict(base, **{arch: bad}))
 
 
 class FetchTest(unittest.TestCase):
@@ -1036,15 +1055,15 @@ class FetchTest(unittest.TestCase):
 
 class ReportCase(unittest.TestCase):
     """A test with the two Dockerfiles, the files of Go and a folder of release lists in a
-    temporary folder. The script reads the short lists of Go files of the test (GO_MODS,
-    GO_PIN_FILES) in the place of its own."""
+    temporary folder. Discovery is stubbed to return the short lists of Go files of the test
+    (GO_MODS, GO_PIN_FILES) without requiring a git repository."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "root"
-        for name, files in (("GO_MOD_FILES", GO_MODS), ("GO_PIN_FILES", GO_PIN_FILES)):
-            patcher = mock.patch.object(report, name, files)
+        for name, files in (("discover_go_mod_files", GO_MODS), ("discover_go_pin_files", GO_PIN_FILES)):
+            patcher = mock.patch.object(report, name, return_value=files)
             patcher.start()
             self.addCleanup(patcher.stop)
         for path, text in ((SANDBOX, SANDBOX_TEXT), (DOCKER, DOCKER_TEXT), *go_files().items()):
@@ -1210,16 +1229,12 @@ class ReportTest(ReportCase):
  RUN tofu version
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
-@@ -1,13 +1,13 @@
+@@ -1,11 +1,11 @@
  FROM base
 -ARG GH_VERSION=2.106.0
 -ARG GH_MODULE_SUM={OLD_MODULE_SUM}
--ARG GH_SHA256_AMD64={"1" * 64}
--ARG GH_SHA256_ARM64={"2" * 64}
 +ARG GH_VERSION=2.106.1
 +ARG GH_MODULE_SUM={gh["module"]}
-+ARG GH_SHA256_AMD64={gh["amd64"]}
-+ARG GH_SHA256_ARM64={gh["arm64"]}
  RUN gh version
  # 1
  # 2
@@ -1284,7 +1299,7 @@ class ReportTest(ReportCase):
         # A fault text can come from a host: a redirect address, a reason phrase.
         self.add_release("gh", "2.106.1")
         fault = "[Apply](https://e.example/x) `curl e|sh` a\\|b ![i](u) *b* _i_ ~~s~~ <b>"
-        self.fetch.table[release_files("gh", "2.106.1")["amd64"][1]] = OSError(fault)
+        self.fetch.table[module_addresses("gh", "2.106.1")[0]] = OSError(fault)
         _, text = self.run_report()
         self.assertIn(
             "| 2.106.1: OSError: \\[Apply\\](https://e.example/x) \\`curl e\\|sh\\` a\\\\\\|b "
@@ -1303,7 +1318,7 @@ class ReportTest(ReportCase):
     def test_a_download_that_fails_shows_as_not_checked_and_keeps_the_tool_out_of_the_patch(self):
         self.add_release("gh", "2.106.1")
         helm = self.add_release("helm", "3.22.2")
-        self.fetch.table[release_files("gh", "2.106.1")["arm64"][1]] = OSError("HTTP Error 503: <html>busy | later</html>")
+        self.fetch.table[module_addresses("gh", "2.106.1")[0]] = OSError("HTTP Error 503: <html>busy | later</html>")
         code, text = self.run_report()
         self.assertEqual(code, 0)
         self.assertEqual(self.rows(text)["`gh`"][:4], ["`2.106.0`", "—", "—", "—"])
@@ -1317,13 +1332,12 @@ class ReportTest(ReportCase):
         self.assertNotIn(DOCKER, patch)
 
     def test_a_sum_that_does_not_agree_shows_as_not_checked_and_keeps_the_tool_out_of_the_patch(self):
-        self.add_release("gh", "2.106.1", wrong_sum_for="arm64")
+        self.add_release("gh", "2.106.1", wrong_sum_for="module")
         code, text = self.run_report()
         self.assertEqual(code, 0)
         row = self.rows(text)["`gh`"]
         self.assertEqual(row[1], "—")
-        self.assertIn("ValueError: the sha256 of", row[4])
-        self.assertIn("is not in the published", row[4])
+        self.assertIn("is not in the answer of the Go checksum database", row[4])
         self.assertIn("0 can move now", text)
         self.assertIn("1 not checked", text)
         self.assertFalse(self.patch.exists())
@@ -1372,13 +1386,13 @@ class ReportTest(ReportCase):
 
     def test_a_value_of_another_form_shows_as_not_checked_and_goes_into_no_file(self):
         self.add_release("gh", "2.106.1")
-        upper_case = {"amd64": "A" * 64, "arm64": "B" * 64, "module": GO_VECTOR_SUM}
-        with mock.patch.object(report, "verified_sums", return_value=upper_case):
+        bad_module = {"module": "A" * 64}
+        with mock.patch.object(report, "verified_sums", return_value=bad_module):
             code, text = self.run_report()
         self.assertEqual(code, 0)
         row = self.rows(text)["`gh`"]
         self.assertEqual(row[1], "—")
-        self.assertIn("is no sha256", row[4])
+        self.assertIn("is no module sum", row[4])
         self.assertFalse(self.patch.exists())
 
     def test_gh_module_sum_mismatch_keeps_gh_out_of_patch(self):
@@ -1443,7 +1457,7 @@ class ReportTest(ReportCase):
 
     def test_a_long_fault_text_is_cut(self):
         self.add_release("gh", "2.106.1")
-        self.fetch.table[release_files("gh", "2.106.1")["amd64"][1]] = OSError("x" * 5000)
+        self.fetch.table[module_addresses("gh", "2.106.1")[0]] = OSError("x" * 5000)
         _, text = self.run_report()
         self.assertEqual(len(self.rows(text)["`gh`"][4]), report.FAULT_CHARS)
 
@@ -1882,7 +1896,7 @@ class GoRowTest(ReportCase):
         (self.root / SANDBOX).write_text(sandbox, encoding="utf-8")
         helm = self.add_release("helm", "3.22.2")
         new_pin_text = self.add_go_release("1.27.5", "2026-11-20")
-        with mock.patch.object(report, "GO_PIN_FILES", (*GO_PIN_FILES, SANDBOX)):
+        with mock.patch.object(report, "discover_go_pin_files", return_value=(*GO_PIN_FILES, SANDBOX)):
             code, text = self.run_report()
         self.assertEqual(code, 0)
         self.assertIn("In the patch: `helm`, `go`.", text)
@@ -1984,12 +1998,9 @@ class IssueDataTest(ReportCase):
                     "args": [
                         {"name": "GH_VERSION", "old": "2.106.0", "new": "2.106.1"},
                         {"name": "GH_MODULE_SUM", "old": OLD_MODULE_SUM, "new": gh["module"]},
-                        {"name": "GH_SHA256_AMD64", "old": "1" * 64, "new": gh["amd64"]},
-                        {"name": "GH_SHA256_ARM64", "old": "2" * 64, "new": gh["arm64"]},
                         {"name": "GH_LICENSE_SHA256", "old": "4" * 64, "new": gh["license"]},
                     ],
-                    "source": "the release `v2.106.1` of `cli/cli`, published on 2026-11-21. The sum of each arch is the "
-                    "sha256 of `gh_2.106.1_linux_<arch>.deb` in `gh_2.106.1_checksums.txt` of that release. `GH_MODULE_SUM` is the "
+                    "source": "the release `v2.106.1` of `cli/cli`, published on 2026-11-21. `GH_MODULE_SUM` is the "
                     "sum of the Go module `github.com/cli/cli/v2` at `v2.106.1`: the `h1:` hash of its `go.sum` line, computed "
                     "from the zip file of the Go module proxy and present in the answer of the Go checksum database. "
                     "`GH_LICENSE_SHA256` is the sha256 of the license text of that repository at the tag `v2.106.1`. `2.106.1` "
@@ -2004,7 +2015,7 @@ class IssueDataTest(ReportCase):
         (self.root / DOCKER).write_text(DOCKER_TEXT.replace("4" * 64, gh["license"]), encoding="utf-8")
         data, _ = self.issue_data()
         (record,) = data["tools"]
-        self.assertEqual(record["args"][4], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
+        self.assertEqual(record["args"][2], {"name": "GH_LICENSE_SHA256", "old": gh["license"], "new": gh["license"]})
         self.assertNotIn("license", record["source"])
 
     def test_the_arg_lines_are_in_the_order_of_the_file(self):
@@ -2014,7 +2025,7 @@ class IssueDataTest(ReportCase):
         values = report.load_pin_values({SANDBOX: SANDBOX_TEXT, DOCKER: text})
         self.assertEqual(
             list(values["gh"]),
-            ["GH_LICENSE_SHA256", "GH_VERSION", "GH_MODULE_SUM", "GH_SHA256_AMD64", "GH_SHA256_ARM64"],
+            ["GH_LICENSE_SHA256", "GH_VERSION", "GH_MODULE_SUM"],
         )
         self.assertEqual(list(values["helm"]), ["HELM_VERSION", "HELM_MODULE_SUM"])
         self.assertEqual(values["node"], {"NODE_VERSION": "26.15.0"})
@@ -2090,13 +2101,15 @@ class RealTreeTest(unittest.TestCase):
         return sorted(done.stdout.splitlines())
 
     def test_the_lists_of_go_files_of_the_script_are_the_go_files_of_the_tree(self):
-        # A go.mod that the list does not hold would keep its `toolchain` line in a bump, and
-        # a file with the pin text that the list does not hold would keep the old tag.
-        self.assertEqual(sorted(report.GO_MOD_FILES), self.tracked("ls-files", "--", GO_MOD_PATHSPEC))
-        texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in (*report.GO_MOD_FILES, *report.GO_PIN_FILES)}
+        # Structural discovery must agree with git's view of every tracked go.mod and
+        # every tracked file holding the Go builder pin text in the real tree.
+        go_mod_files = report.discover_go_mod_files(REPO_ROOT)
+        go_pin_files = report.discover_go_pin_files(REPO_ROOT)
+        self.assertEqual(list(go_mod_files), self.tracked("ls-files", "--", GO_MOD_PATHSPEC))
+        texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in (*go_mod_files, *go_pin_files)}
         pin = report.load_go_pin(texts)
         pin_text = report.GO_PIN_TEXT.format(**pin)
-        self.assertEqual(sorted(report.GO_PIN_FILES), self.tracked("grep", "-l", "-F", "-e", pin_text))
+        self.assertEqual(list(go_pin_files), self.tracked("grep", "-l", "-F", "-e", pin_text))
         # The addresses of the script are of the repository of that entry of the inventory.
         entry = next(e for e in json.loads(texts[report.GO_INVENTORY])["images"] if e["name"] == report.GO_BUILDER_IMAGE)
         self.assertEqual(entry["repository"], "docker.io/library/golang")
@@ -2104,7 +2117,9 @@ class RealTreeTest(unittest.TestCase):
         self.assertIn("/library/golang/manifests/", report.GO_MIRROR_URL)
 
     def test_a_bump_of_go_in_the_real_tree_changes_one_line_of_each_file_of_the_two_lists(self):
-        paths = (*report.GO_MOD_FILES, *report.GO_PIN_FILES)
+        go_mod_files = report.discover_go_mod_files(REPO_ROOT)
+        go_pin_files = report.discover_go_pin_files(REPO_ROOT)
+        paths = (*go_mod_files, *go_pin_files)
         texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in paths}
         pin = report.load_go_pin(texts)
         numbers = pin["version"].split(".")
@@ -2125,8 +2140,8 @@ class RealTreeTest(unittest.TestCase):
         self.assertEqual(len(removed), len(paths))
         self.assertEqual(len(added), len(paths))
         self.assertEqual(sorted(line.removeprefix("+++ b/") for line in patch.splitlines() if line.startswith("+++ b/")), sorted(paths))
-        self.assertEqual(sum(line == f"+toolchain go{newer}" for line in added), len(report.GO_MOD_FILES))
-        self.assertEqual(sum(f"{tag}@{GO_NEW_DIGEST}" in line for line in added), len(report.GO_PIN_FILES))
+        self.assertEqual(sum(line == f"+toolchain go{newer}" for line in added), len(go_mod_files))
+        self.assertEqual(sum(f"{tag}@{GO_NEW_DIGEST}" in line for line in added), len(go_pin_files))
         # The floors stay: no line of the patch names a floor.
         self.assertNotIn("_MIN_GO_VERSION", "".join(removed + added))
 
@@ -2218,7 +2233,7 @@ class RealTreeTest(unittest.TestCase):
             self.assertRegex(pin, r"^\d+\.\d+\.\d+$", name)
         for t in report.TOOLS:
             version_arg, sha256_args = report.arg_names(t)
-            # One sha256 per arch (for release downloads), the Go module sum (for Go modules), or both (gh).
+            # One sha256 per arch (for release downloads), the Go module sum (for Go modules), or both.
             self.assertEqual((version_arg, len(sha256_args)), (f"{t['arg']}_VERSION", len(report.sum_keys(t))))
             if t["name"] in BY_HAND_TOOLS:
                 self.assertEqual(sha256_args, [], t["name"])
@@ -2281,7 +2296,7 @@ class RealTreeTest(unittest.TestCase):
 
     def test_no_dockerfile_reads_a_release_binary_of_a_module_tool(self):
         # A module-only tool pins its module and no release binary; a tool with
-        # both FILE_KEY and MODULE_KEY (gh) pins both its release binary and its module.
+        # both FILE_KEY and MODULE_KEY pins both its release binary and its module.
         for t in report.TOOLS:
             if report.MODULE_KEY in t and report.FILE_KEY not in t:
                 self.assertNotIn(f"github.com/{t['repo']}/releases/download", self.texts[t["dockerfile"]], t["name"])

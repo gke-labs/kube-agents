@@ -461,7 +461,7 @@ func TestValidateDelegateForHoldsABatchToTheWidth(t *testing.T) {
 		"an entry over the text cap":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: strings.Repeat("x", lib.DelegateTextCap+1)}}}, width: 4, want: "task 2: text is too long"},
 		"an entry with no addressee":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Text: "y"}}}, width: 4, want: "task 2: addressee is required"},
 		"platform parameters inside":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "platform", Text: "y", Parameters: map[string]string{"cluster": "dev"}}}}, width: 4, want: "task 2: platform takes no parameters"},
-		"a batch over the lib ceiling":     {req: batch(lib.DelegateBatchMax + 1), width: 4, want: "at most 4"},
+		"a batch no reader takes":          {req: batch(lib.DelegateBatchReadMax + 1), width: 4, want: "at most 4"},
 		"an entry naming a script":         {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: "y", Script: "stall-scan"}}}, width: 4, want: "task 2: " + refuseDelegateScript},
 		"a script entry with no text":      {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{{Addressee: "cluster", Script: "stall-scan"}}}, width: 4, want: "task 1: " + refuseDelegateScript},
 		"a script beside the tasks":        {req: lib.DelegateRequest{Script: "stall-scan", Tasks: []lib.DelegateTask{entry}}, width: 4, want: "not both"},

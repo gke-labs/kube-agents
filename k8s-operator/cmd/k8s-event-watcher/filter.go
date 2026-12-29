@@ -132,13 +132,17 @@ type filterConfig struct {
 	// count alone is a delay, not a discriminator, which is why the
 	// autoscaler's own verdicts take precedence over it below.
 	failedSchedulingMinCount int
-	// scaleUpHold is how long a TriggeredScaleUp mark holds the pod's
-	// FailedScheduling events, measured from the mark's event time to the
-	// event's own last sighting rather than to the wall clock (see
-	// failedSchedulingGate for why the two differ after a restart). A ceiling
-	// on the hold, not a floor on the alert: it is cluster-autoscaler's own
-	// node-provision timeout, past which a pod still pending is stuck whatever
-	// the autoscaler last said, and the count backstop applies again.
+	// scaleUpHold is how long a TriggeredScaleUp holds the pod's
+	// FailedScheduling events, measured from the pod's first TriggeredScaleUp
+	// (scaleUpMark.FirstAt) to the event's own last sighting rather than to
+	// the wall clock (see failedSchedulingGate for why the two differ after a
+	// restart). From the first, not the latest: cluster-autoscaler retries a
+	// scale-up that has not delivered, each retry a fresh TriggeredScaleUp,
+	// and a hold that restarted on each one would hold a pod in a retry loop
+	// for as long as the loop lasts. A ceiling on the hold, not a floor on the
+	// alert: it is cluster-autoscaler's own node-provision timeout, past which
+	// a pod still pending is stuck whatever the autoscaler last said, and the
+	// event is forwarded without the count backstop or the minimum span.
 	scaleUpHold time.Duration
 	// failedSchedulingMinSpan is how long, by its own first and last
 	// sighting, a FailedScheduling with no autoscaler verdict must have
@@ -233,7 +237,8 @@ const (
 	defaultFailedSchedulingMinSpan = 2 * time.Minute
 	// defaultScaleUpHold is cluster-autoscaler's default max-node-provision-time.
 	// A scale-up the autoscaler has not delivered by then is one it has given
-	// up on, so a pod still pending past it is reported on the count.
+	// up on, so a pod still pending past it is forwarded without the count or
+	// span backstops.
 	defaultScaleUpHold = 15 * time.Minute
 	// failedSchedulingStaleAfter is how long the scheduler can go without
 	// re-emitting a pod's FailedScheduling before the event describes a pod
@@ -334,8 +339,8 @@ const (
 	fsLogStaleFormat            = "held %s pod=%s/%s (count=%d): last sighting %s ago, the pod is no longer pending"
 	fsLogDeclinedFallbackFormat = "%s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, %s after this sighting; the scheduler has not retried since, falling back to the count backstop"
 	fsLogDeclinedAcceptFormat   = "pass %s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, short-circuiting the count backstop"
-	fsLogScaleUpHoldFormat      = "held %s pod=%s/%s (count=%d): cluster-autoscaler triggered a scale-up %s ago, %s before this sighting, holding up to %s"
-	fsLogScaleUpExpiredFormat   = "%s pod=%s/%s (count=%d): the scale-up triggered %s ago was %s old at this sighting, past the %s hold; falling back to the count backstop"
+	fsLogScaleUpHoldFormat      = "held %s pod=%s/%s (count=%d): cluster-autoscaler first triggered a scale-up %s ago, %s before this sighting, holding up to %s"
+	fsLogScaleUpExpiredFormat   = "pass %s pod=%s/%s (count=%d): cluster-autoscaler first triggered a scale-up %s ago, %s before this sighting, past the %s hold; bypassing the count and span backstops"
 	fsLogAutopilotZeroFormat    = "held %s pod=%s/%s (count=%d): %q on Autopilot cluster %s with no autoscaler verdict — scaled to zero nodes, not a stuck pod"
 	fsLogMinCountFormat         = "held %s pod=%s/%s (count=%d < %d, no autoscaler verdict on record)"
 	fsLogMinSpanFormat          = "held %s pod=%s/%s (count=%d, lasted %s < %s, no autoscaler verdict on record)"
@@ -906,10 +911,17 @@ func (f *filter) decideCommon(ev TriageEvent, canonical string, appliesSettle bo
 //     decline stamped 25 and the replay would pass it on GKE Standard, where
 //     upstream kube-scheduler records through the new API.
 //   - A TriggeredScaleUp mark holds the event at any count while the event's
-//     last sighting is within scaleUpHold of the mark. A node is on its way;
+//     last sighting is within scaleUpHold of the pod's first TriggeredScaleUp
+//     (FirstAt). A node is on its way;
 //     the scheduler retries the pod on every cluster change while it joins,
-//     and the count reaches any threshold before the node is Ready. The mark
-//     is aged against the sighting and not against the clock because the two
+//     and the count reaches any threshold before the node is Ready. The hold
+//     runs from the first attempt and not the latest because
+//     cluster-autoscaler retries a scale-up that has not delivered and
+//     records a fresh TriggeredScaleUp each time: from the latest, a pod in a
+//     retry loop (GKE reports it as provisioning in progress, so the
+//     ComputeClass metrics miss it too) would be held for as long as the
+//     loop lasted. The
+//     mark is aged against the sighting and not against the clock because the two
 //     differ after a restart: the scheduler stops re-emitting the event when
 //     the pod schedules, so a replayed event's sighting is fixed at the end
 //     of its scale-up while the clock keeps moving. Aged against the clock,
@@ -917,17 +929,24 @@ func (f *filter) decideCommon(ev TriageEvent, canonical string, appliesSettle bo
 //     while the sighting stayed under the staleness check for as long again
 //     as the scale-up took, and a restart in that window would open a card
 //     for a pod that had been Running for up to fifteen minutes. For a live
-//     event the sighting is the present, so the two readings are the same;
-//     a pod still pending past the hold is sighted again with a fresh
-//     timestamp and falls through to the count as before.
+//     event the sighting is the present, so the two readings are the same.
+//     A pod still pending past the hold is sighted again with a fresh
+//     timestamp and is forwarded at any count and any span: it has waited
+//     out the autoscaler's own provision timeout since its first attempt,
+//     and the count backstop, which restarts at one each time the
+//     scheduler's message changes, would only delay it further.
 //   - An Autopilot cluster that has scaled itself to zero nodes is held, on
 //     three things: the cluster is Autopilot, the message is kube-scheduler's
 //     no-nodes text, and no autoscaler verdict is on record
 //     (autopilotScaleToZero). Before the count backstop because the count is
 //     what it defeats — the scheduler retries these pods forever, so every GKE
 //     system pod on such a cluster crosses any threshold and reopens a
-//     Critical card on every master upgrade, which renames their UIDs.
-//   - Otherwise the count backstop applies, with the same fail-open on zero
+//     Critical card on every master upgrade, which renames their UIDs. It
+//     runs where it always has, after the scale-up hold and before the pass
+//     past it, though a pod with a TriggeredScaleUp on record never matches
+//     it: it reads the absence of a verdict.
+//   - Otherwise, with no verdict on record or a decline the sighting does not
+//     postdate, the count backstop applies, with the same fail-open on zero
 //     as the other debounces. The count is one event object's: both recorders
 //     start a new object at count 1 when the scheduler's message changes, so
 //     a pod whose message churns reaches the threshold later than one whose
@@ -965,6 +984,13 @@ func (f *filter) failedSchedulingGate(ev TriageEvent, now time.Time) (gate filte
 			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.LastSeen).Round(time.Second))
 		return gateFailedSchedulingStale
 	}
+	// Kept as a flag instead of returning inside case scaleUpTriggered so
+	// autopilotScaleToZero stays ahead of the pass-through if its
+	// Verdict == scaleUpNone precondition is ever relaxed; the two are mutually
+	// exclusive today.
+	pastScaleUpHold := false
+	var firstAt time.Time
+	var sinceFirst time.Duration
 	switch ev.ScaleUp.Verdict {
 	case scaleUpDeclined:
 		if !ev.LastSeen.IsZero() && !ev.LastSeen.Truncate(time.Second).After(ev.ScaleUp.At.Truncate(time.Second)) {
@@ -982,19 +1008,30 @@ func (f *filter) failedSchedulingGate(ev TriageEvent, now time.Time) (gate filte
 		if sighting.IsZero() {
 			sighting = now
 		}
-		sinceMark := sighting.Sub(ev.ScaleUp.At)
-		if sinceMark <= f.cfg.scaleUpHold {
+		// FirstAt is set on every mark the memo returns with this verdict;
+		// a mark with none (built by hand) is aged from its own stamp, the
+		// latest, which holds longer rather than shorter.
+		firstAt = ev.ScaleUp.FirstAt
+		if firstAt.IsZero() {
+			firstAt = ev.ScaleUp.At
+		}
+		sinceFirst = sighting.Sub(firstAt)
+		if sinceFirst <= f.cfg.scaleUpHold {
 			note(fsLogScaleUpHoldFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), max(sinceMark, 0).Round(time.Second), f.cfg.scaleUpHold)
+				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(firstAt).Round(time.Second), max(sinceFirst, 0).Round(time.Second), f.cfg.scaleUpHold)
 			return gateScaleUpHold
 		}
-		note(fsLogScaleUpExpiredFormat,
-			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), sinceMark.Round(time.Second), f.cfg.scaleUpHold)
+		pastScaleUpHold = true
 	}
 	if f.cfg.autopilotScaleToZeroHold && autopilotScaleToZero(ev) {
 		note(fsLogAutopilotZeroFormat,
 			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.Message, ev.Cluster)
 		return gateAutopilotScaleToZero
+	}
+	if pastScaleUpHold {
+		note(fsLogScaleUpExpiredFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(firstAt).Round(time.Second), sinceFirst.Round(time.Second), f.cfg.scaleUpHold)
+		return gateAccepted
 	}
 	if belowMinCount(ev.Count, f.cfg.failedSchedulingMinCount) {
 		note(fsLogMinCountFormat,

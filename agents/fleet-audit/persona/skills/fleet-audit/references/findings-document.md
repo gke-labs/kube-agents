@@ -2,6 +2,8 @@
 
 Part of the `fleet-audit` skill (`/var/lib/agent-persona/skills/fleet-audit/SKILL.md`), which says when to open this file.
 
+`audit_report.py assemble` writes the document's scope, findings and `checks_run` from the children's records; you write only each finding's `recommendation` and `remediation`, through `fill`. The rules below say what those fields hold and what the scripts refuse, for when a refusal names one.
+
 ## The findings document
 
 ```json
@@ -252,17 +254,22 @@ field, and publishes nothing:
   missing parents and commit the file happily. A manifest in a directory the deploying tool does not
   apply merges clean, closes the finding for exactly one run, and changes nothing on the cluster —
   then returns next run as `pr-merged-persists`, where none of the documented explanations fits.
-- **`finish` adds to each `manual` `note` where the fix belongs, from the collector's candidate.**
-  It names the `declaration` file, or else the `release_declaration` file (its next sync or upgrade
+- **`finish` adds to each `manual` `note` where the fix belongs, from the collector's candidate,
+  or from the location `assemble --workspace` wrote.** On a document that `assemble --workspace`
+  built, a finding with no collector candidate gets its location note from the checkout `workspace`
+  cloned: the `declaration` file or the `namespace_directory`, never a `release_declaration` or a
+  `reconciler`, which only the cluster shows. A collector candidate for the same finding wins. It
+  names the `declaration` file, or else the `release_declaration` file (its next sync or upgrade
   can revert a patch to the live object), or else the `namespace_directory` for a new object (with
   the `resources:` entry that an `overlay` source needs, or the `metadata.namespace` that a
   `cluster` source needs). It skips that location note when your note names the same path and the
   cut below keeps that mention. It also names the `reconciler`, whose next sync or upgrade can
   revert a change made by hand. The notes go in a paragraph of their own after your note. It writes
-  no note for a candidate without these fields, and none for a fix that `finish` wrote itself, that
-  you declined with `--decline-fix`, or that an open pull request carries. A fix whose pull request
-  merged while the finding still reproduces, or that a person closed, gets the notes. It removes
-  route notes that your note copied from an earlier ledger, from a note of every remediation kind.
+  no note for a candidate or an assembled location without these fields, and none for a fix that
+  `finish` wrote itself, that you declined with `--decline-fix`, or that an open pull request
+  carries. A fix whose pull request merged while the finding still reproduces, or that a person
+  closed, gets the notes. It removes route notes that your note copied from an earlier ledger, from
+  a note of every remediation kind.
   It closes a code fence that your note
   leaves open. When your note and the route notes together are longer than the note cap, it cuts
   your note and ends it with ` …(truncated)`, so that the route notes fit. The cut does not go into

@@ -92,6 +92,7 @@ export default defineConfig({
                 { label: 'Helm and Kind', link: '/install/helm-and-kind/' },
                 { label: 'GitLab as the GitOps forge', link: '/install/gitlab/' },
                 { label: 'Bitbucket as the GitOps forge', link: '/install/bitbucket/' },
+                { label: 'Azure DevOps as the GitOps forge', link: '/install/azure-devops/' },
                 { label: 'Gitea as the GitOps forge', link: '/install/gitea/' },
                 { label: 'Uninstall', link: '/install/uninstall/' },
               ],

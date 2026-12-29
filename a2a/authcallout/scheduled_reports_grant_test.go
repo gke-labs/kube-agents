@@ -133,6 +133,29 @@ func TestTheEventReportsBucketIsTheGatewaysAlone(t *testing.T) {
 	assertGatewayOnlyBucket(t, lib.EventReportsBucket, "k8s-event.task-0123456789abcdef")
 }
 
+// TestTheScheduledRunStepsBucketIsTheGatewaysAlone is the same measurement
+// for SCHEDULED_RUN_STEPS: a principal that could write a record could plant
+// steps or a result the console shows as a scheduled run's, and one that
+// could read it would see every scheduled run's steps past the report's
+// visibility rule.
+func TestTheScheduledRunStepsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.ScheduledRunStepsBucket, "compliance-audit.task-0123456789abcdef")
+}
+
+// TestTheEventRunStepsBucketIsTheGatewaysAlone is the same measurement for
+// EVENT_RUN_STEPS, for an event trigger's runs.
+func TestTheEventRunStepsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.EventRunStepsBucket, "k8s-event.task-0123456789abcdef")
+}
+
+// TestTheUserMemoryBucketIsTheGatewaysAlone is the same measurement for
+// user-memory: session pods, profile workers, and every other principal must
+// hold no read or write access to personal conversational memory.
+func TestTheUserMemoryBucketIsTheGatewaysAlone(t *testing.T) {
+	t.Parallel()
+	assertGatewayOnlyBucket(t, lib.UserMemoryBucket, "u.alice_0123456789ab")
+}
+
 // assertGatewayOnlyBucket holds bucket, at key, to the gateway alone: see
 // TestTheScheduledReportsBucketIsTheGatewaysAlone.
 func assertGatewayOnlyBucket(t *testing.T, bucket, key string) {

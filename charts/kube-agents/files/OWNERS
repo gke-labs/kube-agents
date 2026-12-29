@@ -1,0 +1,14 @@
+# litellm_call_log_callback.py is left out of the replay answer key whatever its
+# bytes (hack/replay-proxy/litellm_key.py, GUARDED_FILES), so an edit to it
+# moves no key and replay keeps serving answers recorded before it. Its tests
+# stand in for the pin, and a change to it is reviewed as a key change, so it
+# needs an eval-crew approver and a root approver does not count
+# (no_parent_owners), as hack/replay-proxy/ does (hack/OWNERS). tests/OWNERS
+# fences the tests that guard it. Everything else here matches no filter and
+# falls through to the root OWNERS.
+filters:
+  '^litellm_call_log_callback\.py$':
+    approvers:
+    - eval-crew
+options:
+  no_parent_owners: true

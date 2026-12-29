@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import task_credential
 from task_credential import TaskCredentialError
@@ -64,8 +67,10 @@ class GoldenFixtureTest(unittest.TestCase):
                     self.assertEqual(bool(want.get("claims_only")), claims.claims_only)
                     self.assertEqual(bool(want.get("repo_read_only")), claims.repo_read_only)
                     self.assertEqual(bool(want.get("repo_read")), claims.repo_read)
-                    # A credential with no target is exactly one of the three.
-                    shapes = [claims.report_only, claims.claims_only, claims.repo_read_only]
+                    self.assertEqual(bool(want.get("audit_report_read_only")), claims.audit_report_read_only)
+                    self.assertEqual(bool(want.get("audit_report_read")), claims.audit_report_read)
+                    # A credential with no target is exactly one of the four.
+                    shapes = [claims.report_only, claims.claims_only, claims.repo_read_only, claims.audit_report_read_only]
                     self.assertEqual(1 if want["target"] is None else 0, sum(shapes))
                     want_trigger = want.get("trigger")
                     self.assertEqual(
@@ -114,6 +119,13 @@ class GoldenFixtureTest(unittest.TestCase):
             "a report credential: unattended, a collector trigger, no target",
             "no target, a trigger, at the read tier",
             "no target, unattended, no trigger",
+            "a migrated schedule trigger at the read tier",
+            "a migrated schedule trigger with a stream",
+            "a migrated schedule trigger with a script",
+            "a migrated trigger on a bare source",
+            "no target, unattended, a migrated schedule trigger",
+            "the unattended permit, a migrated schedule trigger",
+            "a requester beside a migrated schedule trigger",
             "a null target, unattended, a trigger",
             "a non-canonical base64url signature",
             "expired a minute ago",
@@ -170,6 +182,9 @@ class GoldenFixtureTest(unittest.TestCase):
             *(name for name, _ in CLAIMS_ONLY_REFUSED),
             *REPO_READ_ACCEPTED,
             *(name for name, _ in REPO_READ_REFUSED),
+            *AUDIT_REPORT_READ_ACCEPTED,
+            *(name for name, _ in AUDIT_REPORT_READ_REFUSED),
+            "an unknown nats claim",
             *(name for name, _ in NAMESPACE_TARGET_REFUSED),
             "a null requester",
             "a null scheduled run",
@@ -941,6 +956,145 @@ class RepoReadTest(unittest.TestCase):
         self.assertFalse(replace(base, tier=task_credential.REPORT_TIER, trigger=trigger).report_only)
 
 
+# The audit-report-read fixtures (docs/designs/platform-as-profile-persona.md
+# row 12) by name: the two that both verifiers take, and each other shape
+# with a text of its refusal (empty where the refusal is the one of an
+# unknown or doubled key). No case is minted by taskcred.Mint: Mint refuses
+# the claim in this release.
+AUDIT_REPORT_READ_ACCEPTED = (
+    "an audit-report-read credential: audit_report_read, no target",
+    "an audit-report-read credential with a requester",
+)
+AUDIT_REPORT_READ_REFUSED = (
+    ("an audit-report-read credential at a custom tier", "is not at tier 'read'"),
+    ("an audit-report-read credential at the report tier", "is not at tier 'read'"),
+    ("an audit-report-read credential at the report tier with a trigger", "names a trigger"),
+    ("an audit-report-read credential with a write permit", "carries a permit"),
+    ("an audit-report-read credential with the unattended write permit", "needs a builtin schedule trigger"),
+    ("an audit-report-read credential with a trigger", "names a trigger"),
+    ("an audit-report-read credential with interactive", "is interactive"),
+    ("an audit-report-read credential with a scheduled run", "names a scheduled run"),
+    ("an audit-report-read credential with a report run", "unknown key 'report_run'"),
+    ("an audit-report-read credential with a child script", "names both a child script and audit_report_read"),
+    ("an audit-report-read credential claiming repo_read", "claims repo_read"),
+    ("an audit-report-read credential with a target", "names a target"),
+    ("a project target with audit_report_read", "names a target"),
+    ("audit_report_read false", "present and not true"),
+    ("audit_report_read null", "present and not true"),
+    ("audit_report_read as a string", "present and not true"),
+    ("audit_report_read as a number", "present and not true"),
+    ("a case-variant audit_report_read claim", ""),
+    ("a camelCase auditReportRead claim", ""),
+    ("a duplicate audit_report_read", ""),
+    ("an audit-report-read credential on the nats audience", "may appear only on"),
+)
+
+
+class AuditReportReadTest(unittest.TestCase):
+    """The audit-report-read credential: accepted in its one shape, with no target and never a permit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_an_audit_report_read_credential_is_accepted_and_is_no_other_shape(self):
+        for name in AUDIT_REPORT_READ_ACCEPTED:
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"] and self.cases[name]["proxy_ok"])
+                claims = self.verify(name)
+                self.assertIsNone(claims.target)
+                self.assertTrue(claims.audit_report_read and claims.audit_report_read_only)
+                self.assertEqual(task_credential.AUDIT_REPORT_READ_TIER, claims.tier)
+                self.assertFalse(claims.permits)
+                self.assertIsNone(claims.trigger)
+                self.assertFalse(claims.claims_only or claims.report_only or claims.repo_read_only)
+
+    def test_each_other_audit_report_read_shape_is_refused_by_name(self):
+        for name, pattern in AUDIT_REPORT_READ_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                self.assertFalse(self.cases[name]["proxy_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_no_credential_of_another_shape_reads_as_one(self):
+        # The old shapes show no change: none claims audit_report_read, and
+        # none is an audit-report-read credential.
+        seen = 0
+        for case in self.doc["cases"]:
+            if not case["proxy_ok"] or case["name"] in AUDIT_REPORT_READ_ACCEPTED:
+                continue
+            with self.subTest(case=case["name"]):
+                claims = self.verify(case["name"])
+                self.assertFalse(claims.audit_report_read)
+                self.assertFalse(claims.audit_report_read_only)
+                seen += 1
+        # The file has more than 30 accepted cases of the other shapes; a
+        # loop that sees few of them shows nothing.
+        self.assertGreater(seen, 30)
+
+    def test_a_verifier_without_the_claim_refuses_it(self):
+        # A term of the credential: a verifier that does not know the claim
+        # refuses it. A broker of the release before this one has no
+        # audit_report_read in NATS_CLAIMS, and it refuses the whole
+        # credential, rather than reading it without the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"audit_report_read"}
+        try:
+            for name in AUDIT_REPORT_READ_ACCEPTED:
+                with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, "unknown key 'audit_report_read'"):
+                    self.verify(name)
+        finally:
+            task_credential.NATS_CLAIMS = original
+        # And each verifier refuses a claim that neither knows.
+        self.assertFalse(self.cases["an unknown nats claim"]["go_ok"])
+        with self.assertRaisesRegex(TaskCredentialError, "unknown key"):
+            self.verify("an unknown nats claim")
+
+    def test_the_property_states_the_whole_shape(self):
+        # On TaskClaims directly, so each condition of audit_report_read_only
+        # is seen on its own, without the verifier refusing first.
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        run = task_credential.TaskScheduledRun("user", "ns/daily")
+        target = task_credential.TaskTarget("proj-a", "us-central1", "cluster-a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, audit_report_read=True,
+        )
+        self.assertTrue(base.audit_report_read_only)
+        self.assertTrue(replace(base, requester=requester).audit_report_read_only)
+        for name, edit in (
+            ("no audit_report_read", {"audit_report_read": False}),
+            ("a target", {"target": target}),
+            ("a project target", {"target": task_credential.TaskTarget("proj-a", "", "")}),
+            ("a permit", {"permits": frozenset({task_credential.PERMIT_VCS_PROPOSAL_CREATE})}),
+            ("a trigger", {"trigger": trigger}),
+            ("interactive", {"requester": requester, "interactive": True}),
+            ("a scheduled run", {"scheduled_run": run}),
+            ("a child script", {"child_script": "drift-record"}),
+            ("repo_read", {"repo_read": True}),
+            ("a custom tier", {"tier": "nightly"}),
+            ("the report tier", {"tier": task_credential.REPORT_TIER}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(base, **edit).audit_report_read_only)
+        # The claim beside another shape makes that shape none too: no reader
+        # takes such a credential for a report, claims-only or
+        # repository-read one.
+        self.assertFalse(replace(base, tier=task_credential.REPORT_TIER, trigger=trigger).report_only)
+        self.assertFalse(replace(base, requester=requester, interactive=True).claims_only)
+        self.assertFalse(replace(base, repo_read=True).repo_read_only)
+
+
 class ClaimsOnlyTest(unittest.TestCase):
     """The claims-only credential (#5624): accepted in its one shape, never a report credential."""
 
@@ -1018,3 +1172,256 @@ class ClaimsOnlyTest(unittest.TestCase):
         ):
             with self.subTest(edit=name):
                 self.assertFalse(replace(report, **edit).report_only)
+
+
+# The fixtures' signing key, taskcred's fixtureKey(t, 0x11): a raw Ed25519 seed
+# of 32 0x11 bytes. Re-signing a fixture with it after an edit makes a token
+# the file's trusted key verifies, for a shape the Go minter makes only with a
+# tiers table it reads from its own config.
+FIXTURE_SEED = bytes([0x11]) * 32
+REPORT_FIXTURE = "a report credential: unattended, a builtin schedule trigger, no target"
+INTERACTIVE_FIXTURE = "an interactive credential with its requester"
+SCHEDULED_RUN_FIXTURE = "a scheduled run alone"
+CLAIMS_ONLY_CUSTOM_FIXTURE = "a claims-only credential at a custom tier"
+REPO_READ_CUSTOM_FIXTURE = "a repository-read credential at a custom tier"
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def resigned(token: str, **nats_edits) -> str:
+    """token with its nats claims edited, signed again with FIXTURE_SEED."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    header, payload, _ = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    claims["nats"].update(nats_edits)
+    body = _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    signature = Ed25519PrivateKey.from_private_bytes(FIXTURE_SEED).sign(f"{header}.{body}".encode("ascii"))
+    return f"{header}.{body}.{_b64url(signature)}"
+
+
+class ReportCredentialModeTest(unittest.TestCase):
+    """The report credential and its negative guards key on the tier's mode.
+
+    The mode comes from the tiers file A2A_TIERS_FILE names (tier_modes):
+    a custom tier in unattended mode carries a report credential, and none
+    of the shapes kept off the unattended tier; a tier the file doesn't
+    define in that mode is treated as before.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tiers_file = os.path.join(directory.name, "tiers.json")
+        env = patch.dict(os.environ, {"A2A_TIERS_FILE": self.tiers_file})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def write_tiers(self, content: str) -> None:
+        tmp = self.tiers_file + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, self.tiers_file)
+
+    def define(self, *definitions: tuple[str, str]) -> None:
+        self.write_tiers(json.dumps({"tiers": [{"name": n, "mode": m} for n, m in definitions]}))
+
+    def verify(self, token: str, now: int | None = None):
+        return task_credential.verify(
+            token, tuple(self.doc["trusted"]), now if now is not None else self.cases[REPORT_FIXTURE]["now"],
+            self.doc["max_lifetime_seconds"], self.doc["skew_seconds"],
+        )
+
+    def at(self, fixture: str, tier: str) -> str:
+        return resigned(self.cases[fixture]["token"], tier=tier)
+
+    def test_the_resigned_fixture_still_verifies(self):
+        # The re-signing helper itself: an unedited re-sign is accepted, so a
+        # refusal below is the edit's, not the signature's.
+        claims = self.verify(self.at(REPORT_FIXTURE, "unattended"))
+        self.assertTrue(claims.report_only)
+
+    def test_a_custom_unattended_mode_tier_carries_a_report_credential(self):
+        self.define(("nightly", "unattended"))
+        claims = self.verify(self.at(REPORT_FIXTURE, "nightly"))
+        self.assertEqual("nightly", claims.tier)
+        self.assertIsNone(claims.target)
+        self.assertTrue(claims.report_only)
+        self.assertFalse(claims.claims_only or claims.repo_read_only)
+
+    def test_a_tier_not_known_to_be_unattended_carries_none(self):
+        for name, definitions, tier in (
+            ("an unknown tier", [("nightly", "unattended")], "weekly"),
+            ("a custom interactive tier", [("oncall", "interactive")], "oncall"),
+            ("a redefined built-in", [("read", "unattended")], "read"),
+            ("a bad mode", [("nightly", "batch")], "nightly"),
+            ("a repeated definition", [("nightly", "interactive"), ("nightly", "unattended")], "nightly"),
+            ("a skipped first definition", [("nightly", "Unattended"), ("nightly", "unattended")], "nightly"),
+            ("a legacy tier", [("platform", "unattended")], "platform"),
+        ):
+            with self.subTest(case=name):
+                self.define(*definitions)
+                with self.assertRaisesRegex(TaskCredentialError, "names no target"):
+                    self.verify(self.at(REPORT_FIXTURE, tier))
+
+    def test_a_missing_or_unusable_file_admits_the_built_in_tier_alone(self):
+        for name, write in (
+            ("missing", None),
+            ("not JSON", "tiers: [nightly]"),
+            ("an unknown field", '{"tiers":[{"name":"nightly","mode":"unattended"}],"x":1}'),
+            ("trailing data", '{"tiers":[{"name":"nightly","mode":"unattended"}]}{}'),
+        ):
+            with self.subTest(file=name):
+                if os.path.exists(self.tiers_file):
+                    os.remove(self.tiers_file)
+                if write is not None:
+                    self.write_tiers(write)
+                self.assertTrue(self.verify(self.at(REPORT_FIXTURE, "unattended")).report_only)
+                with self.assertRaisesRegex(TaskCredentialError, "names no target"):
+                    self.verify(self.at(REPORT_FIXTURE, "nightly"))
+        with patch.dict(os.environ, {"A2A_TIERS_FILE": ""}):
+            self.assertTrue(self.verify(self.at(REPORT_FIXTURE, "unattended")).report_only)
+            with self.assertRaisesRegex(TaskCredentialError, "names no target"):
+                self.verify(self.at(REPORT_FIXTURE, "nightly"))
+
+    def test_the_negative_guards_refuse_a_custom_unattended_mode_tier(self):
+        self.define(("nightly", "unattended"))
+        claims_only = self.cases[CLAIMS_ONLY_CUSTOM_FIXTURE]
+        repo_read = self.cases[REPO_READ_CUSTOM_FIXTURE]
+        for name, token, now, pattern in (
+            # Interactive, so the run-claims guard refuses it before the
+            # targetless check; claims_only's own guard is the property test's.
+            ("claims-only", claims_only["token"], claims_only["now"], "interactive or names a scheduled run at tier 'nightly'"),
+            ("repository-read", repo_read["token"], repo_read["now"], "repository-read task credential is at tier 'nightly'"),
+            ("interactive", self.at(INTERACTIVE_FIXTURE, "nightly"), None, "interactive or names a scheduled run at tier 'nightly'"),
+            ("a scheduled run", self.at(SCHEDULED_RUN_FIXTURE, "nightly"), None, "interactive or names a scheduled run at tier 'nightly'"),
+        ):
+            with self.subTest(shape=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(token, now)
+
+    def test_the_negative_guards_let_other_tiers_through_as_before(self):
+        # A custom interactive tier, and a tier with no known mode, pass every
+        # guard as any custom tier did before the mode was read.
+        claims_only = self.cases[CLAIMS_ONLY_CUSTOM_FIXTURE]
+        repo_read = self.cases[REPO_READ_CUSTOM_FIXTURE]
+        for definitions in ([("nightly", "interactive")], [("weekly", "unattended")]):
+            with self.subTest(file=definitions):
+                self.define(*definitions)
+                self.assertTrue(self.verify(claims_only["token"], claims_only["now"]).claims_only)
+                self.assertTrue(self.verify(repo_read["token"], repo_read["now"]).repo_read_only)
+                self.assertTrue(self.verify(self.at(INTERACTIVE_FIXTURE, "nightly")).interactive)
+                self.assertIsNotNone(self.verify(self.at(SCHEDULED_RUN_FIXTURE, "nightly")).scheduled_run)
+
+    def test_the_properties_read_the_mode(self):
+        # On TaskClaims directly, so each property's tier condition is seen
+        # without the verifier refusing first.
+        self.define(("nightly", "unattended"), ("oncall", "interactive"))
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None,
+        )
+        report = replace(base, trigger=trigger)
+        claims_only = replace(base, requester=requester, interactive=True)
+        repo_read = replace(base, repo_read=True)
+        for tier, want_report, want_other in (
+            ("unattended", True, False),
+            ("nightly", True, False),
+            ("oncall", False, True),
+            ("weekly", False, True),
+            ("read", False, True),
+        ):
+            with self.subTest(tier=tier):
+                self.assertEqual(want_report, replace(report, tier=tier).report_only)
+                self.assertEqual(want_other, replace(claims_only, tier=tier).claims_only)
+                self.assertEqual(want_other, replace(repo_read, tier=tier).repo_read_only)
+
+    def test_one_credential_is_classified_once_whatever_the_file_does_next(self):
+        # Every check in one request reads the same answer: the tier's mode is
+        # read when the claims are built, not on each property read, so a
+        # tiers file swapped mid-request can't turn an admitted report
+        # credential into a full task at a later gate.
+        self.define(("nightly", "unattended"))
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        report = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="nightly", pod="auditor-nightly-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, trigger=trigger,
+        )
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        claims_only = replace(report, trigger=None, requester=requester, interactive=True)
+        repo_read = replace(report, trigger=None, repo_read=True)
+        # At an unattended-mode tier the guards keep both shapes off.
+        self.assertFalse(claims_only.claims_only)
+        self.assertFalse(repo_read.repo_read_only)
+        self.assertTrue(report.report_only)
+        with patch.object(task_credential.tier_modes, "tier_mode", side_effect=AssertionError("re-read")):
+            self.assertTrue(report.report_only)
+            self.assertFalse(report.claims_only)
+            self.assertFalse(report.repo_read_only)
+        self.define(("nightly", "interactive"))
+        self.assertTrue(report.report_only, "the same claims, the same answer")
+        self.assertFalse(claims_only.claims_only, "the guard keeps its answer too")
+        self.assertFalse(repo_read.repo_read_only, "the guard keeps its answer too")
+        # Claims built after the change, or rebuilt with another tier, read it.
+        self.assertFalse(replace(report, tier="nightly").report_only)
+        self.assertFalse(replace(report, tier="oncall").report_only)
+
+
+class AuditReportReadTierModeTest(unittest.TestCase):
+    """The audit-report-read credential stays at the tier ``read``, whatever the tiers file says.
+
+    The tiers file A2A_TIERS_FILE names gives a custom tier a mode
+    (tier_modes). Here it defines one custom tier of each mode. A credential
+    with the claim is refused at each of the two tiers, and the same
+    credential at ``read`` is accepted: the shape reads the name of the tier.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.case = {case["name"]: case for case in cls.doc["cases"]}[AUDIT_REPORT_READ_ACCEPTED[0]]
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tiers_file = os.path.join(directory.name, "tiers.json")
+        with open(tiers_file, "w", encoding="utf-8") as f:
+            json.dump({"tiers": [{"name": "oncall", "mode": "interactive"}, {"name": "nightly", "mode": "unattended"}]}, f)
+        env = patch.dict(os.environ, {"A2A_TIERS_FILE": tiers_file})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def verify(self, tier: str):
+        return task_credential.verify(
+            resigned(self.case["token"], tier=tier), tuple(self.doc["trusted"]), self.case["now"],
+            self.doc["max_lifetime_seconds"], self.doc["skew_seconds"],
+        )
+
+    def test_the_tiers_file_gives_each_custom_tier_its_mode(self):
+        # So the refusals below are at a tier that the file defines, of each mode.
+        self.assertEqual("interactive", task_credential.tier_modes.tier_mode("oncall"))
+        self.assertEqual("unattended", task_credential.tier_modes.tier_mode("nightly"))
+        self.assertTrue(task_credential.unattended("nightly"))
+        self.assertFalse(task_credential.unattended("oncall"))
+
+    def test_the_credential_at_read_is_accepted_beside_the_tiers_file(self):
+        # The re-signing helper itself: an unedited tier is accepted, so a
+        # refusal below is the tier's, not the signature's.
+        claims = self.verify(task_credential.AUDIT_REPORT_READ_TIER)
+        self.assertTrue(claims.audit_report_read_only)
+        self.assertFalse(claims.report_only or claims.claims_only or claims.repo_read_only)
+
+    def test_a_custom_tier_of_each_mode_refuses_the_claim(self):
+        for mode, tier in (("interactive", "oncall"), ("unattended", "nightly")):
+            with self.subTest(mode=mode), self.assertRaisesRegex(TaskCredentialError, "is not at tier 'read'"):
+                self.verify(tier)

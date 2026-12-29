@@ -19,6 +19,7 @@ import (
 // slack most readings were refused, on the shipped server and each upgrade
 // hop. Runs against the real binaries in the bus version workflow.
 func TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge(t *testing.T) {
+	t.Parallel()
 	srv := startServer(t, "a2a-nats-0", t.TempDir(), 0)
 	defer shutdown(srv)
 	nc, err := nats.Connect(srv.ClientURL())
@@ -89,6 +90,7 @@ func TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge(t *testing.T) {
 // server's flow-control window (8MiB) cannot finish, and the answer must come
 // anyway. Runs against the real binaries in the bus version workflow.
 func TestASnapshotAnswersBeforeItsDataMoves(t *testing.T) {
+	t.Parallel()
 	// 24MiB that doesn't compress: three windows' worth.
 	const msgs, size = 6144, 4096
 	srv := startServer(t, "a2a-nats-0", t.TempDir(), 0)
@@ -174,6 +176,7 @@ func TestASnapshotAnswersBeforeItsDataMoves(t *testing.T) {
 // over none. Subtracting the slack from the saturated age wrapped the second
 // to the largest age.
 func TestTheAgeCheckHoldsWhereTheMeasuredAgeSaturates(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 	const maxAge = time.Hour
 	for _, tc := range []struct {

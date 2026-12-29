@@ -1771,12 +1771,19 @@ func checkConsoleFrame(frame []byte) error {
 // "" otherwise: an earlier task's result posted to the conversation must not
 // read as an answer to the turn being sent, nor an edit of the gateway's
 // rolling status line, since every notice answering a turn is a fresh post.
+// A notice has no kind, or one of the kinds that end a turn with no result
+// (a refusal, a turn end): a gateway may mark a refusal so, and a text-less
+// turn end reads as nothing.
 func noticeText(m *nats.Msg) string {
 	var f ConsoleOutFrame
-	if json.Unmarshal(m.Data, &f) != nil || f.Kind != "" || f.Edit {
+	if json.Unmarshal(m.Data, &f) != nil || f.Edit {
 		return ""
 	}
-	return strings.TrimSpace(f.Text)
+	switch f.Kind {
+	case "", frameKindRefused, frameKindNotice:
+		return strings.TrimSpace(f.Text)
+	}
+	return ""
 }
 
 func (w *turnWatch) close() {

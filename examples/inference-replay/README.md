@@ -42,6 +42,8 @@ The cache file on the PVC is untouched when you flip modes — switching `on →
 
 ## Deployment Instructions
 
+`replay-proxy` is a development-only example image built locally from `examples/inference-replay/replay-proxy/`; it is not published as a GA release image. If you deploy via `make -C k8s-operator deploy-inference-replay`, build and push the image first and export `REPLAY_IMAGE=<YOUR-REGISTRY>/replay-proxy:latest`.
+
 Follow these steps to build, deploy, and verify the standalone replay proxy in your cluster.
 
 ### Step 1: Build and Push the Proxy Image

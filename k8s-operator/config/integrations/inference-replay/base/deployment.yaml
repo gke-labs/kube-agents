@@ -17,10 +17,27 @@ spec:
       labels:
         app: standalone-replay
     spec:
+      # Kept in step with examples/inference-replay/deployment.yaml and
+      # asserted by tests/test_replay_proxy_nonroot.py. The image runs as
+      # uid/gid 65532 on a read-only root filesystem; fsGroup: 65532 makes the
+      # cache PVC mounted at /data writable by that UID/GID.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: replay-proxy-container
           image: ${REPLAY_IMAGE}
           imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - containerPort: 8080
           env:

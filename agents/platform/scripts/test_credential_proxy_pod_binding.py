@@ -36,6 +36,8 @@ from credential_proxy import (
     Principal,
 )
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 PEER_HEADER_VALUE = "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"
 
 
@@ -819,7 +821,7 @@ class EveryRouteEnforcesTheBindingTest(unittest.TestCase):
         self.harness = _HandlerHarness()
         self.harness.install(self)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -928,7 +930,7 @@ class UnixSocketBehindEnvoyTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.socket_path = os.path.join(self.directory.name, "backend.sock")
         self.server = credential_proxy.ThreadingUnixHTTPServer(self.socket_path, CredentialProxyHandler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.harness.pod_ips = ("10.8.0.12", "fd00:10:8::12")

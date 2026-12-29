@@ -306,6 +306,15 @@ class GenerateReleaseVexTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.output.exists())
 
+    def test_statement_at_or_above_applies_before_is_left_out(self):
+        self._write(dict(STATEMENT, applies_from="0.1.0", applies_before=VERSION))
+        docker_log = self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
     def test_a_digest_the_registry_did_not_report_is_refused(self):
         # get_image_manifest_digest would hash this raw manifest text into a
         # digest of its own; a signed statement takes the registry's or none.
@@ -330,6 +339,20 @@ class GenerateReleaseVexTest(unittest.TestCase):
         # existed gets no statement about it.
         commit_required_release_images(self.repo_dir, self.git, MOCK_CANDIDATE_RELEASE_IMAGES)
         self._write(dict(STATEMENT, images=["web-console"]))
+        docker_log = self._docker({})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_statement_for_a_retired_release_image_is_accepted_and_left_out(self):
+        # A historical statement naming a retired release image (in
+        # RETIRED_RELEASE_IMAGES, absent from both main's and this release's
+        # REQUIRED_RELEASE_IMAGES) still validates, skips registry lookup, and
+        # writes no document for the release that does not ship it.
+        commit_required_release_images(self.repo_dir, self.git, MOCK_CANDIDATE_RELEASE_IMAGES)
+        self._write(dict(STATEMENT, images=["replay-proxy"], applies_from="0.1.0", applies_before="0.2.0"))
         docker_log = self._docker({})
         proc = self._run_script()
         self.assertEqual(proc.returncode, 0, proc.stderr)

@@ -42,6 +42,7 @@ import time
 import types
 from datetime import datetime, timezone
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest import mock
 
@@ -108,6 +109,21 @@ SCORED = {"scores": {"f001": SCORE, "f002": SCORE, "f003": SCORE}, "complete_clu
 
 # The audits note with no oobe marker: the chain's sentence, then where the summaries go.
 RUNNING_NOTE = f"{bootstrap_delivery.AUDITS_RUNNING_NOTE} {bootstrap_delivery.AUDITS_HOME_SENTENCE}"
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def delivered(report: str) -> str:
@@ -1090,6 +1106,30 @@ class DeliveryRegistersFindingsTest(unittest.TestCase):
                 (["api", "web"], {"project": "acme", "cluster": "prod", "complete": True}, False),
             ],
         )
+
+    def _two_prods(self, eu_scanned):
+        # Two clusters named prod in one project are one batch in the queue (#5083).
+        clusters = [
+            {"project": "acme", "location": "europe-west1", "cluster": "prod", "scanned_in_full": eu_scanned},
+            {"project": "acme", "location": "us-central1", "cluster": "prod", "scanned_in_full": True},
+        ]
+        self._write(items={**EXTRACTED, inventory_findings.ITEMS_CLUSTERS: clusters})
+        self._run()
+        return self.sent[1][:2]
+
+    def test_a_name_in_two_locations_is_not_marked_complete_while_one_was_not_scanned(self):
+        self.assertEqual(self._two_prods(False), (["api", "web"], None))
+
+    def test_a_name_in_two_locations_is_marked_complete_once_both_were_scanned(self):
+        self.assertEqual(
+            self._two_prods(True), (["api", "web"], {"project": "acme", "cluster": "prod", "complete": True})
+        )
+
+    def test_a_malformed_cluster_list_registers_nothing(self):
+        self._write(items={**EXTRACTED, inventory_findings.ITEMS_CLUSTERS: [{"project": "acme"}]})
+        self._run()
+        self.assertEqual(self.sent, [])
+        self.assertFalse((self.d / bootstrap_delivery.FINDINGS_REGISTERED_MARKER).exists())
 
     def test_registration_records_that_the_fleet_was_checked(self):
         self._write()

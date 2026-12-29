@@ -303,7 +303,10 @@ devops-bench accepts hold), the repository URL from `GITOPS_REPO` rendered into 
 copy over the prompt's `{{GITOPS_REPO}}` placeholder, the case from `CASE` for a variant such
 as `b-0022b-gitops-pinned-base` (with `TASK` defaulting to its `gitops_task`), the stack
 asked to make the run branch the repository's default for the run unless the case sets
-`gitops_pin_agent_base_branch`, tokens from the install's Secret, `AGENT_MODEL` resolved
+`gitops_pin_agent_base_branch`, the inject door's token (`AGENT_INJECT_TOKEN`, from the
+`platform-agent-a2a-inject` Secret when unset: the run goes through the inject door, so the
+install's operator runs with `A2A_INJECT_BACKEND=true`) and the judge key from the install's
+Secrets, `AGENT_MODEL` resolved
 from the install's LiteLLM config so the result row names the model behind the agent,
 `TF_VAR_*` for the stack, `GITOPS_*` for the harness, `--no-sync` so `uv run` does not
 undo a pin, the pull requests opened during the run listed with their bases (in the log and
@@ -330,7 +333,9 @@ during teardown; b-0011 run 14 and b-0022b run 1 failed in the seed).
 ## How the PR is found and what "done" means
 
 `bench/kube_agents_bench/gitops.py`, called from `KubeAgentsHarness._execute` after the
-delegated-work wait, active only when `GITOPS_RUN_BRANCH` is set:
+delegated-work wait on either transport (`inject`, which the pilot runs on, or the legacy
+`api`; an `inject` run classed as infrastructure skips it), active only when
+`GITOPS_RUN_BRANCH` is set:
 
 1. Poll `GET /repos/{owner}/{repo}/pulls?base=<run branch>&state=all` until one created
    after the run started appears (`GITOPS_PR_TIMEOUT`, default 900s); older ones belong to a

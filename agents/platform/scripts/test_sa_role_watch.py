@@ -3,13 +3,17 @@
 are faked at the sandbox hop, the scope at fleet_scope_targets, and the ledger
 is a real file."""
 
+import io
 import json
 import os
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
-from datetime import datetime, timezone
+import urllib.error
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -832,6 +836,504 @@ class TheBrokerAllowsWhatTheWatchRuns(unittest.TestCase):
     def test_the_policy_write_beside_the_read_stays_refused(self):
         decision = command_policy.evaluate(["gcloud", "projects", "set-iam-policy", MANAGEMENT, "policy.json"])
         self.assertFalse(decision.allowed)
+
+
+
+# Script mode reads its run state with the fleet-audit store client, which
+# the worker image ships beside it.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+import report_status  # noqa: E402
+
+STREAM = "sa-role-watch"
+REPO = "acme/gitops"
+DRIFT_POLICY = {"bindings": [*read_only_policy()["bindings"], binding("roles/container.admin", AGENT_GSA)]}
+
+
+#: The real resolver: ScriptMode stubs sa_role_watch.publish_repo.
+PUBLISH_REPO = sa_role_watch.publish_repo
+
+
+class FakeStore:
+    """The audit-report store as BrokerReportStore answers it, in memory: a
+    state record is written once (the same bytes again is a retry, other bytes
+    a 409), and the broker stamps each ring entry and `latest` with the run."""
+
+    def __init__(self):
+        self.records: dict[str, bytes] = {}
+        self.ring: dict[str, bytes] = {}
+        self.writers: dict[str, str] = {}
+        self.latest: bytes | None = None
+        self.latest_by: str | None = None
+        self.task = ""
+        self.writes: list[tuple] = []
+
+    def stamp(self, audit_id):
+        return f"{report_status.REPORT_WRITER_BUILTIN}:{audit_id}:{self.task}"
+
+    def latest_writer(self, audit_id, repo):
+        return self.latest_by
+
+    def list_runs(self, audit_id, repo):
+        return sorted(self.ring)
+
+    def run_writer(self, audit_id, repo, name):
+        return self.writers.get(name)
+
+    def read_run_record(self, prefix, audit_id, repo, run):
+        return self.records.get(prefix + run)
+
+    def write_run_record(self, prefix, audit_id, repo, run, data):
+        key = prefix + run
+        self.writes.append(("record", audit_id, repo, key))
+        if key in self.records and self.records[key] != data:
+            raise report_status.ReportStoreError("this run's state record is written already", 409)
+        self.records[key] = data
+
+    def write_run(self, audit_id, repo, name, data):
+        self.writes.append(("run", audit_id, repo, name))
+        self.ring[name] = data
+        self.writers[name] = self.stamp(audit_id)
+
+    def write_latest(self, audit_id, repo, data):
+        self.writes.append(("latest", audit_id, repo))
+        assert data in self.ring.values(), "latest is not a copy of a ring entry"
+        self.latest, self.latest_by = data, self.stamp(audit_id)
+
+
+class ScriptMode(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = patch.dict(os.environ, {
+            sa_role_watch.SCRIPT_MODE_ENV: str(Path(self.tmp.name) / "task-token"),
+            sa_role_watch.BROKER_URL_ENV: "http://broker.invalid:8080",
+            sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV: MANAGEMENT,
+        }, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = FakeStore()
+        self.task = "task-1"
+        self.sandbox = FakeSandbox()
+        for target, name, value in (
+            (report_status, "BrokerReportStore", lambda url, log=None: self.store),
+            (report_status, "task_trigger_stream", lambda: STREAM),
+            (report_status, "task_id_from_credential", lambda: self.task),
+            (sa_role_watch, "publish_repo", lambda: REPO),
+            (sa_role_watch, "BrokerReads", lambda url: (lambda argv, *, timeout: sa_role_watch.read_json(argv, timeout=timeout))),
+            (sa_role_watch, "run_sandbox", lambda argv, *, timeout: self.sandbox(argv, timeout=timeout)),
+            (fleet_scope_targets, "declared_scope_targets", mock_scope_never_read),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.clock = datetime(2026, 10, 20, 9, 25, tzinfo=timezone.utc)
+        clock = patch.object(sa_role_watch, "utc_now", side_effect=lambda: self.clock)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def run_once(self, task=None):
+        self.task = self.store.task = task or self.task
+        out, err = io.StringIO(), io.StringIO()
+        code = sa_role_watch.run_script(out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_quiet_run_prints_silent_after_claiming_the_run(self):
+        code, out, _ = self.run_once()
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+        self.assertEqual(["record", "run", "latest"], [w[0] for w in self.store.writes])
+        self.assertEqual(("record", STREAM, REPO, "state-task-1"), self.store.writes[0])
+        record = json.loads(self.store.records["state-task-1"])
+        self.assertEqual("task-1", record["run_id"])
+        self.assertEqual(sa_role_watch.STATE_SCHEMA_VERSION, record["version"])
+        envelope = json.loads(self.store.latest)
+        self.assertEqual({"audit_id": STREAM, "repo": REPO, "outcome": "ok", "silent_ok": True}, {
+            k: envelope[k] for k in ("audit_id", "repo", "outcome", "silent_ok")})
+        name = next(iter(self.store.ring))
+        self.assertRegex(name, report_status.RUN_NAME_RE)
+
+    def test_the_ring_entry_is_named_for_the_runs_finished_at(self):
+        # A status view reads a ring entry named later than latest's
+        # finished_at as a run whose latest write did not land
+        # (report_status._newer_ring_entry): one clock reading names both.
+        ticks = iter(range(1, 1000))
+        self.clock_at = lambda: self.clock.replace(microsecond=0) + timedelta(microseconds=123457 * next(ticks))
+        with patch.object(sa_role_watch, "utc_now", side_effect=lambda: self.clock_at()):
+            code, _, _ = self.run_once()
+        self.assertEqual(0, code)
+        finished = datetime.fromisoformat(json.loads(self.store.latest)["finished_at"])
+        self.assertNotEqual(0, finished.microsecond)
+        self.assertEqual([finished.strftime(report_status.RUN_STAMP_FORMAT) + ".json"], list(self.store.ring))
+
+    def test_the_store_key_is_read_fail_closed(self):
+        import gitops_workspace
+
+        for answer, want in ((None, sa_role_watch.NO_FORGE_REPO), ("acme/infra", "acme/infra")):
+            with self.subTest(answer=answer), patch.object(gitops_workspace, "report_publish_repository", return_value=answer):
+                self.assertEqual(want, PUBLISH_REPO())
+
+        def unusable():
+            raise RuntimeError("managed_repos holds a value this image cannot use")
+
+        with patch.object(gitops_workspace, "report_publish_repository", unusable), \
+                patch.object(sa_role_watch, "publish_repo", PUBLISH_REPO):
+            code, out, err = self.run_once()
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("could not be read", err)
+        self.assertEqual([], self.store.writes)
+        self.assertEqual([], self.sandbox.calls)
+
+    def test_an_unread_management_project_is_a_failed_run_every_tick(self):
+        # Chat says the unread project once; the store records every run that
+        # checked nothing as failed, never as a clean or silent one.
+        self.sandbox.policies = {}
+        for task in ("task-1", "task-2"):
+            with self.subTest(task=task):
+                code, _, _ = self.run_once(task)
+                self.assertEqual(0, code)
+                envelope = json.loads(self.store.latest)
+                self.assertEqual("failed", envelope["outcome"])
+                self.assertEqual("check", envelope["failure"]["stage"])
+                self.assertIn("management project", envelope["failure"]["detail"])
+                self.assertFalse(envelope["silent_ok"])
+
+    def test_an_unread_pool_project_makes_the_run_partial(self):
+        self.sandbox.agents = [platform_agent(pool=[(SCOPED, POOL_GSA)])]
+        self.sandbox.policies = {MANAGEMENT: read_only_policy()}
+        for task in ("task-1", "task-2"):
+            with self.subTest(task=task):
+                self.run_once(task)
+                envelope = json.loads(self.store.latest)
+                self.assertEqual("ok", envelope["outcome"])
+                self.assertTrue(envelope["partial"])
+                self.assertEqual([SCOPED], [gap.split(":")[0] for gap in envelope["coverage_gaps"]])
+                self.assertFalse(envelope["silent_ok"])
+        self.sandbox.policies[SCOPED] = {"bindings": []}
+        self.run_once("task-3")
+        envelope = json.loads(self.store.latest)
+        self.assertEqual((False, []), (envelope["partial"], envelope["coverage_gaps"]))
+
+    def test_the_next_run_starts_from_the_last_runs_state(self):
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        code, out, _ = self.run_once("task-1")
+        self.assertEqual(0, code)
+        self.assertIn("roles/container.admin", out)
+        code, out, _ = self.run_once("task-2")
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+        self.sandbox.policies = {MANAGEMENT: read_only_policy()}
+        code, out, _ = self.run_once("task-3")
+        self.assertIn("no longer holds", out)
+
+    def test_the_seed_is_the_first_runs_state_in_the_ledgers_format(self):
+        seeded = sa_role_watch.empty_state()
+        seeded["roles"] = {sa_role_watch.ledger_key(AGENT_GSA, MANAGEMENT): ["roles/container.admin"]}
+        seeded["said_on"] = {sa_role_watch.ledger_key(AGENT_GSA, MANAGEMENT): "2026-10-20"}
+        self.store.records["state-seed"] = (json.dumps({**seeded, "run_id": "seed"}) + "\n").encode()
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        code, out, _ = self.run_once("task-1")
+        self.assertEqual((0, "[SILENT]\n"), (code, out), "a role the seed already held is said again")
+        # Once a run has published, the seed is no longer read.
+        self.store.records["state-seed"] = (json.dumps({**sa_role_watch.empty_state(), "run_id": "seed"}) + "\n").encode()
+        code, out, _ = self.run_once("task-2")
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+
+    def test_a_retried_run_whose_record_differs_says_nothing(self):
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        self.store.records["state-task-1"] = b'{"run_id":"task-1","version":1}\n'
+        code, out, _ = self.run_once("task-1")
+        self.assertEqual((0, "[SILENT]\n"), (code, out))
+        self.assertEqual(["record"], [w[0] for w in self.store.writes])
+        self.assertIsNone(self.store.latest)
+
+    def test_a_dry_run_writes_nothing_and_prints_what_it_found(self):
+        os.environ[sa_role_watch.PARAM_DRY_RUN_ENV] = "true"
+        self.sandbox.policies = {MANAGEMENT: DRIFT_POLICY}
+        code, out, _ = self.run_once()
+        self.assertEqual(0, code)
+        self.assertIn("roles/container.admin", out)
+        self.assertEqual([], self.store.writes)
+
+    def test_a_malformed_parameter_starts_no_run(self):
+        for name, value in (
+            (sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV, ""),
+            (sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV, "Mgmt Proj"),
+            (sa_role_watch.PARAM_MANAGEMENT_PROJECT_ENV, "proj;rm"),
+            (sa_role_watch.PARAM_DRY_RUN_ENV, "maybe"),
+            (sa_role_watch.PARAM_NAMESPACE_ENV, "Not_A_Namespace"),
+        ):
+            with self.subTest(name=name, value=value), patch.dict(os.environ, {name: value}):
+                code, out, err = self.run_once()
+                self.assertEqual((2, ""), (code, out))
+                self.assertIn(name, err)
+        self.assertEqual([], self.store.writes)
+        self.assertEqual([], self.sandbox.calls)
+
+    def test_a_store_that_cant_be_read_runs_no_check(self):
+        def unavailable(*args, **kwargs):
+            raise report_status.ReportStoreUnavailable("the report store is unavailable: HTTP 503", 503)
+
+        with patch.object(self.store, "latest_writer", unavailable):
+            code, out, err = self.run_once()
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("could not be read", err)
+        self.assertEqual([], self.sandbox.calls)
+
+    def test_a_failed_check_is_stored_as_a_failed_run(self):
+        self.sandbox.agents = []
+        code, out, _ = self.run_once()
+        self.assertEqual(0, code)
+        self.assertIn(sa_role_watch.CHECK_FAILED_PREFIX, out)
+        envelope = json.loads(self.store.latest)
+        self.assertEqual("failed", envelope["outcome"])
+        self.assertEqual("check", envelope["failure"]["stage"])
+
+    def test_only_the_management_project_is_checked(self):
+        self.sandbox.policies = {MANAGEMENT: read_only_policy(), "fleet-proj": DRIFT_POLICY}
+        self.run_once()
+        self.assertEqual([MANAGEMENT], [c[3] for c in self.sandbox.calls if c[:3] == ["gcloud", "projects", "get-iam-policy"]])
+        self.assertIn("no fleet scope", sa_role_watch.__doc__)
+
+    def test_main_with_no_arguments_runs_script_mode(self):
+        with patch.object(sa_role_watch, "run_script", return_value=0) as run, patch.object(sys, "argv", ["sa_role_watch.py"]):
+            self.assertEqual(0, sa_role_watch.main())
+        run.assert_called_once()
+        os.environ.pop(sa_role_watch.SCRIPT_MODE_ENV)
+        with patch.object(sa_role_watch, "run_script") as run, patch.object(sys, "argv", ["sa_role_watch.py", "--dry-run", "--state", str(Path(self.tmp.name) / "s.json")]), \
+                patch.object(sa_role_watch, "tick", return_value=[]):
+            self.assertEqual(0, sa_role_watch.main())
+        run.assert_not_called()
+
+
+def mock_scope_never_read():
+    raise AssertionError("script mode read the fleet scope")
+
+
+class BrokerReadsAnswerFromTheRoutes(unittest.TestCase):
+    """BrokerReads turns each of the watch's argvs into one of the three routes."""
+
+    def setUp(self):
+        import credential_proxy_client as client
+
+        self.client = client
+        self.asked: list[str] = []
+        self.answers = {
+            client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE: {"items": [platform_agent()]},
+            client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: {"namespaces": {
+                NAMESPACE: {"items": [{"metadata": {"name": KSA, "annotations": {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: AGENT_GSA}}}]},
+                NAMESPACE + "-profiles": {"items": []},
+            }},
+            f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}": read_only_policy(),
+        }
+        self.reads = sa_role_watch.BrokerReads("http://broker.invalid:8080/")
+
+        def get(path, timeout):
+            self.asked.append(path)
+            self.timeouts.append(timeout)
+            return self.answers[path]
+
+        self.timeouts: list[float] = []
+
+        patcher = patch.object(self.reads, "_get", side_effect=get)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_each_read_is_one_route(self):
+        agent = sa_role_watch.read_platform_agent(NAMESPACE, self.reads)
+        identities, account, *_ = sa_role_watch.read_identities(NAMESPACE, agent, self.reads)
+        self.assertEqual({AGENT_GSA: ["agent pod", "credential broker"]}, identities)
+        sa_role_watch.read_other_identities(NAMESPACE, agent, account, MANAGEMENT, self.reads)
+        self.assertEqual({}, sa_role_watch.read_project(MANAGEMENT, {AGENT_GSA}, read=self.reads))
+        self.assertEqual([
+            self.client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE,
+            self.client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE,
+            f"{self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}",
+        ], self.asked, "the ServiceAccount list is read once and serves the single read too")
+        # Each read is bounded by the watch's own budget for it, not left to the broker.
+        self.assertEqual([
+            sa_role_watch.KUBECTL_TIMEOUT_SECONDS, sa_role_watch.KUBECTL_TIMEOUT_SECONDS, sa_role_watch.POLICY_TIMEOUT_SECONDS,
+        ], self.timeouts)
+
+    def test_a_namespace_or_account_the_broker_doesnt_list_is_a_failed_read(self):
+        with self.assertRaisesRegex(RuntimeError, "no ServiceAccounts in namespace other"):
+            self.reads(["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE, "-n", "other", "-o", "json"], timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "no ServiceAccount"):
+            self.reads(["kubectl", "get", sa_role_watch.SERVICE_ACCOUNT_RESOURCE, "missing", "-n", NAMESPACE, "-o", "json"], timeout=1)
+        with self.assertRaisesRegex(RuntimeError, "no broker route"):
+            self.reads(list(sa_role_watch.CONFIG_PROJECT_ARGV), timeout=1)
+
+    def test_a_refusal_is_a_short_line(self):
+        reads = sa_role_watch.BrokerReads("http://broker.invalid:8080")
+        error = urllib.error.HTTPError(
+            "http://broker.invalid:8080/x", 403, "Forbidden", {},
+            io.BytesIO(json.dumps({"rule": "sa-role-watch.project", "message": "the project is not one the watch checks"}).encode()),
+        )
+        with patch.object(self.client, "open_broker_request", side_effect=error), \
+                patch.object(self.client, "authorization_headers", return_value={}), \
+                patch.object(self.client, "task_credential_headers", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403 for /v1/helpers/sa-role-watch/iam-policy: the project is not one"):
+                reads(["gcloud", "projects", "get-iam-policy", "other", "--format=json"], timeout=1)
+
+
+class StallingBroker:
+    """A broker on 127.0.0.1 that answers the paths in ``answers`` with their
+    JSON and, for any other path, accepts the request and never answers. Each
+    held connection is closed at close() or after HOLD_SECONDS, so a read with
+    no bound ends in a closed connection, which the tests tell apart from a
+    timeout by its message, instead of hanging the suite."""
+
+    HOLD_SECONDS = 10
+
+    def __init__(self, answers=None):
+        self.answers = answers or {}
+        self.released = threading.Event()
+        self.paths: list[str] = []
+        broker = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                line = self.rfile.readline().decode("latin-1")
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                path = line.split(" ")[1] if line.count(" ") >= 2 else ""
+                broker.paths.append(path)
+                if path not in broker.answers:
+                    broker.released.wait(broker.HOLD_SECONDS)
+                    return
+                body = json.dumps(broker.answers[path]).encode()
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+#: Short enough that a stall fails fast, long enough for a loopback answer.
+STALL_TIMEOUT = 0.3
+
+
+def broker_answers(client):
+    """The three routes' answers for a clean run, keyed by the path the broker sees."""
+    return {
+        client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE: {"items": [platform_agent()]},
+        client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: {"namespaces": {
+            NAMESPACE: {"items": [{"metadata": {"name": KSA, "annotations": {sa_role_watch.WORKLOAD_IDENTITY_ANNOTATION: AGENT_GSA}}}]},
+            NAMESPACE + "-profiles": {"items": []},
+        }},
+        f"{client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}": read_only_policy(),
+    }
+
+
+class ABrokerThatStopsAnsweringFailsTheRead(unittest.TestCase):
+    """BrokerReads against a broker that accepts and never answers (#11079):
+    each read gives up after its own timeout with a line naming the route,
+    never a value, so the check reports it rather than the run hanging."""
+
+    def setUp(self):
+        import credential_proxy_client as client
+
+        self.client = client
+        for name in ("authorization_headers", "task_credential_headers"):
+            patcher = patch.object(client, name, return_value={})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def broker(self, answers=None):
+        broker = StallingBroker(answers)
+        self.addCleanup(broker.close)
+        return broker
+
+    def test_each_route_times_out_naming_the_route_and_nothing_else(self):
+        reads = sa_role_watch.BrokerReads(self.broker().url)
+        for argv, route in (
+            (["kubectl", "get", sa_role_watch.PLATFORM_AGENT_RESOURCE, "-n", NAMESPACE, "-o", "json"], self.client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
+            (["kubectl", "get", sa_role_watch.SERVICE_ACCOUNTS_RESOURCE, "-n", NAMESPACE, "-o", "json"], self.client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE),
+            (["gcloud", "projects", "get-iam-policy", MANAGEMENT, "--format=json"], self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE),
+        ):
+            with self.subTest(route=route):
+                with self.assertRaises(RuntimeError) as raised:
+                    reads(argv, timeout=STALL_TIMEOUT)
+                self.assertEqual(f"the broker did not answer {route} within {STALL_TIMEOUT:g}s", str(raised.exception))
+                self.assertNotIn(MANAGEMENT, str(raised.exception))
+
+    def test_a_stalled_broker_is_a_failed_check_not_a_quiet_one(self):
+        state = sa_role_watch.empty_state()
+        with patch.multiple(sa_role_watch, KUBECTL_TIMEOUT_SECONDS=STALL_TIMEOUT, POLICY_TIMEOUT_SECONDS=STALL_TIMEOUT):
+            lines = sa_role_watch.evaluate(state, read=sa_role_watch.BrokerReads(self.broker().url), management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False)
+        self.assertEqual(1, len(lines))
+        self.assertTrue(lines[0].startswith(sa_role_watch.CHECK_FAILED_PREFIX), lines)
+        self.assertIn("did not answer", lines[0])
+        self.assertIn("did not answer", state["check_error"])
+
+    def test_a_broker_that_answers_reads_as_before(self):
+        state = sa_role_watch.empty_state()
+        broker = self.broker(broker_answers(self.client))
+        with patch.multiple(sa_role_watch, KUBECTL_TIMEOUT_SECONDS=5, POLICY_TIMEOUT_SECONDS=5):
+            lines = sa_role_watch.evaluate(state, read=sa_role_watch.BrokerReads(broker.url), management=MANAGEMENT, ns=NAMESPACE, fleet_scope=False)
+        self.assertEqual([], lines)
+        self.assertIsNone(state.get("check_error"))
+
+
+#: The real class: ScriptMode stubs sa_role_watch.BrokerReads with the sandbox.
+REAL_BROKER_READS = sa_role_watch.BrokerReads
+
+
+class AStalledBrokerInScriptMode(ScriptMode):
+    """run_script end to end with the real BrokerReads aimed at a stalling
+    broker: the run says the check failed and the store records it failed."""
+
+    def setUp(self):
+        super().setUp()
+        import credential_proxy_client as client
+
+        self.client = client
+        for target, name, value in (
+            (client, "authorization_headers", lambda: {}),
+            (client, "task_credential_headers", lambda path: {}),
+            # The reads a test answers get a bound only a hang reaches; the
+            # policy read, which a test may stall, gets the short one. A
+            # stalled first read is bounded by the kubectl budget, so that
+            # test shortens it itself.
+            (sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", 30),
+            (sa_role_watch, "POLICY_TIMEOUT_SECONDS", STALL_TIMEOUT),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_against(self, answers):
+        broker = StallingBroker(answers)
+        self.addCleanup(broker.close)
+        with patch.object(sa_role_watch, "BrokerReads", lambda url: REAL_BROKER_READS(broker.url)):
+            return self.run_once()
+
+    def test_a_stalled_first_read_is_said_and_recorded_as_failed(self):
+        with patch.object(sa_role_watch, "KUBECTL_TIMEOUT_SECONDS", STALL_TIMEOUT):
+            code, out, _ = self.run_against({})
+        self.assertEqual(0, code)
+        self.assertIn(sa_role_watch.CHECK_FAILED_PREFIX, out)
+        self.assertIn("did not answer", out)
+        self.assertNotIn(sa_role_watch.SILENT_MARKER, out)
+        envelope = json.loads(self.store.latest)
+        self.assertEqual("failed", envelope["outcome"])
+        self.assertFalse(envelope["silent_ok"])
+
+    def test_a_stalled_policy_read_leaves_the_management_project_unread(self):
+        answers = broker_answers(self.client)
+        del answers[f"{self.client.SA_ROLE_WATCH_IAM_POLICY_ROUTE}?project={MANAGEMENT}"]
+        code, _, _ = self.run_against(answers)
+        self.assertEqual(0, code)
+        envelope = json.loads(self.store.latest)
+        self.assertEqual("failed", envelope["outcome"])
+        self.assertIn("management project", envelope["failure"]["detail"])
+        record = json.loads(self.store.records["state-" + self.task])
+        self.assertIn("did not answer", record["project_errors"][MANAGEMENT])
 
 
 if __name__ == "__main__":

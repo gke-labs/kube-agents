@@ -164,6 +164,66 @@ ENV_VALUE_KEY = "value"
 NON_CREDENTIAL_KEY_SUFFIXES = frozenset({"name", "names", "path", "file", "mode", "ref", "type", "kind"})
 KEY_WORD_SPLIT_PATTERN = re.compile(r"[^a-z0-9]+")
 CAMEL_CASE_BOUNDARY_PATTERN = re.compile(r"([a-z0-9])([A-Z])")
+# Mandatory verbatim substrings for AuditRedactor pre-checks. Lower-case
+# entries for case-insensitive regexes are tested against `text.lower()` only
+# when `text.isascii()`, because `re.IGNORECASE` without `re.ASCII` folds
+# non-ASCII letters (U+0130, U+0131, U+017F, U+212A) to ASCII and `str.lower()`
+# expands U+0130 to two characters, shifting offsets.
+PEM_BOUNDARY_LITERAL = "-----"
+NEWLINE_LITERAL = "\n"
+DOUBLE_QUOTE_LITERAL = '"'
+BACKSLASH_LITERAL = "\\"
+COLON_LITERAL = ":"
+EQUALS_LITERAL = "="
+DOT_LITERAL = "."
+AT_SIGN_LITERAL = "@"
+HYPHEN_LITERAL = "-"
+BLOCK_SCALAR_INDICATORS = ("|", ">")
+URL_SCHEME_LITERAL = "://"
+AIZA_PREFIX = "AIza"
+YA29_PREFIX = "ya29."
+GITHUB_CLASSIC_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
+GITHUB_PAT_PREFIX = "github_pat_"
+SLACK_PREFIX = "xox"
+JWT_PREFIX = "eyJ"
+SK_PREFIX = "sk-"
+PREFIXED_SK_PREFIXES = ("sk-ant-", "sk-proj-", "sk-svcacct-", "sk-admin-")
+AWS_KEY_ID_PREFIXES = ("AKIA", "ASIA")
+WRAPPED_DIRECT_PREFIXES = (
+    AIZA_PREFIX,
+    YA29_PREFIX,
+    GITHUB_PAT_PREFIX,
+    SLACK_PREFIX,
+    JWT_PREFIX,
+)
+BEARER_SCHEME_LITERALS = ("bearer", "basic")
+JSON_KIND_KEY_LITERAL = '"kind"'
+JSON_CREDENTIAL_KIND_LITERAL = '"Secret"'
+DATA_BLOCK_KEY_LITERALS = ("data", "stringData")
+# Preserves _redact_secret_blocks's pre-existing fast-path guard (stricter than
+# SECRET_BLOCK_PATTERN's `\s*` before `:`).
+DATA_BLOCK_OPEN_LITERALS = ("data:", "stringData:")
+YAML_ENV_NAME_LITERAL = "name:"
+YAML_ENV_VALUE_LITERAL = "value:"
+JSON_ENV_NAME_LITERAL = '"name"'
+JSON_ENV_VALUE_LITERAL = '"value"'
+# Every branch of CREDENTIAL_NAME_WORDS contains one of these five stems, none
+# of which overlaps itself (each begins with a character it contains once).
+# Each stem maps to every lower-case prefix (including "" when the bare stem is
+# a branch) that can precede it in a branch, longest first; `secret_key` /
+# `secret-key` share the `secret` start.
+CREDENTIAL_NAME_STEM_PREFIXES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("password", ("",)),
+    ("passwd", ("",)),
+    ("secret", ("client_", "client-", "client", "")),
+    ("token", ("access_", "access-", "access", "")),
+    ("key", ("access_", "access-", "access", "api_", "api-", "api")),
+)
+CREDENTIAL_NAME_STEMS: Tuple[str, ...] = tuple(
+    stem for stem, _ in CREDENTIAL_NAME_STEM_PREFIXES
+)
+# Replacement template for BEARER_TOKEN_PATTERN (preserves the scheme word).
+BEARER_REDACTED_REPLACEMENT = r"\1 " + REDACTED_SECRET_MARKER
 
 _fallback_salt: Optional[bytes] = None
 _fallback_salt_lock = threading.Lock()
@@ -344,6 +404,13 @@ class AuditRedactor:
         PREFIXED_SK_TOKEN_PATTERN,
         OPENAI_TOKEN_PATTERN,
     )
+    GLUED_PATTERN_PREFIXES = {
+        GCP_OAUTH_TOKEN_PATTERN: (YA29_PREFIX,),
+        GITHUB_TOKEN_PATTERN: GITHUB_CLASSIC_PREFIXES,
+        GITHUB_PAT_PATTERN: (GITHUB_PAT_PREFIX,),
+        SLACK_TOKEN_PATTERN: (SLACK_PREFIX,),
+        OPENAI_TOKEN_PATTERN: (SK_PREFIX,),
+    }
     JWT_PATTERN = re.compile(
         r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     )
@@ -421,7 +488,10 @@ class AuditRedactor:
     # SECRET_KV_PATTERN's lazy prefix is tried at every word boundary, which
     # on text full of boundaries and no credential word costs far more than
     # one scan (#8467). _redact_kv_pairs finds the credential-name words
-    # first, with these, and runs SECRET_KV_PATTERN only near one:
+    # first — via _find_kv_name_starts on ASCII text and
+    # SECRET_KV_NAME_START_PATTERN on non-ASCII text (while _glued_next_key
+    # uses SECRET_KV_NAME_START_PATTERN directly) — and runs SECRET_KV_PATTERN
+    # only near one:
     # - every position a credential-name word starts at, overlapping;
     # - the word, its boundary and the separator after it, as the pattern
     #   reads them, with no value: reading the value here would read it
@@ -572,6 +642,37 @@ class AuditRedactor:
         words.add(text)
         return {word for word in words if word}
 
+    @staticmethod
+    def _has_prefixed_sk_prefix(text: str) -> bool:
+        return SK_PREFIX in text and any(prefix in text for prefix in PREFIXED_SK_PREFIXES)
+
+    @staticmethod
+    def _has_url_userinfo_markers(text: str) -> bool:
+        scheme_at = text.find(URL_SCHEME_LITERAL)
+        return (
+            scheme_at != -1
+            and text.find(AT_SIGN_LITERAL, scheme_at + len(URL_SCHEME_LITERAL)) != -1
+        )
+
+    @classmethod
+    def _has_data_block_opener(cls, text: str) -> bool:
+        for needle in DATA_BLOCK_KEY_LITERALS:
+            needle_len = len(needle)
+            pos = text.find(needle)
+            while pos != -1:
+                if pos == 0 or text[pos - 1].isspace():
+                    line_start = text.rfind(NEWLINE_LITERAL, 0, pos) + 1
+                    line_end = text.find(NEWLINE_LITERAL, pos)
+                    line = text[line_start:] if line_end == -1 else text[line_start:line_end]
+                    if cls.SECRET_BLOCK_PATTERN.match(line):
+                        return True
+                    if line_end == -1:
+                        break
+                    pos = text.find(needle, line_end + 1)
+                    continue
+                pos = text.find(needle, pos + needle_len)
+        return False
+
     @classmethod
     def _redact_secret_blocks(cls, text: str) -> str:
         """Blank every value indented under a `data:` / `stringData:` key.
@@ -580,7 +681,9 @@ class AuditRedactor:
         tool result — a fragment as often as a document — and indentation is
         the only structure a fragment reliably carries.
         """
-        if "data:" not in text and "stringData:" not in text:
+        if not any(marker in text for marker in DATA_BLOCK_OPEN_LITERALS) or not (
+            cls._has_data_block_opener(text)
+        ):
             return text
         out = []
         block_indent: Optional[int] = None
@@ -631,7 +734,11 @@ class AuditRedactor:
     @classmethod
     def _redact_json_credential_data(cls, text: str) -> str:
         """Blank every string value in a `data` / `stringData` object of JSON that holds a Secret."""
-        if not cls.JSON_CREDENTIAL_KIND_PATTERN.search(text):
+        if (
+            JSON_CREDENTIAL_KIND_LITERAL not in text
+            or JSON_KIND_KEY_LITERAL not in text
+            or not cls.JSON_CREDENTIAL_KIND_PATTERN.search(text)
+        ):
             return text
 
         def blank(match: "re.Match[str]") -> str:
@@ -699,13 +806,21 @@ class AuditRedactor:
 
     @classmethod
     def _redact_env_pairs(cls, text: str) -> str:
-        if "name" not in text or "value" not in text:
+        if ENV_NAME_KEY not in text or ENV_VALUE_KEY not in text:
             return text
-        text = cls.ENV_BLOCK_PATTERN.sub(cls._mask_env_block, text)
-        for pattern in cls.ENV_PAIR_YAML_PATTERNS:
-            text = pattern.sub(cls._mask_env_value_yaml, text)
-        for pattern in cls.ENV_PAIR_JSON_PATTERNS:
-            text = pattern.sub(cls._mask_env_value_json, text)
+        if (
+            NEWLINE_LITERAL in text
+            and HYPHEN_LITERAL in text
+            and YAML_ENV_NAME_LITERAL in text
+            and YAML_ENV_VALUE_LITERAL in text
+        ):
+            if any(indicator in text for indicator in BLOCK_SCALAR_INDICATORS):
+                text = cls.ENV_BLOCK_PATTERN.sub(cls._mask_env_block, text)
+            for pattern in cls.ENV_PAIR_YAML_PATTERNS:
+                text = pattern.sub(cls._mask_env_value_yaml, text)
+        if JSON_ENV_NAME_LITERAL in text and JSON_ENV_VALUE_LITERAL in text:
+            for pattern in cls.ENV_PAIR_JSON_PATTERNS:
+                text = pattern.sub(cls._mask_env_value_json, text)
         return text
 
     @classmethod
@@ -715,7 +830,10 @@ class AuditRedactor:
         Re-encoded only when something inside changed, so an untouched string
         keeps its exact escapes. A string that does not decode is left alone.
         """
-        if "\\" not in text:
+        if BACKSLASH_LITERAL not in text or DOUBLE_QUOTE_LITERAL not in text:
+            return text
+        has_url = cls._has_url_userinfo_markers(text)
+        if not has_url and not any(escape in text for escape in cls.JSON_NESTED_ESCAPES):
             return text
 
         def redact_string(match: "re.Match[str]") -> str:
@@ -723,7 +841,9 @@ class AuditRedactor:
             # escaped: decoded, a `\"` in it is a raw quote the URL shape
             # stops at, and the rest of the line would then read as an email
             # address with part of the password left before it.
-            literal = cls.URL_PASSWORD_PATTERN.sub(cls._mask_url_password, match.group(0))
+            literal = match.group(0)
+            if has_url and cls._has_url_userinfo_markers(literal):
+                literal = cls.URL_PASSWORD_PATTERN.sub(cls._mask_url_password, literal)
             if not any(escape in literal for escape in cls.JSON_NESTED_ESCAPES):
                 return literal
             try:
@@ -1001,6 +1121,8 @@ class AuditRedactor:
         BEGIN line held. This function calls no Python function, so a caller
         is one Python frame deeper than with `sub` and no more.
         """
+        if PEM_BOUNDARY_LITERAL not in text:
+            return text
         pieces: List[str] = []
         done = 0
         while True:
@@ -1128,6 +1250,15 @@ class AuditRedactor:
         return None
 
     @classmethod
+    def _redact_gcp_oauth_tokens(cls, text: str) -> str:
+        """Mask GCP OAuth `ya29.` tokens, skipping the regex when absent."""
+        if YA29_PREFIX not in text:
+            return text
+        # Keep the literal marker at 8-space indent for hack/conformance-mutations.py (C1-gateway-oauth-shape).
+        text = cls.GCP_OAUTH_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
+        return text
+
+    @classmethod
     def _redact_wrapped_tokens(cls, text: str) -> str:
         """`text` with each wrapped token replaced whole by REDACTED_SECRET_MARKER.
 
@@ -1136,6 +1267,11 @@ class AuditRedactor:
         wrapped is left, and the search resumes at its end: the run after it
         may start the next token.
         """
+        if not (
+            any(prefix in text for prefix in WRAPPED_DIRECT_PREFIXES)
+            or cls._has_prefixed_sk_prefix(text)
+        ):
+            return text
         pieces: List[str] = []
         last = position = 0
         while True:
@@ -1209,28 +1345,76 @@ class AuditRedactor:
 
     @classmethod
     def _redact_credentials(cls, text: str) -> str:
-        text = cls._redact_nested_json_strings(text)
-        text = cls.mask_private_keys(text)
-        text = cls._redact_wrapped_tokens(text)
-        text = cls._redact_secret_blocks(text)
-        text = cls._redact_json_credential_data(text)
-        text = cls._redact_env_pairs(text)
-        text = cls.CREDENTIAL_BLOCK_SCALAR_PATTERN.sub(cls._mask_credential_block, text)
-        text = cls.URL_PASSWORD_PATTERN.sub(cls._mask_url_password, text)
-        text = cls.GCP_API_KEY_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls._redact_glued_kv_pairs(text)
-        text = cls.GCP_OAUTH_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", text)
-        text = cls.GITHUB_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls.GITHUB_PAT_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls.SLACK_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls._mask_jwts(text)
-        text = cls.PREFIXED_SK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text)
-        text = cls.OPENAI_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls.AWS_ACCESS_KEY_ID_PATTERN.sub(REDACTED_SECRET_MARKER, text)
-        text = cls._redact_kv_pairs(text)
-        text = cls._redact_emails(text)
-        return text
+        lower: Optional[str] = None
+        is_ascii: Optional[bool] = None
+        stem_present: Optional[bool] = None
+
+        def ascii_lower() -> Optional[str]:
+            nonlocal lower, is_ascii
+            if is_ascii is None:
+                is_ascii = text.isascii()
+            if not is_ascii:
+                return None
+            if lower is None:
+                lower = text.lower()
+            return lower
+
+        def has_credential_stem() -> bool:
+            nonlocal stem_present
+            if stem_present is None:
+                folded = ascii_lower()
+                stem_present = folded is None or any(
+                    stem in folded for stem in CREDENTIAL_NAME_STEMS
+                )
+            return stem_present
+
+        def update(updated: str) -> None:
+            nonlocal text, lower, is_ascii, stem_present
+            if updated is not text:
+                text = updated
+                lower = None
+                is_ascii = None
+                stem_present = None
+
+        update(cls._redact_nested_json_strings(text))
+        update(cls.mask_private_keys(text))
+        update(cls._redact_wrapped_tokens(text))
+        update(cls._redact_secret_blocks(text))
+        update(cls._redact_json_credential_data(text))
+        if ENV_NAME_KEY in text and ENV_VALUE_KEY in text and has_credential_stem():
+            update(cls._redact_env_pairs(text))
+        if (
+            COLON_LITERAL in text
+            and NEWLINE_LITERAL in text
+            and any(indicator in text for indicator in BLOCK_SCALAR_INDICATORS)
+            and has_credential_stem()
+        ):
+            update(cls.CREDENTIAL_BLOCK_SCALAR_PATTERN.sub(cls._mask_credential_block, text))
+        if cls._has_url_userinfo_markers(text):
+            update(cls.URL_PASSWORD_PATTERN.sub(cls._mask_url_password, text))
+        if AIZA_PREFIX in text:
+            update(cls.GCP_API_KEY_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        update(cls._redact_glued_kv_pairs(text))
+        update(cls._redact_gcp_oauth_tokens(text))
+        folded = ascii_lower()
+        if folded is None or any(scheme in folded for scheme in BEARER_SCHEME_LITERALS):
+            update(cls.BEARER_TOKEN_PATTERN.sub(BEARER_REDACTED_REPLACEMENT, text))
+        if any(prefix in text for prefix in GITHUB_CLASSIC_PREFIXES):
+            update(cls.GITHUB_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        if GITHUB_PAT_PREFIX in text:
+            update(cls.GITHUB_PAT_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        if SLACK_PREFIX in text:
+            update(cls.SLACK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        update(cls._mask_jwts(text))
+        if cls._has_prefixed_sk_prefix(text):
+            update(cls.PREFIXED_SK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        if SK_PREFIX in text:
+            update(cls.OPENAI_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        if any(prefix in text for prefix in AWS_KEY_ID_PREFIXES):
+            update(cls.AWS_ACCESS_KEY_ID_PATTERN.sub(REDACTED_SECRET_MARKER, text))
+        if (COLON_LITERAL in text or EQUALS_LITERAL in text) and has_credential_stem():
+            update(cls._redact_kv_pairs(text))
+        return cls._redact_emails(text)
 
     @classmethod
     def _has_glued_key(cls, text: str) -> bool:
@@ -1242,6 +1426,8 @@ class AuditRedactor:
         sign match reads only the whitespace after one of them. A regex with the sign after the token would rescan the rest of a
         long run from every token start inside it.
         """
+        if COLON_LITERAL not in text and EQUALS_LITERAL not in text:
+            return False
         return any(
             cls.GLUED_KEY_SIGN_PATTERN.match(text, cls.GLUED_KEY_TAIL_PATTERN.match(text, found.end()).end())
             for found in cls._glued_token_matches(text)
@@ -1259,6 +1445,13 @@ class AuditRedactor:
         don't overlap, as `finditer`'s don't.
         """
         for pattern in cls.GLUED_TOKEN_PATTERNS:
+            if pattern is cls.PREFIXED_SK_TOKEN_PATTERN:
+                if not cls._has_prefixed_sk_prefix(text):
+                    continue
+            else:
+                prefixes = cls.GLUED_PATTERN_PREFIXES.get(pattern)
+                if prefixes is not None and not any(prefix in text for prefix in prefixes):
+                    continue
             yield from pattern.finditer(text)
         position = 0
         while True:
@@ -1349,6 +1542,24 @@ class AuditRedactor:
             for line in text.splitlines(keepends=True)
         )
 
+    @staticmethod
+    def _find_kv_name_starts(lower: str) -> List[int]:
+        """Sorted start offsets of every `CREDENTIAL_NAME_WORDS` match in an ASCII lower-case string."""
+        starts: List[int] = []
+        for stem, prefixes in CREDENTIAL_NAME_STEM_PREFIXES:
+            stem_len = len(stem)
+            pos = lower.find(stem)
+            while pos != -1:
+                for prefix in prefixes:
+                    prefix_len = len(prefix)
+                    if prefix_len == 0:
+                        starts.append(pos)
+                    elif pos >= prefix_len and lower.startswith(prefix, pos - prefix_len):
+                        starts.append(pos - prefix_len)
+                pos = lower.find(stem, pos + stem_len)
+        starts.sort()
+        return starts
+
     @classmethod
     def _redact_kv_pairs(cls, text: str) -> str:
         """``SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)``, the same result
@@ -1364,14 +1575,23 @@ class AuditRedactor:
         that boundary, so the first match found is the leftmost, and the
         groups, and what _mask_kv_value is handed, are its own. A word whose
         separator follows it ends in a character outside the prefix's
-        alphabet, so no later word's walk back crosses it. A position with no
-        credential-name word costs one lookahead.
+        alphabet, so no later word's walk back crosses it. ASCII text locates
+        candidate starts with five-stem `str.find` on `text.lower()`; non-ASCII
+        text falls back to `SECRET_KV_NAME_START_PATTERN.finditer` so Unicode
+        case-folding and offsets stay untouched.
         """
+        if COLON_LITERAL not in text and EQUALS_LITERAL not in text:
+            return text
+        if text.isascii():
+            starts: Iterable[int] = cls._find_kv_name_starts(text.lower())
+            if not starts:
+                return text
+        else:
+            starts = (found.start() for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text))
         out: List[str] = []
         last = 0
         glued_at = -1
-        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text):
-            word = found.start()
+        for word in starts:
             if word < last or cls.SECRET_KV_SEPARATOR_PATTERN.match(text, word) is None:
                 continue
             if word == glued_at:
@@ -1462,6 +1682,9 @@ class AuditRedactor:
         end of the address just matched. EMAIL_PATTERN is tried there,
         anchored, before the guarded search resumes.
         """
+        at = text.find(AT_SIGN_LITERAL)
+        if at == -1 or text.find(DOT_LITERAL, at + 1) == -1:
+            return text
         pieces = []
         end = 0
         match = cls.EMAIL_RUN_START_PATTERN.search(text)

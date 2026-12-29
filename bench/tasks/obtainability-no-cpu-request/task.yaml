@@ -1,5 +1,4 @@
-# VALIDATED CAPABILITIES SUITE BASELINE, parked (FIXTURE_NOT_READY in
-# scripts/validate_bench_cases.py) until the pool projects carry its plant: the
+# VALIDATED CAPABILITIES SUITE BASELINE (`suite: validated-capabilities`): the
 # obtainability audit's `no-requests` check (§3.1). Its capability row:
 # containers with no CPU or memory request, which the scheduler treats as free
 # and which corrupt bin-packing for the whole node, are named.
@@ -25,6 +24,8 @@
 id: obtainability-no-cpu-request
 name: Reliability audit names the container that requests no CPU
 domain: reliability
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - obtainability-audit
 fixtures:

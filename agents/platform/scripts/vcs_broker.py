@@ -775,6 +775,12 @@ AUTOMERGE_NOT_REJUDGED_REASON = "the proposal was not judged eligible for risk-b
 # How `_risk_proposal_provenance` opens its last refusal, the only one reached
 # by this credential's own open proposal from this repository.
 OFF_BASE_BRANCH_REASON_PREFIX = "the proposal does not target the repository's base branch"
+# Why no auto-merge label is granted when the recipe check could not read the proposal's files.
+RECIPE_CHECK_NOT_READ_REASON = (
+    "the recipe check could not read the proposal's files, so no risk-based auto-merge label is given"
+)
+# How `_base_file` opens its reason when the read raised.
+BASE_FILE_NOT_READ_PREFIX = "not read ("
 # How much of a revision id a log line about the auto-merge status read carries.
 _STATUS_LOG_REV_CHARS = 12
 
@@ -2010,7 +2016,7 @@ class VcsBroker:
             answer["writeModeDetail"] = detail
         return answer
 
-    def clone(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def clone(self, payload: dict[str, Any], held_to: frozenset[str] | None = None) -> dict[str, Any]:
         """The repository's history, as a bundle, with nothing left behind.
 
         The tree is removed before the response is composed rather than on a
@@ -2034,6 +2040,10 @@ class VcsBroker:
         will be accepted onto. A pinned base the remote does not have is
         refused by name, asked of the remote before anything is cloned.
         `baseBranch` in the answer is the pinned base, or None.
+
+        `held_to` is the set of repository roles that the dispatcher admits
+        the caller for. The role that is read here is held to that set
+        (`_clone_role`).
         """
         bound = self._bind(payload)
         base = self._pinned_base(bound.forge, bound.repo)
@@ -2045,7 +2055,7 @@ class VcsBroker:
                 "shallow boundary. Name a `branch` to fetch one line of "
                 "development instead."
             )
-        role = self._clone_role(bound)
+        role = self._clone_role(bound, held_to)
         if role == ROLE_PROJECT:
             # The HTTP layer admitted the planner (project_read_refusal); a
             # project repository is read on its read-only credential, and the
@@ -2137,11 +2147,11 @@ class VcsBroker:
         literal repository-relative paths. `maxBytes` is the caller's own
         unpack bound (`_snapshot_max_bytes`).
 
-        `held_to` is for a caller whose role the dispatcher holds the verb
-        for. For that caller the dispatcher asks the lists first, and
-        `held_to` is the set of roles that it admits the caller for. The
-        role that is read here is then held to that set too
-        (`_snapshot_git`), and a read outside the host table is refused as a
+        With `held_to`, the set of repository roles that the dispatcher
+        admits the caller for, the role that is read here is held to that set
+        (`_snapshot_git`). A read outside the host table presents no
+        credential, as an unregistered repository does: a set that holds the
+        unregistered role serves it, and each other set refuses it as a
         repository that is not managed.
         """
         ref = payload.get("ref")
@@ -2155,7 +2165,7 @@ class VcsBroker:
         max_unpacked = _snapshot_max_bytes(payload.get("maxBytes"))
         repository, fallback = self.snapshot_source(payload.get("repository"))
         if fallback is not None:
-            if held_to is not None:
+            if held_to is not None and ROLE_UNREGISTERED not in held_to:
                 raise _repository_not_managed()
             forge_name, repo, url = fallback
             base = None
@@ -2422,8 +2432,8 @@ class VcsBroker:
         resolved in its place, or `(forge label, repository, clone URL)` for a
         read with no credential that is not resolved at all. Asked by
         `snapshot` and by the HTTP layer, which resolves the first answer and
-        skips its resolve for the second. With `held_to`, `snapshot` refuses
-        the second.
+        skips its resolve for the second. With a `held_to` that does not hold
+        the unregistered role, `snapshot` refuses the second.
         """
         if self._bare_name_fallback is None:
             return repository, None
@@ -2453,8 +2463,10 @@ class VcsBroker:
         With `held_to` (see `snapshot`) the role read here is one of that
         set, or the answer is one of the two refusals of `_clone_role`: a 503
         for lists that cannot be read, and the refusal of an unregistered
-        repository for each other role. With no role reader wired the role
-        stays unregistered, which no set admits.
+        repository for each other role. Lists that cannot be read are read
+        as unregistered, so a set that holds the unregistered role gets no
+        503: its read presents no credential. With no role reader wired the
+        role stays unregistered.
         """
         forge, repo = bound.forge, bound.repo
         allow_http = forge.scheme == "http"
@@ -2462,8 +2474,8 @@ class VcsBroker:
         if self._repository_role is not None:
             try:
                 role = self._repository_role(forge, repo)
-            except Exception as exc:  # noqa: BLE001 - read as unregistered, or a 503 with `held_to`
-                if held_to is not None:
+            except Exception as exc:  # noqa: BLE001 - read as unregistered, or a 503 when `held_to` has no such role
+                if held_to is not None and ROLE_UNREGISTERED not in held_to:
                     raise _repository_lists_unavailable() from exc
                 LOGGER.warning(
                     "snapshot repo=%s: the repository lists could not be read "
@@ -2493,7 +2505,7 @@ class VcsBroker:
             config = (HELPER_CLEARED, *config)
         return self._git_with(lambda: config, forge.scheme == "http")
 
-    def _clone_role(self, bound: Binding) -> str | None:
+    def _clone_role(self, bound: Binding, held_to: frozenset[str] | None = None) -> str | None:
         """The role `clone` picks its credential by, read again here.
 
         The HTTP layer admitted the caller on its own read of the lists: a
@@ -2505,6 +2517,9 @@ class VcsBroker:
         project nor managed is refused as unregistered. With no role reader
         wired (a broker with no gitops state), every clone is managed, as
         before.
+
+        With `held_to` (see `clone`) the role read here is one of that set
+        too, or the answer is the refusal of an unregistered repository.
         """
         if self._repository_role is None:
             return None
@@ -2513,6 +2528,8 @@ class VcsBroker:
         except Exception as exc:  # noqa: BLE001 - any failure to read the lists fails closed
             raise _repository_lists_unavailable() from exc
         if role not in (ROLE_PROJECT, ROLE_MANAGED):
+            raise _repository_not_managed()
+        if held_to is not None and role not in held_to:
             raise _repository_not_managed()
         return role
 
@@ -4795,8 +4812,12 @@ class VcsBroker:
                 and viewer
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
             ):
-                qualifies, risk_reason, risk_verdict = self._practice_risk_qualifies(
-                    bound, payload, number, proposal, switch
+                # `is_recipe_pr` is None when the recipe check could not read the
+                # proposal's files: the risk rules are asked only when it is False.
+                qualifies, risk_reason, risk_verdict = (
+                    self._practice_risk_qualifies(bound, payload, number, proposal, switch)
+                    if is_recipe_pr is False
+                    else (False, "", None)
                 )
                 if qualifies:
                     reason = None
@@ -5181,7 +5202,7 @@ class VcsBroker:
             current_body = str(
                 proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
             )
-            kind = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
+            kind, _ = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
             if kind is None:
                 stripped = clean_merges.strip_track_record_lines(current_body)
                 if stripped != current_body:
@@ -5224,39 +5245,43 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
-    ) -> str | None:
-        """Return the recipe kind if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
+    ) -> tuple[str | None, bool]:
+        """Return `(kind, not_read)`: the recipe kind if `diff` matches any registered `add-manifest` or
+        `edit-manifest` fix recipe, else None; `not_read` is True when the recipe check could not read
+        the proposal's files."""
         if not isinstance(diff, str) or not diff:
-            return None
+            return None, False
         for recipe in fix_recipes_registry.recipes():
             if recipe.verify == "add-manifest":
                 if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
-                    return recipe.kind
+                    return recipe.kind, False
         edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
         mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
         if mod is None:
-            return None
+            return None, False
         path = mod[0]
         base = self._practice_base(bound)
         if not base:
-            return None
-        text, _, _ = self._base_file(payload, base, path)
+            return None, True
+        text, why, _ = self._base_file(payload, base, path)
         if text is None:
-            return None
+            return None, why.startswith(BASE_FILE_NOT_READ_PREFIX)
         source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
         if not source or not revision:
-            return None
-        head, _, read_at = self._base_file(payload, source, path)
-        if head is None or read_at != revision:
-            return None
+            return None, False
+        head, why, read_at = self._base_file(payload, source, path)
+        if head is None:
+            return None, why.startswith(BASE_FILE_NOT_READ_PREFIX)
+        if read_at != revision:
+            return None, False
         for recipe in edit_recipes:
             try:
                 fix = fix_recipes_registry.generator(recipe.kind)
                 automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
-                return recipe.kind
+                return recipe.kind, False
             except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
                 continue
-        return None
+        return None, False
 
     def _is_recognized_recipe_proposal(
         self,
@@ -5264,9 +5289,13 @@ class VcsBroker:
         payload: dict[str, Any],
         proposal: dict[str, Any],
         diff: Any,
-    ) -> bool:
-        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
-        return self._recognized_recipe_kind(bound, payload, proposal, diff) is not None
+    ) -> bool | None:
+        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe, None
+        if the recipe check could not read the proposal's files, else False."""
+        kind, not_read = self._recognized_recipe_kind(bound, payload, proposal, diff)
+        if kind is not None:
+            return True
+        return None if not_read else False
 
     def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
         """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
@@ -5283,7 +5312,7 @@ class VcsBroker:
                 raw = tar.extractfile(members[0]).read(automerge_edit.MAX_FILE_BYTES + 1)
         except (WorkspaceError, subprocess.CalledProcessError, OSError, tarfile.TarError, KeyError, ValueError) as exc:
             # A clone that failed (a deleted branch, a fork's head) is a refusal too.
-            return None, f"not read ({type(exc).__name__})", ""
+            return None, f"{BASE_FILE_NOT_READ_PREFIX}{type(exc).__name__})", ""
         if len(raw) > automerge_edit.MAX_FILE_BYTES:
             return None, f"larger than {automerge_edit.MAX_FILE_BYTES} bytes", ""
         try:
@@ -6361,7 +6390,7 @@ class VcsBroker:
         try:
             if diff is None:
                 diff = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}).get("diff")
-            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff)
+            return self._is_recognized_recipe_proposal(bound, payload, proposal, diff) is True
         except Exception as exc:  # noqa: BLE001 -- unread is not an answer
             LOGGER.info(
                 "auto-merge take-back: recipe check failed repo=%s number=%s type=%s: %s",
@@ -6542,9 +6571,13 @@ class VcsBroker:
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
-                    if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                    recognized = self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff"))
+                    if recognized:
                         want_eval = None
                         am_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                    elif recognized is None:
+                        want_eval = None
+                        am_reason = RECIPE_CHECK_NOT_READ_REASON
                 if want_eval is not None:
                     if labels_ok:
                         want_label = want_eval
@@ -6629,9 +6662,13 @@ class VcsBroker:
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
-                if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                recognized = self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff"))
+                if recognized:
                     want_auto_eval = None
                     eval_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                elif recognized is None:
+                    want_auto_eval = None
+                    eval_reason = RECIPE_CHECK_NOT_READ_REASON
 
         carried_risk = _risk_labels_on(proposal)
         carried_auto = _reserved_labels_on(proposal)
@@ -7246,7 +7283,7 @@ def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tupl
     return parsed
 
 
-_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/", "/pullrequest/")
 
 
 def _proposal_repo_url(url: Any) -> str:
@@ -7434,9 +7471,8 @@ def batch_repositories(payload: Mapping[str, Any]) -> list[str]:
 # host allowlist holds, but does not ask the managed list. `snapshot` presents
 # the managed credential for a managed repository, the forge's read-only one
 # for a context repository, and none for any other (`VcsBroker._snapshot_git`).
-# For a caller that the HTTP layer holds the verb for, the layer asks the lists
-# and hands the verb the roles that it admits (`held_to`); the verb refuses
-# each other role.
+# With the roles that the HTTP layer admits the caller for (`held_to`), the
+# verb refuses each other role.
 # Never a write: a write is what the managed list exists for.
 ROLE_SELECTED_VERBS = frozenset({"snapshot"})
 

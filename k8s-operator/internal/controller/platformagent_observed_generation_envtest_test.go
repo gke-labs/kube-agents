@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/envtestguard"
 )
 
 const (
@@ -70,9 +70,7 @@ func startEnvtestConfig(t *testing.T) (*rest.Config, *runtime.Scheme) {
 // schema this release does not ship — an older one, say.
 func startEnvtestConfigWithCRDs(t *testing.T, crdDirs ...string) (*rest.Config, *runtime.Scheme) {
 	t.Helper()
-	if os.Getenv(envtestAssetsEnvVar) == "" {
-		t.Skipf("%s is unset: run through `make -C k8s-operator test`, or export it from `bin/setup-envtest use -p path`", envtestAssetsEnvVar)
-	}
+	requireEnvtestAssets(t)
 	// The operator's own CRDs are what the pool serves; any other schema gets
 	// a server started here, for this test alone.
 	if len(crdDirs) == 1 && crdDirs[0] == envtestCRDDir {
@@ -82,6 +80,7 @@ func startEnvtestConfigWithCRDs(t *testing.T, crdDirs ...string) (*rest.Config, 
 		CRDDirectoryPaths:     crdDirs,
 		ErrorIfCRDPathMissing: true,
 	}
+	envtestguard.Wrap(env)
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatalf("envtest start: %v", err)
@@ -99,11 +98,7 @@ func startEnvtestConfigWithCRDs(t *testing.T, crdDirs ...string) (*rest.Config, 
 func startEnvtest(t *testing.T) (client.Client, *runtime.Scheme) {
 	t.Helper()
 	cfg, scheme := startEnvtestConfig(t)
-	cl, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		t.Fatalf("envtest client: %v", err)
-	}
-	return cl, scheme
+	return newEnvtestClient(t, cfg, scheme), scheme
 }
 
 // TestObservedGenerationFollowsMetadataGenerationEnvtest is the fix against a
