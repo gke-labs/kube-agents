@@ -48,6 +48,10 @@ const (
 	outcomeOK          = "ok"
 	outcomeDenied      = "denied"
 	outcomeUnreachable = "unreachable"
+	// outcomeUnavailable is the host project's and cluster's outcome while
+	// the console door is on: the console reads no agent API, so it has no
+	// connectivity result for them.
+	outcomeUnavailable = "unavailable"
 	outcomeAPIDisabled = "api-disabled"
 	outcomeOverCap     = "over-cap"
 
@@ -447,13 +451,7 @@ func (s *server) handleScope(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) readScope(ctx context.Context, now time.Time) scopeResponse {
 	if s.door != nil {
-		out := buildScopeResponse(s.cfg, upstreamScopePayload{}, false, false, "", now)
-		out.EventWatcher = scopeWatcherStatus{
-			Enabled: true,
-			Status:  watcherStatusUnavailable,
-			Detail:  watcherGatewayTurnsDetail,
-		}
-		return out
+		return gatewayTurnsScope(s.cfg, now)
 	}
 	var raw upstreamScopePayload
 	scopeFetched := false
@@ -485,6 +483,53 @@ func (s *server) readScope(ctx context.Context, now time.Time) scopeResponse {
 	}
 
 	return buildScopeResponse(s.cfg, raw, scopeFetched, gatewayHealthy, gatewayDetail, now)
+}
+
+// gatewayTurnsScope is the scope while the console door is on. The host
+// project and cluster come from the console's own environment with the
+// outcome outcomeUnavailable, no remediation and no error count, and the
+// event watcher's status is watcherStatusUnavailable.
+func gatewayTurnsScope(cfg config, now time.Time) scopeResponse {
+	projects := []scopeProjectRow{}
+	clusters := []scopeClusterRow{}
+	if cfg.ProjectID != "" || cfg.ClusterName != "" {
+		projID := cfg.ProjectID
+		if projID == "" {
+			projID = viaManagement
+		}
+		count := 0
+		var rows []scopeClusterRow
+		if cfg.ClusterName != "" {
+			count = 1
+			rows = append(rows, scopeClusterRow{
+				Project:  projID,
+				Location: cfg.Location,
+				Name:     cfg.ClusterName,
+				Outcome:  outcomeUnavailable,
+			})
+			clusters = append(clusters, rows...)
+		}
+		projects = append(projects, scopeProjectRow{
+			ID:          projID,
+			Via:         []string{viaManagement},
+			Outcome:     outcomeUnavailable,
+			State:       stateInScope,
+			Clusters:    &count,
+			Profiles:    []string{},
+			ClusterRows: rows,
+		})
+	}
+	return scopeResponse{
+		Summary:  scopeSummaryCounts{TotalProjects: len(projects), TotalClusters: len(clusters)},
+		Projects: projects,
+		Clusters: clusters,
+		EventWatcher: scopeWatcherStatus{
+			Enabled: true,
+			Status:  watcherStatusUnavailable,
+			Detail:  watcherGatewayTurnsDetail,
+		},
+		Schedule: nextDailyAudit(now),
+	}
 }
 
 func buildScopeResponse(cfg config, raw upstreamScopePayload, scopeFetched, gatewayHealthy bool, gatewayDetail string, now time.Time) scopeResponse {

@@ -52,7 +52,7 @@ func TestWithGatewayTurnsTheStatusReadsNoAgentAPI(t *testing.T) {
 
 func TestWithGatewayTurnsTheScopeReadsNoAgentAPI(t *testing.T) {
 	api, hits := agentAPICounter(t)
-	s := newServer(config{HermesURL: api.URL})
+	s := newServer(config{HermesURL: api.URL, ProjectID: "host-project", ClusterName: "host-cluster", Location: "us-central1"})
 	s.door = &consoleDoor{}
 
 	rec := httptest.NewRecorder()
@@ -66,6 +66,26 @@ func TestWithGatewayTurnsTheScopeReadsNoAgentAPI(t *testing.T) {
 	}
 	if got.EventWatcher.Status != watcherStatusUnavailable || got.EventWatcher.Detail != watcherGatewayTurnsDetail {
 		t.Fatalf("event watcher = %+v, want status %q", got.EventWatcher, watcherStatusUnavailable)
+	}
+	if len(got.Projects) != 1 || len(got.Clusters) != 1 {
+		t.Fatalf("projects = %+v, clusters = %+v; want the host project and cluster once each", got.Projects, got.Clusters)
+	}
+	p, c := got.Projects[0], got.Clusters[0]
+	if p.ID != "host-project" || p.Outcome != outcomeUnavailable || p.Remediation != "" {
+		t.Fatalf("project = %+v, want host-project, outcome %q and no remediation", p, outcomeUnavailable)
+	}
+	if len(p.ClusterRows) != 1 || p.ClusterRows[0] != c {
+		t.Fatalf("project cluster rows = %+v, want the one cluster row %+v", p.ClusterRows, c)
+	}
+	if c.Project != "host-project" || c.Name != "host-cluster" || c.Location != "us-central1" || c.Outcome != outcomeUnavailable || c.Remediation != "" {
+		t.Fatalf("cluster = %+v, want host-cluster, outcome %q and no remediation", c, outcomeUnavailable)
+	}
+	want := scopeSummaryCounts{TotalProjects: 1, TotalClusters: 1}
+	if got.Summary != want {
+		t.Fatalf("summary = %+v, want %+v (no error counts)", got.Summary, want)
+	}
+	if strings.Contains(rec.Body.String(), outcomeUnreachable) {
+		t.Fatalf("the scope says %q: %s", outcomeUnreachable, rec.Body.String())
 	}
 }
 
