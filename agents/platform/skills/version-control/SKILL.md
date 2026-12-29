@@ -189,6 +189,9 @@ python3 $V proposal comment 17 --body 'Rebased on main.'
 - **`clone` before any other verb.** The read verbs answer from the local copy
   and say so when there is not one. The collaboration verbs do not need one if
   you pass `--repo`.
+- **A `clone` error that starts `REPO_UNREACHABLE` ends the work.** The broker
+  could not read a managed repository. Do what its `Stop now` line says: block
+  the card with the line, and open the change on no other repository.
 - **Do not look for `gh` or another forge CLI.** None is on this machine, and
   none is needed: one would answer a forge-neutral question in one forge's
   dialect, and the same request against the next forge this install adds would

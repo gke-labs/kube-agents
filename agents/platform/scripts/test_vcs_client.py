@@ -652,6 +652,114 @@ class ForgeCallTest(unittest.TestCase):
         self.assertIn("RemoteDisconnected", said)
 
 
+class UnreachableManagedRepositoryTest(unittest.TestCase):
+    def test_the_stop_is_the_preflights_word_for_word(self):
+        import gitops_preflight
+
+        self.assertEqual(gitops_preflight.STOP, vcs_client.STOP)
+        self.assertEqual(gitops_preflight.REPOSITORY_CODES, vcs_client.UNREACHABLE_CODES - {"GIT_FAILED"})
+
+    def test_a_profile_workers_stop_names_no_tool(self):
+        """A profile persona has no kanban_block: its line says to report in the answer."""
+        self.assertTrue(vcs_client.PROFILE_STOP.startswith("Stop now: run no further commands. "), vcs_client.PROFILE_STOP)
+        self.assertIn("Report this line in your answer", vcs_client.PROFILE_STOP)
+        self.assertNotIn("kanban", vcs_client.PROFILE_STOP)
+        refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+        entries = [{"type": "github", "url": "https://github.com/acme/fleet"}]
+        with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+            stop = vcs_client.unreachable_managed_repository("acme/fleet", refusal, vcs_client.PROFILE_STOP)
+            default = vcs_client.unreachable_managed_repository("acme/fleet", refusal)
+        self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
+        self.assertTrue(str(stop).endswith(vcs_client.PROFILE_STOP), str(stop))
+        self.assertNotIn("kanban", str(stop))
+        # With no instruction named, the text is the one it was.
+        self.assertEqual(str(default), str(stop).replace(vcs_client.PROFILE_STOP, vcs_client.STOP))
+        self.assertIn('kanban_block(kind="needs_input")', str(default))
+
+    def test_a_refusal_it_does_not_change_is_the_same_object(self):
+        refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+        with mock.patch("gitops_workspace.mounted_repo_entries", return_value=[]):
+            self.assertIs(refusal, vcs_client.unreachable_managed_repository("acme/fleet", refusal))
+
+    def test_the_stop_keeps_the_refusals_code_detail_and_revision(self):
+        refusal = vcs_client.VcsError("vcs snapshot failed", code="GIT_FAILED", detail="d", revision="abc")
+        entries = [{"type": "github", "url": "https://github.com/acme/fleet"}]
+        with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+            stop = vcs_client.unreachable_managed_repository("acme/fleet", refusal)
+        self.assertEqual(("GIT_FAILED", "d", "abc"), (stop.code, stop.detail, stop.revision))
+        self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
+
+    def test_a_clone_argument_on_an_alias_of_githubs_host_is_the_managed_repository(self):
+        entries = [{"type": "github", "url": "https://github.com/acme/fleet"}, {"type": "github", "url": "https://github.com/acme/apps"}]
+        for repository in (
+            "ssh://git@ssh.github.com:443/acme/fleet.git", "https://www.github.com/acme/fleet", "git@ssh.github.com:acme/fleet.git",
+        ):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertIsNot(refusal, stop)
+                self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: acme/fleet: "), str(stop))
+                self.assertTrue(str(stop).endswith(vcs_client.STOP), str(stop))
+
+    def test_a_clone_argument_with_a_port_on_a_github_enterprise_host_is_the_managed_repository(self):
+        entries = [{"type": "github", "url": "https://ghe.example.com/acme/fleet"}]
+        for repository in ("ssh://git@ghe.example.com:22/acme/fleet.git", "https://ghe.example.com:443/acme/fleet"):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries), \
+                        mock.patch("gitops_workspace.github_host", return_value="ghe.example.com"):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertIsNot(refusal, stop)
+                self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: ghe.example.com/acme/fleet: "), str(stop))
+
+    def test_a_bitbucket_data_center_clone_or_web_url_is_the_managed_repository(self):
+        # The forge's own HTTPS clone URL carries `scm/`, and the page a person copies `projects/KEY/repos/`.
+        entries = [{"type": "bitbucket-datacenter", "url": "https://bitbucket.example.com/proj/fleet"}]
+        for repository in (
+            "https://bitbucket.example.com/scm/proj/fleet.git", "https://deploy:word@bitbucket.example.com/scm/PROJ/fleet.git",
+            "https://bitbucket.example.com/projects/PROJ/repos/fleet", "https://bitbucket.example.com/projects/PROJ/repos/fleet/browse",
+            "bitbucket.example.com/scm/proj/fleet",
+        ):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertIsNot(refusal, stop)
+                self.assertTrue(str(stop).startswith("REPO_UNREACHABLE: bitbucket.example.com/proj/fleet: "), str(stop))
+                self.assertNotIn("word", str(stop))
+                self.assertTrue(str(stop).endswith(vcs_client.STOP), str(stop))
+        # What that forge refuses is no managed repository: the broker's own refusal stands.
+        for repository in (
+            "https://bitbucket.example.com/users/jo/repos/fleet", "https://bitbucket.example.com/scm/~jo/fleet.git",
+            "https://bitbucket.example.com/projects/PROJ", "https://bitbucket.example.com/scm/proj/fleet/extra",
+        ):
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", return_value=entries):
+                    self.assertIs(refusal, vcs_client.unreachable_managed_repository(repository, refusal))
+
+    def test_the_stop_names_the_repository_as_the_list_does_and_never_as_typed(self):
+        # A clone URL may carry a user and a token; the line goes to the card.
+        token = "ghp_s3cr3tT0ken"
+        cases = (
+            ([{"type": "github", "url": "https://github.com/acme/fleet"}], f"https://deploy:{token}@github.com/acme/fleet.git", "acme/fleet"),
+            ([{"type": "github", "url": "https://github.com/acme/fleet"}], f"https://{token}@github.com/acme/fleet?access_token={token}#{token}", "acme/fleet"),
+            ([{"type": "gitlab", "url": "https://gitlab.example.com/grp/apps"}], f"https://oauth2:{token}@gitlab.example.com:8443/grp/apps.git", "gitlab.example.com/grp/apps"),
+            ([{"type": "gitlab", "url": "https://gitlab.example.com/grp/apps"}], f"ssh://deploy:{token}@gitlab.example.com:2222/grp/apps", "gitlab.example.com/grp/apps"),
+        )
+        for entries, repository, name in cases:
+            with self.subTest(repository=repository):
+                refusal = vcs_client.VcsError("vcs clone failed", code="GIT_FAILED")
+                with mock.patch("gitops_workspace.mounted_repo_entries", lambda key: entries if key == "managed_repos" else []):
+                    stop = vcs_client.unreachable_managed_repository(repository, refusal)
+                self.assertTrue(str(stop).startswith(f"REPO_UNREACHABLE: {name}: "), str(stop))
+                for text in (str(stop), json.dumps(stop.as_json()), repr(stop)):
+                    self.assertNotIn(token, text)
+                    self.assertNotIn("deploy", text)
+                    self.assertNotIn("oauth2", text)
+
+
 class ProposalOpenedRecordTest(unittest.TestCase):
     """`call()` writes one stderr record per proposal the broker opened, and nothing else."""
 
