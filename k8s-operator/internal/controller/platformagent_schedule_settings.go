@@ -11,7 +11,8 @@ import (
 // missing one can then only mean a gateway, worker or operator from before
 // the settings, and the script fails the run visibly rather than reading it
 // as "exclude nothing". Each stall-watch row (the canary and the live row)
-// sets its Spec.Settings from this.
+// will set its Spec.Settings from this once it calls the render; no row does
+// yet.
 func stallWatchScheduleSettings(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.AgentScheduleSettings {
 	sw := &agentv1alpha1.StallWatchSpec{}
 	if agent != nil && agent.Spec.Harness != nil && agent.Spec.Harness.StallWatch != nil {

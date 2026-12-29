@@ -49,7 +49,7 @@ jobs:
       # The decision asks the candidate repository whether a release-branch
       # commit already has images, as the identity that writes them there.
       - name: Authenticate to Google Cloud for the image check
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -100,7 +100,7 @@ jobs:
       # context below; .dockerignore keeps it out of every image.
       - name: Authenticate to Google Cloud for the candidate registry
         id: candidate-registry-auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -173,7 +173,7 @@ jobs:
       # context below; .dockerignore keeps it out of every image.
       - name: Authenticate to Google Cloud for the candidate registry
         id: candidate-registry-auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -205,16 +205,6 @@ jobs:
           build-args: |
             HERMES_AGENT_TAG=${{ env.HERMES_AGENT_TAG }}
             KUBE_AGENTS_VERSION=${{ github.sha }}
-
-      - name: Build and Push Replay Proxy
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: build-replay-proxy
-        with:
-          context: examples/inference-replay/replay-proxy
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/replay-proxy:${{ github.sha }}
 
       - name: Build and Push Credential Sidecar
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -529,7 +519,7 @@ jobs:
       # sequential build-push-action steps here still share the initial token.
       - name: Authenticate to Google Cloud for signing
         id: candidate-registry-auth-sign
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -545,7 +535,6 @@ jobs:
       - name: Sign Agent Images
         env:
           PLATFORM_DIGEST: ${{ steps.build-platform.outputs.digest }}
-          REPLAY_PROXY_DIGEST: ${{ steps.build-replay-proxy.outputs.digest }}
           CREDENTIAL_PROXY_DIGEST: ${{ steps.build-credential-proxy.outputs.digest }}
           KUBE_PROXY_DIGEST: ${{ steps.build-kube-proxy.outputs.digest }}
           K8S_API_PROXY_DIGEST: ${{ steps.build-k8s-api-proxy.outputs.digest }}
@@ -571,7 +560,6 @@ jobs:
           WEB_CONSOLE_DIGEST: ${{ steps.build-web-console.outputs.digest }}
         run: |
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/platform-agent@$PLATFORM_DIGEST"
-          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/replay-proxy@$REPLAY_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/kube-proxy@$KUBE_PROXY_DIGEST"
           .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/k8s-api-proxy@$K8S_API_PROXY_DIGEST"
