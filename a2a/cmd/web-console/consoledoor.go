@@ -143,6 +143,8 @@ type consoleDoor struct {
 	firstFrame time.Duration
 	// keepaliveEvery overrides consoleDoorKeepalive in tests.
 	keepaliveEvery time.Duration
+	// cancelWait overrides consoleDoorCancelWait in tests.
+	cancelWait time.Duration
 	// closing is set by close, so the connection's closed handler tells the
 	// console's own drain from a close it didn't ask for.
 	closing atomic.Bool
@@ -405,7 +407,7 @@ func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) (st
 	if err := d.nc.Publish("chat.console."+conversation+".in", frame); err != nil {
 		return "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), consoleDoorCancelWait)
+	ctx, cancel := context.WithTimeout(context.Background(), d.cancelBound())
 	defer cancel()
 	last := ""
 	for {
@@ -429,6 +431,14 @@ func (d *consoleDoor) cancelTurn(conversation, messageID, loginToken string) (st
 			last = f.Text
 		}
 	}
+}
+
+// cancelBound is how long cancelTurn waits for the gateway's answer.
+func (d *consoleDoor) cancelBound() time.Duration {
+	if d.cancelWait > 0 {
+		return d.cancelWait
+	}
+	return consoleDoorCancelWait
 }
 
 func (d *consoleDoor) keepalive() time.Duration {

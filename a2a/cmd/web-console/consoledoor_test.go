@@ -522,10 +522,37 @@ console.log(out.join(","));`
 	}
 }
 
+// barrierDeadline is a context with a deadline that ends as that deadline
+// passing does (context.DeadlineExceeded), but when the test calls expire,
+// not when the clock reaches it. A test of a turn that times out after the
+// gateway answered expires it from the status callback, once the answer is
+// in, so its result never depends on where a short timer lands.
+type barrierDeadline struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newBarrierDeadline(deadline time.Time) *barrierDeadline {
+	return &barrierDeadline{Context: context.Background(), deadline: deadline, done: make(chan struct{})}
+}
+
+func (c *barrierDeadline) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *barrierDeadline) Done() <-chan struct{}       { return c.done }
+func (c *barrierDeadline) expire()                     { c.once.Do(func() { close(c.done) }) }
+func (c *barrierDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 // A turn the console gives up on (its deadline passes after the gateway took
 // it) sends a cancel frame naming that turn and returns what the gateway
-// answered; the turn frame itself carried the deadline. A cancel nobody
-// answers returns after the bound with no outcome.
+// answered; the turn frame itself carried the deadline.
 func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
 	s := startDoorServer(t)
 	got := fakeDoorGateway(t, s.ClientURL(), func(in consoleInFrame) []consoleOutFrame {
@@ -538,10 +565,12 @@ func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
 		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
 	})
 	d := testDoor(t, s.ClientURL())
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) {}, nil)
+	// The deadline passes once the gateway's first line is in (the status
+	// callback), never before it: a first-frame wait that long is only a hang.
+	d.firstFrame = 30 * time.Second
+	deadline := time.Now().Add(time.Minute)
+	ctx := newBarrierDeadline(deadline)
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "Bearer tok", func(string) { ctx.expire() }, nil)
 	var gaveUp *consoleTurnGaveUp
 	if !errors.As(err, &gaveUp) || gaveUp.outcome != "🛑 cancel sent" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("turn err = %v (%T)", err, err)
@@ -553,8 +582,8 @@ func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
 		t.Fatalf("frames sent = %+v, want the turn and its cancel", *got)
 	}
 	turn, c := (*got)[0], (*got)[1]
-	if turn.Deadline < start.UnixMilli() || turn.Deadline > start.Add(time.Second).UnixMilli() {
-		t.Fatalf("turn deadline = %d, want the context's (~%d)", turn.Deadline, start.Add(500*time.Millisecond).UnixMilli())
+	if turn.Deadline != deadline.UnixMilli() {
+		t.Fatalf("turn deadline = %d, want the context's (%d)", turn.Deadline, deadline.UnixMilli())
 	}
 	if c.Kind != "cancel" || c.Cancel != turn.MessageID || c.Text != "" || c.Token != "Bearer tok" ||
 		!replySubjectShape.MatchString(c.ReplySubject) || c.ReplySubject == turn.ReplySubject || c.MessageID == turn.MessageID {
@@ -562,6 +591,9 @@ func TestADoorTurnThatTimesOutCancelsItsTurn(t *testing.T) {
 	}
 }
 
+// A cancel nobody answers returns after the bound with no outcome. Serial: it
+// checks a wall clock bound, a short one injected (cancelWait) with a wide
+// margin above it; the bound in production is consoleDoorCancelWait.
 func TestADoorCancelNobodyAnswersEndsAtTheBound(t *testing.T) {
 	s := startDoorServer(t)
 	nc, err := nats.Connect(s.ClientURL())
@@ -570,12 +602,19 @@ func TestADoorCancelNobodyAnswersEndsAtTheBound(t *testing.T) {
 	}
 	t.Cleanup(nc.Close)
 	d := testDoor(t, s.ClientURL())
+	if got := d.cancelBound(); got != consoleDoorCancelWait {
+		t.Fatalf("cancel bound = %s, want consoleDoorCancelWait (%s)", got, consoleDoorCancelWait)
+	}
+	const bound = 2 * time.Second
+	d.cancelWait = bound
 	start := time.Now()
 	if out, ended := d.cancelTurn("0123456789abcdef0123456789abcdef", "m-1", ""); out != "" || ended {
 		t.Fatalf("outcome = %q, ended = %v, want none", out, ended)
 	}
-	if el := time.Since(start); el < consoleDoorCancelWait-time.Second || el > consoleDoorCancelWait+5*time.Second {
-		t.Fatalf("waited %s, want about %s", el, consoleDoorCancelWait)
+	// A timer never fires early, so the lower bound is exact; the upper one
+	// only catches a wait that ignores the bound.
+	if el := time.Since(start); el < bound || el > bound+30*time.Second {
+		t.Fatalf("waited %s, want about %s", el, bound)
 	}
 	// With no end at all, the page says the turn may still be running.
 	msg := (&consoleTurnGaveUp{cause: context.DeadlineExceeded}).Error()
@@ -598,19 +637,17 @@ func TestADoorCancelAnsweredWithABareEndWasTaken(t *testing.T) {
 		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ waiting for a free session"}}
 	})
 	d := testDoor(t, s.ClientURL())
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) {}, nil)
+	d.firstFrame = 30 * time.Second
+	ctx := newBarrierDeadline(time.Now().Add(time.Minute))
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { ctx.expire() }, nil)
 	var gaveUp *consoleTurnGaveUp
+	// ended is set only by the cancel's own end frame; the bound running out
+	// leaves it false, so it shows the end, not the bound, released the tab.
 	if !errors.As(err, &gaveUp) || gaveUp.outcome != "" || !gaveUp.ended {
 		t.Fatalf("turn err = %v (%+v)", err, gaveUp)
 	}
 	if msg := err.Error(); !strings.Contains(msg, "the gateway took the cancel") || !strings.Contains(msg, "check the conversation for the outcome") || strings.Contains(msg, "heard nothing back") {
 		t.Fatalf("message = %q", msg)
-	}
-	if el := time.Since(start); el > consoleDoorCancelWait/2 {
-		t.Fatalf("waited %s: the end should release the tab, not the bound", el)
 	}
 }
 
@@ -626,9 +663,11 @@ func TestADoorTurnWhoseRequestEndsCancelsItsTurn(t *testing.T) {
 		return []consoleOutFrame{{MessageID: "c-1", Text: "⏳ working"}}
 	})
 	d := testDoor(t, s.ClientURL())
+	d.firstFrame = 30 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(300 * time.Millisecond); cancel() }()
-	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) {}, nil)
+	defer cancel()
+	// The request ends once the gateway's first line is in.
+	_, err := d.turn(ctx, "0123456789abcdef0123456789abcdef", "a long one", "", func(string) { cancel() }, nil)
 	var gaveUp *consoleTurnGaveUp
 	if !errors.As(err, &gaveUp) || !errors.Is(err, context.Canceled) || gaveUp.outcome != "🛑 cancel sent" {
 		t.Fatalf("turn err = %v", err)
