@@ -39,10 +39,11 @@ import (
 // document carries it (kube-agents.helpersScriptPaths).
 const testListingNoneWatchPath = "/opt/kube-agents/scripts/helpers/listing_none_watch.py"
 
-// withListingNoneWatchPins sets the chart's pin document with both gated helpers scripts.
+// withListingNoneWatchPins sets the chart's pin document with the gated helpers scripts the
+// helpers profile carries (memory-dream's too, so its row renders and adds no condition).
 func withListingNoneWatchPins(t *testing.T) {
 	t.Helper()
-	doc, err := json.Marshal(pinDoc(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath, listingNoneWatchScript: testListingNoneWatchPath}))
+	doc, err := json.Marshal(pinDoc(t, true, map[string]string{saRoleWatchScript: testSARoleWatchPath, listingNoneWatchScript: testListingNoneWatchPath, memoryDreamScript: testMemoryDreamPath}))
 	if err != nil {
 		t.Fatal(err)
 	}
