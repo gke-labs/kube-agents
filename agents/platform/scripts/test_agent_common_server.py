@@ -3,7 +3,7 @@
 The module's one tool, `call_agent`, is no longer mounted — no profile declares
 the `agent_common` MCP server (see the note above `mcp_servers` in
 deploy/shared/defaults/config.yaml). The module itself stays, because
-platform_mcp_server and session_kv_server import helpers from it, and so does
+platform_mcp_server imports _run_env from it, and so does
 this contract: resolve_agent_credentials must fail closed on an unconfigured
 key rather than authenticate as a guessable literal. That is the property any
 future synchronous delegation path would have to keep, and the reason the tool
@@ -90,7 +90,7 @@ class TestNoSubprocessAtImport(unittest.TestCase):
 
     platform_mcp_server imports agent_common_server, so module scope runs twice
     per platform-profile kanban worker spawn (the agent_common and
-    platform_control MCP children) and once more per pod in session_kv_server.
+    platform_control MCP children).
     A spawn from here costs an extra sandboxed interpreter start on every
     worker. See the note in agent_common_server.py for why the load_slack_token()
     shell-out this pins against could not have worked on either path.
@@ -280,7 +280,7 @@ class TestRunEnvInheritanceContract(unittest.TestCase):
                 self._container(self.AGENT_DEPLOYMENT, self.AGENT_CONTAINER)),
             self.EXPECTED | self.HELD_NOT_PASSED,
             "The agent container's Secret-backed environment changed. "
-            "_run_env in agent_common_server.py passes the whole environment to "
+            "_run_env in agent_common_env.py passes the whole environment to "
             "every gcloud/kubectl/hermes child it spawns, and its docstring "
             "cites this exact set as the reason that is safe. If the new "
             "variable is genuinely pod-scoped, add it to EXPECTED here and to "

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
@@ -44,9 +43,9 @@ const progressCap = 300
 // parentheses are outside that set. No prefix logs an empty reason, the
 // harness's "no token".
 const (
-	reasonPrefix         = "reason: "
-	reasonTokenCap       = 64 // the longest executor token today is 34 bytes
-	reasonTokenMalformed = "(malformed)"
+	reasonPrefix         = lib.ReasonPrefix
+	reasonTokenCap       = lib.ReasonTokenCap
+	reasonTokenMalformed = lib.ReasonTokenMalformed
 	// reasonDetailSeparator is what the executors put between the token
 	// and the detail.
 	reasonDetailSeparator = " - "
@@ -1207,7 +1206,11 @@ func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *rel
 		if !rs.record.refused {
 			rs.record.data, _ = lib.RecordArtifactOf(a.Artifact.Parts)
 		}
-	case lib.ArtifactThinking, lib.ArtifactActivity:
+	case lib.ArtifactActivity:
+		// Never rendered to chat. A console turn's own task's tool steps
+		// go out as step frames (console_step_frames.go).
+		g.relayConsoleSteps(rec, taskID, a.Artifact.Parts)
+	case lib.ArtifactThinking:
 		// Debug/audit views only; never rendered to chat.
 	}
 }
@@ -1729,6 +1732,11 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// and is dropped rather than re-rendered (assertion 10 lives in the lib
 	// and the fold; the gateway's job is only to never replay the result at
 	// the room).
+	// The task's held step frame goes out before the route (and its
+	// pacer) goes, or is dropped for a canceled task.
+	if isConsoleConversation(rec.Key) {
+		g.closeConsoleSteps(taskID, endState != lib.StateCanceled)
+	}
 	g.retireTaskRoute(ctx, taskID, ref.CorrelationID)
 	rec.setStopPending(taskID, false)
 	rec.setCancelUnsent(taskID, false)
@@ -2006,35 +2014,10 @@ func runReasonTokens() []string {
 }
 
 // reasonToken is the token of an executor's `reason: <token>[ - detail]`
-// terminal message, safe to log: bounded, one line, no detail. See
-// reasonPrefix for the rule and why the detail stays out.
+// terminal message, safe to log: bounded, one line, no detail. Delegates to
+// lib.ReasonToken so gateway logs and audit export share one parser.
 func reasonToken(reason string) string {
-	rest, ok := strings.CutPrefix(reason, reasonPrefix)
-	if !ok {
-		return ""
-	}
-	if end := strings.IndexFunc(rest, unicode.IsSpace); end >= 0 {
-		rest = rest[:end]
-	}
-	if rest == "" || len(rest) > reasonTokenCap {
-		return reasonTokenMalformed
-	}
-	for i := 0; i < len(rest); i++ {
-		if !isReasonTokenByte(rest[i]) {
-			return reasonTokenMalformed
-		}
-	}
-	return rest
-}
-
-func isReasonTokenByte(c byte) bool {
-	switch {
-	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		return true
-	case c == '-', c == '_', c == '.':
-		return true
-	}
-	return false
+	return lib.ReasonToken(reason)
 }
 
 // updateRollingLine edits the task's single status message in place. Under
@@ -2256,6 +2239,8 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID, correlationID str
 	if err := g.reg.DropTask(ctx, taskID); err != nil {
 		g.log.Warn("relay: task index cleanup failed", lib.LogKeyTask, taskID, correlationAttr(correlationID), "err", err)
 	}
+	// After the route is gone, so no step makes a pacer behind it.
+	g.forgetConsoleSteps(taskID)
 }
 
 // withRetry runs f up to n times with a linear backoff based on kvRetryPause

@@ -99,6 +99,7 @@ _SYNTHETIC_PARITY_CASES: tuple[tuple[str, bool], ...] = (
     ("coverage.xml", True),
     ("coverage-go.xml", True),
     ("k8s-operator/bin/manager", True),
+    ("hack/gosec/bin/gosec", True),
     ("agents/test_top.py", True),
     ("agents/platform/scripts/test_x.py", True),
     ("agents/platform/skills/x/scripts/conftest.py", True),

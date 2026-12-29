@@ -626,6 +626,7 @@ func TestWholeConversationKey(t *testing.T) {
 		"gchat:space/spaces/AAA/threads/BBB": true,
 		"slack:C0HOME/1712.0001":             false, "slack:dm/D123/1712.0001": false, "gchat:spaces/AAA/threads/BBB": false,
 		"gchat:dm/spaces/DDD/threads/TTT": false, "console:abc": false, "inject:bench-7": false, "": false,
+		"inject:thread/t1": false,
 		// Teams: a personal chat, a group chat and a channel's own id are
 		// shared; a channel thread's id, with its token in either spelling, is not.
 		"teams:a:1UxxASmI": true, "teams:19:group@thread.v2": true, "teams:19:chan@thread.tacv2": true,
@@ -645,6 +646,10 @@ func TestThreadKeyedConversation(t *testing.T) {
 		"slack:dm/D123":           false, "gchat:space/spaces/AAA": false, "gchat:dm/spaces/DDD": false,
 		"console:abc": false, "inject:bench-7": false, "a2a:x": false, "discord:g1/t1": false, "": false,
 		"teams:19:chan@thread.tacv2;messageid=1794603936403": true, "teams:a:1UxxASmI": false, "teams:19:chan@thread.tacv2": false,
+		// The inject door: its thread form with an id is a thread; every
+		// other inject key, the bare form included, is one conversation.
+		"inject:thread/t1": true, "inject:thread/": false, "inject:dm/x": false, "inject:threads/t1": false,
+		"inject:thread": false, "inject:eval-thread/t1": false,
 	} {
 		if got := ThreadKeyedConversation(key); got != want {
 			t.Errorf("ThreadKeyedConversation(%q) = %v, want %v", key, got, want)
@@ -1554,6 +1559,60 @@ func TestChildWaitRoundTripsAndSkipsWhatIsNotOne(t *testing.T) {
 	} {
 		if w, ok := ChildWaitOf(parts); ok {
 			t.Errorf("%s: read as a child wait: %+v", name, w)
+		}
+	}
+}
+
+func TestUserMemoryPartAndOf(t *testing.T) {
+	t.Parallel()
+	want := UserMemoryPayload{
+		State: UserMemoryStateAttributed,
+		Entries: []UserMemoryEntry{
+			{Scope: UserMemoryScopePersonal, Text: "Default cluster is prod-west"},
+			{Scope: UserMemoryScopeShared, Text: "Staging deploys pause Fridays"},
+		},
+	}
+	part, err := UserMemoryPart(want)
+	if err != nil {
+		t.Fatalf("UserMemoryPart: %v", err)
+	}
+	got, found, err := UserMemoryOf([]Part{{Kind: "text", Text: "hi"}, part})
+	if err != nil || !found || got.State != want.State || len(got.Entries) != 2 || got.Entries[0].Text != want.Entries[0].Text {
+		t.Fatalf("UserMemoryOf = (%+v, %v, %v)", got, found, err)
+	}
+
+	tooMany := make([]UserMemoryEntry, UserMemoryMaxEntries+1)
+	for i := range tooMany {
+		tooMany[i] = UserMemoryEntry{Scope: UserMemoryScopeShared, Text: "x"}
+	}
+	for _, tc := range []struct {
+		name string
+		p    UserMemoryPayload
+	}{
+		{"unknown state", UserMemoryPayload{State: "bogus"}},
+		{"personal in shared-space", UserMemoryPayload{State: UserMemoryStateSharedSpace, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: "a"}}}},
+		{"too many entries", UserMemoryPayload{State: UserMemoryStateAttributed, Entries: tooMany}},
+		{"entry too large", UserMemoryPayload{State: UserMemoryStateAttributed, Entries: []UserMemoryEntry{{Scope: UserMemoryScopePersonal, Text: strings.Repeat("a", UserMemoryMaxEntryBytes+1)}}}},
+	} {
+		if _, err := UserMemoryPart(tc.p); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
+	}
+
+	oversized := Part{Kind: "data", Data: []byte(`{"userMemory":{"state":"attributed","pad":"` + strings.Repeat("a", UserMemoryMaxEncodedBytes+1) + `"}}`)}
+	extraWrap := Part{Kind: "data", Data: []byte(`{"userMemory":{"state":"attributed"},"extra":1}`)}
+	unknownField := Part{Kind: "data", Data: []byte(`{"userMemory":{"state":"attributed","bogus":1}}`)}
+	for _, tc := range []struct {
+		name  string
+		parts []Part
+	}{
+		{"raw >32KiB", []Part{oversized}},
+		{"extra wrapper key", []Part{extraWrap}},
+		{"unknown field", []Part{unknownField}},
+		{"duplicate part", []Part{part, part}},
+	} {
+		if _, found, err := UserMemoryOf(tc.parts); !found || err == nil {
+			t.Errorf("%s: UserMemoryOf = (found=%v, err=%v), want (true, error)", tc.name, found, err)
 		}
 	}
 }
