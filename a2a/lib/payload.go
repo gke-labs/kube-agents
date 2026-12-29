@@ -554,8 +554,9 @@ type TaskParameters struct {
 
 // BatchTargetsMax bounds a batch script child's members (Targets) and the
 // per-member credential-proxy tokens its confirm carries (ProxyTokens). The
-// gateway's admission and the dispatcher's both read this one constant, so
-// the two can't drift apart.
+// wire validators (ValidateTaskTargets, DispatchMessage.Validate) and the
+// dispatcher's admission read it; the gateway will read it too when it
+// sends batches, so the sender and the readers share one bound.
 const BatchTargetsMax = 12
 
 // TaskTarget is one member cluster of a batch script child (#9950). Project,

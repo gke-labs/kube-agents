@@ -187,23 +187,50 @@ func TestAdmissionRefusesABatchOutsideItsShape(t *testing.T) {
 	}
 }
 
-// taskBatch holds the members again behind the wire's own check, since the
-// credentials are minted from them: what lib.TaskParametersOf would refuse
-// first is refused here too, never read as a batch.
-func TestTaskBatchHoldsItsShapeBehindTheWire(t *testing.T) {
+// taskBatch holds what the wire can't: the first member is the
+// parameters' cluster, a project target takes no batch, and each member it
+// is handed is a full cluster, since each is minted a cluster credential.
+func TestTaskBatchHoldsTheMembersToTheTasksCluster(t *testing.T) {
 	t.Parallel()
+	prof := testProfile("tse", 1, "read")
 	cluster := &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}
-	members, bad := taskBatch(scriptBatchEnv(t, nil), cluster)
-	if members != nil || bad != "" {
+	if members, bad := taskBatch(prof, nil, cluster); members != nil || bad != "" {
 		t.Errorf("no members: %+v, %q; want no batch", members, bad)
 	}
-	members, bad = taskBatch(scriptBatchEnv(t, batchMembers(2)), cluster)
+	members, bad := taskBatch(prof, batchMembers(2), cluster)
 	if len(members) != 2 || bad != "" || members[0] != *cluster || members[1].Cluster != "prod-2" {
 		t.Errorf("two members: %+v, %q", members, bad)
 	}
-	project := &taskcred.Target{Project: "proj-1"}
-	if _, bad := taskBatch(scriptBatchEnv(t, batchMembers(2)), project); !strings.Contains(bad, "no cluster for its first member") {
+	if _, bad := taskBatch(prof, batchMembers(2), &taskcred.Target{Project: "proj-1"}); !strings.Contains(bad, "no cluster for its first member") {
 		t.Errorf("a batch under a project target: %q; want it refused", bad)
+	}
+	noLocation := batchMembers(2)
+	noLocation[1].Location = ""
+	if _, bad := taskBatch(prof, noLocation, cluster); !strings.Contains(bad, "batch member 2 is not a full cluster") {
+		t.Errorf("a member with no location: %q; want it refused", bad)
+	}
+}
+
+// A pinned profile (spec.clusterRef) takes no batch: the gateway sets its
+// one cluster from the pin, and nothing would hold members 2 to n to it.
+func TestAPinnedProfileTakesNoBatch(t *testing.T) {
+	t.Parallel()
+	d, v, snap, prof, hk := childScriptAdmission(t)
+	prof.Pinned = true
+	snap.Profiles = []lib.DispatchProfile{prof}
+	_, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: scriptBatchEnv(t, batchMembers(2))}, snap, prof, hk, time.Now())
+	if err != nil || ref == nil || ref.reason != ReasonParametersInvalid || !strings.Contains(ref.detail, "profile tse is pinned to one cluster, so it takes no batch") {
+		t.Errorf("refusal %+v, err %v; want the pinned profile refused", ref, err)
+	}
+	if n := len(v.callList()); n != 0 {
+		t.Errorf("%d verifier calls; want none", n)
+	}
+	// The same profile still takes a single script child on its pin.
+	d, _, snap, prof, hk = childScriptAdmission(t)
+	prof.Pinned = true
+	snap.Profiles = []lib.DispatchProfile{prof}
+	if _, ref, err := d.admit(context.Background(), quietLog(), &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}, snap, prof, hk, time.Now()); err != nil || ref != nil {
+		t.Errorf("a pinned profile's single script child: refusal %+v, err %v", ref, err)
 	}
 }
 
@@ -268,12 +295,11 @@ func TestABatchMemberOutsideItsParentsScopeIsRefused(t *testing.T) {
 	}
 }
 
-// End to end: a batch script child runs on its own Job, and its confirm
-// carries one credential-proxy token per member in member order and no
-// ProxyToken, each token a single-cluster child-script token naming its own
-// member and nothing wider.
-func TestABatchConfirmCarriesOneSingleClusterTokenPerMember(t *testing.T) {
-	t.Parallel()
+// runBatch submits env as a script child of tse at read on a keyed bus
+// with Job mode, answered by v, and returns its one confirm on the Job pod
+// and the key to read its tokens with.
+func runBatch(t *testing.T, v Verifier, env *lib.Envelope) (lib.DispatchMessage, string) {
+	t.Helper()
 	b := newBus(t, "tse-0", "job-task-1")
 	b.ensure("tse", 2, 0, "read")
 	pool := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
@@ -284,11 +310,8 @@ func TestABatchConfirmCarriesOneSingleClusterTokenPerMember(t *testing.T) {
 	ti.pool.Set("tse", "read", "tse-0", "job-task-1")
 	ti.pool.SetUID("tse", "read", "job-task-1", "uid-1")
 	kp, pub := signingKey(t)
-	b.runKeyedWith(ti, kp, 0, &fakeVerifier{grantScript: map[string]string{"cap-ok": "stall-watch"}}, func(d *Dispatcher) { d.UseJobs(newFakeJobs(0)) })
-
-	members := batchMembers(3)
-	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", "read", lib.SubmitKindChild, "task-1"),
-		batchEnv(t, "cap-ok", `"stall-watch"`, "", clusterParams, members, false)); err != nil {
+	b.runKeyedWith(ti, kp, 0, v, func(d *Dispatcher) { d.UseJobs(newFakeJobs(0)) })
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", "read", lib.SubmitKindChild, "task-1"), env); err != nil {
 		t.Fatal(err)
 	}
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
@@ -301,7 +324,18 @@ func TestABatchConfirmCarriesOneSingleClusterTokenPerMember(t *testing.T) {
 	if len(confirms) != 1 {
 		t.Fatalf("%d confirms on the Job pod, want one", len(confirms))
 	}
-	c := confirms[0]
+	return confirms[0], pub
+}
+
+// End to end: a batch script child runs on its own Job, and its confirm
+// carries one credential-proxy token per member in member order and no
+// ProxyToken, each token a single-cluster child-script token naming its own
+// member and nothing wider.
+func TestABatchConfirmCarriesOneSingleClusterTokenPerMember(t *testing.T) {
+	t.Parallel()
+	members := batchMembers(3)
+	c, pub := runBatch(t, &fakeVerifier{grantScript: map[string]string{"cap-ok": "stall-watch"}},
+		batchEnv(t, "cap-ok", `"stall-watch"`, "", clusterParams, members, false))
 	if c.ProxyToken != "" {
 		t.Error("a batch confirm carries a ProxyToken; an older worker would run the script on it")
 	}
@@ -332,6 +366,54 @@ func TestABatchConfirmCarriesOneSingleClusterTokenPerMember(t *testing.T) {
 	}
 	if got := c.Script; got == nil || *got != stallWatch {
 		t.Errorf("confirm script %+v; want the profile's entry", got)
+	}
+}
+
+// memberClaimsVerifier is fakeVerifier, except that its answer for the
+// unchecked member's scope says it didn't compare the run claims, as a
+// verifier from before them answers.
+type memberClaimsVerifier struct {
+	*fakeVerifier
+	unchecked capability.Scope
+}
+
+func (v memberClaimsVerifier) CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
+	answer, err := v.fakeVerifier.CheckProfileRun(ctx, ref, profile, tier, target, trigger, childScript, claims)
+	if err == nil && target == v.unchecked {
+		answer.RunClaimsChecked = false
+	}
+	return answer, err
+}
+
+// The run claims reach a batch's tokens only when every member's answer
+// compared them: one member's verifier answer that didn't (here the middle
+// one, so neither the first nor the last answer decides) leaves the
+// requester off every member's token, as an unchecked single task runs
+// without it. With every member checked, each token carries it.
+func TestABatchCarriesRunClaimsOnlyWhenEveryMemberCheckedThem(t *testing.T) {
+	t.Parallel()
+	members := batchMembers(3)
+	env := func() *lib.Envelope {
+		return batchEnv(t, "cap-ok", `"stall-watch"`, `,"runClaims":{"requester":`+requesterJSON+`}`, clusterParams, members, false)
+	}
+	for name, tc := range map[string]struct {
+		unchecked capability.Scope
+		want      bool
+	}{
+		"every member checked":     {unchecked: "", want: true},
+		"member 2 checked nothing": {unchecked: memberScope(members[1]), want: false},
+	} {
+		v := memberClaimsVerifier{fakeVerifier: &fakeVerifier{grantScript: map[string]string{"cap-ok": "stall-watch"}}, unchecked: tc.unchecked}
+		c, pub := runBatch(t, v, env())
+		if len(c.ProxyTokens) != len(members) {
+			t.Fatalf("%s: %d proxy tokens, want %d", name, len(c.ProxyTokens), len(members))
+		}
+		for i, pt := range c.ProxyTokens {
+			got := verifyAs(t, pt.Token, pub, taskcred.AudienceCredentialProxy).Requester
+			if (got != nil) != tc.want {
+				t.Errorf("%s: token %d requester %+v; want carried=%v", name, i+1, got, tc.want)
+			}
+		}
 	}
 }
 

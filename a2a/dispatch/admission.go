@@ -162,12 +162,12 @@ func (d *Dispatcher) admit(ctx context.Context, log *slog.Logger, del lib.Delive
 	if queued.IsZero() {
 		queued = now
 	}
-	target, cluster, changeRequested, bad := taskTarget(env, prof, snap.Namespace)
+	target, cluster, changeRequested, targets, bad := taskTarget(env, prof, snap.Namespace)
 	if bad != "" {
 		return admitted{}, &refusal{ReasonParametersInvalid, bad}, nil
 	}
 	// A batch script child's members (#9950), nil for every other task.
-	members, bad := taskBatch(env, cluster)
+	members, bad := taskBatch(prof, targets, cluster)
 	if bad != "" {
 		return admitted{}, &refusal{ReasonParametersInvalid, bad}, nil
 	}
@@ -561,17 +561,18 @@ func sameRunClaims(a, b capability.RunClaims) bool {
 // taskTarget reads the submission's task parameters, checks them against
 // the profile's declared ones, and builds the verifier's target: the cluster
 // path when the task names a cluster, the install's namespace otherwise.
-// cluster is the same cluster as fields, nil for a namespace target, and
-// changeRequested is the submission's ChangeRequested. A non-empty bad is the
-// parameters-invalid detail.
-func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (target capability.Scope, cluster *taskcred.Target, changeRequested bool, bad string) {
+// cluster is the same cluster as fields, nil for a namespace target,
+// changeRequested is the submission's ChangeRequested, and targets are its
+// batch members (lib.TaskParameters.Targets, #9950), nil for none, which
+// taskBatch checks. A non-empty bad is the parameters-invalid detail.
+func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (target capability.Scope, cluster *taskcred.Target, changeRequested bool, targets []lib.TaskTarget, bad string) {
 	var msg lib.Message
 	if err := json.Unmarshal(env.Payload, &msg); err != nil {
-		return "", nil, false, "the submission's message does not parse"
+		return "", nil, false, nil, "the submission's message does not parse"
 	}
 	tp, _, err := lib.TaskParametersOf(msg.Parts)
 	if err != nil {
-		return "", nil, false, err.Error()
+		return "", nil, false, nil, err.Error()
 	}
 	changeRequested = tp.ChangeRequested
 	params := tp.Parameters
@@ -582,7 +583,7 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 		}
 	}
 	if len(missing) > 0 {
-		return "", nil, false, "missing required parameters: " + strings.Join(missing, ", ")
+		return "", nil, false, nil, "missing required parameters: " + strings.Join(missing, ", ")
 	}
 	project, hasProject := params[paramProject]
 	location, hasLocation := params[paramLocation]
@@ -592,7 +593,7 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 	// or a cluster for it is refused, so no cluster credential is minted for
 	// a profile shaped to read a project.
 	if takesProjectTarget(prof) && (hasLocation || hasCluster) {
-		return "", nil, false, fmt.Sprintf("profile %s takes a project target, so a task for it names no location or cluster", prof.Name)
+		return "", nil, false, nil, fmt.Sprintf("profile %s takes a project target, so a task for it names no location or cluster", prof.Name)
 	}
 	switch {
 	case takesProjectTarget(prof) && projectRequired(prof) && hasProject:
@@ -602,16 +603,16 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 		// nothing for another source whatever reached here.
 		// The value is one parameter token (lib.ValidateTaskParameters, on
 		// the way in): no "/", so the scope is project/<id> and no other.
-		return capability.Scope(projectTargetForm + project), &taskcred.Target{Project: project}, changeRequested, ""
+		return capability.Scope(projectTargetForm + project), &taskcred.Target{Project: project}, changeRequested, tp.Targets, ""
 	case hasProject && hasLocation && hasCluster:
 		c := taskcred.Target{Project: project, Location: location, Cluster: clusterName}
-		return clusterScope(c), &c, changeRequested, ""
+		return clusterScope(c), &c, changeRequested, tp.Targets, ""
 	case hasProject || hasLocation || hasCluster:
-		return "", nil, false, "a cluster target needs all of project, location and cluster"
+		return "", nil, false, nil, "a cluster target needs all of project, location and cluster"
 	case namespace == "":
-		return "", nil, false, "the task names no cluster and the dispatcher has no namespace to scope it to"
+		return "", nil, false, nil, "the task names no cluster and the dispatcher has no namespace to scope it to"
 	}
-	return capability.Scope(namespaceTarget + namespace), nil, changeRequested, ""
+	return capability.Scope(namespaceTarget + namespace), nil, changeRequested, tp.Targets, ""
 }
 
 // clusterScope is the verifier's target for cluster c: the one spelling of a
@@ -620,40 +621,33 @@ func clusterScope(c taskcred.Target) capability.Scope {
 	return capability.Scope(fmt.Sprintf(clusterTargetForm, c.Project, c.Location, c.Cluster))
 }
 
-// taskBatch reads a batch script child's members (#9950) from the
-// submission's task parameters: nil and no detail for a task that names
-// none. A batch names 1 to lib.BatchTargetsMax full clusters, none twice,
-// and its first is the cluster the parameters name (cluster, from
-// taskTarget), so the task's single target stays its first member and the
-// batch never widens it. lib.TaskParametersOf holds the members to their
-// wire bounds already; this holds them again because the credentials are
-// minted from them. A non-empty bad is the parameters-invalid detail.
-func taskBatch(env *lib.Envelope, cluster *taskcred.Target) (members []taskcred.Target, bad string) {
-	var msg lib.Message
-	if err := json.Unmarshal(env.Payload, &msg); err != nil {
-		return nil, "the submission's message does not parse"
-	}
-	tp, _, err := lib.TaskParametersOf(msg.Parts)
-	if err != nil {
-		return nil, err.Error()
-	}
-	if len(tp.Targets) == 0 {
+// taskBatch checks a batch script child's members (#9950), as taskTarget
+// read them from the task parameters: nil and no detail for a task that
+// names none. lib.TaskParametersOf already holds the list to its wire
+// bounds (1 to lib.BatchTargetsMax tokens, no cluster twice). This holds
+// what the wire can't know: a pinned profile takes no batch, since the
+// gateway sets its one cluster from the pin and nothing holds the other
+// members to it; the first member is the cluster the parameters name
+// (cluster, from taskTarget), so the task's single target stays its first
+// member and the batch never widens it; and every member is a full
+// cluster, since each is minted a cluster credential. A non-empty bad is
+// the parameters-invalid detail.
+func taskBatch(prof lib.DispatchProfile, targets []lib.TaskTarget, cluster *taskcred.Target) (members []taskcred.Target, bad string) {
+	if len(targets) == 0 {
 		return nil, ""
 	}
-	if len(tp.Targets) > lib.BatchTargetsMax {
-		return nil, fmt.Sprintf("a batch names %d clusters, at most %d", len(tp.Targets), lib.BatchTargetsMax)
+	if prof.Pinned {
+		return nil, fmt.Sprintf("profile %s is pinned to one cluster, so it takes no batch", prof.Name)
 	}
 	if cluster == nil || !cluster.IsCluster() {
 		return nil, "a batch's parameters name no cluster for its first member"
 	}
-	members = make([]taskcred.Target, 0, len(tp.Targets))
-	for i, t := range tp.Targets {
+	members = make([]taskcred.Target, 0, len(targets))
+	for i, t := range targets {
 		m := taskcred.Target{Project: t.Project, Location: t.Location, Cluster: t.Cluster}
 		switch {
 		case m.Project == "" || !m.IsCluster():
 			return nil, fmt.Sprintf("batch member %d is not a full cluster: it needs all of project, location and cluster", i+1)
-		case slices.Contains(members, m):
-			return nil, fmt.Sprintf("batch member %d names cluster %s a second time", i+1, clusterScope(m))
 		case i == 0 && m != *cluster:
 			return nil, fmt.Sprintf("batch member 1 (%s) is not the cluster the task's parameters name (%s)", clusterScope(m), clusterScope(*cluster))
 		}

@@ -146,7 +146,9 @@ type holding struct {
 	// its record shows): a config change never moves them.
 	lease, renew time.Duration
 	// cluster is the cluster admission checked the task against, nil when
-	// it names none: the target of its credential-proxy token (#3889).
+	// it names none: the target of its credential-proxy token (#3889). A
+	// batch holding's tokens target its members instead, the first of
+	// which is this cluster.
 	cluster *taskcred.Target
 	// members are a batch script child's member clusters (#9950), the
 	// first equal to cluster, nil for every other task: each gets a
@@ -1528,7 +1530,8 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 
 // taskCredentials mints the task credential (audience nats) and, when the
 // task names a cluster, the credential-proxy token for the pod being
-// confirmed (#3889). A task that names no cluster gets a credential-proxy
+// confirmed (#3889), or for a batch script child (#9950, h.members) one
+// credential-proxy token per member, returned as proxyTokens. A task that names no cluster gets a credential-proxy
 // token only as a report credential (#5619): at an unattended-mode tier
 // (h.unattended, Config.unattendedFor) with a checked built-in trigger
 // (admission refuses a migrated one with no cluster), and then with no

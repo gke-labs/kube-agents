@@ -171,8 +171,9 @@ type DispatchMessage struct {
 	// worker runs no task. TaskCredential (audience nats) is what the
 	// worker presents on its task connection to the bus. ProxyToken
 	// (audience credential-proxy) confines the task to the cluster the
-	// dispatcher checked at admission. A task that names no cluster gets
-	// none, except an unattended task a trigger started, which gets a report
+	// dispatcher checked at admission, except a batch script child, which
+	// gets ProxyTokens. A task that names no cluster gets none, except an
+	// unattended task a trigger started, which gets a report
 	// credential with no target that the broker holds to the audit-report
 	// routes (#5619), and a top-level interactive turn whose run claims the
 	// verifier checked, which gets a claims-only credential with no target,
