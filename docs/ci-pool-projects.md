@@ -853,6 +853,17 @@ PYTHONPATH=bench python3 -m kube_agents_bench.scope_hold restore \
 
 If the helper refuses the annotation as not a saved hold, delete `bench.kubeagents.x-k8s.io/scope-hold-before` by hand, then remove `spec.hold` if the hold is still on.
 
+A case that declares `watcher_submit:` turns the triage watchers' submit switch on through the chart, and a run killed past its grace can leave it on. The next lease's restore turns it off and reads the install back, and stops the run when it cannot. To repair by hand, with the project's kubeconfig, from the checkout that deployed the install:
+
+```bash
+PYTHONPATH=bench python3 -m kube_agents_bench.watcher_submit restore \
+  --context "$(kubectl config current-context)" --namespace kubeagents-system --name platform-agent \
+  --release kube-agents --chart charts/kube-agents \
+  --chart-digest "$(. hack/ci-env.sh; chart_digest charts/kube-agents)"
+```
+
+It refuses a release with no chart-digest stamp, or one installed from another chart; redeploy that project from its checkout instead.
+
 ### 6.4 The pool install reconcile
 
 `hack/pool_install_reconcile.py` applies install changes to registered projects, which the provisioning script must not touch again (section 8). It plans `terraform/examples/full-install` with one `-target` per address in that directory's `pool-reconcile-targets.json`, the provisioner's inputs (`scripts/pool_install_inputs.py`) and a throwaway `api_server_key`, then applies the saved plan. It never plans the whole stack. It runs `terraform`, the binary the provisioner applied the install with and the one that wrote the states; `hack/install-terraform.sh` installs the pinned release (`--binary tofu` exists). Its two Prow jobs, a postsubmit and a daily, are not yet configured in oss-test-infra, so the tool runs by hand. The design is [`designs/pool-install-reconcile.md`](designs/pool-install-reconcile.md).

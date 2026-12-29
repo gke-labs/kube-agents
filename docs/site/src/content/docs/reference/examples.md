@@ -17,7 +17,7 @@ A proxy that sits between the Platform Agent and LiteLLM. Requests are keyed by 
 
 **Modes:** `off` (passthrough), `on` (cache hits, forward misses). Toggle via `ConfigMap` patch — see [Inference gateway → Inference replay](/concepts/inference-gateway/#inference-replay).
 
-**Deploy (development only):** `make -C k8s-operator deploy-inference-replay` — the replay proxy is a dev tool and is never part of the installer.
+**Deploy (development only):** build the image locally and run `make -C k8s-operator deploy-inference-replay REPLAY_IMAGE=<registry>/replay-proxy:<tag>` — the replay proxy is a dev tool and is never part of the installer.
 
 ## `litellm-gemini`
 
