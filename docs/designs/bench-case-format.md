@@ -889,7 +889,7 @@ first, and the switch off or set indirectly is an error, not a fail. It then rea
 `intercepted_events` rows in its `namespace` written since the namespace was created, and those of
 the pods in it now (by pod UID), so a pod replaced mid-run keeps its rows and an earlier run's stay
 out, and passes when at least
-`min_alerts` (default 1) pods have an admitted alert and every one of those rows reads route `watcher`
+`min_alerts` (default 1) live pods have an admitted alert and every one of those rows reads route `watcher`
 with a task id, the start the watcher reported to the triage gate; a row with no route (the store
 started it from `/inject`) or `legacy` (handed back, or taken by the store's expiry) fails, and so does a row still on route `watcher`
 that the watcher handed back while its alert's post runs (the `handed_back` flag in `gate_record`,
