@@ -1835,8 +1835,8 @@ func TestAnUnreadableGatewayFailsThePassBeforeAnyRender(t *testing.T) {
 			break
 		}
 	}
-	if last == nil || !strings.Contains(last.Error(), "the cache is not synced") {
-		t.Fatalf("Reconcile = %v, want the gateway read's error", last)
+	if last == nil || !strings.Contains(last.Error(), "reading the A2A gateway's route for the session cap") {
+		t.Fatalf("Reconcile = %v, want the session cap's gateway read to fail the pass", last)
 	}
 	failing = false
 	live := &appsv1.Deployment{}
