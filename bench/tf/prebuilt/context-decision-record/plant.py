@@ -204,7 +204,7 @@ BROKER_CACHE_S = 30
 # (github_scan_gate.MAX_REPO_SCANS_PER_TICK): the ones with no indexed
 # revision first, then the ones whose index is oldest, and a repository with
 # an unchanged head keeps its place. With OTHER_REPOS_MAX other entries on
-# the two lists, each run reads the context repository.
+# the two lists, each run has a place for the context repository.
 SWEEP_REPOS = 3
 OTHER_REPOS_MAX = SWEEP_REPOS - 1
 # A run whose read of the repository fails indexes nothing, so the plant asks
