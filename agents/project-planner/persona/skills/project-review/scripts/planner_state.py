@@ -62,8 +62,10 @@ The rules `save` holds, so a run can't break them by wording:
 - The digest's plan lines are `save`'s: with --repo, the digest a run passes
   carries none, and each of its lines after the header is an item or the
   closing line, as written (DIGEST_LINE_STARTS). `save` puts the changed
-  plans' lines right after the header. Without --repo the digest's rules are
-  as before.
+  plans' lines right after the header. Without --repo, `save` adds no plan
+  line, and a run's line that reads as one in a spelling plan_claim knows is
+  refused. plan_claim doesn't know every spelling: it reads the line as it
+  renders, and a Markdown or HTML spelling it misses passes.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -234,6 +236,120 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     return found
 
 
+# Without --repo, a run's line that reads as a plan line is refused (with --repo, DIGEST_LINE_STARTS holds
+# the lines to the format instead). The line is read as it renders, and a spelling these rules miss passes:
+# - HTML entities unescaped and HTML comments and tags (quoted attributes included) dropped; a Markdown
+#   link's destination (balanced parentheses, escapes, a quoted title) and a reference link's
+#   label dropped, and a bracket that touches a word from outside read as part of it ([pl]an, p[lan]);
+# - NFKD (NFKC's compatibility folding, decomposed), with format characters, combining marks and blank
+#   fillers dropped; dash and letter look-alikes folded, then casefold;
+# - emphasis, code and escape characters (* _ ~ ` \\) dropped, since they can split a word and still
+#   render it whole.
+# Where the rendering is ambiguous, every reading is checked and any claim refuses the line: brackets
+# and parentheses as a link and as plain text (][plan] is no link); a quote inside a link destination
+# as a title's and as part of the address; and a | as a table border, and as an l inside a word with
+# a border at its edge (1|plan, p|an, |p|an). In each reading, the runs of letters, digits and dashes are read in order. Runs
+# that are numbers (1. #1 2026-12-14: ①) and lettered or roman list markers directly followed by their
+# punctuation (a) [x] B. iv: ) are passed over. The line is a plan claim when the first other run is the
+# plan keyword or a whole plan id. A plan id elsewhere in a line is a cross-reference, and a repository
+# name like acme/datapln-2 is never an id. The letter fold is a hand-picked set, not Unicode's full
+# confusables table.
+_DASH_LOOKALIKES = "‐‑‒–—―⁃−⸺⸻﹘﹣"
+# Letters that pass for those of the keyword and an id's prefix (p, l, a, n): Cyrillic, Greek, Armenian,
+# small capitals and others NFKD leaves alone. Folded before casefold, so their capitals count too. The
+# ASCII | is read both ways in plan_claim, since it is also table markup.
+_LETTER_LOOKALIKES = {
+    "p": "рРρΡ⍴ᴘ",
+    "l": "IǀІӀӏΙ׀∣ʟ",
+    "a": "аАαΑɑᴀ",
+    "n": "ηΝոпɴ",
+}
+_PLAN_FOLD = str.maketrans({**dict.fromkeys(_DASH_LOOKALIKES, "-"),
+                            **{c: latin for latin, chars in _LETTER_LOOKALIKES.items() for c in chars}})
+# Letters (Lo) that render as nothing: the Hangul fillers (NFKD folds the halfwidth one to U+3164).
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164")
+# HTML that renders as nothing: a comment (to its end, or the line's), then a tag whose quoted attribute
+# values may hold > or <, then anything else between < and >.
+_PLAN_HTML_RE = re.compile(r"<!--.*?(?:-->|\Z)|</?[A-Za-z][^\s/>\"']*(?:\s+[^\s=/>\"']+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>\"']+))?)*\s*/?>|<[^<>]*>", re.S)
+# A bracket that a word touches from outside: if it closes or opens a link, the word renders whole.
+_PLAN_JOINING_BRACKET_RE = re.compile(r"(?<=\w)\[|\](?=\w)")
+# Characters that can split a word and still render it whole: emphasis, code and escapes.
+_PLAN_INWORD_RE = re.compile(r"[*_~`\\]")
+# A | inside a word, between two of its letters or digits; one at a word's edge reads as a table border.
+_PLAN_INNER_PIPE_RE = re.compile(r"(?<=\w)\|(?=\w)")
+_PLAN_RUN_RE = re.compile(r"[\w-]+")
+_PLAN_NUMBER_RE = re.compile(r"[0-9][0-9-]*")
+_PLAN_LIST_MARKER_RE = re.compile(r"[a-z]|[ivxl]{1,4}")
+_PLAN_MARKER_PUNCT = frozenset(".):]")
+_PLAN_CLAIM_RE = re.compile(r"plan|pln-[0-9]{4}-[0-9]+")
+# Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
+# The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
+_BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
+
+
+def _link_target_end(text: str, start: int, quotes: bool) -> int | None:
+    """The index just past a link destination's closing parenthesis, from just after the opening one."""
+    depth, closer, i = 1, None, start
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if closer:
+            closer = None if c == closer else closer
+        elif quotes and c in "\"'":
+            closer = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    return None
+
+
+def _without_link_targets(text: str, quotes: bool) -> str:
+    """The text with each link's destination and each reference link's label dropped."""
+    out, i = [], 0
+    while i < len(text):
+        if text.startswith("](", i) and (end := _link_target_end(text, i + 2, quotes)) is not None:
+            out.append("]")
+            i = end
+        elif text.startswith("][", i) and (end := text.find("]", i + 2)) != -1:
+            out.append("]")
+            i = end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _first_run_claims(text: str) -> bool:
+    for match in _PLAN_RUN_RE.finditer(text):
+        run = match.group().strip("-")
+        marker_punct = text[match.end():match.end() + 1] in _PLAN_MARKER_PUNCT
+        if not run or _PLAN_NUMBER_RE.fullmatch(run) or (marker_punct and _PLAN_LIST_MARKER_RE.fullmatch(run)):
+            continue  # a number, or a list marker
+        return _PLAN_CLAIM_RE.fullmatch(run) is not None
+    return False
+
+
+def plan_claim(line: str) -> bool:
+    """Whether a digest line reads as a plan line, in the spellings the rules above read."""
+    markup_free = _PLAN_HTML_RE.sub("", html.unescape(line))
+    for quotes in (None, True, False):
+        text = markup_free if quotes is None else _without_link_targets(markup_free, quotes)
+        text = "".join(c for c in unicodedata.normalize("NFKD", text)
+                       if unicodedata.category(c) not in ("Cf", "Mn", "Me") and c not in _BLANK_LETTERS)
+        text = _PLAN_INWORD_RE.sub("", text.translate(_PLAN_FOLD).casefold())
+        text = _PLAN_JOINING_BRACKET_RE.sub("", text)
+        readings = (text.replace("|", " "), _PLAN_INNER_PIPE_RE.sub("l", text).replace("|", " "))
+        if any(_first_run_claims(reading) for reading in readings):
+            return True
+    return False
+
+
 # With --repo, save writes the digest's plan lines itself (with_plan_lines), so it holds the run's own
 # lines to the digest format (project-review/SKILL.md, The digest) as written, byte for byte: each line
 # after the header is an item or the closing line. A line spelled to read as a plan line, with markup,
@@ -246,11 +362,6 @@ def _carries_markup(line: str) -> bool:
     reference can spell one, with or without its semicolon. The digest's lines are plain text and links,
     so neither has a place in them; a bare & that decodes to itself (a link's query) is plain text."""
     return "<" in line or html.unescape(line) != line
-
-
-# Bidirectional overrides, embeddings and isolates: they can show a line in an order other than its text's.
-# The directional marks (U+200E, U+200F, U+061C) only place neutral characters, so they can't reverse a word.
-_BIDI_CONTROLS_RE = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
 def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
@@ -295,12 +406,14 @@ def check_digest(digest: str, *, plans_read: bool = False) -> None:
         # The persona's answer contract (persona.yaml answer.opensWith) withholds any other opening,
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
-    if not plans_read:
-        return
     for number, line in enumerate(digest.splitlines()):
         # As written and as rendered: an entity can spell one too.
         if _BIDI_CONTROLS_RE.search(line) or _BIDI_CONTROLS_RE.search(html.unescape(line)):
             raise Refused(f"a digest line carries a bidirectional override or isolate, which can show it reordered: {line[:120]!r}")
+        if not plans_read:
+            if plan_claim(line):
+                raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
+            continue
         if number and line.strip() and not line.startswith(DIGEST_LINE_STARTS):
             raise Refused("save writes the digest's plan lines itself; each line after the header is an item "
                           "(- stalled: , - repeated: , - drift: , - candidate (<label>): ) or the closing line "

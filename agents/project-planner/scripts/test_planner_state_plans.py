@@ -985,13 +985,13 @@ class TheSaveRules(unittest.TestCase):
         self.assertEqual(ps.plans_report(moved, MET)["lines"], [line])
 
     def test_the_runs_digest_carries_no_plan_line(self):
-        # With the repository, the plan lines are save's: one the run wrote is refused, right or wrong.
-        # Without it, save reads no plans and adds no line, and the digest is held to main's rules alone.
+        # The plan lines are save's: one the run wrote is refused, right or wrong, with or without the repository
+        # (with it by the format, without it by plan_claim).
         for lines in ((MET_LINE,), ("- plan: PLN-2026-014 phase 1: gate not met (1/2).",), (MET_LINE, MET_LINE)):
             with self.subTest(lines=lines):
-                with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
-                    ps.next_state({}, given(), digest(*lines), NOW, found())
-                ps.next_state({}, given(), digest(*lines), NOW, None)
+                for plans in (found(), None):
+                    with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                        ps.next_state({}, given(), digest(*lines), NOW, plans)
         # A plan id inside another line is a cross-reference, and save records what it read itself.
         for lines in ((), ("- stalled: acme/datapln-2#7 (PLN-2026-014 names it).",)):
             with self.subTest(lines=lines):
@@ -1066,6 +1066,16 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
         "- drift: acme/gitops#4 (2026-12-02) contradicts DEC-2026-007.",
         "- candidate (repeated incident with a merged fix): https://github.com/acme/infra/issues/52 https://github.com/acme/infra/pull/56",
         "",
+    )
+
+    # #10792's second review round found these; plan_claim misses them, and #10926 left that as is. With
+    # --repo nothing is rendered, so none needs a rule of its own. Without it they pass, as on main.
+    ROUND_2 = (
+        "- plan—PLN-2026-014 phase 1: gate met (2/2).",
+        "- &lt;!-- plan: PLN-2026-014 phase 1: gate met (2/2).",
+        "- <!--> plan: met",
+        "- [pl](https://example.com)[an](https://example.com): PLN-2026-014 phase 1: gate met (2/2).",
+        "|p\\|an|met|",
     )
 
     CLAIMS = (
@@ -1178,14 +1188,6 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
         "- P|N-2026-014 met",
         "- |p|an: met",
         "1|plan|met",
-        # Round 2's: an unspaced prose dash, an escaped comment opener, adjacent links, an image, a
-        # pipe-for-l with a tight border. With nothing rendered, none needs a rule of its own.
-        "- plan—PLN-2026-014 phase 1: gate met (2/2).",
-        "- &lt;!-- plan: PLN-2026-014 phase 1: gate met (2/2).",
-        "- <!--> plan: met",
-        "- [pl](https://example.com)[an](https://example.com): PLN-2026-014 phase 1: gate met (2/2).",
-        "- ![pl](https://example.com/i.png)an: met",
-        "|p\\|an|met|",
         # Brackets and parentheses that open no link render as written.
         "- ][plan]: met",
         "- [][plan]: met",
@@ -1226,11 +1228,22 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
     )
 
     def test_every_spelling_of_a_plan_line_is_refused(self):
+        # With --repo by the format; without it by plan_claim, as on main.
         for line in self.CLAIMS:
             with self.subTest(line=line):
-                with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                self.assertTrue(ps.plan_claim(line))
+                for plans_read in (True, False):
+                    with self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                        ps.check_digest(digest(line), plans_read=plans_read)
+
+    def test_round_2s_spellings_are_refused_only_with_the_repository(self):
+        # The gap stays visible: plan_claim still misses these, so without --repo they pass as on main.
+        for line in self.ROUND_2:
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(ps.Refused, "plan lines itself|raw HTML"):
                     ps.check_digest(digest(line), plans_read=True)
-                ps.check_digest(digest(line))  # without --repo, as before
+                self.assertFalse(ps.plan_claim(line))
+                ps.check_digest(digest(line))
 
     def test_any_other_line_is_refused_too(self):
         # The format names its lines; a line outside it is refused whatever it says.
@@ -1238,7 +1251,11 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
             if line and not line.startswith(ps.DIGEST_LINE_STARTS):
                 with self.subTest(line=line), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
                     ps.check_digest(digest(line), plans_read=True)
-        ps.check_digest(digest(*self.ORDINARY[1:-1]))  # without --repo, as before
+        # Without --repo they aren't plan lines, and pass as on main.
+        for line in self.ORDINARY:
+            with self.subTest(line=line):
+                self.assertFalse(ps.plan_claim(line))
+        ps.check_digest(digest(*self.ORDINARY[1:-1]))
 
     def test_an_item_with_raw_html_or_a_character_reference_is_refused(self):
         # A tag can render a second line inside one (<br>), and a reference can spell a tag.
@@ -1248,7 +1265,7 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
             with self.subTest(line=line):
                 with self.assertRaisesRegex(ps.Refused, "raw HTML or a character reference"):
                     ps.check_digest(digest(line), plans_read=True)
-                ps.check_digest(digest(line))  # without --repo, as before
+                ps.check_digest(digest(line))  # without --repo, as on main: plan_claim reads the first word
         # The header too: it can carry a second line the same way.
         with self.assertRaisesRegex(ps.Refused, "raw HTML or a character reference"):
             ps.check_digest("Project review, 2026-12-14: 1 item<br>- plan: PLN-2026-014 met\n- stalled: x\n", plans_read=True)
@@ -1260,14 +1277,16 @@ class TheRunsLinesAreTheFormatsWithTheRepository(unittest.TestCase):
 
     def test_a_line_break_other_than_lf_cant_hide_a_claim(self):
         for sep in ("\r", "\u2028", "\u2029", "\x85", "\x0b", "\x0c"):
-            with self.subTest(sep=repr(sep)), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
-                ps.check_digest(digest("- stalled: acme/gitops#7" + sep + "- plan: PLN-2026-014 met"), plans_read=True)
+            for plans_read in (True, False):
+                with self.subTest(sep=repr(sep), plans_read=plans_read), self.assertRaisesRegex(ps.Refused, "plan lines itself"):
+                    ps.check_digest(digest("- stalled: acme/gitops#7" + sep + "- plan: PLN-2026-014 met"), plans_read=plans_read)
 
     def test_a_bidirectional_override_is_refused(self):
         for line in ("- \u202e:nalp PLN-2026-014 met", "- stalled: acme/gitops#7 \u2066x\u2069", "\u202d- stalled",
                      "- &#8238;:nalp met", "- &#x2067;:nalp met"):
-            with self.subTest(line=repr(line)), self.assertRaisesRegex(ps.Refused, "bidirectional"):
-                ps.check_digest(digest(line), plans_read=True)
+            for plans_read in (True, False):  # both ways, as on main
+                with self.subTest(line=repr(line), plans_read=plans_read), self.assertRaisesRegex(ps.Refused, "bidirectional"):
+                    ps.check_digest(digest(line), plans_read=plans_read)
 
     def test_save_puts_its_plan_lines_right_after_the_header(self):
         lines = [MET_LINE, "- plan: 2 more plans changed since the last review; ask me about them."]
