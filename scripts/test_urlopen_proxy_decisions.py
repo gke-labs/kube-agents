@@ -144,6 +144,7 @@ DECISIONS = (
         SCRIPTS + "providers/transport.py", "HttpTransport._build_opener", BUILD_OPENER, TAKES, KEEP, "the forge's API host",
         "a GitHub, GitLab, Bitbucket or Gitea host; the site tells an operator to set HTTPS_PROXY for this client",
     ),
+    Decision(SCRIPTS + "release_broker.py", "<module>._OPENER", BUILD_OPENER, TAKES, KEEP, "api.github.com", PUBLIC_HOST),
     Decision(
         SCRIPTS + "risk_classifier/helm.py", "<module>._RENDERER_OPENER", BUILD_OPENER, REFUSES, REFUSE,
         "the in-cluster Helm renderer Service",
@@ -226,6 +227,7 @@ AUDITED_FILES = (
     SCRIPTS + "inventory_findings.py",
     SCRIPTS + "platform_mcp_server.py",
     SCRIPTS + "providers/transport.py",
+    SCRIPTS + "release_broker.py",
     SCRIPTS + "risk_classifier/helm.py",
     SCRIPTS + "scope_publisher.py",
     SCRIPTS + "session_kv_server.py",

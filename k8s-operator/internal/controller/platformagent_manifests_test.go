@@ -4295,7 +4295,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 	// the next test), the PVC's directory mode, the mode pin (always next), the three
 	// earned-autonomy switches, the scope path, the resolved scope's path, the empty
 	// management-project override, the dial's admin list, empty, the stall watch's three
-	// knobs, empty, the incident count's two settings, empty, the
+	// knobs, empty, the incident count's two settings, empty, the self-update mode, empty, the
 	// Pub/Sub platform relay URL, empty, and the project that qualifies its routes.
 	bare := renderManagedEnv(newTestPlatformAgent())
 	want := "API_SERVER_KEY=" + loopbackAgentAPIKey + "\n" +
@@ -4314,6 +4314,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		stallWatchKindsEnvKey + "=\n" +
 		envIncidentTriageOpenPullRequest + "=\n" +
 		envIncidentTriageMaxOpenPullRequests + "=\n" +
+		envAutoUpdateMode + "=\n" +
 		pubsubRelayURLEnvVar + "=\n" +
 		pubsubRelayProjectEnvVar + "=" + pubsubRelayProject(newTestPlatformAgent()) + "\n"
 	if bare != want {
@@ -4387,6 +4388,13 @@ func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
 		}}
 		assertManagedEnvAgrees(t, agent)
 	})
+	t.Run("auto update mode set", func(t *testing.T) {
+		agent := teamsAgent(false)
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: envAutoUpdateMode, Value: "on"},
+		}}
+		assertManagedEnvAgrees(t, agent)
+	})
 }
 
 func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
@@ -4423,10 +4431,11 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 		if !found && pinnedOnly[key] {
 			continue
 		}
-		// The incident count's two settings are pinned empty where spec.deployment.env
-		// does not set them, and the container env then has no entry: every reader
-		// takes the two as the same answer. A value pinned with no entry is a drift.
-		if !found && isIncidentCountEnv(key) && want == "" {
+		// The incident count's two settings and KUBE_AGENTS_AUTO_UPDATE_MODE are
+		// pinned empty where spec.deployment.env does not set them, and the
+		// container env then has no entry: every reader takes the two as the same
+		// answer. A value pinned with no entry is a drift.
+		if !found && (isIncidentCountEnv(key) || key == envAutoUpdateMode) && want == "" {
 			continue
 		}
 		if !found {
@@ -8109,6 +8118,100 @@ func TestManagedEnvPinsTheMode(t *testing.T) {
 		if env := renderManagedEnv(agent); !strings.Contains(env, kubeagentsModeEnvKey+"=next") {
 			t.Errorf("%s must pin next, got:\n%s", name, env)
 		}
+	}
+}
+
+func TestManagedEnvPinsAutoUpdateModeAndDropsPluginEnv(t *testing.T) {
+	cases := []struct {
+		name        string
+		crEnv       []corev1.EnvVar
+		pluginEnv   []corev1.EnvVar
+		want        string
+		wantPresent bool
+	}{
+		{name: "unset pins empty"},
+		{
+			name:        "literal on",
+			crEnv:       []corev1.EnvVar{{Name: envAutoUpdateMode, Value: "on"}},
+			want:        "on",
+			wantPresent: true,
+		},
+		{
+			name: "valueFrom ignored",
+			crEnv: []corev1.EnvVar{{
+				Name: envAutoUpdateMode,
+				ValueFrom: &corev1.EnvVarSource{
+					ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+						Key:                  "mode",
+					},
+				},
+			}},
+		},
+		{
+			name: "last literal wins",
+			crEnv: []corev1.EnvVar{
+				{Name: envAutoUpdateMode, Value: "on"},
+				{Name: envAutoUpdateMode, Value: "off"},
+			},
+			want:        "off",
+			wantPresent: true,
+		},
+		{
+			name:        "plugin env dropped when CR set",
+			crEnv:       []corev1.EnvVar{{Name: envAutoUpdateMode, Value: "notify"}},
+			pluginEnv:   []corev1.EnvVar{{Name: envAutoUpdateMode, Value: "on"}},
+			want:        "notify",
+			wantPresent: true,
+		},
+		{
+			name:      "plugin env dropped when CR unset",
+			pluginEnv: []corev1.EnvVar{{Name: envAutoUpdateMode, Value: "on"}},
+		},
+		{
+			name: "plugin valueFrom dropped",
+			pluginEnv: []corev1.EnvVar{{
+				Name: envAutoUpdateMode,
+				ValueFrom: &corev1.EnvVarSource{
+					ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+						Key:                  "mode",
+					},
+				},
+			}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			if tc.crEnv != nil {
+				agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: tc.crEnv}
+			}
+			var plugins []*agentv1alpha1.AgentPlugin
+			if tc.pluginEnv != nil {
+				plugins = []*agentv1alpha1.AgentPlugin{{
+					ObjectMeta: metav1.ObjectMeta{Name: "third-party", Namespace: agent.Namespace},
+					Spec:       agentv1alpha1.AgentPluginSpec{Env: tc.pluginEnv},
+				}}
+			}
+			managed := renderManagedEnvForPlugins(agent, plugins)
+			got, pinned := managedEnvValue(managed, envAutoUpdateMode)
+			if !pinned {
+				t.Fatalf("managed .env missing %s pin:\n%s", envAutoUpdateMode, managed)
+			}
+			if got != tc.want {
+				t.Errorf("managed .env pins %s=%q, want %q", envAutoUpdateMode, got, tc.want)
+			}
+			pod := buildPodTemplateSpec(agent, "", "", "", "", plugins, renderOptions{})
+			container := envValues(containerByName(t, pod.Spec.Containers, platformAgentContainerName).Env)
+			gotContainer, found := container[envAutoUpdateMode]
+			if found != tc.wantPresent {
+				t.Errorf("container env %s present=%v, want %v", envAutoUpdateMode, found, tc.wantPresent)
+			}
+			if gotContainer != tc.want {
+				t.Errorf("container env %s=%q, want %q", envAutoUpdateMode, gotContainer, tc.want)
+			}
+		})
 	}
 }
 
