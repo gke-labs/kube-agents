@@ -101,7 +101,6 @@ export REQUIRED_RELEASE_IMAGES=(
   "k8s-api-proxy"
   "github-token-minter"
   "agent-sandbox"
-  "replay-proxy"
   "pubsub-platform"
   "gke-stockout-investigator"
   "a2a-gateway"
@@ -112,6 +111,7 @@ export REQUIRED_RELEASE_IMAGES=(
   "persona-helpers"
   "persona-helpers-cluster"
   "persona-project-planner"
+  "persona-triage"
   "a2a-authcallout"
   "a2a-verifier"
   "a2a-dispatcher"
@@ -119,6 +119,13 @@ export REQUIRED_RELEASE_IMAGES=(
   "a2a-teams-inbound"
   "hermes-bridge"
   "web-console"
+)
+
+# Container images previously shipped in REQUIRED_RELEASE_IMAGES that are no
+# longer published by new releases, kept as known names for bounded historical
+# statements in scripts/release/openvex_statements.json (e.g. 0.64.x patches).
+export RETIRED_RELEASE_IMAGES=(
+  "replay-proxy"
 )
 
 # Declarative registry of release bundle directories, root files, and Helm charts

@@ -92,8 +92,9 @@ _A2A_SUBSTITUTIONS = (
     "_PERSONA_HELPERS_URI",
     "_PERSONA_HELPERS_CLUSTER_URI",
     "_PERSONA_PROJECT_PLANNER_URI",
+    "_PERSONA_TRIAGE_URI",
 )
-_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner")
+_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner", "persona-triage")
 _A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "tools", "dispatcher", "teams-inbound")
 _PLATFORM_URI = f"{_AR_REPO}/platform-agent:{_TAG}"
 # The retired flag, in the spellings a job environment could still carry.
@@ -1333,8 +1334,11 @@ class BridgeImageBuildTest(unittest.TestCase):
 
     def test_the_inventory_check_pins_its_builder_and_the_inventory_carries_it(self) -> None:
         script = text(_INVENTORY_CHECK)
-        # The go-directive call site is pinned by test_check_image_inventory_go_directive.
-        self.assertIn("check_base_image golang a2a/Dockerfile.hermes-bridge GOLANG_IMAGE GOLANG_VERSION", script)
+        # Base-image FROM pins are enforced across every tracked Dockerfile by
+        # scripts/check_dockerfile_sources.py (not in NOT_READ), and the Go
+        # directive by check_all_go_directives (tested in test_check_image_inventory_go_directive).
+        self.assertNotIn("a2a/Dockerfile.hermes-bridge", text(_REPO_ROOT / "scripts" / "check_dockerfile_sources.py"))
+        self.assertRegex(text(_BRIDGE_DOCKERFILE), r"(?m)^ARG GOLANG_VERSION=")
         # The bridge is release surface: a first-party entry the release
         # workflow publishes, whose override is the one the operator reads
         # when it renders the bridge (#2592), and whose compiled name the
@@ -1402,6 +1406,10 @@ class BridgeImageBuildTest(unittest.TestCase):
         # The project planner persona, the same way (#8279).
         uri = f"{_AR_REPO}/persona-project-planner:{_TAG}"
         expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-project-planner --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg UBUNTU_IMAGE={_DOCKER_HUB_MIRROR}/library/ubuntu agents/project-planner/persona")
+        expected.append(f"docker push {uri}")
+        # The triage persona, the same way (#10588).
+        uri = f"{_AR_REPO}/persona-triage:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-triage --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg UBUNTU_IMAGE={_DOCKER_HUB_MIRROR}/library/ubuntu agents/triage/persona")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 

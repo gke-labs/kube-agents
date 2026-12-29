@@ -149,7 +149,7 @@ var hermesCronGates = map[string]hermesCronGate{
 		"memory_proposals": "#9951",
 		"repo_memory":      "#9951",
 		"memory_dream":     "#9951",
-		"listing_none":     "#10647 (no home named yet)",
+		"listing_none":     "#10647 (listing-none-watch, a helpers script row)",
 	}},
 	"feedback-prompt":                 {replaced: true},
 	"eod-event-watcher-daily-report":  {replaced: true},
@@ -240,11 +240,13 @@ var hermesCronMarkerSince = "0.62.0"
 // every job.
 var hermesCronRemovalSince = ""
 
-// hermesCronScheduleSettingsSince is the first release whose operator writes a
-// built-in row's helper settings (spec.settings, #10787), "" until that release
-// is known. A row carrying settings may replace its Hermes job only from the
-// release after (hermesCronLiveRowProblems).
-var hermesCronScheduleSettingsSince = ""
+// hermesCronScheduleSettingsSince is the first release whose operator carries
+// a built-in row's helper settings (spec.settings and its render, #10787 in
+// #11049): 0.66.0, checked against the released operator image, which 0.65.0's
+// lacks. It turns nothing on by itself: no row sets spec.settings until a
+// helper's row calls the render. A row carrying settings may replace its Hermes
+// job only from the release after (hermesCronLiveRowProblems).
+var hermesCronScheduleSettingsSince = "0.66.0"
 
 // hermesCronThisRelease is this operator's release: the tag of OPERATOR_IMAGE,
 // which the chart sets from its appVersion, taken only when checkOperatorImage
@@ -822,7 +824,8 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		if v.inEffect && migrated.overBound > 0 && v.status == metav1.ConditionTrue {
 			// The list is written within the reader's bounds (a list past them
 			// would read as unreadable, so nothing at all would yield);
-			// the jobs left off run on Hermes cron beside their schedules.
+			// the jobs left off run on Hermes cron alone, held by their schedules
+			// (migratedYielded).
 			v.status, v.reason = metav1.ConditionFalse, reasonHermesCronOverBound
 		}
 		v.message += hermesCronMigratedClause(migrated, profilesWritable, v.reason != reasonHermesCronYieldUnreadable)
