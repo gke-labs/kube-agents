@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"sigs.k8s.io/yaml"
 )
@@ -341,6 +342,149 @@ func TestAnEmptyModelFailsTheRun(t *testing.T) {
 		if err := run(strings.NewReader(in), dir); err == nil {
 			t.Errorf("model %q: got no error", in)
 		}
+	}
+}
+
+func TestCompactDescriptionKeepsOpeningSentenceAndDeprecation(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "short single sentence unchanged",
+			in:   "Name is the widget's name.",
+			want: "Name is the widget's name.",
+		},
+		{
+			name: "drops second sentence and later non-deprecated paragraphs",
+			in:   "EgressPolicy selects the NetworkPolicy the operator renders.\n\"None\" (the default) renders nothing.\n\nSecond paragraph essay.",
+			want: "EgressPolicy selects the NetworkPolicy the operator renders.",
+		},
+		{
+			name: "keeps opening sentence of Deprecated paragraph after dropping middle paragraphs",
+			in:   "Legacy names the old repository.\nExtra detail here.\n\nImplementation note.\n\nDeprecated: use Forges and\nRepositories instead. Second deprecation sentence dropped.",
+			want: "Legacy names the old repository.\n\nDeprecated: use Forges and Repositories instead.",
+		},
+		{
+			name: "ignores abbreviations, dotted paths, backticks, and parentheticals",
+			in:   "Pool maps projects (see spec.scope; e.g. proj-a. Other note) and `v1.0. foo` to an IP like 169.254.169.254, i.e. the resolver. Second sentence.",
+			want: "Pool maps projects (see spec.scope; e.g. proj-a. Other note) and `v1.0. foo` to an IP like 169.254.169.254, i.e. the resolver.",
+		},
+		{
+			name: "keeps closing quote with sentence ending",
+			in:   "Mode defaults to \"None.\" Anything else enables enforcement.",
+			want: "Mode defaults to \"None.\"",
+		},
+		{
+			name: "replaces trailing colon introducing dropped example",
+			in:   "Kind introduces the example below:\n\n  kind: Widget",
+			want: "Kind introduces the example below.",
+		},
+		{
+			name: "does not swallow sentence ending in the word no",
+			in:   "Defaults to no. Set true to opt in.",
+			want: "Defaults to no.",
+		},
+		{
+			name: "empty or whitespace collapses to empty",
+			in:   "   \n\n  ",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compactDescription(tc.in); got != tc.want {
+				t.Errorf("compactDescription:\n got: %q\nwant: %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompactDescriptionCapsLongSingleSentenceAtWordBoundaryAndValidUTF8(t *testing.T) {
+	// Em-dashes are 3-byte UTF-8 runes; truncation must count runes and never split a rune.
+	long := "MemoryBudgetMiB is the pod memory budget — " + strings.Repeat("alpha — beta ", 30) + "end."
+	got := compactDescription(long)
+	if !utf8.ValidString(got) {
+		t.Fatalf("result is not valid UTF-8: %q", got)
+	}
+	if n := utf8.RuneCountInString(got); n > maxSummaryRunes {
+		t.Errorf("rune count %d exceeds maxSummaryRunes (%d): %q", n, maxSummaryRunes, got)
+	}
+	if !strings.HasSuffix(got, summaryEllipsis) {
+		t.Errorf("expected %q suffix on truncated description: %q", summaryEllipsis, got)
+	}
+	// Truncating right on a word boundary must not drop the complete word before the space.
+	exactWord := strings.Repeat("a", maxSummaryRunes-len(summaryEllipsis)) + " tail"
+	if gotExact := compactDescription(exactWord); gotExact != strings.Repeat("a", maxSummaryRunes-len(summaryEllipsis))+summaryEllipsis {
+		t.Errorf("exact word boundary truncated too aggressively: %q", gotExact)
+	}
+	// A space before the half-budget floor must not collapse a long token to the leading word.
+	longToken := "Prefix " + strings.Repeat("x", maxSummaryRunes)
+	wantFloor := longToken[:maxSummaryRunes-len(summaryEllipsis)] + summaryEllipsis
+	if gotFloor := compactDescription(longToken); gotFloor != wantFloor {
+		t.Errorf("half-budget floor failed:\n got: %q\nwant: %q", gotFloor, wantFloor)
+	}
+}
+
+func TestCompactDescriptionCapsLongDeprecatedParagraph(t *testing.T) {
+	dep := "Deprecated: " + strings.Repeat("migrate ", 50) + "now."
+	got := compactDescription("Old field.\n\n" + dep)
+	parts := strings.Split(got, paragraphSeparator)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 paragraphs, got %d: %q", len(parts), got)
+	}
+	if parts[0] != "Old field." {
+		t.Errorf("opening sentence = %q", parts[0])
+	}
+	if n := utf8.RuneCountInString(parts[1]); n > maxSummaryRunes {
+		t.Errorf("deprecated paragraph rune count %d exceeds %d", n, maxSummaryRunes)
+	}
+	if !strings.HasPrefix(parts[1], deprecatedParagraphPrefix) || !strings.HasSuffix(parts[1], summaryEllipsis) {
+		t.Errorf("unexpected truncated deprecated paragraph: %q", parts[1])
+	}
+}
+
+func TestRunCompactsLocalDescriptionsAndLeavesDataDescriptionsAlone(t *testing.T) {
+	longWidget := strings.Replace(widgetCRD,
+		"description: Name is ours.",
+		"description: |\n                  Name is ours. Second sentence dropped.\n\n                  Second paragraph dropped.\n\n                  Deprecated: use Title.",
+		1,
+	)
+	longWidget = strings.Replace(longWidget,
+		"description: kept, this is data",
+		"description: kept, this is data. Second sentence in data stays.",
+		1,
+	)
+	dir, path := writeWidget(t, longWidget)
+	if err := run(strings.NewReader(widgetModel), dir); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd map[string]any
+	if err := yaml.Unmarshal(data, &crd); err != nil {
+		t.Fatal(err)
+	}
+	root, err := schemaRoot(crd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := lookup(root, "spec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotName, _ := descriptionAt(t, spec, "properties/name")
+	wantName := "Name is ours.\n\nDeprecated: use Title."
+	if gotName != wantName {
+		t.Errorf("name description = %q, want %q", gotName, wantName)
+	}
+	labels, _ := spec["properties"].(map[string]any)["labels"].(map[string]any)
+	def, _ := labels["default"].(map[string]any)
+	if def["description"] != "kept, this is data. Second sentence in data stays." {
+		t.Errorf("default data description was altered: %v", def["description"])
 	}
 }
 

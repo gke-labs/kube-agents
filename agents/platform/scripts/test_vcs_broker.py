@@ -1384,6 +1384,99 @@ class RepositoryVerbTest(unittest.TestCase):
         )
         self.assertEqual(self.remote_tip("topic"), second)
 
+    def test_publish_reads_the_remote_branch_from_the_ref_with_its_exact_name(self):
+        # `ls-remote` matches on the tail; only the exact ref is the branch.
+        branch = "topic/replicas"
+        git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
+        self.commit_in(self.seed, "other.txt", "x\n", "another ref")
+        git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/foo/refs/heads/{branch}")
+        git(self.seed, "checkout", "--quiet", "main")
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", branch)
+        request = {"repository": "local.test/acme/infra", "branch": branch, "target": "main"}
+        # The remote does not hold the branch: a first publish.
+        first = self.commit_in(work, "a.txt", "a\n", "a change")
+        self.broker.publish(
+            {**request, "baseRevision": answer["revision"], "bundleBase64": self.bundle_of(work, branch, answer["revision"])}
+        )
+        self.assertEqual(self.remote_tip(branch), first)
+        # The remote holds the branch: the next publish builds on its head.
+        second = self.commit_in(work, "b.txt", "b\n", "another round")
+        self.broker.publish({**request, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)})
+        self.assertEqual(self.remote_tip(branch), second)
+
+    def test_publish_refuses_a_branch_read_whose_answer_is_not_complete(self):
+        # `publish` refuses a branch read with the status 0 whose answer the
+        # runner cut short, in front of the label step and of the push.
+        branch, unlisted = "topic/replicas", "topic/notes"
+        git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
+        self.commit_in(self.seed, "other.txt", "x\n", "another ref")
+        for other in ("foo", "zoo"):
+            git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/{other}/refs/heads/{branch}")
+        git(self.seed, "checkout", "--quiet", "main")
+        # The count of lines that the runner keeps of the answer, or None for the whole answer.
+        kept = {"lines": None}
+        reads = (f"refs/heads/{branch}", f"refs/heads/{unlisted}")
+
+        def runner(argv, cwd, check=True, config=(), **more):
+            done = git_runner(argv, cwd, check=check, config=config, **more)
+            if kept["lines"] is not None and "ls-remote" in argv and argv[-1] in reads:
+                lines = done.stdout.split("\n")[: kept["lines"]]
+                done.stdout, done.truncated = "\n".join(lines) + "\n", True
+            return done
+
+        broker = VcsBroker(self.scratch, git_runner=runner)
+        broker.registry.hosts["local.test"] = self.forge
+
+        def refused(payload):
+            with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+                with self.assertRaises(WorkspaceError) as raised:
+                    broker.publish(payload)
+            self.assertEqual(502, raised.exception.status)
+            self.assertEqual("FORGE_CALL_FAILED", raised.exception.fields.get("code"))
+            self.assertEqual(
+                f"could not read {branch} from the remote: the list of refs is not complete",
+                str(raised.exception),
+            )
+            self.assertEqual([], taken_off.call_args_list)
+
+        def published(payload):
+            # The branches that the label step of one publish was called for.
+            with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+                broker.publish(payload)
+            return [call.args[1] for call in taken_off.call_args_list]
+
+        work, answer = self.clone_locally()
+        request = {"repository": "local.test/acme/infra", "target": "main", "baseRevision": answer["revision"]}
+        # A branch read with the status 2: a first publish.
+        git(work, "checkout", "--quiet", "-b", unlisted)
+        note = self.commit_in(work, "n.txt", "n\n", "a note")
+        kept["lines"] = 1
+        opening = {**request, "branch": unlisted, "bundleBase64": self.bundle_of(work, unlisted, answer["revision"])}
+        self.assertEqual([], published(opening))
+        self.assertEqual(self.remote_tip(unlisted), note)
+        # The remote does not hold the branch: a first publish.
+        git(work, "checkout", "--quiet", "-b", branch, answer["revision"])
+        first = self.commit_in(work, "a.txt", "a\n", "a change")
+        opening = {**request, "branch": branch, "bundleBase64": self.bundle_of(work, branch, answer["revision"])}
+        refused(opening)
+        self.assertEqual("", git(self.origin, "for-each-ref", f"refs/heads/{branch}").stdout)
+        kept["lines"] = None
+        self.assertEqual([], published(opening))
+        self.assertEqual(self.remote_tip(branch), first)
+        # The remote holds the branch: one kept line, and two.
+        second = self.commit_in(work, "b.txt", "b\n", "another round")
+        later = {**request, "branch": branch, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)}
+        for lines in (1, 2):
+            with self.subTest(lines=lines):
+                kept["lines"] = lines
+                refused(later)
+                self.assertEqual(self.remote_tip(branch), first)
+        # The whole answer: the same request is published, and the label step runs.
+        kept["lines"] = None
+        self.assertEqual([branch], published(later))
+        self.assertEqual(self.remote_tip(branch), second)
+
     def test_advance_is_refused_on_a_branch_carrying_no_open_proposal(self):
         """The waiver is for a proposal branch, and the forge is asked whether it is one.
 
@@ -7938,6 +8031,117 @@ class ProposalStateRefusedTest(unittest.TestCase):
         # An adapter that cannot read a state raises with a code that no
         # refusal of the broker has.
         self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
+
+class PublishCommitListTest(unittest.TestCase):
+    """`publish` holds the identities of its new commits on a list of commits that is complete."""
+
+    ADDRESS = GIT_ENV["GIT_AUTHOR_EMAIL"]
+    BRANCH = "fix/replicas"
+    NOT_COMPLETE = "could not verify commit identities before pushing: the list of commits is not complete"
+
+    clone_locally = RepositoryVerbTest.clone_locally
+    bundle_of = RepositoryVerbTest.bundle_of
+    commit_in = RepositoryVerbTest.commit_in
+    remote_tip = RepositoryVerbTest.remote_tip
+
+    def setUp(self):
+        RepositoryVerbTest.setUp(self)
+        # What a test does to the answer of `git log`, the list of the commits.
+        self.change_list = None
+
+        def runner(argv, cwd, check=True, config=(), **more):
+            done = git_runner(argv, cwd, check=check, config=config, **more)
+            if self.change_list is not None and "log" in argv:
+                self.change_list(done)
+            return done
+
+        self.broker = VcsBroker(
+            self.scratch, git_runner=runner, allowed_commit_emails=lambda host, viewer: frozenset({self.ADDRESS})
+        )
+        self.broker.registry.hosts["local.test"] = self.forge
+
+    def publish_one_commit(self):
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", self.BRANCH)
+        tip = self.commit_in(work, "README.md", "changed\n", "change it")
+        request = {
+            "repository": "local.test/acme/infra",
+            "branch": self.BRANCH,
+            "target": "main",
+            "baseRevision": answer["revision"],
+            "bundleBase64": self.bundle_of(work, self.BRANCH, answer["revision"]),
+        }
+        return tip, request
+
+    def assert_refused(self, request, text=NOT_COMPLETE):
+        with self.assertRaises(WorkspaceError) as caught:
+            self.broker.publish(request)
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual("FORBIDDEN_COMMIT_IDENTITY", caught.exception.fields["code"])
+        self.assertEqual(text, str(caught.exception))
+        on_the_remote = git(self.origin, "rev-parse", "--verify", "--quiet", f"refs/heads/{self.BRANCH}", check=False)
+        self.assertNotEqual(0, on_the_remote.returncode, "a refused publish put the branch on the remote")
+
+    def test_a_complete_list_of_the_installs_commits_is_published(self):
+        tip, request = self.publish_one_commit()
+        seen = []
+        self.change_list = lambda done: seen.append(done.stdout)
+        self.assertEqual(tip, self.broker.publish(request)["revision"])
+        self.assertEqual(tip, self.remote_tip(self.BRANCH))
+        self.assertEqual([f"{self.ADDRESS}\x00{self.ADDRESS}\n"], seen)
+
+    def test_a_list_that_the_runner_cut_short_is_refused(self):
+        _, request = self.publish_one_commit()
+
+        def cut(done):
+            done.truncated = True
+
+        self.change_list = cut
+        self.assert_refused(request)
+
+    def test_a_line_that_is_no_pair_of_addresses_is_refused(self):
+        _, request = self.publish_one_commit()
+        pair = f"{self.ADDRESS}\x00{self.ADDRESS}\n"
+        lists = {
+            "a line with one address": f"{self.ADDRESS}\n{pair}",
+            "a line with no separator behind a pair": f"{pair}{self.ADDRESS}\n",
+            "an empty line": f"\n\n{pair}",
+        }
+        for name, text in lists.items():
+            with self.subTest(case=name):
+
+                def replace(done, text=text):
+                    done.stdout = text
+
+                self.change_list = replace
+                self.assert_refused(request)
+
+    def test_a_read_of_the_list_that_fails_is_refused(self):
+        _, request = self.publish_one_commit()
+        frame = "could not verify commit identities before pushing: "
+        answers = {
+            "an error text": ("fatal: bad revision\n", f"{frame}fatal: bad revision"),
+            "a blank error text": ("\n", frame),
+            "no text": ("", f"{frame}git log failed"),
+        }
+        for name, (stderr, text) in answers.items():
+            with self.subTest(case=name):
+
+                def fail(done, stderr=stderr):
+                    done.returncode, done.stdout, done.stderr = 1, "", stderr
+
+                self.change_list = fail
+                self.assert_refused(request, text)
+
+    def test_a_commit_of_another_address_is_refused(self):
+        _, request = self.publish_one_commit()
+
+        def other(done):
+            done.stdout = f"other@example.com\x00{self.ADDRESS}\n"
+
+        self.change_list = other
+        self.assert_refused(request, "bundle contains commit identity other@example.com outside install commit addresses")
 
 
 if __name__ == "__main__":

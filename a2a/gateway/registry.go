@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"regexp"
@@ -594,6 +595,16 @@ type TaskRef struct {
 	// older gateway drops it when it rewrites the record, and the pod's ask
 	// is then refused: the turn runs without a credential, as before.
 	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
+	// InjectEvalAttributed marks a human session turn admitted through an
+	// armed eval-only inject door with a verified eval: principal from
+	// A2A_INJECT_PRINCIPAL_MAP and a non-empty memoryScope so in-turn
+	// user-memory tool calls classify its scope identically to pre-turn recall
+	// without storing plaintext principals.
+	InjectEvalAttributed bool `json:"injectEvalAttributed,omitempty"`
+	// InjectMemoryPrincipal, when set beside InjectEvalAttributed, holds the
+	// HMAC'd scoped eval principal (g.ps.Hash(rawPrincipal + ":" + memoryScope))
+	// so in-turn tool calls hit the same isolated bucket as pre-turn recall.
+	InjectMemoryPrincipal string `json:"injectMemoryPrincipal,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the
@@ -1774,7 +1785,8 @@ func NewRegistry(c *lib.Client) *Registry {
 // token for the "sessions.>" listing filter to see every session. Characters
 // outside the token charset become '_', with a short content hash appended
 // so distinct keys cannot collide through the substitution. The record
-// stores the original key, so the mapping never needs inverting.
+// stores the original key, so the mapping never needs inverting. Get reads a
+// record whose stored key is not the requested one as absent.
 func kvKey(sessionKey string) string {
 	sanitized := strings.Map(func(r rune) rune {
 		switch {
@@ -1801,7 +1813,8 @@ func (r *Registry) kv(ctx context.Context) (jetstream.KeyValue, error) {
 	return r.wrapKV(kv), nil
 }
 
-// Get returns the record for a session key, or nil if none exists.
+// Get returns the record for a session key, or nil if none exists. A
+// record whose stored key is empty or differs from sessionKey reads as nil.
 func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, error) {
 	if r.beforeRead != nil {
 		if err := r.beforeRead("get"); err != nil {
@@ -1849,6 +1862,12 @@ func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, 
 		var rec SessionRecord
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			return nil, fmt.Errorf("session %s: %w: %w", sessionKey, errRecordUndecodable, err)
+		}
+		if rec.Key == "" || rec.Key != sessionKey {
+			// The record at this bucket key names another session key, or
+			// none: it is not this session's record, and reads as absent.
+			slog.Warn("session record names a different session key; read as absent", "conversation", sessionKey)
+			return nil, nil
 		}
 		rec.rev, rec.revEpoch = rev, rec.Epoch
 		return &rec, nil

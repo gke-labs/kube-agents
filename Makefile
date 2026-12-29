@@ -623,7 +623,7 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each
 # shard job's sweep when the job was predicted from its own log's times; from
 # the recorded medians of several runs a job can sit tens of seconds off, and
-# the job's step also joins and reports the coverage, which the prediction
+# the job's step also combines its coverage data, which the prediction
 # does not count (`shard_wall_seconds` in the script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
 PYTHON_TEST_CI_JOBS ?= 8
@@ -642,10 +642,11 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 	@python3 -m pip install -r tests/e2e/requirements.txt
 
 # gosec over every Go module: the scan CI runs on each module, in one local
-# target. k8s-operator/go.mod is the one pin (its tools.go imports the
-# command), so the binary is built there once and run from each module's own
-# directory: `go -C <module> run` would scan k8s-operator, since -C is also
-# the directory the program starts in. The operator excludes G703 and G706:
+# target. hack/gosec/go.mod is the one pin (a tool-only module with no Go
+# source), so the binary is built there once and run from each module's own
+# directory: `go -C hack/gosec run` would run in `hack/gosec` (which has no
+# Go source) instead of the target module, since `-C` is also the directory
+# the program starts in. The operator excludes G703 and G706:
 # both take os.Args and os.Getenv as taint sources, and every flag the
 # operator and k8s-event-watcher read is rendered by the operator into their
 # own Deployments, inside the trust boundary (the workflow that scans the
@@ -653,15 +654,27 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 # tests/test_gosec_in_module_checks.py holds the two lists equal). The other
 # modules exclude nothing. Not part of `verify`: a cold build and scan take
 # minutes.
-GOSEC_PIN_MODULE := k8s-operator
+# Tool-pin-only Go modules hold no Go code of their own (hack/gosec pins
+# gosec; hack/licenses pins go-licenses for notice generation;
+# deploy/github-token-minter pins upstream minty modules), so gosec and verify
+# skip them along with foreign directories.
+GO_TOOL_PIN_MODULES := hack/gosec hack/licenses deploy/github-token-minter
+GO_FOREIGN_MODULE_DIRS := node_modules .claude testdata
+GOSEC_PIN_MODULE := hack/gosec
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
+GOSEC_OPERATOR_MODULE := k8s-operator
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy mocks/fleet
+# Discovered lazily from git so adding a Go module needs no list update here
+# and targets that do not touch Go modules never shell out to git at parse time.
+GO_MODULES = $(sort $(filter-out $(GO_TOOL_PIN_MODULES),$(patsubst %/,%,$(dir $(shell git ls-files -- 'go.mod' '*/go.mod' $(foreach d,$(GO_FOREIGN_MODULE_DIRS),':!$(d)/*' ':!*/$(d)/*'))))))
+GOSEC_UNEXCLUDED_MODULES = $(filter-out $(GOSEC_OPERATOR_MODULE),$(GO_MODULES))
 
-gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
-	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
-	@echo "==> gosec ($(GOSEC_PIN_MODULE))"; cd "$(GOSEC_PIN_MODULE)" && "$(GOSEC_BIN)" -exclude=$(GOSEC_OPERATOR_EXCLUDE) ./...
-	@for m in $(GOSEC_UNEXCLUDED_MODULES); do \
+gosec: ## Run gosec from hack/gosec/go.mod's pin over every Go module, the scan CI runs on each.
+	@modules="$(GOSEC_UNEXCLUDED_MODULES)"; \
+	if [ -z "$$modules" ]; then echo "ERROR: no Go modules discovered (is this a git checkout?)" >&2; exit 1; fi; \
+	echo "==> build gosec"; (cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec) || exit 1; \
+	echo "==> gosec ($(GOSEC_OPERATOR_MODULE))"; (cd "$(GOSEC_OPERATOR_MODULE)" && "$(GOSEC_BIN)" -exclude=$(GOSEC_OPERATOR_EXCLUDE) ./...) || exit 1; \
+	for m in $$modules; do \
 		echo "==> gosec ($$m)"; (cd "$$m" && "$(GOSEC_BIN)" ./...) || exit 1; \
 	done
 
@@ -676,24 +689,13 @@ gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the sca
 # and runs locally with `make test-bench`.
 .PHONY: verify
 verify: ## Run everything a PR must pass offline: go build, go vet, go test, python tests, the conformance suite, the Terraform module tests. gosec is separate (`make gosec`); the bench suite needs network; run `make test-bench` separately.
-	@echo "==> go build"; cd k8s-operator && go build ./...
-	@echo "==> go vet";   cd k8s-operator && go vet ./...
-	@echo "==> go test";  cd k8s-operator && go test ./...
-	@echo "==> go build (a2a)"; cd a2a && go build ./...
-	@echo "==> go vet (a2a)";   cd a2a && go vet ./...
-	@echo "==> go test (a2a)";  cd a2a && go test ./...
-	@echo "==> go build (k8s-api-proxy)"; cd k8s-api-proxy && go build ./...
-	@echo "==> go vet (k8s-api-proxy)";   cd k8s-api-proxy && go vet ./...
-	@echo "==> go test (k8s-api-proxy)";  cd k8s-api-proxy && go test ./...
-	@echo "==> go build (kube-proxy)"; cd kube-proxy && go build ./...
-	@echo "==> go vet (kube-proxy)";   cd kube-proxy && go vet ./...
-	@echo "==> go test (kube-proxy)";  cd kube-proxy && go test ./...
-	@echo "==> go vet (ghes-proxy)";  cd hack/ghes-proxy && go vet ./...
-	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
-	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
-	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
-	@echo "==> go vet (mock-fleet)";  cd mocks/fleet && go vet ./...
-	@echo "==> go test (mock-fleet)"; cd mocks/fleet && go test ./...
+	@modules="$(GOSEC_UNEXCLUDED_MODULES)"; \
+	if [ -z "$$modules" ]; then echo "ERROR: no Go modules discovered (is this a git checkout?)" >&2; exit 1; fi; \
+	for m in $(GOSEC_OPERATOR_MODULE) $$modules; do \
+		echo "==> go build ($$m)"; (cd "$$m" && go build -o /dev/null ./...) || exit 1; \
+		echo "==> go vet ($$m)";   (cd "$$m" && go vet ./...)   || exit 1; \
+		echo "==> go test ($$m)";  (cd "$$m" && go test ./...)  || exit 1; \
+	done
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance
@@ -777,7 +779,19 @@ test-python: ## Run every Python unit-test file in PYTHON_TEST_FILES, the operat
 # own shell: the sweep leaves `$$failed` set in the shell that called it, and
 # the check at the bottom of the target runs in a different one.
 COVERAGE_DIR := .coverage-data
+# Root directory passed to `.coveragerc` (`source = ${COVERAGE_ROOT-.}`). Simple
+# assignment (`:=`) ignores an exported COVERAGE_ROOT from an enclosing
+# `make coverage`, while a command-line override lets tests point a nested run
+# at a small fixture directory instead of walking the whole repository.
+COVERAGE_ROOT := $(CURDIR)
 COVERAGE_STRICT ?= 0
+# Skip `coverage xml` and `coverage report` after `coverage combine`. CI's
+# shard jobs set this in the environment: each shard uploads only its combined
+# `.coverage` and `failed-files.txt` for `coverage-merge`, which produces the
+# merged XML and total. `unexport` keeps it out of test environments (the same
+# way PYTHON_TEST_SHARD is unexported above).
+COVERAGE_SKIP_REPORT ?= 0
+unexport COVERAGE_SKIP_REPORT
 COVERAGE_FAILED_FILE := failed-files.txt
 # Named rather than written literally in the four places below so a test can
 # point one run's output somewhere else. tests/ is itself a PYTHON_TEST_DIR, so
@@ -804,6 +818,11 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 		*) echo "ERROR: COVERAGE_STRICT must be 0 or 1, got '$(COVERAGE_STRICT)'."; \
 		   exit 1;; \
 	esac
+	@case "$(COVERAGE_SKIP_REPORT)" in \
+		0|1) ;; \
+		*) echo "ERROR: COVERAGE_SKIP_REPORT must be 0 or 1, got '$(COVERAGE_SKIP_REPORT)'."; \
+		   exit 1;; \
+	esac
 # The same single-process preflight test-python runs (python_test_probe_imports),
 # and here for the same reason: a missing package surfaces as an ImportError
 # inside one file's discovery, where it reads like a broken test rather than a
@@ -820,19 +839,23 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 		echo "         Install them with:  make test-python-deps"; \
 		echo; \
 	fi
-	@export COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage; \
+	@export COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage"; \
 	export PYTHONPATH="$(PYTHON_TEST_PATH):$${PYTHONPATH:-}"; \
 	$(call sweep_python_test_files,python3 -m coverage run --rcfile=$(CURDIR)/.coveragerc -m unittest discover); \
 	if [ -n "$$failed" ]; then \
 		echo "Note: failing test files (their coverage is still recorded): $$failed"; \
 	fi; \
 	printf '%s' "$$failed" > $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage combine --rcfile=$(CURDIR)/.coveragerc
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
-		python3 -m coverage xml --rcfile=$(CURDIR)/.coveragerc -o $(COVERAGE_XML)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
-		python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc | grep '^TOTAL'
+	@if [ "$(COVERAGE_SKIP_REPORT)" = "1" ]; then \
+		echo "Skipping coverage XML and report (COVERAGE_SKIP_REPORT=1)."; \
+	else \
+		COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
+			python3 -m coverage xml --rcfile=$(CURDIR)/.coveragerc -o $(COVERAGE_XML) && \
+		COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
+			python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc | grep '^TOTAL'; \
+	fi
 # The Go half is best-effort: it needs gocover-cobertura for the XML diff-cover
 # reads, and the operator's envtest binaries to run at all. CI skips it with
 # COVERAGE_SKIP_GO=1 because k8s-operator-test.yml already runs that suite.
@@ -861,9 +884,11 @@ coverage: ## Measure unit-test coverage; writes coverage.xml (and coverage-go.xm
 # failing, KUBEBUILDER_ASSETS="" exported, every suite red, all of it
 # swallowed by the || echo above -- is why both reads are guarded with test -n.
 #
-# The strict gate, last in the target on purpose: combine, xml and report have
-# all run by the time it fails, so a red run still leaves coverage.xml on disk
-# for the CI job to upload and the coverage comment to be posted from.
+# The strict gate, last in the target on purpose: combine (and, unless
+# COVERAGE_SKIP_REPORT=1, xml and report) have all run by the time it fails, so
+# a red run still leaves the combined .coverage (and coverage.xml when
+# reporting) on disk for the CI job to upload and the coverage comment to be
+# posted from.
 	@if [ "$(COVERAGE_STRICT)" = "1" ] && [ -s $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE) ]; then \
 		echo "FAIL (COVERAGE_STRICT=1) -- failing test files: $$(cat $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE))"; \
 		exit 1; \
@@ -901,11 +926,11 @@ coverage-merge: ## Join the coverage the sharded `make coverage` runs left in CO
 # strict gate below, so a red file in any shard reds the joined check.
 	@for dir in $(COVERAGE_SHARD_DIRS); do cat "$$dir/$(COVERAGE_FAILED_FILE)"; printf ' '; done \
 		| tr -s ' ' | sed 's/^ //; s/ $$//' > $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage combine --keep --rcfile=$(CURDIR)/.coveragerc $(addsuffix /.coverage,$(COVERAGE_SHARD_DIRS))
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage xml --rcfile=$(CURDIR)/.coveragerc -o $(COVERAGE_XML)
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc | grep '^TOTAL'
 	@if [ "$(COVERAGE_STRICT)" = "1" ] && [ -s $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE) ]; then \
 		echo "FAIL (COVERAGE_STRICT=1) -- failing test files: $$(cat $(COVERAGE_DIR)/$(COVERAGE_FAILED_FILE))"; \
@@ -922,7 +947,7 @@ coverage-check: ## Fail if total Python coverage is below COVERAGE_FLOOR. Run `m
 		echo "No coverage data. Run: make coverage"; \
 		exit 1; \
 	fi
-	@COVERAGE_ROOT=$(CURDIR) COVERAGE_FILE=$(CURDIR)/$(COVERAGE_DIR)/.coverage \
+	@COVERAGE_ROOT="$(COVERAGE_ROOT)" COVERAGE_FILE="$(CURDIR)/$(COVERAGE_DIR)/.coverage" \
 		python3 -m coverage report --rcfile=$(CURDIR)/.coveragerc --fail-under=$(COVERAGE_FLOOR) >/dev/null \
 		&& echo "Coverage is at or above the $(COVERAGE_FLOOR)% floor." \
 		|| { echo "Coverage fell below the $(COVERAGE_FLOOR)% floor."; exit 1; }

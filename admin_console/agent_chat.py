@@ -89,10 +89,12 @@ def record_portal_identity(session_id, user_email):
         "user_email": user_email,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    # No journal mode here: the Session KV server sets the store's, WAL or, under the
+    # managed scope's DELETE pin (gVisor), the rollback journal, and a switch from this
+    # one-row write would undo the pin.
     with sqlite3.connect(
         "/var/lib/kube-agents/session/session_kv.db", timeout=5.0
     ) as connection:
-        connection.execute("PRAGMA journal_mode=WAL")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS session_metadata (

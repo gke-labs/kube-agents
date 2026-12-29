@@ -1641,6 +1641,9 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "capacityMetricsEnabled": {
+                  "type": ["boolean", "null"]
+                },
                 "alertExclude": {
                   "type": ["array", "null"],
                   "maxItems": 64,
@@ -1847,6 +1850,15 @@
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 100
+                },
+                "triage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "watcherSubmit": {
+                      "type": "boolean"
+                    }
+                  }
                 },
                 "admission": {
                   "type": "object",

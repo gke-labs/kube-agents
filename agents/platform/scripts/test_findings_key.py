@@ -1,4 +1,4 @@
-"""Tests for findings_key: the two keys derived from the Session KV key, and the three rules of that form."""
+"""Tests for findings_key: the three keys derived from the Session KV key, and the three rules of that form."""
 
 import hashlib
 import hmac
@@ -18,6 +18,7 @@ KEY = "test-session-kv-key"
 # What a derivation with no guard would give for an empty key: a value anyone can compute.
 HMAC_OF_AN_EMPTY_KEY = hmac.new(b"", b"kube-agents-findings-key-v1", hashlib.sha256).hexdigest()
 EVENTS_HMAC_OF_AN_EMPTY_KEY = hmac.new(b"", b"kube-agents-events-key-v1", hashlib.sha256).hexdigest()
+RECORD_INSERT_HMAC_OF_AN_EMPTY_KEY = hmac.new(b"", b"kube-agents-record-insert-key-v1", hashlib.sha256).hexdigest()
 
 
 class DeriveTest(unittest.TestCase):
@@ -119,15 +120,70 @@ class EventsKeyTest(unittest.TestCase):
                     self.assertFalse(findings_key.matches_events(presented, empty))
 
 
+class RecordInsertKeyTest(unittest.TestCase):
+    """The record insert key: the same form as the two other derived keys, under its own label, and never one of them."""
+
+    def test_an_empty_key_gives_no_record_insert_key(self):
+        for empty in ("", "   ", "\t\n", None):
+            with self.subTest(key=empty):
+                self.assertEqual(findings_key.derive_record_insert(empty), "")
+
+    def test_the_key_is_the_hmac_of_the_session_kv_key_under_its_own_label(self):
+        expected = hmac.new(KEY.encode("utf-8"), b"kube-agents-record-insert-key-v1", hashlib.sha256).hexdigest()
+        self.assertEqual(findings_key.derive_record_insert(KEY), expected)
+        self.assertNotIn(findings_key.RECORD_INSERT_LABEL, (findings_key.LABEL, findings_key.EVENTS_LABEL))
+
+    def test_the_record_insert_key_is_no_other_key(self):
+        record_insert = findings_key.derive_record_insert(KEY)
+        self.assertNotIn(KEY, record_insert)
+        self.assertNotIn(record_insert, (findings_key.derive(KEY), findings_key.derive_events(KEY)))
+        self.assertNotEqual(findings_key.derive_record_insert(f" {KEY}\n"), KEY)
+
+    def test_the_two_other_keys_are_unchanged_by_the_record_insert_key(self):
+        """The keys a listener of an earlier release sends are the keys Session KV still derives."""
+        self.assertEqual((findings_key.LABEL, findings_key.EVENTS_LABEL), (b"kube-agents-findings-key-v1", b"kube-agents-events-key-v1"))
+        for derive, label in ((findings_key.derive, findings_key.LABEL), (findings_key.derive_events, findings_key.EVENTS_LABEL)):
+            with self.subTest(label=label):
+                self.assertEqual(derive(KEY), hmac.new(KEY.encode("utf-8"), label, hashlib.sha256).hexdigest())
+
+    def test_the_keys_change_together(self):
+        self.assertNotEqual(findings_key.derive_record_insert(KEY), findings_key.derive_record_insert(KEY + "-rotated"))
+        self.assertEqual(findings_key.derive_record_insert(f"  {KEY}\n"), findings_key.derive_record_insert(KEY))
+
+    def test_only_the_record_insert_key_matches_the_record_insert_key(self):
+        self.assertTrue(findings_key.matches_record_insert(findings_key.derive_record_insert(KEY), KEY))
+        for presented in (
+            KEY,
+            findings_key.derive(KEY),
+            findings_key.derive_events(KEY),
+            findings_key.derive_record_insert(KEY + "-rotated"),
+            findings_key.derive_record_insert(KEY)[:-1],
+            "",
+            "café",
+        ):
+            with self.subTest(presented=presented):
+                self.assertFalse(findings_key.matches_record_insert(presented, KEY))
+        # And the other way: the record insert key is no findings key and no events key.
+        self.assertFalse(findings_key.matches(findings_key.derive_record_insert(KEY), KEY))
+        self.assertFalse(findings_key.matches_events(findings_key.derive_record_insert(KEY), KEY))
+
+    def test_nothing_matches_the_record_insert_key_of_an_empty_session_kv_key(self):
+        for empty in ("", "  ", None):
+            for presented in (RECORD_INSERT_HMAC_OF_AN_EMPTY_KEY, HMAC_OF_AN_EMPTY_KEY, "", "anything"):
+                with self.subTest(key=empty, presented=presented):
+                    self.assertFalse(findings_key.matches_record_insert(presented, empty))
+
+
 class ListenerStartTest(unittest.TestCase):
     """The start form: `findings_key.py <command>` runs the command without the Session KV key."""
 
-    def test_the_listener_environment_has_the_two_keys_and_not_the_session_kv_key(self):
+    def test_the_listener_environment_has_the_three_keys_and_not_the_session_kv_key(self):
         environ = {
             findings_key.SESSION_KV_AUTH_ENV: KEY,
             "PATH": "/bin",
             findings_key.LISTENER_KEY_ENV: "set-by-a-cr",
             findings_key.LISTENER_EVENTS_KEY_ENV: "set-by-a-cr",
+            findings_key.LISTENER_RECORD_INSERT_KEY_ENV: "set-by-a-cr",
         }
         child = findings_key.listener_environment(environ)
         self.assertEqual(
@@ -136,6 +192,7 @@ class ListenerStartTest(unittest.TestCase):
                 "PATH": "/bin",
                 findings_key.LISTENER_KEY_ENV: findings_key.derive(KEY),
                 findings_key.LISTENER_EVENTS_KEY_ENV: findings_key.derive_events(KEY),
+                findings_key.LISTENER_RECORD_INSERT_KEY_ENV: findings_key.derive_record_insert(KEY),
             },
         )
         self.assertNotIn(KEY, child.values())
@@ -144,6 +201,12 @@ class ListenerStartTest(unittest.TestCase):
     def test_the_two_key_names_are_the_listeners(self):
         self.assertEqual(findings_key.LISTENER_EVENTS_KEY_ENV, "FINDINGS_LISTENER_EVENTS_API_KEY")
         self.assertNotEqual(findings_key.LISTENER_EVENTS_KEY_ENV, findings_key.LISTENER_KEY_ENV)
+
+    def test_the_record_insert_key_name_is_the_listeners(self):
+        self.assertEqual(findings_key.LISTENER_RECORD_INSERT_KEY_ENV, "FINDINGS_LISTENER_RECORD_INSERT_API_KEY")
+        self.assertNotIn(
+            findings_key.LISTENER_RECORD_INSERT_KEY_ENV, (findings_key.LISTENER_KEY_ENV, findings_key.LISTENER_EVENTS_KEY_ENV)
+        )
 
     def test_an_empty_session_kv_key_gives_no_listener_environment(self):
         for environ in ({}, {findings_key.SESSION_KV_AUTH_ENV: ""}, {findings_key.SESSION_KV_AUTH_ENV: "  "}):
@@ -172,7 +235,8 @@ class ListenerStartTest(unittest.TestCase):
             "import os, sys; sys.path.insert(0, sys.argv[1]); import findings_key as k; "
             "print(k.SESSION_KV_AUTH_ENV in os.environ, "
             "os.environ.get(k.LISTENER_KEY_ENV) == k.derive(sys.argv[2]), "
-            "os.environ.get(k.LISTENER_EVENTS_KEY_ENV) == k.derive_events(sys.argv[2]), os.environ.get('KEPT'))"
+            "os.environ.get(k.LISTENER_EVENTS_KEY_ENV) == k.derive_events(sys.argv[2]), "
+            "os.environ.get(k.LISTENER_RECORD_INSERT_KEY_ENV) == k.derive_record_insert(sys.argv[2]), os.environ.get('KEPT'))"
         )
         scripts = str(Path(__file__).resolve().parent)
         result = subprocess.run(
@@ -180,7 +244,7 @@ class ListenerStartTest(unittest.TestCase):
             env={**os.environ, findings_key.SESSION_KV_AUTH_ENV: KEY, "KEPT": "kept"},
             capture_output=True, text=True, timeout=60, check=False,
         )
-        self.assertEqual((result.returncode, result.stdout.strip()), (0, "False True True kept"), result.stderr)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "False True True True kept"), result.stderr)
 
     def test_a_real_start_with_an_empty_key_runs_no_command(self):
         scripts = Path(__file__).resolve().parent
