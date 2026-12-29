@@ -27,7 +27,8 @@ type triageIncidentTrigger struct {
 // triageIncidentTriggers are the triggers a thread delivery may name
 // IncidentSourceTriage for: the event watcher's, the drift detector's, and
 // the stall watch's. The stall watch's entry is held for the gateway's
-// stall-watch submitter (source triage), which is not in the tree yet; with
+// stall-watch submitter (source triage), whose publisher is not yet wired to
+// a run's end; with
 // watcherSubmit on, the operator admits triage/stall-watch in
 // A2A_TRIGGER_EVENT_KINDS but renders only event-watcher and drift-detector
 // into A2A_TRIGGER_THREAD_SOURCES today, so the pair passes only once triage
