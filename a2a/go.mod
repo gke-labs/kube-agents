@@ -11,11 +11,8 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	// Held below v2.9: with v2.9.1, TestARealV1CredentialIsRefused (taskcred) fails at its
-	// precondition, because the library refuses the hand-made v1 token. The hold ends when that
-	// test has a v1 token that v2.9 accepts as v1. k8s-operator and kube-proxy stay in step.
-	github.com/nats-io/jwt/v2 v2.8.3
-	github.com/nats-io/nats-server/v2 v2.15.3
+	github.com/nats-io/jwt/v2 v2.9.1
+	github.com/nats-io/nats-server/v2 v2.15.4
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nats-io/nkeys v0.5.1
 	github.com/nats-io/nuid v1.0.1
