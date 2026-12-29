@@ -776,6 +776,8 @@ class HelmHelpersProfileTest(unittest.TestCase):
             {"name": "sa-role-watch", "path": "/opt/kube-agents/scripts/helpers/sa_role_watch.py", "timeoutSeconds": 600},
             {"name": "listing-none-watch", "path": "/opt/kube-agents/scripts/helpers/listing_none_watch.py", "timeoutSeconds": 600},
             {"name": "eod-event-watcher-daily-report", "path": "/opt/kube-agents/scripts/helpers/eod_report_generator.py", "timeoutSeconds": 300},
+            # The stall watch's parent (tests/test_worker_helper_scripts.py holds its copy).
+            {"name": "stall-watch", "path": "/opt/kube-agents/scripts/helpers/stall_watch.py", "timeoutSeconds": 1500},
         ])
         dockerfile = (_REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
         for script in spec["scripts"]:
@@ -955,8 +957,14 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         # that tier on it without scriptsOnly.
         self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["scriptsOnly"], True)
-        # It ships with an empty allowlist.
-        self.assertNotIn("scripts", spec)
+        # Its allowlist is the stall watch's per-cluster child, the same file as
+        # the helpers profile's stall-watch entry (tests/test_worker_helper_scripts.py
+        # holds its copy), within the pod's deadline.
+        self.assertEqual(spec["scripts"], [
+            {"name": "stall-scan", "path": "/opt/kube-agents/scripts/helpers/stall_watch.py", "timeoutSeconds": 600},
+        ])
+        for script in spec["scripts"]:
+            self.assertLessEqual(script["timeoutSeconds"], spec["lifecycle"]["activeDeadlineSeconds"])
         # The cluster target, all required, then the optional start_namespace,
         # in the persona's order and with its required flags: nothing at run
         # time compares the profile's parameters with its persona's.

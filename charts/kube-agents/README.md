@@ -2262,7 +2262,13 @@ detect the listener, so it leaves the row out of its table and says nothing. It 
 Hermes job titles it with (`spec.harness.clusterName`, left out on kind) as
 `cluster_name`; a script run takes the script's default namespace exclusions
 (`kube-system`, `kube-public`, `kube-node-lease`), since
-`EOD_EXCLUDE_NAMESPACES` doesn't reach it. The profile's persona is the `persona-helpers`
+`EOD_EXCLUDE_NAMESPACES` doesn't reach it. `stall-watch`, the stall watch's
+parent (`timeoutSeconds` 1500, the Hermes job's own sweep budget), reads the
+fleet as `stall-scan` children on `helpers-cluster`, one cluster each, and
+keeps its ledger in its run record; no built-in schedule runs it yet. It has
+no broker route of its own (it uses the report store's own-stream rule, the
+delegate socket, and the generic exec on each child's cluster-confined
+credential), so the admission policy pins no path for it. The profile's persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
@@ -2297,9 +2303,11 @@ alone doesn't ensure. Its tiers are
 So the gateway refuses a prompt task sent to it, and no chat session sees it as
 a delegate target. `unattended` is what lets a scheduled run hand it a child,
 and the AgentProfile CRD refuses that tier on `helpers` or `helpers-cluster`
-without `spec.scriptsOnly`. It can't run anything yet: it ships with an empty allowlist. At `read`
-the dispatcher runs only a script child, in Job mode, on a cluster target
-(#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its `concurrency` (10)
+without `spec.scriptsOnly`. Its allowlist is the stall watch's `stall-scan` child
+(`timeoutSeconds` 600, against its 480 s read budget), the same worker-image file as
+the `helpers` profile's `stall-watch` entry; no built-in schedule runs that parent yet.
+At `read` the dispatcher runs only a script child, in Job mode, on a cluster target
+(#8282). As a `scriptsOnly` profile it gets no warm pool. Its `concurrency` (10)
 lets a round of a helper's children run side by side, but the install's
 ceiling binds first: a default install runs at most 3 at a time
 (`platformAgent.harness.tuning.profiles.ceiling` and `childReserve` set that). It doesn't delegate, so a
