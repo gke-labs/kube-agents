@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -2449,6 +2451,95 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             broker._best_effort_track_record(bound, payload, proposal)
         reader.assert_not_called()
         update.assert_called_once_with(mock.ANY, "acme/infra", {"number": 145, "body": "Raise the floor.\n"})
+
+    @contextlib.contextmanager
+    def _recipe_check_file_shape(
+        self, shape: str | None, ref: str, branch: str, *, edit_kind: str = "Deployment"
+    ) -> Any:
+        """As `_recipe_check_reads` with each read succeeding, but the snapshot of the edited file on `ref` is
+        packed again with the file in `shape`.
+
+        `shape` "symlink": the path is a symbolic link. "executable": the file has an executable bit.
+        "oversize": the file is one byte larger than `automerge_edit.MAX_FILE_BYTES`. "not-utf-8": its
+        bytes do not decode. None: the file is packed again as it is.
+        """
+        with self._recipe_check_reads(None, branch, edit_kind=edit_kind):
+            read_snapshot = vcs_broker.VcsBroker.snapshot
+
+            def snapshot(broker: vcs_broker.VcsBroker, payload: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+                snap = read_snapshot(broker, payload, *args, **kwargs)
+                if payload.get("ref") != ref or payload.get("paths") != [self.RECIPE_CHECK_EDITED_PATH]:
+                    return snap
+                with tarfile.open(fileobj=io.BytesIO(base64.b64decode(snap["archiveBase64"]))) as tar:
+                    member = next(m for m in tar.getmembers() if m.isreg())
+                    data = tar.extractfile(member).read()
+                info = tarfile.TarInfo(member.name)
+                info.mode = member.mode
+                if shape == "symlink":
+                    info.type, info.linkname, data = tarfile.SYMTYPE, "other.yaml", b""
+                elif shape == "executable":
+                    info.mode = member.mode | 0o100
+                elif shape == "oversize":
+                    data += b"#" * (vcs_broker.automerge_edit.MAX_FILE_BYTES + 1 - len(data))
+                elif shape == "not-utf-8":
+                    data += b"\xff\n"
+                info.size = len(data)
+                packed = io.BytesIO()
+                with tarfile.open(fileobj=packed, mode="w") as out:
+                    out.addfile(info, io.BytesIO(data))
+                return {**snap, "archiveBase64": base64.b64encode(packed.getvalue()).decode()}
+
+            with mock.patch.object(vcs_broker.VcsBroker, "snapshot", snapshot):
+                yield
+
+    def _the_recipe_check_answer_for_a_file_it_cannot_use(self, number: int, shape: str, why: str) -> None:
+        """On the base and on the head: the file reader names `why`, and the check answers as for a failed read."""
+        branch = f"platform-agent/recipe-check-file-{shape}"
+        self._revocation_proposal(number, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": number}
+        proposal = self.forge.proposals[number]
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": number, "diff": True})["diff"]
+        for ref in ("main", branch):
+            with self.subTest(ref=ref), self._recipe_check_file_shape(shape, ref, branch):
+                self.assertEqual(broker._base_file(payload, ref, self.RECIPE_CHECK_EDITED_PATH), (None, why, ""))
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+                self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_path_is_not_one_regular_file(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(150, "symlink", "not one regular file")
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_file_is_executable(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(151, "executable", "executable")
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_file_is_larger_than_the_limit(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(
+            152, "oversize", f"larger than {vcs_broker.automerge_edit.MAX_FILE_BYTES} bytes"
+        )
+
+    def test_the_recipe_check_answers_as_for_a_failed_read_when_the_file_is_not_utf_8(self) -> None:
+        self._the_recipe_check_answer_for_a_file_it_cannot_use(153, "not-utf-8", "not UTF-8")
+
+    def test_the_recipe_check_answer_does_not_change_for_a_file_it_can_use(self) -> None:
+        """The control of the four tests above: the same repacked snapshot, with the file as it is."""
+        branch = "platform-agent/recipe-check-file-as-it-is"
+        self._revocation_proposal(154, branch)
+        broker = self._make_broker(switch="on")
+        bound = broker._bind({})
+        payload = {"repository": "acme/infra", "number": 154}
+        proposal = self.forge.proposals[154]
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": 154, "diff": True})["diff"]
+        for ref in ("main", branch):
+            with self.subTest(ref=ref, recipe="matches"), self._recipe_check_file_shape(None, ref, branch):
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), ("scale-floor", False))
+                self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), True)
+            with (
+                self.subTest(ref=ref, recipe="no match"),
+                self._recipe_check_file_shape(None, ref, branch, edit_kind="StatefulSet"),
+            ):
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, False))
+                self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), False)
 
     def test_declared_environments_paths_and_multi_project_gke_lookup(self) -> None:
         """Repos using `envs/dev/**` or `apps/*/envs/dev/**` and multi-project `GKE_PROJECTS` fleets resolve cleanly."""
