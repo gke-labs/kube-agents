@@ -58,12 +58,14 @@ const (
 )
 
 // profilePinChecks is each profile the operator can check, by name: the profile's pin
-// failures for a row, each prefixed with the pin it names. A profile the document names that
+// failures for a row, each prefixed with the pin it names. The zero row asks for the
+// profile as a whole (profilePinVerdict), with no row's script to check. A profile the document names that
 // isn't here is withheld loudly ("the operator has no pin checks for it"), and a key in the
 // document the operator doesn't know of is otherwise ignored, so a newer chart's extra
 // profile doesn't break an older operator in a rollback.
 var profilePinChecks = map[string]func(entry json.RawMessage, profile *agentv1alpha1.AgentProfile, row builtinSchedule) ([]string, error){
-	helpersProfileName: helpersPinFailures,
+	helpersProfileName:    helpersPinFailures,
+	fleetAuditProfileName: fleetAuditPinFailures,
 }
 
 // pinRowRequirements is each gated row's own requirement, outside its profile's pins: a
@@ -98,24 +100,13 @@ func readProfilePins() (doc map[string]json.RawMessage, set bool, err error) {
 // pinVerdict is the pure verdict on a gated row against the live profile it names, given
 // the pin document: pass, or each reason it fails, named by pin. No client, env or clock, so
 // the tests drive it table by table. In order:
-//   - the document names the profile ("no pins configured for profile X" otherwise: the
-//     document exists but doesn't cover it, so it fails closed, loudly);
-//   - the operator has checks for that profile;
-//   - the profile passes them (each failure named with its pin's prefix);
+//   - the profile's pins (profilePinFailures, the steps profilePinVerdict takes for the
+//     profile as a whole), for this row;
 //   - the row's own requirement (pinRowRequirements).
 func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProfile, row builtinSchedule) (bool, []string) {
-	name := row.Spec.ProfileRef.Name
-	entry, ok := doc[name]
-	if !ok || len(entry) == 0 || string(entry) == "null" {
-		return false, []string{"no pins configured for profile " + name}
-	}
-	check, ok := profilePinChecks[name]
-	if !ok {
-		return false, []string{"the operator has no pin checks for profile " + name}
-	}
-	failed, err := check(entry, profile, row)
-	if err != nil {
-		return false, []string{fmt.Sprintf("the pins for profile %s are malformed: %v", name, err)}
+	failed, final := profilePinFailures(doc, row.Spec.ProfileRef.Name, profile, row)
+	if final {
+		return false, failed
 	}
 	if req, ok := pinRowRequirements[row.Name]; ok {
 		if why := req(row); why != "" {
@@ -123,6 +114,39 @@ func pinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProf
 		}
 	}
 	return len(failed) == 0, failed
+}
+
+// profilePinVerdict is the pure verdict on the live profile as a whole, with no row: pass,
+// or each reason it fails, named by pin. It takes pinVerdict's steps with the zero row, so
+// no row's script or requirement is checked.
+func profilePinVerdict(doc map[string]json.RawMessage, profile *agentv1alpha1.AgentProfile) (bool, []string) {
+	failed, _ := profilePinFailures(doc, profile.Name, profile, builtinSchedule{})
+	return len(failed) == 0, failed
+}
+
+// profilePinFailures is each pin the profile named name fails for row (the zero row: the
+// profile as a whole), given the pin document. In order:
+//   - the document names the profile ("no pins configured for profile X" otherwise: the
+//     document exists but doesn't cover it, so it fails closed, loudly);
+//   - the operator has checks for that profile;
+//   - the profile passes them (each failure named with its pin's prefix).
+//
+// final is a failure before the profile's own pins: the document or the checks, so no more
+// is checked.
+func profilePinFailures(doc map[string]json.RawMessage, name string, profile *agentv1alpha1.AgentProfile, row builtinSchedule) (failed []string, final bool) {
+	entry, ok := doc[name]
+	if !ok || len(entry) == 0 || string(entry) == "null" {
+		return []string{"no pins configured for profile " + name}, true
+	}
+	check, ok := profilePinChecks[name]
+	if !ok {
+		return []string{"the operator has no pin checks for profile " + name}, true
+	}
+	failed, err := check(entry, profile, row)
+	if err != nil {
+		return []string{fmt.Sprintf("the pins for profile %s are malformed: %v", name, err)}, true
+	}
+	return failed, false
 }
 
 // helpersPins is the helpers profile's entry in the pin document, as the chart writes it:
@@ -143,7 +167,9 @@ type helpersPins struct {
 	ScriptPaths map[string]string `json:"scriptPaths"`
 }
 
-// helpersPinFailures is each helpers pin the profile fails for row, named: the admission
+// helpersPinFailures is each helpers pin the profile fails for row, named (for the zero row,
+// the profile as a whole: every pinned script entry it lists, and not whether the chart
+// ships it, since the admission policy pins a hand-made helpers profile too): the admission
 // policy rendering (every gated helpers row's script reaches broker routes that trust the
 // profile, so it renders only where the policy pins it too), the row's script entry and its
 // pinned path, scriptsOnly, tools, and the persona and harness images.
@@ -156,7 +182,8 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 		return nil, fmt.Errorf("not the {admissionPolicy, profileShips, images: {harness, persona}, scriptsOnly, tools: \"none\", scriptPaths} the chart writes")
 	}
 	var failed []string
-	if !*pins.ProfileShips {
+	wholeProfile := row.Name == ""
+	if !*pins.ProfileShips && !wholeProfile {
 		failed = append(failed, "profile-not-shipped: the chart doesn't ship the helpers profile, so this one isn't the chart's")
 	}
 	if !*pins.AdmissionPolicy {
@@ -165,6 +192,15 @@ func helpersPinFailures(entry json.RawMessage, profile *agentv1alpha1.AgentProfi
 	script := row.Spec.Script
 	want, pinned := pins.ScriptPaths[script]
 	switch {
+	case wholeProfile:
+		// The profile as a whole: each script entry with a pinned name has its pinned
+		// path, as the admission policy's rule has it. One the profile doesn't list is
+		// no failure: nothing runs it.
+		for _, s := range profile.Spec.Scripts {
+			if want, pinned := pins.ScriptPaths[s.Name]; pinned && s.Path != want {
+				failed = append(failed, fmt.Sprintf("scriptPaths.%s: its path is %q, not %q", s.Name, truncateForCondition(s.Path, pinValueCap), want))
+			}
+		}
 	case script == "":
 		failed = append(failed, "scriptPaths: the row runs no script")
 	case !pinned:
