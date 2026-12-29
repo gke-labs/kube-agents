@@ -1349,8 +1349,9 @@ type TuningSpec struct {
 	// SessionRouteRefused) or its width can't be read, and the next reading
 	// after TASKS is widened engages it; an install already on the session
 	// route keeps it, fitted, including one with no cap stored whose live
-	// gateway renders it (one from 0.35 to 0.38, before the cap), once the
-	// chart's crds/ is applied. On an existing install, until the operator
+	// gateway renders it (one from 0.35 to 0.38, before the cap, or one an
+	// earlier release rendered there while it waited), once the chart's
+	// crds/ is applied. On an existing install, until the operator
 	// has read the bus's width once, the provision Job waits. On the session route the session
 	// pods also get the read-only cluster view by default; the operator's
 	// A2A_SESSION_CLUSTER_VIEW overrides it ("false" keeps it off). On
@@ -3630,7 +3631,8 @@ type AgentStatus struct {
 	// follows maxSessions. 0 means not one session fits, and plain
 	// conversations go to `platform`. An install not on the session route
 	// yet stores none while TASKS is narrower than maxSessions needs: the
-	// switch is refused and it stays on `platform`. Read off the bus's monitoring
+	// switch is refused and it stays on `platform` (a hold for a CRD that
+	// prunes this field counts as on the route). Read off the bus's monitoring
 	// endpoint, at most every five minutes once set; a pass that cannot read
 	// it keeps the value here. Written only where
 	// spec.harness.tuning.defaultRoute is `session`, and not before the

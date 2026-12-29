@@ -662,8 +662,10 @@ precondition never takes a live route away. See
 That includes an install with no cap stored whose live gateway renders the session route, such as one
 from 0.35 to 0.38, before the cap. While its width can't be read, it stays on the session route at
 `maxSessions` (`WaitingOnBusWidthOnSessionRoute`), and the provision Job waits. Under a CRD older
-than the operator, any install is held on `platform` (`StatusFieldPruned`). Once the chart's `crds/`
-is applied, one that was on the session route is fitted and goes back to it.
+than the operator, an install whose cap would be stored is held on `platform` once its width is read
+(`StatusFieldPruned`). Once the chart's `crds/` is applied, a held install is fitted as one on the
+session route, never refused, as releases before this check did. That includes a held install
+whose `TASKS` is narrow.
 
 On an install whose default route is `session`, the [`ClusterProfileAvailable`](#status) condition
 says whether a session can delegate a task for one cluster to the `cluster` AgentProfile. The chart

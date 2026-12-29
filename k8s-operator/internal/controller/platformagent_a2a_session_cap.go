@@ -106,7 +106,7 @@ import (
 // platform with SessionCapFitted saying why (sessionCapPrunedReason). The
 // condition is the record: it survives a restart, and the route reads it.
 // The reprobe after the CRD is updated fits the install as on the session
-// route (a2aSessionOnRouteWithoutCap), as main does.
+// route (a2aSessionOnRouteWithoutCap), as releases before #8095 did.
 // Every sessionCapPrunedReprobe a pass writes the fitted cap again, keeping
 // platform for that pass's render; only an echo that keeps the cap engages
 // the session route. A pass that can't read the bus doesn't probe, so it
@@ -727,7 +727,7 @@ func (r *PlatformAgentReconciler) a2aGatewayOnSessionRoute(ctx context.Context, 
 // cap (sessionCapPrunedReason). That hold begins only on a pass whose fit
 // stores a cap, which a refused switch never does, so it marks an install on
 // the route or a wide switch, which engages at maxSessions anyway; any
-// release's hold reads the same, as main does.
+// release's hold reads the same, as releases before #8095 read it.
 func (r *PlatformAgentReconciler) a2aSessionOnRouteWithoutCap(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
 	if agent.Status.EffectiveSessionCap != nil || a2aSessionRouteRefused(agent) {
 		return false, nil

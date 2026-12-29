@@ -1443,8 +1443,8 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 	// route (or a wide switch): it begins only on a pass whose fit stores a
 	// cap, which a refused switch never does, and every released operator
 	// before this one wrote it only for an install main keeps on the session
-	// route. So its probe fits it as on the route, as main does.
-	t.Run("a probe whose follow-up write fails leaves the fitted cap, which engages as on main", func(t *testing.T) {
+	// route. So its probe fits it as on the route, as releases before #8095 did.
+	t.Run("a probe whose follow-up write fails leaves the fitted cap, which engages as before the check", func(t *testing.T) {
 		agent := sessionRouteTestAgent()
 		setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
 		meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapPrunedReason, sessionCapPrunedMessage))
@@ -1532,7 +1532,7 @@ func fromBeforeTheCapRig(t *testing.T, gatewayRoute string, getFails bool, strea
 }
 
 // An install on the session route from before the cap (0.35 to 0.38, no cap
-// stored) keeps the route at upgrade, as main does: fitted on a narrow TASKS,
+// stored) keeps the route at upgrade, as releases before #8095 did: fitted on a narrow TASKS,
 // session at maxSessions while the width can't be read, and maxSessions on a
 // bus answering without TASKS. Only no room for one session sends it to
 // platform, as for any install on the route. The switch from platform is
@@ -1730,8 +1730,8 @@ func TestTheProvisionJobWaitsForTheWidthOfAnInstallOnTheRoute(t *testing.T) {
 }
 
 // An install on the session route from before the cap whose upgrade meets a
-// CRD that prunes the cap is held on platform, as on main, and once the CRD
-// is updated the reprobe fits it as on the route, as main does, rather than
+// CRD that prunes the cap is held on platform, as before #8095, and once the
+// CRD is updated the reprobe fits it as on the route, as before, rather than
 // refusing it as a switch: the hold marks it as on the route, though the
 // hold's own render put the gateway on platform.
 func TestAPrunedHoldRemembersAnInstallOnTheSessionRoute(t *testing.T) {
