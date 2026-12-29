@@ -4995,6 +4995,49 @@ class RunRecord(ResolvedScope):
         self.assertNotIn("its child failed where it resumed", out)
         self.assertFalse(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
 
+    def test_a_cut_child_that_read_no_namespace_counts_as_no_progress(self):
+        # From the top: cut on its first namespace, so it names "api" and read nothing.
+        answers = self.quiet()
+        answers[self.c] = self.cut_part(self.c, [], ["api", "web", "zoo"], "api")
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, answers)
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "api"})
+        self.assertIn("no progress in `proj/c` (us-central1), cut where it started (#11242)", out)
+        # After a deleted start: sent "charlie-1", resumed at "delta", cut there before reading it.
+        answers[self.c] = self.cut_part(self.c, [], ["alpha", "delta", "echo"], "delta")
+        store = FakeHelperState(self.resume_state({self.c: "charlie-1"}))
+        out, client, _ = self.run_script(store, answers)
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "charlie-1")
+        self.assertIn("no progress in `proj/c` (us-central1), cut where it started (#11242)", out)
+        # A cut that read a namespace past its start made progress.
+        answers[self.c] = self.cut_part(self.c, ["delta"], ["alpha", "delta", "echo"], "echo")
+        store = FakeHelperState(self.resume_state({self.c: "charlie-1"}))
+        out, _, _ = self.run_script(store, answers)
+        self.assertNotIn("no progress in", out)
+
+    def test_a_namespace_timeout_in_a_child_never_resets_the_cluster_to_the_top(self):
+        # The child read "web", then "zoo" timed out with budget left: it skipped the
+        # rest, neither cut nor failed, with a cluster-level unreadable entry.
+        skipped = {stall_watch.scope_key(self.c): "namespace zoo timed out after 300s; the cluster's remaining namespaces were skipped this tick"}
+        answers = self.quiet()
+        answers[self.c] = ("completed", listed_part_text(self.c, ["web"], ["api", "web", "zoo"], unreadable=skipped))
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        out, client, _ = self.run_script(store, answers)
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web")
+        save = store.saves[-1]["state"]
+        self.assertEqual(save[stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"}, "the entry stays: the cluster wasn't read to the end")
+        self.assertTrue(save[stall_watch.BUDGET_EXHAUSTED_KEY], "the cluster is still mid-pass")
+        self.assertIn("1 cluster resumes part-way", out)
+        self.assertNotIn("read from where it resumed", out)
+        _, client, _ = self.run_script(store.then(), self.quiet(), now="2026-10-02T13:30:00+00:00")
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web", "the next child resumes there, not at the top")
+        # From the top, with no entry, there is nothing to keep, as before; the flag stays up.
+        store = FakeHelperState()
+        answers[self.c] = ("completed", listed_part_text(self.c, ["api"], ["api", "web", "zoo"], unreadable=skipped))
+        self.run_script(store, answers)
+        self.assertEqual(store.saves[-1]["state"][stall_watch.CLUSTER_RESUME_KEY], {})
+        self.assertTrue(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
+
     def test_a_vouched_gone_cluster_loses_its_entry_and_a_cut_window_prunes_nothing(self):
         gone = cid("gone")
         answers = self.quiet()

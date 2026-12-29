@@ -422,6 +422,8 @@ BUDGET_SCOPE = "sweep budget"
 #: from where the last tick stopped, so every scope is reached in turn and the
 #: remainder is reported, not lost.
 TICK_BUDGET_SECONDS = 1500
+#: How many no-progress clusters the coverage line names before "and N more".
+NO_PROGRESS_NAMED = 3
 #: Ledger key for where an exhausted sweep stopped: the cluster and namespace
 #: the next tick starts from.
 CURSOR_KEY = "cursor"
@@ -1932,13 +1934,17 @@ class Sweep:
         stopped only its cluster, so the clusters after it were read. The cut
         cluster's next child starts at the namespace it stopped at
         (cluster_resume), and a cluster read to the end starts at its first
-        namespace again. A cut that read nothing names no namespace and keeps
-        the entry, as a failed or unstarted cluster does. The fleet still was
-        not read whole while any cluster is unstarted or cut, or was read to
-        the end from a resume point past its first namespace: that run did not
-        read the namespaces before it, so the flag stays up until a run reads
-        the cluster from the top."""
+        namespace again. A cut with no namespace keeps the entry, as a failed
+        or unstarted cluster does; a cut that read no namespace, whatever it
+        names, made no progress. A child that stopped early on a namespace's
+        timeout (a cluster-level unreadable entry, not cut and not failed)
+        read the cluster part-way, not to the end: its entry stays. The fleet
+        still was not read whole while any cluster is unstarted, cut or
+        stopped early, or was read to the end from a resume point past its
+        first namespace: that run did not read the namespaces before it, so
+        the flag stays up until a run reads the cluster from the top."""
         self.resume_cut, self.no_progress, self.resumed, self.failed_resume = [], [], [], []
+        self.stopped_early: list[str] = []
         for part in parts:
             if not part.started:
                 if self.cursor is None:
@@ -1948,7 +1954,7 @@ class Sweep:
                     self.cluster_resume[part.cid] = part.cut_namespace
                 if part.cid in self.cluster_resume:
                     self.resume_cut.append(part.cid)
-                if part.cut_namespace is None or part.cut_namespace == part.start_namespace:
+                if part.cut_namespace is None or part.cut_namespace == part.start_namespace or not part.read_scopes:
                     self.no_progress.append(part.cid)
             elif part.failed:
                 # A child sent a start (child_task sends one exactly when the
@@ -1956,11 +1962,20 @@ class Sweep:
                 # cluster is still mid-pass, and this run moved it no further.
                 if part.cid in self.cluster_resume:
                     self.failed_resume.append(part.cid)
+            elif scope_key(part.cid) in part.unreadable:
+                # Stopped early: a namespace's read timed out with budget left,
+                # and the child skipped the rest of the cluster this run. Not
+                # read to the end, so the entry stays and the cluster resumes
+                # where it was.
+                self.stopped_early.append(part.cid)
+                if part.cid in self.cluster_resume:
+                    self.resume_cut.append(part.cid)
             else:
                 self.cluster_resume.pop(part.cid, None)
                 if resumed_past_namespaces(part):
                     self.resumed.append(part.cid)
         self.budget_exhausted = (self.cursor is not None or bool(self.resumed) or bool(self.failed_resume)
+                                 or bool(self.stopped_early)
                                  or any(p.started and p.cut for p in parts))
         if self.budget_exhausted:
             self.unreadable[BUDGET_SCOPE] = self.coverage_text()
@@ -2015,9 +2030,6 @@ class Sweep:
             f"the rest were not read this tick; the next tick resumes at {resume}{cut}"
         )
 
-
-#: How many no-progress clusters the coverage line names before "and N more".
-NO_PROGRESS_NAMED = 3
 
 
 def resumed_past_namespaces(part: "ClusterPart") -> bool:
