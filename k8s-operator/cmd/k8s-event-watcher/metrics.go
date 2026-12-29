@@ -166,6 +166,11 @@ type metrics struct {
 	// families are collected from the same state.
 	watchSetReady prometheus.Gauge
 	watchSetMu    sync.RWMutex
+	// cccPolls and cccAlerts report the ComputeClass capacity-metrics poll
+	// loop (cccwatch.go): per-project Cloud Monitoring poll batch outcomes and
+	// per-cluster detection/suppression outcomes.
+	cccPolls  *prometheus.CounterVec
+	cccAlerts *prometheus.CounterVec
 }
 
 // newMetrics instantiates and registers all watcher metrics using a custom registry.
@@ -331,6 +336,14 @@ func newMetrics() *metrics {
 			Name: "k8s_event_watcher_fleet_shape_clusters",
 			Help: "Clusters in the last fleet-shape probe by outcome: counted (every read answered; in the totals) or failed (a describe or a list failed or timed out; left out of the totals, so a failed count above 0 means the totals are partial). counted=0 and failed=0 is no probe finished yet.",
 		}, []string{"outcome"}),
+		cccPolls: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "k8s_event_watcher_ccc_polls_total",
+			Help: "Total Cloud Monitoring ComputeClass pending-pod poll batches, labeled by project and outcome: ok, truncated, 404_unsupported, 403_iam, 403_policy, 429_quota, skipped_no_identity, or error.",
+		}, []string{"project", "outcome"}),
+		cccAlerts: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "k8s_event_watcher_ccc_alerts_total",
+			Help: "Total ComputeClass stockout detection outcomes, labeled by cluster, project, location, and outcome (metrics-only: detected_dry_run and cleared_dry_run count once per open episode per watcher process, using an in-memory marker kept separate from persisted alert state so upgrading to live alerting still alerts on already-stuck classes and cleared_dry_run never exceeds detected_dry_run across restarts; matching an alert-exclude rule ends active tracking without emitting cleared_dry_run, including if the class recovers while excluded, and removing the rule while still stuck counts a new detected_dry_run once the threshold is met again; suppressed_excluded, suppressed_cooldown, and suppressed_cap count per poll while the condition persists; alert submission is wired separately).",
+		}, []string{"cluster", "project", "location", "outcome"}),
 	}
 	m.processStart.Set(processStartSeconds(time.Now()))
 	// Seeded to 0 from the first scrape so a reader sees an unready startup
@@ -369,6 +382,8 @@ func newMetrics() *metrics {
 		m.fleetShapeClusters,
 		m.alertExcludeRules,
 		m.alertExcludeRefused,
+		m.cccPolls,
+		m.cccAlerts,
 	)
 	return m
 }

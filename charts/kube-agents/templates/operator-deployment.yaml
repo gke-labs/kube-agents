@@ -248,7 +248,7 @@ spec:
                    same defines the kube-agents-helpers-script-paths admission
                    policy renders its pins from, and admissionPolicy true only
                    where that policy ships; the operator checks the live profile
-                   against it before it renders sa-role-watch-canary (#9905).
+                   against it before it renders sa-role-watch-canary and listing-none-watch-canary (#9905).
                    Rendered always: an operator that finds it unset withholds
                    gated rows. operator.extraEnv may not name it, nor the
                    variable it replaced (HELPERS_PROFILE_IMAGE_REPOSITORIES): an

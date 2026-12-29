@@ -50,6 +50,11 @@ readonly CERT_MANAGER_VARIABLES_TF=terraform/examples/full-install/variables.tf
 readonly CERT_MANAGER_TFVARS_EXAMPLE=terraform/examples/full-install/terraform.tfvars.example
 # The inventory names every cert-manager image with this prefix.
 readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
+# Integration manifest ${VAR} overrides for development-only example images
+# built locally rather than published as release images (not in images.json,
+# so `make mirror-images` never mirrors them). Section 5 still rejects literal
+# image references in those manifests so callers always supply their own image.
+readonly LOCAL_INTEGRATION_OVERRIDES="REPLAY_IMAGE"
 
 # The origins whose entries must pin a tag and a digest together (check 0b),
 # separated by spaces, and the form of that pin: a tag, then the sha256 digest
@@ -875,8 +880,9 @@ done <<<"$example_refs"
 # 5. The kustomize integrations. `make deploy-litellm`, `deploy-github`,
 #    `deploy-hindsight` and `deploy-inference-replay` apply these directly, so
 #    the chart render in check 3 never sees them and neither does check 4.
-#    Every image here has to come from a variable the inventory owns: a literal
-#    reference is un-mirrorable — no deploy target can redirect it and
+#    Every image here has to come from a variable the inventory owns (or an
+#    explicitly listed local-only example override in LOCAL_INTEGRATION_OVERRIDES):
+#    a literal reference is un-mirrorable — no deploy target can redirect it and
 #    `make mirror-images` was never told to copy it — so an approved-registry
 #    install pulls it from a public registry after the install reported success.
 #
@@ -899,6 +905,9 @@ while IFS=$'\t' read -r file line image; do
   '${'*'}')
     var="${image#\$\{}"
     var="${var%\}}"
+    case " $LOCAL_INTEGRATION_OVERRIDES " in
+    *" $var "*) continue ;;
+    esac
     grep -qxF "$var" <<<"$overrides" ||
       fail "${file}:${line} substitutes \$$var, which is not the 'override' of any entry in $INVENTORY — nothing resolves it from the inventory, so a mirrored install cannot redirect it."
     ;;

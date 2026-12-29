@@ -4226,6 +4226,13 @@ spec:
                           maxItems: 64
                           type: array
                           x-kubernetes-list-type: atomic
+                        capacityMetricsEnabled:
+                          description:
+                            CapacityMetricsEnabled opts into polling Cloud
+                            Monitoring for sustained GKE ComputeClass unable_to_provision
+                            pending-pod metrics through the credential proxy's Monitoring
+                            route.
+                          type: boolean
                         enabled:
                           default: true
                           description:
