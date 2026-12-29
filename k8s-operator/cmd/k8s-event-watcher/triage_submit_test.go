@@ -346,6 +346,34 @@ func TestRepeatedGateFailuresOpenTheBreakerThoughEveryCreateSucceeds(t *testing.
 	}
 }
 
+func TestTheBreakersCloseClearsTheGatesFailures(t *testing.T) {
+	// A hold the gate opened ends with the gate's count at zero, so one more
+	// gate failure after the cooldown does not reopen it.
+	store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: func() (int, string) {
+		return 503, `{"detail":{"reason":"failed"}}`
+	}}
+	d := newGateDispatcher(t, store, &replyBus{}, "")
+	now := time.Now()
+	d.injector.breaker.now = func() time.Time { return now }
+	ev := crashEvent("u1")
+	for i := 0; i < sessionBreakerThreshold; i++ {
+		ev.LastSeen = ev.LastSeen.Add(time.Second)
+		d.Dispatch(context.Background(), ev)
+	}
+	if _, held := d.injector.SessionCreatesSuppressedUntil(); !held {
+		t.Fatalf("breaker closed after %d gate failures", sessionBreakerThreshold)
+	}
+	now = now.Add(sessionBreakerMaxCooldown + time.Second)
+	ev.LastSeen = ev.LastSeen.Add(time.Second)
+	d.Dispatch(context.Background(), ev) // closes the hold, then fails at the gate once
+	if _, held := d.injector.SessionCreatesSuppressedUntil(); held {
+		t.Errorf("one gate failure after the hold ended reopened the breaker")
+	}
+	if got := d.injector.breaker.gateFailures; got != 1 {
+		t.Errorf("gate failures %d after the close and one failure, want 1", got)
+	}
+}
+
 func TestAGateDecisionClearsTheGatesFailures(t *testing.T) {
 	answers := []struct {
 		status int
