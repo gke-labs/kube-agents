@@ -22,6 +22,7 @@ route columns the store adds (``session_kv_server.py``), so the SQL is what the 
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import tomllib
@@ -89,6 +90,13 @@ def _row(
             "VALUES (?, 'w', ?, 'BackOff', 'warning', ?, 'k8s-evt-1', ?, ?, ?)",
             (namespace, uid, notified, route, task, created_at),
         )
+
+
+@pytest.fixture(autouse=True)
+def _no_host_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The read prefers SESSION_KV_DB_PATH over its argument, as in the pod; a host value must
+    # not stand in for each test's own store.
+    monkeypatch.delenv("SESSION_KV_DB_PATH", raising=False)
 
 
 @pytest.fixture
@@ -360,37 +368,88 @@ def test_an_unreadable_pod_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _verifier()._check(5)[0] == "error"
 
 
-def test_read_switch_reads_the_watchers_container(
+def _deployment(container: dict[str, Any], *, init: bool = True) -> dict[str, Any]:
+    # The operator renders agent-api-auth as a native sidecar, under initContainers.
+    key = "initContainers" if init else "containers"
+    return {
+        "spec": {
+            "template": {
+                "spec": {
+                    key: [{"name": "other"}, {"name": "agent-api-auth", **container}],
+                    **({"containers": [{"name": "platform-agent"}]} if init else {}),
+                }
+            }
+        }
+    }
+
+
+def test_read_switch_reads_the_watchers_init_sidecar(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[list[str]] = []
+    dep = _deployment({"env": [{"name": "TRIAGE_SUBMIT", "value": "true"}]})
 
     def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(dep), stderr="")
 
     monkeypatch.setattr(triage_starts.subprocess, "run", fake_run)
     monkeypatch.setenv("AGENT_CLUSTER_CONTEXT", "ctx")
     assert triage_route.read_switch(5) == "true"
     cmd = seen[0]
     assert cmd[:3] == ["kubectl", "get", "deployment/platform-agent-gateway"]
-    assert 'name=="agent-api-auth"' in " ".join(
-        cmd
-    ) and 'name=="TRIAGE_SUBMIT"' in " ".join(cmd)
+    assert "json" in cmd
     assert cmd[-2:] == ["--context", "ctx"]
 
 
-def test_read_switch_reports_an_indirect_setting(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("container", "init", "want"),
+    [
+        ({"env": [{"name": "TRIAGE_SUBMIT", "value": "true"}]}, True, "true"),
+        ({"env": [{"name": "TRIAGE_SUBMIT", "value": "true"}]}, False, "true"),
+        ({"env": [{"name": "TRIAGE_SUBMIT", "value": "false"}]}, True, "false"),
+        ({"env": [{"name": "OTHER", "value": "x"}]}, True, ""),
+        ({}, True, ""),
+        (
+            {"env": [{"name": "TRIAGE_SUBMIT", "valueFrom": {"configMapKeyRef": {}}}]},
+            True,
+            triage_route.SWITCH_INDIRECT,
+        ),
+        (
+            {"envFrom": [{"configMapRef": {"name": "c"}}]},
+            True,
+            triage_route.SWITCH_INDIRECT,
+        ),
+        (
+            {
+                "env": [{"name": "TRIAGE_SUBMIT", "value": "true"}],
+                "envFrom": [{"configMapRef": {"name": "c"}}],
+            },
+            True,
+            "true",
+        ),
+    ],
+)
+def test_switch_value_reads_the_watchers_entry(
+    container: dict[str, Any], init: bool, want: str
 ) -> None:
+    assert triage_route.switch_value(_deployment(container, init=init)) == want
+
+
+def test_a_deployment_without_the_watchers_container_reads_unset() -> None:
+    dep = {"spec": {"template": {"spec": {"containers": [{"name": "platform-agent"}]}}}}
+    assert triage_route.switch_value(dep) == ""
+
+
+def test_an_unparseable_deployment_is_unread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         triage_starts.subprocess,
         "run",
         lambda cmd, **kw: subprocess.CompletedProcess(
-            cmd, 0, stdout='\n{"configMapKeyRef":{}}', stderr=""
+            cmd, 0, stdout="not json", stderr=""
         ),
     )
-    assert triage_route.read_switch(5) == triage_route.SWITCH_INDIRECT
+    assert triage_route.read_switch(5) is None
 
 
 def test_the_verifier_is_published_as_an_entry_point() -> None:

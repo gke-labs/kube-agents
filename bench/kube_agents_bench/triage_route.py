@@ -127,12 +127,9 @@ print(sentinel + json.dumps(out))
 
 def read_switch(timeout: float) -> str | None:
     """``TRIAGE_SUBMIT`` as the gateway Deployment's spec sets it on the watcher's container:
-    its value (``""`` when unset), ``SWITCH_INDIRECT`` when set through ``valueFrom`` or any
-    ``envFrom``, which the spec does not resolve, or ``None`` if the spec could not be read."""
+    its value (``""`` when unset), ``SWITCH_INDIRECT`` when only ``valueFrom`` or an ``envFrom``
+    could set it, which the spec does not resolve, or ``None`` if the spec could not be read."""
     deployment = os.environ.get("AGENT_DEPLOYMENT", DEFAULT_AGENT_DEPLOYMENT)
-    container = f'.spec.template.spec.containers[?(@.name=="{WATCHER_CONTAINER}")]'
-    entry = f'{container}.env[?(@.name=="{SWITCH_ENV}")]'
-    jsonpath = f'{{{entry}.value}}{{"\\n"}}{{{entry}.valueFrom}}{{{container}.envFrom}}'
     proc = _kubectl(
         [
             "kubectl",
@@ -141,16 +138,40 @@ def read_switch(timeout: float) -> str | None:
             "-n",
             os.environ.get("AGENT_NAMESPACE", DEFAULT_AGENT_NAMESPACE),
             "-o",
-            f"jsonpath={jsonpath}",
+            "json",
         ],
         timeout,
     )
-    if proc is None:
+    if proc is None or proc.returncode != 0:
         return None
-    if proc.returncode != 0:
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError:
         return None
-    value, _, indirect = proc.stdout.partition("\n")
-    return SWITCH_INDIRECT if indirect.strip() else value
+    if not isinstance(doc, dict):
+        return None
+    return switch_value(doc)
+
+
+def switch_value(deployment: dict[str, Any]) -> str:
+    """``TRIAGE_SUBMIT`` on the watcher's container in a Deployment, as ``read_switch`` returns it.
+
+    The operator renders ``agent-api-auth`` as a native sidecar, under ``initContainers``; both
+    lists are searched. A literal ``env`` entry wins over ``envFrom``, as in Kubernetes."""
+    spec = ((deployment.get("spec") or {}).get("template") or {}).get("spec") or {}
+    container: dict[str, Any] = {}
+    for c in [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]:
+        if isinstance(c, dict) and c.get("name") == WATCHER_CONTAINER:
+            container = c
+            break
+    for entry in container.get("env") or []:
+        if isinstance(entry, dict) and entry.get("name") == SWITCH_ENV:
+            if "value" in entry:
+                return str(entry.get("value") or "")
+            return SWITCH_INDIRECT
+    if container.get("envFrom"):
+        return SWITCH_INDIRECT
+    return ""
 
 
 def read_namespace_created(namespace: str, timeout: float) -> str | None:
