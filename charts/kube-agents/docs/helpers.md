@@ -141,7 +141,21 @@ weekday recap routes only with those variables, and the operator renders
 sa-role-watch-canary, listing-none-watch-canary and
 eod-event-watcher-daily-report-canary only where that
 admissionPolicy is true, so none of them is on where the profile they trust
-isn't pinned.
+isn't pinned. The operator also passes those variables to the broker only
+while the policy is in force (kube-agents.profilePins).
+```
+
+## kube-agents.fleetAuditPinShips
+
+_before the define, above:_ `{{- define "kube-agents.fleetAuditPinShips" -}}`
+
+```text
+"true" when the release renders the kube-agents-fleet-audit-shape admission
+policy (admissionPolicy.enabled, on Kubernetes >= 1.30), else "". The policy
+template renders under it, and the fleet-audit entry of kube-agents.profilePins
+takes its admissionPolicy from it. While that is true and the policy is not in
+force, the operator renders the built-in schedules on the fleet-audit profile
+suspended and runs no AgentSchedule on the profile.
 ```
 
 ## kube-agents.helpersScriptPaths
@@ -201,8 +215,8 @@ _before the define, above:_ `{{- define "kube-agents.profilePins" -}}`
 The pins of the profiles gated built-in rows run on, as one compact JSON object
 keyed by profile name: operator-deployment.yaml sets it, always, as the
 operator's KUBE_AGENTS_PROFILE_PINS (it replaced HELPERS_PROFILE_IMAGE_REPOSITORIES).
-Two entries, each present always: "helpers" (the admission policy can pin a
-hand-made helpers profile even where the chart ships none) and
+Three entries, each present always: "helpers" (the admission policy can pin a
+hand-made helpers profile even where the chart ships none), "fleet-audit" and
 "fleet-audit-project". The helpers entry:
   admissionPolicy  true where kube-agents.helpersScriptPinShips holds, else false
   profileShips     true where kube-agents.helpersProfileShips holds, else false
@@ -221,7 +235,24 @@ bus topics or ServiceAccount, tiers read and unattended) are the policy's own
 rules and take no value from the chart, so the operator holds them.
 The operator withholds a gated row whose profile has no entry, or whose entry's
 admissionPolicy or profileShips is false, or whose live profile doesn't match the
-entry.
+entry. While the helpers entry's admissionPolicy is true, the operator passes the
+broker's helper route switches, and runs AgentSchedules on the helpers profile,
+only while the kube-agents-helpers-script-paths policy is in force; with no
+document at all, a malformed one or no helpers entry, it passes no switch and
+runs none. Where admissionPolicy is false it passes no switch, and runs those
+schedules as it would without the policy unless spec.deployment.env sets a
+switch.
+"fleet-audit", present always, whether or not profiles.fleetAudit.enabled (its
+admission policy renders either way, and pins a hand-made fleet-audit profile):
+  admissionPolicy  true where kube-agents.fleetAuditPinShips holds, else false
+  images           {harness, persona}: kube-agents.fleetAuditProfileImageRepositories,
+                   the repositories the kube-agents-fleet-audit-shape policy pins
+While its admissionPolicy is true, the operator runs AgentSchedules on the
+fleet-audit profile only while that policy is in force; with a malformed
+document, or no fleet-audit entry, it runs none. Where admissionPolicy is
+false, or the operator has no document at all (an install made without the
+chart, which renders no fleet-audit policy), they run as they would without
+the policy.
 ```
 
 ## kube-agents.thirdPartyImage
