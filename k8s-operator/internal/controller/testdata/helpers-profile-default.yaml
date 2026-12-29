@@ -62,6 +62,9 @@ spec:
     - name: sa-role-watch
       path: /opt/kube-agents/scripts/helpers/sa_role_watch.py
       timeoutSeconds: 600
+    - name: listing-none-watch
+      path: /opt/kube-agents/scripts/helpers/listing_none_watch.py
+      timeoutSeconds: 600
     - name: eod-event-watcher-daily-report
       path: /opt/kube-agents/scripts/helpers/eod_report_generator.py
       timeoutSeconds: 300
