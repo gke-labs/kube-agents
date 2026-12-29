@@ -2226,7 +2226,7 @@ unpinned, and the built-ins run on it.
 runs the install's deterministic helper scripts as script-run tasks: each task
 runs one script from the profile's `spec.scripts` allowlist, with no model turn.
 Its allowlist is the chart's, not a value: each entry is a ported Hermes job's
-script, which a built-in schedule runs. The first is `feedback-prompt`, run by
+script, which a built-in schedule runs (`stall-watch` has none yet). The first is `feedback-prompt`, run by
 the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
 nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`

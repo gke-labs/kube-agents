@@ -673,8 +673,12 @@ class WorkerStallWatchTest(unittest.TestCase):
             )
         record_timeout, child_budget = (int(v) for v in run.stdout.split())
         self.assertEqual(STALL_PROFILES["helpers"][1], record_timeout)
-        # The child prints its part after its budget; 60 s is room for that.
-        self.assertGreaterEqual(STALL_PROFILES["helpers-cluster"][1], child_budget + 60)
+        # The worker ends a script its kill grace and margin before the task's
+        # deadline (by default, a2a/worker-adapter: KillGrace 10 s, deadlineMargin
+        # KillGrace + 5 s), so the child's real bound is the entry's timeout less
+        # that; after its budget it still needs room to print its part.
+        worker_margin = 15
+        self.assertGreaterEqual(STALL_PROFILES["helpers-cluster"][1] - worker_margin, child_budget + 60)
 
 
 if __name__ == "__main__":

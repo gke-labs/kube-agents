@@ -405,8 +405,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   prompt tasks again, so the render fails there instead. */}}
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scriptsOnly") }}
   scriptsOnly: true
-  {{- /* Not a value either: a helper script that fans out (leeway-watch, one
-  child per cluster on helpers-cluster) asks for script children over the
+  {{- /* Not a value either: a helper script that fans out (the stall watch, one
+  stall-scan child per cluster on helpers-cluster) asks for script children over the
   worker's delegate socket (a2a/worker-adapter/scriptdelegate.go), which the
   worker opens only on a scriptsOnly profile that delegates. Being scriptsOnly,
   this profile can hand on only script children, each one a script the target's
@@ -450,7 +450,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: false
   {{- /* The helper scripts the profile may run (#5622), each a port of a
   Hermes job, copied into the worker image under /opt/kube-agents/scripts/
-  (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
+  (a2a/Dockerfile.worker) and run by a built-in schedule (stall-watch has none
+  yet). Not a value: the
   operator's rows name these. The credential broker gives a run of
   sa-role-watch, listing-none-watch or eod-event-watcher-daily-report on this
   profile reads of its own, as it does upgrade-readiness-watch, which isn't
