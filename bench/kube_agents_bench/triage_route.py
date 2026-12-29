@@ -278,7 +278,7 @@ def describe_route(row: dict[str, Any]) -> str:
     if route == ROUTE_WATCHER:
         return "route watcher but no task id"
     if not route:
-        return "no route: sent by /inject, or the gate allowed it and nobody reported a start yet"
+        return "no route: the store started it from /inject"
     return f"route {route!r}"
 
 
