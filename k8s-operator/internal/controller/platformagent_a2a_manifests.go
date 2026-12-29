@@ -11151,9 +11151,19 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 // session pods' cluster view (credentialProxySessionRevocationsEnabled; the
 // session-signing key is ensured and rendered whenever that view is on). The
 // gateway's AgentSchedule writes and its task-signing key follow this, so
-// neither is granted where no broker can relay a call.
+// neither is granted where no broker can relay a call. With AgentSchedules
+// off (AgentSchedulesEnabled) the gateway answers every call not_available,
+// so nothing is rendered for it either (#10950).
 func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
-	return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)
+	return scheduleToolServed(agent) && a2aSessionClusterViewEnabled(agent)
+}
+
+// scheduleToolServed is whether the gateway serves the schedule tool's calls:
+// AgentSchedules on and run claims minted. The broker offers the tool under
+// it (credentialProxySessionRevocationsEnv), so the model isn't offered a
+// tool that can only refuse.
+func scheduleToolServed(agent *agentv1alpha1.PlatformAgent) bool {
+	return AgentSchedulesEnabled() && runClaimsDecide(agent).on
 }
 
 // a2aGatewayCreatorPolicyUIDEnvVar is the gateway's copy of the AgentSchedule
@@ -11242,8 +11252,9 @@ func withA2AGatewayCreatorPolicyUID(agent *agentv1alpha1.PlatformAgent, dep *app
 }
 
 // withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
-// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
-// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
+// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while the schedule
+// writer is rendered (scheduleWriterRendered: AgentSchedules on, run claims
+// minted and the session cluster view on): the schedule tool's writer verifies a dispatcher's
 // claims-only credential with it (a2a/gateway/schedule_writer.go). The public
 // half only, as the callout and the broker get it. Off, or with no key, the
 // gateway gets nothing, renders the Deployment it had, and verifies session

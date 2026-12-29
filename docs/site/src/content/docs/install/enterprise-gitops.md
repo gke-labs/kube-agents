@@ -7,6 +7,8 @@ Enterprise GKE teams often provision Google Cloud IAM in a dedicated Terraform p
 
 This path installs the full operator, inference gateway, A2A stack, and `PlatformAgent` custom resource from the published OCI chart. If you instead want to copy the raw `agents/platform/` workspace files into your own Hermes runtime without the operator or chart, see [Manual install](/install/manual/).
 
+For fleet sizing profiles and single-install caps, see [Fleet sizing](/deploy/fleet-sizing/) and [Single-install limits](/deploy/fleet-sizing/#single-install-limits).
+
 ## Cluster and project prerequisites
 
 Your target GKE cluster must meet the [Cluster requirements](/install/prerequisites/#cluster-requirements): GKE 1.29 or newer, Workload Identity (`<PROJECT_ID>.svc.id.goog`) with `GKE_METADATA` on every node pool, NetworkPolicy enforcement via Dataplane V2 or Calico, and [cert-manager](/install/prerequisites/#cert-manager-on-the-target-cluster) v1.13.0+ for the operator's admission webhook certificates.
@@ -151,7 +153,7 @@ The `podMonitoring`, `serviceMonitor`, and `vmPodScrape` flags default to `null`
 
 ## Pipeline 2: Reconcile the chart with Flux or Argo CD
 
-Each official release publishes the signed chart to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents` at version `<RELEASE_VERSION>` (for example, `0.29.0`, with no `v` prefix). Pass the [Minimal Helm chart values](#minimal-helm-chart-values) above in your Flux `HelmRelease` or Argo CD `Application`.
+Each official release publishes the signed chart to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents` at version `<RELEASE_VERSION>` (the release tag, with no `v` prefix). Pass the [Minimal Helm chart values](#minimal-helm-chart-values) above in your Flux `HelmRelease` or Argo CD `Application`.
 
 ### Flux (`OCIRepository` and `HelmRelease`)
 

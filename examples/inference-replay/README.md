@@ -42,6 +42,8 @@ The cache file on the PVC is untouched when you flip modes — switching `on →
 
 ## Deployment Instructions
 
+`replay-proxy` is a development-only example image built locally from `examples/inference-replay/replay-proxy/`; it is not published as a GA release image. If you deploy via `make -C k8s-operator deploy-inference-replay`, build and push the image first and export `REPLAY_IMAGE=<YOUR-REGISTRY>/replay-proxy:latest`.
+
 Follow these steps to build, deploy, and verify the standalone replay proxy in your cluster.
 
 ### Step 1: Build and Push the Proxy Image
@@ -127,11 +129,11 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 ### 3. Verify the Cache Contents
 
-Inspect the formatted JSON Key/Value store saved directly on your persistent disk:
+Check that the proxy recorded the entry via `/admin/mode` (the distroless image carries no shell or `cat` binary):
 
 ```bash
-POD_NAME=$(kubectl get pods -n kubeagents-system -l app=standalone-replay -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -n kubeagents-system $POD_NAME -- cat /data/replay_cache.json | jq .
+curl http://localhost:8080/admin/mode
+# → {"mode":"on","cache_size":1,"valid_modes":["off","on"]}
 ```
 
 ### 4. Observe the Instant Replay Hit

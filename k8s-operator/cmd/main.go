@@ -125,7 +125,7 @@ func main() {
 		case cronmigrate.Subcommand:
 			// The one-time import of hand-made Hermes cron jobs (#5624).
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			code := cronmigrate.Main(ctx, os.Args[2:], os.Stderr)
+			code := cronmigrate.Main(ctx, os.Args[2:], os.Stdout)
 			stop()
 			os.Exit(code)
 		case "kv-compact":
