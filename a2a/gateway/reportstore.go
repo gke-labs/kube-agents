@@ -54,6 +54,28 @@ const (
 // stored by another source: a writer replaces only its own rows.
 var errReportForeign = errors.New("the report row at this address belongs to another source")
 
+// errReportNotInject is a plant's row refused because its address, or the
+// conversation it names, is not the inject door's (putInjectReport).
+var errReportNotInject = errors.New("a planted report row is stored only at an inject conversation's address")
+
+// errReportNoStore is a plant's row with no bucket to go to.
+var errReportNoStore = errors.New("the gateway has no report store")
+
+// putInjectReport is the one write of a row the inject door's plant route
+// asks for (pushedReports.storePlanted). It refuses rec unless its chat id
+// and its conversation both carry the door's prefix, which no chat
+// backend's chat id or key does, so a plant can never write, or replace, a
+// real conversation's row, whatever its caller checked before.
+func putInjectReport(ctx context.Context, store reportBackend, rec *lib.ReportRecord) error {
+	if !strings.HasPrefix(rec.ChatID, lib.InjectKeyPrefix) {
+		return fmt.Errorf("chat id %q: %w", rec.ChatID, errReportNotInject)
+	}
+	if !strings.HasPrefix(rec.Conversation, lib.InjectKeyPrefix) {
+		return fmt.Errorf("conversation %q: %w", rec.Conversation, errReportNotInject)
+	}
+	return store.PutReport(ctx, rec)
+}
+
 // reportLabel names a row in an error.
 func reportLabel(key string) string {
 	return "report " + key

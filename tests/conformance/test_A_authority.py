@@ -2165,7 +2165,7 @@ def _findings_write_listener(test: unittest.TestCase):
 
 def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = None, *, role: str | None = None,
                     gate=None, credential: bool = True, pairs=_FINDINGS_WRITE_PAIRS, table=_FINDINGS_WRITE_TABLE,
-                    broker_role: str | None = None, relay: bool = True):
+                    broker_role: str | None = None):
     """One POST through the handler, as the broker serves it: authentication, the role table, the gate, then the route.
 
     The gate default admits the nudge's built-in run. ``body`` None is the
@@ -2188,7 +2188,7 @@ def _findings_write(test: unittest.TestCase, path: str, body: bytes | None = Non
     handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal, authenticates=True)
     handler.profile_gate = _FindingsGate(task=_findings_write_claims(), task_target=None) if gate is None else gate
     handler.session_gate = None
-    handler.findings_relay = listener_relay if relay else None
+    handler.findings_relay = listener_relay
     handler.findings_read_pairs = pairs
     handler.findings_write_streams = _findings_write_streams(table)
     handler.report_profiles = frozenset()
@@ -2379,8 +2379,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # (#5622) each answer only a report credential their own gate admits
         # (the sa_role_watch, upgrade_readiness_watch and listing_none_watch rows),
         # and the weekday recap's events read likewise (the eod_report row).
-        # The findings read routes hold it to the findings read rule (the
-        # findings rows below).
+        # The findings read routes hold it to the findings read rule, and the
+        # two findings write routes to the findings write rule (the findings
+        # rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
@@ -5002,6 +5003,32 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertIn("'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py'", pinned)
                     self.assertIn("'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py'", pinned)
 
+    def test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path(self) -> None:
+        # #5622: the broker gives a built-in run of sa-role-watch or
+        # listing-none-watch on the helpers profile reads no other task gets,
+        # by the script's name alone. The chart's helpers profile lists both,
+        # each at the path kube-agents.helpersScriptPaths pins and the worker
+        # image copies the script to, so the name the grant trusts runs the
+        # file the image ships, and the admission policy admits the chart's
+        # own profile. The operator renders each row only while the live
+        # profile matches the same pins.
+        docs = h.helm_rendered("profiles.helpers.enabled=true")
+        policy = [d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy" and d["metadata"]["name"] == "kube-agents-helpers-script-paths"]
+        self.assertEqual(1, len(policy))
+        pinned = dict(re.findall(r"'([^']+)':\s*'([^']+)'", next(v["expression"] for v in policy[0]["spec"]["variables"] if v["name"] == "pinned")))
+        profiles = [d for d in docs if d.get("kind") == "AgentProfile" and d["metadata"]["name"] == "helpers"]
+        self.assertEqual(1, len(profiles))
+        listed = {s["name"]: s["path"] for s in profiles[0]["spec"]["scripts"]}
+        for name, image_path in (
+            ("sa-role-watch", "/opt/kube-agents/scripts/helpers/sa_role_watch.py"),
+            ("listing-none-watch", "/opt/kube-agents/scripts/helpers/listing_none_watch.py"),
+        ):
+            with self.subTest(script=name):
+                self.assertEqual(image_path, pinned.get(name))
+                self.assertEqual(image_path, listed.get(name))
+        dockerfile = (h.REPO_ROOT / "a2a" / "Dockerfile.worker").read_text(encoding="utf-8")
+        self.assertIn("COPY --chmod=0755 agents/platform/scripts/listing_none_watch.py /opt/kube-agents/scripts/helpers/listing_none_watch.py", dockerfile)
+
     def test_A3_the_upgrade_readiness_watch_reads_admit_that_scripts_report_credential_alone(self) -> None:
         # #5622: a report credential also reaches the broker's two
         # upgrade-readiness watch reads, but only for a built-in run whose
@@ -7019,7 +7046,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertIsNone(
             cp.findings_write_permitted(cp.CALLER_ROLE_PROFILE, _findings_write_claims(), _FINDINGS_WRITE_PAIRS, streams, "surfaced")
         )
-        for body in (b'{"publisher": "nudge"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'):
+        # Each body the nudge may send, and the bytes the broker forwards: the
+        # mark built again from the allowed fields, compact and in their
+        # order, never the caller's bytes passed through.
+        for body, forwarded in (
+            (b'{"publisher": "nudge"}', b'{"publisher":"nudge"}'),
+            (b'{"publisher":"nudge","added_class":"new","run":"run-1"}', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+            (b'{ "run": "run-1", "added_class": "new", "publisher": "nudge" }', b'{"publisher":"nudge","added_class":"new","run":"run-1"}'),
+        ):
             with self.subTest(body=body):
                 replies, seen = _findings_write(self, _FINDINGS_SURFACED, body)
                 self.assertEqual([200], [status for status, _ in replies])
@@ -7027,6 +7061,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(b"", replies[0][1], "the answer of a write is the status alone")
                 self.assertEqual([("POST", _FINDINGS_SURFACED)], [(method, path) for method, path, _ in seen])
                 self.assertEqual(json.loads(body), json.loads(seen[0][2]))
+                self.assertEqual(forwarded, seen[0][2], "the broker did not build the mark again")
 
     def test_A3_the_nudges_builtin_run_expires_snoozes_and_sends_no_body(self) -> None:
         # "The snooze expiry has no argument and changes rows of each source.
@@ -9294,8 +9329,11 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("!creatorPolicyTakesRunners(&policy)", uid,
                       "the uid, and with it create, is handed out under a policy that lets no gateway stamp a creator")
         cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
-        self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
-                      "the schedule writer's condition no longer needs both run claims and a broker that relays")
+        self.assertIn("return scheduleToolServed(agent) && a2aSessionClusterViewEnabled(agent)", cond,
+                      "the schedule writer's condition no longer needs both a served schedule tool and a broker that relays")
+        served = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleToolServed"))
+        self.assertIn("return AgentSchedulesEnabled() && runClaimsDecide(agent).on", served,
+                      "the schedule tool is served without both AgentSchedules and run claims on (#10950)")
 
 
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
@@ -14935,7 +14973,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
     platformAgent.harness.tuning.triage.watcherSubmit, the value that also turns
     on the watchers' bus principal. It runs the cluster persona, at the
     unattended tier alone, whose built-in rules read and never write; and the
-    gateway's trigger ingress takes a run on it only from the watchers' two
+    gateway's trigger ingress takes a run on it only from the watchers' own
     triggers, the kinds the operator admits for them."""
 
     SWITCH_ON = "platformAgent.harness.tuning.triage.watcherSubmit=true"
@@ -15013,6 +15051,7 @@ class A3TheTriageProfileIsReadOnlyAndTakesOnlyTheWatchersRuns(unittest.TestCase)
         const = {k: v for k, v in re.findall(r'^\t(triage\w+(?:Source|Kind))\s+= "([^"]+)"$', operator, re.M)}
         admitted = {
             const["triageEventWatcherSource"] + "/" + const["triageEventWatcherKind"],
+            const["triageEventWatcherSource"] + "/" + const["triageEventWatcherCCCStockoutKind"],
             const["triageDriftDetectorSource"] + "/" + const["triageDriftDetectorKind"],
         }
         self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), admitted,
@@ -15110,6 +15149,21 @@ class A3AKeptRunsStepsAndResultPassTheShapeScrub(unittest.TestCase):
         self.assertIn("full = scrubRunResult(result)", build)
         self.assertIn("rec.Result = cutRunResult(full, ", build)
         self.assertIn("consoleRunSteps(events)", build, "the steps come from the run op's own builder")
+
+    def test_A3_a_kept_run_is_scrubbed_again_and_read_after_the_reports_rule(self) -> None:
+        # The run op reads a run TASKS has let go from its kept record, in
+        # the channel's own bucket, only after the report's rule, and passes
+        # each kept step and the result through the shape scrub again, as it
+        # does a step from TASKS: the record is not trusted as written.
+        run = (h.REPO_ROOT / "a2a/gateway/console_run.go").read_text()
+        body = h.go_function_body(run, "consoleRun")
+        self.assertLess(body.index("!visible(rec, person, src.ExplicitTier(person))"), body.index("keptRunRecord("))
+        self.assertIn("bucket, visible = lib.ScheduledReportsBucket, scheduledReportVisible\n\t\tkept = lib.ScheduledRunStepsBucket\n", body)
+        self.assertIn("bucket, visible = lib.EventReportsBucket, eventReportVisible\n\t\tkept = lib.EventRunStepsBucket\n", body)
+        answer = h.go_function_body(run, "keptRunAnswer")
+        self.assertIn("step.Tool, _ = consoleStepText(s.Tool)\n", answer)
+        self.assertIn("step.Text, step.Truncated = consoleStepText(s.Text)\n", answer)
+        self.assertIn("run.Result = keptRunResult(scrubRunResult(r.Result).text)\n", answer)
 
 
 class A3SessionUserMemoryGatesRecallAndTools(unittest.TestCase):

@@ -375,6 +375,15 @@ type scriptDelegator struct {
 	reserveC   <-chan time.Time
 }
 
+// scriptDelegateReserveAt is when a delegating script's deadline reserve
+// starts: the reserve's length before the end of the bound the kill timer
+// uses (scriptRun.boundFrom), so the reserve falls inside the run however
+// tight the task's deadline is.
+func scriptDelegateReserveAt(sr *scriptRun, start time.Time) time.Time {
+	bound := sr.boundFrom(start)
+	return start.Add(bound - childWaitReserve(bound))
+}
+
 // startScriptDelegate opens the script's delegate directory and starts its
 // delegator. It returns sr with the socket and the targets file in its
 // environment, and what ends both: the delegator first, answering every wait,
@@ -395,7 +404,7 @@ func (a *adapter) startScriptDelegate(ctx context.Context, origin *lib.Envelope,
 	if t := scriptDelegateTargetsOf(origin).DelegateTargets; t != nil {
 		targets = *t
 	}
-	s := &scriptDelegator{a: a, ctx: ctx, targets: targets, reserveAt: start.Add(sr.timeout - childWaitReserve(sr.timeout))}
+	s := &scriptDelegator{a: a, ctx: ctx, targets: targets, reserveAt: scriptDelegateReserveAt(sr, start)}
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)

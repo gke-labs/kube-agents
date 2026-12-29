@@ -608,7 +608,7 @@ the plan with it instead of leaving a green apply over an empty policy.
 image tags. In CI/CD pipelines and automated testing, it is passed explicitly with the
 commit SHA on which container images were built for testing, ensuring the deployment pulls
 the exact matching artifacts. In official release bundles and release-tag checkouts, release
-automation stamps this default directly with the released SemVer version (e.g. `0.4.0`).
+automation stamps this default directly with the released SemVer version.
 It exists because the chart is installed from this checkout, and a checkout's `Chart.yaml`
 carries an `appVersion` placeholder that never matches a published image tag — so the
 chart's usual tag defaulting cannot work here (see the [chart README](../../../charts/kube-agents/README.md)).

@@ -297,7 +297,7 @@ A few fields are left as they came. They are kept only where the provider APIs p
 
 - in the assistant's own turn, a thinking block's text and signature, which the provider checks against each other. The model wrote that text from input the hook had already redacted;
 - redacted thinking and a thought signature, in the same turn;
-- provider-encrypted content, which the provider checks byte for byte. That is a Responses reasoning item's `encrypted_content`, and in the assistant's turn a web search result's `encrypted_content`, the `reasoning_details` data and signature, and the `thought_signature` LiteLLM carries on the message and its tool calls. A tool call's `extra_content.google.thought_signature` is kept too, when it is shaped as a signature (one base64 string that decodes);
+- provider-encrypted content, which the provider checks byte for byte. That is a Responses reasoning item's `encrypted_content`, and in the assistant's turn a web search result's `encrypted_content`, the `reasoning_details` data and signature, and the `thought_signature` LiteLLM carries on the message and its tool calls. For a model alias served only by Gemini, the thought signature LiteLLM appends to a tool call's `id` is kept too;
 - binary payloads of a listed type (common images, PDF, audio and video) that decode as base64 and start the way their media type does. A payload of any other type is refused.
 
 A request the hook cannot walk is refused with 400, since the same request is refused every time and a caller shouldn't retry it. That is one with no conversation, input or prompt, a `messages` or `contents` that is not a list of objects, or anything at one of the payload positions above that is not binary base64. JSON nested too deeply for the hook to follow is refused the same way: tool-call arguments too deep to decode, or any value too deep to walk.
@@ -643,7 +643,7 @@ The proxy uses a `PersistentVolumeClaim` for the cache so replays survive pod re
 - CI tests against the agent's tool loop where LLM cost or non-determinism would be a problem.
 - Cost containment during development.
 
-Deploy it with `make -C k8s-operator deploy-inference-replay` — it is a development tool, never part of the installer.
+Deploy it by building the example image locally and running `make -C k8s-operator deploy-inference-replay REPLAY_IMAGE=<registry>/replay-proxy:<tag>` — it is a development tool, never part of the installer.
 
 ## What the agent doesn't care about
 
@@ -651,7 +651,7 @@ The Platform Agent's config (`agents/platform/config.yaml`) doesn't mention the 
 
 - Swapping Gemini for Anthropic is a LiteLLM `ConfigMap` change.
 - So is [prompt caching](#prompt-caching) — the breakpoints are injected gateway-side, because only the gateway knows which model they are for.
-- Turning on replay is a `make -C k8s-operator deploy-inference-replay` on a dev cluster.
+- Turning on replay is a `make -C k8s-operator deploy-inference-replay REPLAY_IMAGE=<registry>/replay-proxy:<tag>` on a dev cluster.
 - Neither touches the agent's persona, skills, or governance layer.
 
 ## Where to go next

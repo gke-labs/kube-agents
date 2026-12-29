@@ -6,8 +6,11 @@ sidebar:
 ---
 
 A single `kube-agents` installation in one host project can manage GKE clusters,
-workloads, and GCP infrastructure across any number of separate GCP projects —
+workloads, and GCP infrastructure across multiple separate GCP projects —
 whether or not those projects belong to a shared GKE Hub fleet.
+
+Single-install project and list caps, including `spec.scope.maxProjects`, live
+under [Single-install limits](/deploy/fleet-sizing/#single-install-limits).
 
 What the agent needs in another project is **read-only IAM roles for its Google
 Service Account** there, and the project's GCP APIs enabled. On an install made
