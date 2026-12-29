@@ -39,6 +39,7 @@ _COVERED_READS = {
     "scripts/generate_docs.py": "scripts/generate_docs.py",
     "tests/data/served_forge_keys.json": "tests/data/served_forge_keys.json",
     "a2a/internal/envtestguard": "a2a/internal/envtestguard/**",
+    "tests/conformance/fixtures/triage-terms-v1.json": "tests/conformance/fixtures/triage-terms-v1.json",
 }
 
 # Directories operator tests read today that the filter does not cover.

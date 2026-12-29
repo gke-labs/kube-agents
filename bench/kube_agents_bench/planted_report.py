@@ -72,8 +72,8 @@ bucket):
   Lease and the door answers again (:data:`RESTARTED_ENTRY` records it). A
   restart that does not complete is infrastructure, never a pass.
 
-A planted report is never stored (#6889 keeps an eval's test plant from
-outliving its run), so ``report:`` with ``restart:`` is refused: it could only
+The directive's plant is not durable, so it is never stored (#6889 keeps an
+eval's test plant from outliving its run), so ``report:`` with ``restart:`` is refused: it could only
 go red.
 
 With ``opening:``, what decides the reply is the worker's "pushed report
@@ -293,7 +293,7 @@ def parse(prompt: str) -> Planted | None:
         # A misspelt value is refused rather than run as a case with no restart.
         raise ValueError(f"{DIRECTIVE}: restart takes {RESTART_GATEWAY!r} only, not {fields['restart']!r}")
     if "restart" in fields and "report" in fields:
-        raise ValueError(f"{DIRECTIVE}: a planted report is never stored, so it cannot outlive a restart; use opening")
+        raise ValueError(f"{DIRECTIVE}: the directive's plant is not durable, so it cannot outlive a restart; use opening")
     # On a platform-default install the reply has to land on a fresh session pod: the gateway's own
     # test for a /session that starts a task, shared with burst_reads and session_cap.
     if "opening" in fields and not session_cap._opens_a_session(fields["reply"]):
