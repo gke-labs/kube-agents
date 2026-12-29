@@ -2234,12 +2234,14 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
     RECIPE_CHECK_READ_CASES = ("base", "head", "no-base-name")
 
     @contextlib.contextmanager
-    def _recipe_check_reads(self, case: str | None, branch: str, *, edit_kind: str = "Deployment") -> Any:
+    def _recipe_check_reads(
+        self, case: str | None, branch: str, *, edit_kind: str = "Deployment", path: str = RECIPE_CHECK_EDITED_PATH
+    ) -> Any:
         """Register an `edit-manifest` recipe for `edit_kind`; the edit of `_revocation_proposal` is a Deployment's.
 
-        `case` "base" or "head": the snapshot of the edited file on that ref
-        raises. "no-base-name": the base lookup of the recipe check gives no
-        name. None: each read succeeds.
+        `case` "base" or "head": the snapshot of the edited file `path` on
+        that ref raises. "no-base-name": the base lookup of the recipe check
+        gives no name. None: each read succeeds.
         """
         import types
         from fix_recipes import registry as fix_reg
@@ -2259,7 +2261,7 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
         failing_ref = {"base": "main", "head": branch}.get(case or "")
 
         def snapshot(broker: vcs_broker.VcsBroker, payload: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
-            if failing_ref and payload.get("ref") == failing_ref and payload.get("paths") == [self.RECIPE_CHECK_EDITED_PATH]:
+            if failing_ref and payload.get("ref") == failing_ref and payload.get("paths") == [path]:
                 raise vcs_broker.WorkspaceError("snapshot failed", status=502, code="FORGE_CALL_FAILED")
             return read_snapshot(broker, payload, *args, **kwargs)
 
@@ -2454,21 +2456,27 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def _recipe_check_file_shape(
-        self, shape: str | None, ref: str, branch: str, *, edit_kind: str = "Deployment"
+        self,
+        shape: str | None,
+        ref: str,
+        branch: str,
+        *,
+        edit_kind: str = "Deployment",
+        path: str = RECIPE_CHECK_EDITED_PATH,
     ) -> Any:
-        """As `_recipe_check_reads` with each read succeeding, but the snapshot of the edited file on `ref` is
-        packed again with the file in `shape`.
+        """As `_recipe_check_reads` with each read succeeding, but the snapshot of the edited file `path` on
+        `ref` is packed again with the file in `shape`.
 
         `shape` "symlink": the path is a symbolic link. "executable": the file has an executable bit.
         "oversize": the file is one byte larger than `automerge_edit.MAX_FILE_BYTES`. "not-utf-8": its
         bytes do not decode. None: the file is packed again as it is.
         """
-        with self._recipe_check_reads(None, branch, edit_kind=edit_kind):
+        with self._recipe_check_reads(None, branch, edit_kind=edit_kind, path=path):
             read_snapshot = vcs_broker.VcsBroker.snapshot
 
             def snapshot(broker: vcs_broker.VcsBroker, payload: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
                 snap = read_snapshot(broker, payload, *args, **kwargs)
-                if payload.get("ref") != ref or payload.get("paths") != [self.RECIPE_CHECK_EDITED_PATH]:
+                if payload.get("ref") != ref or payload.get("paths") != [path]:
                     return snap
                 with tarfile.open(fileobj=io.BytesIO(base64.b64decode(snap["archiveBase64"]))) as tar:
                     member = next(m for m in tar.getmembers() if m.isreg())
@@ -2540,6 +2548,58 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             ):
                 self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, False))
                 self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), False)
+
+    RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE = ".kube-agents/automation.yaml"
+
+    def _recipe_check_outside_a_cluster_tree(self, number: int, branch: str) -> tuple[Any, ...]:
+        """A proposal that edits one file outside each cluster tree: `(broker, bound, payload, proposal, diff)`."""
+        path = self.RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE
+        self.assertIsNone(vcs_broker.automerge_edit.cluster_of(path))
+        sha = self._push_branch(branch, {path: (self.work / path).read_text(encoding="utf-8") + "# One more line.\n"})
+        self.forge.proposals[number] = {
+            "number": number,
+            "state": "open",
+            "author": "kube-agents-bot",
+            "source": branch,
+            "sourceRepo": "acme/infra",
+            "sourceRevision": sha,
+            "target": "main",
+            "labels": [],
+        }
+        broker = self._make_broker(switch="on")
+        diff = self.forge.proposal_view(None, "acme/infra", {"number": number, "diff": True})["diff"]
+        self.assertEqual(vcs_broker.automerge_edit.modified_file_from_diff(diff)[0], path)
+        return broker, broker._bind({}), {"repository": "acme/infra", "number": number}, self.forge.proposals[number], diff
+
+    def test_the_recipe_check_answer_is_no_recipe_for_a_file_it_cannot_use_outside_a_cluster_tree(self) -> None:
+        """No recipe matches a path outside a cluster tree: there the four shapes answer no recipe, on the base and on the head."""
+        path = self.RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE
+        branch = "platform-agent/recipe-check-file-outside-a-cluster-tree"
+        broker, bound, payload, proposal, diff = self._recipe_check_outside_a_cluster_tree(155, branch)
+        shapes = (
+            ("symlink", "not one regular file"),
+            ("executable", "executable"),
+            ("oversize", f"larger than {vcs_broker.automerge_edit.MAX_FILE_BYTES} bytes"),
+            ("not-utf-8", "not UTF-8"),
+        )
+        for shape, why in shapes:
+            for ref in ("main", branch):
+                with self.subTest(shape=shape, ref=ref), self._recipe_check_file_shape(shape, ref, branch, path=path):
+                    self.assertEqual(broker._base_file(payload, ref, path), (None, why, ""))
+                    self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, False))
+                    self.assertIs(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff), False)
+
+    def test_the_recipe_check_answer_for_a_failed_read_is_the_same_outside_a_cluster_tree(self) -> None:
+        """A read that fails gets the answer of a failed read on each path, also where no recipe matches."""
+        path = self.RECIPE_CHECK_PATH_OUTSIDE_A_CLUSTER_TREE
+        branch = "platform-agent/recipe-check-read-fails-outside-a-cluster-tree"
+        broker, bound, payload, proposal, diff = self._recipe_check_outside_a_cluster_tree(156, branch)
+        for case, ref in (("base", "main"), ("head", branch)):
+            with self.subTest(case=case), self._recipe_check_reads(case, branch, path=path):
+                why = broker._base_file(payload, ref, path)[1]
+                self.assertTrue(why.startswith(vcs_broker.BASE_FILE_NOT_READ_PREFIX), why)
+                self.assertEqual(broker._recognized_recipe_kind(bound, payload, proposal, diff), (None, True))
+                self.assertIsNone(broker._is_recognized_recipe_proposal(bound, payload, proposal, diff))
 
     def test_declared_environments_paths_and_multi_project_gke_lookup(self) -> None:
         """Repos using `envs/dev/**` or `apps/*/envs/dev/**` and multi-project `GKE_PROJECTS` fleets resolve cleanly."""
