@@ -6409,7 +6409,10 @@ spec:
                             x-kubernetes-list-type: atomic
                             x-kubernetes-validations:
                               - message: a repository is in the list one time
-                                rule: self.all(r, self.exists_one(s, s == r))
+                                optionalOldSelf: true
+                                rule:
+                                  (oldSelf.hasValue() && oldSelf.value() == self)
+                                  || self.all(r, self.exists_one(s, s == r))
                           setBy:
                             description:
                               "SetBy is the account that sets this entry:

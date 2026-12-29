@@ -257,13 +257,15 @@ type AgentScheduleUnattendedWrite struct {
 	// or of the order of the items is a change of the entry, which the
 	// admission policy holds to the account in setBy. A repository is in
 	// the list one time: a second item with the same forge, the same host
-	// and the same path is refused. The items are compared as written. Two
-	// items stay two repositories where they differ only in the case of a
-	// letter of the path, in a .git at the end of the path, or in the
-	// spelling of a host (github.com and www.github.com).
+	// and the same path is refused. The rule holds a new list and each
+	// change of a list; a list that an update leaves as it is stored
+	// passes. The items are compared as written. Two items stay two
+	// repositories where they differ only in the case of a letter of the
+	// path, in a .git at the end of the path, or in the spelling of a host
+	// (github.com and www.github.com).
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=32
-	// +kubebuilder:validation:XValidation:rule="self.all(r, self.exists_one(s, s == r))",message="a repository is in the list one time"
+	// +kubebuilder:validation:XValidation:rule="(oldSelf.hasValue() && oldSelf.value() == self) || self.all(r, self.exists_one(s, s == r))",optionalOldSelf=true,message="a repository is in the list one time"
 	// +optional
 	Repositories []AgentScheduleUnattendedRepository `json:"repositories,omitempty"`
 }
