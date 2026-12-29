@@ -1133,11 +1133,11 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # post a fired audit run produced is the report its `finish` rendered is the
     # whole assertion.
     "audit_chat_report_posted": (),
-    # This repository, agent-pod- and cluster-reading: the namespace names the
-    # burst whose admitted alerts must each have started a triage turn.
     # This repository, agent-pod-reading. The namespace names the planted
     # incident whose admitted alerts must each record the watcher's own start.
     "triage_route": ("namespace",),
+    # This repository, agent-pod- and cluster-reading: the namespace names the
+    # burst whose admitted alerts must each have started a triage turn.
     "triage_starts": ("namespace",),
     # This repository, reading kube-proxy's audit records on the agent's own
     # install: `expect` says whether a matching record must be there or must
