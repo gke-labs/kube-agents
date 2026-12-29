@@ -61,16 +61,17 @@ import (
 //
 // The switch to the session route waits for a TASKS wide enough for
 // maxSessions (gke-labs/kube-agents#8095). An install that is not on the
-// session route yet (no cap of at least 1 stored, and none of the marks of
-// one on it with no cap, below) is refused it while
+// session route yet (no cap stored, and none of the marks of one on it
+// with no cap, below) is refused it while
 // the stream is narrower than maxSessions needs: no cap is stored, plain
 // conversations stay with platform, and the SessionCapFitted condition says
 // so with both remedies (sessionCapRefusedReason), the Warning carrying the
 // figures. A provisioned bus whose width can't be read refuses it too: the
 // wait renders platform, not the session route at maxSessions. Once TASKS is
 // widened the next reading engages the route; nothing here widens it. An
-// install already on the session route (a stored cap of at least 1) is not
-// refused: a later narrow reading fits its cap as below, so the switch's
+// install already on the session route (any stored cap, 0 included: one
+// that fell back for want of room) is not refused: a later narrow reading
+// fits its cap as below, so the switch's
 // precondition never takes a live route away. Nor is one on it with no cap
 // stored (a2aGatewayOnSessionRoute: its live gateway renders the session
 // route, as an install from 0.35 to 0.38, before the cap, or one an earlier
@@ -302,13 +303,17 @@ func (r *PlatformAgentReconciler) resolveA2ASessionCap(ctx context.Context, agen
 		r.recordEvent(agent, corev1.EventTypeWarning, sessionCapFittedConditionType, event)
 		r.sessionCapWarned.Store(key, event)
 	}
+	if probing && sessionCap == nil && cond != nil && cond.Reason == sessionCapRefusedReason {
+		// A refused switch stores no cap, so there is nothing to probe the
+		// CRD with and nothing it could drop: the prune record goes, and the
+		// refusal is written as any other. Holding it would mark it as on
+		// the session route (a2aSessionOnRouteWithoutCap). Only a rollback
+		// in the middle of a refusal reaches this.
+		r.sessionCapPruned.Delete(key)
+		probing = false
+	}
 	if probing {
 		probe := sessionCap
-		if probe == nil && cond != nil && cond.Reason == sessionCapRefusedReason {
-			// A refused switch stores no cap, so the probe writes 0, which
-			// never engages the session route, and the write below clears it.
-			probe = ptr.To(0)
-		}
 		if probe == nil || !r.probeSessionCapStored(ctx, agent, instance, *probe) {
 			// Nothing to probe with (the bus unreadable), or the CRD
 			// still drops the field: platform, and the next probe after
@@ -495,10 +500,12 @@ func (r *PlatformAgentReconciler) fitA2ASessionCap(ctx context.Context, agent *a
 	// room for the warm pods beside maxSessions (a2aTasksMaxConsumers).
 	created := a2aWarmSessionsAt(asked, configured)
 	refused := a2aSessionRouteRefused(agent)
-	// On the session route already: a stored cap of at least 1, or onRoute
+	// On the session route already: any stored cap, 0 included (an install
+	// on it that fell back for want of room comes back once room returns,
+	// as before #8095; a refusal never stores one), or onRoute
 	// (a2aSessionOnRouteWithoutCap), fitted like any install on it.
 	// Only an install that isn't is refused the switch.
-	engaged := stored != nil && *stored >= 1 || onRoute
+	engaged := stored != nil || onRoute
 	// A refused install reuses its reading as a stored cap does, so it
 	// doesn't make a blocking GET of the bus on every pass while it waits.
 	width, present, known := r.a2aTasksLiveWidth(ctx, agent, stored != nil || refused)

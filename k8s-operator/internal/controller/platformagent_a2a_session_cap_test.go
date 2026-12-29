@@ -513,13 +513,27 @@ func TestNoRoomForASessionFallsBackToPlatform(t *testing.T) {
 		}
 		// The fallback cannot feed back: the next pass fits at the session
 		// route's 7, not the platform route's 3, and finds no room. The
-		// install is off the session route now, so that is a refused switch
-		// (#8095), still on platform.
+		// stored 0 is an install on the session route that fell back, not a
+		// switch, so it stays fitted at 0, with no new Warning.
 		r.resolveA2ASessionCap(context.Background(), got, nil)
-		if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap != nil ||
-			c == nil || c.Reason != sessionCapRefusedReason || resolveA2ADefaultRoute(got) != agentv1alpha1.DefaultRoutePlatform {
-			t.Errorf("width %d: the pass after the fallback stores cap %v, condition %+v, route %q; want none, %s, platform",
-				width, got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(got), sessionCapRefusedReason)
+		if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap == nil ||
+			*got.Status.EffectiveSessionCap != 0 || c == nil || c.Reason != sessionCapNoRoomReason ||
+			resolveA2ADefaultRoute(got) != agentv1alpha1.DefaultRoutePlatform || len(drainEvents(rec)) != 0 {
+			t.Errorf("width %d: the pass after the fallback stores cap %v, condition %+v, route %q; want 0, %s, platform, no Warning",
+				width, got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(got), sessionCapNoRoomReason)
+		}
+		// Room for some sessions again, though fewer than maxSessions: it
+		// comes back to the session route at the fitted cap, as before
+		// #8095, not refused as a switch.
+		r.busStreamState = tasksAt(110)
+		r.sessionCapReadings.Clear()
+		pass := storedCapAgent(t, cl, agent)
+		r.resolveA2ASessionCap(context.Background(), pass, nil)
+		if c := meta.FindStatusCondition(pass.Status.Conditions, sessionCapFittedConditionType); pass.Status.EffectiveSessionCap == nil ||
+			*pass.Status.EffectiveSessionCap != 4 || c == nil || c.Reason != sessionCapNarrowReason ||
+			resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRouteSession {
+			t.Errorf("width %d: room for 4 again: cap %v, condition %+v, route %q; want 4, %s, session",
+				width, pass.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass), sessionCapNarrowReason)
 		}
 	}
 }
@@ -1474,6 +1488,49 @@ func TestTheSwitchToTheSessionRouteWaitsForAWideTasks(t *testing.T) {
 			t.Errorf("the pass after the probe: route %q, condition %+v; want session, %s", resolveA2ADefaultRoute(stored), c, sessionCapNarrowReason)
 		}
 	})
+
+	// A refused switch stores nothing, so it never probes the CRD: a prune
+	// record it carries (a rollback in the middle of a refusal) goes, and
+	// the refusal is written with no cap, never held as pruned, which would
+	// mark it as on the session route.
+	for name, streams := range map[string]func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error){
+		"narrow": tasksAt(110), "unreadable": unreadableBus,
+	} {
+		t.Run("a refused switch with a prune record stays refused and stores nothing, "+name, func(t *testing.T) {
+			agent := sessionRouteTestAgent()
+			setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+			meta.SetStatusCondition(&agent.Status.Conditions, *sessionCapCondition(agent, metav1.ConditionTrue, sessionCapRefusedReason, sessionCapRefusedMessage))
+			var written []*int
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if pa, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+						written = append(written, copyIntPtr(pa.Status.EffectiveSessionCap))
+						pa.Status.EffectiveSessionCap = nil // the CRD still prunes it
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: tasksAt(110)}
+			r.sessionCapPruned.Store(client.ObjectKeyFromObject(agent), time.Now().Add(-sessionCapPrunedReprobe-time.Second))
+			r.busStreamState = streams
+			pass := storedCapAgent(t, cl, agent)
+			if err := r.resolveA2ASessionCap(ctx, pass, nil); err != nil {
+				t.Fatal(err)
+			}
+			got := storedCapAgent(t, cl, agent)
+			if c := meta.FindStatusCondition(got.Status.Conditions, sessionCapFittedConditionType); got.Status.EffectiveSessionCap != nil ||
+				c == nil || c.Reason != sessionCapRefusedReason || resolveA2ADefaultRoute(pass) != agentv1alpha1.DefaultRoutePlatform {
+				t.Errorf("cap %v, condition %+v, route %q; want still refused on platform", got.Status.EffectiveSessionCap, c, resolveA2ADefaultRoute(pass))
+			}
+			for _, w := range written {
+				if w != nil {
+					t.Errorf("the refused path wrote cap %d, want none", *w)
+				}
+			}
+			if _, ok := r.sessionCapPruned.Load(client.ObjectKeyFromObject(agent)); ok {
+				t.Error("the refused switch kept its prune record")
+			}
+		})
+	}
 
 	t.Run("a hold under a CRD that pruned the cap is fitted as on the route once the CRD keeps it", func(t *testing.T) {
 		agent := sessionRouteTestAgent()
