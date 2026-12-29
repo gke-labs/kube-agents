@@ -61,6 +61,27 @@ const (
 	consoleFrameKindRefused = "refused"
 	consoleFrameKindNotice  = "notice"
 
+	// consoleFrameKindStep is a tool step of the turn's own task (#9350):
+	// the tool and its scrubbed title, never the turn's end or its answer.
+	consoleFrameKindStep = "step"
+	// consoleStepKindTool is the step kind the page shows as a row.
+	consoleStepKindTool = "tool"
+
+	// doorStepIDPrefix numbers a door turn's step rows (door#1, door#2...),
+	// and doorStepNoteID is the one row, updated in place, that counts the
+	// steps not shown.
+	doorStepIDPrefix = "door#"
+	doorStepNoteID   = "door#more"
+	// doorStepUntitled titles a step whose frame names no tool.
+	doorStepUntitled = "Tool"
+	// doorStepNoteOne and doorStepNoteMany title the note row.
+	doorStepNoteOne  = "1 more step not shown"
+	doorStepNoteMany = "%d more steps not shown"
+	// doorStepsNotShownFrameMax caps one frame's count of steps not shown,
+	// and doorStepsNotShownMax the turn's total, so no count overflows.
+	doorStepsNotShownFrameMax = 1_000_000
+	doorStepsNotShownMax      = 1_000_000_000
+
 	// consoleDoorEarlyReports bounds the card reports a turn keeps while it
 	// waits for its own result frame (see turn).
 	consoleDoorEarlyReports = 64
@@ -98,6 +119,130 @@ type consoleOutFrame struct {
 	ReplyTo      string `json:"replyTo,omitempty"`
 	Report       bool   `json:"report,omitempty"`
 	CardsPending bool   `json:"cardsPending,omitempty"`
+	// Step is a step frame's tool step, and StepsNotShown the steps the
+	// gateway coalesced away since its last step frame.
+	Step          *consoleFrameStep `json:"step,omitempty"`
+	StepsNotShown int               `json:"stepsNotShown,omitempty"`
+}
+
+// UnmarshalJSON decodes a frame with its step fields apart, so a step or
+// stepsNotShown of the wrong type drops only that field, never the frame:
+// a result, notice or refused frame carrying one still ends its turn.
+func (f *consoleOutFrame) UnmarshalJSON(b []byte) error {
+	type plain consoleOutFrame
+	var aux struct {
+		plain
+		Step          json.RawMessage `json:"step"`
+		StepsNotShown json.RawMessage `json:"stepsNotShown"`
+	}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	*f = consoleOutFrame(aux.plain)
+	f.Step, f.StepsNotShown = nil, 0
+	if len(aux.Step) > 0 {
+		var st *consoleFrameStep
+		if json.Unmarshal(aux.Step, &st) == nil {
+			f.Step = st
+		}
+	}
+	if len(aux.StepsNotShown) > 0 {
+		var n int
+		if json.Unmarshal(aux.StepsNotShown, &n) == nil {
+			f.StepsNotShown = n
+		}
+	}
+	return nil
+}
+
+// consoleFrameStep is the part of a step frame's step the console reads: the
+// tool and the gateway's scrubbed title of the call.
+type consoleFrameStep struct {
+	Kind string `json:"kind"`
+	Tool string `json:"tool"`
+	Text string `json:"text"`
+}
+
+// doorSteps turns a door turn's step frames into the page's step rows. It
+// shows at most maxStepsPerTurn, whatever the gateway sends, and keeps one
+// note row counting the steps not shown: the ones the gateway coalesced away
+// (stepsNotShown) and the ones over this cap. The note is sent when its count
+// changed, at most once per row shown and once at the first drop over the
+// cap; the final count is sent when the turn ends. So a flood of frames is
+// not a flood of events.
+type doorSteps struct {
+	send     func(stepEvent)
+	shown    int
+	notShown int
+	noted    int
+	// rowNoted is whether the note has been sent since the last row.
+	rowNoted bool
+	capped   bool
+}
+
+// take handles one step frame of this turn.
+func (s *doorSteps) take(f consoleOutFrame) {
+	firstDrop := false
+	if f.Step != nil && f.Step.Kind == consoleStepKindTool {
+		if s.shown < maxStepsPerTurn {
+			s.shown++
+			s.rowNoted = false
+			tool := clip(f.Step.Tool, statusFragmentRunes)
+			title := tool
+			if title == "" {
+				title = doorStepUntitled
+			}
+			s.emit(stepEvent{
+				ID:     fmt.Sprintf("%s%d", doorStepIDPrefix, s.shown),
+				Kind:   stepKindTool,
+				Title:  title,
+				Detail: clip(f.Step.Text, statusLineRunes),
+				State:  stepStateDone,
+				Tool:   tool,
+				Door:   true,
+			})
+		} else {
+			s.addNotShown(1)
+			firstDrop = !s.capped
+			s.capped = true
+		}
+	}
+	if f.StepsNotShown > 0 {
+		s.addNotShown(min(f.StepsNotShown, doorStepsNotShownFrameMax))
+	}
+	if !s.rowNoted || firstDrop {
+		s.note()
+	}
+}
+
+// addNotShown adds n to the count of steps not shown, saturating.
+func (s *doorSteps) addNotShown(n int) {
+	s.notShown = min(s.notShown+n, doorStepsNotShownMax)
+}
+
+// flush sends the note's final count, if it is not on the page yet.
+func (s *doorSteps) flush() { s.note() }
+
+func (s *doorSteps) note() {
+	if s.notShown == s.noted {
+		return
+	}
+	s.noted = s.notShown
+	s.rowNoted = true
+	s.emit(stepEvent{ID: doorStepNoteID, Kind: stepKindNote, Title: s.noteTitle(), State: stepStateDone, Door: true})
+}
+
+func (s *doorSteps) noteTitle() string {
+	if s.notShown == 1 {
+		return doorStepNoteOne
+	}
+	return fmt.Sprintf(doorStepNoteMany, s.notShown)
+}
+
+func (s *doorSteps) emit(st stepEvent) {
+	if s.send != nil {
+		s.send(st)
+	}
 }
 
 // consoleDoor is the web console's bus connection for console-door turns.
@@ -198,12 +343,13 @@ func randomHex(n int) (string, error) {
 }
 
 // turn sends text to conversation on the console door as the person loginToken
-// names, calls status with each line the gateway shows while it works, and
+// names, calls status with each line the gateway shows while it works and
+// step, when not nil, with each step row (doorSteps), and
 // returns the answer: the terminal frame naming this turn's frame, or, when
 // that turn handed work to cards, the cards' report.
 // tick, when not nil, is called every consoleDoorKeepalive the gateway is
 // quiet after its first frame.
-func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken string, status func(string), tick func()) (string, error) {
+func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken string, status func(string), step func(stepEvent), tick func()) (string, error) {
 	if !d.nc.IsConnected() {
 		return "", errConsoleDoorDown
 	}
@@ -236,6 +382,9 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 		return "", fmt.Errorf("console door: %w", err)
 	}
 
+	steps := &doorSteps{send: step}
+	// The note's final count reaches the page before the turn's answer.
+	defer steps.flush()
 	seen := false
 	cardsTask := ""
 	lastLine := ""
@@ -305,6 +454,10 @@ func (d *consoleDoor) turn(ctx context.Context, conversation, text, loginToken s
 				return f.Text, nil
 			}
 			return lastLine, nil
+		case f.Kind == consoleFrameKindStep && f.InReplyTo == messageID:
+			// The gateway names the turn's frame on every step frame, so
+			// one naming another frame, or none, is not this turn's.
+			steps.take(f)
 		case f.Kind == "" && (f.InReplyTo == "" || f.InReplyTo == messageID):
 			// The conversation's output is mirrored to the newest turn's
 			// subject, so a line naming an earlier turn's frame is not this
@@ -351,7 +504,8 @@ func (s *server) loginToken(r *http.Request) string {
 }
 
 // doorTurnStream is handleChatStream's console-door turn: the gateway's
-// status lines as status events, then its answer as the reply.
+// status lines as status events and its tool steps as step events, then its
+// answer as the reply.
 func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.streamCeiling)
 	defer cancel()
@@ -364,7 +518,7 @@ func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg
 	out.send(eventStatus, statusEvent{Text: statusSending})
 	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(line string) {
 		out.send(eventStatus, statusEvent{Text: clip(line, statusLineRunes)})
-	}, out.keepalive)
+	}, func(st stepEvent) { out.send(eventStep, st) }, out.keepalive)
 	if err != nil {
 		code, detail := doorErrorCode(err), err.Error()
 		log.Printf(logPrefix+"session %s: console door turn failed: %v", sid, err)
@@ -378,7 +532,7 @@ func (s *server) doorTurnStream(w http.ResponseWriter, r *http.Request, sid, msg
 func (s *server) doorTurn(w http.ResponseWriter, r *http.Request, sid, msg string) {
 	ctx, cancel := context.WithTimeout(r.Context(), turnTimeout)
 	defer cancel()
-	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(string) {}, nil)
+	reply, err := s.door.turn(ctx, strings.TrimPrefix(sid, sessionIDPrefix), msg, s.loginToken(r), func(string) {}, nil, nil)
 	if err != nil {
 		log.Printf(logPrefix+"session %s: console door turn failed: %v", sid, err)
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: doorErrorCode(err), Detail: err.Error(), SessionID: sid})
