@@ -9186,17 +9186,22 @@ type pluginFailure struct {
 
 // evaluatePluginReadiness decides a plugin's Ready condition. failure is the
 // detected failure (image pull or staging container exit), nil otherwise.
+// renderedEnv is agentPluginRenderedEnvNames' result for the pass (nil when no
+// plugin sets spec.env). envIssues is pluginEnvIssues' report, returned so the
+// caller logs the same findings the Ready message carries; it is empty unless
+// the plugin is applied.
 func evaluatePluginReadiness(
 	agent *agentv1alpha1.PlatformAgent,
 	plugin *agentv1alpha1.AgentPlugin,
 	imageVolumeSupported bool,
 	duplicate bool,
 	failure *pluginFailure,
-) (phase string, condition metav1.Condition) {
-	degraded := func(reason, message string) (string, metav1.Condition) {
+	renderedEnv map[string]bool,
+) (phase string, condition metav1.Condition, envIssues []string) {
+	degraded := func(reason, message string) (string, metav1.Condition, []string) {
 		return "Degraded", metav1.Condition{
 			Type: "Ready", Status: metav1.ConditionFalse, Reason: reason, Message: message,
-		}
+		}, nil
 	}
 
 	switch {
@@ -9224,14 +9229,15 @@ func evaluatePluginReadiness(
 	if !imageVolumeSupported {
 		message = fmt.Sprintf("Plugin successfully staged via init container for agent %s (ImageVolumeSource unsupported).", agent.Name)
 	}
+	envIssues = pluginEnvIssues(agent, plugin, renderedEnv)
 	issues := append(pluginConfigIssues(plugin), pubsubRouteIssues(agent, plugin)...)
-	issues = append(issues, pluginEnvIssues(agent, plugin, imageVolumeSupported)...)
+	issues = append(issues, envIssues...)
 	if len(issues) > 0 {
 		message = fmt.Sprintf("%s %s", message, strings.Join(issues, " "))
 	}
 	return "Ready", metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionTrue, Reason: "Applied", Message: message,
-	}
+	}, envIssues
 }
 
 func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agent *agentv1alpha1.PlatformAgent, plugins []*agentv1alpha1.AgentPlugin, imageVolumeSupported bool) {
@@ -9246,6 +9252,13 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 		// instead; the requeue brings the scan back.
 		logf.FromContext(ctx).Error(err, "could not read the gateway's pods, so no AgentPlugin status is written this pass")
 		return
+	}
+
+	// The operator's env names, rendered once for every plugin's spec.env
+	// report, and only when some plugin declares spec.env.
+	var renderedEnv map[string]bool
+	if anyAgentPluginSetsEnv(plugins) {
+		renderedEnv = agentPluginRenderedEnvNames(agent, imageVolumeSupported)
 	}
 
 	for _, plugin := range plugins {
@@ -9264,7 +9277,7 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 		if f, exists := pluginFailures[plugin.Name]; exists {
 			failure = &f
 		}
-		phase, condition := evaluatePluginReadiness(agent, plugin, imageVolumeSupported, duplicate, failure)
+		phase, condition, envIssues := evaluatePluginReadiness(agent, plugin, imageVolumeSupported, duplicate, failure, renderedEnv)
 		condition.LastTransitionTime = now
 		plugin.Status.Phase = phase
 		meta.SetStatusCondition(&plugin.Status.Conditions, condition)
@@ -9278,10 +9291,6 @@ func (r *PlatformAgentReconciler) updatePluginStatuses(ctx context.Context, agen
 			continue
 		}
 		plugin.Status.LastUpdated = &now
-		var envIssues []string
-		if condition.Status == metav1.ConditionTrue {
-			envIssues = pluginEnvIssues(agent, plugin, imageVolumeSupported)
-		}
 		logPluginCondition(plugin, condition, envIssues)
 
 		if err := r.Status().Patch(ctx, plugin, patch); err != nil {

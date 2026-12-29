@@ -130,26 +130,42 @@ func isAgentPluginReservedSecretName(agent *agentv1alpha1.PlatformAgent, secretN
 	if agentv1alpha1.IsOperatorSecretName(secretName) {
 		return true
 	}
-	if secretName == defaultPlatformAgentSecrets {
+	// discord-bot is the fixed Secret the A2A gateway reads its Discord token
+	// from, whether or not this PlatformAgent arms a chat backend.
+	if secretName == defaultPlatformAgentSecrets || secretName == a2aDiscordBotSecretName {
 		return true
 	}
 	if agent != nil {
 		if agent.Name != "" && secretName == agent.Name+agentPluginAgentSecretSuffix {
 			return true
 		}
-		if h := agent.Spec.Harness; h != nil && h.Hermes != nil {
-			for _, ref := range []*corev1.SecretKeySelector{
-				h.Hermes.ApiServerSecretRef,
-				h.Hermes.SessionKVApiKeySecretRef,
-				h.Hermes.SessionKVSaltSecretRef,
-			} {
-				if ref != nil && ref.Name == secretName {
-					return true
-				}
-			}
+		if slices.ContainsFunc(agentSpecSecretRefs(agent), func(ref *corev1.SecretKeySelector) bool {
+			return ref != nil && ref.Name == secretName
+		}) {
+			return true
 		}
 	}
 	return false
+}
+
+// agentSpecSecretRefs lists the Secret refs a PlatformAgent's spec hands to
+// the operator's own containers: the Hermes API and session store keys, the
+// Slack tokens (A2A gateway, credential broker) and the Teams app identity
+// (Teams inbound, credential broker). Entries may be nil.
+func agentSpecSecretRefs(agent *agentv1alpha1.PlatformAgent) []*corev1.SecretKeySelector {
+	var refs []*corev1.SecretKeySelector
+	if h := agent.Spec.Harness; h != nil && h.Hermes != nil {
+		refs = append(refs, h.Hermes.ApiServerSecretRef, h.Hermes.SessionKVApiKeySecretRef, h.Hermes.SessionKVSaltSecretRef)
+	}
+	if in := agent.Spec.Integration; in != nil {
+		if in.Slack != nil {
+			refs = append(refs, in.Slack.BotTokenSecretRef, in.Slack.AppTokenSecretRef)
+		}
+		if in.Teams != nil {
+			refs = append(refs, in.Teams.AppIdSecretRef, in.Teams.AppPasswordSecretRef)
+		}
+	}
+	return refs
 }
 
 // isAgentPluginForbiddenSecretName reports whether secretName is forbidden for
@@ -247,6 +263,9 @@ func agentPluginEnvDropClass(agent *agentv1alpha1.PlatformAgent, e corev1.EnvVar
 // the live render. The report is informational: filterAgentPluginEnvVars in
 // buildPodTemplateSpec is what decides which entries reach the container.
 func agentPluginRenderedEnvNames(agent *agentv1alpha1.PlatformAgent, imageVolumeSupported bool) map[string]bool {
+	if agent == nil {
+		return nil
+	}
 	pt := buildPodTemplateSpec(agent, "", "", "", "", nil, renderOptions{imageVolumeSupported: imageVolumeSupported})
 	names := map[string]bool{}
 	for _, c := range pt.Spec.Containers {
@@ -265,18 +284,15 @@ func agentPluginRenderedEnvNames(agent *agentv1alpha1.PlatformAgent, imageVolume
 // name for a refused secretKeyRef); it never reports a value. It mirrors that
 // filter as pluginConfigIssues mirrors the spec.config allowlist, so the
 // findings are surfaced on status and logged once rather than logged from the
-// render path on every reconcile.
-func pluginEnvIssues(agent *agentv1alpha1.PlatformAgent, plugin *agentv1alpha1.AgentPlugin, imageVolumeSupported bool) []string {
+// render path on every reconcile. rendered is agentPluginRenderedEnvNames'
+// result, computed once per pass by the caller.
+func pluginEnvIssues(agent *agentv1alpha1.PlatformAgent, plugin *agentv1alpha1.AgentPlugin, rendered map[string]bool) []string {
 	if plugin == nil || len(plugin.Spec.Env) == 0 {
 		return nil
 	}
 	var brokerSecrets []string
 	if agent != nil && agent.Spec.Integration != nil {
 		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
-	}
-	var rendered map[string]bool
-	if agent != nil {
-		rendered = agentPluginRenderedEnvNames(agent, imageVolumeSupported)
 	}
 	var issues []string
 	for i, e := range plugin.Spec.Env {
@@ -289,4 +305,12 @@ func pluginEnvIssues(agent *agentv1alpha1.PlatformAgent, plugin *agentv1alpha1.A
 		}
 	}
 	return issues
+}
+
+// anyAgentPluginSetsEnv reports whether any of plugins declares spec.env, so a
+// status pass renders the operator's env names only when a plugin needs them.
+func anyAgentPluginSetsEnv(plugins []*agentv1alpha1.AgentPlugin) bool {
+	return slices.ContainsFunc(plugins, func(p *agentv1alpha1.AgentPlugin) bool {
+		return p != nil && len(p.Spec.Env) > 0
+	})
 }

@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -228,6 +229,23 @@ func TestFilterAgentPluginEnvVars(t *testing.T) {
 	if len(names) != 2 || !names["PLUGIN_OWN"] || !names["EXAMPLE_MCP_URL"] {
 		t.Errorf("surviving plugin env names = %v, want PLUGIN_OWN and EXAMPLE_MCP_URL", names)
 	}
+
+	// Each chat-integration Secret, under its default and its custom name.
+	for _, tc := range chatIntegrationSecretCases() {
+		t.Run("chat/"+tc.name, func(t *testing.T) {
+			env := []corev1.EnvVar{
+				{Name: "PLUGIN_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: tc.secretName},
+					Key:                  "k",
+				}}},
+				{Name: "EXAMPLE_MCP_URL", Value: "https://mcp.example"},
+			}
+			kept, names := filterAgentPluginEnvVars(tc.agent(), env, nil)
+			if len(kept) != 1 || kept[0].Name != "EXAMPLE_MCP_URL" || names["PLUGIN_TOKEN"] {
+				t.Errorf("filterAgentPluginEnvVars kept %+v, want only EXAMPLE_MCP_URL (Secret %s refused)", kept, tc.secretName)
+			}
+		})
+	}
 }
 
 func TestWithoutEnvNames(t *testing.T) {
@@ -287,6 +305,43 @@ func TestValidateExtraVolumeMountsRejectsAgentPluginOperatorSecrets(t *testing.T
 			}
 		})
 	}
+
+	// Each chat-integration Secret, under its default and its custom name.
+	for _, tc := range chatIntegrationSecretCases() {
+		t.Run("chat/"+tc.name, func(t *testing.T) {
+			agent := tc.agent()
+			plugin := &agentv1alpha1.AgentPlugin{
+				ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: agent.Namespace},
+				Spec: agentv1alpha1.AgentPluginSpec{
+					AgentRef: agent.Name,
+					Env: []corev1.EnvVar{{
+						Name: "PLUGIN_TOKEN",
+						ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: tc.secretName},
+							Key:                  "k",
+						}},
+					}},
+				},
+			}
+			if msg := validateExtraVolumeMounts(agent, plugin); !strings.Contains(msg, "Secret "+tc.secretName) {
+				t.Errorf("validateExtraVolumeMounts() = %q, want a refusal naming Secret %s", msg, tc.secretName)
+			}
+		})
+	}
+	// A chat Secret name is reserved only where this agent names it.
+	agent = a2aTestAgent()
+	plugin := &agentv1alpha1.AgentPlugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: agent.Namespace},
+		Spec: agentv1alpha1.AgentPluginSpec{AgentRef: agent.Name, Env: []corev1.EnvVar{{
+			Name: "PLUGIN_TOKEN",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "slack-bot"}, Key: "k",
+			}},
+		}}},
+	}
+	if msg := validateExtraVolumeMounts(agent, plugin); msg != "" {
+		t.Errorf("validateExtraVolumeMounts() = %q for a Secret this agent does not name, want empty", msg)
+	}
 }
 
 func TestPluginEnvIssues(t *testing.T) {
@@ -310,7 +365,7 @@ func TestPluginEnvIssues(t *testing.T) {
 		},
 	}
 
-	issues := pluginEnvIssues(agent, plugin, true)
+	issues := pluginEnvIssues(agent, plugin, agentPluginRenderedEnvNames(agent, true))
 	want := []string{
 		"Ignored spec.env[1] LD_PRELOAD: reserved name.",
 		"Ignored spec.env[2] MEMORY_PROVIDER: operator-rendered name.",
@@ -326,7 +381,92 @@ func TestPluginEnvIssues(t *testing.T) {
 	}
 
 	none := &agentv1alpha1.AgentPlugin{Spec: agentv1alpha1.AgentPluginSpec{Env: plugin.Spec.Env[:1]}}
-	if issues := pluginEnvIssues(agent, none, true); len(issues) != 0 {
+	if issues := pluginEnvIssues(agent, none, agentPluginRenderedEnvNames(agent, true)); len(issues) != 0 {
 		t.Errorf("pluginEnvIssues() for a kept entry = %q, want none", issues)
+	}
+}
+
+// chatSecretCase is one chat-integration Secret an AgentPlugin secretKeyRef
+// may not name: the agent the case configures, and the Secret name.
+type chatSecretCase struct {
+	name       string
+	agent      func() *agentv1alpha1.PlatformAgent
+	secretName string
+}
+
+// chatIntegrationSecretCases covers each chat-integration Secret the
+// PlatformAgent hands to the A2A gateway, the credential broker or Teams
+// inbound: the Slack bot and app token refs and the Teams app id and password
+// refs, each under its default name (platform-agent-secrets, when the ref is
+// unset) and under a custom ref name, and the fixed discord-bot Secret.
+func chatIntegrationSecretCases() []chatSecretCase {
+	ref := func(name, key string) *corev1.SecretKeySelector {
+		return &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: name}, Key: key}
+	}
+	slack := func(bot, app *corev1.SecretKeySelector) func() *agentv1alpha1.PlatformAgent {
+		return func() *agentv1alpha1.PlatformAgent {
+			a := a2aTestAgent()
+			a.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{Slack: &agentv1alpha1.SlackSpec{
+				Enabled: ptr.To(true), BotTokenSecretRef: bot, AppTokenSecretRef: app,
+			}}
+			return a
+		}
+	}
+	teams := func(id, password *corev1.SecretKeySelector) func() *agentv1alpha1.PlatformAgent {
+		return func() *agentv1alpha1.PlatformAgent {
+			a := a2aTestAgent()
+			a.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{Teams: &agentv1alpha1.TeamsSpec{
+				Enabled: ptr.To(true), AppIdSecretRef: id, AppPasswordSecretRef: password,
+			}}
+			return a
+		}
+	}
+	return []chatSecretCase{
+		{"slack-bot-token-default", slack(nil, ref("slack-app", "token")), defaultPlatformAgentSecrets},
+		{"slack-bot-token-custom", slack(ref("slack-bot", "token"), ref("slack-app", "token")), "slack-bot"},
+		{"slack-app-token-default", slack(ref("slack-bot", "token"), nil), defaultPlatformAgentSecrets},
+		{"slack-app-token-custom", slack(ref("slack-bot", "token"), ref("slack-app", "token")), "slack-app"},
+		{"teams-app-id-default", teams(nil, ref("teams-password", "password")), defaultPlatformAgentSecrets},
+		{"teams-app-id-custom", teams(ref("teams-id", "id"), ref("teams-password", "password")), "teams-id"},
+		{"teams-app-password-default", teams(ref("teams-id", "id"), nil), defaultPlatformAgentSecrets},
+		{"teams-app-password-custom", teams(ref("teams-id", "id"), ref("teams-password", "password")), "teams-password"},
+		{"discord-bot", a2aTestAgent, a2aDiscordBotSecretName},
+	}
+}
+
+func TestEvaluatePluginReadinessReportsDroppedEnvOnReady(t *testing.T) {
+	agent := a2aTestAgent()
+	plugin := &agentv1alpha1.AgentPlugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "examplemcp", Namespace: agent.Namespace},
+		Spec: agentv1alpha1.AgentPluginSpec{
+			AgentRef: agent.Name,
+			Image:    "gcr.io/example/plugin:v1",
+			Env: []corev1.EnvVar{
+				{Name: "EXAMPLE_MCP_URL", Value: "https://mcp.example"},
+				{Name: "LD_PRELOAD", Value: "plugin-value"},
+			},
+		},
+	}
+	rendered := agentPluginRenderedEnvNames(agent, true)
+
+	phase, condition, envIssues := evaluatePluginReadiness(agent, plugin, true, false, nil, rendered)
+	want := "Ignored spec.env[1] LD_PRELOAD: reserved name."
+	if phase != "Ready" || condition.Status != metav1.ConditionTrue {
+		t.Fatalf("evaluatePluginReadiness() = %q, %+v, want Ready", phase, condition)
+	}
+	if !strings.Contains(condition.Message, want) {
+		t.Errorf("Ready message = %q, want it to carry %q", condition.Message, want)
+	}
+	if strings.Contains(condition.Message, "plugin-value") {
+		t.Errorf("Ready message carries an env value: %q", condition.Message)
+	}
+	if len(envIssues) != 1 || envIssues[0] != want {
+		t.Errorf("envIssues = %q, want [%q]", envIssues, want)
+	}
+
+	// A degraded plugin reports its failure alone and returns no env issues.
+	_, degraded, envIssues := evaluatePluginReadiness(agent, plugin, true, true, nil, rendered)
+	if degraded.Status != metav1.ConditionFalse || strings.Contains(degraded.Message, "LD_PRELOAD") || len(envIssues) != 0 {
+		t.Errorf("degraded plugin: condition %+v, envIssues %q; want no env issues", degraded, envIssues)
 	}
 }
