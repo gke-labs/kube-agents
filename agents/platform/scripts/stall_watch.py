@@ -3743,13 +3743,34 @@ def record_listing(management_project: str) -> tuple[Sweep, list]:
 #: window (at most 1024 clusters) over the widest round (16).
 ROUNDS_MAX_LIMIT = 64
 #: The script entry's timeoutSeconds on the helpers profile, which the
-#: worker's deadline reserve counts from: the round gate plans within it. The
+#: worker's deadline reserve counts from: the round gate plans within it, or
+#: within less when KA_SCRIPT_DEADLINE says the bound is shorter. The
 #: live row's spec.scripts entry sets this value (the Hermes job's own sweep
 #: budget), under the 30-minute interval so a run ends before the next slot.
 RECORD_SCRIPT_TIMEOUT_SECONDS = TICK_BUDGET_SECONDS
 #: When this process started, on time.monotonic(): the worker's deadline
 #: counts from the script's spawn, so the round gate does too.
 _PROCESS_STARTED = time.monotonic()
+#: The same start on the wall clock, for KA_SCRIPT_DEADLINE's unix seconds.
+_PROCESS_STARTED_WALL = time.time()
+#: The unix second the worker kills this script (a2a/worker-adapter, #11251):
+#: the end of its bound, min(the entry's timeoutSeconds, what was left of the
+#: task's deadline when it started). An older worker doesn't set it.
+SCRIPT_DEADLINE_ENV = "KA_SCRIPT_DEADLINE"
+
+
+def round_gate_deadline() -> float:
+    """The bound the round gate plans within: KA_SCRIPT_DEADLINE less the
+    script's start, never more than RECORD_SCRIPT_TIMEOUT_SECONDS and never
+    below 0. Absent or not a whole number of seconds (an older worker), it is
+    RECORD_SCRIPT_TIMEOUT_SECONDS, the entry's timeout, as before. A bound
+    already spent lets no later round start; the first starts regardless."""
+    raw = os.environ.get(SCRIPT_DEADLINE_ENV, "").strip()
+    try:
+        end = int(raw)
+    except ValueError:
+        return float(RECORD_SCRIPT_TIMEOUT_SECONDS)
+    return max(0.0, min(float(RECORD_SCRIPT_TIMEOUT_SECONDS), end - _PROCESS_STARTED_WALL))
 
 
 def rounds_max(targets: object) -> int:
@@ -3982,7 +4003,7 @@ def delegate_parts(ctx: SweepContext, order: list[str]) -> list[ClusterPart]:
         # The gate counts elapsed time from the script's spawn, as the
         # worker's deadline does; the first round, started unconditionally,
         # is its first timing.
-        gate = delegate_client.RoundGate(RECORD_SCRIPT_TIMEOUT_SECONDS, started=_PROCESS_STARTED)
+        gate = delegate_client.RoundGate(round_gate_deadline(), started=_PROCESS_STARTED)
         gate.round_done(time.monotonic() - begun)
         while rounds_used < rounds and len(asked) < len(order) and gate.may_start() and not round_cut(asked, by_cluster):
             batch = order[len(asked) : len(asked) + width]
