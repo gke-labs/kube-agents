@@ -224,10 +224,10 @@ func (s *natsScheduleSubmitter) request(ctx context.Context, namespace, subject 
 	defer cancel()
 	msg, err := sub.NextMsgWithContext(wait)
 	if err != nil {
-		return fmt.Errorf("%w: no answer on %s: %v", ErrScheduleGatewayUnavailable, subject, err)
+		return fmt.Errorf("%w: %w: no answer on %s: %v", ErrScheduleGatewayUnavailable, ErrScheduleSubmitOutcomeUnknown, subject, err)
 	}
 	if err := json.Unmarshal(msg.Data, out); err != nil {
-		return fmt.Errorf("%w: the answer doesn't decode: %v", ErrScheduleGatewayUnavailable, err)
+		return fmt.Errorf("%w: %w: the answer doesn't decode: %v", ErrScheduleGatewayUnavailable, ErrScheduleSubmitOutcomeUnknown, err)
 	}
 	return nil
 }

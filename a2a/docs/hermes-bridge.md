@@ -550,7 +550,9 @@ a click on an incident option whose button carries the mark of a card held to it
 the thread, or when the gateway can tie the click to no report (`docs/designs/spec-chatops-gateway.md`, "Proactive posts"). A click through the inject door names the clicked message in its request, and the door
 sets the root of that planted report as the turn's `replyTo`: the turn carries the report kept on that root, or none when the plant
 route no longer keeps it; on a session pod's route the gateway opens no turn for that click with none kept, as for the click on an incident option above. A report the inject door's eval-only plant route
-planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
+planted is kept in memory alone and never stored, unless the plant asked to be durable: that one is also stored at the thread address of its
+inject thread conversation (`inject:thread/<id>`, stored at `(key, key)`, so its chat id keeps the `inject:` prefix), and only there
+(`docs/designs/spec-chatops-gateway.md`, the plant route). Then, with no relayed part (the post was one
 the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
 gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports
@@ -1250,8 +1252,10 @@ deadline), and trace/step parts share the remaining 2880, so the heartbeat keeps
 trace's share, and an interval short enough to spend the heartbeat's share silences the
 heartbeat and never the trace. Past the trace's share, calls are counted and one entry, `tool` `activity-budget` with `status`
 `truncated` and `dropped` saying how many, goes out at the terminal ahead of the result. The stream keeps every activity
-part; the relay drops the artifact on purpose (debug and audit views never render to
-chat), and the inject door's probe is where a reader sees it.
+part, and the relay renders none of it to chat (debug and audit views never do). For a console
+turn's own task it sends each entry's tool and scrubbed title, and nothing else, as a step frame
+([spec-chatops-gateway.md](../../docs/designs/spec-chatops-gateway.md), the console transport). The
+inject door's probe is where a reader sees the whole entry.
 
 The turn's steps go on a `steps` artifact as `kube-agents.step/v1` records
 ([`a2a/lib/stepmsg`](../lib/stepmsg/stepmsg.go)):
@@ -1265,7 +1269,7 @@ The turn's steps go on a `steps` artifact as `kube-agents.step/v1` records
 
 A step the record refuses to encode is skipped, with one log line per task. One task publishes at most
 256 steps, counted against the trace's share as well, and past either they are dropped uncounted
-(the `activity-budget` marker counts calls). The relay ignores `steps`, as it ignores `activity`.
+(the `activity-budget` marker counts calls). The relay ignores `steps`. Of `activity` it relays only a console turn's own tool steps, as step frames.
 
 Each of these also carries a `kube-agents.chat/v1` chat message where the payload spec's
 "Chat messages" section puts one (`chat.go`, the answer laid out by `a2a/lib/chatanswer`): a completed `result`'s last chunk holds the

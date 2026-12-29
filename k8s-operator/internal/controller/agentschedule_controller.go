@@ -99,6 +99,10 @@ const (
 	// waiting on a gateway retry gets when run claims turn off before the
 	// gateway takes it (holdUserSchedule).
 	agentScheduleEventClaimDropped = "ClaimDropped"
+	// agentScheduleEventClaimDroppedOutcomeUnknown: the Warning a claimed
+	// slot gets when it is dropped while its profile's pin is not in force
+	// after a submission whose answer did not arrive (refuseForProfilePin).
+	agentScheduleEventClaimDroppedOutcomeUnknown = "ClaimDroppedOutcomeUnknown"
 	// agentScheduleEventRunStoredNoReport,
 	// agentScheduleEventRunHadNoClusterInScope and
 	// agentScheduleEventRunScopeListingUnavailable: the Warnings a built-in
@@ -173,6 +177,14 @@ const (
 	// gateway would refuse every run, so none is submitted; a user schedule
 	// can't name a script, so one on such a profile never runs.
 	agentScheduleReasonProfileScriptsOnly = "ProfileScriptsOnly"
+	// agentScheduleReasonProfilePinNotInForce: the schedule's profile is one
+	// whose admission policy the PlatformAgent expects (the fleet-audit
+	// profile while the chart's entry says its policy ships, the helpers
+	// profile while the helper routes are requested), and that policy is not
+	// in force (scheduleProfilePinRefusal). No scheduled run or run-now
+	// fires, a run-now's token is marked handled, and the schedule is looked
+	// at again in profilePinRetry, since nothing watches the policy.
+	agentScheduleReasonProfilePinNotInForce = builtinSchedulesReasonProfilePinNotInForce
 )
 
 // The Submitted condition's reasons.
@@ -221,6 +233,12 @@ const (
 // ErrScheduleGatewayUnavailable is a submission the gateway did not answer:
 // the slot stays claimed and is retried with the same idempotency key.
 var ErrScheduleGatewayUnavailable = errors.New("the gateway did not accept the submission")
+
+// ErrScheduleSubmitOutcomeUnknown is a submission that reached the bus and
+// whose answer did not arrive, or did not decode: the gateway may have
+// started the run. It comes wrapped with ErrScheduleGatewayUnavailable, so
+// the slot is retried as for any submission the gateway did not answer.
+var ErrScheduleSubmitOutcomeUnknown = errors.New("the submission was sent and its answer did not arrive")
 
 // ErrScheduleRateLimited is the gateway refusing a run under the trigger's
 // cap: the slot is counted and dropped, never retried.
@@ -380,6 +398,10 @@ type schedulePass struct {
 	// found an admitted user schedule with a creator deferred only because
 	// its PlatformAgent's run claims are off (holdUserSchedule).
 	runClaimsOffCron cron.Schedule
+	// pinRefused: accept() refused the schedule because its profile's
+	// admission policy is expected and not in force
+	// (agentScheduleReasonProfilePinNotInForce).
+	pinRefused bool
 }
 
 func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metrics, c) }
@@ -564,6 +586,9 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if !accepted && pass.pinRefused {
+		return r.refuseForProfilePin(ctx, &sched, cronSched, pass)
+	}
 	if !accepted && pass.runClaimsOffCron != nil {
 		return r.holdUserSchedule(ctx, &sched, pass)
 	}
@@ -683,6 +708,16 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
+	}
+	// Ahead of every origin's own checks, so no schedule on a pinned profile
+	// fires while its pin is expected and not in force.
+	if why := scheduleProfilePinRefusal(ctx, r.profilePinChecker(), agent, sched); why != "" {
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonProfilePinNotInForce, why
+		pass.pinRefused = true
+		meta.SetStatusCondition(&sched.Status.Conditions, cond)
+		// The schedule, parsed: the refusal still moves a claimed cadence
+		// slot to the next one (dropPending).
+		return cronSched, nil, false, nil
 	}
 	if origin != agentv1alpha1.AgentScheduleOriginBuiltin {
 		cond.Status = metav1.ConditionFalse
@@ -1032,6 +1067,83 @@ func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSch
 		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
 			"run-now %q ignored: %s, so a run-now on %s doesn't run", token, why, ignoredRunNowSubject(sched))
 	}
+}
+
+// refuseForProfilePin is the pass of a schedule refused for its profile's
+// pin, whatever its origin. A run already in flight is still tracked and
+// still stopped by a stop token: the refusal starts nothing, and ends
+// nothing an admin can end. A slot claimed before the refusal is dropped,
+// not sent once the pin is in force again, and so is a run-now asked for
+// meanwhile. The schedule is looked at again soon, since nothing watches the
+// policy.
+func (r *AgentScheduleReconciler) refuseForProfilePin(ctx context.Context, sched *agentv1alpha1.AgentSchedule, cronSched cron.Schedule, pass *schedulePass) (ctrl.Result, error) {
+	st := &sched.Status
+	now := r.now()
+	r.trackDeliveries(ctx, sched, now, pass)
+	if st.ActiveTaskID != "" {
+		r.trackActive(ctx, sched, now, pass)
+	}
+	stopRetry, err := r.handleStop(ctx, sched, pass)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if st.PendingSlot != nil {
+		logf.FromContext(ctx).Info("dropped a claimed slot: the schedule's profile pin is not in force",
+			"schedule", sched.Name, "slot", st.PendingSlot.SlotTime.UTC(), "runNow", st.PendingSlot.RunNow)
+		r.warnDroppedClaimOutcomeUnknown(sched)
+		r.dropPending(sched, cronSched, now)
+	}
+	r.ignoreRunNowWhilePinNotInForce(sched)
+	requeue := profilePinRetry
+	if stopRetry && agentScheduleRetry < requeue {
+		requeue = agentScheduleRetry
+	}
+	return ctrl.Result{RequeueAfter: requeue}, r.writeStatus(ctx, sched, pass)
+}
+
+// warnDroppedClaimOutcomeUnknown says in a Warning that the schedule's
+// claimed slot, being dropped, was submitted and its answer did not arrive,
+// naming the slot (its time, or the run-now token) and the submission's
+// idempotency key. A claim never submitted, or one the gateway refused, gets
+// none.
+func (r *AgentScheduleReconciler) warnDroppedClaimOutcomeUnknown(sched *agentv1alpha1.AgentSchedule) {
+	p := sched.Status.PendingSlot
+	if p == nil || !p.SubmitOutcomeUnknown || r.Recorder == nil {
+		return
+	}
+	slot := "slot " + p.SlotTime.UTC().Format(time.RFC3339)
+	if p.RunNow != "" {
+		slot = fmt.Sprintf("run-now %q", p.RunNow)
+	}
+	r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventClaimDroppedOutcomeUnknown,
+		"dropped the claimed %s (idempotency key %s) while the schedule isn't admitted (%s): its submission got no answer, so the gateway may have started the run",
+		slot, p.IdempotencyKey, agentScheduleReasonProfilePinNotInForce)
+}
+
+// ignoreRunNowWhilePinNotInForce marks the schedule's unhandled run-now
+// token handled while its profile's pin is not in force, for any origin, and
+// says so in a Warning.
+func (r *AgentScheduleReconciler) ignoreRunNowWhilePinNotInForce(sched *agentv1alpha1.AgentSchedule) {
+	token := sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
+	if token == "" || token == sched.Status.LastHandledRunNow {
+		return
+	}
+	sched.Status.LastHandledRunNow = token
+	if r.Recorder != nil {
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
+			"run-now %q ignored: the schedule isn't admitted (%s), so it doesn't run", token, agentScheduleReasonProfilePinNotInForce)
+	}
+}
+
+// profilePinChecker is the reconciler's reading of the profile pins: the
+// policies uncached through APIReader, the profile through the client, and
+// again through APIReader where a dry-run met a conflict.
+func (r *AgentScheduleReconciler) profilePinChecker() profilePinChecker {
+	policies := r.APIReader
+	if policies == nil {
+		policies = r.Client
+	}
+	return profilePinChecker{policies: policies, profiles: r.Client, fresh: policies}
 }
 
 // positivelyBuiltin is whether a schedule is known to be built-in: its origin
@@ -1599,6 +1711,9 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		if !errors.Is(err, ErrScheduleGatewayUnavailable) {
 			logf.FromContext(ctx).Error(err, "submitting a scheduled run", "schedule", sched.Name, "key", p.IdempotencyKey)
 		}
+		if errors.Is(err, ErrScheduleSubmitOutcomeUnknown) {
+			p.SubmitOutcomeUnknown = true
+		}
 		claimed := p.SlotTime.UTC()
 		if p.RunNow != "" {
 			claimed = p.ClaimedAt.UTC()
@@ -1929,6 +2044,8 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		// A migrated schedule runs at its profile's unattended tier, as a
 		// built-in does, so its profile must allow it.
 		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("a migrated schedule runs at its profile's %s tier, and AgentProfile %q doesn't allow it", agentv1alpha1.AgentProfileTierUnattended, profile.Name), nil
+	case migrated && migratedParamsProblem(&profile, sched.Spec.Parameters) != "":
+		return agentScheduleReasonProfileDisallowed, fmt.Sprintf("the gateway would refuse a migrated run's parameters: %s, so its job keeps running on Hermes cron", migratedParamsProblem(&profile, sched.Spec.Parameters)), nil
 	case migrated && migratedClusterProblem(&profile, sched.Spec.Parameters) != "":
 		// A migrated run gets no report credential, so the gateway refuses
 		// one whose route names no cluster. Admitted, it would stand its

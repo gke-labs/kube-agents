@@ -7,7 +7,7 @@ name: GHES Proxy Tests
 #
 # Not a required check, so the `paths:` filters on the triggers decide whether
 # it runs: a change that does not touch the proxy starts no run. The gosec
-# step builds the scanner from k8s-operator/go.mod's pin (the module declares
+# step builds the scanner from hack/gosec/go.mod's pin (the module declares
 # none), so that module's go.mod and go.sum are inputs of this check too.
 # Because the check is not required, a gosec finding here reds the check but
 # holds no merge until an owner adds `Run GHES Proxy Tests` to the ruleset.
@@ -21,15 +21,15 @@ on:
     paths:
       - "hack/ghes-proxy/**"
       - ".github/workflows/ghes-proxy-test.yml"
-      - "k8s-operator/go.mod"
-      - "k8s-operator/go.sum"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
   push:
     branches: [main]
     paths:
       - "hack/ghes-proxy/**"
       - ".github/workflows/ghes-proxy-test.yml"
-      - "k8s-operator/go.mod"
-      - "k8s-operator/go.sum"
+      - "hack/gosec/go.mod"
+      - "hack/gosec/go.sum"
   workflow_dispatch:
 
 concurrency:
@@ -73,7 +73,7 @@ jobs:
       # built in one step and run from this module's directory in the next.
       - name: Run gosec
         run: |
-          go -C ../../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          go -C ../../hack/gosec build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
           "$RUNNER_TEMP/gosec" ./...
 
       - name: Test

@@ -32,19 +32,14 @@ spec:
           description: AgentPlugin is the Schema for the agentplugins API.
           properties:
             apiVersion:
-              description: |-
-                APIVersion defines the versioned schema of this representation of an object.
-                Servers should convert recognized schemas to the latest internal value, and
-                may reject unrecognized values.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              description:
+                APIVersion defines the versioned schema of this representation
+                of an object.
               type: string
             kind:
-              description: |-
-                Kind is a string value representing the REST resource this object represents.
-                Servers may infer this from the endpoint the client submits requests to.
-                Cannot be updated.
-                In CamelCase.
-                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              description:
+                Kind is a string value representing the REST resource this
+                object represents.
               type: string
             metadata:
               type: object
@@ -57,10 +52,9 @@ spec:
                     name.
                   type: string
                 config:
-                  description: |-
-                    Config allows providing runtime overrides merged into the agent's config.yaml.
-                    When TargetProfile is set the overrides are merged into that profile's config
-                    instead of the default profile's.
+                  description:
+                    Config allows providing runtime overrides merged into
+                    the agent's config.yaml.
                   type: string
                 env:
                   description:
@@ -152,42 +146,16 @@ spec:
                   description: Image is the OCI image reference containing the plugin.
                   type: string
                 imagePullPolicy:
-                  description: |-
-                    ImagePullPolicy specifies if the image should be pulled.
-                    Defaults to IfNotPresent.
+                  description: ImagePullPolicy specifies if the image should be pulled.
                   enum:
                     - Always
                     - Never
                     - IfNotPresent
                   type: string
                 targetProfile:
-                  description: |-
-                    TargetProfile installs this plugin into a named Hermes profile (for example
-                    "platform") instead of the default one. Empty means the default profile.
-
-                    A Hermes plugin is only usable by the profile it is installed in: the plugin's
-                    register(ctx) hook runs when that profile loads it, and hooks such as
-                    ctx.register_skill() are what make its skills resolvable. Mounting alone is not
-                    enough — the plugin must also appear in that profile's plugins.enabled — so the
-                    operator both stages the image for the profile and emits a config overlay that
-                    enables it there. The two are always written together, for every profile name
-                    including a cluster-<...> one; a plugin that is present but not enabled is inert and
-                    fails only later, at the point of use.
-
-                    The image is mounted at /opt/agent-plugins/<profile>/<plugin>, outside the data PVC,
-                    and linked into profiles/<profile>/plugins/<plugin> at startup. Mounting it into the
-                    PVC directly had the kubelet create the profile directory before the entrypoint ran,
-                    which suppressed the profile's own scaffold — see pluginProfileMountRoot in the
-                    controller.
-
-                    The operator cannot validate that the profile exists: profiles are scaffolded at
-                    pod startup, not by the operator. A name that matches no profile yields a plugin
-                    that is never loaded; the entrypoint warns when an overlay names a missing profile.
-
-                    "default" is rejected rather than accepted as a synonym for the default profile.
-                    That profile lives at the agent home root, not under profiles/, so targeting it by
-                    name would mount the plugin into profiles/default/ — a directory nothing reads,
-                    leaving it silently inert. Leave the field empty for the default profile.
+                  description:
+                    TargetProfile installs this plugin into a named Hermes
+                    profile (for example "platform") instead of the default one.
                   maxLength: 63
                   pattern: ^[a-z0-9][a-z0-9-]*$
                   type: string

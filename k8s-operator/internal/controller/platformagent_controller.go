@@ -750,7 +750,8 @@ type PlatformAgentReconciler struct {
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
 	// (usageNewerFieldOrigins), the four stockout proposal readings as one
 	// (usageNewerFieldStockoutProposals), the three inference totals as one
-	// (usageNewerFieldInference), lastHumanActiveTime, and each other
+	// (usageNewerFieldInference), the two stockout report totals as one
+	// (usageNewerFieldStockoutReports), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
 	// the first-schema counters and not every later field. A record per field
@@ -1840,6 +1841,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			brokerProfiles.config.SessionSigningPublic = key.Public
 		}
 	}
+	// The admission policy that pins the helpers profile, for the broker's
+	// helper route switches, read after kube-proxy for the same reason; carried
+	// on the context to the BuiltinSchedules condition. A read that fails is
+	// not in force: the routes stay off and the pass looks again
+	// (helpersPinRecheck).
+	brokerProfiles.config.HelpersPin = r.helpersPinForBroker(ctx, renderAgent)
+	ctx = withHelpersPinRead(ctx, brokerProfiles.config.HelpersPin)
 
 	// 10c. Reconcile the shell sandbox before the credential proxy, and both before
 	// the workload that connects to them. Neither client blocks on the proxy — the
@@ -1886,6 +1894,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
 		d = minPositive(d, proxyProfileMap.requeue)
+		// The helpers pin, while the helper routes are requested: nothing
+		// watches its policy or binding.
+		d = minPositive(d, helpersPinRecheck(renderAgent))
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2325,6 +2336,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if proxyProfileMap.requeue > 0 {
 		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
 	}
+	// The helpers pin, while the helper routes are requested: nothing
+	// watches its policy or binding, so the pass looks again in
+	// profilePinRetry, in force or not.
+	if d := helpersPinRecheck(renderAgent); d > 0 {
+		requeueAfter = min(requeueAfter, d)
+	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.drainEndRequeue)
@@ -2351,7 +2368,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // returns the secret re-read's interval, the ceiling the caller already
 // applies, so the min it feeds leaves the caller's value alone.
 func (r *PlatformAgentReconciler) usageStatusRequeue(agent *agentv1alpha1.PlatformAgent) time.Duration {
-	if r.usageStatusPruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
+	if r.usageStatusPruned(agent) || r.usageEnvScalePruned(agent) || r.busReplicasStatusPruned(agent) || r.onboardingStatusPruned(agent) || r.inferencePruned(agent) || r.observedVersionPruned(agent) || r.universeDomainPruned(agent) || r.sizingStatusPruned(agent) || r.sessionCapStatusPruned(agent) || r.sessionWarmStatusPruned(agent) || r.hermesCronPruned(agent) || r.hermesCronRemainingPruned(agent) || r.hermesCronSuspendedMigratedPruned(agent) {
 		return usageStatusReprobeInterval
 	}
 	return secretEnvReprobeInterval
@@ -5222,8 +5239,9 @@ func (r *PlatformAgentReconciler) agentEgressDNSClusterIPs(ctx context.Context, 
 // open one.
 //
 // The cost is a stale policy after an opt-out: the door stays shut for anything
-// the agent Pod later needs to reach. The egressPolicy CRD field description
-// carries that warning, so it reaches kubectl explain.
+// the agent Pod later needs to reach. The EgressPolicy Go doc comment carries
+// that warning (cmd/crd-trim keeps the CRD description itself to a one-sentence
+// summary).
 //
 // otlpEndpoint is the endpoint resolveOTLPEndpoint returned for this
 // reconcile; the policy's OTel rule names the namespace it reads off it, so
@@ -6135,6 +6153,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			scopeClustersListedConditionCurrent(a, a2a.scopeClustersCondition) &&
 			tierPermissionsConditionCurrent(a, a2a.tierPermissions) &&
 			builtinSchedulesConditionCurrent(a, a2a.builtinSchedulesCondition) &&
+			fleetAuditNotGatedConditionCurrent(a, a2a.fleetAuditNotGatedCondition) &&
 			r.onboardingStatusCurrent(a, a2a.onboarding) &&
 			gatewayElectedConditionCurrent(a, gatewayElectedImage(a, a2a.gatewayElected))
 	}
@@ -6175,6 +6194,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6748,6 +6768,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	tierPermissionsUnchanged := tierPermissionsConditionCurrent(agent, a2a.tierPermissions)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
+		fleetAuditNotGatedConditionCurrent(agent, a2a.fleetAuditNotGatedCondition) &&
 		r.onboardingStatusCurrent(agent, a2a.onboarding)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6771,6 +6792,13 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// From the spec alone, so it is resolved here rather than passed in like the
 	// telemetry and policy results, which take a discovery to produce.
 	newActiveInterfaces := resolveActiveInterfaces(agent)
+	newRepositoriesCount := ptr.To(resolveRepositoriesCount(agent))
+	newSizingTier, newSizingCappedByQuota := resolveUsageSizing(agent)
+	usageEnvScalePruned := r.usageStatusPruned(agent) || r.usageEnvScalePruned(agent)
+	usageEnvScaleUnchanged := usageEnvScalePruned ||
+		(usageGaugeEqual(agent.Status.Usage.RepositoriesCount, newRepositoriesCount) &&
+			agent.Status.Usage.SizingTier == newSizingTier &&
+			usageBoolPtrEqual(agent.Status.Usage.SizingCappedByQuota, newSizingCappedByQuota))
 
 	// The install's default model, read from its LiteLLM config, with the reasoning
 	// effort its entry states (empty on a found read when it states none). A negative
@@ -6820,6 +6848,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		agent.Status.Telemetry.OTLPEndpointSource == otlpSource &&
 		networkPolicyStatusUnchanged(agent.Status.NetworkPolicy, netpolProfile) &&
 		(r.usageStatusPruned(agent) || slices.Equal(agent.Status.Usage.ActiveInterfaces, newActiveInterfaces)) &&
+		usageEnvScaleUnchanged &&
 		inferenceUnchanged &&
 		universeDomainUnchanged &&
 		externalEgressUnchanged &&
@@ -6868,10 +6897,18 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	agent.Status.NetworkPolicy.MetadataDaemonIP = netpolProfile.MetadataDaemonIP
 	agent.Status.NetworkPolicy.MetadataDaemonPort = netpolProfile.MetadataDaemonPort
 	agent.Status.NetworkPolicy.MetadataDaemonIPSource = netpolProfile.MetadataDaemonSource
-	// The one usage field this writer owns. The counters beside it are carried
-	// through as read: Update sends the whole status, so leaving them alone
-	// here is what keeps them intact once something does write them.
+	// The spec- and sizing-derived usage fields this writer owns. The counters
+	// beside them are carried through as read: Update sends the whole status,
+	// so leaving them alone here is what keeps them intact once something does
+	// write them. The newer environment-scale fields are written only while
+	// unpruned so an unrelated status write does not refresh a fresh pruning
+	// record.
 	agent.Status.Usage.ActiveInterfaces = newActiveInterfaces
+	if !usageEnvScalePruned {
+		agent.Status.Usage.RepositoriesCount = newRepositoriesCount
+		agent.Status.Usage.SizingTier = newSizingTier
+		agent.Status.Usage.SizingCappedByQuota = newSizingCappedByQuota
+	}
 	agent.Status.Inference = newInference
 	agent.Status.ResolvedUniverseDomain = resolvedUniverseDomain
 	agent.Status.UniverseDomainSource = universeDomainSource
@@ -6953,6 +6990,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setTierPermissionsCondition(agent, a2a.tierPermissions, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
+	setFleetAuditNotGatedCondition(agent, a2a.fleetAuditNotGatedCondition, now)
 	wroteOnboarding := setOnboardingStatus(agent, a2a.onboarding)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
@@ -6969,6 +7007,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	}
 	r.noteProvisionRetrying(agent, retryingRose, a2a.provisionRetrying)
 	r.noteUsageStatusEcho(ctx, agent, newActiveInterfaces)
+	if !usageEnvScalePruned && !r.usageStatusPruned(agent) {
+		r.noteUsageEnvScaleEcho(ctx, agent, newRepositoriesCount, newSizingTier, newSizingCappedByQuota)
+	}
 	r.noteBusReplicasEcho(agent, writtenBusReplicas)
 	r.noteBusMigrationEcho(agent, wroteBusMigration)
 	r.noteOnboardingEcho(agent, wroteOnboarding)
@@ -7030,6 +7071,55 @@ func (r *PlatformAgentReconciler) noteUsageStatusEcho(ctx context.Context, agent
 		return
 	}
 	r.noteUsageEcho(ctx, agent, len(agent.Status.Usage.ActiveInterfaces) != 0)
+}
+
+func usageBoolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// usageEnvScalePruned reports whether the served CRD was recently seen to
+// prune status.usage's environment-scale fields (repositoriesCount, sizingTier,
+// sizingCappedByQuota) while serving status.usage itself.
+func (r *PlatformAgentReconciler) usageEnvScalePruned(agent *agentv1alpha1.PlatformAgent) bool {
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	recorded, ok := r.prunedNewerFields[usagePollKey(agent)][usageNewerFieldEnvScale]
+	return ok && time.Since(recorded) < usageStatusReprobeInterval
+}
+
+// noteUsageEnvScaleEcho records whether the served CRD echoed back the
+// environment-scale fields written to status.usage. RepositoriesCount is always
+// non-nil on write, so it is a reliable witness for the group.
+func (r *PlatformAgentReconciler) noteUsageEnvScaleEcho(ctx context.Context, agent *agentv1alpha1.PlatformAgent, wantRepos *int64, wantTier string, wantCapped *bool) {
+	if wantRepos == nil {
+		return
+	}
+	echoed := usageGaugeEqual(agent.Status.Usage.RepositoriesCount, wantRepos) &&
+		agent.Status.Usage.SizingTier == wantTier &&
+		usageBoolPtrEqual(agent.Status.Usage.SizingCappedByQuota, wantCapped)
+	key := usagePollKey(agent)
+	r.prunedNewerFieldsMu.Lock()
+	defer r.prunedNewerFieldsMu.Unlock()
+	if r.prunedNewerFields == nil {
+		r.prunedNewerFields = map[string]map[string]time.Time{}
+	}
+	if echoed {
+		delete(r.prunedNewerFields[key], usageNewerFieldEnvScale)
+		return
+	}
+	if r.prunedNewerFields[key] == nil {
+		r.prunedNewerFields[key] = map[string]time.Time{}
+	}
+	recorded, held := r.prunedNewerFields[key][usageNewerFieldEnvScale]
+	fresh := held && time.Since(recorded) < usageStatusReprobeInterval
+	r.prunedNewerFields[key][usageNewerFieldEnvScale] = time.Now()
+	if !fresh {
+		logf.FromContext(ctx).Info("the served CRD does not carry the newer status.usage field; apply this release's CRD to get it, which is probed again after the interval",
+			"platformagent", key, "field", usageNewerFieldEnvScale, "reprobeAfter", usageStatusReprobeInterval.String())
+	}
 }
 
 // noteUsageEcho is the one record both status.usage writers keep: echoed
@@ -8644,7 +8734,8 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	// The built-in AgentSchedules (reconcileBuiltinSchedules), so an edit to
-	// one, or its deletion, is put back. Spec and deletion, and for the
+	// one, or its deletion, is put back. Spec and deletion, an edit to an
+	// annotation the operator owns (builtinAnnotationsChanged), and for the
 	// onboarding canary alone its run-now and run status too
 	// (onboardingScheduleStatusChanged): status.onboarding follows that run.
 	// Any other schedule's status moves at every slot, and the PlatformAgent
@@ -8660,7 +8751,7 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			"denied", denied)
 	} else if mgr != nil && mgr.GetRESTMapper() != nil {
 		if _, err := mgr.GetRESTMapper().RESTMapping(scheduleGVK.GroupKind(), scheduleGVK.Version); err == nil {
-			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged())))
+			bld = bld.Owns(&agentv1alpha1.AgentSchedule{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))
 			// A migrated schedule (the Hermes cron import's, owned by no
 			// PlatformAgent) that stops firing must drop its job from the
 			// yield list at once, or the job runs nowhere until the next

@@ -945,7 +945,7 @@ go vet ./...
 go test -race ./...
 ```
 
-`k8sapiproxy-test.yml` runs those and gosec, built from `k8s-operator/go.mod`'s pin (this module
+`k8sapiproxy-test.yml` runs those and gosec, built from `hack/gosec/go.mod`'s pin (this module
 declares none); `make gosec` at the repository root runs the same scan over this module.
 
 A kube-agents release `X.Y.Z` below `1.0.0` tags this module `k8s-api-proxy/vX.Y.Z` at the release commit,
