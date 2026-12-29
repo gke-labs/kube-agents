@@ -665,6 +665,17 @@ class WebConsoleBusPathTest(unittest.TestCase):
         self.assertEqual(labels.get("app.kubernetes.io/name"), "web-console")
         self.assertEqual(labels.get("app.kubernetes.io/instance"), "t")
 
+    def test_on_the_console_gets_neither_the_agent_address_nor_its_key(self) -> None:
+        env = WebConsoleRenderTest()._console_env(self._render("--set", "webConsole.gatewayTurns=true"))
+        self.assertNotIn("HERMES_URL", env)
+        self.assertNotIn("API_SERVER_KEY", env)
+
+    def test_off_the_console_keeps_the_agent_address_and_its_key(self) -> None:
+        for extra in ((), ("--set", "webConsole.gatewayTurns=false")):
+            env = WebConsoleRenderTest()._console_env(self._render(*extra))
+            self.assertEqual(env["HERMES_URL"], "http://platform-agent.ns.svc.cluster.local:8642")
+            self.assertIn("API_SERVER_KEY", env)
+
     def test_off_nothing_of_the_bus_renders(self) -> None:
         docs = self._render()
         cr = next(d for d in docs if d["kind"] == "PlatformAgent")
