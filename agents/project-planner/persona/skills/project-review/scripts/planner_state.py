@@ -59,9 +59,14 @@ The rules `save` holds, so a run can't break them by wording:
 - `save` reads the plans itself, and the saved `plans` is what it read. A
   silent run has no plan whose phase or gate result changed from the last
   saved state's `plans`. Without --repo, `save` reads no plans.
-- The digest's plan lines are `save`'s: the digest a run passes carries none,
-  and a line that reads as one, in any spelling (plan_claim), is refused.
-  `save` puts the changed plans' lines right after the header.
+- The digest's plan lines are `save`'s: with --repo, the digest a run passes
+  carries none: each of its lines after the header is blank, an item or the
+  closing line, as written (DIGEST_LINE_STARTS), and no line carries raw HTML
+  or a character reference. `save` puts the changed
+  plans' lines right after the header. Without --repo, `save` adds no plan
+  line, and a run's line that reads as one in a spelling plan_claim knows is
+  refused. plan_claim doesn't know every spelling: it reads the line as it
+  renders, and a Markdown or HTML spelling it misses passes.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -232,8 +237,8 @@ def digest_candidates(digest: str) -> list[tuple[str, str]]:
     return found
 
 
-# A digest's plan lines are save's own (with_plan_lines): any line the run wrote that reads as one is
-# refused, however it's spelled. The line is read as it renders:
+# Without --repo, a run's line that reads as a plan line is refused (with --repo, DIGEST_LINE_STARTS holds
+# the lines to the format instead). The line is read as it renders, and a spelling these rules miss passes:
 # - HTML entities unescaped and HTML comments and tags (quoted attributes included) dropped; a Markdown
 #   link's destination (balanced parentheses, escapes, a quoted title) and a reference link's
 #   label dropped, and a bracket that touches a word from outside read as part of it ([pl]an, p[lan]);
@@ -332,7 +337,7 @@ def _first_run_claims(text: str) -> bool:
 
 
 def plan_claim(line: str) -> bool:
-    """Whether a digest line reads as a plan line, however it's spelled."""
+    """Whether a digest line reads as a plan line, in the spellings the rules above read."""
     markup_free = _PLAN_HTML_RE.sub("", html.unescape(line))
     for quotes in (None, True, False):
         text = markup_free if quotes is None else _without_link_targets(markup_free, quotes)
@@ -344,6 +349,20 @@ def plan_claim(line: str) -> bool:
         if any(_first_run_claims(reading) for reading in readings):
             return True
     return False
+
+
+# With --repo, save writes the digest's plan lines itself (with_plan_lines), so it holds the run's own
+# lines to the digest format (project-review/SKILL.md, The digest) as written, byte for byte: each line
+# after the header is an item or the closing line. A line spelled to read as a plan line, with markup,
+# look-alikes or anything else, doesn't start like an item and is refused. There's nothing to render.
+DIGEST_LINE_STARTS = ("- stalled: ", "- repeated: ", "- drift: ", "- candidate (", "What I didn't check: ")
+
+
+def _carries_markup(line: str) -> bool:
+    """Raw HTML or a character reference: a tag can break a line where the text has none (<br>), and a
+    reference can spell one, with or without its semicolon. The digest's lines are plain text and links,
+    so neither has a place in them; a bare & that decodes to itself (a link's query) is plain text."""
+    return "<" in line or html.unescape(line) != line
 
 
 def with_plan_lines(digest: str, lines: list[str], changed: int = 0) -> str:
@@ -374,7 +393,8 @@ def run_digest(saved: str) -> str:
     return header + "".join(rest)
 
 
-def check_digest(digest: str) -> None:
+def check_digest(digest: str, *, plans_read: bool = False) -> None:
+    """The digest rules. With plans_read (save read the plans, under --repo), its lines are the format's own."""
     if digest.strip() == SILENT:
         raise Refused("a silent run passes no --digest")
     if not digest.strip():
@@ -387,12 +407,20 @@ def check_digest(digest: str) -> None:
         # The persona's answer contract (persona.yaml answer.opensWith) withholds any other opening,
         # and a saved digest nobody sees would still mark its items reported and its candidates named.
         raise Refused(f"the digest starts with its header line, {DIGEST_OPENING!r}: {digest.splitlines()[0][:80]!r}")
-    for line in digest.splitlines():
+    for number, line in enumerate(digest.splitlines()):
         # As written and as rendered: an entity can spell one too.
         if _BIDI_CONTROLS_RE.search(line) or _BIDI_CONTROLS_RE.search(html.unescape(line)):
             raise Refused(f"a digest line carries a bidirectional override or isolate, which can show it reordered: {line[:120]!r}")
-        if plan_claim(line):
-            raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
+        if not plans_read:
+            if plan_claim(line):
+                raise Refused(f"save writes the digest's plan lines itself; leave them out: {line[:120]!r}")
+            continue
+        if number and line.strip() and not line.startswith(DIGEST_LINE_STARTS):
+            raise Refused("save writes the digest's plan lines itself; each line after the header is an item "
+                          "(- stalled: , - repeated: , - drift: , - candidate (<label>): ) or the closing line "
+                          f"(What I didn't check: ), as written: {line[:120]!r}")
+        if _carries_markup(line):
+            raise Refused(f"a digest line carries raw HTML or a character reference, which can render as another line: {line[:120]!r}")
 
 
 # --- the state --------------------------------------------------------------------
@@ -487,7 +515,7 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
         if changed:
             raise Refused(f"a silent run reports no plan, and these plans' gate results changed: {changed}")
     else:
-        check_digest(digest)
+        check_digest(digest, plans_read=plans is not None)
         in_digest = digest_candidates(digest)
         keys = [key for _, key in in_digest]
         if len(set(keys)) != len(keys):

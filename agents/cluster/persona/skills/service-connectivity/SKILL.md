@@ -1,6 +1,6 @@
 ---
 name: service-connectivity
-description: Finds why one workload cannot reach another service in the cluster, hits DNS resolution failures, or suffers Istio / Cloud Service Mesh sidecar version skew and Envoy xDS NACK loops. Use for connection timeouts, "dial tcp i/o timeout", "connection refused" to a Service, a Service with no endpoints, traffic blocked by a NetworkPolicy, DNS resolution timeouts ("lookup ... i/o timeout", "no such host", "Temporary failure in name resolution", "SERVFAIL") or kube-dns saturation during rapid node scaling, and service-mesh Envoy NACK loops (`gRPC config for type.googleapis.com/envoy.config.* rejected`, `istio_authn`), `istio-proxy` OOMKilled restarts, or ingress gateway HTTP 503 `UH` (`no_healthy_upstream`). Reads the Service, its endpoints, NetworkPolicies, kube-system DNS components, and `istio-system`/`asm-system` mesh control-plane revisions alongside `istio-proxy` versions and logs, and proposes the fix.
+description: Finds why one workload cannot reach another service in the cluster, hits DNS resolution failures, or suffers Istio / Cloud Service Mesh sidecar version skew and Envoy xDS NACK loops. Use for HTTP 502, 503 or 504 that a workload gets from a Service it calls, connection timeouts, "dial tcp i/o timeout", "connection refused" to a Service, a Service with no endpoints, traffic blocked by a NetworkPolicy, DNS resolution timeouts ("lookup ... i/o timeout", "no such host", "Temporary failure in name resolution", "SERVFAIL") or kube-dns saturation during rapid node scaling, and service-mesh Envoy NACK loops (`gRPC config for type.googleapis.com/envoy.config.* rejected`, `istio_authn`), `istio-proxy` OOMKilled restarts, or ingress gateway HTTP 503 `UH` (`no_healthy_upstream`). Reads the Service, its endpoints, NetworkPolicies, kube-system DNS components, and `istio-system`/`asm-system` mesh control-plane revisions alongside `istio-proxy` versions and logs, and proposes the fix.
 ---
 
 # Task
@@ -11,6 +11,8 @@ Name why traffic from a source workload to a target Service fails, why DNS resol
 
 ## Service-to-service connectivity
 
+Run every step below before you report, whatever the first one finds: one fault on the path can hide another. A NetworkPolicy that drops the call or its DNS lookup hides a `targetPort` that no container serves, and a numeric `targetPort` mismatch still leaves the endpoints ready.
+
 1. Read the target Service and its ready endpoints:
 
    ```bash
@@ -18,13 +20,15 @@ Name why traffic from a source workload to a target Service fails, why DNS resol
    kubectl get endpointslices -n <target_namespace> -l kubernetes.io/service-name=<target_service> -o custom-columns='NAME:.metadata.name,ADDRESSES:.endpoints[*].addresses[*],READY:.endpoints[*].conditions.ready,PORTS:.ports[*].port'
    ```
 
-2. If there are no ready endpoints, the target itself is failing or its selector matches nothing. Check the selector against the target pods' labels, then load the skill the target's state calls for (`pod-crashloop-oom`, `pod-pending-scheduling`, `pod-container-creating`):
+2. Read the target pods' readiness, declared ports, command and args, and compare each Service port's `targetPort` with them:
 
    ```bash
-   kubectl get pods -n <target_namespace> -l <selector> -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready'
+   kubectl get pods -n <target_namespace> -l <selector> -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,PORTS:.spec.containers[*].ports[*].containerPort,PORT_NAMES:.spec.containers[*].ports[*].name,COMMAND:.spec.containers[*].command,ARGS:.spec.containers[*].args'
    ```
 
-3. If endpoints are ready, read the NetworkPolicies on both sides, projected to selectors and rules:
+   If there are no ready endpoints, the target itself is failing or its selector matches nothing. Check the Service's selector against the labels of the target workload's pods (`kubectl get pods -n <target_namespace> --show-labels`), then load the skill the target's state calls for (`pod-crashloop-oom`, `pod-pending-scheduling`, `pod-container-creating`) to find the target's cause. Then come back for step 3, and report every fault from this skill's Reporting section.
+
+3. Read the NetworkPolicies on both sides, projected to selectors and rules:
 
    ```bash
    kubectl get networkpolicies -n <source_namespace> -o json | jq '[.items[] | {name: .metadata.name, podSelector: .spec.podSelector, policyTypes: .spec.policyTypes, egress: .spec.egress, ingress: .spec.ingress}]'
@@ -107,14 +111,15 @@ When `istio-proxy` sidecars restart with `OOMKilled` (exit code `137`), emit Env
 
 ## Reporting
 
-Record the finding as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) describes. Stop once the cause, the evidence and the patch are written.
+Record the finding as the `workload-triage-scan` skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`) describes. Stop once the cause, the evidence and the patch are written. For service-to-service connectivity, report only after every step of that section: name every fault the steps found, and fix all of them in one patch.
 
 # Signatures
 
 - Empty endpoints with matching pods Ready: the Service selector or `targetPort` is wrong; correct it.
-- An `Egress` policy on the source pods with no rule allowing the target's pod labels and port: add the egress rule. Include DNS (UDP and TCP 53 to `kube-dns`) if egress is default-deny.
+- An `Egress` policy on the source pods with no rule allowing the target's pod labels and port, or none for DNS (UDP and TCP 53 to the cluster's DNS: the `kube-dns` and `node-local-dns` pods in `kube-system`, or an `ipBlock` for the `kube-dns` Service `ClusterIP/32` on non-Dataplane-V2 clusters with legacy NetworkPolicy, and `169.254.20.10` and `169.254.169.254`): add the missing egress rule. Without DNS, the source cannot resolve the Service's name (`bad address`, `no such host`).
 - An `Ingress` policy on the target pods with no rule for the source: add the ingress rule.
-- `connection refused` with ready endpoints: the container is not listening on `targetPort`; compare it with the container's port and command.
+- `connection refused` with ready endpoints, or a named `targetPort` that no container port's `name` matches: the Service cannot reach the container on `targetPort`; set `targetPort` to the port the container serves.
+- Ready endpoints with a numeric `targetPort` that matches no declared `containerPort`: a lead, not proof, because `containerPort` is informational. Confirm the port the container serves from its command and args, and quote only that port setting from them; if they set another port, set `targetPort` to it.
 - `lookup ... i/o timeout`, `no such host`, `Temporary failure in name resolution`, or `SERVFAIL` during rapid node scaling on a Standard `kube-dns` cluster with `kube-dns` high CPU/memory utilization, restarts, `dnsmasq` concurrent-query errors, or coarse `ConfigMap/kube-dns-autoscaler` ratios (`nodesPerReplica` / `coresPerReplica` / low `min`): propose a tighter `ConfigMap/kube-dns-autoscaler` `linear` override (with explicit `min` and `max`) and recommend enabling NodeLocal DNSCache (`addonsConfig.dnsCacheConfig.enabled: true`) or migrating to Cloud DNS (`CLOUD_DNS`).
 - DNS timeouts during scale-outs with `DaemonSet/node-local-dns` absent and `addonsConfig.dnsCacheConfig` omitted or disabled: every pod UDP lookup to the `kube-dns` ClusterIP takes a node conntrack entry (multiplied by `ndots:5`) and saturates `kube-dns` before `kube-dns-autoscaler` adds replicas; recommend enabling NodeLocal DNSCache (in a maintenance window on Standard) or migrating to Cloud DNS (`CLOUD_DNS`), plus tighter `kube-dns-autoscaler` overrides if staying on `kube-dns`.
 - DNS timeouts on GKE Autopilot, or on a `CLOUD_DNS` cluster with `Deployment/kube-dns` absent or scaled to 0: confirm `CLOUD_DNS` and NodeLocal DNSCache status, do not propose `ConfigMap/kube-dns-autoscaler` edits, and check `NetworkPolicy` egress to `169.254.20.10` / `169.254.169.254`, `node-local-dns` pod health/logs, and Cloud DNS quotas or forwarding latency.
