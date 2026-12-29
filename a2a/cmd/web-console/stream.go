@@ -191,11 +191,9 @@ func (s *server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	defer s.invalidateChannelCache()
 	// Released when Hermes' stream ends, which may be after the browser left.
 	defer s.release(sid)
+	// beginTurn refuses an agent session's ID while the console door is on,
+	// so every turn here is the console's own.
 	if s.door != nil {
-		if agentSession {
-			writeError(w, http.StatusForbidden, "gateway_turns_only", "Direct agent session turns are disabled when gateway turns are enabled.")
-			return
-		}
 		s.doorTurnStream(w, r, sid, msg)
 		return
 	}
