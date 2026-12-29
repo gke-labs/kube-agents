@@ -3535,6 +3535,8 @@ _child_mode = False
 #: A child's budget: under helpers-cluster's 600 s script deadline, with room
 #: to print its part. Clusters it can't finish say so in the part (cut).
 CHILD_BUDGET_SECONDS = 480
+#: The worker's deadline for this script (#11251): the unix second it kills it.
+SCRIPT_DEADLINE_ENV = "KA_SCRIPT_DEADLINE"
 #: This tick's coverage in record mode: {"read": asked, "sweepable": all}.
 _record_coverage: dict[str, int] = {}
 #: Rounds to step past the saved cursor: the loaded run's count of standing
@@ -3751,26 +3753,35 @@ RECORD_SCRIPT_TIMEOUT_SECONDS = TICK_BUDGET_SECONDS
 #: When this process started, on time.monotonic(): the worker's deadline
 #: counts from the script's spawn, so the round gate does too.
 _PROCESS_STARTED = time.monotonic()
-#: The same start on the wall clock, for KA_SCRIPT_DEADLINE's unix seconds.
+#: The same moment on the wall clock, which KA_SCRIPT_DEADLINE is read
+#: against.
 _PROCESS_STARTED_WALL = time.time()
-#: The unix second the worker kills this script (a2a/worker-adapter, #11251):
-#: the end of its bound, min(the entry's timeoutSeconds, what was left of the
-#: task's deadline when it started). An older worker doesn't set it.
-SCRIPT_DEADLINE_ENV = "KA_SCRIPT_DEADLINE"
+
+
+def script_seconds_left(at: float) -> float | None:
+    """Seconds from `at`, a time.monotonic reading in this process, to the
+    worker's deadline for this script (KA_SCRIPT_DEADLINE, whole unix
+    seconds); None when the variable is unset or not a whole number. Read
+    against the wall clock at spawn, carried forward on the monotonic clock,
+    as the worker counts its bound from the spawn."""
+    try:
+        deadline = int(os.environ.get(SCRIPT_DEADLINE_ENV, "").strip())
+    except ValueError:
+        return None
+    return deadline - (_PROCESS_STARTED_WALL + (at - _PROCESS_STARTED))
 
 
 def round_gate_deadline() -> float:
-    """The bound the round gate plans within: KA_SCRIPT_DEADLINE less the
-    script's start, never more than RECORD_SCRIPT_TIMEOUT_SECONDS and never
-    below 0. Absent or not a whole number of seconds (an older worker), it is
-    RECORD_SCRIPT_TIMEOUT_SECONDS, the entry's timeout, as before. A bound
-    already spent lets no later round start; the first starts regardless."""
-    raw = os.environ.get(SCRIPT_DEADLINE_ENV, "").strip()
-    try:
-        end = int(raw)
-    except ValueError:
+    """The bound the round gate plans within: the worker's deadline less the
+    script's start (script_seconds_left at the spawn), never more than
+    RECORD_SCRIPT_TIMEOUT_SECONDS and never below 0. With no deadline (an
+    older worker), it is RECORD_SCRIPT_TIMEOUT_SECONDS, the entry's timeout,
+    as before. A bound already spent lets no later round start; the first
+    starts regardless."""
+    left = script_seconds_left(_PROCESS_STARTED)
+    if left is None:
         return float(RECORD_SCRIPT_TIMEOUT_SECONDS)
-    return max(0.0, min(float(RECORD_SCRIPT_TIMEOUT_SECONDS), end - _PROCESS_STARTED_WALL))
+    return max(0.0, min(float(RECORD_SCRIPT_TIMEOUT_SECONDS), left))
 
 
 def rounds_max(targets: object) -> int:
