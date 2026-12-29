@@ -167,6 +167,91 @@ func TestAuditReportStoreBrokerTokenAndExecTierDrop(t *testing.T) {
 	}
 }
 
+// The broker's reader list of an install, as the Deployment renders it.
+func renderedReaderList(t *testing.T, agent *agentv1alpha1.PlatformAgent) string {
+	t.Helper()
+	broker := buildCredentialProxyDeployment(agent, "hash")
+	profiles, ok := storeEnvValue(broker.Spec.Template.Spec.Containers[0].Env, auditReportProfilesEnv)
+	if !ok {
+		t.Fatalf("the broker has no %s", auditReportProfilesEnv)
+	}
+	return profiles
+}
+
+// An install that does not name the interim platform persona renders the
+// reader list of every install, byte for byte.
+func TestTheReaderListIsUnchangedWithoutThePlatformPersona(t *testing.T) {
+	for name, persona := range map[string]*agentv1alpha1.PlatformPersonaSpec{
+		"no field":         nil,
+		"an empty field":   {},
+		"an empty profile": {Profile: ""},
+	} {
+		agent := reportStoreAgent("")
+		agent.Spec.PlatformPersona = persona
+		if got := renderedReaderList(t, agent); got != "fleet-audit,platform" {
+			t.Errorf("%s: the reader list is %q, want the list of every install", name, got)
+		}
+	}
+}
+
+// The interim name joins the reader list only when the field names it.
+func TestTheReaderListNamesThePlatformPersonaWhenTheFieldNamesIt(t *testing.T) {
+	agent := reportStoreAgent("")
+	agent.Spec.PlatformPersona = &agentv1alpha1.PlatformPersonaSpec{Profile: "platform-persona"}
+	if got := renderedReaderList(t, agent); got != "fleet-audit,platform,platform-persona" {
+		t.Errorf("the reader list is %q", got)
+	}
+}
+
+// No other value of the field adds a name: the operator compares the value
+// and never copies it, so a CRD that admits more still grants nothing.
+func TestAValueThatIsNotTheInterimNameAddsNothingToTheReaderList(t *testing.T) {
+	for _, value := range []string{
+		"attacker-profile",
+		"platform",
+		"fleet-audit",
+		"platform-persona,attacker-profile",
+		"attacker-profile,platform-persona",
+		" platform-persona",
+		"platform-persona ",
+		"Platform-Persona",
+		"platform-persona-2",
+		"*",
+	} {
+		agent := reportStoreAgent("")
+		agent.Spec.PlatformPersona = &agentv1alpha1.PlatformPersonaSpec{Profile: value}
+		if got := renderedReaderList(t, agent); got != "fleet-audit,platform" {
+			t.Errorf("spec.platformPersona.profile %q: the reader list is %q", value, got)
+		}
+	}
+}
+
+// The exec tier drops the reader list with the interim name on it, as it
+// drops the list of every install.
+func TestTheExecTierHasNoReaderListWithThePlatformPersonaOn(t *testing.T) {
+	agent := reportStoreAgent("")
+	agent.Spec.PlatformPersona = &agentv1alpha1.PlatformPersonaSpec{Profile: "platform-persona"}
+	broker := buildCredentialProxyDeployment(agent, "hash")
+	exec := buildCredentialProxyExecTierDeployment(agent, broker.DeepCopy())
+	for _, c := range exec.Spec.Template.Spec.Containers {
+		if value, ok := storeEnvValue(c.Env, auditReportProfilesEnv); ok {
+			t.Errorf("the exec tier container %s keeps %s=%q", c.Name, auditReportProfilesEnv, value)
+		}
+	}
+}
+
+// A CR cannot put the interim name on the reader list through
+// spec.deployment.env: the name of the variable is reserved.
+func TestSpecDeploymentEnvCannotAddTheInterimNameToTheReaderList(t *testing.T) {
+	agent := reportStoreAgent("")
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+		{Name: auditReportProfilesEnv, Value: "fleet-audit,platform,platform-persona"},
+	}}
+	if got := renderedReaderList(t, agent); got != "fleet-audit,platform" {
+		t.Errorf("the reader list is %q", got)
+	}
+}
+
 func admits(rule networkingv1.NetworkPolicyIngressRule, protocol corev1.Protocol, port int32) bool {
 	if len(rule.Ports) == 0 {
 		return true
