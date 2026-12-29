@@ -152,7 +152,7 @@ func (t *triageRoute) activeFor(ctx context.Context, opened bool) ([]string, boo
 // again, so the dedup entry stays. "Still deciding" is an earlier call for the
 // same event mid-post: rolled back, so the next sighting asks again, and not
 // counted against the store. Anything else is rolled back and, for a 429 or a
-// 5xx, fed to the session breaker as a failed create would be.
+// 5xx, fed to the session breaker's gate count (recordGate).
 func (d *dispatcher) gateFailed(ev TriageEvent, sid string, err error) {
 	var ge *triagesubmit.GateError
 	if errors.As(err, &ge) && ge.Permanent() {
@@ -166,7 +166,7 @@ func (d *dispatcher) gateFailed(ev TriageEvent, sid string, err error) {
 		return
 	}
 	if errors.As(err, &ge) && ge.CountsAgainstStore() && d.injector != nil {
-		d.injector.breaker.record(ge.Status, ge.RetryAfter)
+		d.injector.breaker.recordGate(ge.Status, ge.RetryAfter)
 	}
 	log.Printf("dispatcher: triage gate for %s/%s (sid=%s): %v", ev.Namespace, ev.Name, sid, err)
 	d.metrics.injectErrors.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, "gate").Inc()

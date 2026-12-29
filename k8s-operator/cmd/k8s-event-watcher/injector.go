@@ -83,8 +83,11 @@ type injector struct {
 
 // sessionBreaker counts consecutive 429 and 5xx answers to POST /sessions
 // and, past sessionBreakerThreshold, holds session creates for a cooldown.
-// Only POST /sessions feeds it: the inject and follow-up POSTs have a session
-// already and are not what piles up on a struggling daemon.
+// The inject and follow-up POSTs don't feed it: they have a session already
+// and are not what piles up on a struggling daemon. With the triage gate on,
+// the gate's 429 and 5xx answers feed it too, counted apart (recordGate): each
+// sighting creates its session before it asks the gate, so a 201 must not
+// clear a run of gate failures.
 //
 // Mutex-guarded because every cluster's dispatcher reaches it from its own
 // goroutine. The clock is a field so tests drive the cooldown without
@@ -93,6 +96,9 @@ type sessionBreaker struct {
 	mu sync.Mutex
 	// failures is the consecutive 429 or 5xx count since the last 201.
 	failures int
+	// gateFailures is the consecutive triage-gate 429 or 5xx count since the
+	// gate last decided.
+	gateFailures int
 	// openUntil is when the hold ends; zero while the breaker is closed.
 	openUntil time.Time
 	// openedBy is the status that tripped the breaker, for the log line.
@@ -130,6 +136,40 @@ func (b *sessionBreaker) record(status int, retryAfter string) {
 	if b.failures < sessionBreakerThreshold {
 		return
 	}
+	b.open(status, retryAfter, b.failures, "POST /sessions")
+}
+
+// recordGate takes one triage-gate answer that did not decide and counts
+// against the store, a 429 or a 5xx, in a count of its own that only a gate
+// decision clears (gateDecided), and opens the breaker at the threshold as
+// record does. An answer while the breaker is open changes nothing.
+func (b *sessionBreaker) recordGate(status int, retryAfter string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.openUntil.IsZero() && b.now().Before(b.openUntil) {
+		return
+	}
+	if status != http.StatusTooManyRequests && status < http.StatusInternalServerError {
+		return
+	}
+	b.gateFailures++
+	if b.gateFailures < sessionBreakerThreshold {
+		return
+	}
+	b.open(status, retryAfter, b.gateFailures, "triage gate")
+}
+
+// gateDecided closes the gate's count: the gate answered with a decision.
+func (b *sessionBreaker) gateDecided() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.gateFailures = 0
+}
+
+// open holds session creates for sessionBreakerCooldown or the response's
+// Retry-After when that is longer, capped at sessionBreakerMaxCooldown. The
+// caller holds b.mu.
+func (b *sessionBreaker) open(status int, retryAfter string, failures int, route string) {
 	now := b.now()
 	cooldown := sessionBreakerCooldown
 	if asked, ok := parseRetryAfter(retryAfter, now); ok && asked > cooldown {
@@ -140,8 +180,8 @@ func (b *sessionBreaker) record(status int, retryAfter string) {
 	}
 	b.openUntil = now.Add(cooldown)
 	b.openedBy = status
-	log.Printf("injector: session creates held until %s: %d consecutive POST /sessions failures, last status %d",
-		b.openUntil.UTC().Format(time.RFC3339), b.failures, status)
+	log.Printf("injector: session creates held until %s: %d consecutive %s failures, last status %d",
+		b.openUntil.UTC().Format(time.RFC3339), failures, route, status)
 }
 
 // SuppressedUntil reports whether session creates are held, and until when.
@@ -165,6 +205,7 @@ func (b *sessionBreaker) SuppressedUntil() (time.Time, bool) {
 	b.openUntil = time.Time{}
 	b.openedBy = 0
 	b.failures = 0
+	b.gateFailures = 0
 	b.held = 0
 	return time.Time{}, false
 }

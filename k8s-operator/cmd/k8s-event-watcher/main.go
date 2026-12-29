@@ -1513,6 +1513,9 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 			d.gateFailed(ev, sid, err)
 			return
 		}
+		if d.injector != nil {
+			d.injector.breaker.gateDecided()
+		}
 		if ans.Decision == triagesubmit.DecisionAllow {
 			// A replayed allow names the pending row's session, which is the
 			// incident's from here on: its follow-ups go where its alert went.

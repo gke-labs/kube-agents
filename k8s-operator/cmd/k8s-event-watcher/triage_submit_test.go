@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -297,8 +298,8 @@ func TestGateErrors(t *testing.T) {
 			d := newGateDispatcher(t, store, bus, "")
 			ev := crashEvent("u1")
 			d.Dispatch(context.Background(), ev)
-			if got := d.injector.breaker.failures; got != c.wantBreaker {
-				t.Errorf("breaker failures %d, want %d", got, c.wantBreaker)
+			if got := d.injector.breaker.gateFailures; got != c.wantBreaker {
+				t.Errorf("breaker gate failures %d, want %d", got, c.wantBreaker)
 			}
 			ev.LastSeen = ev.LastSeen.Add(time.Second)
 			d.Dispatch(context.Background(), ev)
@@ -313,6 +314,65 @@ func TestGateErrors(t *testing.T) {
 				t.Errorf("an undecided gate submitted or injected")
 			}
 		})
+	}
+}
+
+func TestRepeatedGateFailuresOpenTheBreakerThoughEveryCreateSucceeds(t *testing.T) {
+	// Each sighting creates its session (a 201) before it asks the gate, so a
+	// 201 must not clear the gate's failures: three failed gate calls in a row
+	// hold session creates, and with them the next sighting's gate call.
+	store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: func() (int, string) {
+		return 503, `{"detail":{"reason":"failed"}}`
+	}}
+	d := newGateDispatcher(t, store, &replyBus{}, "")
+	ev := crashEvent("u1")
+	for i := 0; i < sessionBreakerThreshold; i++ {
+		if _, held := d.injector.SessionCreatesSuppressedUntil(); held {
+			t.Fatalf("breaker open after %d gate failures, want %d", i, sessionBreakerThreshold)
+		}
+		ev.LastSeen = ev.LastSeen.Add(time.Second)
+		d.Dispatch(context.Background(), ev)
+	}
+	if got := store.count(isGate); got != sessionBreakerThreshold {
+		t.Fatalf("gate calls %d, want %d", got, sessionBreakerThreshold)
+	}
+	if _, held := d.injector.SessionCreatesSuppressedUntil(); !held {
+		t.Fatalf("breaker still closed after %d consecutive gate failures", sessionBreakerThreshold)
+	}
+	ev.LastSeen = ev.LastSeen.Add(time.Second)
+	d.Dispatch(context.Background(), ev)
+	if got := store.count(isGate); got != sessionBreakerThreshold {
+		t.Errorf("gate asked again while the breaker held: %d calls", got)
+	}
+}
+
+func TestAGateDecisionClearsTheGatesFailures(t *testing.T) {
+	answers := []struct {
+		status int
+		body   string
+	}{
+		{503, `{"detail":{"reason":"failed"}}`},
+		{503, `{"detail":{"reason":"failed"}}`},
+		{200, `{"decision":"filtered","session_id":"k8s-evt-a"}`},
+		{503, `{"detail":{"reason":"failed"}}`},
+		{503, `{"detail":{"reason":"failed"}}`},
+	}
+	n := 0
+	store := &gateStore{features: []string{triagesubmit.GateFeature}, gate: func() (int, string) {
+		a := answers[n%len(answers)]
+		n++
+		return a.status, a.body
+	}}
+	d := newGateDispatcher(t, store, &replyBus{}, "")
+	for i := range answers {
+		ev := crashEvent("u" + strconv.Itoa(i))
+		d.Dispatch(context.Background(), ev)
+	}
+	if _, held := d.injector.SessionCreatesSuppressedUntil(); held {
+		t.Errorf("breaker open, though the gate decided between the failures")
+	}
+	if got := d.injector.breaker.gateFailures; got != 2 {
+		t.Errorf("gate failures %d, want 2", got)
 	}
 }
 
