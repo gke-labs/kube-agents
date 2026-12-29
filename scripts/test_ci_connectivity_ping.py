@@ -13,6 +13,8 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPEC = importlib.util.spec_from_file_location("ci_connectivity_ping", REPO_ROOT / "hack" / "ci-connectivity-ping.py")
 ping_mod = importlib.util.module_from_spec(SPEC)
@@ -53,7 +55,7 @@ class FakeDoor:
                 self._reply(200, body)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
 
     def close(self):

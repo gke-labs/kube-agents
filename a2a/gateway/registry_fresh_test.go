@@ -243,7 +243,7 @@ func TestAStaleCopyANewerTermWroteIsFenced(t *testing.T) {
 // refused again.
 func TestWithRetryStopsAtAStaleCopy(t *testing.T) {
 	calls := 0
-	err := withRetry(5, func() error {
+	err := withRetry(context.Background(), 5, func() error {
 		calls++
 		return ErrRecordChanged
 	})
@@ -427,7 +427,7 @@ func TestAWriteThatLandedBeforeItsReplyWasLostIsNotStale(t *testing.T) {
 			rec, _ := reg.Get(ctx, key)
 			rec.Addressee = "landed"
 			tk.failNext.Store(true)
-			err := withRetry(kvRetryAttempts, func() error { return reg.Put(ctx, rec) })
+			err := withRetry(ctx, kvRetryAttempts, func() error { return reg.Put(ctx, rec) })
 			if err != nil {
 				t.Fatalf("the write tried again after its lost reply = %v, want it taken as written", err)
 			}

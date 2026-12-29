@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/nats-io/jwt/v2"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nkeys"
@@ -421,8 +422,8 @@ func TestATargetlessProxyCredentialIsAReportOrClaimsOnlyCredential(t *testing.T)
 	if err != nil || got.Target != nil || got.Trigger == nil || *got.Trigger != trig || got.Tier != ReportTier {
 		t.Fatalf("a report credential: %+v, %v", got, err)
 	}
-	if !got.ReportOnly() || got.ClaimsOnly() {
-		t.Errorf("a report credential: ReportOnly %v, ClaimsOnly %v; want true, false", got.ReportOnly(), got.ClaimsOnly())
+	if !got.ReportOnly(nil) || got.ClaimsOnly(nil) {
+		t.Errorf("a report credential: ReportOnly %v, ClaimsOnly %v; want true, false", got.ReportOnly(nil), got.ClaimsOnly(nil))
 	}
 
 	for name, edit := range map[string]func(*Claims){
@@ -733,7 +734,9 @@ func TestNoPermitOmitsTheClaim(t *testing.T) {
 
 // The unattended write permit rides only on a builtin schedule trigger that
 // binds its stream, and never beside the confirmed permit
-// (docs/designs/unattended-write-permit.md, rows 1 and 2). Mint and Verify
+// (docs/designs/unattended-write-permit.md, rows 1 and 2): never beside the
+// event triggers the triage profile takes, so no write opt-in reaches a
+// run of that profile. Mint and Verify
 // share the check, so Mint refuses each shape as well; the parity fixtures
 // hold Verify and the Python verifier to the same verdicts.
 func TestTheUnattendedWritePermitNeedsAScheduleTriggerWithItsStream(t *testing.T) {
@@ -774,6 +777,9 @@ func TestTheUnattendedWritePermitNeedsAScheduleTriggerWithItsStream(t *testing.T
 	for name, c := range map[string]Claims{
 		"no trigger":                                     proxy(only, nil),
 		"a collector trigger":                            proxy(only, &Trigger{Name: "stall-watch", Origin: TriggerOriginBuiltin}),
+		"the event watcher's trigger":                    proxy(only, &Trigger{Name: "event-watcher/k8s-event", Origin: TriggerOriginBuiltin}),
+		"the event watcher's stockout trigger":           proxy(only, &Trigger{Name: "event-watcher/ccc-stockout", Origin: TriggerOriginBuiltin}),
+		"the drift detector's trigger":                   proxy(only, &Trigger{Name: "drift-detector/gitops-drift", Origin: TriggerOriginBuiltin}),
 		"a schedule trigger with no stream":              proxy(only, &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin}),
 		"a schedule trigger with a script and no stream": proxy(only, &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Script: "nightly"}),
 		"a report credential with a collector trigger":   collectorReport,
@@ -849,11 +855,13 @@ func TestIsProject(t *testing.T) {
 	}
 }
 
-// Mint refuses a project target in the release whose verifiers first read
-// one (#6667, row 19), while validate, which Verify shares, admits it and
-// holds its rules: no partial target, no permit beside it. A project target
-// encodes as {"project": ...} alone, the spelling Verify requires.
-func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
+// Mint writes a project target (#6667, rows 3, 4 and 10) only for a built-in
+// schedule's own run: with no trigger or an event trigger it refuses though
+// validate admits the claims, with a repository read (which validate
+// refuses) it refuses too, and the token it mints for the built-in run
+// verifies. A project target encodes as {"project": ...} alone, the spelling
+// Verify requires.
+func TestMintTakesAProjectTargetOnlyForABuiltinScheduleRun(t *testing.T) {
 	kp, err := NewSigningKey()
 	if err != nil {
 		t.Fatal(err)
@@ -863,11 +871,39 @@ func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
 
 	c := base
 	c.Target = &Target{Project: "proj-a"}
-	if err := c.validate(); err != nil {
+	if err := c.validate(nil); err != nil {
 		t.Fatalf("validate refuses a project target: %v", err)
 	}
-	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "not minted yet") {
-		t.Fatalf("Mint of a project target = %v; want the not-minted-yet refusal", err)
+	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "built-in schedule's own run") {
+		t.Fatalf("Mint of a project target with no trigger = %v; want the built-in-run refusal", err)
+	}
+	run := base
+	run.Tier = ReportTier
+	run.Target = &Target{Project: "proj-a"}
+	run.Trigger = &Trigger{Name: lib.TriggerSourceSchedule + "/gce-audit", Origin: TriggerOriginBuiltin, Stream: "gce-audit"}
+	token, err := Mint(kp, run)
+	if err != nil {
+		t.Fatalf("Mint of a built-in schedule run's project target: %v", err)
+	}
+	pub, err := kp.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Verify(token, []string{pub}, AudienceCredentialProxy, time.Now(), testLifetime, testSkew)
+	if err != nil || got.Target == nil || !got.Target.IsProject() || got.Target.Project != "proj-a" || len(got.Permits) != 0 {
+		t.Fatalf("the minted project credential verifies as %+v, %v; want target {proj-a} and no permit", got.Target, err)
+	}
+	for name, edit := range map[string]func(*Claims){
+		"an event trigger": func(c *Claims) { c.Trigger = &Trigger{Name: "event-watcher", Origin: TriggerOriginBuiltin} },
+		// validate refuses a repository read with any target or trigger.
+		"a repository read": func(c *Claims) { c.RepoRead = true },
+	} {
+		c := run
+		c.Trigger = &Trigger{Name: run.Trigger.Name, Origin: run.Trigger.Origin, Stream: run.Trigger.Stream}
+		edit(&c)
+		if _, err := Mint(kp, c); err == nil {
+			t.Errorf("Mint of a project target with %s: minted; want a refusal", name)
+		}
 	}
 	encoded, err := json.Marshal(c.Target)
 	if err != nil {
@@ -892,7 +928,7 @@ func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
 		c := base
 		c.Target = &Target{Project: "proj-a"}
 		edit(&c)
-		if err := c.validate(); err == nil {
+		if err := c.validate(nil); err == nil {
 			t.Errorf("%s beside a project target: validate admits it; want a refusal", name)
 		}
 	}

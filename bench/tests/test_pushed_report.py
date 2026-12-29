@@ -15,6 +15,8 @@ from devops_bench.agents import AgentResult
 from kube_agents_bench import cases, harness, pushed_report, scoring
 from kube_agents_bench.worker_trajectory import HERMES_PYTHON
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 DIRECTIVE = pushed_report.DIRECTIVE
 PROMPT = f"""{DIRECTIVE}
 opening: Say OK and nothing else.
@@ -121,7 +123,7 @@ class _Incidents(BaseHTTPRequestHandler):
 def incidents_server():
     _Incidents.rows, _Incidents.auths, _Incidents.status = [], [], 200
     server = HTTPServer(("127.0.0.1", 0), _Incidents)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
@@ -672,6 +674,7 @@ def test_a_follow_up_the_door_absorbed_records_the_refusal(monkeypatch):
             self.refusal = ""
             self.note = ""
             self.cancel_sent = False
+            self.answer_entries: list = []
 
         @property
         def refusal_text(self):
@@ -1028,7 +1031,7 @@ def test_a_source_that_the_server_refuses_is_a_broken_plant_with_the_servers_rea
             self.wfile.write(b'{"detail":"source must be 1-32 of a-z, 0-9 and -"}')
 
     server = HTTPServer(("127.0.0.1", 0), _Refusing)
-    Thread(target=server.serve_forever, daemon=True).start()
+    Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
     try:
         command = pushed_report.plant_command("a2a-ctx-1", "inject:c", "r", "Not A Word")
         command = command.replace(

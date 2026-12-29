@@ -22,10 +22,7 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
-	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -182,136 +179,6 @@ func TestEveryA2ABindingNamesOnlyTheServiceAccountItsWorkloadRunsAs(t *testing.T
 	}
 	if found != len(cases) {
 		t.Errorf("found %d buildA2A* binding builders in the package but %d cases above; a case names a builder that no longer exists", found, len(cases))
-	}
-}
-
-func countA2ALabelled(ctx context.Context, t *testing.T, cl client.Client) int {
-	t.Helper()
-	n := 0
-	sweepA2ALabelled(ctx, t, cl, func(string, string) { n++ })
-	return n
-}
-
-// sweepA2ALabelled visits every object of every kind this change can render
-// that carries the next stack's part-of label. Listed by kind rather than by
-// name, so an object added to the render without being added to the teardown is
-// found here rather than on a cluster.
-func sweepA2ALabelled(ctx context.Context, t *testing.T, cl client.Client, visit func(kind, name string)) {
-	t.Helper()
-	inNS := client.InNamespace("test-ns")
-	hasLabel := client.MatchingLabels{labelPartOf: a2aPartOf}
-
-	var secrets corev1.SecretList
-	if err := cl.List(ctx, &secrets, inNS, hasLabel); err != nil {
-		t.Fatalf("list secrets: %v", err)
-	}
-	for i := range secrets.Items {
-		visit("Secret", secrets.Items[i].Name)
-	}
-
-	var cms corev1.ConfigMapList
-	if err := cl.List(ctx, &cms, inNS, hasLabel); err != nil {
-		t.Fatalf("list configmaps: %v", err)
-	}
-	for i := range cms.Items {
-		visit("ConfigMap", cms.Items[i].Name)
-	}
-
-	var sas corev1.ServiceAccountList
-	if err := cl.List(ctx, &sas, inNS, hasLabel); err != nil {
-		t.Fatalf("list serviceaccounts: %v", err)
-	}
-	for i := range sas.Items {
-		visit("ServiceAccount", sas.Items[i].Name)
-	}
-
-	var svcs corev1.ServiceList
-	if err := cl.List(ctx, &svcs, inNS, hasLabel); err != nil {
-		t.Fatalf("list services: %v", err)
-	}
-	for i := range svcs.Items {
-		visit("Service", svcs.Items[i].Name)
-	}
-
-	var deps appsv1.DeploymentList
-	if err := cl.List(ctx, &deps, inNS, hasLabel); err != nil {
-		t.Fatalf("list deployments: %v", err)
-	}
-	for i := range deps.Items {
-		visit("Deployment", deps.Items[i].Name)
-	}
-
-	var sts appsv1.StatefulSetList
-	if err := cl.List(ctx, &sts, inNS, hasLabel); err != nil {
-		t.Fatalf("list statefulsets: %v", err)
-	}
-	for i := range sts.Items {
-		visit("StatefulSet", sts.Items[i].Name)
-	}
-
-	// The A2A stack's budgets, the verifier's and the callout's. A PDB left
-	// behind is inert until something matching its selector is scheduled
-	// again, which is exactly why a sweep by name would never notice it.
-	var pdbs policyv1.PodDisruptionBudgetList
-	if err := cl.List(ctx, &pdbs, inNS, hasLabel); err != nil {
-		t.Fatalf("list poddisruptionbudgets: %v", err)
-	}
-	for i := range pdbs.Items {
-		visit("PodDisruptionBudget", pdbs.Items[i].Name)
-	}
-
-	var roles rbacv1.RoleList
-	if err := cl.List(ctx, &roles, inNS, hasLabel); err != nil {
-		t.Fatalf("list roles: %v", err)
-	}
-	for i := range roles.Items {
-		visit("Role", roles.Items[i].Name)
-	}
-
-	var rbs rbacv1.RoleBindingList
-	if err := cl.List(ctx, &rbs, inNS, hasLabel); err != nil {
-		t.Fatalf("list rolebindings: %v", err)
-	}
-	for i := range rbs.Items {
-		visit("RoleBinding", rbs.Items[i].Name)
-	}
-
-	// The fences. These are the one kind the guardrail path writes on a
-	// refusal before reconcileA2A is reached, so a sweep without them could
-	// not see the residue a refused install leaves (#2197).
-	var netpols networkingv1.NetworkPolicyList
-	if err := cl.List(ctx, &netpols, inNS, hasLabel); err != nil {
-		t.Fatalf("list networkpolicies: %v", err)
-	}
-	for i := range netpols.Items {
-		visit("NetworkPolicy", netpols.Items[i].Name)
-	}
-
-	var jobs batchv1.JobList
-	if err := cl.List(ctx, &jobs, inNS, hasLabel); err != nil {
-		t.Fatalf("list jobs: %v", err)
-	}
-	for i := range jobs.Items {
-		visit("Job", jobs.Items[i].Name)
-	}
-
-	var quotas corev1.ResourceQuotaList
-	if err := cl.List(ctx, &quotas, inNS, hasLabel); err != nil {
-		t.Fatalf("list resourcequotas: %v", err)
-	}
-	for i := range quotas.Items {
-		visit("ResourceQuota", quotas.Items[i].Name)
-	}
-
-	// Cluster-scoped, and therefore the one that cannot be reclaimed by an
-	// owner reference — the residue most likely to be left behind and the
-	// most visible to anyone auditing a "normal" install.
-	var crbs rbacv1.ClusterRoleBindingList
-	if err := cl.List(ctx, &crbs, hasLabel); err != nil {
-		t.Fatalf("list clusterrolebindings: %v", err)
-	}
-	for i := range crbs.Items {
-		visit("ClusterRoleBinding", crbs.Items[i].Name)
 	}
 }
 

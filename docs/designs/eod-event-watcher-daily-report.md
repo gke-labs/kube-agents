@@ -93,11 +93,14 @@ Every number comes from one table: `intercepted_events` in `session_kv.db`
 (`/var/lib/kube-agents/session/session_kv.db`), written by the `session_kv_server.py` REST bridge on
 port 8699. It holds one row per event the watcher forwarded, with `notified` recording whether that
 event was announced in chat (`1`), held back or failed (`0`), or dispatched headlessly on an install
-with no chat platform enabled (`2`, `NOTIFIED_HEADLESS`). It has other writers — the drift detector's `gitops-drift` injects
-land in the same table under `reason = 'OutOfBandChange'`, and `controller-stall` injects (see
+with no chat platform enabled (`2`, `NOTIFIED_HEADLESS`). ComputeClass stockout alerts offered by
+the event watcher on `/v1/triage-gate` also land here under `reason = 'CCCStockout'`
+(`object_kind = 'ComputeClass'`, `occurrences = 1`) and stay counted in the recap. It has other
+writers — the drift detector's `gitops-drift` injects land in the same table under
+`reason = 'OutOfBandChange'`, and `controller-stall` injects (see
 [stall-watch-inject.md](stall-watch-inject.md)) under `reason = 'ControllerStall'` — and the
-generator excludes those rows before it counts
-anything, so every number below is still the watcher's alone. Rows marked `excluded = 1` are the
+generator excludes those rows before it counts anything, so every number below is still the
+watcher's alone. Rows marked `excluded = 1` are the
 events an alert-exclude rule held back in the watcher, which it posts to `POST /v1/excluded-events`
 without a session; they are counted on a line of their own and in no other number (see
 [What this recap does not report](#what-this-recap-does-not-report)). That exclusion is

@@ -29,7 +29,7 @@ Run from the repository root: `python3 bench/tf/prebuilt/upgrade-retro-recorded-
 import copy
 import json
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent

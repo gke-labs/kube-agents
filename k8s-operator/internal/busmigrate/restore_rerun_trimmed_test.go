@@ -23,6 +23,7 @@ import (
 // succeed and end where the first did: the same config, last sequence and
 // message count. Runs against the real binaries in the bus version workflow.
 func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *testing.T) {
+	// Serial: swaps package-level restoreLog and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	const maxAge = 3 * time.Second
 	const seeded = 20
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
@@ -98,7 +99,7 @@ func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *t
 	restoreLog = &logged
 	defer func() { restoreLog = os.Stderr }()
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
-		t.Fatalf("second run: %v", err)
+		t.Fatalf("second run: %v\nattempt log:\n%s", err, logged.String())
 	}
 	// The second run took the held name's path: its first attempt refused
 	// 10130, the name freed, and a later attempt restored.

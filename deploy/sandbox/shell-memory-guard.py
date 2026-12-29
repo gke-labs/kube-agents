@@ -240,15 +240,6 @@ def is_candidate(uid: int, rss: int) -> bool:
     return uid != ROOT_UID and rss >= MIN_VICTIM_BYTES
 
 
-def choose_victim(procs: list[tuple[int, int, int, str]]) -> tuple[int, int, str] | None:
-    """(pid, resident bytes, command line) of the largest candidate, or None."""
-    pool = [(rss, pid, cmd) for pid, uid, rss, cmd in procs if is_candidate(uid, rss)]
-    if not pool:
-        return None
-    rss, pid, cmd = max(pool)
-    return pid, rss, cmd
-
-
 def loggable_command(cmd: str) -> str:
     """The program and the plain words before its first flag: never a flag's value, a long word,
     or a word with a digit or punctuation."""
@@ -273,10 +264,6 @@ def choose_victims(procs: list[tuple[int, int, int, str]], excess: int) -> list[
         if freed >= excess:
             break
     return out
-
-
-def over_watermark(used: int | None, limit: int | None) -> bool:
-    return used is not None and limit is not None and used >= high_watermark(limit)
 
 
 def log(record: dict) -> None:

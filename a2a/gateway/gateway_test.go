@@ -207,6 +207,15 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.EventReportsBucket, History: 1, TTL: 14 * 24 * time.Hour}); err != nil {
 		t.Fatalf("create %s: %v", lib.EventReportsBucket, err)
 	}
+	// The run steps buckets (#10231), as the provision script makes them.
+	for _, b := range []struct {
+		name string
+		ttl  time.Duration
+	}{{lib.ScheduledRunStepsBucket, 90 * 24 * time.Hour}, {lib.EventRunStepsBucket, 14 * 24 * time.Hour}} {
+		if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: b.name, History: 1, TTL: b.ttl, MaxValueSize: runStepsValueMax}); err != nil {
+			t.Fatalf("create %s: %v", b.name, err)
+		}
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the
@@ -346,6 +355,11 @@ type fakeAdapter struct {
 	terminals      []fakeTerminal
 	// refusalSubjects are the reply subjects PostRefusal was given.
 	refusalSubjects []string
+	// refusalReplyTos are the refused frames' ids PostRefusal was given.
+	refusalReplyTos []string
+	// turnEnds are the console turns ended (PostTurnEnd): the frame each
+	// named, and how many posts there were when it ended.
+	turnEnds []fakeTurnEnd
 	// stopLines records every post and edit that carried OutMessage.Stop,
 	// a running task's live message; laidOut the messages whose current
 	// edit is a layout, so an edit back to text is recorded in chatEdits as
@@ -568,12 +582,34 @@ func (a *fakeAdapter) reactionCalls() []string {
 	return append([]string(nil), a.reactions...)
 }
 
+type fakeTurnEnd struct {
+	Conversation, InReplyTo, ReplySubject string
+	PostsBefore, EditsBefore              int
+	// OnOut is set for an end published on .out too.
+	OnOut bool
+}
+
+// PostTurnEnd records a console turn's end and where it fell among the posts.
+func (a *fakeAdapter) PostTurnEnd(conversation, inReplyTo, replySubject string, onOut bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.turnEnds = append(a.turnEnds, fakeTurnEnd{Conversation: conversation, InReplyTo: inReplyTo, ReplySubject: replySubject, PostsBefore: len(a.posts), EditsBefore: len(a.edits), OnOut: onOut})
+	return nil
+}
+
+func (a *fakeAdapter) ends() []fakeTurnEnd {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeTurnEnd(nil), a.turnEnds...)
+}
+
 // PostRefusal records a refused console frame's notice like a post, and the
 // reply subject it was sent to.
-func (a *fakeAdapter) PostRefusal(conversation, text, replySubject string) (string, error) {
+func (a *fakeAdapter) PostRefusal(conversation, text, replySubject, inReplyTo string) (string, error) {
 	id, err := a.Post(conversation, text)
 	a.mu.Lock()
 	a.refusalSubjects = append(a.refusalSubjects, replySubject)
+	a.refusalReplyTos = append(a.refusalReplyTos, inReplyTo)
 	a.mu.Unlock()
 	return id, err
 }

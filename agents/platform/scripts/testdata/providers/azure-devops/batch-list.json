@@ -1,0 +1,53 @@
+{
+  "proposals-open": {
+    "query": {
+      "shape": "proposals-open",
+      "rows": 5,
+      "author": "platform-agent@acme.example"
+    },
+    "responses": [
+      {
+        "value": [
+          {
+            "pullRequestId": 42,
+            "title": "Raise replica floor to two",
+            "status": "active",
+            "isDraft": false,
+            "createdBy": {
+              "id": "11111111-2222-3333-4444-555555555555",
+              "uniqueName": "platform-agent@acme.example"
+            },
+            "sourceRefName": "refs/heads/platform-agent/replicas-1",
+            "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": {
+              "commitId": "ae20e95ac2776c278e49aa1de74cb7f3839a3291",
+              "date": "2026-10-01T12:00:00Z"
+            },
+            "creationDate": "2026-10-01T12:00:00Z",
+            "_links": {
+              "web": {
+                "href": "https://dev.azure.com/acme/infra/_git/infra/pullrequest/42"
+              }
+            }
+          }
+        ],
+        "count": 1
+      }
+    ]
+  },
+  "head-revision": {
+    "query": {
+      "shape": "head-revision"
+    },
+    "responses": [
+      {
+        "value": [
+          {
+            "commitId": "adae32302776860009d732ce2599f15be92954d9"
+          }
+        ],
+        "count": 1
+      }
+    ]
+  }
+}

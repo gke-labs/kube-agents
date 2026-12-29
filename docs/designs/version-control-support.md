@@ -3903,12 +3903,15 @@ is one only the planner may read. A ConfigMap with no `project_repos` key is an
 empty list, not an unreadable one. Nothing writes the key yet. `clone` reads
 the role again to choose its credential and fails closed the same way: an
 unreadable list is a 503, and a repository on no list is refused. For the
-curator's `snapshot` the route asks the lists first, as for `clone`, and hands
-the verb the roles that it admits the caller for: managed, and project where the
-project gate admits the caller. The verb then holds the role that it reads to
-that set, as `clone` does: an unreadable list is a 503
-(`REPOSITORY_LISTS_UNAVAILABLE`), and a role outside the set is refused as a
-repository on no list (`REPOSITORY_NOT_MANAGED`). A project
+curator's `snapshot` the route asks the lists first, as for `clone`. The route
+hands each of the two verbs the roles that it admits the caller for. For `clone`
+and for the curator's `snapshot` they are managed, and project where the project
+gate admits the caller. For each other `snapshot` they are managed, context and
+unregistered. The verb then holds the role that it
+reads to that set: a role outside the set is refused as a repository on no list
+(`REPOSITORY_NOT_MANAGED`). At the read of the verb, an unreadable list is a
+503 (`REPOSITORY_LISTS_UNAVAILABLE`) for a set with no unregistered role, and
+is read as unregistered for a set that has it. A project
 repository's `PATH_NOT_FOUND` and `SNAPSHOT_TOO_LARGE` refusals carry
 `"role": "project"`, so the curator indexes none of them.
 

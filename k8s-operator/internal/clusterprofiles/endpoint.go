@@ -48,8 +48,10 @@ const (
 
 // describeClusterFields is the Google API partial-response mask sent on direct
 // Workload Identity cluster describes. It matches watcher_policy.py's
-// CLUSTER_FIELDS + CLUSTER_MASTER_AUTH_FIELDS so direct describes carry every
-// field clusterprofiles and its callers read while omitting nodePools.
+// CLUSTER_FIELDS + CLUSTER_MASTER_AUTH_FIELDS + CLUSTER_NODE_POOL_FIELDS so
+// direct describes carry every field clusterprofiles and its callers read. Of
+// a node pool it asks for the name alone, which is all the event watcher's
+// fleet-shape probe needs to count the pools.
 var describeClusterFields = []googleapi.Field{
 	"autopilot",
 	"controlPlaneEndpointsConfig",
@@ -59,6 +61,7 @@ var describeClusterFields = []googleapi.Field{
 	"name",
 	"status",
 	"masterAuth/clusterCaCertificate",
+	"nodePools/name",
 }
 
 // describeClusterViaAPI reads one cluster's control-plane addressing from the

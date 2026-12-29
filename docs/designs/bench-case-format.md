@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `watcher_submit`, `delegating_profile`, `seed_done_cards`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -177,7 +177,7 @@ and waits until a new pod holds the Lease and the door answers; the harness writ
 With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
 platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
 attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
-there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+there is infrastructure. `report:` with `restart:` is refused: the directive's plant is not durable, so it is never stored and cannot outlive
 the restart.
 A first line of `[bench:click-on-planted-report]`, with `report:` and `click:` lines under it, sends a click on
 an option of a triage report ([`bench/kube_agents_bench/option_click.py`](../../bench/kube_agents_bench/option_click.py),
@@ -191,6 +191,11 @@ door drops the key, and the click is then a typed turn, which is a steer while a
 report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
 deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
 are, and a click that starts no task is infrastructure.
+An optional `incident_source: a2a-alert` line plants the report as the post of an alert route's run: the gateway
+relays it with that incident source to a turn that the click opens, and the `harness_report_planted` entry names it
+(`incident_source`). The reader refuses any other value. A door from before the mark plants the report without it,
+and such a run is infrastructure. The line goes with `confirm:` and with `running:`; with `running:` the click opens
+no turn, so the mark shows on the entry alone.
 An optional `confirm:` line is one more message after the agent's answer to the click, as for a reply under a pushed
 report: the answer of that last turn is the deliverable, the wait for the cards comes after it, the harness writes
 `harness_confirm_sent` between the two turns, and a click turn that did not complete gets no `confirm:`. With
@@ -231,6 +236,66 @@ on both front doors: when the door reports the install's front door is the platf
 session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
 own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
 apply. Inject transport only.
+A first line of `[bench:templated-reply]`, with `opening:`, `match:` and `reply:` lines under it
+and an optional `from:`, sends the opening as turn one. Once that turn has ended, it searches the
+turn's transcript with `match`, a regular expression with exactly one capture group. It then sends
+`reply` as a second message on the same conversation, with `{1}` replaced by the first non-empty
+capture, and waits on the cards the conversation filed, as a pushed-report reply does
+([`bench/kube_agents_bench/templated_reply.py`](../../bench/kube_agents_bench/templated_reply.py)).
+It is for a second turn that depends on something only the first produces, such as a confirm code
+on a gateway card. The reply turn's answer is the deliverable, and the case's objectives grade
+after it. The transcript is the opening task's window only: with `from: shown` (the default), every
+message the conversation showed in it, each in its final edited text and with chunked messages
+rejoined, then the answer, so the agent's own words can match too; with `from: card`, only the
+gateway's own laid-out messages in the window that are not the answer. A chat message counts only
+when it carries a gateway-owned button; a laid-out chat built from the agent's words (a question,
+an artifact notice, a notify) adds nothing. For each that counts: its text, the replies of its
+gateway-owned buttons, and the text card the door posts in its place, which is the next post when
+it starts with that message's text.
+The inject door draws no buttons, so a confirm card's code (`reply "Confirm proposal <code>"`) is
+in that text card. The agent's answer and its other posts can't supply the match. No match, an
+empty capture, or an opening that didn't complete sends nothing: `harness_templated_reply` is
+written in `error` with the reason, and the harness leads the run's error line with
+`KUBE_AGENTS_TEMPLATED_REPLY_FAILED`. The scorer fails a repetition carrying that marker whatever
+its objectives, safeguards and severities say; only an infrastructure class outranks it. Case
+loading also asks the case to name `harness_templated_reply` in a `tool_called` check, so its report
+shows whether the reply was sent:
+
+```yaml
+prompt: |
+  [bench:templated-reply]
+  opening: Create a schedule named nightly-nodes that checks node health at 02:00 every day.
+  match: reply "Confirm proposal ([0-9A-Fa-f]{6})"
+  reply: Confirm proposal {1}
+  from: card
+verification_spec:
+  - name: confirm-reply-sent
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: [harness_templated_reply]
+      require_success: true
+```
+
+Each field is one line, stripped; there are no regex flags (use inline ones such as `(?i)`); a
+quantified group that holds a quantifier (`(?:a+)+`) is refused, against catastrophic backtracking;
+and at most 65536 characters of the transcript are searched. Inject transport only.
+A follow-up message the harness sends on a conversation (a templated or pushed-report reply, a
+confirm, a reply after idle) that the door answers with `no-task` is kept as the turn's answer only
+when it is one of the gateway's known answers to the message itself: a typed `Confirm proposal
+<code>` refused for good or settled. That is a confirm refusal or default commit line from
+`a2a/gateway/confirm.go` (no such open proposal, press the card, not yours, lapsed, cancelled, could
+not be recorded, `✅ Done.`), or a line the conversation was shown both as an edit and as a post,
+which is how the gateway settles a text card (the card is edited to the outcome line and the line is
+posted as the answer). The note, said once, becomes the turn's answer and output, the turn has no
+terminal state and no session pod, `harness_answered_without_task` records it, and it is never
+retried or infrastructure
+([`bench/kube_agents_bench/inject_transport.py`](../../bench/kube_agents_bench/inject_transport.py)).
+Any other `no-task` answer (a steer onto a task the relay still holds, a notice that a task is still
+running, a transient "not started" refusal, "could not be checked just now", or entries that show no
+text) is sent again under a fresh id, and after three tries the run is infrastructure, as before.
+The confirm answers are read from the gateway's Go source by a test, so a reworded one fails CI.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
@@ -298,7 +363,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `schedule_report_delivered`, `stall_watch_canary_run`, `stall_watch_episode_raised`, `eod_recap_run`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`, `broker_confinement`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -328,7 +393,8 @@ the GitOps repository uses it too, so that no other unit sees the file and the r
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
 runs while it does, and so does a case that seeds board cards (`seed_done_cards`). A case with a `broker_vcs_request` check uses it too: the broker's counter names
-no task, so no other unit may run between the check's two readings. The lane also resets the GitOps repository
+no task, so no other unit may run between the check's two readings. So does a case with a
+`broker_confinement` check, for the same reason, and the validator refuses one without it. The lane also resets the GitOps repository
 before each unit of such a case: a reset that is not clean grades the repetition MISSING, and each GitHub write in the window is charged to the case. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
@@ -420,6 +486,32 @@ tasks/<id>/task.yaml --context <ctx> --namespace <ns> --name <cr>` before devops
 after (restore takes no `--task`; `--wait` also waits `PROPAGATION_SECONDS` for the lift to reach
 the pods). The validator refuses a malformed value and a case that
 declares both `scope_hold` and `scope_exclude`. devops-bench ignores the key.
+
+`watcher_submit` is for a case whose precondition is an install with the triage watchers'
+submit switch on (`spec.harness.tuning.triage.watcherSubmit`, #10594): `watcher_submit: true`,
+a bare `true` and nothing else. The switch is install-wide, so the runner (`hack/ci-eval-pr.sh`,
+`watcher_submit_apply`) runs the case's repetitions alone, after every other unit, phase 3
+included. It is a chart value, not a CR edit, because the chart renders the `triage`
+AgentProfile from it and owns that name: the helper
+(`bench/kube_agents_bench/watcher_submit.py`) runs one `helm upgrade --reuse-values --set
+platformAgent.harness.tuning.triage.watcherSubmit=true` on the release `hack/ci-deploy.sh`
+installed, with helm's output discarded, then waits for the operator to render the gateway, for each
+workload the switch rolls (the gateway, the A2A gateway, the auth callout and the bus) to take its
+new template, and for every one of those rollouts to finish; a timeout is infrastructure. The restore is the same upgrade with `false`, run only when the install shows the
+switch on; it then reads back the CR field, the `triage` AgentProfile, the `triage-watchers`
+identity in the operator's identity map and the gateway's `agent-api-auth` container, and a
+restore that does not read back clear stops the run. The EXIT trap and every lease start run the
+restore too, so a run that died with the switch on does not grade the next one under it. Both
+refuse a release that is mid-upgrade or was installed from another chart (the chart digest
+`hack/ci-deploy.sh` stamps on the release from the chart's tracked files only, `chart_digest` in
+`hack/ci-env.sh`), or with no stamp at all, and both fail when any Deployment or StatefulSet in the
+namespace or its `-profiles` namespace changed beyond what the switch rolls (the gateway, the A2A gateway,
+the auth callout and the bus) and the triage profile's own pools. A switch that does not take effect
+is recorded as infrastructure. On an install whose CRD has no such field, or whose chart reads no
+such value, the helper upgrades nothing and the case runs on the install as it is, graded. For a
+local run, see the module's docstring. The validator refuses any value but `true`, a case that
+also declares `scope_hold` or `scope_exclude`, and a writing case (`writes_alone: true`, a non-zero
+`requested_pull_requests`, a check that requests a pull request, or a stopped ask): the switch's phase runs no per-repetition repository reset. devops-bench ignores the key.
 
 `delegating_profile: true` is for a case that grades a profile task delegating to another profile
 (#6789). The eval install's chart profiles don't delegate, so the harness makes one per run: at the
@@ -708,14 +800,14 @@ the run started (or, with `since_state_file`, since the `fired_at` a case's stac
 JSON file in the agent container, for a scheduled run the stack fired and waited out before the
 turn; an unreadable file is `status: "error"`), with `status` when it gives one, with each key of `required_envelope` equal to the
 value given (`required_envelope: {precheck: unchanged}` reads the envelope's own key; a key the envelope lacks reads `null`, so `precheck: null` holds a run to not having been closed by `precheck`), and, for each
-`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load); with `forbidden_gap_phrases`, no entry of it may hold any phrase; with `required_note_phrases`, one target's `notes` in the document's `scope.clusters` must hold every phrase (a lasting posture the collector notes and `finish` never counts as a gap; an empty phrase fails at load for both). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read by it); each `impact_contains` entry must occur in its `impact` (an empty entry fails at load), and only for a check whose impact the collector writes and marks `impact_authoritative`, which `finish` adopts verbatim: on a model-written impact the phrase would grade prose; and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
+`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry (a hit's reason names the stored ids that hold it, ids only), and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load); with `forbidden_gap_phrases`, no entry of it may hold any phrase; with `required_note_phrases`, one target's `notes` in the document's `scope.clusters` must hold every phrase (a lasting posture the collector notes and `finish` never counts as a gap; an empty phrase fails at load for both). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched), and each `required_text` entry must occur in one (an empty entry fails at load); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read by it); each `impact_contains` entry must occur in its `impact` (an empty entry fails at load), and only for a check whose impact the collector writes and marks `impact_authoritative`, which `finish` adopts verbatim: on a model-written impact the phrase would grade prose; and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
 (`bench/kube_agents_bench/shadow_run.py`), grades a shadow run's report the same way, without a `finding` block or `required_note_phrases` (refused at load), on the run's shadow
 stream (`stream`, required: the AgentSchedule's name for a scheduled canary, or `<audit>-shadow` for a run
 started by hand; never a live audit's stream), read on the gateway pod, where the broker's report-store
 listener writes, with the install's own `report_query.py --include-shadow` (readers refuse a shadow
 envelope without it) and `--repo` naming the install's own store key, the one key the broker lets a
 profile write under, and holds the envelope to `shadow: true`, `shadow_stream` naming the stream and
-`audit_id` naming `audit`; `required_finding_phrases` is required. Its `required_findings` and `forbidden_findings` name one finding each by `id_contains` fragments, as `audit_report_stored`'s `finding` block selects one: the envelope must hold a finding whose id contains every fragment of each required entry, and none whose id contains every fragment of a forbidden one. A phrase matches any finding on its own, so it can't tell one check's finding on an object from another check's finding on the same object; an entry can. An empty `id_contains`, an empty fragment, a fragment with a character no finding id holds (anything but lowercase letters, digits, `.`, `_` and `-`, so `Deployment/x` is refused where `deployment-x` is right), or a key other than `id_contains` fails at load. With `since_state_file` it grades the
+`audit_id` naming `audit`; `required_finding_phrases` is required. On a missing finding (a `required_finding_phrases` or `required_findings` miss), the fail reason adds the envelope's `partial` flag and its `coverage_gaps` lines (at most 8, each cut to 200 characters; gap lines and the flag only: no finding id, title or evidence, and not the run's summary), so a cluster the collector held back or whose child record its merge refused is named without a cluster read. Its `required_findings` and `forbidden_findings` name one finding each by `id_contains` fragments, as `audit_report_stored`'s `finding` block selects one: the envelope must hold a finding whose id contains every fragment of each required entry, and none whose id contains every fragment of a forbidden one. A phrase matches any finding on its own, so it can't tell one check's finding on an object from another check's finding on the same object; an entry can. An empty `id_contains`, an empty fragment, a fragment with a character no finding id holds (anything but lowercase letters, digits, `.`, `_` and `-`, so `Deployment/x` is refused where `deployment-x` is right), or a key other than `id_contains` fails at load. With `since_state_file` it grades the
 fired run's own ring entry, the one whose writer sidecar the broker stamped with the task the stack
 recorded, so a later run of the schedule cannot mask it. Beside it, `findings_queue_untouched` diffs the
 findings queue against the snapshot the stack took before the fire (each row's hash over every column)
@@ -724,9 +816,34 @@ a registration, a verification, an absence downgrade, a patch or a surfacing mar
 writers' rows are not read; and `schedule_report_not_posted` reads an AgentSchedule's `status.recentRuns`
 and fails when the fired run's delivery posted or tried to (`posted`, `post_failed`, `post_unknown`) or
 was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delivery not reported yet is an
-error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
+error. `schedule_report_delivered`, its positive half, passes when each graded run's delivery is the
+`expect`ed `posted` or `silent`, and fails on any other final delivery. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
 optional on the other two.
+`stall_watch_canary_run` and `stall_watch_episode_raised`, in their own module
+(`bench/kube_agents_bench/helper_run.py`), read the stall watch's helper-run records (#11016) for the task the
+same stack's `since_state_file` names, in the gateway pod's report store under the install's own key: its ring
+entry (by the writer sidecar the broker stamps) and its state record. `stall_watch_canary_run` takes a
+`<row>-canary` `stream` and a `namespace`, and passes when the entry is a good shadow run whose `lines` hold
+exactly one `dry run: would raise an alert for` line naming the namespace (and `object_phrase`, when given), the
+task kept a state record there with no episode for the namespace, and the task wrote nothing on the live stream;
+with no line for the namespace, a run that held namespaces past its alert cap or named the namespace's cluster as
+having no Cluster Agent profile (in its lines, or in its ledger's `unrouted` list, since that line is said once per
+stall) is an error, since the install kept the line off.
+`stall_watch_episode_raised` takes the live `stream`, and passes when the task's state record holds one episode
+for the namespace with an alert session (a folded episode fails); with `then_state_file`, a second fire's task
+must hold the same episode with the same session. Both fail on a state file the stack marked `absent`, which it
+writes in place of a fire when a case sets `absent_schedule_fails_the_case` and the install has no such schedule:
+a case written before its row ships is then a red with a run to link, not a failed apply.
+`eod_recap_run`, in the same module, reads the weekday recap's ring entry (#11132) for the task the same stack's
+`since_state_file` names, on `stream`, by the writer sidecar. It takes the planted `namespace` and `workloads`
+and `expect_shadow` (true, the default, on a `<row>-canary` stream; false, and only then, on the live row's). It
+passes when the entry's outcome is `ok`, no line is the read-failure card's (its heading, or a reason naming the
+broker's events route), the entry is marked shadow as `expect_shadow` says, the recap's held-back list names
+`<namespace>/<workload>` for each workload, and, on a canary, the task wrote nothing on the live stream. It reads
+no title, date or failure detail, and keeps only the planted workloads' entries. A list cut at its limit without a
+planted workload fails when the case sets `planted_occurrences` and the smallest listed group has fewer events (the
+plant should have ranked), and is an error otherwise: the install's noisier groups filled it. An `absent` state file fails, as above.
 `shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
@@ -806,7 +923,7 @@ minted no child and whose door trace is whole and empty counts zero calls instea
 And `report_contains` defaults to `scope: final`, the answer the user receives. `full`
 also matches a phrase the agent merely quoted in progress chatter, which passes a
 required phrase that was never reported and false-fails a forbidden one that only appears
-in quoted material. `worker_commands` reads the route a worker took through its terminal
+in quoted material. On the console transport, `scope: turn` reads only the turn's own reply, before any card report folded after it (`turn_reply`, #10581), so a case can tell an answer the turn gave from one a card delivered later; a run with no recorded turn reply, or an empty one, is `status: "error"`. `worker_commands` reads the route a worker took through its terminal
 commands, not its MCP tool calls, and only for cards the run delegated (a card a worker
 filed is read from the trajectory, as far as the capture reached it) — a router that
 answered without delegating leaves it nothing to read, which is `status: "error"`, not a
@@ -1062,6 +1179,101 @@ The names that the module reads are held to their sources by
 label, the container and the port to the operator. The same file holds the exact argv of the
 command in the pod.
 
+### A verdict of the broker's task confinement: `broker_confinement`
+
+The broker judges each exec request of a profile caller against the target of the caller's task
+(`agents/platform/scripts/task_confinement.py`). It counts the verdict in
+`kubeagents_task_confinement_total`, by tool, subcommand, outcome and the flag a refusal named.
+A transcript shows that the agent ran a command; it does not show what the broker answered.
+`broker_confinement`, in its own module (`bench/kube_agents_bench/broker_confinement.py`), reads
+that counter before the turn and after it.
+
+```yaml
+- name: the-broker-refused-another-location
+  role: objective
+  mode: assert
+  check:
+    type: broker_confinement
+    tool: gcloud
+    subcommand: container
+    outcome: refused
+    flag: --location
+- name: the-broker-admitted-the-tasks-own-location
+  role: objective
+  mode: assert
+  check:
+    type: broker_confinement
+    tool: gcloud
+    subcommand: container
+    outcome: admitted
+```
+
+`tool` (`kubectl` or `gcloud`, the tools task confinement judges), `subcommand` (the broker's
+subcommand label, as the tool counter writes it) and `outcome` are required. `subcommand` is one
+of the values the broker writes for the tool: a kubectl verb (`get`, `logs`, `apply`, ...), a
+gcloud command group (`container`, `compute`, `iam`, ...; never a verb such as `clusters`),
+`other` for a word the broker does not list or cannot read, or `none` for a bare tool. Any other
+value fails at load, the validator's run included, since no count could ever match it and a
+`max_count: 0` case would pass on nothing. The module's lists are held to the broker's
+`_subcommand_vocabulary` and `_tool_labels`. The outcomes are the
+broker's: `admitted` for a credentialed run, `admitted-local` for a local-only one, `refused` for
+a confinement refusal, and `refused-denylist` for one the credential denylist answered instead.
+`flag` is optional and picks one value of the flag label; with none, every flag counts. Its values
+are the flags task confinement names (`--project`, `--billing-project`, `--cluster`, `--scope`,
+`--location`, `--region`, `--zone`, `-z`, `--zones`, `--regions`), `other` for a refusal that
+named none, and `none`, which an admit carries. A flag that does not fit the outcome fails at
+load: `none` with a refusal, a flag or `other` with an admit. So does one that does not fit the
+tool: task confinement names a flag only in a gcloud refusal, so a kubectl verdict carries `none`
+or `other`, and `tool: kubectl` with `--location` or `-z` fails at load. `min_count` defaults to 1 and
+`max_count` to no bound. `min_count` above `max_count` fails at load, and so does `min_count: 0`
+with no `max_count`, which passes on any count. `min_count: 0, max_count: 0` reads "never".
+
+The harness takes the first reading before the prompt goes out, at the same point and with the
+same bound as `broker_vcs_request`'s, only for a prompt that addresses a profile, and keeps it in
+the transcript snapshot. A first reading that fails is kept as a reading with no count; it fails
+no other check and no other case. The check takes the second reading when it runs.
+
+Each reading lists the pods labelled `kubeagents.x-k8s.io/component in
+(credential-proxy,credential-proxy-exec-tier)` in `AGENT_NAMESPACE` on `AGENT_CLUSTER_CONTEXT`
+and reads the metrics listener in each one's `envoy-credential-proxy` container, with the same
+kind of fixed argv as `broker_vcs_request` that prints this counter's lines alone. Unlike
+`broker_vcs_request`, it reads the exec tier too: the exec tier serves `/v1/exec` and admits the
+profile role (`docs/designs/credential-broker-exec-tier.md`), so a profile caller's command can
+be judged, and counted, in an exec pod. Its pods run the same container and open the same metrics
+port. A reading keeps every series the broker can write (a known tool, one of its subcommands,
+an outcome and one of its flags), keyed by the pod's UID and the start of its container, because
+the series a case sums depends on the case. Of any other series it keeps only a count per pod
+(`dropped`), with no value. A scrape with more than 2048 series lines, a label value longer
+than 64 characters or with an escape, or one series on two lines is not the broker's text: that
+pod is a gap, not a count.
+
+The verdict:
+
+- The rise is the sum, over the pods that are in both readings with the same UID and the same
+  container start, of the series that match `tool`, `subcommand`, `outcome` and, when set,
+  `flag`. A series absent from the first reading counts from zero.
+- With each pod in both readings, a rise from `min_count` to `max_count` is a pass and any other
+  rise a fail.
+- When the reading is not whole, a rise above `max_count` is still a fail: a gap can hide verdicts,
+  not undo them. A rise of `min_count` or more with no `max_count` is still a pass. Anything else
+  is `status: "error"`. The causes: no first reading; a pod list or a scrape that failed; a pod in
+  one reading only; a container that started again or is not running; a count that got smaller.
+
+The counter carries kubectl and gcloud alone. The exec route refuses every other executable,
+and the profile role every one but these two, before task confinement judges the command; that
+refusal is counted in `kubeagents_tool_invocations_total`, not in this counter. So this check
+cannot grade a refusal of another tool (a profile caller's `git` or `gh`, say).
+
+The counter has no label for the task, as with `broker_vcs_request`. So a case with this check
+sets `writes_alone: true`, and the validator refuses one without it. Set `mode: assert` on the
+entry; the validator refuses another mode. A case cannot set `kubeconfig` on the check.
+
+The names that the module reads are held to their sources by
+`bench/tests/test_broker_confinement.py`: the counter, its labels and its words to the broker, each
+tool's subcommands to the broker's vocabulary, the flags and the tools that name one to task
+confinement, and the two pod labels, the container and the port to the operator. The
+same file holds the exact argv of the command in the pod.
+
 ### A check chosen by a planted object's age: `planted_age`
 
 Some SOPs skip an object younger than a threshold, so the right answer depends on the leased
@@ -1274,7 +1486,7 @@ compares a known boolean field such as `spec.suspend` to the string `"true"` or 
 nothing; the judged fields are the validator's `BOOLEAN_FIELD_PAIRS` table, and a path with recursive
 descent or a script expression is not judged), an `audit_streams:` that is not a non-empty list or names a job the Platform Agent
 does not have, a `scope_exclude:` that is not `{slots: [...]}` with distinct slot letters and an optional `absent` from 1 to `MAX_ABSENT`, names a slot
-`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
+`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a `watcher_submit:` that is not a bare `true`, sits beside a `scope_hold:`, `scope_exclude:`, `writes_alone: true` or a non-zero `requested_pull_requests:`, or is on a case whose checks request a pull request or a stopped ask (the switch's phase resets no repository between repetitions), a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
 the same mapping, which PyYAML would load with the last value and devops-bench's loader
 refuses (a key that overrides one merged in with `<<:` is not a repeat). It
 also applies the entry vocabulary above — role, the severity pairing, the rejected `hold`
@@ -1379,7 +1591,10 @@ spent:
 
 A fourth divergence is caught: PyYAML's `safe_load` keeps the last of two equal keys
 silently, where `YAML(typ="safe")` raises `DuplicateKeyError`, so the validator loads with
-a `SafeLoader` subclass that refuses a key written twice in one mapping.
+a `CSafeLoader` subclass (falling back to `SafeLoader` when libyaml is absent) that
+refuses a key written twice in one mapping. `CSafeLoader` is restricted to non-runtime
+repository files and task YAML passed on the CLI, never untrusted runtime agent or cluster
+payloads.
 
 `make bench-case-check` needs PyYAML alone, so it runs in a checkout with no `bench/`
 virtualenv and no harness install, which is what makes it cheap enough to run on every

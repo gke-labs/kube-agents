@@ -35,6 +35,7 @@ from pathlib import Path
 import pytest
 
 from kube_agents_bench import onboarding, transcript, verifiers
+from kube_agents_bench.case_spans import mark_repr
 from kube_agents_bench.verifiers import AuditReportStoredVerifier
 
 REPO = Path(__file__).resolve().parents[2]
@@ -165,7 +166,7 @@ def test_a_run_that_skipped_the_disk_check_fails(root):
     assert gaps == [f"project/{PROJECT}: partially audited — 1 of 4 applicable checks did not run ({DISK_CHECK})"]
     result = _grade()
     assert result.status == "fail"
-    assert f"holds ['{DISK_CHECK}']" in result.reason
+    assert f"holds {mark_repr([DISK_CHECK])}" in result.reason
 
 
 def test_a_run_whose_disks_read_failed_fails(root):

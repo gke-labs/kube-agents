@@ -315,11 +315,6 @@ MIN_TERMINAL_EXECUTIONS_PER_JOB = 50
 _TERMINAL_IN = ", ".join("'{}'".format(state) for state in TERMINAL_STATES)
 
 
-def terminal_states_sql() -> str:
-    """The ``IN`` list the prune and any caller-side query must agree on."""
-    return _TERMINAL_IN
-
-
 # --- schema migration -------------------------------------------------------
 
 #: The one thing the rebuild has to rewrite. Tolerant of whitespace and of the

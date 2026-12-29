@@ -1,0 +1,18 @@
+# persona-triage: the triage persona (agents/triage/persona, #10588) as a
+# persona image: the cluster persona's skills and tools, with the triage
+# report formats in its instructions and the three report parameters.
+#
+# The operator mounts an image's /files at /persona in the profile's worker
+# pod (k8s-operator/internal/profilepod). Where the cluster can't mount image
+# volumes, the operator's kube-agents-stager init container copies /files with
+# a static copier from the operator's own image (#9370), so this image needs no
+# shell and the base is distroless/static, with nothing in it that runs.
+#
+# Build with the persona directory as the context:
+#   docker build --no-cache -f a2a/Dockerfile.persona-triage -t <registry>/persona-triage:<tag> agents/triage/persona
+#
+# The base is the distroless-static pin in images.json, spelled out because the
+# inventory check (hack/check-image-inventory.sh) compares this exact two-line
+# shape to it, the same as the agent plugin images.
+FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+COPY . /files/

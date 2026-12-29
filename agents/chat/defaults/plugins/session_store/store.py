@@ -254,8 +254,8 @@ class SessionMetadataStore:
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
         conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.commit()
+        # No journal mode here: the Session KV server sets the store's at every start
+        # (WAL unless the managed scope pins DELETE), and the mode stays with the file.
         conn.execute(CREATE_SESSION_METADATA_TABLE_SQL)
         conn.commit()
         return conn

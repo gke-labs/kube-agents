@@ -428,7 +428,7 @@ KUBECTL_HELP_FLAG = "--help"
 # body on stderr, which the broker returns as it came.
 KUBECTL_VERBOSITY_FLAGS = frozenset({"-v", "--v", "--vmodule"})
 # The long flags of kubectl get and wait, and kubectl's global ones, that take
-# a value or are boolean (k8s.io/kubectl v0.37). pflag gives a value-taking
+# a value or are boolean (k8s.io/kubectl v0.38). pflag gives a value-taking
 # flag written without `=` the next token, whatever it looks like. A long flag
 # in none of these sets, or in KUBECTL_READ_FLAGS below, makes the argv
 # unreadable.
@@ -437,7 +437,7 @@ KUBECTL_VALUE_FLAGS = frozenset(
         "--namespace", "--context", "--cluster", "--kubeconfig", "--server", "--user", "--token",
         "--request-timeout", "--cache-dir", "--certificate-authority", "--client-certificate",
         "--client-key", "--tls-server-name", "--username", "--password", "--kuberc", "--profile",
-        "--profile-output", "--log-flush-frequency",
+        "--profile-output", "--log-flush-frequency", "--proxy-url",
         "--selector", "--field-selector", "--filename", "--kustomize", "--chunk-size",
         "--subresource", "--timeout",
     }

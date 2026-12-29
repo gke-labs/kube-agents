@@ -100,7 +100,8 @@ in `AGENTS.md` under Pull Request Hygiene.
 - **For a change to what an agent does, the live validation is the eval loop**: a case seen
   red against `main` and green three times against the branch, per
   [`eval_driven_development.md`](eval_driven_development.md), or the record of one of the two
-  agent-behaviour exemptions in that file. The bullets below are the form for runtime changes that
+  agent-behaviour exemptions in that file, or, under that file's Hermes-removal deferral, the
+  follow-up issue the pull request names. The bullets below are the form for runtime changes that
   do not alter agent behaviour, and for the live or replay check those exemptions also take.
 - **Name the install and what you observed.** Cluster, image tag, operator version; what you
   did; and the result at each layer the change claims to touch — the CR `.status`, the
@@ -145,6 +146,9 @@ scripts/dev/repeat_under_load.sh -- python3 -m pytest agents/platform/scripts/te
   fix; the test fails at the same rate for whoever runs it next.
 - **The template's Testing section carries the line the script prints**, one per test command.
   Reviewers and the review bot read it there; no check enforces it.
+- **The runs find a test that fails often, not one that fails once in several hundred runs.** CI
+  runs each test that many times in a day or two, so write the test, and read it in review, against
+  [`test_flakes.md`](test_flakes.md): it lists the shapes the script does not see.
 
 A new test in `a2a/dispatch`, `a2a/mcp`, `a2a/lib` or `a2a/authcallout` calls `t.Parallel()` on its
 first line: most of those packages' test time is waiting, and a serial test adds its whole wait to

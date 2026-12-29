@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the always-loaded agent instruction files inside the harness's budget.
+"""Keep the always-loaded agent instruction files and rule files inside budget.
 
 ``AGENTS.md`` and ``CLAUDE.md`` are not documents an agent opens when it needs
 them -- a coding harness loads them into the context window at the start of
@@ -13,10 +13,13 @@ characters in nine days, across a run of pull requests each adding a rule that
 deserved to be there, and the first anyone noticed was Claude Code printing
 ``AGENTS.md is over the 40.0k-char limit`` at startup. Worse, Antigravity caps
 each rule file at 24,000 UTF-8 bytes and truncates beyond that on line
-boundaries, silently dropping the bottom of ``AGENTS.md`` from the system
-prompt while the 38k-char budget reported green.
+boundaries, silently dropping the bottom of ``AGENTS.md`` or an oversized file
+under ``.agents/rules/`` from the system prompt while the 38k-char budget
+reported green.
 
-So the budget is checked in UTF-8 bytes against the stricter of the two limits.
+So this check enforces both limits in UTF-8 bytes: the combined size of
+``AGENTS.md`` and ``CLAUDE.md`` against ``BUDGET``, and every rule file under
+``.agents/rules/*.md`` individually against ``RULE_FILE_BYTE_CAP``.
 The remedy when this fails is almost never to delete a rule -- it is to move
 the *mechanics* out to a document the agent opens when it is carrying the rule
 out, the way ``docs/pull-request-workflow.md`` holds the commands whose rules
@@ -59,6 +62,7 @@ RULES_DIR = Path(".agents/rules")
 RULE_GLOB = "*.md"
 
 UTF8_ENCODING = "utf-8"
+BYTES_PER_KILOBYTE = 1000
 
 # A bare `@` followed by something path-shaped, alone on its line. The extension
 # is required deliberately: `@me` and `@platform-agent` are handles that could
@@ -136,6 +140,32 @@ def measure(names: tuple[str, ...] | None = None) -> dict[str, int]:
     return sizes
 
 
+def measure_rules(rules_dir: Path | None = None) -> dict[str, int]:
+    """Per-rule-file UTF-8 byte counts for ``.agents/rules/*.md``.
+
+    Each rule file is measured with its own ``seen`` set because Antigravity
+    applies ``RULE_FILE_BYTE_CAP`` independently to every rule file it loads.
+    Raises ``FileNotFoundError`` if the directory is missing, contains no
+    matching rule files, or has an unreadable/dangling entry, so a moved or
+    broken rules tree fails the check rather than reporting zero.
+    """
+    directory = REPO / RULES_DIR if rules_dir is None else rules_dir
+    if not directory.is_dir():
+        rel = directory.relative_to(REPO) if directory.is_relative_to(REPO) else directory
+        raise FileNotFoundError(str(rel))
+    rule_files = [path for path in sorted(directory.glob(RULE_GLOB)) if not path.is_dir()]
+    if not rule_files:
+        rel = directory.relative_to(REPO) if directory.is_relative_to(REPO) else directory
+        raise FileNotFoundError(str(rel / RULE_GLOB))
+    sizes: dict[str, int] = {}
+    for path in rule_files:
+        name = path.relative_to(REPO).as_posix() if path.is_relative_to(REPO) else path.name
+        if not path.is_file():
+            raise FileNotFoundError(name)
+        sizes[name] = loaded_size(path)
+    return sizes
+
+
 def main() -> int:
     try:
         sizes = measure()
@@ -143,8 +173,25 @@ def main() -> int:
         print(f"MISSING  {missing} -- expected at the repository root")
         return 1
 
+    try:
+        rule_sizes = measure_rules()
+    except FileNotFoundError as missing:
+        print(f"MISSING  {missing} -- expected readable rule file(s) under {RULES_DIR}")
+        return 1
+
+    failed = False
+    if BUDGET > RULE_FILE_BYTE_CAP:
+        print(
+            f"FAIL: BUDGET ({BUDGET:,} bytes) exceeds RULE_FILE_BYTE_CAP "
+            f"({RULE_FILE_BYTE_CAP:,} bytes): Antigravity truncates any rule file "
+            "above that limit."
+        )
+        failed = True
+
     total = sum(sizes.values())
-    breakdown = ", ".join(f"{name} {size / 1000:.1f}k" for name, size in sizes.items())
+    breakdown = ", ".join(
+        f"{name} {size / BYTES_PER_KILOBYTE:.1f}k" for name, size in sizes.items()
+    )
 
     if total > BUDGET:
         # Raw counts, not the rounded k figures used elsewhere. Growth arrives a
@@ -167,13 +214,42 @@ def main() -> int:
             f"{RULE_FILE_BYTE_CAP:,} bytes: Antigravity truncates any rule file "
             "above that limit."
         )
-        return 1
+        failed = True
+    else:
+        print(
+            f"Always-loaded instruction files total {total / BYTES_PER_KILOBYTE:.1f}k bytes "
+            f"({breakdown}), {(BUDGET - total) / BYTES_PER_KILOBYTE:.1f}k under the "
+            f"{BUDGET:,}-byte budget."
+        )
 
-    print(
-        f"Always-loaded instruction files total {total / 1000:.1f}k bytes ({breakdown}), "
-        f"{(BUDGET - total) / 1000:.1f}k under the {BUDGET:,}-byte budget."
-    )
-    return 0
+    over_cap_rules = {
+        name: size for name, size in rule_sizes.items() if size > RULE_FILE_BYTE_CAP
+    }
+    if over_cap_rules:
+        details = "\n".join(
+            f"  {name}: {size:,} bytes ({size - RULE_FILE_BYTE_CAP:,} over)"
+            for name, size in over_cap_rules.items()
+        )
+        print(
+            f"FAIL: rule file(s) exceed the {RULE_FILE_BYTE_CAP:,}-byte per-file cap:\n"
+            f"{details}\n"
+            "\n"
+            "Antigravity truncates any rule file past this limit on line boundaries,\n"
+            "silently dropping the tail of the rule from the prompt. Split the rule\n"
+            "or move command mechanics to docs/pull-request-workflow.md rather than\n"
+            "raising RULE_FILE_BYTE_CAP."
+        )
+        failed = True
+    else:
+        largest_name, largest_size = max(rule_sizes.items(), key=lambda item: item[1])
+        print(
+            f"Rule files ({len(rule_sizes)} under {RULES_DIR}) all within the "
+            f"{RULE_FILE_BYTE_CAP:,}-byte per-file cap "
+            f"(largest: {largest_name} {largest_size / BYTES_PER_KILOBYTE:.1f}k, "
+            f"{(RULE_FILE_BYTE_CAP - largest_size) / BYTES_PER_KILOBYTE:.1f}k under)."
+        )
+
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

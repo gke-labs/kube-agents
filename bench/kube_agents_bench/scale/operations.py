@@ -1,9 +1,12 @@
-"""The agent operations a run times: prompts through the agent API, soaks, a restart, a reset.
+"""The agent operations a run times: prompts through the gateway's inject door, soaks, a restart, a reset.
 
 Prompts go through :class:`kube_agents_bench.harness.KubeAgentsHarness`, the
 transport the evals use, so a prompt here is sent, delegated and awaited the
-same way an eval's is. Concurrent prompts run in separate processes, because
-the harness keeps its port-forward state per process.
+same way an eval's is: on the inject door by default, the transport every CI
+lane grades, or on the legacy agent API door when ``SCALE_AGENT_TRANSPORT=api``
+(#10235, kept for the night that measures the baseline break and removed with
+the API door). Concurrent prompts run in separate processes, because the
+harness keeps its port-forward state per process, each on a local port of its own.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import logging
 import multiprocessing
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -22,7 +26,7 @@ import time
 from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from kube_agents_bench.scale import kube
 from kube_agents_bench.scale.collect import GATEWAY_SELECTOR
@@ -31,9 +35,15 @@ from kube_agents_bench.scale.config import Operation
 LOG = logging.getLogger(__name__)
 
 # Named for what they hold: the name of the Kubernetes object and of the field that carry the
-# agent API's bearer value, not the value itself.
+# agent API's bearer value, not the value itself (the legacy `api` transport only).
 AGENT_TOKEN_SOURCE_NAME = "platform-agent-secrets"
 AGENT_TOKEN_FIELD = "API_SERVER_KEY"
+# The same for the inject door's bearer value: the `<agent>-a2a-inject` object and its `token`
+# field, which the operator renders only when it runs with A2A_INJECT_BACKEND=true
+# (hack/sized_fleet.py `install` sets it; the harness's own names are pinned by a test).
+INJECT_TOKEN_SOURCE_NAME = "platform-agent-a2a-inject"
+INJECT_TOKEN_FIELD = "token"
+INJECT_BACKEND_ENV = "A2A_INJECT_BACKEND"
 RESET_TIMEOUT_SECONDS = 1800
 READY_POLL_SECONDS = 10
 READY_WAIT_ARG = "--timeout=60s"
@@ -43,10 +53,22 @@ RUN_SLOT_REFUSAL = "Too many concurrent runs"
 RATE_LIMIT_MARKERS = ("RESOURCE_EXHAUSTED", "rate limit", "rate_limit", "Too Many Requests", "RateLimitError")
 # The harness marks a run its transport could not complete; such a run has no response to time.
 INFRA_FAILURE_MARKER = "KUBE_AGENTS_INFRA_FAILURE"
-# The eval lane's inject-door switches; cleared so every prompt takes the agent API.
+# The inject door's switches: the token set, a caller's own listener and Service cleared, so
+# every prompt rides the harness's own port-forward to the gateway's Lease holder; all of
+# them cleared on the `api` transport.
 INJECT_ENV = ("AGENT_INJECT_TOKEN", "AGENT_INJECT_URL", "AGENT_INJECT_SERVICE")
+INJECT_PORT_ENV = "AGENT_INJECT_LOCAL_PORT"
+# How many probes per prompt process worker_envs makes before giving up on distinct ports.
+MAX_PORT_PROBES_PER_WORKER = 20
+# The agent API door's switches, cleared on the inject transport.
+API_ENV = ("AGENT_URL", "PLATFORM_AGENT_TOKEN")
 TRANSPORT_ENV = "AGENT_TRANSPORT"
 API_TRANSPORT = "api"
+INJECT_TRANSPORT = "inject"
+# Which door the scale and sized-fleet prompts take: inject unless this names api, for the one
+# night that measures the old transport against the new (#10235).
+TRANSPORT_SELECT_ENV = "SCALE_AGENT_TRANSPORT"
+TRANSPORTS = (INJECT_TRANSPORT, API_TRANSPORT)
 PROMPT_FAILED = "prompt failed"
 PROMPT_UNFINISHED = "prompt unfinished"
 # The harness's mark for delegated work that outlived its delegation wait.
@@ -64,9 +86,13 @@ REFUSAL_MARKERS = (
 ANSWER_PREVIEW_CHARS = 240
 SPAWN = "spawn"
 NO_DEADLINE_SECONDS = 86400
-# The agent pod runs under gVisor, which kubectl port-forward cannot reach, so AGENT_URL points the
-# harness at the repository's kubectl-exec relay into the sidecar that fronts the agent API (bench/README.md,
-# "Sandboxed installs").
+# How long run_prompts waits, after the deadline, for a prompt still running to end before it
+# terminates the prompt's worker.
+PROMPT_WIND_DOWN_SECONDS = 10
+# The `api` transport only: the agent pod runs under gVisor, which kubectl port-forward cannot
+# reach, so AGENT_URL points the harness at the repository's kubectl-exec relay into the sidecar
+# that fronts the agent API (bench/README.md, "Sandboxed installs"). The inject door is on the
+# gateway pod, which the harness port-forwards to itself.
 RELAY_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "hermes-dashboard-tunnel.py"
 RELAY_CONTAINER = "agent-api-auth"
 RELAY_REMOTE_PORT = 8643
@@ -169,24 +195,67 @@ class OperationResult:
     metrics: dict[str, float] = field(default_factory=dict)
 
 
-def agent_env(context: str, namespace: str, local_port: int) -> dict[str, str]:
-    """The environment the harness reads, for the experiment install's agent API on ``local_port``."""
-    encoded = kube.kubectl(context, "get", "secret", AGENT_TOKEN_SOURCE_NAME, "-n", namespace,
-                           "-o", f"jsonpath={{.data.{AGENT_TOKEN_FIELD}}}")
-    # The agent API path, whatever the caller exported: the transport named, the inject door's settings blanked.
-    env = {name: "" for name in INJECT_ENV}
-    env.update({
-        TRANSPORT_ENV: API_TRANSPORT,
-        "AGENT_CLUSTER_CONTEXT": context,
-        "AGENT_NAMESPACE": namespace,
-        "AGENT_URL": f"http://{LOCALHOST}:{local_port}",
-        "PLATFORM_AGENT_TOKEN": base64.b64decode(encoded).decode(),
-    })
+def agent_transport(environ: dict[str, str] | None = None) -> str:
+    """The door the prompts take: ``SCALE_AGENT_TRANSPORT``, ``inject`` when unset or empty."""
+    environ = os.environ if environ is None else environ
+    transport = (environ.get(TRANSPORT_SELECT_ENV) or INJECT_TRANSPORT).strip()
+    if transport not in TRANSPORTS:
+        raise ValueError(f"{TRANSPORT_SELECT_ENV}={transport!r}: expected one of {', '.join(TRANSPORTS)}")
+    return transport
+
+
+def free_port() -> int:
+    """A local port nothing listens on now, so a listener another run left behind cannot block this one."""
+    with socket.socket() as probe:
+        probe.bind((LOCALHOST, 0))
+        return int(probe.getsockname()[1])
+
+
+def preflight_transport(context: str, namespace: str, transport: str) -> None:
+    """Fail now, with :func:`agent_env`'s reason, when the inject door's token cannot be read.
+
+    The same run-time read every prompt makes; a run calls it once at its start so a missing
+    token stops it before hours of runs that would each fail. The api door needs no check here.
+    """
+    if transport == INJECT_TRANSPORT:
+        agent_env(context, namespace, transport=transport)
+
+
+def agent_env(context: str, namespace: str, local_port: int = 0, transport: str = INJECT_TRANSPORT) -> dict[str, str]:
+    """The environment the harness reads for the experiment install, whatever the caller exported.
+
+    ``inject``: the door's token, read at run time from the Secret the operator renders under
+    A2A_INJECT_BACKEND, and the harness's own port-forward to the gateway (each prompt process
+    gets its own local port from :func:`run_prompts`). ``api``: the agent API's key and the relay
+    on ``local_port``.
+    """
+    env = {TRANSPORT_ENV: transport, "AGENT_CLUSTER_CONTEXT": context, "AGENT_NAMESPACE": namespace}
+    if transport == API_TRANSPORT:
+        encoded = kube.kubectl(context, "get", "secret", AGENT_TOKEN_SOURCE_NAME, "-n", namespace,
+                               "-o", f"jsonpath={{.data.{AGENT_TOKEN_FIELD}}}")
+        env.update({name: "" for name in INJECT_ENV})
+        env.update({"AGENT_URL": f"http://{LOCALHOST}:{local_port}",
+                    "PLATFORM_AGENT_TOKEN": base64.b64decode(encoded).decode()})
+        return env
+    if transport != INJECT_TRANSPORT:
+        raise ValueError(f"unknown agent transport {transport!r}")
+    # --ignore-not-found: an absent object is a read that succeeded with nothing, refused below
+    # with the reason rather than kubectl's NotFound.
+    encoded = kube.kubectl(context, "get", "secret", INJECT_TOKEN_SOURCE_NAME, "-n", namespace, "--ignore-not-found",
+                           "-o", f"jsonpath={{.data.{INJECT_TOKEN_FIELD}}}")
+    token = base64.b64decode(encoded or "").decode().strip()
+    if not token:
+        raise kube.CommandError(
+            f"the inject door's {INJECT_TOKEN_SOURCE_NAME} object (key {INJECT_TOKEN_FIELD}) is missing or empty in "
+            f"{namespace}: the operator renders it only with {INJECT_BACKEND_ENV}=true in its own environment, which "
+            f"hack/sized_fleet.py install sets; or run with {TRANSPORT_SELECT_ENV}={API_TRANSPORT}")
+    env.update({name: "" for name in (*INJECT_ENV, *API_ENV)})
+    env["AGENT_INJECT_TOKEN"] = token
     return env
 
 
 class Relay:
-    """The kubectl-exec relay to the agent API, run with a kubeconfig of one context.
+    """The kubectl-exec relay to the agent API (the legacy ``api`` transport), run with a kubeconfig of one context.
 
     The relay resolves its pod through the current kubectl context; giving it a
     kubeconfig holding only the install's context keeps it off whatever context
@@ -207,9 +276,7 @@ class Relay:
                                                 f"--context={self.context}"))
         self.kubeconfig.chmod(KUBECONFIG_MODE)
         # A free port each time, so a relay another run left behind cannot block this one.
-        with socket.socket() as probe:
-            probe.bind((LOCALHOST, 0))
-            self.port = int(probe.getsockname()[1])
+        self.port = free_port()
         self.proc = subprocess.Popen(
             [sys.executable, str(RELAY_SCRIPT), "--namespace", self.namespace, "--container", RELAY_CONTAINER,
              "--remote-port", str(RELAY_REMOTE_PORT), "--local-port", str(self.port)],
@@ -228,13 +295,37 @@ class Relay:
         self.kubeconfig.unlink(missing_ok=True)
 
 
-def _prompt_worker(prompt: str, env: dict[str, str]) -> dict[str, Any]:
-    """Run one prompt in this process and return the parts a record needs."""
-    os.environ.update(env)
+def _ask_harness(prompt: str) -> Any:
+    """Send one prompt through the harness, the transport the evals use."""
     from kube_agents_bench.harness import KubeAgentsHarness  # imported after the environment is set
 
-    started = time.monotonic()
-    result = KubeAgentsHarness().run(prompt)
+    return KubeAgentsHarness().run(prompt)
+
+
+def _stop_on_sigterm(signum: int, frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
+def _prompt_worker(prompt: str, env: dict[str, str], ask: Callable[[str], Any] = _ask_harness) -> dict[str, Any]:
+    """Run one prompt in this process and return the parts a record needs.
+
+    The harness's port-forwards are stopped when the prompt ends, however it ends. Their atexit
+    cleanup is not enough: the pool's terminate kills a worker without running it, which would
+    leave each ``kubectl port-forward`` running after the run. A terminate's SIGTERM is turned
+    into an exit here, so a prompt cut off at the deadline stops its forwards too.
+    """
+    os.environ.update(env)
+    previous = signal.signal(signal.SIGTERM, _stop_on_sigterm)
+    try:
+        started = time.monotonic()
+        result = ask(prompt)
+    finally:
+        # A second SIGTERM must not cut the stop short; _stop_process bounds how long it takes.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        from kube_agents_bench import harness
+
+        harness._cleanup_port_forwards()
+        signal.signal(signal.SIGTERM, previous)
     return {
         "seconds": time.monotonic() - started,
         "tokens": dict(result.tokens or {}),
@@ -285,7 +376,9 @@ def fold_answer(outcome: OperationResult, answer: dict[str, Any]) -> None:
     """
     errors = list(answer.get("errors") or [])
     outcome.previews.append(str(answer.get("preview", "")))
-    reported_tokens = any(isinstance(v, (int, float)) and v for v in (answer.get("tokens") or {}).values())
+    # A bool is not a count: the harness's usage_partial flag beside null counts reports no usage.
+    reported_tokens = any(isinstance(v, (int, float)) and not isinstance(v, bool) and v
+                          for v in (answer.get("tokens") or {}).values())
     # Failed: the transport says so, the answer is empty, or no model call stands behind it (the harness
     # erred first, or the agent answered from memory of an earlier run), so it did not do the operation.
     failed = (any(INFRA_FAILURE_MARKER in error for error in errors) or not answer.get("output_chars")
@@ -317,13 +410,36 @@ def fold_answer(outcome: OperationResult, answer: dict[str, Any]) -> None:
         outcome.errors.extend(errors)
 
 
-def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, first_cluster: str) -> OperationResult:
+def worker_envs(env: dict[str, str], count: int) -> list[dict[str, str]]:
+    """Each prompt process's environment: on the inject door, a local port of its own for its
+    port-forward, since the harness refuses a listener on its port that it did not spawn.
+
+    Probes run back to back can hand the same free port out twice, so probing continues until
+    ``count`` distinct ports are in hand.
+    """
+    if env.get(TRANSPORT_ENV) != INJECT_TRANSPORT:
+        return [env] * count
+    ports: list[int] = []
+    for _ in range(count * MAX_PORT_PROBES_PER_WORKER):
+        if len(ports) == count:
+            break
+        port = free_port()
+        if port not in ports:
+            ports.append(port)
+    if len(ports) < count:
+        raise kube.CommandError(f"found {len(ports)} distinct free local ports for {count} prompt processes")
+    return [{**env, INJECT_PORT_ENV: str(port)} for port in ports]
+
+
+def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, first_cluster: str,
+                ask: Callable[[str], Any] = _ask_harness) -> OperationResult:
     """The operation's prompt, plus ``concurrent - 1`` follow-up questions sent at the same moment.
 
     The whole batch shares one deadline, the operation's timeout. A prompt still
     running at the deadline is counted as failed, and its local worker is
-    terminated; the agent may still finish the turn and its delegated cards on
-    the server, so the next run can start with that work in flight.
+    terminated after a short wind-down (:func:`_close_pool`); the agent may still
+    finish the turn and its delegated cards on the server, so the next run can
+    start with that work in flight. ``ask`` sends one prompt; tests replace it.
     """
     prompt = operation.prompt.format(first_cluster=first_cluster)
     follow_up = (operation.follow_up or operation.prompt).format(first_cluster=first_cluster)
@@ -331,8 +447,10 @@ def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, firs
     outcome = OperationResult()
     deadline = time.monotonic() + (operation.timeout_seconds or NO_DEADLINE_SECONDS)
     pool = multiprocessing.get_context(SPAWN).Pool(processes=len(prompts))
+    pending: list[Any] = []
     try:
-        pending = [pool.apply_async(_prompt_worker, (text, env)) for text in prompts]
+        pending = [pool.apply_async(_prompt_worker, (text, worker, ask))
+                   for text, worker in zip(prompts, worker_envs(env, len(prompts)))]
         for job in pending:
             remaining = max(0.0, deadline - time.monotonic())
             try:
@@ -344,9 +462,25 @@ def run_prompts(operation: Operation, env: dict[str, str], concurrent: int, firs
                 outcome.failed_prompts += 1
                 outcome.errors.append(f"{PROMPT_FAILED}: {type(exc).__name__}: {exc}")
     finally:
-        pool.terminate()
-        pool.join()
+        _close_pool(pool, pending)
     return outcome
+
+
+def _close_pool(pool: Any, pending: list[Any]) -> None:
+    """Let the workers exit on their own, and terminate them only when a prompt outlives a short wind-down.
+
+    Each worker stops its port-forwards as its prompt ends, then exits when the pool is closed. A
+    prompt still running past the wind-down is cut off with ``terminate``, whose SIGTERM the worker
+    turns into an exit that stops its forwards first.
+    """
+    wind_down = time.monotonic() + PROMPT_WIND_DOWN_SECONDS
+    for job in pending:
+        job.wait(max(0.0, wind_down - time.monotonic()))
+    if all(job.ready() for job in pending):
+        pool.close()
+    else:
+        pool.terminate()
+    pool.join()
 
 
 def proxy_load(context: str, namespace: str, operation: Operation, concurrency: int,

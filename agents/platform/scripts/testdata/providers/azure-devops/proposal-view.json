@@ -1,0 +1,78 @@
+{
+  "payload": {
+    "number": 42,
+    "comments": true
+  },
+  "responses": [
+    {
+      "pullRequestId": 42,
+      "title": "Raise replica floor to two",
+      "description": "Two replicas survive a single node eviction.",
+      "status": "active",
+      "isDraft": false,
+      "createdBy": {
+        "id": "11111111-2222-3333-4444-555555555555",
+        "uniqueName": "platform-agent@acme.example",
+        "displayName": "Platform Agent"
+      },
+      "sourceRefName": "refs/heads/platform-agent/replicas-1",
+      "targetRefName": "refs/heads/main",
+      "lastMergeSourceCommit": {
+        "commitId": "ae20e95ac2776c278e49aa1de74cb7f3839a3291",
+        "date": "2026-10-01T12:00:00Z"
+      },
+      "lastMergeTargetCommit": {
+        "commitId": "adae32302776860009d732ce2599f15be92954d9"
+      },
+      "creationDate": "2026-10-01T12:00:00Z",
+      "_links": {
+        "web": {
+          "href": "https://dev.azure.com/acme/infra/_git/infra/pullrequest/42"
+        }
+      }
+    },
+    {
+      "value": [
+        {
+          "id": 101,
+          "status": "active",
+          "comments": [
+            {
+              "id": 1,
+              "commentType": "text",
+              "content": "Looks reasonable.",
+              "publishedDate": "2026-10-01T12:05:00Z",
+              "author": {
+                "id": "22222222-2222-3333-4444-555555555555",
+                "uniqueName": "example-maintainer",
+                "displayName": "Example Maintainer"
+              }
+            }
+          ]
+        },
+        {
+          "id": 102,
+          "status": "active",
+          "threadContext": {
+            "filePath": "/apps/deploy.yaml",
+            "rightFileStart": { "line": 14, "offset": 1 }
+          },
+          "comments": [
+            {
+              "id": 1,
+              "commentType": "text",
+              "content": "Check the PDB minAvailable too.",
+              "publishedDate": "2026-10-01T12:10:00Z",
+              "author": {
+                "id": "22222222-2222-3333-4444-555555555555",
+                "uniqueName": "example-maintainer",
+                "displayName": "Example Maintainer"
+              }
+            }
+          ]
+        }
+      ],
+      "count": 2
+    }
+  ]
+}

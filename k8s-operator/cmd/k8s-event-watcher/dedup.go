@@ -144,6 +144,16 @@ const maxDedupEntries = 10_000
 
 // newDedupCache constructs a new deduplication cache with a rolling window.
 func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error) {
+	return newDedupCacheWithPeer(window, persistPath, "")
+}
+
+// newDedupCacheWithPeer constructs a dedupCache that writes snapshots to
+// persistPath and, when peerPath is also supplied (the paired legacy cluster-*
+// or synthetic scope-* snapshot path for the same cluster identity), restores
+// from whichever valid snapshot was written most recently. If persistPath is
+// missing it seeds from peerPath; if persistPath is newer or equal and corrupt
+// or unreadable it starts fresh rather than reverting to an older peer.
+func newDedupCacheWithPeer(window time.Duration, persistPath, peerPath string) (*dedupCache, error) {
 	if window <= 0 {
 		return nil, fmt.Errorf("dedup: window must be > 0 (got %s)", window)
 	}
@@ -154,8 +164,38 @@ func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error
 		max:         maxDedupEntries,
 		persistPath: persistPath,
 	}
-	if persistPath != "" {
-		c.restore()
+	if persistPath == "" {
+		return c, nil
+	}
+	if peerPath == "" || peerPath == persistPath {
+		if existed, loaded := c.restoreFrom(persistPath); existed && !loaded {
+			log.Printf("dedup: snapshot %s could not be loaded; starting fresh (incidents inside the dedup window may be re-reported)", persistPath)
+		}
+		return c, nil
+	}
+	primaryInfo, primaryErr := os.Stat(persistPath)
+	peerInfo, peerErr := os.Stat(peerPath)
+	switch {
+	case errors.Is(primaryErr, os.ErrNotExist):
+		if peerErr == nil {
+			if existed, loaded := c.restoreFrom(peerPath); loaded {
+				log.Printf("dedup: seeded %s from peer snapshot %s (%d entries)", persistPath, peerPath, c.Len())
+			} else if existed {
+				log.Printf("dedup: peer snapshot %s could not be loaded; starting fresh (incidents inside the dedup window may be re-reported)", peerPath)
+			}
+		}
+	case primaryErr == nil && peerErr == nil && peerInfo.ModTime().After(primaryInfo.ModTime()):
+		if _, loaded := c.restoreFrom(peerPath); loaded {
+			log.Printf("dedup: loaded newer peer snapshot %s for %s (%d entries)", peerPath, persistPath, c.Len())
+		} else if _, primaryLoaded := c.restoreFrom(persistPath); primaryLoaded {
+			log.Printf("dedup: newer peer snapshot %s could not be loaded; fell back to primary snapshot %s (%d entries)", peerPath, persistPath, c.Len())
+		} else {
+			log.Printf("dedup: neither newer peer snapshot %s nor primary snapshot %s could be loaded; starting fresh (incidents inside the dedup window may be re-reported)", peerPath, persistPath)
+		}
+	default:
+		if existed, loaded := c.restoreFrom(persistPath); existed && !loaded {
+			log.Printf("dedup: snapshot %s could not be loaded; starting fresh (incidents inside the dedup window may be re-reported)", persistPath)
+		}
 	}
 	return c, nil
 }
@@ -553,10 +593,10 @@ func (c *dedupCache) Snapshot() error {
 	return nil
 }
 
-// restore reads persistPath (if it exists) and hydrates the cache.
-// Called by newDedupCache during construction. Entries load oldest LastSeen
-// first, so the eviction order survives a restart, and a snapshot that holds
-// more entries than the cap keeps the newest.
+// restoreFrom reads path (if it exists) and hydrates the cache.
+// Called by newDedupCacheWithPeer during construction. Entries load oldest
+// LastSeen first, so the eviction order survives a restart, and a snapshot
+// that holds more entries than the cap keeps the newest.
 //
 // No read failure is fatal. A missing file is the normal first startup, and
 // anything else — EIO on a network-backed volume, a restored PVC whose
@@ -569,20 +609,24 @@ func (c *dedupCache) Snapshot() error {
 // supervisor alert would fire. Corrupt JSON below is tolerated for the same
 // reason; an unreadable file is not a stronger signal than an unparseable one.
 //
-// It returns nothing for that reason: there is no failure a caller could act
-// on, and an error return here previously meant dropping the cluster.
-func (c *dedupCache) restore() {
-	data, err := os.ReadFile(c.persistPath)
+// For that reason restoreFrom returns no error; instead it returns
+// existed=true whenever the file existed on disk (even if unreadable or
+// corrupt) and loaded=true only when JSON unmarshaling succeeded, so
+// newDedupCacheWithPeer can decide whether to fall back to a peer snapshot
+// without ever failing cluster startup.
+func (c *dedupCache) restoreFrom(path string) (existed, loaded bool) {
+	data, err := os.ReadFile(path) // #nosec G304 -- Dedup snapshot path derived from --dedup-persist and sanitized profile key
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("dedup: read %s (starting fresh, incidents inside the dedup window may be re-reported): %v", c.persistPath, err)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false
 		}
-		return
+		log.Printf("dedup: read %s: %v", path, err)
+		return true, false
 	}
 	var snapshot map[string]dedupEntry
 	if err := json.Unmarshal(data, &snapshot); err != nil {
-		log.Printf("dedup: unmarshal snapshot (starting fresh): %v", err)
-		return
+		log.Printf("dedup: unmarshal snapshot %s: %v", path, err)
+		return true, false
 	}
 	type restoredEntry struct {
 		key   EventKey
@@ -611,6 +655,7 @@ func (c *dedupCache) restore() {
 		e := item.entry
 		c.insertLocked(item.key, &e)
 	}
+	return true, true
 }
 
 // serializeKey / deserializeKey encode an EventKey for use as a

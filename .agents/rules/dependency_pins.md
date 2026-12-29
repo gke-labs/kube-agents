@@ -71,9 +71,9 @@ release candidate do not count. Five exceptions:
   module of a `tool` directive you add is your pin, although Go marks it `// indirect`. Do not copy
   a lockfile or a `go.sum` from elsewhere: resolve in this tree.
 - **The `go` and `toolchain` lines of a new `go.mod`** match the other modules of the tree, not the
-  latest Go release. `make images-check` compares only the `go` line, and only with the Go builder
-  of a Dockerfile that has a `check_go_directive` call for that module in
-  `hack/check-image-inventory.sh`. `tests/test_go_toolchain_floor.py` holds every module to the same
+  latest Go release. `make images-check` compares only the `go` line, and only for modules built by
+  a Go-building Dockerfile (`check_all_go_directives` in `hack/check-image-inventory.sh`).
+  `tests/test_go_toolchain_floor.py` holds every module to the same
   selected Go (its `toolchain` line, or its `go` line where it has none), at or above the floor that
   test names, with no `toolchain` line older than its `go` line.
 - **A lower bound is not a pin.** A constraint that names the oldest version that works leaves the

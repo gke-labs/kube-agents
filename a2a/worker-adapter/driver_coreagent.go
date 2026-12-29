@@ -1,6 +1,7 @@
 package workeradapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,8 +22,9 @@ const (
 	coreAgentSkillInputKey = "name"
 	// coreAgentReadTool is core-agent's file-read built-in, and
 	// coreAgentReadInputKey the key of its input that names the path.
-	coreAgentReadTool     = "read_file"
-	coreAgentReadInputKey = "path"
+	coreAgentReadTool        = "read_file"
+	coreAgentReadInputKey    = "path"
+	coreAgentEnvelopeNewline = "\n"
 )
 
 // coreAgentDriver drives core-agent-harness (a2a/cmd/core-agent-harness),
@@ -47,6 +49,11 @@ type coreAgentDriver struct {
 	// carries none.
 	Policy coreagentwire.Policy
 	MCP    []coreagentwire.MCPServer
+	// RemoteTools are the turn's gateway-backed session tools, served over
+	// RemoteToolSocket (remote_tools.go). Set per turn by WithRemoteTools;
+	// the pod's driver carries none.
+	RemoteTools      []lib.SessionToolDecl
+	RemoteToolSocket string
 	// Instructions are the session pod's system-prompt lines, sent in each
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
@@ -110,6 +117,14 @@ func (d coreAgentDriver) WithPolicy(p coreagentwire.Policy) Driver {
 // history it holds is shared, as every turn of the pod's needs it.
 func (d coreAgentDriver) WithMCP(servers []coreagentwire.MCPServer) Driver {
 	d.MCP = servers
+	return d
+}
+
+// WithRemoteTools is the driver with tools and socket in its envelopes; the
+// conversation history it holds is shared.
+func (d coreAgentDriver) WithRemoteTools(tools []lib.SessionToolDecl, socket string) Driver {
+	d.RemoteTools = slices.Clone(tools)
+	d.RemoteToolSocket = socket
 	return d
 }
 
@@ -185,22 +200,33 @@ func taskTurnBudget(d Driver, asked int32, log *slog.Logger) Driver {
 	return c
 }
 
-// EncodeUser is the turn's envelope: the message, the policy and MCP
-// servers, and the history of the conversation WithResume named.
+// EncodeUser is the turn's envelope: the message, the policy, MCP servers,
+// remote tools, and the history of the conversation WithResume named.
 func (d coreAgentDriver) EncodeUser(text string) ([]byte, error) {
-	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions, MaxTurns: d.MaxTurns}
+	env := coreagentwire.Envelope{
+		Message:          text,
+		Policy:           d.Policy,
+		MCP:              d.MCP,
+		RemoteTools:      d.RemoteTools,
+		RemoteToolSocket: d.RemoteToolSocket,
+		Instructions:     d.Instructions,
+		MaxTurns:         d.MaxTurns,
+	}
 	if d.conv != nil {
 		d.conv.mu.Lock()
 		env.Session = d.conv.resume
 		env.History = append([]json.RawMessage(nil), d.conv.history[d.conv.resume]...)
 		d.conv.mu.Unlock()
 	}
-	b, err := json.Marshal(env)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(env); err != nil {
 		return nil, err
 	}
+	b := bytes.TrimSuffix(buf.Bytes(), []byte(coreAgentEnvelopeNewline))
 	if len(b) > coreagentwire.MaxEnvelopeBytes {
-		return nil, fmt.Errorf("the turn's envelope (its message, policy, MCP servers, instructions and the conversation's history) is over %d bytes", coreagentwire.MaxEnvelopeBytes)
+		return nil, fmt.Errorf("the turn's envelope (its message, policy, MCP servers, remote tools, instructions and the conversation's history) is over %d bytes", coreagentwire.MaxEnvelopeBytes)
 	}
 	return b, nil
 }

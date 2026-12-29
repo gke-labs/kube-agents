@@ -3,6 +3,8 @@ package coreagentwire
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // Only the event's own custom metadata marks a boundary, never what its
@@ -26,5 +28,31 @@ func TestOnlyTheEventsOwnMetadataMarksABoundary(t *testing.T) {
 		if got := IsHistoryBoundary(json.RawMessage(tc.event)); got != tc.want {
 			t.Errorf("%s: IsHistoryBoundary = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRemoteToolsEnvelopeRoundTrip(t *testing.T) {
+	in := Envelope{
+		Message: "search",
+		RemoteTools: []lib.SessionToolDecl{{
+			Name:        "notes_search",
+			Description: "Search saved notes",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+			ReadOnly:    true,
+		}},
+		RemoteToolSocket: "/scratch/a2a-tools-1.sock",
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Envelope
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.RemoteToolSocket != in.RemoteToolSocket || len(got.RemoteTools) != 1 ||
+		got.RemoteTools[0].Name != "notes_search" || !got.RemoteTools[0].ReadOnly ||
+		string(got.RemoteTools[0].Parameters) != string(in.RemoteTools[0].Parameters) {
+		t.Fatalf("envelope round-trip = %+v", got)
 	}
 }

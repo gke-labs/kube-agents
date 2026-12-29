@@ -218,7 +218,7 @@ Common refusals:
 
 | Condition and reason                      | What it means                                                                                                                                                                                    |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `IdentityReady` `NoPlatformAgent`         | There's no PlatformAgent in the profile's namespace. Apply the profile in the PlatformAgent's namespace.                                                                                         |
+| `IdentityReady` `NoPlatformAgent`         | There's no active PlatformAgent in the profile's namespace: none at all, or the one there is parked by an older one elsewhere in the cluster. Apply the profile in the active agent's namespace. |
 | `IdentityReady` `InvalidProfile`          | The name is refused (too long for its tiers, or reserved), or a topic grant isn't `shared.<topic>` or `agent.<agent>.<topic>`, or it publishes to another agent's topic. The message says which. |
 | `IdentityReady` `HarnessNotSupported`     | `harness.type` names a harness the operator doesn't run. Remove the field.                                                                                                                       |
 | `TiersRendered` `TierUnknown`             | A tier in `allowedTiers` is neither built-in nor a `Tier` in the install's namespace.                                                                                                            |
