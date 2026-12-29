@@ -67,6 +67,7 @@ jobs:
               # TestTheA2ACopyIsIdentical reads the a2a copy of envtestguard.
               - "a2a/internal/envtestguard/**"
               - "images.json"
+              - "tests/conformance/fixtures/triage-terms-v1.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
               # platformagent_builtin_schedules_test.go holds the child's seal command to this allowlist.
               - "agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
