@@ -2292,7 +2292,8 @@ refuses to render it over an older CRD.
 also gives the event watcher and the drift detector their own bus principal.
 It runs the cluster profile's persona and images from `profiles.cluster`, lists
 the `unattended` tier alone, and takes runs only from those two watchers'
-triggers.
+triggers and the `triage` source's `triage/stall-watch`, which nothing submits
+yet.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
