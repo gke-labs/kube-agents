@@ -38,9 +38,9 @@ const (
 	triageDriftDetectorKind           = "gitops-drift"
 	// triageGatewaySource and triageStallWatchKind are the trigger a
 	// scheduled stall-watch run's triage requests will arrive as, on the
-	// gateway's own triage source. Admitted ahead of the submitter: no
-	// principal holds the triage source's submit subject yet, and the
-	// triage-watchers principal never does.
+	// triage source the gateway serves. Admitted ahead of the submitter: no
+	// principal may publish on the triage source's submit subject yet, and
+	// the triage-watchers principal never may.
 	triageGatewaySource  = "triage"
 	triageStallWatchKind = "stall-watch"
 

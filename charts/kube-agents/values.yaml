@@ -1726,8 +1726,8 @@ platformAgent:
       # their own that may submit their triage runs to the A2A gateway, and
       # renders the triage AgentProfile those runs go to: the cluster profile's
       # persona and images (profiles.cluster), the unattended tier only, and
-      # taking runs from those two watchers alone. The watchers in this release
-      # don't submit yet. Turned on against a PlatformAgent CRD that predates
+      # taking runs from those two watchers and the triage source's stall-watch
+      # kind alone. Nothing in this release submits them yet. Turned on against a PlatformAgent CRD that predates
       # the field the chart fails; apply crds/ first (upgrade.sh does).
       # triage:
       #   watcherSubmit: true

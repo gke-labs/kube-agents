@@ -1481,7 +1481,7 @@ type TriageTuning struct {
 	// else), has the callout accept that audience, admits the event kinds
 	// event-watcher/k8s-event, event-watcher/ccc-stockout and
 	// drift-detector/gitops-drift, and triage/stall-watch (not the
-	// principal's: the gateway's own triage source),
+	// principal's: the triage source the gateway serves),
 	// and thread delivery from both watchers' sources on the gateway, and
 	// sets TRIAGE_SUBMIT on agent-api-auth. A change rolls the gateway pod,
 	// the A2A gateway, the
