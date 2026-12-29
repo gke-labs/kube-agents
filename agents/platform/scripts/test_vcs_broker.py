@@ -1403,34 +1403,77 @@ class RepositoryVerbTest(unittest.TestCase):
         self.broker.publish({**request, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)})
         self.assertEqual(self.remote_tip(branch), second)
 
-    def test_publish_runs_the_label_step_when_the_branch_read_answers(self):
-        # The second publish runs the label step of `publish` for the branch.
-        branch = "topic/replicas"
+    def test_publish_refuses_a_branch_read_whose_answer_is_not_complete(self):
+        # `publish` refuses a branch read with the status 0 whose answer the
+        # runner cut short, in front of the label step and of the push.
+        branch, unlisted = "topic/replicas", "topic/notes"
         git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
         self.commit_in(self.seed, "other.txt", "x\n", "another ref")
-        git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/foo/refs/heads/{branch}")
+        for other in ("foo", "zoo"):
+            git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/{other}/refs/heads/{branch}")
         git(self.seed, "checkout", "--quiet", "main")
-        cut = {"on": False}
+        # The count of lines that the runner keeps of the answer, or None for the whole answer.
+        kept = {"lines": None}
+        reads = (f"refs/heads/{branch}", f"refs/heads/{unlisted}")
 
         def runner(argv, cwd, check=True, config=(), **more):
             done = git_runner(argv, cwd, check=check, config=config, **more)
-            if cut["on"] and "ls-remote" in argv and argv[-1] == f"refs/heads/{branch}":
-                done.stdout, done.truncated = done.stdout.split("\n", 1)[0] + "\n", True
+            if kept["lines"] is not None and "ls-remote" in argv and argv[-1] in reads:
+                lines = done.stdout.split("\n")[: kept["lines"]]
+                done.stdout, done.truncated = "\n".join(lines) + "\n", True
             return done
 
         broker = VcsBroker(self.scratch, git_runner=runner)
         broker.registry.hosts["local.test"] = self.forge
+
+        def refused(payload):
+            with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+                with self.assertRaises(WorkspaceError) as raised:
+                    broker.publish(payload)
+            self.assertEqual(502, raised.exception.status)
+            self.assertEqual("FORGE_CALL_FAILED", raised.exception.fields.get("code"))
+            self.assertEqual(
+                f"could not read {branch} from the remote: the list of refs is not complete",
+                str(raised.exception),
+            )
+            self.assertEqual([], taken_off.call_args_list)
+
+        def published(payload):
+            # The branches that the label step of one publish was called for.
+            with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+                broker.publish(payload)
+            return [call.args[1] for call in taken_off.call_args_list]
+
         work, answer = self.clone_locally()
-        git(work, "checkout", "--quiet", "-b", branch)
-        request = {"repository": "local.test/acme/infra", "branch": branch, "target": "main", "baseRevision": answer["revision"]}
-        self.commit_in(work, "a.txt", "a\n", "a change")
-        broker.publish({**request, "bundleBase64": self.bundle_of(work, branch, answer["revision"])})
+        request = {"repository": "local.test/acme/infra", "target": "main", "baseRevision": answer["revision"]}
+        # A branch read with the status 2: a first publish.
+        git(work, "checkout", "--quiet", "-b", unlisted)
+        note = self.commit_in(work, "n.txt", "n\n", "a note")
+        kept["lines"] = 1
+        opening = {**request, "branch": unlisted, "bundleBase64": self.bundle_of(work, unlisted, answer["revision"])}
+        self.assertEqual([], published(opening))
+        self.assertEqual(self.remote_tip(unlisted), note)
+        # The remote does not hold the branch: a first publish.
+        git(work, "checkout", "--quiet", "-b", branch, answer["revision"])
+        first = self.commit_in(work, "a.txt", "a\n", "a change")
+        opening = {**request, "branch": branch, "bundleBase64": self.bundle_of(work, branch, answer["revision"])}
+        refused(opening)
+        self.assertEqual("", git(self.origin, "for-each-ref", f"refs/heads/{branch}").stdout)
+        kept["lines"] = None
+        self.assertEqual([], published(opening))
+        self.assertEqual(self.remote_tip(branch), first)
+        # The remote holds the branch: one kept line, and two.
         second = self.commit_in(work, "b.txt", "b\n", "another round")
-        cut["on"] = True
-        with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
-            broker.publish({**request, "bundleBase64": self.bundle_of(work, branch, answer["revision"])})
+        later = {**request, "branch": branch, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)}
+        for lines in (1, 2):
+            with self.subTest(lines=lines):
+                kept["lines"] = lines
+                refused(later)
+                self.assertEqual(self.remote_tip(branch), first)
+        # The whole answer: the same request is published, and the label step runs.
+        kept["lines"] = None
+        self.assertEqual([branch], published(later))
         self.assertEqual(self.remote_tip(branch), second)
-        self.assertEqual([branch], [call.args[1] for call in taken_off.call_args_list])
 
     def test_advance_is_refused_on_a_branch_carrying_no_open_proposal(self):
         """The waiver is for a proposal branch, and the forge is asked whether it is one.

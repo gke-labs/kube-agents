@@ -471,6 +471,9 @@ _OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.IGNORECASE)
 SNAPSHOT_REF_NAMESPACES = ("refs/heads/", "refs/tags/")
 # What `git archive` prints when a path names nothing in the tree.
 PATHSPEC_NO_MATCH = "did not match any files"
+# What `publish` answers for an answer of its branch read that the runner cut
+# short.
+REF_LIST_NOT_COMPLETE = "the list of refs is not complete"
 # What `snapshot` writes into its bare clone's `info/attributes`, the file
 # that outranks every `.gitattributes` in the tree, before `git archive` runs.
 # Each attribute named here makes `archive` write something other than the
@@ -2736,6 +2739,12 @@ class VcsBroker:
                 root, "ls-remote", "--exit-code", "origin", f"refs/heads/{branch}",
                 check=False,
             )
+            if existing.returncode == 0 and getattr(existing, "truncated", False):
+                raise WorkspaceError(
+                    f"could not read {branch} from the remote: {REF_LIST_NOT_COMPLETE}",
+                    status=502,
+                    code="FORGE_CALL_FAILED",
+                )
             if existing.returncode == 0:
                 existing_head = _revision_of_ref(existing.stdout, f"refs/heads/{branch}")
             if existing_head:
@@ -2877,10 +2886,8 @@ class VcsBroker:
             # track-record banner) BEFORE pushing so a synchronize pipeline or
             # reviewer never sees judgements from the previous diff on the new
             # head commit.
-            # For each branch read that answered, with or without the line of
-            # the branch itself.
             open_numbers = (
-                self._drop_practice_label(bound, branch) if (existing.returncode == 0 or advance) else []
+                self._drop_practice_label(bound, branch) if (existing_head or advance) else []
             )
             if self._track_record_reader is not None and open_numbers:
                 self._drop_track_record_banner(bound, open_numbers)
