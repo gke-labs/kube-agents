@@ -4976,6 +4976,25 @@ class RunRecord(ResolvedScope):
         self.assertIn("1 cluster resumes part-way", out)
         self.assertNotIn("no progress", out)
 
+    def test_a_failed_child_sent_a_start_counts_as_no_progress(self):
+        # The cluster is still mid-pass: its entry stays, the flag stays up,
+        # and the coverage line names it at the namespace it was sent.
+        answers = self.quiet()
+        answers[self.c] = ("failed", "")
+        store = FakeHelperState(self.resume_state({self.c: "web"}))
+        out, client, _ = self.run_script(store, answers)
+        self.assertEqual(dict(self.asked_starts(client))[self.c], "web")
+        save = store.saves[-1]
+        self.assertEqual(save["state"][stall_watch.CLUSTER_RESUME_KEY], {self.c: "web"})
+        self.assertTrue(save["state"][stall_watch.BUDGET_EXHAUSTED_KEY], "a failed resume leaves the cluster mid-pass")
+        self.assertIn("no progress in `proj/c` (us-central1) at namespace `web`, its child failed where it resumed", out)
+        # A failed child sent no start (no entry) is a failed cluster, not a stalled pass.
+        answers[self.c] = ("failed", "")
+        store = FakeHelperState()
+        out, _, _ = self.run_script(store, answers)
+        self.assertNotIn("its child failed where it resumed", out)
+        self.assertFalse(store.saves[-1]["state"][stall_watch.BUDGET_EXHAUSTED_KEY])
+
     def test_a_vouched_gone_cluster_loses_its_entry_and_a_cut_window_prunes_nothing(self):
         gone = cid("gone")
         answers = self.quiet()

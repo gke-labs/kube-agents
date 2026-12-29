@@ -1776,6 +1776,9 @@ class Sweep:
         self.cluster_resume: dict[str, str] = {}
         self.resume_cut: list[str] = []
         self.no_progress: list[str] = []
+        #: This run's clusters whose child was sent a start (a resume entry)
+        #: and failed: still mid-pass, with no progress made.
+        self.failed_resume: list[str] = []
         #: This run's clusters a child read to the end from a resume point,
         #: past namespaces it did not read: not a whole read of the cluster.
         self.resumed: list[str] = []
@@ -1935,7 +1938,7 @@ class Sweep:
         the end from a resume point past its first namespace: that run did not
         read the namespaces before it, so the flag stays up until a run reads
         the cluster from the top."""
-        self.resume_cut, self.no_progress, self.resumed = [], [], []
+        self.resume_cut, self.no_progress, self.resumed, self.failed_resume = [], [], [], []
         for part in parts:
             if not part.started:
                 if self.cursor is None:
@@ -1947,11 +1950,18 @@ class Sweep:
                     self.resume_cut.append(part.cid)
                 if part.cut_namespace is None or part.cut_namespace == part.start_namespace:
                     self.no_progress.append(part.cid)
-            elif not part.failed:
+            elif part.failed:
+                # A child sent a start (child_task sends one exactly when the
+                # cluster has an entry) that failed keeps its entry: the
+                # cluster is still mid-pass, and this run moved it no further.
+                if part.cid in self.cluster_resume:
+                    self.failed_resume.append(part.cid)
+            else:
                 self.cluster_resume.pop(part.cid, None)
                 if resumed_past_namespaces(part):
                     self.resumed.append(part.cid)
-        self.budget_exhausted = self.cursor is not None or bool(self.resumed) or any(p.started and p.cut for p in parts)
+        self.budget_exhausted = (self.cursor is not None or bool(self.resumed) or bool(self.failed_resume)
+                                 or any(p.started and p.cut for p in parts))
         if self.budget_exhausted:
             self.unreadable[BUDGET_SCOPE] = self.coverage_text()
 
@@ -1975,6 +1985,13 @@ class Sweep:
             more = len(self.no_progress) - NO_PROGRESS_NAMED
             named += f" and {more} more" if more > 0 else ""
             cut += f"; no progress in {named}, cut where it started (#11242)"
+        if self.failed_resume:
+            # Named from the resume entry the failed child was sent.
+            named = ", ".join(f"{cluster_label(c)} at namespace `{self.cluster_resume[c]}`"
+                              for c in self.failed_resume[:NO_PROGRESS_NAMED])
+            more = len(self.failed_resume) - NO_PROGRESS_NAMED
+            named += f" and {more} more" if more > 0 else ""
+            cut += f"; no progress in {named}, its child failed where it resumed"
         if self.resumed:
             # Read to the end from where it resumed: its namespaces before
             # that point were read on an earlier run, not this one.
