@@ -326,6 +326,8 @@ Every field of the `PlatformAgent` resource's `spec` and `status`, generated fro
 | `schedules.unattendedWrites[].repositories[].path` | `string` | yes |  | min length `3`; max length `512`; pattern `^\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.*[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$` | Path is the repository's path on that host: two or more segments with a slash between them, such as an organisation and a name. Not a URL, and no segment of dots only. |
 | `projectPlanner` | `object` | no |  |  | ProjectPlanner names the AgentProfile that reads the install's project repositories (role project). |
 | `projectPlanner.profile` | `string` | no |  | max length `63`; pattern `^$\|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` | Profile is the AgentProfile's name. Empty means no planner. |
+| `platformPersona` | `object` | no |  |  | PlatformPersona puts the interim platform persona profile on the reader list of the audit-report store. |
+| `platformPersona.profile` | `string` | no |  | max length `63`; pattern `^$\|^platform-persona$` | Profile is the AgentProfile's name. The only name it takes is platform-persona. Empty means no entry. |
 
 ## Status
 
