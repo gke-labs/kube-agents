@@ -72,11 +72,41 @@ func TestReportAddresses(t *testing.T) {
 		{"teams:19:chan@thread.tacv2", "a2a-x", "task-1", nil},
 		{"", "a2a-x", "task-1", nil},
 		{"  ", "", "task-1", nil},
+		// The inject door's thread form is stored at (key, key); its other
+		// keys keep the console shape, a row only for a reply naming a task.
+		{"inject:thread/t1", "", "", []ReportAddress{{"inject:thread/t1", "inject:thread/t1"}}},
+		{"inject:thread/t1", "", "task-1", []ReportAddress{{"inject:thread/t1", "inject:thread/t1#task-1"}, {"inject:thread/t1", "inject:thread/t1"}}},
+		{"inject:thread/", "", "", nil},
+		{"inject:bench-7", "", "", nil},
+		{"inject:bench-7", "", "task-1", []ReportAddress{{"inject:bench-7", "inject:bench-7#task-1"}}},
+		{"inject:dm/x", "", "", nil},
 	}
 	for _, tc := range cases {
 		got := ReportAddresses(tc.key, tc.session, tc.replyTo)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("ReportAddresses(%q, %q, %q) = %+v, want %+v", tc.key, tc.session, tc.replyTo, got, tc.want)
+		}
+	}
+}
+
+// An inject thread's address keeps the door's prefix in its chat id, and no
+// chat backend's thread address does, so the two never name the same row.
+func TestAnInjectThreadAddressNeverNamesAChatThreadsRow(t *testing.T) {
+	t.Parallel()
+	inject, ok := ReportThreadAddress(InjectThreadKeyPrefix + "C0HOME/1712.0001")
+	if !ok || !strings.HasPrefix(inject.ChatID, InjectKeyPrefix) {
+		t.Fatalf("inject thread address = %+v (%v), want one whose chat id starts %q", inject, ok, InjectKeyPrefix)
+	}
+	for _, key := range []string{
+		"slack:C0HOME/1712.0001", "gchat:spaces/AAA/threads/BBB", "gchat:dm/spaces/DDD/threads/TTT",
+		"teams:19:chan@thread.tacv2;messageid=17",
+	} {
+		addr, ok := ReportThreadAddress(key)
+		if !ok {
+			t.Fatalf("%q has no thread address", key)
+		}
+		if strings.HasPrefix(addr.ChatID, InjectKeyPrefix) || addr == inject || addr.Key() == inject.Key() {
+			t.Errorf("%q is stored at %+v, which the inject thread's address can reach", key, addr)
 		}
 	}
 }

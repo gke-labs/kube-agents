@@ -101,8 +101,9 @@ import (
 )
 
 const (
-	defaultListenPort = "8080"
-	defaultHermesURL  = "http://127.0.0.1:8642"
+	defaultListenPort   = "8080"
+	defaultHermesURL    = "http://127.0.0.1:8642"
+	faviconCacheControl = "public, max-age=86400"
 
 	envListenPort   = "PORT"
 	envHermesURL    = "HERMES_URL"
@@ -303,6 +304,10 @@ type config struct {
 	// (webConsole.gateway.hosts); empty leaves the console port-forward
 	// only. See gateway.go.
 	GatewayHosts map[string]bool
+	// GatewayAdminSubjects are the verified token subjects allowed to invoke
+	// mutating configuration routes over a listed gateway host
+	// (webConsole.gateway.adminSubjects). See gateway.go.
+	GatewayAdminSubjects map[string]bool
 	// SignOutURL is where the page's "Sign out" link goes
 	// (webConsole.gateway.signOutUrl); empty shows no link. See gateway.go.
 	SignOutURL string
@@ -563,6 +568,22 @@ type server struct {
 
 	summaries summaryCache
 
+	channelCacheMu         sync.Mutex
+	channelCacheEnabled    bool
+	channelCacheGen        uint64
+	channelCache           map[string]channelSnapshotEntry
+	channelCacheRefreshing map[string]bool
+
+	recentCacheMu  sync.Mutex
+	recentCacheGen uint64
+	recentCacheAt  time.Time
+	recentCache    []recentSession
+
+	modelsRespMu  sync.Mutex
+	modelsRespGen uint64
+	modelsRespAt  time.Time
+	modelsResp    *ModelsResponse
+
 	// kube reads the Kubernetes API for /api/environment and the
 	// PlatformAgent's usage totals for /api/insights; nil when the pod has no
 	// service account token. environment caches the last read.
@@ -590,6 +611,7 @@ type server struct {
 
 	// reposMu guards the dynamically loaded / updated GitOps & IAM repositories.
 	reposMu        sync.RWMutex
+	reposCachedAt  time.Time
 	cachedRepos    []repositoryInfo
 	cachedTopology string
 	cachedForges   []forgeInfo
@@ -637,6 +659,10 @@ func (s *server) routes() http.Handler {
 	// binary from before that setting answers it 403 (the probe's Host is the
 	// pod IP), so an older image behind the setting never becomes ready.
 	mux.HandleFunc("GET /healthz/gateway", s.handleHealthz)
+	mux.Handle("GET /favicon.ico", s.requireLocalHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", faviconCacheControl)
+		w.WriteHeader(http.StatusNoContent)
+	})))
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
 	mux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("GET /api/sessions/recent", s.requireLocalHost(http.HandlerFunc(s.handleRecentSessions)))
@@ -646,15 +672,15 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/insights", s.requireLocalHost(http.HandlerFunc(s.handleInsights)))
 	mux.Handle("GET /api/scope", s.requireLocalHost(http.HandlerFunc(s.handleScope)))
 	mux.Handle("GET /api/repositories", s.requireLocalHost(http.HandlerFunc(s.handleRepositoriesGet)))
-	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesSet))))
-	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesConnect))))
-	mux.Handle("POST /api/repositories/disconnect", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesDisconnect))))
-	mux.Handle("POST /api/repositories/propose-pr", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleRepositoriesProposePR))))
+	mux.Handle("POST /api/repositories", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesSet)))))
+	mux.Handle("POST /api/repositories/connect", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesConnect)))))
+	mux.Handle("POST /api/repositories/disconnect", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesDisconnect)))))
+	mux.Handle("POST /api/repositories/propose-pr", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleRepositoriesProposePR)))))
 	mux.Handle("GET /api/patches", s.requireLocalHost(http.HandlerFunc(s.handlePatchesGet)))
-	mux.Handle("POST /api/patches", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handlePatchesPost))))
+	mux.Handle("POST /api/patches", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handlePatchesPost)))))
 	mux.Handle("GET /api/models", s.requireLocalHost(http.HandlerFunc(s.handleModelsGet)))
-	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsPost))))
-	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsTest))))
+	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleModelsPost)))))
+	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(s.requireAdminOnGateway(http.HandlerFunc(s.handleModelsTest)))))
 	mux.Handle("GET /api/environment", s.requireLocalHost(http.HandlerFunc(s.handleEnvironment)))
 	mux.Handle("GET /api/feedback-summary", s.requireLocalHost(http.HandlerFunc(s.handleFeedbackSummary)))
 	mux.Handle("GET /api/release", s.requireLocalHost(http.HandlerFunc(s.handleRelease)))
@@ -759,8 +785,14 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), probeTimeout)
 	defer cancel()
 	agent := upstreamStatus{}
-	resp, err := s.hermes(ctx, http.MethodGet, "/health", nil)
+	var resp *http.Response
+	var err error
+	if s.door == nil {
+		resp, err = s.hermes(ctx, http.MethodGet, "/health", nil)
+	}
 	switch {
+	case s.door != nil:
+		agent.Detail = agentAPIGatewayTurnsDetail
 	case err != nil:
 		agent.Detail = "agent gateway unreachable: " + err.Error()
 	default:
@@ -779,6 +811,16 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// listeningLogLine is the start log line: where turns go, which is the A2A
+// gateway on the bus while the console door is on and the agent API
+// otherwise.
+func (s *server) listeningLogLine(addr string) string {
+	if s.door != nil {
+		return fmt.Sprintf(logPrefix+"listening on %s, turns go through the A2A gateway on the bus", addr)
+	}
+	return fmt.Sprintf(logPrefix+"listening on %s, agent gateway %s", addr, s.cfg.HermesURL)
+}
+
 // doorName is the status's door: the gateway's when the console door is on.
 func (s *server) doorName() string {
 	if s.door != nil {
@@ -789,8 +831,9 @@ func (s *server) doorName() string {
 
 // recentSession is the subset of a Hermes session row the page shows.
 // Hermes' message preview is left out on purpose. Kind is added here. Summary
-// is set only on channel posts (channels.go), for the kinds summaryKinds
-// lists, so a Slack or Google Chat session shows its title and nothing else.
+// is set on channel posts (channels.go) and on kindConsole sessions in
+// /api/sessions/recent, so a Slack or Google Chat session shows its title and
+// nothing else.
 type recentSession struct {
 	ID           string          `json:"id"`
 	Title        string          `json:"title"`
@@ -806,6 +849,14 @@ type recentSession struct {
 	Report *doorReport `json:"report,omitempty"`
 }
 
+func (s *server) invalidateRecentCache() {
+	s.recentCacheMu.Lock()
+	s.recentCacheGen++
+	s.recentCache = nil
+	s.recentCacheAt = time.Time{}
+	s.recentCacheMu.Unlock()
+}
+
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 	if s.door != nil {
 		// The console door is on: the person's console conversations
@@ -813,12 +864,49 @@ func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 		s.doorRecentSessions(w, r)
 		return
 	}
+	s.recentCacheMu.Lock()
+	gen := s.recentCacheGen
+	if !s.recentCacheAt.IsZero() && time.Since(s.recentCacheAt) < recentSessionsCacheTTL && s.recentCache != nil {
+		cached := s.recentCache
+		s.recentCacheMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": cached})
+		return
+	}
+	s.recentCacheMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)
 		return
+	}
+	// Summarize console sessions (cached by message count) so the Threads
+	// sidebar shows each thread's opening prompt rather than a raw session ID.
+	var consoleIdx []int
+	var consoleOnly []recentSession
+	for i := range sessions {
+		if sessions[i].Kind == kindConsole {
+			consoleIdx = append(consoleIdx, i)
+			consoleOnly = append(consoleOnly, sessions[i])
+		}
+	}
+	var sumErr error
+	if len(consoleOnly) > 0 {
+		sumCtx, sumCancel := context.WithTimeout(r.Context(), summaryTimeout)
+		s.attachSummaries(sumCtx, consoleOnly)
+		sumErr = sumCtx.Err()
+		sumCancel()
+		for j, idx := range consoleIdx {
+			sessions[idx].Summary = consoleOnly[j].Summary
+		}
+	}
+	if r.Context().Err() == nil && sumErr == nil {
+		s.recentCacheMu.Lock()
+		if s.recentCacheGen == gen {
+			s.recentCacheAt = time.Now()
+			s.recentCache = sessions
+		}
+		s.recentCacheMu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -1063,8 +1151,12 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	defer s.invalidateRecentCache()
+	defer s.invalidateChannelCache()
 	defer s.release(sid)
-	if s.door != nil && !agentSession {
+	// beginTurn refuses an agent session's ID while the console door is on,
+	// so every turn here is the console's own.
+	if s.door != nil {
 		s.doorTurn(w, r, sid, msg)
 		return
 	}
@@ -1198,6 +1290,10 @@ func (s *server) beginTurn(w http.ResponseWriter, r *http.Request) (sid, msg str
 		writeError(w, http.StatusBadRequest, "invalid_session_id", "Session ID was not issued by this console.")
 		return "", "", false, false
 	case transcriptIDPattern.MatchString(sid):
+		if s.door != nil {
+			writeError(w, http.StatusForbidden, "gateway_turns_only", "Direct agent session turns are disabled when gateway turns are enabled.")
+			return "", "", false, false
+		}
 		if !s.allowAgentSessionReply(w, r.Context(), sid) {
 			return "", "", false, false
 		}
@@ -1667,17 +1763,22 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.GatewayHosts = gatewayHosts
+	gatewayAdmins, err := parseGatewayAdminSubjects(os.Getenv(envGatewayAdminSubjects))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.GatewayAdminSubjects = gatewayAdmins
 	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
 	if err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.SignOutURL = signOutURL
-	if cfg.APIServerKey == "" {
-		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
-	}
 	s := newServer(cfg)
 	identityCfg, err := parseIdentityToken(os.Getenv(envGatewayIdentityToken))
 	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	if err := applyIdentitySwitches(identityCfg, os.Getenv); err != nil {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	if identityCfg != nil {
@@ -1698,6 +1799,9 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	defer s.door.close()
+	if s.door == nil && cfg.APIServerKey == "" {
+		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,
@@ -1708,15 +1812,20 @@ func main() {
 		IdleTimeout:       serverIdleTimeout,
 	}
 
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	defer warmCancel()
+	go s.warmChannelCaches(warmCtx)
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
-		log.Printf(logPrefix+"listening on %s, agent gateway %s", srv.Addr, cfg.HermesURL)
+		log.Print(s.listeningLogLine(srv.Addr))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf(logPrefix+"server error: %v", err)
 		}
 	}()
 	<-stop
+	warmCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	_ = srv.Shutdown(ctx)

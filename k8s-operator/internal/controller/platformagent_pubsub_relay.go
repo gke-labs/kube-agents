@@ -21,8 +21,9 @@ import (
 // gateway learns where the relay is from pubsubRelayURLEnvVar and which project
 // qualifies a short route name from pubsubRelayProjectEnvVar, the same project
 // this file composes the set with, so the two sides cannot name different
-// subscriptions (GCP_PROJECT_ID sits on the overridable side of the plugin env
-// merge; these two are appended after it and pinned). With no route
+// subscriptions (an AgentPlugin can supply GCP_PROJECT_ID when the CR names no
+// project; these two are always rendered, so the plugin env filter keeps a
+// plugin's copy off them). With no route
 // the operator can qualify, the set is absent, the URL is rendered empty
 // (pubsubRelayURL), and the broker refuses every relayed Pub/Sub call. A route
 // it refuses is reported on the plugin's status (pubsubRouteIssues), since the
@@ -259,12 +260,11 @@ func platformPubsubEnv(subscriptions []string) []corev1.EnvVar {
 
 // pubsubRelayURL is the gateway's relay URL: the broker's base URL exactly when
 // the broker gets a non-empty set, so the two cannot disagree, and empty
-// otherwise. Empty rather than absent, on every render: the operator is the
-// only writer of the name only while it emits it, and an AgentPlugin's spec.env
-// is copied onto the gateway verbatim. A plugin whose route the operator
-// refused (a path outside the grammar) could otherwise supply the URL itself
-// and have the adapter present the gateway's token to whatever it named. The
-// adapter treats an empty value as "no relay" and does not connect.
+// otherwise. Empty rather than absent, on every render: the AgentPlugin env
+// filter (filterAgentPluginEnvVars) keeps a plugin's entry off a name the
+// operator renders, so rendering it empty keeps the URL the operator's alone,
+// including for a plugin whose route the operator refused. The adapter treats
+// an empty value as "no relay" and does not connect.
 func pubsubRelayURL(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin) string {
 	if len(pluginPubsubSubscriptions(agent, agentPlugins)) == 0 {
 		return ""
