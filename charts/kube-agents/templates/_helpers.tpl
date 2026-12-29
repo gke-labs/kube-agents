@@ -69,6 +69,11 @@ imagePullSecrets:
 {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentsfleetauditpinships */}}
+{{- define "kube-agents.fleetAuditPinShips" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentshelpersscriptpaths */}}
 {{- define "kube-agents.helpersScriptPaths" -}}
 {"eod-event-watcher-daily-report":"/opt/kube-agents/scripts/helpers/eod_report_generator.py","listing-none-watch":"/opt/kube-agents/scripts/helpers/listing_none_watch.py","sa-role-watch":"/opt/kube-agents/scripts/helpers/sa_role_watch.py","upgrade-readiness-watch":"/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py"}
@@ -112,6 +117,9 @@ imagePullSecrets:
   "scriptPaths" (include "kube-agents.helpersScriptPaths" . | fromJson)
   "scriptBus" (include "kube-agents.helpersScriptBus" . | fromJsonArray)
   "scriptBusAllowed" (include "kube-agents.helpersScriptBusAllowed" . | fromJsonArray)) -}}
+{{- $_ := set $pins "fleet-audit" (dict
+  "admissionPolicy" (eq (include "kube-agents.fleetAuditPinShips" .) "true")
+  "images" (include "kube-agents.fleetAuditProfileImageRepositories" . | fromJson)) -}}
 {{- $pins | toJson -}}
 {{- end }}
 
