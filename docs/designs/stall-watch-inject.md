@@ -147,8 +147,10 @@ namespace, no cluster or no objects is rejected with 400 before any alert is pos
 producer is ours, and an alert for an unnamed namespace helps nobody. Heuristic names outside the
 four `stall_report.py` emits and durations not in its format are rendered as `unknown`. Names
 (objects, namespace, cluster, project, location) go through `_defang_drift_field`, the drift path's
-defence against a value escaping its backtick span inside the copy-verbatim block; the assignee is
-used only when it matches the profile-name pattern.
+defence against a value escaping its backtick span inside the copy-verbatim block, and the composed
+query then goes through `_guard_copy_query`, which blunts the common spellings of the copy markers in
+every line but the template's own; the assignee is used only when it matches the profile-name
+pattern.
 
 ### 3.8 The end-of-day recap excludes stall rows
 

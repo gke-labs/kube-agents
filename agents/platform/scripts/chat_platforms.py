@@ -31,7 +31,7 @@
 #
 # Deliberately dependency-free bar PyYAML. Callers include a `no_agent` cron script
 # that must not pay for a FastMCP import to find out where to send one message, which
-# is what importing `agent_common_server` for its CONFIG_PATH would cost.
+# is what a helper on `agent_common_server` would cost.
 
 import os
 import sys
@@ -77,9 +77,9 @@ MANAGED_CONFIG_PATH = os.path.join(
     os.environ.get("HERMES_MANAGED_DIR", "").strip() or "/etc/hermes", "config.yaml"
 )
 
-# The twin of agent_common_server.CONFIG_PATH — the default/chat profile's own
-# config.yaml on the data PVC. Repeated rather than imported for the reason in the
-# header; change both.
+# The twin of agent_common_env.CONFIG_PATH — the default/chat profile's own
+# config.yaml on the data PVC. Repeated here rather than imported;
+# test_chat_platforms.py holds the two equal. Change both.
 CONFIG_PATH = os.environ.get("PLATFORM_AGENT_CONFIG_PATH", "/opt/data/config.yaml")
 
 # Per-platform environment signals, tried when config.yaml does not settle it. The

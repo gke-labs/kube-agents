@@ -998,10 +998,10 @@ func (c Claims) validateRepoRead(unattended UnattendedMode) error {
 // ReportTier), that a builtin trigger started (a migrated schedule's run,
 // #9880, binds no report stream, so it is none). It confines no cluster, and
 // the broker holds it to the audit-report routes, the version-control read
-// verbs for a schedule it lists, the findings read routes, and each helper
-// script's own reads (sa-role-watch, the upgrade-readiness watch, the
-// listing-none watch and the weekday recap), each for a built-in run of that
-// one script on the helpers profile.
+// verbs for a schedule it lists, the findings read routes, the two findings
+// write routes, and each helper script's own reads (sa-role-watch, the
+// upgrade-readiness watch, the listing-none watch and the weekday recap),
+// each for a built-in run of that one script on the helpers profile.
 func (c Claims) ReportOnly(unattended UnattendedMode) bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil && unattended.unattended(c.Tier) && c.Trigger != nil && c.Trigger.Origin == TriggerOriginBuiltin && !c.RepoRead && !c.AuditReportRead
 }

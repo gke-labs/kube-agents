@@ -95,10 +95,14 @@ def strip_unsafe(text: str) -> str:
 # 806 ranges, 954981 code points. The set is a literal table, not this
 # interpreter's unicodedata, so which characters are dropped doesn't depend on
 # the runtime's Unicode version (the NFKD/NFKC steps around it still use the
-# runtime's data). The test holds the table's count and SHA-256 (over the
-# "%04X-%04X\n" lines) and fails when the runtime knows a member of
+# runtime's data). The tests hold the table's count and SHA-256 (over the
+# "%04X-%04X\n" lines), fail when the runtime knows a member of
 # FOLD_DROPPED_CATEGORIES the table lacks (Cn is left out of that check: a
-# newer Unicode assigns code points, so it only shrinks). To regenerate, run
+# newer Unicode assigns code points, so it only shrinks), and fail when the
+# runtime puts a table member in another assigned category the definition
+# doesn't name there (only U+115F, U+1160, U+3164, U+FFA0 and U+2800 are):
+# that is how a newer Unicode assigning an unassigned code point shows. At
+# every Unicode version. To regenerate, run
 # this Go program (`go run main.go`) on a toolchain with the newer Unicode,
 # check it against that version's DerivedGeneralCategory.txt and
 # DerivedCoreProperties.txt, and paste its ranges:

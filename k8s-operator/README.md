@@ -103,7 +103,7 @@ from one process ([its README](cmd/k8s-event-watcher/README.md) has the numbers)
 skips it.
 
 `make test` does not run gosec; `make gosec` at the repository root does, over every Go module in
-the tree, from this module's pin.
+the tree, from `hack/gosec/go.mod`'s pin.
 
 `make build`, `make run` and `make test` all run `manifests`, `generate`, `fmt` and `vet` first, so
 generated code and manifests stay in sync automatically. `make install`, `make uninstall` and
@@ -344,9 +344,10 @@ To uninstall/remove the GitHub integration:
 make undeploy-github
 ```
 
-`make deploy-inference-replay` / `make undeploy-inference-replay` do the same for the inference
-replay proxy. These kustomize copies are the development path for the components the Helm chart
-renders in a stock install.
+`make deploy-inference-replay` / `make undeploy-inference-replay` deploy and remove the inference
+replay proxy using a locally built image exported via `REPLAY_IMAGE` (see
+`examples/inference-replay/README.md`). These kustomize copies are the development path for the
+components the Helm chart renders in a stock install.
 
 ---
 

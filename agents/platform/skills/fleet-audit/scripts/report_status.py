@@ -221,8 +221,11 @@ def stream_is_shadow(stream: dict) -> bool:
 # reads the envelope through `load_latest` instead. `report` is the chat report
 # the A2A gateway posts for a scheduled run (#5618): the same words the chat
 # relay posted, and its `silent` is not the run's `silent_ok`.
+# "lines" is a helper script's printed text (the weekday recap's: workload
+# names and event messages from the cluster), kept in its run record for its
+# eval case to read: a status read never carries it.
 _NEVER_PROJECTED = frozenset(
-    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report"}
+    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report", "lines"}
 )
 # The keys `_project_latest` counts from. A failed run's are dropped before it
 # counts, so its counts read null.

@@ -63,7 +63,7 @@ var onboardingCanaryPrompt = "Run the onboarding inventory fleet audit (audit id
 	"Run `python3 " + onboardingCollector + " --merge-records <project>/<location>/<cluster>=<that child's saved path> ... --out " + onboardingManifestFile + "`, one pair for each cluster you delegated. " +
 	"A cluster whose report has no `Saved verbatim to` line, or no report, is not inspected: name an empty file for it. " +
 	"Run that merge once. If it refuses a record, that cluster is not inspected: never edit a saved file or run the merge again. " +
-	fleetAuditFinishSteps("onboarding", "--manifest-file "+onboardingManifestFile, "--manifest-file "+onboardingManifestFile) +
+	fleetAuditFinishSteps("onboarding", "--manifest-file "+onboardingManifestFile, "--manifest-file "+onboardingManifestFile, fleetAuditFinishShadow) +
 	" In each `fill`, rank the finding by the scoring in section 5 of the skill's onboarding reference (`/var/lib/agent-persona/skills/fleet-audit/references/onboarding-audit.md`): `--rationale` names B, L, detect, recover and C and their product, " +
 	"and `--risk` says what that product means for this cluster. The severity stays the collector's."
 

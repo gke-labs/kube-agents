@@ -1143,5 +1143,84 @@ class ReliefStepTest(unittest.TestCase):
         self.assertIsInstance(credential_proxy.release_process_memory(), bool)
 
 
+class DecisionMemoryPRsScannedMetricsTest(unittest.TestCase):
+    def test_record_decision_memory_prs_scanned_renders_and_ignores_non_positive(self):
+        metrics = ProxyMetrics()
+        families = _families(metrics.render())
+        self.assertEqual(0.0, _series(families, credential_proxy.DECISION_MEMORY_PRS_SCANNED_METRIC))
+
+        metrics.record_decision_memory_prs_scanned(15)
+        metrics.record_decision_memory_prs_scanned(0)
+        metrics.record_decision_memory_prs_scanned(-5)
+        metrics.record_decision_memory_prs_scanned(True)
+        metrics.record_decision_memory_prs_scanned(7)
+        families = _families(metrics.render())
+        self.assertEqual(22.0, _series(families, credential_proxy.DECISION_MEMORY_PRS_SCANNED_METRIC))
+
+    def test_vcs_client_forge_forwards_job_to_call(self):
+        import vcs_client
+
+        recorded = []
+
+        def fake_call(verb, payload, target=None, job=""):
+            recorded.append((verb, payload, target, job))
+            return {"proposals": []}
+
+        with mock.patch.object(vcs_client, "call", side_effect=fake_call):
+            vcs_client.forge("proposal-list", {"state": "all"}, repository="acme/infra", job="memory-scan")
+            vcs_client.forge("proposal-list", {"state": "all"}, repository="acme/infra", target={"x": 1}, job="memory-scan")
+            vcs_client.forge("proposal-list", {"state": "all"}, repository="acme/infra")
+
+        self.assertEqual(
+            [(v, t, j) for v, _p, t, j in recorded],
+            [
+                ("proposal-list", None, "memory-scan"),
+                ("proposal-list", {"x": 1}, "memory-scan"),
+                ("proposal-list", None, ""),
+            ],
+        )
+
+    def test_dispatch_vcs_post_counts_prs_only_for_memory_scan_proposal_list(self):
+        import forge_budget
+        import vcs_broker
+
+        metrics = ProxyMetrics()
+        fake_vcs = mock.MagicMock()
+        fake_vcs.forge_budget = None
+        fake_vcs.registry.resolve.return_value = (mock.MagicMock(name="github"), "acme/infra")
+
+        def run_dispatch(verb: str, job_header: str | None, route_result: dict):
+            handler = credential_proxy.CredentialProxyHandler.__new__(credential_proxy.CredentialProxyHandler)
+            handler.metrics = metrics
+            handler.vcs = fake_vcs
+            handler.headers = {forge_budget.JOB_HEADER: job_header} if job_header is not None else {}
+            handler.path = f"/v1/vcs/{verb}"
+            handler.vcs_provider = credential_proxy.VCS_PROVIDER_NONE
+            handler.repository_refusal_status = 0
+            handler.max_request_bytes = 1024 * 1024
+            handler.principal = mock.MagicMock(role=credential_proxy.CALLER_ROLE_SHELL)
+            handler.standby = None
+            handler._authenticate = mock.MagicMock(return_value=handler.principal)
+            handler._read_json_body = mock.MagicMock(return_value={"repository": "acme/infra"})
+            handler._json = mock.MagicMock()
+            handler._repository_is_permitted = mock.MagicMock(return_value=True)
+            handler._project_repository_answer = mock.MagicMock(return_value=None)
+            handler._log_profile_write = mock.MagicMock()
+            with mock.patch.object(vcs_broker, "route_table", return_value={verb: lambda _payload: route_result}):
+                handler._dispatch_vcs_post(verb)
+
+        # Positive: proposal-list with memory-scan header counts returned proposals.
+        run_dispatch("proposal-list", forge_budget.JOB_MEMORY_SCAN, {"proposals": [{"number": 1}, {"number": 2}, {"number": 3}]})
+        # Negative: proposal-list without job header does not count.
+        run_dispatch("proposal-list", None, {"proposals": [{"number": 4}, {"number": 5}]})
+        # Negative: proposal-list with a different job header does not count.
+        run_dispatch("proposal-list", forge_budget.JOB_ISSUE_POLL, {"proposals": [{"number": 6}]})
+        # Negative: issue-list with memory-scan header does not count.
+        run_dispatch("issue-list", forge_budget.JOB_MEMORY_SCAN, {"proposals": [{"number": 7}], "issues": [{"number": 8}]})
+
+        families = _families(metrics.render())
+        self.assertEqual(3.0, _series(families, credential_proxy.DECISION_MEMORY_PRS_SCANNED_METRIC))
+
+
 if __name__ == "__main__":
     unittest.main()
