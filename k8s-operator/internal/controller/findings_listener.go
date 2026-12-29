@@ -17,8 +17,9 @@ limitations under the License.
 package controller
 
 // The findings listener: the broker's door to the findings routes of Session
-// KV (docs/designs/platform-as-profile-state-homes.md, question 2), and to its
-// read of the events ledger (GET /v1/events), each with a key of its own.
+// KV (docs/designs/platform-as-profile-state-homes.md, question 2), to its
+// read of the events ledger (GET /v1/events) and to its insert of a post-merge
+// record (POST /v1/post-merge/records), each with a key of its own.
 //
 // The image holds the listener (agents/platform/scripts/findings_listener.py)
 // and its start (start_findings_listener in start-services.sh), which runs it
@@ -45,16 +46,21 @@ const (
 	// The variable the listener reads the events key from: the key of its
 	// second family, GET /v1/events. The same start sets it, in the same way.
 	findingsListenerEventsKeyEnv = "FINDINGS_LISTENER_EVENTS_API_KEY"
+	// The variable the listener reads the record insert key from: the key of
+	// its third family, POST /v1/post-merge/records. The same start sets it,
+	// in the same way.
+	findingsListenerRecordInsertKeyEnv = "FINDINGS_LISTENER_RECORD_INSERT_API_KEY"
 )
 
 // findingsListenerEnvNames are reserved in mergeCredentialProxyEnv:
 // spec.deployment.env reaches agent-api-auth, and the switch, the subject and
 // the pod-name prefix of the listener are not values for a CR to set. The
-// names of the two keys are reserved too: the listener's start sets them.
+// names of the three keys are reserved too: the listener's start sets them.
 var findingsListenerEnvNames = []string{
 	findingsListenerEnabledEnv,
 	findingsListenerAllowedSubjectEnv,
 	findingsListenerAllowedPodPrefixEnv,
 	findingsListenerKeyEnv,
 	findingsListenerEventsKeyEnv,
+	findingsListenerRecordInsertKeyEnv,
 }

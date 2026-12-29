@@ -3300,7 +3300,8 @@ profiles:
   # same.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
   # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, triage,
-  # platform or session. Off unless platformAgent.enabled, like the built-ins.
+  # platform-persona, platform or session. Off unless platformAgent.enabled,
+  # like the built-ins.
   #
   #   custom:
   #     - name: finops

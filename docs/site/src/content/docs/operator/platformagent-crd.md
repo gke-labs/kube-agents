@@ -1852,6 +1852,17 @@ The same holds for any host a client checks against that host's own CA. `kubectl
 
 Optional. Absent or empty, the variable is not rendered, the broker serves `project_repos` to no profile, the memory curator included, and nothing rolls.
 
+## `spec.platformPersona` (preview)
+
+:::caution[Preview]
+This feature is off unless you turn it on, and it can change or be removed in any release. See
+[Preview features](/reference/preview-features/).
+:::
+
+- `profile` — `platform-persona`, the only name the field takes. The operator adds that name to the reader list of the audit-report store, which the credential broker gets as `CREDENTIAL_PROXY_REPORT_PROFILES`, after `fleet-audit` and `platform`. A profile worker whose task credential names a profile on that list reads every stream of the store ([Request paths](/reference/credential-isolation/#request-paths)). `spec.deployment.env` can't set the variable.
+
+Optional. Absent or empty, the list is `fleet-audit,platform` and nothing rolls. Setting the name rolls the credential broker once. The chart doesn't set this field and renders no profile of that name; it refuses one in `profiles.custom`. With the field set, an `AgentProfile` named `platform-persona` that you apply yourself is the profile the entry names.
+
 ## `spec.schedules`
 
 `suspendAll` and `overrides` pause the built-in schedules and the jobs in the Platform Agent's cron roster: [Disabling a watchdog](/concepts/autonomous-watchdogs/#disabling-a-watchdog). `destinations` moves a built-in schedule's reports. `unattendedWrites` opts a built-in schedule into write families. The [field reference](/operator/platformagent-fields/) has every field's limits.

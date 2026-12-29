@@ -6062,6 +6062,17 @@ spec:
                         - endpoint
                       type: object
                   type: object
+                platformPersona:
+                  description:
+                    PlatformPersona puts the interim platform persona profile
+                    on the reader list of the audit-report store.
+                  properties:
+                    profile:
+                      description: Profile is the AgentProfile's name.
+                      maxLength: 63
+                      pattern: ^$|^platform-persona$
+                      type: string
+                  type: object
                 projectPlanner:
                   description:
                     ProjectPlanner names the AgentProfile that reads the
