@@ -151,3 +151,59 @@ func TestParseGatewayAdminSubjectsRefusesWhatItCannotRead(t *testing.T) {
 		}
 	}
 }
+
+// adminGatedRoutes are the configuration routes routes() wraps in
+// requireAdminOnGateway.
+var adminGatedRoutes = []string{
+	"/api/repositories",
+	"/api/repositories/connect",
+	"/api/repositories/disconnect",
+	"/api/repositories/propose-pr",
+	"/api/patches",
+	"/api/models",
+	"/api/models/test",
+}
+
+func TestConfigurationRoutesOnAListedHostNeedAListedSubject(t *testing.T) {
+	const admin = "admin-1"
+	keys := newIdentityKeys(t)
+	_, s := setupServer(t)
+	s.cfg.GatewayHosts = map[string]bool{listedHostName: true}
+	s.cfg.GatewayAdminSubjects = map[string]bool{admin: true}
+	s.identity = writtenInVerifier(t, keys, nil)
+	h := s.routes()
+
+	post := func(path, subject string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://"+listedHostName+path, strings.NewReader(`{}`))
+		req.RemoteAddr = podPeer
+		req.Header.Set(headerForwardedProto, "https")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(consoleHeader, consoleHeaderValue)
+		req.Header.Set("Origin", "https://"+listedHostName)
+		req.Header.Set("Authorization", "Bearer "+keys.rs256(t, testRSAKid, with(validClaims(), "sub", subject)))
+		return req
+	}
+
+	for _, path := range adminGatedRoutes {
+		t.Run(path, func(t *testing.T) {
+			rec := serve(h, post(path, "person-1"))
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "admin_required") {
+				t.Fatalf("subject not listed: status %d, want 403 admin_required: %s", rec.Code, rec.Body.String())
+			}
+			rec = serve(h, post(path, admin))
+			if rec.Code == http.StatusForbidden {
+				t.Fatalf("listed subject: status 403, want the route's own answer: %s", rec.Body.String())
+			}
+			// The admin check reads the subject serveGateway verified and
+			// put on the request, not the header: the same request sent
+			// past serveGateway carries no subject and is refused.
+			direct := httptest.NewRecorder()
+			s.requireAdminOnGateway(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})).ServeHTTP(direct, post(path, admin))
+			if direct.Code != http.StatusForbidden {
+				t.Fatalf("listed subject without serveGateway: status %d, want 403", direct.Code)
+			}
+		})
+	}
+}
